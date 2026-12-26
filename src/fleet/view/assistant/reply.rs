@@ -138,6 +138,16 @@ impl Reply {
         self.ask = None;
     }
 
+    /// Keep `words` beside what is given here: they go with nothing.
+    pub fn keep(&mut self, words: &str) {
+        let mut g = Given {
+            gone: true,
+            ..Given::default()
+        };
+        g.words.set(words);
+        self.of.push(g);
+    }
+
     /// The questions that are asked.
     pub fn asked(&self) -> &[Given] {
         let n = self.of.iter().take_while(|g| !g.gone).count();
@@ -394,6 +404,14 @@ impl State {
 
     /// What waits unsent for `id`, short: what is given now, else what came back.
     pub(super) fn unsent_count(&self, id: i64) -> Option<String> {
+        if let Some(f) = self.fills.get(&id).filter(|f| f.kept()) {
+            let n = f.of.iter().filter(|s| s.answered()).count();
+            return Some(match (f.several(), f.has_words()) {
+                (true, _) if n > 1 => format!("{n} answers"),
+                (_, true) => "your words".into(),
+                _ => "1 answer".into(),
+            });
+        }
         let kept = self.replies.get(&id).filter(|r| !r.is_empty());
         (kept.filter(|r| r.answers() > 0))
             .or(self.returned.get(&id).map(|r| &r.words.reply))
@@ -427,6 +445,15 @@ impl State {
     /// Whether the owner's own words are kept for `id`.
     pub(super) fn has_words(&self, id: i64) -> bool {
         self.replies.get(&id).is_some_and(Reply::has_words)
+            || self.fills.get(&id).is_some_and(|f| f.has_words())
+            // A line that is open is kept, too.
+            || self.says_at(id)
+    }
+
+    /// How many words of the owner's stay with `id` beside an answer that goes.
+    pub(super) fn words_left(&self, id: i64) -> usize {
+        let fill = self.fills.get(&id).map_or(0, |f| f.words().count());
+        self.replies.get(&id).map_or(0, Reply::words) + fill
     }
 
     /// Whether the owner writes at `id`.
@@ -447,9 +474,10 @@ impl State {
     /// Whether what came back for `id` is taken up again: answers are given there, or its words are
     /// among those kept, also of a question that is gone.
     pub(super) fn is_up(&self, id: i64) -> bool {
-        let taken = self.returned.get(&id).is_some_and(|r| r.taken_up);
         let r = self.replies.get(&id);
-        r.is_some_and(|r| r.answers() > 0 || (taken && r.has_words()))
+        // Words that were there beside it are others.
+        let taken = self.returned.get(&id).is_none_or(|r| r.taken_up);
+        taken && r.is_some_and(|r| r.answers() > 0 || r.has_words())
     }
 
     /// The decision `id` is off the list with nothing given: words that came back or rest stay,
@@ -483,6 +511,12 @@ impl State {
 
     /// Put `words` before what is being written.
     pub(super) fn write_before(&mut self, mut words: Vec<String>) {
+        if let Some(Field::Dialog(_)) = self.field {
+            let to = self.typing_mut();
+            words.extend((!to.text.trim().is_empty()).then(|| to.text.clone()));
+            to.set(&words.join("\n"));
+            return;
+        }
         let Some(Field::Say(id)) = self.field else {
             return;
         };
@@ -498,8 +532,9 @@ impl State {
 
     /// Nothing is typed any more. The words stay where they are.
     pub(super) fn stop_writing(&mut self) {
-        let Some(Field::Say(id)) = self.field.take() else {
-            return;
+        let id = match self.field.take() {
+            Some(Field::Say(id)) => id,
+            _ => return,
         };
         if let Some(r) = self.replies.get_mut(&id) {
             r.of.retain(|g| !g.gone || g.typed().is_some());
@@ -516,8 +551,13 @@ impl State {
 
     /// The words being typed at a question or to a session, and that session's id.
     pub fn saying(&self) -> Option<(&Input, &str)> {
-        let Some(Field::Say(id)) = self.field else {
-            return None;
+        let id = match self.field {
+            Some(Field::Say(id)) => id,
+            Some(Field::Dialog(id)) => {
+                let f = self.fills.get(&id)?;
+                return Some((&f.slot()?.words, f.item.session_id.as_str()));
+            }
+            _ => return None,
         };
         let r = self.replies.get(&id)?;
         Some((&r.of.get(r.at?)?.words, r.item.session_id.as_str()))
@@ -529,6 +569,17 @@ impl State {
             Some(Field::Say(id)) => (self.replies.get_mut(&id))
                 .and_then(|r| r.of.get_mut(r.at?))
                 .map(|g| &mut g.words),
+            Some(Field::Dialog(id)) => {
+                // Asked twice: the borrow of the first would last.
+                match self.fills.get(&id).is_some_and(|f| f.slot().is_some()) {
+                    true => self
+                        .fills
+                        .get_mut(&id)
+                        .and_then(|f| f.slot_mut())
+                        .map(|s| &mut s.words),
+                    false => None,
+                }
+            }
             Some(Field::Note) => self.compose.as_mut().map(|c| &mut c.text),
             Some(Field::Start) => (self.page.as_ref())
                 .and_then(|p| (self.starts).get_mut(&(p.profile.clone(), p.project.clone()))),
@@ -560,6 +611,8 @@ impl App {
     /// Keep the open decision's answers with its questions as they are asked now. When they are
     /// others, or its session stopped anew, its title says so and `enter` waits.
     pub(in crate::fleet::view) fn reply_fit(&mut self, now: Instant) {
+        self.dialog_first_seen();
+        self.dialogs_close();
         let Some(id) = self.assistant.card.as_ref().map(|c| c.id) else {
             return;
         };
@@ -631,6 +684,10 @@ impl App {
             self.asks_fit();
             self.reply_fit(now);
             return true;
+        }
+        // A dialog has them already.
+        if self.assistant.fills.contains_key(&id) {
+            return false;
         }
         let Some(mut r) = self.assistant.waiting(id).cloned() else {
             return false;
@@ -734,6 +791,10 @@ impl App {
     /// `space`: write at the question the keys are on, or to the session under the cursor.
     pub(super) fn say_open(&mut self) {
         self.help = false;
+        // A question's words are written in its dialog, and nowhere out of sight.
+        if self.dialog_paste() {
+            return;
+        }
         if self.assistant.card.is_none() {
             self.say_item();
         }
@@ -757,6 +818,13 @@ impl App {
             return crate::fleet::view::ui::input_room(self.width);
         }
         let width = self.width as usize;
+        if let Some((_, slot)) = self.assistant.dialog_writes() {
+            let edge = match self.assistant.card_open() {
+                true => width.min(super::CARD_WIDTH),
+                false => super::page::page_width(width),
+            };
+            return super::dialog::draw::typing_room(slot, self.assistant.card_open(), edge);
+        }
         let place = if self.assistant.card_open() {
             super::parts::Place::on_card(width)
         } else {
@@ -925,6 +993,7 @@ impl App {
             text,
             reply,
             anyway: None,
+            fill: None,
         })
     }
 

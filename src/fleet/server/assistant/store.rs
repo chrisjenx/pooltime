@@ -26,7 +26,7 @@ use crate::fleet::dialog::DialogAnswer;
 use crate::fleet::grounds;
 use crate::fleet::looks::Look;
 use crate::fleet::proto::{
-    BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, StallKind,
+    BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, SaidAt, SinceAsked, StallKind,
 };
 
 /// Longest reason copied into a `decisions.md` line.
@@ -195,6 +195,20 @@ pub struct AskedOf {
     /// How many more it has.
     #[serde(skip_serializing_if = "is_none")]
     pub more: usize,
+    /// Where the question stands in `text`, word for word; none where the assistant had to word it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// When it first asked this (Unix ms) and how often, where it asked more than once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<u64>,
+    #[serde(skip_serializing_if = "is_none")]
+    pub times: usize,
+    /// What it asked before it changed the question, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<SaidAt>,
+    /// The folder its paths are from ([`pooltime_plugin::Peek::folder`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// A list has only the short parts: the text, descriptions and previews are on the item's own
     /// route.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -359,6 +373,22 @@ pub struct Item {
     /// the way to a view, never stored.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hook: bool,
+    /// What happened in its session since it asked; none where it has stood there since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<SinceAsked>,
+    /// The owner answered it in the session itself. Text, kept as `owner_text` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<SaidAt>,
+    /// The owner put off the job it is about, in these words: it waits on them no more, and stays
+    /// listed. Text, kept as `owner_text` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub later: Option<SaidAt>,
+    /// When the owner opened something of what there is to look at, and saw the job's steps, from
+    /// any view (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub looked_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_seen_at: Option<u64>,
 }
 
 impl Item {
@@ -564,13 +594,17 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
-    judged_at, ask, looks, question_at, in_text, unread, place, asked, queued, answers";
+    judged_at, ask, looks, question_at, in_text, unread, place, asked, queued, answers, \
+    since, answered, later, looked_at, job_seen_at";
 
 /// The note of when deliveries began to be recorded without a gap.
 const DELIVERIES: &str = "deliveries_from";
 
 /// A message that shows this close to a delivery may be it: queued, or by another clock.
 const DELIVERY_NEAR_MS: u64 = 10 * 60_000;
+
+/// The lines of an answer that has no letter or digit: an emoji.
+const BARE: &str = "*";
 
 /// When an item was judged ([`Item::judged_at`]): what its level's figures go by.
 const JUDGED: &str = "COALESCE(judged_at, created_at)";
@@ -622,6 +656,29 @@ fn col_vec(row: &Row<'_>, idx: usize) -> rusqlite::Result<Vec<String>> {
         Some(s) => serde_json::from_str(&s).map_err(|e| conversion(idx, e)),
         None => Ok(Vec::new()),
     }
+}
+
+/// A column of JSON; one this version can't read is none.
+fn col_json<T: DeserializeOwned>(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<T>> {
+    let text = row.get::<_, Option<String>>(idx)?;
+    Ok(text.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+/// `said` as it is kept: when, and the words only with an item whose text is stored.
+fn kept_said(said: &SaidAt, keep: bool) -> anyhow::Result<String> {
+    let text = if keep { said.text.as_str() } else { "" };
+    let said = SaidAt {
+        at: said.at,
+        text: text.to_owned(),
+    };
+    Ok(serde_json::to_string(&said)?)
+}
+
+/// `since` as it is kept: counts and times, and the words only with an item whose text is stored.
+fn kept_since(since: &SinceAsked, keep: bool) -> anyhow::Result<String> {
+    let mut since = since.clone();
+    since.newest = since.newest.filter(|_| keep);
+    Ok(serde_json::to_string(&since)?)
 }
 
 fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
@@ -683,6 +740,11 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
         hook: false,
+        since: col_json(row, 41)?,
+        answered: col_json(row, 42)?,
+        later: col_json(row, 43)?,
+        looked_at: row.get::<_, Option<i64>>(44)?.map(|v| v as u64),
+        job_seen_at: row.get::<_, Option<i64>>(45)?.map(|v| v as u64),
     })
 }
 
@@ -830,6 +892,15 @@ impl AssistantStore {
              CREATE INDEX IF NOT EXISTS assistant_delivered_line ON assistant_delivered (line);
              CREATE INDEX IF NOT EXISTS assistant_delivered_at
                  ON assistant_delivered (session_id, at);
+             CREATE TABLE IF NOT EXISTS assistant_answers (
+                 session_id TEXT NOT NULL,
+                 item TEXT NOT NULL,
+                 at INTEGER NOT NULL,
+                 lines TEXT NOT NULL,
+                 shown INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS assistant_answers_at
+                 ON assistant_answers (session_id, at);
              CREATE TABLE IF NOT EXISTS assistant_kv (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
@@ -869,6 +940,11 @@ impl AssistantStore {
             ("asked", "TEXT"),
             ("queued", "INTEGER NOT NULL DEFAULT 0"),
             ("answers", "TEXT"),
+            ("since", "TEXT"),
+            ("answered", "TEXT"),
+            ("later", "TEXT"),
+            ("looked_at", "INTEGER"),
+            ("job_seen_at", "INTEGER"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -964,7 +1040,7 @@ impl AssistantStore {
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -1023,6 +1099,17 @@ impl AssistantStore {
                 (keep && !item.answers.is_empty())
                     .then(|| serde_json::to_string(&item.answers))
                     .transpose()?,
+                (item.since.as_ref())
+                    .map(|s| kept_since(s, keep))
+                    .transpose()?,
+                (item.answered.as_ref())
+                    .map(|s| kept_said(s, keep))
+                    .transpose()?,
+                (item.later.as_ref())
+                    .map(|s| kept_said(s, keep))
+                    .transpose()?,
+                item.looked_at.map(|v| v as i64),
+                item.job_seen_at.map(|v| v as i64),
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1551,6 +1638,96 @@ impl AssistantStore {
         Ok(())
     }
 
+    /// What its session did since it asked open item `id`. Returns whether that is news.
+    pub fn set_since(&self, id: i64, since: Option<&SinceAsked>) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let Some(item) = get_item(&conn, id)?.filter(|i| i.resolution.is_none()) else {
+            return Ok(false);
+        };
+        let since = since.map(|s| kept_since(s, item.text_stored)).transpose()?;
+        let n = conn.execute(
+            "UPDATE assistant_items SET since = ?2 WHERE id = ?1 AND since IS NOT ?2",
+            params![id, since],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The judge's line of that, on open item `id`: only where its brief is stored.
+    pub fn set_since_said(&self, id: i64, line: &str) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let item = get_item(&conn, id)?.filter(|i| i.resolution.is_none() && i.text_stored);
+        let Some(mut b) = item.and_then(|i| i.brief) else {
+            return Ok(false);
+        };
+        b.since = Some(line.to_owned());
+        conn.execute(
+            "UPDATE assistant_items SET brief = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(&b)?],
+        )?;
+        Ok(true)
+    }
+
+    /// The owner answered item `id`, which closed without them, in its session with `said`.
+    pub fn set_answered(&self, id: i64, said: &SaidAt) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let item =
+            get_item(&conn, id)?.filter(|i| i.resolution == Some(Resolution::ResolvedWithoutYou));
+        let Some(item) = item else { return Ok(false) };
+        let n = conn.execute(
+            "UPDATE assistant_items SET answered = ?2 WHERE id = ?1 AND answered IS NULL",
+            params![id, kept_said(said, item.text_stored)?],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The owner put off the job of the answered item `id` with `said`: it stays listed. `None`:
+    /// it is done, or taken off. Returns whether that is news.
+    pub fn set_later(&self, id: i64, said: Option<&SaidAt>) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let Some(item) = get_item(&conn, id)? else {
+            return Ok(false);
+        };
+        let said = said.map(|s| kept_said(s, item.text_stored)).transpose()?;
+        let n = conn.execute(
+            "UPDATE assistant_items SET later = ?2 WHERE id = ?1 AND later IS NOT ?2",
+            params![id, said],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Items the owner answered in the session itself since `since_ms`, the last answered first.
+    pub fn answered_since(&self, since_ms: u64) -> anyhow::Result<Vec<Item>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {ITEM_COLS} FROM assistant_items \
+             WHERE answered IS NOT NULL AND resolved_at >= ?1 ORDER BY resolved_at DESC, id DESC"
+        ))?;
+        let rows = st.query_map([since_ms as i64], item_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The jobs the owner put off, the newest first.
+    pub fn jobs(&self) -> anyhow::Result<Vec<Item>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {ITEM_COLS} FROM assistant_items WHERE later IS NOT NULL \
+             ORDER BY created_at DESC, id DESC"
+        ))?;
+        let rows = st.query_map([], item_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The owner opened what there is to look at on item `id`, or saw its job's steps (`job`), at
+    /// `at`. The first time counts. Returns whether this was it.
+    pub fn set_looked(&self, id: i64, job: bool, at: u64) -> anyhow::Result<bool> {
+        let col = if job { "job_seen_at" } else { "looked_at" };
+        let n = self.conn().execute(
+            &format!("UPDATE assistant_items SET {col} = ?2 WHERE id = ?1 AND {col} IS NULL"),
+            params![id, at as i64],
+        )?;
+        Ok(n == 1)
+    }
+
     /// The owner's answer to item `id` waits there until its session starts.
     pub fn set_queued(&self, id: i64) -> anyhow::Result<()> {
         self.conn()
@@ -2053,6 +2230,92 @@ impl AssistantStore {
         Ok(())
     }
 
+    /// Session `sid` is sent `text` at `at`, as the answer to its item with the fingerprint `item`.
+    /// Its words are not kept ([`Self::note_delivery`]); none for an answer that is no message.
+    pub fn note_answer(&self, sid: &str, item: &str, text: &str, at: u64) -> anyhow::Result<()> {
+        let lines = match grounds::line_keys(text).join(" ") {
+            // That something went is worth knowing by itself.
+            none if none.is_empty() && !text.trim().is_empty() => BARE.to_owned(),
+            lines => lines,
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM assistant_answers WHERE session_id = ?1 AND item = ?2 AND at = ?3",
+            params![sid, item, at as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO assistant_answers (session_id, item, at, lines) VALUES (?1, ?2, ?3, ?4)",
+            params![sid, item, at as i64, lines],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The answer noted at `at` did not go out.
+    pub fn forget_answer(&self, sid: &str, item: &str, at: u64) -> anyhow::Result<()> {
+        self.conn().execute(
+            "DELETE FROM assistant_answers WHERE session_id = ?1 AND item = ?2 AND at = ?3",
+            params![sid, item, at as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Which items of session `sid` were answered from here, by fingerprint, and when.
+    pub fn answers_sent(&self, sid: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        let conn = self.conn();
+        let mut all =
+            conn.prepare("SELECT item, at FROM assistant_answers WHERE session_id = ?1")?;
+        let all = all.query_map([sid], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(all.collect::<Result<_, _>>()?)
+    }
+
+    /// The item whose answer from here is the message of these `lines`, hashed with `salt`, that
+    /// shows in session `sid` at `at`. An answer is one message, the first that shows with its words
+    /// from `slack` before it was sent (by another clock): the same words later are the owner's own.
+    pub fn answer_shown(
+        &self,
+        sid: &str,
+        at: u64,
+        (lines, salt): (&[String], &str),
+        slack: u64,
+    ) -> anyhow::Result<Option<String>> {
+        let conn = self.conn();
+        let mut all = conn.prepare(
+            "SELECT rowid, item, lines, shown FROM assistant_answers \
+             WHERE session_id = ?1 AND at <= ?2 AND lines != '' ORDER BY at DESC, rowid DESC",
+        )?;
+        let all = all.query_map(params![sid, at.saturating_add(slack) as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        let all = all.collect::<Result<Vec<_>, _>>()?;
+        if let Some((_, item, ..)) = all.iter().find(|a| a.3 == Some(at as i64)) {
+            return Ok(Some(item.clone()));
+        }
+        let is = |sent: &str| {
+            if sent == BARE || lines.is_empty() {
+                return sent == BARE && lines.is_empty();
+            }
+            let sent: Vec<String> = sent.split(' ').map(str::to_owned).collect();
+            // With pictures it says more than was typed.
+            let sent = grounds::salted(&sent, salt);
+            sent.iter().all(|l| lines.contains(l))
+        };
+        let Some((row, item, ..)) = all.iter().find(|a| a.3.is_none() && is(&a.2)) else {
+            return Ok(None);
+        };
+        conn.execute(
+            "UPDATE assistant_answers SET shown = ?2 WHERE rowid = ?1",
+            params![row, at as i64],
+        )?;
+        Ok(Some(item.clone()))
+    }
+
     /// Deliveries are recorded without a gap from `at` on, unless they were already.
     pub fn deliveries_from(&self, at: u64) -> anyhow::Result<()> {
         if self.note(DELIVERIES)?.is_none() {
@@ -2079,7 +2342,14 @@ impl AssistantStore {
     /// Whether the message of these `lines` that shows in session `sid` at `at` was typed there:
     /// nothing went to the session around then, none of its lines was in anything delivered (to
     /// any session: one may go on under another id), and deliveries were recorded all along.
-    pub fn was_typed(&self, sid: &str, at: u64, lines: &[String]) -> anyhow::Result<bool> {
+    /// `salt`: the lines are hashed with it.
+    pub fn was_typed(
+        &self,
+        sid: &str,
+        at: u64,
+        lines: &[String],
+        salt: Option<&str>,
+    ) -> anyhow::Result<bool> {
         let from = self.note(DELIVERIES)?.and_then(|t| t.parse::<u64>().ok());
         if lines.is_empty() || from.is_none_or(|from| at < from) {
             return Ok(false);
@@ -2097,6 +2367,13 @@ impl AssistantStore {
         )?;
         if near {
             return Ok(false);
+        }
+        if let Some(salt) = salt {
+            let mut all = conn.prepare("SELECT DISTINCT line FROM assistant_delivered")?;
+            let all = all.query_map([], |r| r.get::<_, String>(0))?;
+            let all = all.collect::<Result<Vec<String>, _>>()?;
+            let sent = grounds::salted(&all, salt);
+            return Ok(!sent.iter().any(|s| lines.contains(s)));
         }
         let mut same =
             conn.prepare("SELECT EXISTS (SELECT 1 FROM assistant_delivered WHERE line = ?1)")?;
@@ -2235,6 +2512,7 @@ impl AssistantStore {
         conn.execute("DELETE FROM assistant_seen WHERE at < ?1", [before])?;
         // A message older than the deliveries kept is no longer known to be typed.
         conn.execute("DELETE FROM assistant_delivered WHERE at < ?1", [before])?;
+        conn.execute("DELETE FROM assistant_answers WHERE at < ?1", [before])?;
         conn.execute(
             "UPDATE assistant_kv SET value = ?2 WHERE key = ?1 AND CAST(value AS INTEGER) < ?3",
             params![format!("note/{DELIVERIES}"), before_ms.to_string(), before],
@@ -2363,6 +2641,11 @@ pub(crate) mod tests {
             queued: false,
             answers: Vec::new(),
             hook: false,
+            since: None,
+            answered: None,
+            later: None,
+            looked_at: None,
+            job_seen_at: None,
         }
     }
 
@@ -2382,6 +2665,29 @@ pub(crate) mod tests {
 
     fn decisions(d: &tempfile::TempDir) -> String {
         std::fs::read_to_string(d.path().join("assistant/decisions.md")).unwrap()
+    }
+
+    /// What the owner said of an item whose text is not kept has only its time in the store.
+    #[test]
+    fn later_and_answered_keep_no_words_of_a_profile_that_stores_none() {
+        for keep in [true, false] {
+            let (s, _d) = store();
+            let said = SaidAt {
+                at: 70,
+                text: "after the holidays".into(),
+            };
+            let mut i = held("s1", "fp");
+            i.text_stored = keep;
+            let id = s.insert_item(&i).unwrap();
+            s.resolve(id, Resolution::ResolvedWithoutYou, 60).unwrap();
+            assert!(s.set_later(id, Some(&said)).unwrap());
+            assert!(s.set_answered(id, &said).unwrap());
+            let i = s.item(id).unwrap().unwrap();
+            let want = if keep { said.text.as_str() } else { "" };
+            for got in [i.later.unwrap(), i.answered.unwrap()] {
+                assert_eq!((got.at, got.text.as_str()), (70, want));
+            }
+        }
     }
 
     #[test]
@@ -2623,13 +2929,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// Known by its words, whenever it shows: once, and not from long before it was sent.
+    #[test]
+    fn a_message_from_here_is_the_answer_to_its_item_once() {
+        let (s, _d) = store();
+        let shown = |at: u64, text: &str| {
+            let lines = grounds::salted(&grounds::line_keys(text), "x");
+            s.answer_shown("s1", at, (&lines, "x"), 10).unwrap()
+        };
+        s.note_answer("s1", "a", "Yes.", 100).unwrap();
+        s.note_answer("s1", "b", "", 200).unwrap();
+        assert_eq!(shown(80, "yes"), None);
+        assert_eq!(shown(150, "no"), None);
+        for _ in 0..2 {
+            assert_eq!(shown(9000, "yes\n[Image #1]").as_deref(), Some("a"));
+        }
+        assert_eq!(shown(9001, "yes"), None, "typed there");
+        s.note_answer("s1", "c", "Yes.", 9100).unwrap();
+        s.forget_answer("s1", "c", 9100).unwrap();
+        assert_eq!(shown(9200, "yes"), None, "never went");
+        // One without a letter has no line to know it by, only that something went.
+        assert_eq!(shown(9300, "\u{1F44D}"), None);
+        s.note_answer("s1", "d", "\u{1F44D}", 9300).unwrap();
+        assert_eq!(shown(9301, "no"), None);
+        assert_eq!(shown(9301, "\u{1F44D}").as_deref(), Some("d"));
+        assert_eq!(shown(9302, "\u{1F44D}"), None);
+        s.forget_answer("s1", "d", 9300).unwrap();
+        let sent = [("a".to_string(), 100), ("b".to_string(), 200)];
+        assert_eq!(s.answers_sent("s1").unwrap(), sent);
+        s.prune(150).unwrap();
+        assert_eq!(s.answers_sent("s1").unwrap(), sent[1..]);
+    }
+
     #[test]
     fn only_a_message_nothing_here_delivered_was_typed() {
         const MIN: u64 = 60_000;
         let (s, d) = store();
         let key = grounds::line_keys;
         let typed = |s: &AssistantStore, sid: &str, at, text: &str| {
-            s.was_typed(sid, at, &key(text)).unwrap()
+            let known = s.was_typed(sid, at, &key(text), None).unwrap();
+            // The same under a salt of its own.
+            let salted = grounds::salted(&key(text), "x");
+            assert_eq!(s.was_typed(sid, at, &salted, Some("x")).unwrap(), known);
+            known
         };
         let at = 100 * MIN;
         assert!(!typed(&s, "s1", at, "Use region B."), "not known yet");
@@ -2637,7 +2979,10 @@ pub(crate) mod tests {
         s.deliveries_from(99 * MIN).unwrap();
         assert!(typed(&s, "s1", at, "Use region B."));
         assert!(!typed(&s, "s1", 49 * MIN, "Use region B."), "before that");
-        assert!(!s.was_typed("s1", at, &[]).unwrap(), "no lines to look for");
+        assert!(
+            !s.was_typed("s1", at, &[], None).unwrap(),
+            "no lines to look for"
+        );
         s.note_delivery("s1", "Use region B.\n\nAnd rest", at)
             .unwrap();
         s.note_delivery("s3", "\u{1F44D}", at).unwrap();

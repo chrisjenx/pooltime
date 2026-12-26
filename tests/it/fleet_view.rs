@@ -910,3 +910,195 @@ async fn the_link_server_plays_media_in_parts_and_shows_it_in_the_browser() {
         .unwrap();
     assert!(queued.is_empty(), "{queued:?}");
 }
+
+/// What `v` opens on a decision whose session runs on another machine: each file is asked for on
+/// that machine first, by the rules it reads files with; what is there opens on one page with each
+/// under its name, one thing alone as itself, and what isn't says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_decision_shows_opens_from_another_machine() {
+    use base64::Engine as _;
+    use pooltime::fleet::agent::files;
+    use pooltime::fleet::view::assistant::looks::{self, LookAt, LookOpen};
+    use pooltime::fleet::view::links;
+    use std::sync::{Arc, Mutex};
+
+    let f = Arc::new(start(Settings::default()).await);
+    let m = f.join(Role::Machine, "mini").await;
+    let mut report = machine("mini", &["app"], 1);
+    report.capabilities.push("files".into());
+    f.report(&m, &report).await;
+    let home = tempfile::tempdir().unwrap();
+    let trust = CodeTrust::Pinned(&f.fingerprint);
+    let ttl = pooltime::fleet::server::auth::JOIN_TTL;
+    let code = (f.auth.auth).create_join_code(Role::View, "laptop", ttl, &f.base, trust);
+    let cfg = pooltime::fleet::view::join(home.path(), &code.unwrap())
+        .await
+        .unwrap();
+    let client = Client::new(&cfg).unwrap();
+    let served = links::serve(Client::new(&cfg).unwrap()).unwrap();
+
+    // The machine: real files, read as its agent reads them.
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().canonicalize().unwrap();
+    let at = |n: &str| root.join(n).to_string_lossy().into_owned();
+    for (name, text) in [
+        ("cart.png", &b"\x89PNG\r\n\x1a\nx"[..]),
+        ("page.html", b"<h1>Shop</h1><img src=side.svg>"),
+        ("side.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+        ("notes.md", b"# Sizes"),
+        ("plan.pdf", b"%PDF-1.4"),
+    ] {
+        std::fs::write(at(name), text).unwrap();
+    }
+    std::fs::create_dir(at("shots.png")).unwrap();
+    let big = std::fs::File::create(at("big.html")).unwrap();
+    big.set_len(files::MAX_FILE + 1).unwrap();
+    let (serving, roots) = (f.clone(), vec![root.clone()]);
+    let agent = tokio::spawn(async move {
+        loop {
+            let cmds: Vec<QueuedCommand> = serving
+                .req("GET", "/fleet/v1/commands?wait=10", Some(&m), None)
+                .await
+                .json()
+                .await
+                .unwrap();
+            for c in cmds {
+                let FleetCommand::ReadFile {
+                    path, offset, len, ..
+                } = c.command
+                else {
+                    panic!("only files are asked for");
+                };
+                let span = offset.map(|offset| files::Span {
+                    offset,
+                    len: len.unwrap_or(files::MAX_SPAN),
+                });
+                let r = match files::read_located(&roots, &path, None, None, span) {
+                    Ok(got) => CommandResult {
+                        ok: true,
+                        data: Some(base64::engine::general_purpose::STANDARD.encode(got.bytes)),
+                        size: got.size,
+                        ..Default::default()
+                    },
+                    Err(e) => CommandResult::err(e),
+                };
+                let to = format!("/fleet/v1/commands/{}/result", c.id);
+                let body = Some(serde_json::to_value(&r).unwrap());
+                serving.req("POST", &to, Some(&m), body).await;
+            }
+        }
+    });
+
+    let target = served.target("mini", "s-1", "/w").unwrap();
+    let file = |label: &str, name: &str| LookAt {
+        label: label.into(),
+        target: at(name),
+        url: format!("{}{}", target.base.as_deref().unwrap(), at(name)),
+        path: Some(at(name)),
+    };
+    let web = LookAt {
+        label: "Board".into(),
+        target: "https://example.com/b".into(),
+        url: "https://example.com/b".into(),
+        path: None,
+    };
+    let of = |machine: &str, all: Vec<LookAt>| LookOpen {
+        id: 1,
+        machine: machine.into(),
+        session: "s-1".into(),
+        local: false,
+        all,
+    };
+    let opened: Mutex<Vec<String>> = Mutex::default();
+    let browser = |url: &str| {
+        opened.lock().unwrap().push(url.to_owned());
+        true
+    };
+    let http = reqwest::Client::new();
+    let get = |url: String| {
+        let http = http.clone();
+        async move {
+            let r = http.get(url).send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            let ct = r.headers()["content-type"].to_str().unwrap().to_owned();
+            (ct, r.bytes().await.unwrap())
+        }
+    };
+
+    // Several: one page.
+    let all = vec![
+        file("The <cart>", "cart.png"),
+        file("The page", "page.html"),
+        file("Notes", "notes.md"),
+        file("Plan", "plan.pdf"),
+        file("Old one", "gone.png"),
+        file("Shots", "shots.png"),
+        file("Big", "big.html"),
+        web.clone(),
+    ];
+    let (failed, any) = looks::open(&client, Some(served.clone()), &of("mini", all), browser).await;
+    assert!(any);
+    let why = |n: &str| failed.get(&at(n)).map(String::as_str);
+    assert_eq!(why("gone.png"), Some("the file is gone"));
+    assert_eq!(why("shots.png"), Some("it is a folder"));
+    assert_eq!(why("big.html"), Some("it is too big"));
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    let urls = std::mem::take(&mut *opened.lock().unwrap());
+    assert_eq!(urls.len(), 1, "one page: {urls:?}");
+    let whole = http.get(&urls[0]).send().await.unwrap();
+    let rule = whole.headers()["content-security-policy"].to_str().unwrap();
+    assert!(rule.starts_with("default-src 'none'; img-src 'self'; frame-src 'self'"));
+    assert!(!rule.contains("script"), "{rule}");
+    let (ct, page) = get(urls[0].clone()).await;
+    assert_eq!(ct, "text/html; charset=utf-8");
+    let page = String::from_utf8(page.to_vec()).unwrap();
+    assert!(page.contains("The &lt;cart&gt;") && page.contains("https://example.com/b"));
+    assert!(!page.contains("gone.png"), "{page}");
+    // All that it shows comes from the machine.
+    let srcs: Vec<&str> = page
+        .split("src=\"")
+        .skip(1)
+        .map(|s| s.split('"').next().unwrap())
+        .collect();
+    let mut types = Vec::new();
+    for src in &srcs {
+        types.push(get((*src).to_owned()).await.0);
+    }
+    let types: Vec<&str> = types.iter().map(|t| t.split(';').next().unwrap()).collect();
+    assert_eq!(
+        types,
+        ["image/png", "text/html", "text/plain", "application/pdf"]
+    );
+    // And what a page of the session's shows beside it.
+    let side = reqwest::Url::parse(srcs[1])
+        .unwrap()
+        .join("side.svg")
+        .unwrap();
+    assert_eq!(get(side.to_string()).await.0, "image/svg+xml");
+
+    // One: as it is. A web link asks no machine.
+    let (failed, any) = looks::open(
+        &client,
+        Some(served.clone()),
+        &of("mini", vec![file("The cart", "cart.png")]),
+        browser,
+    )
+    .await;
+    assert!(any && failed.is_empty());
+    let (_, any) = looks::open(&client, None, &of("mini-9", vec![web]), browser).await;
+    assert!(any);
+    let urls = std::mem::take(&mut *opened.lock().unwrap());
+    assert!(urls[0].ends_with("/cart.png"), "{urls:?}");
+    assert_eq!(urls[1], "https://example.com/b");
+
+    // Nothing opens where its machine is not there.
+    let one = vec![file("The cart", "cart.png")];
+    let (failed, any) = looks::open(&client, Some(served), &of("mini-9", one), browser).await;
+    assert!(!any && opened.lock().unwrap().is_empty());
+    assert_eq!(why_of(&failed), ["mini-9 is offline"]);
+    agent.abort();
+}
+
+fn why_of(failed: &std::collections::HashMap<String, String>) -> Vec<&str> {
+    failed.values().map(String::as_str).collect()
+}

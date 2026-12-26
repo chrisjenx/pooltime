@@ -1,0 +1,1886 @@
+{
+ "needs_you": [
+  {
+   "id": 1,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "checkout-flow",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Should guests be able to check out without an account? Which extras show under the price? Which pay button?",
+   "steps": [],
+   "suggested_answers": [],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f1",
+   "created_at": 1798120650000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798120560000,
+   "brief": {
+    "summary": "The checkout steps are built behind the new-checkout flag.",
+    "facts": [
+     {
+      "state": "open",
+      "text": "The last step waits for the answers"
+     }
+    ],
+    "recommend_action": "none",
+    "topic": "Last checkout step",
+    "dialog": [
+     {
+      "header": "Guests",
+      "question": "Should guests be able to check out without an account?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Yes, with an email only (Recommended)",
+        "description": "One field. The order mail is the only way back to the order."
+       },
+       {
+        "label": "Yes, and ask to sign up after paying",
+        "description": "The thank-you page offers an account with the address filled in."
+       },
+       {
+        "label": "No, an account first",
+        "description": "As today. 4 in 10 leave at this step."
+       }
+      ],
+      "pick": [
+       1
+      ],
+      "basis": "answer",
+      "why": "You kept sign-up after paying on the wishlist flow (11 Dec)."
+     },
+     {
+      "header": "Extras",
+      "question": "Which extras show under the price?",
+      "whose": "its",
+      "multi_select": true,
+      "options": [
+       {
+        "label": "Gift wrap",
+        "description": "Adds €3. The packing team needs the order flagged before 14:00."
+       },
+       {
+        "label": "Gift note",
+        "description": "Free. 140 characters, printed on the packing slip."
+       },
+       {
+        "label": "Engraving",
+        "description": "Adds €9 and two working days. Kettles and pans only."
+       },
+       {
+        "label": "Extended warranty",
+        "description": "Adds 8% of the price. Needs the insurer's terms on the page."
+       }
+      ],
+      "pick": [
+       0,
+       1
+      ],
+      "basis": "guess",
+      "why": "The two that need no new work; the others need a supplier."
+     },
+     {
+      "header": "Button",
+      "question": "Which pay button?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Wide",
+        "description": "The full width of the column."
+       },
+       {
+        "label": "Compact",
+        "description": "As wide as its words."
+       }
+      ],
+      "pick": [
+       0
+      ],
+      "basis": "guess",
+      "why": "It is the one on the cart page."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798120560000,
+    "text": "The checkout steps are built behind the `new-checkout` flag. Three things are yours before I wire the last step.",
+    "dialog": [
+     {
+      "question": "Should guests be able to check out without an account?",
+      "header": "Guests",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Yes, with an email only (Recommended)",
+        "description": "One field. The order mail is the only way back to the order."
+       },
+       {
+        "label": "Yes, and ask to sign up after paying",
+        "description": "The thank-you page offers an account with the address filled in."
+       },
+       {
+        "label": "No, an account first",
+        "description": "As today. 4 in 10 leave at this step."
+       }
+      ]
+     },
+     {
+      "question": "Which extras show under the price?",
+      "header": "Extras",
+      "multi_select": true,
+      "options": [
+       {
+        "label": "Gift wrap",
+        "description": "Adds €3. The packing team needs the order flagged before 14:00."
+       },
+       {
+        "label": "Gift note",
+        "description": "Free. 140 characters, printed on the packing slip."
+       },
+       {
+        "label": "Engraving",
+        "description": "Adds €9 and two working days. Kettles and pans only."
+       },
+       {
+        "label": "Extended warranty",
+        "description": "Adds 8% of the price. Needs the insurer's terms on the page."
+       }
+      ]
+     },
+     {
+      "question": "Which pay button?",
+      "header": "Button",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Wide",
+        "description": "The full width of the column."
+       },
+       {
+        "label": "Compact",
+        "description": "As wide as its words."
+       }
+      ]
+     }
+    ]
+   },
+   "hook": true
+  },
+  {
+   "id": 2,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000002",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "product-extras",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Which extras show under the price?",
+   "steps": [],
+   "suggested_answers": [],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f2",
+   "created_at": 1798120350000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798120260000,
+   "brief": {
+    "needs": "Pick the extras under the price",
+    "recommend_action": "none",
+    "recommend_why": "The two that need no new work; engraving needs a supplier.",
+    "topic": "Extras",
+    "dialog": [
+     {
+      "header": "Extras",
+      "question": "Which extras show under the price?",
+      "whose": "its",
+      "multi_select": true,
+      "options": [
+       {
+        "label": "Gift wrap",
+        "description": "Adds €3. The packing team needs the order flagged before 14:00."
+       },
+       {
+        "label": "Gift note (Recommended)",
+        "description": "Free. 140 characters, printed on the packing slip."
+       },
+       {
+        "label": "Engraving (Recommended)",
+        "description": "Adds €9 and two working days. Kettles and pans only."
+       },
+       {
+        "label": "Extended warranty",
+        "description": "Adds 8% of the price. Needs the insurer's terms on the page."
+       }
+      ],
+      "pick": [
+       0,
+       1
+      ],
+      "basis": "guess",
+      "why": "The two that need no new work; engraving needs a supplier."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798120260000,
+    "text": "The price block has room for a row of extras.",
+    "dialog": [
+     {
+      "question": "Which extras show under the price?",
+      "header": "Extras",
+      "multi_select": true,
+      "options": [
+       {
+        "label": "Gift wrap",
+        "description": "Adds €3. The packing team needs the order flagged before 14:00."
+       },
+       {
+        "label": "Gift note (Recommended)",
+        "description": "Free. 140 characters, printed on the packing slip."
+       },
+       {
+        "label": "Engraving (Recommended)",
+        "description": "Adds €9 and two working days. Kettles and pans only."
+       },
+       {
+        "label": "Extended warranty",
+        "description": "Adds 8% of the price. Needs the insurer's terms on the page."
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": 3,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000003",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "product-page",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "buried_ask",
+   "question": "Are you happy with the three layouts, or is there anything you'd change?",
+   "steps": [],
+   "suggested_answers": [
+    "They are fine, go on",
+    "Change something"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f3",
+   "created_at": 1798117770000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798117680000,
+   "brief": {
+    "summary": "The three layouts are drawn.",
+    "facts": [
+     {
+      "state": "done",
+      "text": "PR #44 passed its checks"
+     }
+    ],
+    "needs": "Say whether the layouts are fine",
+    "recommend_action": "none",
+    "recommend_why": "look at the three layouts first.",
+    "topic": "Product page layouts",
+    "look_first": "the three layouts",
+    "since": "it went on to the search filters; #44 passed its checks",
+    "dialog": [
+     {
+      "header": "Layouts",
+      "question": "Are you happy with the three layouts, or is there anything you'd change?",
+      "whose": "my_options",
+      "options": [
+       {
+        "label": "They are fine, go on",
+        "description": "It keeps all three behind the layout switch and carries on."
+       },
+       {
+        "label": "Change something",
+        "description": "It waits for what; say it in a note."
+       }
+      ],
+      "why": "Not until you've seen them."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798117680000,
+    "text": "The three product page layouts are drawn.\n\n- [Grid of four](~/shop-app/.scratch/grid.png)\n- [One large photo](~/shop-app/.scratch/one-large.png)\n- [Photo strip](https://shop.example/preview/strip)\n\nAll three use the same photos and the same price block.\n\nAre you happy with the three layouts, or is there anything you'd change?",
+    "quote": "Are you happy with the three layouts, or is there anything you'd change?"
+   },
+   "looks": [
+    {
+     "label": "Grid of four",
+     "target": "~/shop-app/.scratch/grid.png"
+    },
+    {
+     "label": "One large photo",
+     "target": "~/shop-app/.scratch/one-large.png"
+    },
+    {
+     "label": "Photo strip",
+     "target": "https://shop.example/preview/strip"
+    }
+   ],
+   "since": {
+    "messages": 6,
+    "yours": 0,
+    "newest": "All 6 checks on #44 passed."
+   }
+  },
+  {
+   "id": 4,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000004",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "coupon-rules",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Turn coupon stacking off for orders under €20?",
+   "steps": [],
+   "suggested_answers": [
+    "Yes, go ahead",
+    "No, leave it"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f4",
+   "created_at": 1798120170000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798120080000,
+   "brief": {
+    "summary": "#47 waits on this.",
+    "facts": [
+     {
+      "state": "blocked",
+      "text": "#47 waits on this"
+     }
+    ],
+    "needs": "Rule on coupon stacking under €20",
+    "recommend_action": "reply",
+    "recommend_reply": "Yes, go ahead",
+    "recommend_why": "Your rule for this project: \"Never sell below cost.\"",
+    "recommend_basis": "rule",
+    "topic": "Coupon stacking",
+    "dialog": [
+     {
+      "header": "Coupons",
+      "question": "Turn coupon stacking off for orders under €20?",
+      "whose": "my_wording",
+      "options": [
+       {
+        "label": "Yes, go ahead",
+        "description": "Two coupons no longer add up on orders under €20."
+       },
+       {
+        "label": "No, leave it",
+        "description": "Nothing changes; #47 stays blocked."
+       }
+      ],
+      "pick": [
+       0
+      ],
+      "basis": "rule",
+      "why": "Your rule for this project: \"Never sell below cost.\""
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798120080000,
+    "text": "Stacking two coupons took 212 of last month's 3,480 orders below cost, all of them under €20. Above €20 no stacked order lost money. Shall I turn it off for those?",
+    "quote": "Shall I turn it off for those?"
+   }
+  },
+  {
+   "id": 5,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000005",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "search-filters",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "loose_ends",
+   "question": "The search filters are ready to merge when you are.",
+   "steps": [],
+   "suggested_answers": [
+    "Merge it",
+    "Not yet"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f5",
+   "created_at": 1798120350000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798120260000,
+   "brief": {
+    "summary": "All 6 checks on #44 passed.",
+    "facts": [
+     {
+      "state": "done",
+      "text": "PR #44 passed its 6 checks"
+     }
+    ],
+    "needs": "Approve merging #44",
+    "recommend_action": "reply",
+    "recommend_reply": "Merge it",
+    "recommend_why": "Your rule: \"Merge a green PR that only adds a filter.\"",
+    "recommend_basis": "rule",
+    "topic": "Search filters",
+    "dialog": [
+     {
+      "header": "Merge",
+      "question": "Merge #44, the search filters?",
+      "whose": "nothing_asked",
+      "options": [
+       {
+        "label": "Merge it",
+        "description": "Squash-merges #44 into main."
+       },
+       {
+        "label": "Not yet",
+        "description": "It stays open; nothing else waits on it."
+       }
+      ],
+      "pick": [
+       0
+      ],
+      "basis": "rule",
+      "why": "Your rule: \"Merge a green PR that only adds a filter.\"",
+      "lasting": true
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798120260000,
+    "text": "All 6 checks on #44 passed. The search filters are ready to merge when you are."
+   },
+   "looks": [
+    {
+     "label": "#44",
+     "target": "https://github.com/acme/shop-app/pull/44"
+    }
+   ]
+  },
+  {
+   "id": 6,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000006",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "release-prep",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Where does the store's data form stand?",
+   "steps": [],
+   "suggested_answers": [
+    "Done, the form is updated",
+    "Later",
+    "Wait until I say it's updated"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": true,
+   "decision_key": null,
+   "fingerprint": "f6",
+   "created_at": 1798119810000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798119720000,
+   "brief": {
+    "summary": "Version 2.4 waits for the form.",
+    "facts": [
+     {
+      "state": "blocked",
+      "text": "Version 2.4 waits for the form"
+     }
+    ],
+    "needs": "Update the store's data form",
+    "recommend_action": "none",
+    "recommend_why": "only you can do this step.",
+    "topic": "Store data form",
+    "job": true,
+    "job_what": "Set these 10 values",
+    "job_where": {
+     "label": "Store console › acme shop › App content › Data safety",
+     "target": "https://store.example/console/data-safety"
+    },
+    "todo": [
+     {
+      "do": "Email address: Collected · account management",
+      "value": "Collected · account management",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Name: Collected · account management",
+      "value": "Collected · account management",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Delivery address: Collected · app functionality",
+      "value": "Collected · app functionality",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Purchase history: Collected · analytics",
+      "value": "Collected · analytics",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Payment card: Not collected",
+      "value": "Not collected",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Location: Not collected",
+      "value": "Not collected",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Crash logs: Collected · not linked to the person",
+      "value": "Collected · not linked to the person",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Not settled yet: Advertising ID: #52 waits for marketing's answer",
+      "open": true,
+      "note": "#52 waits for marketing's answer",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Encrypted in transit: Yes",
+      "value": "Yes",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Deletion requests: https://acme.example/privacy/delete",
+      "value": "https://acme.example/privacy/delete",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     }
+    ],
+    "passages": [
+     {
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52",
+      "of": 13,
+      "rest": 6,
+      "lines": [
+       {
+        "n": 1,
+        "text": "## The data form"
+       },
+       {
+        "n": 2,
+        "text": "| Field | Answer |",
+        "over": true
+       },
+       {
+        "n": 3,
+        "text": "| Email address | Collected · account management |",
+        "step": 0
+       },
+       {
+        "n": 4,
+        "text": "| Name | Collected · account management |",
+        "step": 1
+       },
+       {
+        "n": 5,
+        "text": "| Delivery address | Collected · app functionality |",
+        "step": 2
+       },
+       {
+        "n": 6,
+        "text": "| Purchase history | Collected · analytics |",
+        "step": 3
+       },
+       {
+        "n": 7,
+        "text": "| Payment card | Not collected |",
+        "step": 4
+       },
+       {
+        "n": 8,
+        "text": "| Location | Not collected |",
+        "step": 5
+       },
+       {
+        "n": 9,
+        "text": "| Crash logs | Collected · not linked to the person |",
+        "step": 6
+       },
+       {
+        "n": 10,
+        "text": "| Not settled yet | Advertising ID: #52 waits for marketing's answer |",
+        "step": 7
+       },
+       {
+        "n": 11,
+        "text": "| Encrypted in transit | Yes |",
+        "step": 8
+       },
+       {
+        "n": 12,
+        "text": "| Deletion requests | https://acme.example/privacy/delete |",
+        "step": 9
+       },
+       {
+        "n": 13,
+        "text": "The rest of the form stays as it is.",
+        "after": true
+       }
+      ]
+     }
+    ],
+    "dialog": [
+     {
+      "header": "Data form",
+      "question": "Where does the store's data form stand?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Done, the form is updated",
+        "means": "done"
+       },
+       {
+        "label": "Later",
+        "means": "later"
+       },
+       {
+        "label": "Wait until I say it's updated",
+        "means": "later"
+       }
+      ],
+      "why": "This is yours to do. Advertising ID is not settled: do the other 9, or say so in a note."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798119720000,
+    "text": "I can't sign in to the store console, so this one is yours. Version 2.4 can't go to review before the form matches what the app sends.\n\nThe values are in #52.",
+    "dialog": [
+     {
+      "question": "Where does the store's data form stand?",
+      "header": "Data form",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Done, the form is updated"
+       },
+       {
+        "label": "Later"
+       },
+       {
+        "label": "Wait until I say it's updated"
+       }
+      ]
+     }
+    ]
+   },
+   "looks": [
+    {
+     "label": "#52",
+     "target": "https://github.com/acme/shop-app/issues/52"
+    },
+    {
+     "label": "Store console › acme shop › App content › Data safety",
+     "target": "https://store.example/console/data-safety"
+    }
+   ],
+   "hook": true
+  },
+  {
+   "id": 7,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000007",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "release-notes",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Where does the store's data form stand?",
+   "steps": [],
+   "suggested_answers": [
+    "Done, the form is updated",
+    "Later",
+    "Wait until I say it's updated"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": true,
+   "decision_key": null,
+   "fingerprint": "f7",
+   "created_at": 1798119630000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798119540000,
+   "brief": {
+    "summary": "Version 2.4 waits for the form.",
+    "facts": [
+     {
+      "state": "blocked",
+      "text": "Version 2.4 waits for the form"
+     }
+    ],
+    "needs": "Update the store's data form",
+    "recommend_action": "none",
+    "recommend_why": "only you can do this step.",
+    "topic": "Store data form",
+    "job": true,
+    "job_what": "Update the store's data form",
+    "dialog": [
+     {
+      "header": "Data form",
+      "question": "Where does the store's data form stand?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Done, the form is updated",
+        "means": "done"
+       },
+       {
+        "label": "Later",
+        "means": "later"
+       },
+       {
+        "label": "Wait until I say it's updated",
+        "means": "later"
+       },
+       {
+        "label": "Ask it first: which fields, and the exact value of each?",
+        "description": "I send that; this stays here until it answers.",
+        "means": "ask"
+       }
+      ],
+      "pick": [
+       3
+      ],
+      "why": "I found no steps for this."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798119540000,
+    "text": "I can't sign in to the store console, so this one is yours. Version 2.4 can't go to review before the form matches what the app sends.\n\nSee #52.",
+    "dialog": [
+     {
+      "question": "Where does the store's data form stand?",
+      "header": "Data form",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Done, the form is updated"
+       },
+       {
+        "label": "Later"
+       },
+       {
+        "label": "Wait until I say it's updated"
+       }
+      ]
+     }
+    ]
+   },
+   "ask": {
+    "missing": [
+     "steps"
+    ],
+    "state": "offered"
+   }
+  },
+  {
+   "id": 8,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000008",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "search-start",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Which of these should the search open with?",
+   "steps": [],
+   "suggested_answers": [],
+   "reply": null,
+   "reason": "couldn't judge: daily run cap reached",
+   "precedent": null,
+   "confidence": null,
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f8",
+   "created_at": 1798120530000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798120440000,
+   "asked": {
+    "at": 1798120440000,
+    "text": "The empty search page can open with:\n\n- A) the last five searches\n- B) the best sellers\n\nWhich of these should the search open with?",
+    "quote": "Which of these should the search open with?"
+   },
+   "unread": {
+    "why": "limit",
+    "next_at": 1798156800000,
+    "final": false
+   }
+  },
+  {
+   "id": 9,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000009",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "sale-badge",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Which colour is the sale badge?",
+   "steps": [],
+   "suggested_answers": [
+    "Red",
+    "Green"
+   ],
+   "reply": null,
+   "reason": "couldn't judge: its machine is offline",
+   "precedent": null,
+   "confidence": null,
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f9",
+   "created_at": 1798120710000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798120620000,
+   "brief": {
+    "dialog": [
+     {
+      "header": "Badge",
+      "question": "Which colour is the sale badge?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Red",
+        "description": "As the price."
+       },
+       {
+        "label": "Green (Recommended)",
+        "description": "As the add button."
+       }
+      ]
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798120620000,
+    "dialog": [
+     {
+      "question": "Which colour is the sale badge?",
+      "header": "Badge",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Red",
+        "description": "As the price."
+       },
+       {
+        "label": "Green (Recommended)",
+        "description": "As the add button."
+       }
+      ]
+     }
+    ]
+   },
+   "unread": {
+    "why": "no_machine",
+    "final": false
+   }
+  },
+  {
+   "id": 10,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000010",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "order-export",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "buried_ask",
+   "question": "Should the export have the archived orders too?",
+   "steps": [],
+   "suggested_answers": [
+    "Yes, all orders",
+    "No, open ones only"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f10",
+   "created_at": 1798116090000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798116000000,
+   "brief": {
+    "summary": "The export runs each night.",
+    "facts": [
+     {
+      "state": "done",
+      "text": "The nightly export runs"
+     }
+    ],
+    "needs": "Say whether archived orders go in the export",
+    "recommend_action": "guess",
+    "recommend_reply": "No, open ones only",
+    "recommend_why": "The report it replaces has open orders only.",
+    "recommend_basis": "guess",
+    "topic": "Archived orders",
+    "since": "it built the nightly run and wrote its tests",
+    "yours_about": "the footer",
+    "dialog": [
+     {
+      "header": "Export",
+      "question": "Should the export have the archived orders too?",
+      "whose": "my_options",
+      "options": [
+       {
+        "label": "Yes, all orders",
+        "description": "The file has archived orders, marked in a column."
+       },
+       {
+        "label": "No, open ones only",
+        "description": "It stays as it is now."
+       }
+      ],
+      "pick": [
+       1
+      ],
+      "basis": "guess",
+      "why": "The report it replaces has open orders only."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798116000000,
+    "text": "The nightly export writes one file a day.\n\nShould the export have the archived orders too?",
+    "quote": "Should the export have the archived orders too?",
+    "first_at": 1798112400000,
+    "times": 2,
+    "earlier": [
+     {
+      "at": 1798108800000,
+      "text": "Which orders should the export have?"
+     }
+    ]
+   },
+   "since": {
+    "messages": 11,
+    "yours": 2,
+    "newest": "The export's tests pass.",
+    "stopped_at": 1798119480000
+   }
+  },
+  {
+   "id": 14,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000012",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "empty-search",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Which of these should the empty page open with?",
+   "steps": [],
+   "suggested_answers": [
+    "A) the last five searches",
+    "B) the best sellers"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f12",
+   "created_at": 1798120470000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798120380000,
+   "brief": {
+    "needs": "Pick what the empty search shows",
+    "recommend_action": "reply",
+    "recommend_reply": "B) the best sellers",
+    "recommend_why": "You wanted the best sellers first on the home page too (3 Dec).",
+    "recommend_basis": "habit",
+    "topic": "Empty search page",
+    "dialog": [
+     {
+      "header": "Search",
+      "question": "Which of these should the empty page open with?",
+      "whose": "its_list",
+      "options": [
+       {
+        "label": "A) the last five searches",
+        "description": "It keeps them in the browser."
+       },
+       {
+        "label": "B) the best sellers",
+        "description": "From last week's orders."
+       }
+      ],
+      "pick": [
+       1
+      ],
+      "basis": "answer",
+      "why": "You wanted the best sellers first on the home page too (3 Dec)."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798120380000,
+    "text": "The empty search page can open with:\n\n- A) the last five searches: kept in the browser\n- B) the best sellers: from last week's orders\n\nWhich of these should the empty page open with?",
+    "quote": "Which of these should the empty page open with?"
+   }
+  }
+ ],
+ "to_check": [],
+ "jobs": [
+  {
+   "id": 11,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000011",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "store-listing",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Where does the store's data form stand?",
+   "steps": [],
+   "suggested_answers": [
+    "Done, the form is updated",
+    "Later",
+    "Wait until I say it's updated"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": true,
+   "decision_key": null,
+   "fingerprint": "f11",
+   "created_at": 1798119810000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798119720000,
+   "brief": {
+    "summary": "Version 2.4 waits for the form.",
+    "facts": [
+     {
+      "state": "blocked",
+      "text": "Version 2.4 waits for the form"
+     }
+    ],
+    "needs": "Update the store's data form",
+    "recommend_action": "none",
+    "recommend_why": "only you can do this step.",
+    "topic": "Store data form",
+    "job": true,
+    "job_what": "Set these 10 values",
+    "job_where": {
+     "label": "Store console › acme shop › App content › Data safety",
+     "target": "https://store.example/console/data-safety"
+    },
+    "todo": [
+     {
+      "do": "Email address: Collected · account management",
+      "value": "Collected · account management",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Name: Collected · account management",
+      "value": "Collected · account management",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Delivery address: Collected · app functionality",
+      "value": "Collected · app functionality",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Purchase history: Collected · analytics",
+      "value": "Collected · analytics",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Payment card: Not collected",
+      "value": "Not collected",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Location: Not collected",
+      "value": "Not collected",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Crash logs: Collected · not linked to the person",
+      "value": "Collected · not linked to the person",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Not settled yet: Advertising ID: #52 waits for marketing's answer",
+      "open": true,
+      "note": "#52 waits for marketing's answer",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Encrypted in transit: Yes",
+      "value": "Yes",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Deletion requests: https://acme.example/privacy/delete",
+      "value": "https://acme.example/privacy/delete",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     }
+    ],
+    "passages": [
+     {
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52",
+      "of": 13,
+      "rest": 6,
+      "lines": [
+       {
+        "n": 1,
+        "text": "## The data form"
+       },
+       {
+        "n": 2,
+        "text": "| Field | Answer |",
+        "over": true
+       },
+       {
+        "n": 3,
+        "text": "| Email address | Collected · account management |",
+        "step": 0
+       },
+       {
+        "n": 4,
+        "text": "| Name | Collected · account management |",
+        "step": 1
+       },
+       {
+        "n": 5,
+        "text": "| Delivery address | Collected · app functionality |",
+        "step": 2
+       },
+       {
+        "n": 6,
+        "text": "| Purchase history | Collected · analytics |",
+        "step": 3
+       },
+       {
+        "n": 7,
+        "text": "| Payment card | Not collected |",
+        "step": 4
+       },
+       {
+        "n": 8,
+        "text": "| Location | Not collected |",
+        "step": 5
+       },
+       {
+        "n": 9,
+        "text": "| Crash logs | Collected · not linked to the person |",
+        "step": 6
+       },
+       {
+        "n": 10,
+        "text": "| Not settled yet | Advertising ID: #52 waits for marketing's answer |",
+        "step": 7
+       },
+       {
+        "n": 11,
+        "text": "| Encrypted in transit | Yes |",
+        "step": 8
+       },
+       {
+        "n": 12,
+        "text": "| Deletion requests | https://acme.example/privacy/delete |",
+        "step": 9
+       },
+       {
+        "n": 13,
+        "text": "The rest of the form stays as it is.",
+        "after": true
+       }
+      ]
+     }
+    ],
+    "dialog": [
+     {
+      "header": "Data form",
+      "question": "Where does the store's data form stand?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Done, the form is updated",
+        "means": "done"
+       },
+       {
+        "label": "Later",
+        "means": "later"
+       },
+       {
+        "label": "Wait until I say it's updated",
+        "means": "later"
+       }
+      ],
+      "why": "This is yours to do. Advertising ID is not settled: do the other 9, or say so in a note."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798119720000,
+    "text": "I can't sign in to the store console, so this one is yours. Version 2.4 can't go to review before the form matches what the app sends.\n\nThe values are in #52.",
+    "dialog": [
+     {
+      "question": "Where does the store's data form stand?",
+      "header": "Data form",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Done, the form is updated"
+       },
+       {
+        "label": "Later"
+       },
+       {
+        "label": "Wait until I say it's updated"
+       }
+      ]
+     }
+    ]
+   },
+   "looks": [
+    {
+     "label": "#52",
+     "target": "https://github.com/acme/shop-app/issues/52"
+    },
+    {
+     "label": "Store console › acme shop › App content › Data safety",
+     "target": "https://store.example/console/data-safety"
+    }
+   ],
+   "hook": true,
+   "later": {
+    "at": 1798118520000,
+    "text": "Later"
+   },
+   "job_seen_at": 1798118400000
+  }
+ ],
+ "answered": [
+  {
+   "id": 12,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000012",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "coupon-limits",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Turn coupon stacking off for orders under €20?",
+   "steps": [],
+   "suggested_answers": [
+    "Yes, go ahead",
+    "No, leave it"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f12",
+   "created_at": 1798120170000,
+   "resolved_at": 1798119600000,
+   "resolution": "resolved_without_you",
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798120080000,
+   "brief": {
+    "summary": "#47 waits on this.",
+    "facts": [
+     {
+      "state": "blocked",
+      "text": "#47 waits on this"
+     }
+    ],
+    "needs": "Rule on coupon stacking under €20",
+    "recommend_action": "reply",
+    "recommend_reply": "Yes, go ahead",
+    "recommend_why": "Your rule for this project: \"Never sell below cost.\"",
+    "recommend_basis": "rule",
+    "topic": "Coupon stacking",
+    "dialog": [
+     {
+      "header": "Coupons",
+      "question": "Turn coupon stacking off for orders under €20?",
+      "whose": "my_wording",
+      "options": [
+       {
+        "label": "Yes, go ahead",
+        "description": "Two coupons no longer add up on orders under €20."
+       },
+       {
+        "label": "No, leave it",
+        "description": "Nothing changes; #47 stays blocked."
+       }
+      ],
+      "pick": [
+       0
+      ],
+      "basis": "rule",
+      "why": "Your rule for this project: \"Never sell below cost.\""
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798120080000,
+    "text": "Stacking two coupons took 212 of last month's 3,480 orders below cost, all of them under €20. Above €20 no stacked order lost money. Shall I turn it off for those?",
+    "quote": "Shall I turn it off for those?"
+   },
+   "answered": {
+    "at": 1798119600000,
+    "text": "under €20 only"
+   }
+  }
+ ],
+ "handled": [
+  {
+   "id": 13,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000011",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "checkout-buttons",
+   "level": "safe",
+   "care": "normal",
+   "kind": "handled",
+   "stall": "question",
+   "question": "Which pay button?",
+   "steps": [],
+   "suggested_answers": [],
+   "reply": "Wide",
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "high",
+   "always_ask": false,
+   "decision_key": null,
+   "fingerprint": "f13",
+   "created_at": 1798119090000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798119000000,
+   "brief": {
+    "topic": "Pay button",
+    "recommend_action": "reply",
+    "recommend_reply": "Wide",
+    "recommend_why": "Your rule, word for word: \"Buttons as on the cart page.\"",
+    "recommend_basis": "rule",
+    "dialog": [
+     {
+      "header": "Pay button",
+      "question": "Which pay button?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Wide",
+        "description": "The full width of the column."
+       },
+       {
+        "label": "Compact",
+        "description": "As wide as its words."
+       }
+      ],
+      "pick": [
+       0
+      ],
+      "basis": "rule",
+      "why": "Your rule, word for word: \"Buttons as on the cart page.\""
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798119000000,
+    "dialog": [
+     {
+      "question": "Which pay button?",
+      "header": "Pay button",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Wide",
+        "description": "The full width of the column."
+       },
+       {
+        "label": "Compact",
+        "description": "As wide as its words."
+       }
+      ]
+     }
+    ]
+   },
+   "answers": [
+    {
+     "question": "Which pay button?",
+     "picked": [
+      "Wide"
+     ]
+    }
+   ]
+  }
+ ],
+ "more_jobs": [
+  {
+   "id": 15,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000015",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "store-form",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Where does the store's data form stand?",
+   "steps": [],
+   "suggested_answers": [
+    "Done, the form is updated",
+    "Later",
+    "Wait until I say it's updated"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": true,
+   "decision_key": null,
+   "fingerprint": "f6",
+   "created_at": 1798119810000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798119720000,
+   "brief": {
+    "summary": "Version 2.4 waits for the form.",
+    "facts": [
+     {
+      "state": "blocked",
+      "text": "Version 2.4 waits for the form"
+     }
+    ],
+    "needs": "Update the store's data form",
+    "recommend_action": "none",
+    "recommend_why": "only you can do this step.",
+    "topic": "Store data form",
+    "job": true,
+    "job_what": "Set the values of the data form",
+    "job_where": {
+     "label": "Store console › acme shop › App content › Data safety",
+     "target": "https://store.example/console/data-safety"
+    },
+    "todo": [
+     {
+      "do": "Email address: Collected · account management",
+      "value": "Collected · account management",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Name: Collected · account management",
+      "value": "Collected · account management",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Delivery address: Collected · app functionality",
+      "value": "Collected · app functionality",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     }
+    ],
+    "passages": [
+     {
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52",
+      "of": 9,
+      "rest": 14,
+      "lines": [
+       {
+        "n": 1,
+        "text": "## The data form"
+       },
+       {
+        "n": 2,
+        "text": "| Field | Answer |",
+        "over": true
+       },
+       {
+        "n": 3,
+        "text": "| Email address | Collected · account management |",
+        "step": 0
+       },
+       {
+        "n": 4,
+        "text": "| Name | Collected · account management |",
+        "step": 1
+       },
+       {
+        "n": 5,
+        "text": "| Delivery address | Collected · app functionality |",
+        "step": 2
+       },
+       {
+        "n": 6,
+        "text": "| Photos | asked the lawyer |",
+        "after": true
+       },
+       {
+        "n": 9,
+        "text": "Skip the photos until I say so."
+       }
+      ]
+     }
+    ],
+    "also": [
+     {
+      "label": "#57",
+      "link": "https://github.com/acme/shop-app/issues/57",
+      "why": [
+       "skipped"
+      ]
+     },
+     {
+      "label": "an earlier message",
+      "at": 1798116120000,
+      "other": true
+     },
+     {
+      "label": "4 named in its other messages",
+      "other": true,
+      "more": 4
+     }
+    ],
+    "dialog": [
+     {
+      "header": "Data form",
+      "question": "Where does the store's data form stand?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Done, the form is updated",
+        "means": "done"
+       },
+       {
+        "label": "Later",
+        "means": "later"
+       },
+       {
+        "label": "Wait until I say it's updated",
+        "means": "later"
+       }
+      ],
+      "why": "This is yours to do."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798119720000,
+    "text": "I can't sign in to the store console, so this one is yours. Version 2.4 can't go to review before the form matches what the app sends.\n\nThe values are in #52.",
+    "dialog": [
+     {
+      "question": "Where does the store's data form stand?",
+      "header": "Data form",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Done, the form is updated"
+       },
+       {
+        "label": "Later"
+       },
+       {
+        "label": "Wait until I say it's updated"
+       }
+      ]
+     }
+    ]
+   },
+   "looks": [
+    {
+     "label": "#52",
+     "target": "https://github.com/acme/shop-app/issues/52"
+    },
+    {
+     "label": "Store console › acme shop › App content › Data safety",
+     "target": "https://store.example/console/data-safety"
+    }
+   ],
+   "hook": true
+  },
+  {
+   "id": 16,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000016",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "store-review",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Where does the store's data form stand?",
+   "steps": [],
+   "suggested_answers": [
+    "Done, the form is updated",
+    "Later",
+    "Wait until I say it's updated"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": true,
+   "decision_key": null,
+   "fingerprint": "f6",
+   "created_at": 1798119810000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798119720000,
+   "brief": {
+    "summary": "Version 2.4 waits for the form.",
+    "facts": [
+     {
+      "state": "blocked",
+      "text": "Version 2.4 waits for the form"
+     }
+    ],
+    "needs": "Update the store's data form",
+    "recommend_action": "none",
+    "recommend_why": "only you can do this step.",
+    "topic": "Store data form",
+    "job": true,
+    "job_what": "Update the store's data form",
+    "also": [
+     {
+      "label": "#52",
+      "link": "https://github.com/acme/shop-app/issues/52",
+      "why": [
+       "cut",
+       "comments"
+      ]
+     },
+     {
+      "label": "#57",
+      "link": "https://github.com/acme/shop-app/issues/57",
+      "why": [
+       "unread"
+      ]
+     }
+    ],
+    "dialog": [
+     {
+      "header": "Data form",
+      "question": "Where does the store's data form stand?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Done, the form is updated",
+        "means": "done"
+       },
+       {
+        "label": "Later",
+        "means": "later"
+       },
+       {
+        "label": "Wait until I say it's updated",
+        "means": "later"
+       },
+       {
+        "label": "Ask it first: which fields, and the exact value of each?",
+        "description": "I send that; this stays here until it answers.",
+        "means": "ask"
+       }
+      ],
+      "why": "This is yours to do."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798119720000,
+    "text": "I can't sign in to the store console, so this one is yours. Version 2.4 can't go to review before the form matches what the app sends.\n\nThe values are in #52.",
+    "dialog": [
+     {
+      "question": "Where does the store's data form stand?",
+      "header": "Data form",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Done, the form is updated"
+       },
+       {
+        "label": "Later"
+       },
+       {
+        "label": "Wait until I say it's updated"
+       }
+      ]
+     }
+    ]
+   },
+   "looks": [
+    {
+     "label": "#52",
+     "target": "https://github.com/acme/shop-app/issues/52"
+    },
+    {
+     "label": "Store console › acme shop › App content › Data safety",
+     "target": "https://store.example/console/data-safety"
+    }
+   ],
+   "hook": true,
+   "ask": {
+    "missing": [
+     "steps"
+    ],
+    "state": "offered"
+   }
+  }
+ ]
+}

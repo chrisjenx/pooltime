@@ -326,11 +326,20 @@ pub struct Peek {
     /// then: a question from before that is answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<u64>,
+    /// What the owner last said to it there: typed, or as the answer to a dialog. Never a message
+    /// pooltime wrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_said: Option<OwnerWords>,
     /// When its messages were written that went straight into a dialog, with nothing between, which
     /// is open or had every question answered, and whose question reads as that dialog's own (Unix
     /// milliseconds).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked_in_dialog: Vec<u64>,
+    /// The folder the session was in when it asked what it asks (else for its last text): paths in
+    /// that are from there. It may be a worktree of the session's own folder, or a folder in that. From
+    /// `~/` in its own home. None from an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// Unix milliseconds of the assistant's last message asking the session for something.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked_at: Option<u64>,
@@ -340,6 +349,52 @@ pub struct Peek {
     pub suggested_reply: Option<String>,
     /// The transcript was read; `false` = older agent or no transcript, only `needs` is known.
     pub transcript: bool,
+    /// What it showed or made lately that its owner could open, oldest first, also from before
+    /// the owner's last message; only where that was asked for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<Shown>,
+}
+
+/// Something a session linked to, named or made.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shown {
+    /// What it was called.
+    pub label: String,
+    /// An `https://` address, or a path on the session's machine (from `/` or `~/`).
+    pub target: String,
+    /// When it was written or made (Unix milliseconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// `message` (in the session's text), `dialog` (in a question), `made` (written by a tool),
+    /// `sent` (to the owner), `used` (an issue or pull request of the session's own repository
+    /// that it worked with, `#12`) or `typed` (an issue's address, by the owner).
+    pub from: String,
+    /// Why it does not open: `gone`, `folder`, `big` or `refused`. None where it does, or where
+    /// nobody looked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wont: Option<String>,
+    /// Nobody looked, as its machine may ask someone there before it opens that folder.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
+    /// The line it stood in, without its links' addresses (cut).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub said: String,
+}
+
+/// Something the owner said to a session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnerWords {
+    /// The start of it (redacted).
+    pub text: String,
+    /// When (Unix milliseconds).
+    pub at: u64,
+    /// Each line of all of it that says something, as a short hash under the salt the server asked
+    /// with: whether it is a message that was sent there is told by these. Empty where nobody asked
+    /// for them, so a view never has any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
 }
 
 /// A message in which a session asks its owner something.
@@ -780,6 +835,15 @@ mod tests {
             said: vec!["hi".into()],
             said_at: Some(2),
             said_ats: vec![Some(2)],
+            shown: vec![Shown {
+                label: "the cart".into(),
+                target: "~/cart.png".into(),
+                at: Some(1),
+                from: "message".into(),
+                wont: Some("gone".into()),
+                unchecked: true,
+                said: "see the cart".into(),
+            }],
             asks: Some(AskingMessage {
                 text: "ok?".into(),
                 at: Some(1),
@@ -793,7 +857,13 @@ mod tests {
             images: vec!["/tmp/a.png".into()],
             last_user_at: Some(1),
             answered_at: None,
+            owner_said: Some(OwnerWords {
+                text: "go on".into(),
+                at: 1,
+                lines: vec!["0a1b2c3d4e5f6071".into()],
+            }),
             asked_in_dialog: Vec::new(),
+            folder: Some("~/shop".into()),
             asked_at: None,
             attached: true,
             suggested_reply: Some("yes".into()),

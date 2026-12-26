@@ -8,7 +8,7 @@ use crate::fleet::view::app::Started;
 const PLACEHOLDER: &str = "❯ / to start new work in acme/shop-app";
 
 /// `a` with machines that have acme/shop-app and acme/till and take profiles.
-fn fleet(mut a: App) -> App {
+pub fn fleet(mut a: App) -> App {
     let mut snap = a.snap.clone();
     snap.server_capabilities
         .push(server_capability::PROFILES.into());
@@ -368,7 +368,8 @@ fn only_the_field_that_has_the_keys_looks_like_it() {
         let (x, y) = find(&buf, "Decisions");
         let cursor = buf[(x - 1, y + 1)].fg;
         let page = [fg_at(&buf, "▸ 1 of 3").0, fg_at(&buf, "1  The red").0];
-        let (_, bottom) = find_below(&buf, "acme/shop-app", y + 1);
+        // The line is over its rule and the footer.
+        let bottom = 37;
         assert!([page[0], page[1]].contains(&cursor));
         (page, buf[(0, bottom)].fg)
     };

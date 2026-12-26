@@ -5,17 +5,19 @@
 //! The transcript is Claude Code's internal JSONL; like `state.json` it is read defensively and
 //! a shape this code doesn't know yields an empty peek, not an error.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use pooltime_plugin::{
-    AskingMessage, OpenQuestion, Peek, Question, QuestionOption, ToolCall, ToolStatus,
+    AskingMessage, OpenQuestion, OwnerWords, Peek, Question, QuestionOption, ToolCall, ToolStatus,
 };
 use serde_json::Value;
 
 use super::ClaudeCli;
+use crate::fleet::ask::{is_ask, is_pooltimes};
+use crate::fleet::looks::from_home;
 use crate::fleet::server::assistant::stall::{asks_apart, owner_questions, prompts, reads_as};
 
 /// How much of the transcript's end is read.
@@ -24,7 +26,9 @@ pub const DEFAULT_TOOLS: usize = 12;
 pub const MAX_TOOLS: usize = 50;
 /// Messages kept in `said` (the newest).
 pub(crate) const MAX_SAID: usize = 20;
-const MAX_TEXT: usize = 20_000;
+pub(crate) const MAX_TEXT: usize = 20_000;
+/// The most kept of what the owner said, in bytes.
+const MAX_OWNER: usize = 400;
 /// The most of an option's preview that is kept.
 const MAX_PREVIEW: usize = 2_000;
 const MAX_IMAGES: usize = 8;
@@ -32,6 +36,20 @@ const MAX_IMAGES: usize = 8;
 impl ClaudeCli {
     /// Peek at the session `session_id` on this machine, with up to `tools` recent tool calls.
     pub async fn peek(&self, session_id: &str, tools: usize) -> Result<Peek> {
+        self.peek_with(session_id, tools, false, None).await
+    }
+
+    /// [`Self::peek`], with what the session showed lately ([`super::shown`]; nobody looked yet
+    /// whether it opens) when `shown`.
+    /// `salt`: also the lines of what the owner said last, hashed with it.
+    pub async fn peek_with(
+        &self,
+        session_id: &str,
+        tools: usize,
+        shown: bool,
+        salt: Option<&str>,
+    ) -> Result<Peek> {
+        let salt = salt.map(str::to_owned);
         let dir = self.resolved_config_dir();
         let sid = session_id.to_owned();
         let found = tokio::task::spawn_blocking(move || job_for_session(&dir, &sid)).await?;
@@ -55,6 +73,19 @@ impl ClaudeCli {
                     let mut p = parse_live(&text, tools, |uuid| {
                         live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
                     });
+                    // Unsalted they stay here.
+                    if let Some(said) = &mut p.owner_said {
+                        said.lines = match &salt {
+                            Some(salt) => crate::fleet::grounds::salted(&said.lines, salt),
+                            None => Vec::new(),
+                        };
+                    }
+                    if shown {
+                        p.shown = super::shown::read(path, |uuid| {
+                            live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
+                        })
+                        .unwrap_or_default();
+                    }
                     p.transcript = true;
                     p
                 }
@@ -516,8 +547,19 @@ impl Dialog {
     }
 }
 
+/// What a dialog was answered with, by the result in the transcript's `row`.
+fn answer_words(row: &Value) -> Vec<&str> {
+    let given = row.pointer("/toolUseResult/answers");
+    let given = given.and_then(Value::as_object).into_iter().flatten();
+    let each = given.flat_map(|(_, v)| match v {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        v => v.as_str().into_iter().collect::<Vec<_>>(),
+    });
+    each.collect()
+}
+
 /// When a row was written (Unix ms).
-fn written_at(row: &Value) -> Option<u64> {
+pub(super) fn written_at(row: &Value) -> Option<u64> {
     super::state::parse_iso_ms(row.get("timestamp")?.as_str()?)
 }
 
@@ -543,10 +585,21 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut said: Vec<String> = Vec::new();
     let mut said_ats: Vec<Option<u64>> = Vec::new();
     let mut asks: Option<AskingMessage> = None;
+    // The folder it was in for that, for each open dialog and for its last text.
+    let mut asks_in: Option<String> = None;
+    let mut dialogs_in: HashMap<String, Option<String>> = HashMap::new();
+    let mut last_in: Option<String> = None;
     let mut last_text: Option<String> = None;
     let mut last_user_at: Option<u64> = None;
     let mut asked_at: Option<u64> = None;
     let mut answered_at: Option<u64> = None;
+    let mut owner_said: Option<OwnerWords> = None;
+    let owner = |text: &str, row: &Value| {
+        let at = written_at(row).filter(|_| !is_pooltimes(text) && !text.trim().is_empty())?;
+        let lines = crate::fleet::grounds::line_keys(text);
+        let text = cut(&redact(text.trim()), MAX_OWNER);
+        Some(OwnerWords { text, at, lines })
+    };
     // How many of `said` came before that answer.
     let mut settled = 0;
     // The message just written, with nothing after it yet, and those that led into a dialog
@@ -570,7 +623,8 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
             && row.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
         {
             // The assistant asking for something is not the owner typing.
-            let last = if crate::fleet::ask::is_ask(first_text(&row)) {
+            owner_said = owner(first_text(&row), &row).or(owner_said);
+            let last = if is_ask(first_text(&row)) {
                 &mut asked_at
             } else {
                 &mut last_user_at
@@ -591,6 +645,11 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
             continue;
         };
         let assistant = kind == Some("assistant");
+        let folder = || {
+            let cwd = row.get("cwd").and_then(Value::as_str)?;
+            let cwd = cwd.trim_end_matches('/');
+            (!cwd.is_empty()).then(|| from_home(cwd, cwd))
+        };
         for c in content {
             match c.get("type").and_then(Value::as_str) {
                 Some("text") if assistant => {
@@ -598,12 +657,14 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     if !t.is_empty() {
                         let t = cut(&redact(t), MAX_TEXT);
                         last_text = Some(t.clone());
+                        last_in = folder();
                         let at = written_at(&row);
                         if !owner_questions(std::slice::from_ref(&t)).is_empty() {
                             asks = Some(AskingMessage {
                                 text: t.clone(),
                                 at,
                             });
+                            asks_in = folder();
                         }
                         lead = at.map(|at| (at, t.clone()));
                         said.push(t);
@@ -617,6 +678,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     let lead = lead.take();
                     if name == "AskUserQuestion" {
                         let at = written_at(&row);
+                        dialogs_in.insert(id.clone(), folder());
                         pending.push(Dialog::opened(id.clone(), input, at, lead));
                     }
                     let (name, summary) = summarize(name, input);
@@ -634,7 +696,15 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     answered.insert(id.to_owned());
                     let failed = c.get("is_error").and_then(Value::as_bool) == Some(true);
                     if let Some(d) = pending.iter().find(|d| d.id == id) {
-                        let given = d.answered(&row, c);
+                        let mut given = d.answered(&row, c);
+                        let words = answer_words(&row);
+                        if words.iter().any(|w| is_ask(w)) {
+                            // The assistant asking for something, through the dialog: no answer.
+                            asked_at = asked_at.max(written_at(&row));
+                            given.clear();
+                        } else if !given.is_empty() {
+                            owner_said = owner(&words.join(", "), &row).or(owner_said);
+                        }
                         // Unless the text still asks something that was not answered there.
                         if !given.is_empty() && !asks_apart(&said[settled..], asks.as_ref(), &given)
                         {
@@ -663,6 +733,11 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         .rev()
         .find(|d| !answered.contains(&d.id));
     asked_in_dialog.extend(question.as_ref().and_then(|d| d.lead));
+    let folder = match (&question, &asks) {
+        (Some(d), _) => dialogs_in.remove(&d.id).flatten(),
+        (None, Some(_)) => asks_in,
+        (None, None) => last_in,
+    };
     let question = question.map(|d| OpenQuestion {
         tool_use_id: d.id,
         questions: d.questions,
@@ -690,7 +765,9 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         last_user_at,
         asked_at,
         answered_at,
+        owner_said,
         asked_in_dialog,
+        folder,
         ..Peek::default()
     }
 }
@@ -952,6 +1029,34 @@ mod tests {
         line(row)
     }
 
+    /// The folder is that of what it asks, not where it went since.
+    #[test]
+    fn a_peek_says_which_folder_its_paths_are_from() {
+        let tree = "/Users/me/git/shop/.claude/worktrees/x";
+        let row = |cwd: &str, content: Value| {
+            let row = json!({"type": "assistant", "cwd": cwd, "message": {"content": content}});
+            row.to_string()
+        };
+        let says = |t: &str| json!([{"type": "text", "text": t}]);
+        let ask = json!([{"type": "tool_use", "id": "q1", "name": "AskUserQuestion",
+            "input": {"questions": [{"question": "Which one?", "options": []}]}}]);
+        let mut rows = vec![row("/Users/me/git/shop", says("Started."))];
+        let folder = |rows: &[String]| parse(&rows.join("\n"), 5).folder;
+        assert_eq!(folder(&rows).as_deref(), Some("~/git/shop"));
+        rows.push(row(
+            tree,
+            says("Which layout should I use in docs/launch.md?"),
+        ));
+        rows.push(row("/srv/other/", says("Looked there.")));
+        let there = Some("~/git/shop/.claude/worktrees/x");
+        assert_eq!(folder(&rows).as_deref(), there);
+        rows.push(row("/srv/web/", ask));
+        assert_eq!(folder(&rows).as_deref(), Some("/srv/web"));
+        // An older Claude Code doesn't say.
+        let none = json!({"type": "assistant", "message": {"content": says("Hi")}});
+        assert_eq!(folder(&[none.to_string()]), None);
+    }
+
     #[test]
     fn only_an_answer_the_owner_gave_answers_a_dialog() {
         let picked = json!({"Ship it?": "No"});
@@ -1164,5 +1269,62 @@ mod tests {
         assert_eq!(p.suggested_reply.as_deref(), Some("Yes"));
         assert!(p.question.is_some());
         assert!(!p.attached);
+    }
+
+    /// The owner's lines leave the machine only hashed with the salt that was sent for them.
+    #[tokio::test]
+    async fn the_owners_lines_stay_here_without_a_salt() {
+        let d = tempfile::tempdir().unwrap();
+        let transcript = d.path().join("t.jsonl");
+        std::fs::write(&transcript, human("Use region B", "2026-12-01T10:00:00Z")).unwrap();
+        let job = d.path().join("jobs/ab12");
+        std::fs::create_dir_all(&job).unwrap();
+        let state = json!({"sessionId": "s-1", "linkScanPath": transcript});
+        std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+        let mut cli = ClaudeCli::new(vec!["false".into()]);
+        cli.config_dir = Some(d.path().to_path_buf());
+        let plain = crate::fleet::grounds::line_keys("Use region B");
+        for salt in [None, Some("x")] {
+            let p = cli.peek_with("s-1", 12, false, salt).await.unwrap();
+            let said = p.owner_said.unwrap();
+            assert_eq!(said.text, "Use region B");
+            let want = salt.map(|s| crate::fleet::grounds::salted(&plain, s));
+            assert_eq!(said.lines, want.unwrap_or_default());
+        }
+    }
+
+    /// What the owner said last, typed or in a dialog; what pooltime wrote is none of it, and its
+    /// own asking through a dialog answers nothing.
+    #[test]
+    fn the_owners_last_words_are_theirs() {
+        let ask = json!({"type": "assistant", "timestamp": "2026-12-01T10:01:00Z", "message": {
+            "content": [{"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": {
+                "questions": [{"question": "Ship it?", "options": [{"label": "Yes"}]}]}}]}})
+        .to_string();
+        let ends = |said: &str| {
+            json!({"type": "user", "timestamp": "2026-12-01T10:02:00Z",
+                "toolUseResult": {"answers": {"Ship it?": said}},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "q1",
+                    "content": "The user answered: x"}]}})
+            .to_string()
+        };
+        let typed = |t: &str| human(t, "2026-12-01T10:00:00Z");
+        let of = |rows: &[String]| parse(&rows.join("\n"), 12);
+        let p = of(&[typed("go")]);
+        assert_eq!(p.owner_said.unwrap().text, "go");
+        let p = of(&[typed("go"), ask.clone(), ends("Yes, token=FAKE123")]);
+        let said = p.owner_said.unwrap();
+        assert_eq!(said.text, "Yes, token=•••");
+        assert_eq!(Some(said.at), p.answered_at);
+        let asks = crate::fleet::ask::message(&[crate::fleet::ask::Missing::Steps]).unwrap();
+        let p = of(&[typed("go"), ask, ends(&asks)]);
+        assert_eq!(p.owner_said.unwrap().text, "go");
+        assert_eq!((p.answered_at, p.question), (None, None));
+        assert!(p.asked_at.is_some());
+        let p = of(&[
+            typed("go"),
+            typed("[pooltime] This session moved from a to b."),
+        ]);
+        assert_eq!(p.owner_said.unwrap().text, "go");
     }
 }

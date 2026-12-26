@@ -65,6 +65,33 @@ fn to(a: &mut App, id: i64) {
     panic!("{id} is not on the page");
 }
 
+/// Why there is no suggestion names an act only where it is asked, or an answer does it.
+#[test]
+fn no_suggestion_is_for_an_act_that_is_asked_about() {
+    const WAY: &str =
+        "The spring sale needs three small changes, and only one can go first. All three are \
+                       drafts: none of them is wired in, tested or deployed yet, and each of them \
+                       stands by itself, so any order works.";
+    for basis in ["guess", "habit"] {
+        for (ask, says) in [
+            ("Which change goes first?", false),
+            ("Which one do I deploy first?", true),
+        ] {
+            let mut v = told(
+                1,
+                "Order",
+                &format!("{WAY} {ask}"),
+                ["The banner", "The guide"],
+            );
+            v["brief"]["recommend_basis"] = json!(basis);
+            v["brief"]["recommend_why"] = json!("Everybody sees it.");
+            let s = screen(&paged(home(vec![v])), 120, 40);
+            assert!(!s.contains("I'd say") && !s.contains("I'd guess"), "{s}");
+            assert_eq!(s.contains("can't be undone"), says, "{basis} {ask}: {s}");
+        }
+    }
+}
+
 /// The answer of every kind of decision is held by a tick and `enter`: nothing is asked.
 #[test]
 fn a_tick_and_enter_hold_an_answer_of_every_kind() {
@@ -84,7 +111,12 @@ fn a_tick_and_enter_hold_an_answer_of_every_kind() {
         (plain(1), KeyCode::Tab, "West", ""),
         (plain(1), KeyCode::Char('2'), "East", ""),
         (merge(1), KeyCode::Char('1'), "Merge it", "merges #12"),
-        (merge(1), KeyCode::Char('2'), "Not yet", "mentions a merge"),
+        (
+            merge(1),
+            KeyCode::Char('2'),
+            "Not yet",
+            "its question mentions a merge",
+        ),
         (
             delete(1, "Old backups"),
             KeyCode::Char('1'),
@@ -102,9 +134,14 @@ fn a_tick_and_enter_hold_an_answer_of_every_kind() {
             post.clone(),
             KeyCode::Char('1'),
             "Yes",
-            "mentions a message",
+            "its question mentions a message",
         ),
-        (post, KeyCode::Char('2'), "No", "mentions a message"),
+        (
+            post,
+            KeyCode::Char('2'),
+            "No",
+            "its question mentions a message",
+        ),
         (guess, KeyCode::Tab, "The red kettle", ""),
         (
             yours,
@@ -183,7 +220,7 @@ fn no_screen_says_a_question_comes_first() {
 fn the_line_is_under_the_answers_in_its_colour() {
     for (v, key, says, color) in [
         (merge(1), '1', "merges #12", AMBER),
-        (merge(1), '2', "mentions a merge", GREY),
+        (merge(1), '2', "its question mentions a merge", GREY),
         (delete(1, "Old backups"), '1', "can't be undone", AMBER),
     ] {
         let mut a = paged(home(vec![v]));

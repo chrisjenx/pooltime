@@ -1372,6 +1372,8 @@ async fn session_action(
             Command::Peek {
                 session_id: session_id.clone(),
                 tools: req.tools.map(|t| t.min(50)),
+                shown: false,
+                salt: None,
             }
         }
         "model" => {

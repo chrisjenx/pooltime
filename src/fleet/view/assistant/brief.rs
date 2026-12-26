@@ -7,12 +7,14 @@ use pooltime_plugin::{Peek, ToolStatus};
 
 use super::asks::{asks, Asks, Unit};
 use super::first::{Owed, Stage};
+use super::once::once;
 use super::{
     asked, has_question, is_draft, one_line, plain_reason, plural, sent_and_open, sentence,
     stall_label, strip_question, AItem, Habit, Open, NOT_KEPT, SENT_KINDS,
 };
 use crate::config::Level;
-use crate::fleet::guess::{self, act, cant_undo};
+use crate::fleet::asking::asking;
+use crate::fleet::guess::{self, act};
 use crate::fleet::proto::{why_kept, BriefFact, BriefPart, FactState, ItemBrief};
 
 /// The ready-made reply for work left running after the session seemed finished.
@@ -278,7 +280,7 @@ pub(super) fn is_its_question(i: &AItem, peek: Option<&Peek>, open: &str) -> boo
 }
 
 /// `whole`: what the decision as a whole names is about `units`. `alone`: it asks one thing.
-fn asks_of(
+pub(super) fn asks_of(
     i: &AItem,
     peek: Option<&Peek>,
     units: &[Unit],
@@ -400,6 +402,39 @@ fn all_asked<'a>(i: &'a AItem, asked: Option<&'a str>) -> Vec<&'a str> {
         .collect()
 }
 
+/// All that `a` says, to know it again.
+fn parts_in<'a>(a: &'a guess::Asked, signs: bool) -> Vec<&'a str> {
+    let flags = [a.direction, a.for_good, signs].map(|f| if f { "1" } else { "0" });
+    // The two lists are not one.
+    let all = flags
+        .into_iter()
+        .chain([a.reply])
+        .chain(a.asked.iter().copied());
+    all.chain(["\n"]).chain(a.around.iter().copied()).collect()
+}
+
+/// [`guess::barred`].
+fn barred(a: &guess::Asked) -> Option<String> {
+    once("barred", &parts_in(a, false), || guess::barred(a))
+}
+
+/// [`guess::needs_a_rule`].
+fn needs_a_rule(a: &guess::Asked, signs: bool) -> bool {
+    let of = parts_in(a, signs);
+    once("needs a rule", &of, || guess::needs_a_rule(a, signs))
+}
+
+/// [`guess::plain`].
+fn plain(text: &str) -> String {
+    once("plain", &[text], || guess::plain(text))
+}
+
+/// [`guess::cant_undo`].
+fn cant_undo(asked: Option<&str>, reply: &str) -> Option<&'static str> {
+    let of = [asked.map_or("", |_| "1"), asked.unwrap_or(""), reply];
+    once("can't undo", &of, || guess::cant_undo(asked, reply))
+}
+
 /// Why no guess may stand on item `i`, whatever a server said ("belt and braces"): what the
 /// server drops ([`ItemBrief::tidy`]), for one that doesn't.
 fn no_guess(i: &AItem, jb: &ItemBrief, reply: &str) -> Option<String> {
@@ -409,13 +444,38 @@ fn no_guess(i: &AItem, jb: &ItemBrief, reply: &str) -> Option<String> {
     if let Some(look) = &jb.look_first {
         return Some(format!("look at {look} first."));
     }
-    guess::barred(&guess::Asked {
+    barred(&guess::Asked {
         asked: &all_asked(i, None),
         reply,
         around: &around(i, jb),
         direction: about_direction(i),
         for_good: jb.irreversible,
     })
+    .map(|_| why_barred(i, jb, reply).unwrap_or_else(|| judges_why(jb)))
+}
+
+/// Why, by what is asked and the answers alone: an act that is only told on the way to the question is
+/// no reason.
+fn why_barred(i: &AItem, jb: &ItemBrief, reply: &str) -> Option<String> {
+    let asks: Vec<String> = (all_asked(i, None).into_iter())
+        .map(|t| once("asking", &[t], || asking(t)).ask)
+        .collect();
+    let asks: Vec<&str> = asks.iter().map(String::as_str).collect();
+    let answers: Vec<&str> = i.suggested_answers.iter().map(String::as_str).collect();
+    barred(&guess::Asked {
+        asked: &asks,
+        reply,
+        around: &answers,
+        direction: about_direction(i),
+        for_good: jb.irreversible,
+    })
+}
+
+/// What the judge says of its answer, for where nothing else says why there is none.
+fn judges_why(jb: &ItemBrief) -> String {
+    let why = jb.recommend_why.as_deref().map(one_line);
+    why.filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "this one is yours.".into())
 }
 
 /// Whether what `basis` rests on is only like this: a habit, or a past answer nobody cited.
@@ -443,8 +503,11 @@ fn no_ground(i: &AItem, jb: &ItemBrief, reply: &str) -> Option<String> {
         direction: about_direction(i),
         for_good: jb.irreversible,
     };
-    guess::needs_a_rule(&of, false)
-        .then(|| guess::barred(&of).unwrap_or_else(|| "this can't be undone.".into()))
+    needs_a_rule(&of, false).then(|| {
+        let for_good = || jb.irreversible.then(|| "this can't be undone.".into());
+        let why = why_barred(i, jb, reply).or_else(for_good);
+        why.unwrap_or_else(|| judges_why(jb))
+    })
 }
 
 /// What is said around a question, for a bare yes to it: as much as the server reads.
@@ -505,10 +568,10 @@ fn parts_of(i: &AItem, jb: &ItemBrief) -> Vec<BriefPart> {
                     for_good: jb.irreversible,
                 };
                 let no = if habit {
-                    guess::needs_a_rule(&asked, p.sign_off == Some(true))
+                    needs_a_rule(&asked, p.sign_off == Some(true))
                 } else {
                     always
-                        || guess::barred(&asked).is_some()
+                        || barred(&asked).is_some()
                         || !p.guessable(jb.look_first.is_some(), reply)
                 };
                 if no {
@@ -643,8 +706,11 @@ fn like_phrase(i: &AItem) -> String {
 /// One line of the judge's text, as the view shows it: no control characters, at most `max`
 /// characters (the server cuts too; the view doesn't count on it).
 fn clean(s: Option<&str>, max: usize) -> Option<String> {
-    let s: String = one_line(s?).chars().filter(|c| !c.is_control()).collect();
-    let s = guess::plain(&s);
+    let s = s?;
+    let s = once("clean", &[s], || {
+        let s: String = one_line(s).chars().filter(|c| !c.is_control()).collect();
+        guess::plain(&s)
+    });
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -960,7 +1026,7 @@ pub(super) fn question_text(i: &AItem, peek: Option<&Peek>) -> Option<String> {
     let qs = asked(peek);
     if let [q] = qs {
         if !q.question.trim().is_empty() {
-            return Some(guess::plain(&one_line(&q.question)));
+            return Some(plain(&one_line(&q.question)));
         }
     }
     let labels: Vec<&str> = match qs {
@@ -971,7 +1037,7 @@ pub(super) fn question_text(i: &AItem, peek: Option<&Peek>) -> Option<String> {
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty())
-        .map(|q| guess::plain(&strip_question(q, &labels)))
+        .map(|q| plain(&strip_question(q, &labels)))
 }
 
 /// The rule of thumb, by the kind of stall and what is open (design table 3.2), with no lean
@@ -1148,7 +1214,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
     if let Some(p) = ready.iter().find(|p| p.checks_failed > 0) {
         return rule(
             format!(
-                "Nothing was asked. #{} has {}.",
+                "I found no question. #{} has {}.",
                 p.number,
                 plural(p.checks_failed, "failed check", "failed checks")
             ),
@@ -1175,7 +1241,10 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
     }
     if let Some(p) = ready.iter().find(|p| p.checks_pending > 0) {
         return rule(
-            format!("Nothing was asked. #{} has checks still running.", p.number),
+            format!(
+                "I found no question. #{} has checks still running.",
+                p.number
+            ),
             false,
             Rec::Leave("Leave it until they end."),
             None,
@@ -1185,7 +1254,10 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
         [] => {}
         [p] => {
             return rule(
-                format!("Nothing was asked. #{} is ready and not merged.", p.number),
+                format!(
+                    "I found no question. #{} is ready and not merged.",
+                    p.number
+                ),
                 false,
                 // A merge is never a rule of thumb: only the owner's habit or the judge.
                 Rec::NoLean("No suggestion: merging is yours to decide.".into()),
@@ -1194,7 +1266,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
         }
         _ => {
             return rule(
-                "Nothing was asked. Its pull requests are ready and not merged.",
+                "I found no question. Its pull requests are ready and not merged.",
                 false,
                 Rec::NoLean("No suggestion: merging is yours to decide.".into()),
                 None,
@@ -1203,7 +1275,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
     }
     if let Some(r) = &o.running {
         return rule(
-            "Nothing. It asked no question.",
+            "Nothing. I found no question.",
             false,
             Rec::Say(STOP_LEFT_RUNNING.into()),
             Some(format!("it reads as finished, so {}.", left_over(r))),
@@ -1434,7 +1506,7 @@ fn paragraphs(text: &str) -> Vec<String> {
             continue;
         }
         let t = t.trim_start_matches('#').trim().replace("**", "");
-        let t = &t[super::list_mark(&t)..];
+        let t = &t[crate::fleet::asking::list_mark(&t)..];
         if !cur.is_empty() {
             cur.push(' ');
         }

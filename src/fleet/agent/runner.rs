@@ -1385,6 +1385,133 @@ async fn file_scope(
     }
 }
 
+/// Opens files as a view reading a session may, on a thread that may block.
+struct Reader {
+    scope: FileScope,
+    with_session: bool,
+    repos: Vec<PathBuf>,
+    shared: Vec<PathBuf>,
+    machine: String,
+    /// Nobody asked ([`super::files::Lookup::quiet`]).
+    quiet: bool,
+}
+
+type ReadLocated<'a> =
+    &'a dyn Fn(&str, Option<super::files::Span>) -> Result<super::files::Located, String>;
+
+impl Reader {
+    fn new(cfg: &AgentConfig, scope: FileScope, with_session: bool) -> Reader {
+        Reader {
+            scope,
+            with_session,
+            repos: super::files::repo_roots(cfg),
+            shared: super::files::share_hidden(cfg),
+            machine: cfg.machine.clone(),
+            quiet: false,
+        }
+    }
+
+    fn with<T>(self, f: impl FnOnce(ReadLocated) -> T) -> T {
+        let FileScope {
+            mut roots,
+            folders,
+            session_folders,
+            protected,
+            transcript,
+        } = self.scope;
+        let home = crate::config::home_dir();
+        roots.extend(super::files::session_roots(
+            folders.iter().map(String::as_str),
+            home.as_deref(),
+            &self.repos,
+            &self.shared,
+            &protected,
+            super::files::git_toplevel,
+        ));
+        let refs = self.with_session.then(|| match &transcript {
+            Some(t) => {
+                crate::fleet::claude::refs::SessionRefs::of(t, &session_folders, home.as_deref())
+            }
+            None => crate::fleet::claude::refs::SessionRefs::none(),
+        });
+        let session = refs.as_ref().map(|refs| super::files::SessionFiles {
+            refs,
+            protected: &protected,
+            shared: &self.shared,
+            machine: &self.machine,
+        });
+        // A path in the session's folder that isn't there may be one the session wrote
+        // elsewhere (see `files::read_located`).
+        let lookup = super::files::Lookup {
+            folders: &session_folders,
+            transcript: transcript.as_deref(),
+            quiet: self.quiet,
+        };
+        f(&|path, span| {
+            super::files::read_located(
+                &roots,
+                path,
+                session.as_ref(),
+                self.with_session.then_some(&lookup),
+                span,
+            )
+        })
+    }
+}
+
+/// How long a peek waits to know whether what the session showed opens.
+const SHOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// `shown` with why each doesn't open, by the rules a view opens it with; as it is when that
+/// takes too long.
+async fn checked(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    p: &super::profiles::ProfileCli,
+    session_id: &str,
+    shown: Vec<pooltime_plugin::Shown>,
+) -> Vec<pooltime_plugin::Shown> {
+    let scope = file_scope(cfg, profiles, p, Some(session_id)).await;
+    opens(cfg, scope, shown, SHOWN_WAIT).await
+}
+
+/// [`checked`] within `wait`, for what `scope` may open.
+async fn opens(
+    cfg: &AgentConfig,
+    mut scope: FileScope,
+    shown: Vec<pooltime_plugin::Shown>,
+    wait: Duration,
+) -> Vec<pooltime_plugin::Shown> {
+    // Nobody asked for this: no folder is gone into that may make this machine ask someone.
+    let home = crate::config::home_dir();
+    let free = |d: &String| !crate::fleet::claude::shown::guarded(Path::new(d), home.as_deref());
+    scope.folders.retain(free);
+    scope.session_folders.retain(free);
+    let free = |d: &PathBuf| !crate::fleet::claude::shown::guarded(d, home.as_deref());
+    scope.roots.retain(free);
+    let cwd = scope.session_folders.first().cloned().unwrap_or_default();
+    let mut reader = Reader::new(cfg, scope, true);
+    reader.repos.retain(free);
+    reader.quiet = true;
+    let mut found = shown.clone();
+    let done = read_bounded(wait, move || {
+        let home = crate::config::home_dir();
+        reader.with(|read| {
+            crate::fleet::claude::shown::check(&mut found, home.as_deref(), |path| {
+                let one = super::files::Span { offset: 0, len: 1 };
+                read(path, Some(one)).map(|_| ())
+            });
+        });
+        if !cwd.is_empty() {
+            let repo = crate::fleet::claude::prs::origin_cached(&cwd).unwrap_or_default();
+            crate::fleet::claude::shown::else_on_github(&mut found, Path::new(&cwd), &repo);
+        }
+        found
+    });
+    done.await
+        .unwrap_or_else(|| crate::fleet::claude::shown::not_looked_at(shown))
+}
+
 /// One watcher per profile's `jobs/` folder, each waking `wake`; started for the profiles that
 /// have none yet (their folder may appear later).
 fn start_watches(
@@ -4121,17 +4248,8 @@ async fn handle(
         } => {
             // The session the view reads: its folders (for relative references) and transcript.
             let session_id = session_id.as_deref().filter(|s| !s.is_empty());
-            let FileScope {
-                mut roots,
-                folders,
-                session_folders,
-                protected,
-                transcript,
-            } = file_scope(cfg, profiles, routed.unwrap_or(default), session_id).await;
-            let with_session = session_id.is_some();
-            let repos = super::files::repo_roots(cfg);
-            let shared = super::files::share_hidden(cfg);
-            let machine = cfg.machine.clone();
+            let scope = file_scope(cfg, profiles, routed.unwrap_or(default), session_id).await;
+            let reader = Reader::new(cfg, scope, session_id.is_some());
             let asked = path.clone();
             let path = path.clone();
             // A part of the file (a video or picture a browser shows), when asked.
@@ -4140,42 +4258,7 @@ async fn handle(
                 len: len.unwrap_or(super::files::MAX_SPAN),
             });
             let found = read_bounded(FILE_READ_WAIT, move || {
-                let home = crate::config::home_dir();
-                roots.extend(super::files::session_roots(
-                    folders.iter().map(String::as_str),
-                    home.as_deref(),
-                    &repos,
-                    &shared,
-                    &protected,
-                    super::files::git_toplevel,
-                ));
-                let refs = with_session.then(|| match &transcript {
-                    Some(t) => crate::fleet::claude::refs::SessionRefs::of(
-                        t,
-                        &session_folders,
-                        home.as_deref(),
-                    ),
-                    None => crate::fleet::claude::refs::SessionRefs::none(),
-                });
-                let session = refs.as_ref().map(|refs| super::files::SessionFiles {
-                    refs,
-                    protected: &protected,
-                    shared: &shared,
-                    machine: &machine,
-                });
-                // A path in the session's folder that isn't there may be one the session
-                // wrote elsewhere (see `files::read_located`).
-                let lookup = super::files::Lookup {
-                    folders: &session_folders,
-                    transcript: transcript.as_deref(),
-                };
-                super::files::read_located(
-                    &roots,
-                    &path,
-                    session.as_ref(),
-                    with_session.then_some(&lookup),
-                    span,
-                )
+                reader.with(|read| read(&path, span))
             })
             .await
             .ok_or_else(|| {
@@ -4201,9 +4284,19 @@ async fn handle(
                 ..Default::default()
             })
         }
-        Command::Peek { session_id, tools } => {
+        Command::Peek {
+            session_id,
+            tools,
+            shown,
+            salt,
+        } => {
             let tools = tools.map_or(crate::fleet::claude::peek::DEFAULT_TOOLS, |t| t as usize);
-            let mut peek = cli.peek(session_id, tools).await?;
+            let peek = cli.peek_with(session_id, tools, *shown, salt.as_deref());
+            let mut peek = peek.await?;
+            if !peek.shown.is_empty() {
+                let p = routed.unwrap_or(default);
+                peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
+            }
             peek.machine = cfg.machine.clone();
             Ok(CommandResult {
                 ok: true,
@@ -4306,10 +4399,14 @@ async fn handle(
             timeout_secs,
             examples,
             earlier,
+            named,
+            marks,
         } => {
             let mut input = judge::gather(cli, session_id, *stall, *care, rules).await?;
             input.examples = examples.clone();
             input.earlier = earlier.clone();
+            input.marks = marks.clone();
+            input.gh = named.then(|| crate::fleet::claude::named::gh().to_owned());
             // The session's folder is read only when it is not the home folder or a folder
             // holding (or inside) a profile's or this agent's own.
             let guard = read_guard(cfg, profiles);
@@ -5237,6 +5334,81 @@ esac
         assert_eq!(calls.matches("stop").count(), 1, "{calls}");
     }
 
+    /// What a session showed is looked at with nobody asking: never where macOS may ask someone,
+    /// also not for a file it wrote elsewhere; and what there is no time for says so.
+    #[test]
+    fn what_was_shown_is_looked_at_quietly_and_not_for_long() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let wt = home.join("git/wt");
+        std::fs::create_dir_all(wt.join("shots")).unwrap();
+        std::fs::write(wt.join("shots/b.png"), "x").unwrap();
+        std::fs::create_dir_all(home.join("Desktop/out")).unwrap();
+        let page = home.join("Desktop/out/compare.html");
+        std::fs::write(&page, "x").unwrap();
+        let transcript = home.join("s.jsonl");
+        let wrote = serde_json::json!({"type": "user", "cwd": wt, "message": {"content": [
+            {"type": "tool_result", "content": format!("Wrote {}", page.display())}]}});
+        std::fs::write(&transcript, format!("{wrote}\n")).unwrap();
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .on_thread_start(move || crate::config::set_thread_home(Some(h.clone())))
+            .enable_all()
+            .build()
+            .unwrap();
+        let of = |path: &str| pooltime_plugin::Shown {
+            target: format!("{}/{path}", wt.display()),
+            from: "message".into(),
+            at: Some(1),
+            ..Default::default()
+        };
+        let shown = vec![of("compare.html"), of("shots/*.html"), of("shots/b.png")];
+        let folder = wt.to_string_lossy().into_owned();
+        let look = |wait: Duration| {
+            let scope = FileScope {
+                roots: vec![wt.clone()],
+                folders: vec![],
+                session_folders: vec![folder.clone()],
+                protected: vec![],
+                transcript: Some(transcript.clone()),
+            };
+            let (shown, fleet) = (shown.clone(), home.join("fleet"));
+            let task = rt.spawn(async move {
+                let made = AgentConfig::new(
+                    "http://127.0.0.1:9".into(),
+                    "t".into(),
+                    "m".into(),
+                    fleet.join("cert.pem"),
+                );
+                opens(&made, scope, shown, wait).await
+            });
+            let got = rt.block_on(task).unwrap();
+            let said = got.iter().map(|s| {
+                let name = s.target.rsplit('/').next().unwrap().to_owned();
+                (name, s.unchecked, s.wont.is_some())
+            });
+            said.collect::<Vec<_>>()
+        };
+        let one = |name: &str, unchecked: bool| (name.to_owned(), unchecked, false);
+        let all = look(Duration::from_secs(60));
+        assert_eq!(
+            all,
+            [
+                one("compare.html", true),
+                one("b.png", false),
+                one("b.png", false)
+            ]
+        );
+        // Without time to look, no name that stands for a folder is left.
+        let (done, busy) = std::sync::mpsc::channel::<()>();
+        rt.spawn_blocking(move || busy.recv());
+        let none = look(Duration::from_millis(20));
+        drop(done);
+        assert_eq!(none, [one("compare.html", true), one("b.png", true)]);
+    }
+
     mod profiles {
         use super::super::*;
         use crate::fleet::agent::profiles::fake::FakeProfiles;
@@ -5430,6 +5602,8 @@ esac
                 timeout_secs: None,
                 examples: Vec::new(),
                 earlier: None,
+                named: false,
+                marks: Vec::new(),
             }
         }
 
@@ -5464,6 +5638,38 @@ esac
             let other = t.f.dir(0).to_string_lossy().into_owned();
             assert!(b[0].args.contains(&format!("--add-dir {own}/projects")));
             assert!(!b[0].args.contains(&other), "A's memory is never named");
+        }
+
+        /// What the server says was marked reaches the judge's run, which keeps it.
+        #[tokio::test]
+        async fn what_was_marked_is_passed_on_to_the_judge() {
+            let t = two();
+            let slug = crate::fleet::agent::share::project_dir_name(&t.repo);
+            let dir = t.f.dir(1).join("projects").join(slug);
+            std::fs::create_dir_all(&dir).unwrap();
+            let says = serde_json::json!({"type": "assistant", "uuid": "u-1", "sessionId": SB,
+                "timestamp": "2026-12-01T10:00:00Z", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "Is it set? Press Save after."}]}});
+            std::fs::write(dir.join(format!("{SB}.jsonl")), format!("{says}\n")).unwrap();
+            let run = async |todo: serde_json::Value, was: Vec<crate::fleet::proto::TodoRead>| {
+                let mut out: serde_json::Value = serde_json::from_str(VERDICT).unwrap();
+                out["structured_output"]["job"] = todo[0].is_object().into();
+                out["structured_output"]["todo"] = todo;
+                std::fs::write(t.f.dir(1).join("judge-out.json"), out.to_string()).unwrap();
+                let mut cmd = judge_cmd(SB);
+                if let Command::Judge { marks, .. } = &mut cmd {
+                    *marks = was;
+                }
+                let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+                r.judge.expect("a verdict").brief
+            };
+            let quote = serde_json::json!([{"quote": "Press Save after", "from": "message"}]);
+            let first = run(quote, Vec::new()).await;
+            assert_eq!(first.todo.len(), 1);
+            let none = serde_json::json!([]);
+            assert!(run(none.clone(), Vec::new()).await.todo.is_empty());
+            let marks = vec![first.todo_read.clone().unwrap()];
+            assert_eq!(run(none, marks).await.todo, first.todo);
         }
 
         #[tokio::test]
@@ -5785,6 +5991,8 @@ esac
                 Command::Peek {
                     session_id: sid(),
                     tools: None,
+                    shown: false,
+                    salt: None,
                 },
                 Command::Transcript {
                     session_id: sid(),
@@ -5952,6 +6160,68 @@ esac
             let b_page = handle(&t.cfg, &t.set, &cmd(SB)).await.unwrap();
             let text = page_text(&b_page);
             assert!(text.contains("from-profile-b") && !text.contains("stray-in-a"));
+        }
+
+        /// What it linked to is looked up on its machine, in the folders its files may be read from.
+        #[tokio::test]
+        async fn a_peek_says_what_the_session_showed_and_what_opens() {
+            // Outside the system temp folder, which is readable on its own.
+            let t = two_in(FakeProfiles::outside_tmp(&[".claude-a", ".claude-b"]));
+            let file = transcript(&t, 0, SA, "go");
+            let other = t.f.root().join("other");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("theirs.png"), "x").unwrap();
+            std::fs::write(t.repo.join("cart.png"), "x").unwrap();
+            std::fs::write(t.repo.join(".env"), "x").unwrap();
+            std::os::unix::fs::symlink(other.join("theirs.png"), t.repo.join("out.png")).unwrap();
+            let cwd = t.repo.to_string_lossy().into_owned();
+            let row = |at: &str, content: serde_json::Value| {
+                let m = serde_json::json!({"role": "assistant", "content": content});
+                let r = serde_json::json!({"type": "assistant", "timestamp": at, "cwd": cwd,
+                    "sessionId": SA, "uuid": at, "message": m});
+                format!("{r}\n")
+            };
+            let said = "- [The cart](cart.png)\n- [Old](gone.png)\n- [Out](out.png)\n- [Env](.env)";
+            let rows = [
+                std::fs::read_to_string(&file).unwrap(),
+                row(
+                    "2026-12-01T10:00:00Z",
+                    serde_json::json!([{"type": "text", "text": said}]),
+                ),
+                row(
+                    "2026-12-01T10:01:00Z",
+                    serde_json::json!([{"type": "tool_use", "id": "t", "name": "Bash",
+                        "input": {"command": "gh pr view 12"}}]),
+                ),
+            ];
+            std::fs::write(&file, rows.concat()).unwrap();
+            for shown in [true, false] {
+                let cmd = Command::Peek {
+                    session_id: SA.into(),
+                    tools: None,
+                    shown,
+                    salt: None,
+                };
+                let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+                let got = r.peek.unwrap().shown;
+                if !shown {
+                    assert_eq!(got, []);
+                    continue;
+                }
+                let name = |t: &str| t.rsplit('/').next().unwrap().to_owned();
+                let got: Vec<_> = got
+                    .iter()
+                    .map(|s| (name(&s.target), s.from.as_str(), s.wont.as_deref()))
+                    .collect();
+                let of = |n: &str, from, wont| (n.to_owned(), from, wont);
+                let want = [
+                    of("cart.png", "message", None),
+                    of("gone.png", "message", Some("gone")),
+                    of("out.png", "message", Some("refused")),
+                    of("#12", "used", None),
+                ];
+                assert_eq!(got, want);
+            }
         }
 
         #[tokio::test]

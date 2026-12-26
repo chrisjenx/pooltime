@@ -1057,7 +1057,7 @@ fn sending_anyway_says_what_gets_the_words() {
             "Cart",
             "Merge it",
             Some("answer: Shall I drop the old table?"),
-            "y answers \"Shall I drop the old table?\" with \"Merge it\" · mentions a drop one has",
+            "y answers \"Shall I drop the old table?\" with \"Merge it\" · its question mentions a drop one has",
         ),
         (
             merge,
@@ -1071,7 +1071,7 @@ fn sending_anyway_says_what_gets_the_words() {
             "Cart",
             "Yes",
             Some("approve Bash: rm -rf build"),
-            "y answers \"approve Bash: rm -rf build\" with \"Yes\" · mentions",
+            "y answers \"approve Bash: rm -rf build\" with \"Yes\" · its question mentions",
         ),
         // The same words may be another question's: what they are about is not in them.
         (
@@ -1441,8 +1441,7 @@ struct World {
 /// machines that each have their own queue and a move that leaves none behind. Every word the owner
 /// typed is in a draft, held, in a note, delivered or cleared by them; none is delivered twice; and
 /// the lines at the end have all that did not arrive.
-#[test]
-fn no_word_is_lost_or_goes_twice_in_any_order() {
+fn no_word_is_lost_or_goes_twice_in_any_order(seeds: std::ops::RangeInclusive<u64>) {
     fn next(s: &mut u64) -> usize {
         *s ^= *s << 13;
         *s ^= *s >> 7;
@@ -1455,10 +1454,9 @@ fn no_word_is_lost_or_goes_twice_in_any_order() {
             .map(str::to_owned)
             .collect()
     }
-    const SEEDS: u64 = 300;
     let sid = three(3)["session_id"].as_str().unwrap().to_owned();
     let (mut queues, mut taken, mut clears, mut starts, mut hides) = (0, 0, 0, 0, 0);
-    for seed in 1..SEEDS {
+    for seed in seeds {
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut world =
             [("one", sid.clone()), ("the-one", "s-the-one".to_owned())].map(|(name, id)| World {
@@ -1626,8 +1624,13 @@ fn no_word_is_lost_or_goes_twice_in_any_order() {
         }
     }
     let all = [queues, taken, clears, starts, hides];
-    assert!(all.iter().all(|n| *n > 2), "{all:?}");
+    assert!(all.iter().all(|n| *n > 0), "{all:?}");
 }
+
+in_parts!(no_word_is_lost_or_goes_twice_in_any_order:
+    from_1(1..=60), from_61(61..=120), from_121(121..=180), from_181(181..=240),
+    from_241(241..=299),
+);
 
 /// A decision whose answer is queued has its row again when its page is opened again.
 #[test]

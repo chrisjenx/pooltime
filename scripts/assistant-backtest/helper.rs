@@ -15,7 +15,8 @@ use pooltime::fleet::proto::{
     FleetSession, JudgeVerdict, PrInfo, SessionInfo, SessionState, StallKind,
 };
 use pooltime::fleet::server::assistant::rules::Rules;
-use pooltime::fleet::server::assistant::{act, grounds, run, stall};
+use pooltime::fleet::server::assistant::store::{AskedOf, AskedOption, AskedQuestion};
+use pooltime::fleet::server::assistant::{act, dialogs, grounds, run, stall};
 use serde_json::{json, Map, Value};
 
 fn text(r: &Value, key: &str) -> String {
@@ -71,7 +72,9 @@ fn look(r: &Value) -> Result<Value> {
         "state": s.info.state,
         "needs": s.info.needs,
         "said": p.said,
+        "asks_in": kind.and_then(|k| Some(stall::asking_message(Some(&s), &p, k)?.0)),
         "question": judge::question_text(&p),
+        "dialog": p.question.as_ref().map(|q| &q.questions),
         "own_question": kind.and_then(|k| run::own_question(&s, &p, k)),
     }))
 }
@@ -81,16 +84,11 @@ fn rules(dir: &str) -> Result<Rules> {
     Rules::load_or_seed(Path::new(dir), "backtest", true)
 }
 
-/// The arguments of the `claude -p` run that judges the case, with no past answers shown (the
-/// form a level that sends uses).
-fn judge_args(r: &Value) -> Result<Value> {
+/// What the judge is told of the case, with no past answers shown (the form a level that sends
+/// uses).
+fn input(r: &Value) -> Result<JudgeInput> {
     let transcript = PathBuf::from(text(r, "transcript"));
-    let dirs: Vec<PathBuf> = transcript
-        .parent()
-        .map(Path::to_path_buf)
-        .into_iter()
-        .collect();
-    let input = JudgeInput {
+    Ok(JudgeInput {
         name: text(r, "name"),
         project: text(r, "project"),
         state: text(r, "state"),
@@ -100,15 +98,57 @@ fn judge_args(r: &Value) -> Result<Value> {
         rules: rules(&text(r, "rules_dir"))?.for_judge(),
         said: serde_json::from_value(r["said"].clone())?,
         question: r["question"].as_str().map(str::to_owned),
+        dialog: serde_json::from_value(r["dialog"].clone()).unwrap_or_default(),
         transcript_path: Some(transcript),
         ..JudgeInput::default()
-    };
+    })
+}
+
+/// The arguments of the `claude -p` run that judges the case.
+fn judge_args(r: &Value) -> Result<Value> {
+    let input = input(r)?;
+    let transcript = input.transcript_path.as_deref().and_then(Path::parent);
+    let dirs: Vec<PathBuf> = transcript.map(Path::to_path_buf).into_iter().collect();
     let policy = AssistantCfg::default().policy(None, true);
     let model = r["model"].as_str().or(policy.model_for(Care::Normal));
     let schema = serde_json::to_string(&judge::verdict_schema())?;
     Ok(json!({
         "args": judge::judge_args(&schema, model, &dirs, &judge::judge_prompt(&input)),
     }))
+}
+
+/// The judge's raw answer `verdict` as its agent hands it on, and in `shown` the dialog the owner
+/// gets of it: held against the session's words, with the picks that may stand.
+fn read(r: &Value) -> Result<Value> {
+    let input = input(r)?;
+    let v = judge::settled(r["verdict"].clone(), &input)?;
+    let option = |o: &pooltime_plugin::QuestionOption| AskedOption {
+        label: o.label.clone(),
+        description: o.description.clone(),
+        ..AskedOption::default()
+    };
+    let question = |q: &pooltime_plugin::Question| AskedQuestion {
+        question: q.question.clone(),
+        header: q.header.clone(),
+        multi_select: q.multi_select,
+        options: q.options.iter().map(option).collect(),
+        more: 0,
+    };
+    let message = text(r, "asks_in");
+    let asked = AskedOf {
+        text: message.clone(),
+        dialog: input.dialog.iter().map(question).collect(),
+        ..AskedOf::default()
+    };
+    // As on the server, but for a rule: `decide` says whether that was found.
+    let shown = dialogs::made(&dialogs::Of {
+        stall: input.stall,
+        asked: Some(&asked),
+        message: &message,
+        judged: Some((&v, &v.brief)),
+        tidied: Some(&v.brief),
+    });
+    Ok(json!({"verdict": v, "shown": shown}))
 }
 
 /// The arguments of a run that compares: no tools and no folders, with the prompt and schema given.
@@ -157,6 +197,7 @@ fn answer(line: &str) -> Result<Value> {
     match r["op"].as_str() {
         Some("look") => look(&r),
         Some("judge_args") => judge_args(&r),
+        Some("read") => read(&r),
         Some("compare_args") => Ok(compare_args(&r)),
         Some("decide") => decide(&r),
         Some("redact") => Ok(json!({"text": peek::redact(&text(&r, "text"))})),

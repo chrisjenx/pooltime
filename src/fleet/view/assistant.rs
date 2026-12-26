@@ -11,30 +11,42 @@ use std::time::{Duration, Instant};
 mod asks;
 mod block;
 mod brief;
+mod dialog;
 mod first;
+mod gate;
 mod home;
+mod images;
+mod lenient;
 mod line;
+pub mod looks;
+pub(super) mod once;
 mod page;
 mod parts;
 mod reply;
 pub(super) mod rich;
 mod sends;
 mod standing;
+mod table;
+mod todo;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use pooltime_plugin::Peek;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
+use unicode_width::UnicodeWidthStr;
 
 use super::app::{Action, App};
 use super::input::Input;
 use super::model::{age, pad, still_working, truncate, ProfileFilter, ViewMode, STILL_WORKING};
 use super::ui::{safe_url, tone_color, AMBER, DARK_GREY, GREEN, GREY, LAVENDER, RED};
 use crate::config::{Care, Level};
+use crate::fleet::asking::list_mark;
 use crate::fleet::guess;
+use crate::fleet::looks::Look;
 use crate::fleet::proto::{server_capability, ActivityKind, FleetSession, PrInfo, Snapshot};
 use crate::fleet::server::assistant::stall::waiting_sentence;
+use crate::fleet::server::assistant::store::AskedOf;
 use crate::fleet::server::assistant::{own_folder, repo_project};
 use block::{Fit, Frame};
 use brief::{Brief, BriefIn, Rec};
@@ -42,6 +54,8 @@ use first::Ended;
 pub use first::{ask_failed, AskEnd};
 pub use home::Drawn;
 use home::Key;
+pub(in crate::fleet::view) use images::{after as images_after, tag_spans};
+pub use images::{unread_image, Images};
 use page::{Page, Section};
 use reply::Reply;
 use rich::{CardLines, Linker};
@@ -69,9 +83,24 @@ const OWN_MOVE_FOR: Duration = Duration::from_millis(600);
 /// A key ignored on the page is ignored this much longer: more than the time between a held
 /// key's repeats (30 to 90 ms), less than between two presses.
 const REPEAT_GAP: Duration = Duration::from_millis(150);
+
+/// Letters for a field that is gone are ignored until none came for this long: more than between two of a
+/// slow hand.
+const TYPING_GAP: Duration = Duration::from_millis(700);
+
+/// What a letter is where it is no command, and at which item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Letters {
+    Text(i64),
+    /// To the y/n.
+    Answer(i64),
+}
+
 /// How long the cursor rests on a decision of the page before its session is read: walking down
 /// the list doesn't ask every machine.
 const REST: Duration = Duration::from_millis(250);
+/// How often the message of one question is fetched before nothing waits for it any more.
+const TRIES: u8 = 3;
 /// How many of the session's latest lines the card shows, and how many activity lines and
 /// transcript entries it asks for (tool calls take entries, so it asks for more of those).
 const CARD_RECENT: usize = 5;
@@ -168,6 +197,49 @@ pub struct AItem {
     /// It waits to be read again (a newer server).
     #[serde(default)]
     pub reread: bool,
+    /// What there is to look at for it (a newer server).
+    #[serde(default)]
+    pub looks: Vec<Look>,
+    /// What it asked, as the owner would read it there; `short` in a list.
+    #[serde(default)]
+    pub asked: Option<Box<AskedOf>>,
+    /// When its message was written (Unix ms).
+    #[serde(default)]
+    pub asked_at: Option<u64>,
+    /// What the session did since it asked.
+    #[serde(default)]
+    pub since: Option<crate::fleet::proto::SinceAsked>,
+    /// Answered in the session itself: when and with what.
+    #[serde(default)]
+    pub answered: Option<crate::fleet::proto::SaidAt>,
+    /// The owner put the job off: when and in what words.
+    #[serde(default)]
+    pub later: Option<crate::fleet::proto::SaidAt>,
+    /// What was answered, by question (a newer server).
+    #[serde(default)]
+    pub answers: Vec<crate::fleet::dialog::DialogAnswer>,
+    /// When the owner opened something of what there is to look at, and saw a job's steps.
+    #[serde(default)]
+    pub looked_at: Option<u64>,
+    #[serde(default)]
+    pub job_seen_at: Option<u64>,
+    /// Why the assistant hasn't read it.
+    #[serde(default)]
+    pub unread: Option<Unread>,
+    /// Each question of its open dialog can get an answer of its own.
+    #[serde(default)]
+    pub hook: bool,
+}
+
+/// Why an item was not read, and when it is tried next.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Unread {
+    pub why: String,
+    pub next_at: Option<u64>,
+    #[serde(rename = "final")]
+    pub last: bool,
+    pub failures: u32,
 }
 
 impl AItem {
@@ -198,6 +270,17 @@ impl AItem {
             habit: None,
             ask: None,
             reread: false,
+            looks: Vec::new(),
+            asked: None,
+            asked_at: None,
+            since: None,
+            answered: None,
+            answers: Vec::new(),
+            later: None,
+            looked_at: None,
+            job_seen_at: None,
+            unread: None,
+            hook: false,
         }
     }
 }
@@ -551,13 +634,40 @@ pub struct Budget {
 #[serde(default)]
 pub struct Overview {
     pub paused: bool,
+    #[serde(deserialize_with = "lenient::items")]
     pub needs_you: Vec<AItem>,
+    #[serde(deserialize_with = "lenient::items")]
     pub to_check: Vec<AItem>,
+    #[serde(deserialize_with = "lenient::items")]
     pub handled: Vec<AItem>,
+    /// The jobs the owner put off, and what they answered in the session itself (a newer server).
+    #[serde(deserialize_with = "lenient::items")]
+    pub jobs: Vec<AItem>,
+    #[serde(deserialize_with = "lenient::items")]
+    pub answered: Vec<AItem>,
     pub judging: Vec<String>,
     pub budgets: Vec<Budget>,
     /// Each online session's levels (a newer server; empty from an older one).
     pub sessions: BTreeMap<String, SessionLevels>,
+}
+
+impl Overview {
+    /// Every item of its lists.
+    fn items(&self) -> impl Iterator<Item = &AItem> {
+        (self.needs_you.iter())
+            .chain(&self.to_check)
+            .chain(&self.jobs)
+            .chain(&self.handled)
+            .chain(&self.answered)
+    }
+
+    fn items_mut(&mut self) -> impl Iterator<Item = &mut AItem> {
+        (self.needs_you.iter_mut())
+            .chain(&mut self.to_check)
+            .chain(&mut self.jobs)
+            .chain(&mut self.handled)
+            .chain(&mut self.answered)
+    }
 }
 
 /// A session's level in effect, its own stored level (none when it inherits) and its profile's
@@ -682,6 +792,8 @@ enum Field {
     Say(i64),
     /// The note of a "that was wrong".
     Note,
+    /// The owner's own words, or a note, at the open question of a decision's dialog.
+    Dialog(i64),
     /// The line at the bottom of the page: new work in its project.
     Start,
 }
@@ -798,6 +910,18 @@ pub struct State {
     /// The answers and words that were not sent yet, by item: they stay with their decision
     /// wherever the cursor goes, also after the page is left.
     replies: BTreeMap<i64, Reply>,
+    /// The same for decisions that are a dialog.
+    fills: BTreeMap<i64, dialog::Fill>,
+    /// Until when `enter` is ignored on a dialog, after the cursor came to it by itself.
+    arrived: Option<Instant>,
+    /// What the owner saw of a decision (`true`: its job's steps), to tell the server.
+    saw: Vec<(i64, bool)>,
+    /// The images in what the owner writes to an item, by the numbers of their tags; and those on
+    /// a project's line.
+    images: HashMap<i64, Images>,
+    start_images: HashMap<home::Key, Images>,
+    /// The jobs whose steps were seen here, and when.
+    jobs_seen: HashMap<i64, u64>,
     /// The item that stands for each session the owner wrote to that asked nothing.
     says: HashMap<String, i64>,
     /// What is written on each project's line and not started, also after its page is left.
@@ -814,6 +938,17 @@ pub struct State {
     /// `enter` just went on to the next question, or started new work: another is dropped until
     /// then, and says this.
     enter_after: Option<(Instant, &'static str)>,
+    /// What letters were after the last key, or in the last frame.
+    letters: std::cell::Cell<Option<Letters>>,
+    /// They stopped being that by themselves: until when a letter does nothing, which each one puts off
+    /// ([`TYPING_GAP`]), and what it says then.
+    hush: std::cell::Cell<Option<(Instant, &'static str)>>,
+    /// The letter that answered the y/n, and until when it does nothing more, as it may still be held.
+    spent: Option<(Instant, char)>,
+    /// What the owner last saw of each decision's dialog ([`dialog::Saw`]).
+    shown: HashMap<i64, dialog::Saw>,
+    /// Until when an `enter` is the second press of one that took a completion.
+    took: Option<Instant>,
     confirm: Option<Confirm>,
     /// Until when keys that act at once are ignored ([`DISPLACED_FOR`]).
     guard_until: Option<Instant>,
@@ -836,6 +971,18 @@ pub struct State {
     /// What a waiting item's session said it waits on, as the item's card's peek found it:
     /// its row says so too. By item, so a newer item of the session starts afresh.
     waits_on: HashMap<i64, &'static str>,
+    /// What came of opening what there is to look at, by item, while the view runs.
+    looked: HashMap<i64, looks::Looked>,
+    /// What was asked, whole: a list has only the short parts. By item, with its fingerprint.
+    whole: HashMap<i64, (String, Box<AskedOf>)>,
+    /// The answers the last frame showed ([`gate::Frame`]).
+    frame: std::cell::RefCell<Option<gate::Frame>>,
+    /// `enter` reads on first: not all that it would send is in sight.
+    reads_on: std::cell::Cell<bool>,
+    /// What of the questions of the decision under the cursor was on screen, by their number.
+    read: std::cell::RefCell<HashMap<(i64, usize), gate::Read>>,
+    /// The paths that were new when the owner looked at a changed decision again, by item.
+    news: HashMap<i64, Vec<String>>,
     /// The clock keys and footers read the time by in tests (a frame is drawn at a fixed time).
     #[cfg(test)]
     pub clock: Option<u64>,
@@ -892,12 +1039,41 @@ struct Card {
     peek: Option<Peek>,
     /// Whether the card's fetch was handed out.
     requested: bool,
+    /// Whether that is back, and the message ([`message_key`]) it was for.
+    landed: bool,
+    asked_for: Option<MessageKey>,
+    /// How many of them came without it, and that nothing waits for it any more.
+    tries: u8,
+    failed: bool,
     /// The session's conversation was asked for and has not come.
     loading: bool,
     /// How many lines of the body are scrolled off the top (short terminals).
     scroll: usize,
+    /// The owner scrolled it; until then a job opens at its steps.
+    moved: bool,
+    /// It was opened for its question: until it is scrolled it starts there.
+    to_ask: bool,
     /// When it opened from the list: an agree this soon after is dropped ([`AGREE_AFTER`]).
     opened: Option<Instant>,
+}
+
+/// Which message asks: of which question, and when it was written.
+type MessageKey = (String, Option<u64>);
+
+/// The message of `i` where a list has only its short parts.
+fn message_key(i: &AItem) -> Option<MessageKey> {
+    let asked = i.asked.as_deref().filter(|a| a.short)?;
+    Some((i.fingerprint.clone(), asked.at))
+}
+
+/// How the message that asks stands, which lists don't have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reads {
+    Here,
+    /// Its fetch is not back.
+    Waits,
+    /// It can't be had.
+    Failed,
 }
 
 impl Card {
@@ -911,8 +1087,14 @@ impl Card {
             transcript: None,
             peek: None,
             requested: false,
+            landed: false,
+            asked_for: None,
+            tries: 0,
+            failed: false,
             loading: false,
             scroll: 0,
+            moved: false,
+            to_ask: false,
             opened: None,
         }
     }
@@ -998,11 +1180,17 @@ impl State {
             note_ids: self.note_ids,
             last_on: std::mem::take(&mut self.last_on),
             replies: std::mem::take(&mut self.replies),
+            fills: std::mem::take(&mut self.fills),
+            saw: std::mem::take(&mut self.saw),
+            jobs_seen: std::mem::take(&mut self.jobs_seen),
+            images: std::mem::take(&mut self.images),
+            start_images: std::mem::take(&mut self.start_images),
             says: std::mem::take(&mut self.says),
             starts: std::mem::take(&mut self.starts),
             tally: std::mem::take(&mut self.tally),
             since: self.since,
             seen: self.seen,
+            looked: std::mem::take(&mut self.looked),
             // Request numbers only grow: an answer to one asked before is never taken for one
             // asked after.
             asked: self.asked,
@@ -1072,6 +1260,65 @@ impl State {
         self.card.as_ref().map_or(0, |c| c.scroll)
     }
 
+    /// The same as `card` is drawn on `rows`: where it starts until it is scrolled.
+    pub fn card_at(&self, card: &CardLines, rows: usize) -> usize {
+        let moved = self.card.as_ref().is_none_or(|c| c.moved);
+        let start = card.start.filter(|_| !moved && card.len() > rows);
+        start.unwrap_or_else(|| self.card_scroll())
+    }
+
+    /// Put what was asked, as its item's own fetch brought it, where the list has only the short parts.
+    /// Another message under the cursor is fetched anew.
+    fn fill_asked(&mut self) {
+        let Some(ov) = self.overview.as_mut() else {
+            return;
+        };
+        self.whole.retain(|id, _| ov.items().any(|i| i.id == *id));
+        for i in ov.items_mut() {
+            let short = i.asked.as_mut().filter(|a| a.short);
+            let Some((asked, (print, whole))) = short.zip(self.whole.get(&i.id)) else {
+                continue;
+            };
+            if *print == i.fingerprint && whole.at == asked.at {
+                asked.text.clone_from(&whole.text);
+                asked.dialog.clone_from(&whole.dialog);
+                asked.short = false;
+            }
+        }
+    }
+
+    /// Whether to fetch the message of the card's item again, which isn't here: that of another
+    /// question at once, and the same one a few times more, with another list (`listed`).
+    fn message_again(&mut self, listed: bool) {
+        let ov = self.overview.as_ref();
+        let Some(c) = self.card.as_mut() else {
+            return;
+        };
+        let item = ov.and_then(|ov| ov.items().find(|i| i.id == c.id));
+        let Some(key) = item.and_then(message_key) else {
+            (c.tries, c.failed) = (0, false);
+            return;
+        };
+        if !c.landed {
+            return;
+        }
+        if c.asked_for.as_ref() != Some(&key) {
+            (c.tries, c.failed, c.requested) = (0, false, false);
+        } else if listed && c.tries < TRIES {
+            c.requested = false;
+        }
+    }
+
+    /// How the message of `i` stands.
+    fn reads(&self, i: &AItem) -> Reads {
+        let card = self.card.as_ref().filter(|c| c.id == i.id);
+        match (message_key(i), card) {
+            (Some(_), Some(c)) if c.failed => Reads::Failed,
+            (Some(_), Some(_)) => Reads::Waits,
+            _ => Reads::Here,
+        }
+    }
+
     /// The card's item as the lists have it now, with what the card's own fetch adds (the live
     /// question of an item whose text isn't kept). `None` once the item is no longer listed:
     /// answered, dismissed or replaced.
@@ -1080,13 +1327,7 @@ impl State {
         let Some(ov) = &self.overview else {
             return card.fetched.clone();
         };
-        let mut item = ov
-            .needs_you
-            .iter()
-            .chain(&ov.to_check)
-            .chain(&ov.handled)
-            .find(|i| i.id == card.id)?
-            .clone();
+        let mut item = ov.items().find(|i| i.id == card.id)?.clone();
         if let Some(f) = &card.fetched {
             if item.question.is_none() {
                 item.question.clone_from(&f.question);
@@ -1099,6 +1340,9 @@ impl State {
             }
             if item.reply.is_none() {
                 item.reply.clone_from(&f.reply);
+            }
+            if item.looks.is_empty() {
+                item.looks.clone_from(&f.looks);
             }
         }
         Some(item)
@@ -1424,10 +1668,14 @@ fn why_here(i: &AItem, open: Option<&Open>) -> &'static str {
                  you nothing."
             }
             (true, false) => {
-                "the session stopped with a pull request still open. It asked you nothing."
+                "the session stopped with a pull request still open. I found no question for you."
             }
-            (false, true) => "the session stopped with work still running. It asked you nothing.",
-            (false, false) => "the session stopped with something left open. It asked you nothing.",
+            (false, true) => {
+                "the session stopped with work still running. I found no question for you."
+            }
+            (false, false) => {
+                "the session stopped with something left open. I found no question for you."
+            }
         },
         "waiting" => "the session is waiting for something and has no way to hear about it.",
         "offer" => "the session stopped on an offer.",
@@ -1869,6 +2117,8 @@ impl App {
         let item = self.assistant.card_item()?;
         let card = self.assistant.card.as_mut()?;
         card.requested = true;
+        card.landed = false;
+        card.asked_for = message_key(&item);
         card.loading = true;
         let machine = self
             .snap
@@ -1893,6 +2143,26 @@ impl App {
                 i
             });
             card.recent = f.recent;
+            card.landed = true;
+            let whole = card.fetched.as_ref().and_then(|i| {
+                let asked = i.asked.clone().filter(|a| !a.short)?;
+                Some((i.fingerprint.clone(), asked))
+            });
+            if let Some(whole) = whole {
+                self.assistant.whole.insert(f.id, whole);
+                self.assistant.fill_asked();
+                self.dialog_message_seen(f.id);
+            } else {
+                card.failed = true;
+            }
+            let here = self.assistant.card_item();
+            let here = here.as_ref().and_then(message_key).is_none();
+            if let Some(card) = self.assistant.card.as_mut().filter(|_| !here) {
+                // One that is newer than the list has its message with the next.
+                card.tries = card.tries.saturating_add(1);
+                card.failed |= card.tries >= TRIES;
+            }
+            self.assistant.message_again(false);
         }
     }
 
@@ -1924,15 +2194,15 @@ impl App {
             card.peek = peek;
             // Lines came in above where it was scrolled to: back to the top.
             card.scroll = 0;
+            card.moved = false;
         }
         self.reply_fit(Instant::now());
     }
 
     /// Scroll the card's body by `delta` lines, as far as it has lines past the screen.
     pub(super) fn card_scroll(&mut self, delta: isize) {
-        let len = self
-            .assistant_card_lines(self.width as usize, self.page, self.wall_ms())
-            .len();
+        let lines = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
+        let len = lines.len();
         // The screen's rows (`page` + 1); a card taller than that gives two of them to its
         // "more" markers.
         let rows = self.page + 1;
@@ -1941,8 +2211,17 @@ impl App {
         } else {
             0
         };
+        let was = self.assistant.card_at(&lines, rows).min(most);
         if let Some(card) = self.assistant.card.as_mut() {
-            card.scroll = (card.scroll as isize + delta).clamp(0, most as isize) as usize;
+            card.scroll = (was as isize + delta).clamp(0, most as isize) as usize;
+            card.moved = true;
+        }
+    }
+
+    /// A page of the card, up or `down`.
+    fn card_page(&mut self, down: bool) {
+        if let Some(to) = self.card_on(down) {
+            self.card_to(to);
         }
     }
 
@@ -1986,7 +2265,7 @@ impl App {
     }
 
     /// The time now, in Unix milliseconds.
-    fn wall_ms(&self) -> u64 {
+    pub(super) fn wall_ms(&self) -> u64 {
         #[cfg(test)]
         if let Some(t) = self.assistant.clock {
             return t;
@@ -2002,12 +2281,32 @@ impl App {
             .find(|s| s.info.session_id == i.session_id)
     }
 
+    /// Where what item `i` says links to ([`App::link_target`]): its paths are from the folder it was asked in, where that is known.
+    /// Whether it is.
+    fn item_target(&self, i: &AItem) -> (Option<super::links::Target>, bool) {
+        let s = self.assistant_session_of(i);
+        let target = s.and_then(|s| self.link_target(s));
+        let asked = i.asked.as_ref().and_then(|a| a.folder.clone());
+        match (target, asked.filter(|f| !f.is_empty())) {
+            (Some(t), Some(cwd)) => (Some(super::links::Target { cwd, ..t }), true),
+            (t, _) => (t, false),
+        }
+    }
+
     /// The brief of item `i`: on its card (`card`) with what the session's peek and transcript
     /// say, else (a row) from the item and the snapshot alone.
     fn assistant_brief_of(&self, i: &AItem, card: Option<&Card>, now_ms: u64) -> Brief {
-        let mut b = self.assistant_brief_alone(i, card, now_ms);
-        self.lay_owed(i, &mut b);
-        b
+        let what = if card.is_some() {
+            "brief on its card"
+        } else {
+            "brief"
+        };
+        once::of_item(what, i, now_ms, || {
+            let mut b = self.assistant_brief_alone(i, card, now_ms);
+            self.look_lean(i, &mut b);
+            self.lay_owed(i, &mut b);
+            b
+        })
     }
 
     /// The same as if its session owed nothing.
@@ -2225,8 +2524,46 @@ impl App {
         })
     }
 
+    /// The lists of `ov` as the server sends them, and what else it has of their items kept for
+    /// [`App::served`].
+    #[cfg(test)]
+    fn serve(&mut self, ov: &mut Overview) {
+        let Some(server) = self.server.as_mut() else {
+            return;
+        };
+        for i in ov
+            .items_mut()
+            .filter(|i| i.asked.as_ref().is_some_and(|a| !a.short))
+        {
+            server.insert(i.id, i.clone());
+            i.asked = i.asked.take().map(|a| Box::new(a.shortened()));
+        }
+    }
+
+    /// The fetch of the item under the cursor, answered.
+    #[cfg(test)]
+    pub fn served(&mut self) {
+        let short = |i: &AItem| i.asked.as_ref().is_some_and(|a| a.short);
+        let id = self.assistant.card_item().filter(short).map(|i| i.id);
+        let item = id.and_then(|id| self.server.as_ref()?.get(&id).cloned());
+        let Some(item) = item else {
+            return;
+        };
+        self.assistant_card_loaded(CardFetched {
+            id: item.id,
+            item: Some(item),
+            recent: Vec::new(),
+        });
+    }
+
     pub fn assistant_loaded(&mut self, mut f: Fetched) {
+        #[cfg(test)]
+        self.serve(&mut f.overview);
         no_folders(&mut f.overview, f.projects.as_mut());
+        for i in &mut f.overview.jobs {
+            // What was answered is that it is not done.
+            i.resolution = None;
+        }
         let st = &mut self.assistant;
         st.in_flight = false;
         st.retry_at = None;
@@ -2238,6 +2575,8 @@ impl App {
         }
         st.fetched = Some((f.version, f.profile, f.projects.is_some()));
         st.overview = Some(f.overview);
+        st.fill_asked();
+        st.message_again(true);
         st.show_asks(f.seq);
         if let Some(projects) = f.projects {
             st.fetched_projects = projects;
@@ -2249,6 +2588,8 @@ impl App {
         self.asks_fit();
         self.assistant_fix();
         self.reply_fit(Instant::now());
+        #[cfg(test)]
+        self.served();
     }
 
     /// The server stored the `level` and `care` sent for `scope`: the next fetch shows them,
@@ -2421,6 +2762,116 @@ impl App {
     /// Keys in the Assistant mode. Bare letters are commands here (there is no new-session
     /// prompt); the input line only takes text while an answer or a "wrong" note is written.
     pub(super) fn assistant_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        self.keys_were_for(now);
+        let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+        let letter = match key.code {
+            KeyCode::Char(c) if plain => Some(c),
+            _ => None,
+        };
+        let asked = self.assistant.confirming();
+        // Not where words are being written: each goes into those.
+        let hush = self.assistant.hush.get().filter(|(t, _)| now < *t);
+        let hush = hush.filter(|_| !asked && !self.assistant.writing());
+        if let Some((until, why)) = hush {
+            // What one types goes on: the rest of it is meant for the same.
+            let types = letter.is_some() || matches!(key.code, KeyCode::Enter | KeyCode::Backspace);
+            if types {
+                let until = until.max(now + TYPING_GAP);
+                self.assistant.hush.set(Some((until, why)));
+                self.set_status(why, false, now);
+                return Action::None;
+            }
+        }
+        if let Some(c) = letter.filter(|_| !asked) {
+            // The same key only. Each one ignored puts the end off, so while it is held it never gets
+            // through.
+            let held = key.kind == KeyEventKind::Repeat;
+            let on = |(t, by): &(Instant, char)| *by == c && (held || now < *t);
+            if let Some((until, _)) = self.assistant.spent.filter(on) {
+                self.assistant.spent = Some((until.max(now + REPEAT_GAP), c));
+                return Action::None;
+            }
+        }
+        let moves = matches!(
+            key.code,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Esc
+        );
+        if moves || hush.is_none() {
+            self.assistant.hush.set(None);
+        }
+        self.assistant.spent = None;
+        let did = self.assistant_key_does(key, now);
+        if asked && !self.assistant.confirming() {
+            self.assistant.spent = letter.map(|c| (now + OWN_MOVE_FOR, c));
+        }
+        did
+    }
+
+    /// The terminal says that `key` was let go of: the next one is another press.
+    pub(super) fn assistant_key_up(&mut self, key: KeyCode) {
+        self.assistant
+            .spent
+            .take_if(|(_, by)| key == KeyCode::Char(*by));
+    }
+
+    /// Whether it counts whether a key is held or pressed anew.
+    pub(super) fn assistant_asks_held(&self, now: Instant) -> bool {
+        let spent = self.assistant.spent.is_some_and(|(t, _)| now < t);
+        self.assistant.confirming() || spent
+    }
+
+    /// A paste is no key that was meant for something else: it ends what they wait for.
+    pub(super) fn letters_go(&mut self) {
+        self.assistant.hush.set(None);
+        self.assistant.spent = None;
+    }
+
+    /// The owner did something: what a letter is now is their own doing.
+    pub(super) fn assistant_letters(&self) {
+        self.assistant.letters.set(self.letters());
+    }
+
+    /// What a letter is now, where that is no command.
+    fn letters(&self) -> Option<Letters> {
+        let st = &self.assistant;
+        if let Some(c) = &st.confirm {
+            return Some(Letters::Answer(c.id));
+        }
+        match st.field {
+            Some(Field::Dialog(id) | Field::Say(id)) => Some(Letters::Text(id)),
+            Some(_) => None,
+            None => st.here().filter(|_| self.in_field()).map(Letters::Text),
+        }
+    }
+
+    /// Something closed by itself while letters were for it: the next one is no command on what is
+    /// there now.
+    fn keys_were_for(&self, now: Instant) {
+        let st = &self.assistant;
+        let is = self.letters();
+        let was = st.letters.replace(is);
+        let Some(Letters::Text(id) | Letters::Answer(id)) = was.filter(|_| was != is) else {
+            return;
+        };
+        let open = st.here() == Some(id) && self.dialog_here().is_some();
+        let why = match open {
+            true => "it changed: letters wait until you pause",
+            false => "that question closed: letters wait until you pause",
+        };
+        st.hush.set(Some((now + DISPLACED_FOR, why)));
+    }
+
+    fn assistant_key_does(&mut self, key: KeyEvent, now: Instant) -> Action {
         // What the last setting or start did shows until the next key.
         self.assistant.said = None;
         self.reply_fit(now);
@@ -2432,11 +2883,14 @@ impl App {
         if key.code != KeyCode::Esc {
             self.assistant.leaving = false;
         }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() && self.took_just_now(now) {
+            return Action::None;
+        }
         if let Some(c) = self.assistant.confirm.clone() {
             // Only `y` sends: an Enter meant for something else never does.
+            let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
             return match key.code {
-                KeyCode::Char('y' | 'Y') => {
-                    self.assistant.confirm = None;
+                KeyCode::Char('y' | 'Y') if plain => {
                     self.assistant_confirmed(c, now);
                     Action::None
                 }
@@ -2445,6 +2899,7 @@ impl App {
                     self.switch_view();
                     Action::None
                 }
+                KeyCode::Char('n' | 'N') if !plain => Action::None,
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                     // Not sent: the answers are as they were.
                     self.assistant.confirm = None;
@@ -2487,13 +2942,29 @@ impl App {
             .filter(|i| i.resolution.is_none())
             .cloned();
         let Some(item) = item else {
+            self.assistant.confirm = None;
             self.set_status("no longer open: nothing sent", true, now);
             return;
         };
-        if self.assistant.reply_text() != c.text {
+        let dialog = self.dialog_fill(&item);
+        let changed = dialog.as_ref().is_some_and(|f| f.changed);
+        if !changed && !self.gate(now) {
+            return;
+        }
+        self.assistant.confirm = None;
+        if changed {
+            self.dialog_look_again(&item, now);
+            return;
+        }
+        let now_text = dialog.as_ref().map(dialog::Fill::text);
+        if now_text.unwrap_or_else(|| self.assistant.reply_text()) != c.text {
             // `y` sends what stands above it, and nothing else. (A later stop of the session
             // called the question off: [`App::reply_fit`].)
             self.set_status("the answers changed: enter to send them", false, now);
+            return;
+        }
+        if let Some(f) = dialog {
+            self.dialog_hold(item, f, Some(&c), now);
             return;
         }
         self.page_hold(item, Some(&c), now);
@@ -2581,6 +3052,12 @@ impl App {
     /// ctrl+c in the mode: cancel the y/n, else clear a note, else the words at the marked
     /// question or all that is given here. False when there is none of that.
     pub(super) fn assistant_interrupt(&mut self, now: Instant) -> bool {
+        let did = self.assistant_interrupts(now);
+        self.assistant_letters();
+        did
+    }
+
+    fn assistant_interrupts(&mut self, now: Instant) -> bool {
         self.reply_fit(now);
         let st = &mut self.assistant;
         if st.confirm.take().is_some() {
@@ -2596,7 +3073,7 @@ impl App {
             }
             return true;
         }
-        self.line_clear() || self.reply_clear()
+        self.line_clear() || self.dialog_clear() || self.reply_clear()
     }
 
     /// Keys while the owner's own words are typed under a question: every one is text.
@@ -2638,10 +3115,15 @@ impl App {
             self.switch_view();
             return Action::None;
         }
+        if let Some(a) = self.dialog_key(key, now) {
+            return a;
+        }
         if self.assistant.writing() {
             return self.say_key(key, now);
         }
         match key.code {
+            // An image where nothing is written yet starts that.
+            KeyCode::Char('v') if ctrl => return Action::PasteImage,
             KeyCode::Esc if self.help => self.help = false,
             KeyCode::Esc if self.reply_esc(now) => {}
             KeyCode::Esc => self.card_close(),
@@ -2653,8 +3135,8 @@ impl App {
                     return self.open_session(&i.session_id, now);
                 }
             }
-            KeyCode::PageUp => self.card_scroll(-(self.page as isize)),
-            KeyCode::PageDown => self.card_scroll(self.page as isize),
+            KeyCode::PageUp => self.card_page(false),
+            KeyCode::PageDown => self.card_page(true),
             KeyCode::Up if key.modifiers.is_empty() => self.card_scroll(-1),
             KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
             KeyCode::Tab => return self.page_agree(now),
@@ -2679,6 +3161,9 @@ impl App {
 
     /// Writing starts on the card (a paste does it too).
     pub(super) fn card_start_writing(&mut self) {
+        if self.dialog_paste() {
+            return;
+        }
         self.say_open();
     }
 
@@ -2769,8 +3254,15 @@ impl App {
             // The project's level, from the picker the first screen uses.
             'l' => Some(self.assistant_level(false, now)),
             'b' => Some(self.open_pr(&i, now)),
+            'v' => Some(self.look(&i, now)),
             // Off the list: back to the page, on the next decision; `u` there brings it back.
             'x' if !SENT_KINDS.contains(&i.kind.as_str()) => {
+                let fill = self.assistant.fills.get(&i.id);
+                if fill.is_some_and(dialog::Fill::has_words) {
+                    let text = "you have words here: ctrl+c clears them";
+                    self.set_status(text, true, now);
+                    return Some(Action::None);
+                }
                 if let Some(r) = self.assistant.reply() {
                     let key = if r.has_words() { "ctrl+c" } else { "esc" };
                     let text = format!("you have an answer here: {key} clears it");
@@ -3349,6 +3841,9 @@ impl App {
         if self.assistant.compose.is_some() {
             return "enter mark it wrong · esc drop it".into();
         }
+        if !self.suggestions().is_empty() {
+            return "tab/enter take it · ↑↓ pick · esc close the list".into();
+        }
         if self.assistant.on_line() {
             return self.line_footer(width);
         }
@@ -3518,12 +4013,15 @@ impl App {
         let b = self.assistant_brief_of(&i, Some(card), now_ms);
         let peek = item_peek(&i, card.peek.as_ref());
         let said = card_said(card, &i, peek);
-        let target = self
-            .assistant_session_of(&i)
-            .and_then(|s| self.link_target(s));
+        let (target, asked_in) = self.item_target(&i);
         let linker = Linker {
             target: target.as_ref(),
+            asked_in,
             prs: &o.prs,
+            repo: crate::fleet::looks::repo_of(&i.project),
+            looks: &i.looks,
+            names: None,
+            of: None,
         };
         let text_w = cw.saturating_sub(LABEL_W + 1).max(8);
         let label = |l: &str| Span::styled(format!(" {}", pad(l, LABEL_W - 1)), grey);
@@ -3545,7 +4043,12 @@ impl App {
         // As much of it as fits before it scrolls: what gives way is told of under `more`.
         let mut fit = Fit::ALL;
         let mut block = CardLines::default();
-        for f in Fit::CARD {
+        let fill = self.dialog_fill(&i).or_else(|| self.dialog_past(&i));
+        let ways: &[Fit] = match fill {
+            Some(_) => &Fit::DIALOG,
+            None => &Fit::CARD,
+        };
+        for f in ways.iter().copied() {
             fit = f;
             let frame = Frame {
                 lead: Span::raw(" "),
@@ -3555,15 +4058,32 @@ impl App {
                 fit,
                 full: true,
             };
-            block = self.decision_block(&i, &title, &b, Some(card), right.clone(), &frame, now_ms);
+            let right = right.clone();
+            block = match &fill {
+                Some(f) => self.dialog_block(&i, &title, &b, f, right, &frame, false),
+                None => self.decision_block(&i, &title, &b, Some(card), right, &frame, now_ms),
+            };
             if at + block.len() <= rows {
                 break;
             }
         }
         out.keep = block.keep.map(|(from, end)| (from + at, end + at));
+        out.head = block.head.map(|(from, end)| (from + at, end + at));
+        out.asked = block.asked.map(|(from, end)| (from + at, end + at));
+        (out.reads, out.head_ends) = (block.reads, block.head_ends);
         let pinned = std::mem::take(&mut block.pinned).into_iter();
         out.pinned = pinned.map(|(from, end)| (from + at, end + at)).collect();
+        let must = std::mem::take(&mut block.must).into_iter();
+        out.must = must.map(|(from, end)| (from + at, end + at)).collect();
         out.append(block);
+        out.title = Some((at, title));
+        // No further than to the end of it, which is in sight from its start where it fits.
+        let past = out.len().saturating_sub(rows.saturating_sub(1));
+        let fits = out.len() <= rows;
+        if let Some((from, _)) = out.asked.filter(|_| card.to_ask) {
+            out.start = Some(from);
+        }
+        out.start = out.start.filter(|_| !fits).map(|s| s.min(past));
 
         // What it has open: its PRs, and the work still running.
         let mut lead = Some(label(if o.prs.len() == 1 { "PR" } else { "PRs" }));
@@ -3591,7 +4111,7 @@ impl App {
         let questions = asked(peek);
         let source = self.assistant.card_picks(&i, open.as_ref(), Some(&b)).1;
         let from_options = source == Source::Options;
-        if !questions.is_empty() && !from_options && !sent && !several {
+        if !questions.is_empty() && !from_options && !sent && !several && fill.is_none() {
             let several = questions.len() > 1;
             for (n, q) in questions.iter().enumerate() {
                 out.push(Line::raw(""));
@@ -3653,7 +4173,7 @@ impl App {
         let more_at = out.len();
         // What had no room above.
         let facts = brief::told(&b).into_iter().skip(fit.facts);
-        let why = brief::why_shown(&b, level_now).filter(|_| !fit.why);
+        let why = brief::why_shown(&b, level_now).filter(|_| !fit.why && fill.is_none());
         let rest: Vec<(&str, String)> = facts.chain(why.map(|w| ("Why", w))).collect();
         if !rest.is_empty() {
             out.push(Line::styled(" More on this", bold));
@@ -3676,18 +4196,34 @@ impl App {
                 one_line(t).contains(&one_line(q)) && lines.len() <= 2
             })
         };
-        if let Some(text) = said.as_ref().filter(|t| !quoted(t)) {
+        // All of it is above its dialog.
+        let asked_text = i.asked.as_deref().map_or("", |a| a.text.trim());
+        let above = fill.is_some() && !asked_text.is_empty();
+        if let Some(text) = said.as_ref().filter(|t| !above && !quoted(t)) {
             if out.len() > more_at {
                 out.push(Line::raw(""));
             }
-            out.push(Line::styled(" The session said", bold));
+            let head = if asked_whole(card, &i).is_some() {
+                " It asked"
+            } else {
+                " The session said"
+            };
+            out.push(Line::styled(head, bold));
             if let Some(at) = card_said_at(card, &i) {
                 out.right_align(vec![Span::styled(clock(at), grey)], cw.saturating_sub(1));
             }
             message_lines(&mut out, text, room, linker);
         }
         let gap = out.len() > more_at;
-        self.card_recent(&mut out, card, &i, cw, linker, gap);
+        // Those lines are from where it is now.
+        let now = self.assistant_session_of(&i);
+        let now = now.and_then(|s| self.link_target(s));
+        let linker_now = Linker {
+            target: now.as_ref(),
+            asked_in: false,
+            ..linker
+        };
+        self.card_recent(&mut out, card, &i, cw, linker_now, gap);
 
         // Each reason under its own label, a sentence to a line.
         let mut notes: Vec<(&str, String)> = Vec::new();
@@ -3836,7 +4372,8 @@ impl App {
             let lines = rich::wrap(&linker.words(&text), width.saturating_sub(used), Some(most));
             for (n, pieces) in lines.into_iter().enumerate() {
                 let first = vec![
-                    Span::styled(if ask { "▸" } else { " " }, Style::new().fg(AMBER)),
+                    // `▸` is a step.
+                    Span::styled(if ask { "?" } else { " " }, Style::new().fg(AMBER)),
                     Span::styled(lead.clone(), grey),
                 ];
                 let next = vec![Span::raw(" ".repeat(used))];
@@ -3844,6 +4381,17 @@ impl App {
             }
         }
     }
+}
+
+/// All of the message that asks, as the item's own fetch brought it (a newer server): also one the
+/// session wrote more after.
+fn asked_whole<'a>(card: &'a Card, i: &AItem) -> Option<&'a str> {
+    let of = card
+        .fetched
+        .as_ref()
+        .filter(|f| f.fingerprint == i.fingerprint)?;
+    let asked = of.asked.as_deref().filter(|a| !a.short)?;
+    Some(asked.text.as_str()).filter(|t| !t.trim().is_empty())
 }
 
 /// The session's message the card's item is about: its peek's latest text (when the peek is
@@ -3856,6 +4404,9 @@ fn card_said(card: &Card, i: &AItem, peek: Option<&Peek>) -> Option<String> {
             .as_deref()
             .and_then(|t| ask_in(t, i).map(|n| crate::fleet::claude::peek::redact(&t[n].text)))
     };
+    if let Some(text) = asked_whole(card, i) {
+        return Some(text.to_owned());
+    }
     match peek {
         Some(p) => p.last_text.clone().or_else(from_transcript),
         None => from_transcript(),
@@ -3865,6 +4416,9 @@ fn card_said(card: &Card, i: &AItem, peek: Option<&Peek>) -> Option<String> {
 
 /// When the session said the card's line, from the transcript.
 fn card_said_at(card: &Card, i: &AItem) -> Option<u64> {
+    if asked_whole(card, i).is_some() {
+        return card.fetched.as_ref()?.asked_at.or(i.asked_at);
+    }
     let t = card.transcript.as_deref()?;
     t[ask_in(t, i)?].at
 }
@@ -3891,7 +4445,9 @@ fn ask_in(said: &[Said], i: &AItem) -> Option<usize> {
 /// `text` with a closing full stop, unless it already ends a sentence.
 fn sentence(text: &str) -> String {
     let t = text.trim_end();
-    if t.ends_with(['.', '!', '?', '…']) {
+    // A quote ends with its own.
+    let inside = t.trim_end_matches(['"', '\'', '”', '’', ')']);
+    if t.ends_with(['.', '!', '?', '…']) || inside.ends_with(['.', '!', '?', '…']) {
         t.to_owned()
     } else {
         format!("{t}.")
@@ -4055,19 +4611,47 @@ fn capitalized(text: &str) -> String {
     }
 }
 
-/// The session's message as card lines `room` wide, with light markdown: `**` and heading
-/// marks dropped, list items kept with their marks and wrapped under themselves, code fences
-/// dropped, one blank line between paragraphs, and its links as links.
+/// The lines of `text`, each sentence of prose as one; a table's rule and a fence are none.
+fn message_len(text: &str) -> usize {
+    let mut code = false;
+    let lines = text.lines().map(str::trim).map(|l| {
+        if l.starts_with("```") {
+            code = !code;
+            return 0;
+        }
+        match code || list_mark(l) > 0 || l.starts_with('#') || table::cells(l).is_some() {
+            true => usize::from(!l.is_empty() && (code || !table::is_rule(l))),
+            false => crate::fleet::asking::sentences(l).len(),
+        }
+    });
+    lines.sum()
+}
+
+/// A line of code in rows of `room`, as it is written.
+fn code_rows(line: &str, room: usize) -> Vec<String> {
+    let line = line.replace('\t', "    ");
+    match line.width() <= room {
+        true => vec![line],
+        false => parts::wrap_words(&line, room),
+    }
+}
+
+/// The session's message as card lines `room` wide, with light markdown: its marks dropped
+/// ([`todo::plain`]), list items kept with their marks and wrapped under themselves, tables in
+/// columns, code as it is without its fences, one blank line between paragraphs, and its links as
+/// links.
 fn message_lines(out: &mut CardLines, text: &str, room: usize, linker: Linker) {
     let start = out.len();
-    let mut blank = false;
-    for raw in text.lines() {
-        let line = raw.replace("**", "");
-        let trimmed = line.trim_end();
-        if trimmed.trim_start().starts_with("```") {
+    let (mut blank, mut code) = (false, false);
+    let all: Vec<&str> = text.lines().collect();
+    let mut n = 0;
+    while let Some(line) = all.get(n).map(|l| l.trim_end()) {
+        n += 1;
+        if line.trim_start().starts_with("```") {
+            code = !code;
             continue;
         }
-        if trimmed.trim().is_empty() {
+        if line.trim().is_empty() {
             blank = out.len() > start;
             continue;
         }
@@ -4075,38 +4659,58 @@ fn message_lines(out: &mut CardLines, text: &str, room: usize, linker: Linker) {
             out.push(Line::raw(""));
             blank = false;
         }
-        let indent = trimmed.chars().take_while(|c| *c == ' ').count().min(8);
-        let body = trimmed.trim_start();
-        let body = body.trim_start_matches('#').trim_start();
+        let (rows, of) = match code {
+            true => (Vec::new(), 0),
+            false => table::rows(&all[n - 1..]),
+        };
+        if let Some(columns) = table::columns(&rows, room) {
+            // Only one with a rule has a head.
+            let head = of > 1 && table::is_rule(all[n]);
+            for (k, row) in rows.iter().enumerate() {
+                let (first, last) = table::lined(row, &columns);
+                let style = match k == 0 && head {
+                    true => Style::new().fg(GREY),
+                    false => Style::new(),
+                };
+                let next = vec![Span::raw(" ".repeat(1 + first.width()))];
+                let left = room.saturating_sub(first.width()).max(8);
+                let first = vec![Span::raw(" "), Span::styled(first, style)];
+                out.wrapped(first, next, &last, linker, left, None, style);
+            }
+            n += of - 1;
+            continue;
+        }
+        if code {
+            for l in code_rows(line, room) {
+                out.push(Line::raw(format!(" {l}")));
+            }
+            continue;
+        }
+        let indent = line.chars().take_while(|c| *c == ' ').count().min(8);
+        let body = line.trim_start();
         // The list mark, kept, and the room it takes for the lines under it.
         let mark = list_mark(body);
         let (head, rest) = body.split_at(mark);
+        let rest = match table::cells(rest) {
+            // One with no room for its columns.
+            Some(_) if table::is_rule(rest) => continue,
+            Some(row) => {
+                let row: Vec<String> = row.iter().map(|c| todo::plain(c)).collect();
+                row.join(" · ")
+            }
+            None => todo::plain(rest),
+        };
         let hang = indent + head.chars().count();
         out.wrapped(
             vec![Span::raw(format!(" {}{head}", " ".repeat(indent)))],
             vec![Span::raw(format!(" {}", " ".repeat(hang)))],
-            rest,
+            &rest,
             linker,
             room.saturating_sub(hang).max(8),
             None,
             Style::new(),
         );
     }
-}
-
-/// The byte length of a list mark at the start of `line` with its space (`- `, `* `, `• `,
-/// `12. `), or 0.
-fn list_mark(line: &str) -> usize {
-    for m in ["- ", "* ", "• "] {
-        if line.starts_with(m) {
-            return m.len();
-        }
-    }
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
-    if (1..=3).contains(&digits) && line[digits..].starts_with(". ") {
-        return digits + 2;
-    }
-    0
 }
 
 /// What marks an item the owner always decides, and whether it is red: every hard limit the
@@ -4117,6 +4721,11 @@ fn risk_tag(i: &AItem) -> Option<(String, bool)> {
         return None;
     }
     let kind = i.reason.trim().strip_prefix("hard limit: ").unwrap_or("");
+    // A job is the owner's to do: that says it already, and that it is done does nothing.
+    let job = i.brief.as_deref().is_some_and(|b| b.job == Some(true));
+    if job && (kind.is_empty() || kind.starts_with("physical step")) {
+        return None;
+    }
     let named = [
         ("destructive", "deletes data"),
         ("money", "spends money"),
@@ -4201,7 +4810,7 @@ const HOME_HELP: [&str; 12] = [
 ];
 
 /// The shortcuts of a project's page and of a card.
-const PAGE_HELP: [&str; 21] = [
+const PAGE_HELP: [&str; 22] = [
     "tab to agree, 1-9 to pick",
     "enter to send, held 5s",
     "u to take back",
@@ -4209,6 +4818,7 @@ const PAGE_HELP: [&str; 21] = [
     "→ the card, then the session",
     "← or esc to go back",
     "o to open the session",
+    "v to open what it shows",
     "b to open the PR",
     "x off the list",
     "t to take over / hand back",
@@ -4242,8 +4852,7 @@ fn listed_as(project: String) -> String {
 /// List every session in a folder of its own under one name. The rows of the folders go: what is
 /// set for one is its session's, and the server says it with the session.
 fn no_folders(ov: &mut Overview, projects: Option<&mut Vec<ProjectRow>>) {
-    let lists = [&mut ov.needs_you, &mut ov.to_check, &mut ov.handled];
-    for i in lists.into_iter().flatten() {
+    for i in ov.items_mut() {
         i.project = listed_as(std::mem::take(&mut i.project));
     }
     if let Some(p) = projects {
@@ -4332,6 +4941,9 @@ pub fn report(
     }
     let check = ov.to_check.iter().map(row).collect();
     items(&mut out, "To check", check, "nothing to check");
+    if !ov.jobs.is_empty() {
+        items(&mut out, "Your jobs", ov.jobs.iter().map(row).collect(), "");
+    }
     if !ov.handled.is_empty() {
         out.push_str(&format!("Handled: {}\n\n", ov.handled.len()));
     }
@@ -4593,6 +5205,11 @@ mod tests {
             queued: false,
             answers: Vec::new(),
             hook: false,
+            since: None,
+            answered: None,
+            later: None,
+            looked_at: None,
+            job_seen_at: None,
         }
     }
 

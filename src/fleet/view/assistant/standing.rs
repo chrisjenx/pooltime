@@ -7,6 +7,8 @@ use ratatui::text::{Line, Span};
 use super::home::{clip, ends, first_sentence, Has, Key};
 use super::sends::{Note, Way};
 use super::{as_of, App};
+use crate::fleet::proto::ProjectSummary;
+use crate::fleet::server::assistant::summary::no_denial;
 use crate::fleet::view::model::{pad, plain};
 use crate::fleet::view::ui::GREY;
 
@@ -49,7 +51,16 @@ impl App {
     /// the facts.
     pub(super) fn standing_of(&self, key: &Key, h: &Has, now_ms: u64) -> Option<Standing> {
         let row = h.row?;
-        let overall = plain(row.overall.as_deref()?);
+        // It was written before a decision came, or by a server that lets it say so: what stands
+        // under it says otherwise. One written before a flag came is dated below.
+        let said = no_denial(
+            ProjectSummary {
+                overall: row.overall.clone(),
+                moving: row.moving.clone(),
+            },
+            !h.decisions.is_empty(),
+        );
+        let overall = plain(said.overall.as_deref()?);
         let at = row.summary_at?;
         if overall.is_empty() {
             return None;
@@ -73,7 +84,7 @@ impl App {
         }
         Some(Standing {
             overall,
-            moving: row.moving.as_deref().map(plain).filter(|m| !m.is_empty()),
+            moving: said.moving.as_deref().map(plain).filter(|m| !m.is_empty()),
             dated: (stale || age > DATED_MS).then(|| as_of(at, now_ms)),
         })
     }

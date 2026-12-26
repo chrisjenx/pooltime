@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{App, Pointer};
 use super::model::{
@@ -55,6 +55,8 @@ const TAKE_BACK: &str = "opt+d to take it back";
 /// What a flag dismissed a moment ago says, on its row or in the status line.
 pub(super) const DISMISSED: &str = "dismissed · opt+d to take it back";
 const SUGGESTIONS_SHOWN: usize = 12;
+/// The same, over what is written in the Assistant mode.
+const COMPLETIONS_SHOWN: usize = 8;
 /// Narrowest the name column gets; it widens to the longest name shown, up to half the width.
 const SUGGESTION_LABEL: usize = 16;
 
@@ -1123,13 +1125,20 @@ fn page_line(app: &App, width: u16) -> Option<(Vec<Line<'static>>, (usize, usize
             ));
         }
         None if on => {
-            let hint = format!("what to do in {project}, as a new session");
-            spans.push(Span::styled(truncate(&hint, room), grey()));
+            let hint = "the task, or / for a skill or command, @ for a machine";
+            spans.push(Span::styled(truncate(hint, room), grey()));
         }
         None => {
+            // While a letter is text, so is this one.
+            let first = match app.assistant.writing() || app.in_field() {
+                true => "esc, then ",
+                false => "",
+            };
+            spans.push(Span::styled(first, grey()));
             spans.push(Span::styled("/", Style::new().fg(LAVENDER)));
             let hint = format!(" to start new work in {project}");
-            spans.push(Span::styled(truncate(&hint, room - 1), grey()));
+            let room = room.saturating_sub(1 + first.len());
+            spans.push(Span::styled(truncate(&hint, room), grey()));
         }
     }
     Some((vec![Line::from(spans)], (0, 2)))
@@ -1158,10 +1167,10 @@ fn wrapped(
             } else {
                 Span::raw("  ")
             };
-            Line::from(vec![
-                lead,
-                Span::raw(chars[*a..*b].iter().collect::<String>()),
-            ])
+            let text: String = chars[*a..*b].iter().collect();
+            let mut spans = vec![lead];
+            spans.extend(super::assistant::tag_spans(&text, Style::new()));
+            Line::from(spans)
         })
         .collect();
     (lines, (cur_line, cur_col))
@@ -1322,6 +1331,80 @@ fn fit_suggestions(n: usize, room: u16) -> (usize, u16) {
     }
 }
 
+/// How many of `n` completions show over what is written in at most `room` rows, and their rows.
+fn fit_completions(n: usize, room: u16) -> (usize, u16) {
+    let shown = n.min(COMPLETIONS_SHOWN);
+    let rows = (shown + usize::from(n > shown)) as u16;
+    match rows <= room {
+        true => (shown, rows),
+        false => ((room.max(2) - 1) as usize, room),
+    }
+}
+
+/// Where `n` completions go in the Assistant mode, with an empty row: over the line of a page, else
+/// under the row being written on, at the column of its words. No row moves for them.
+fn completions_at(app: &App, area: Rect, areas: &Areas, assist: Option<&Assist>, n: usize) -> Rect {
+    let over = |bottom: u16, x: u16| {
+        let (_, rows) = fit_completions(n, (bottom - areas.list.y).saturating_sub(1));
+        let height = (rows + 1).min(bottom - areas.list.y);
+        Rect::new(x, bottom - height, area.right() - x, height)
+    };
+    if app.assistant.on_line() {
+        return over(areas.rule1.y, area.x);
+    }
+    let (line, row, col) = match assist {
+        Some(Assist::Card {
+            lines,
+            cursor: Some((line, col)),
+            body,
+            offset,
+            ..
+        }) => (
+            lines.get(*line),
+            body.y + line.saturating_sub(*offset) as u16,
+            *col,
+        ),
+        Some(Assist::Screen {
+            lines,
+            cursor: Some((line, col)),
+            ..
+        }) => (lines.get(*line), areas.list.y + *line as u16, *col),
+        _ => return over(areas.rule1.y, area.x),
+    };
+    let words = line.map_or(0, |l| words_from(app, &l.to_string(), col));
+    // `❯` stands before the names, as before the options.
+    let x = area.x + (words.saturating_sub(4) as u16).min(area.width / 2);
+    let below = areas.foot.y.saturating_sub(row + 1);
+    // Too little under it to choose from: over it.
+    if below < 3 && row > areas.list.y + below {
+        return over(row, x);
+    }
+    let (_, rows) = fit_completions(n, below.saturating_sub(1));
+    Rect::new(x, row + 1, area.right() - x, (rows + 1).min(below))
+}
+
+/// The column the owner's words start at on the drawn row `line`, whose cursor is at `col`.
+fn words_from(app: &App, line: &str, col: usize) -> usize {
+    let indent = line.width() - line.trim_start().width();
+    let Some(input) = app.typed_to_session() else {
+        return indent;
+    };
+    let mut before = String::new();
+    let mut at = 0;
+    for c in line.chars() {
+        let w = c.width().unwrap_or(0);
+        if at + w > col {
+            break;
+        }
+        at += w;
+        before.push(c);
+    }
+    let typed: Vec<char> = input.text.chars().take(input.cursor).collect();
+    let same = (before.chars().rev().zip(typed.iter().rev())).take_while(|(a, b)| a == *b);
+    let same: usize = same.map(|(c, _)| c.width().unwrap_or(0)).sum();
+    col.saturating_sub(same).max(indent)
+}
+
 /// The peek box's tallest height in `area` (see [`layout`]).
 fn peek_room(area: Rect, help: u16) -> u16 {
     let foot = help.max(1);
@@ -1401,8 +1484,11 @@ enum Assist {
         cursor: Option<(usize, usize)>,
         body: Rect,
         offset: usize,
-        up: bool,
-        down: bool,
+        /// What the rows above and below the body say.
+        up: Option<String>,
+        down: Option<String>,
+        /// What it is about, where its title is scrolled off.
+        title: Option<String>,
     },
 }
 
@@ -1433,6 +1519,79 @@ fn card_window(
     }
 }
 
+/// The open card on a screen of `area`: its lines, where they go, the first that shows, and whether
+/// there is more above and below.
+fn card_drawn(
+    app: &App,
+    area: Rect,
+    now_ms: u64,
+) -> (
+    super::assistant::rich::CardLines,
+    Rect,
+    usize,
+    [Option<String>; 2],
+) {
+    let rows = (area.height as usize).saturating_sub(1);
+    let mut card = app.assistant_card_lines(area.width as usize, rows, now_ms);
+    let scroll = app.assistant.card_at(&card, rows + 1);
+    let (body, offset, marks) = card_placed(&mut card, area, scroll);
+    (card, body, offset, marks)
+}
+
+/// The places of the lines of `card` that a screen of `rows` rows has, scrolled to `scroll`.
+pub(super) fn card_sight(
+    card: &super::assistant::rich::CardLines,
+    rows: usize,
+    scroll: usize,
+) -> Vec<usize> {
+    use super::assistant::rich::{rows_noted, Row};
+    let mut card = card.bare();
+    let area = Rect::new(0, 0, 80, rows as u16);
+    let (body, offset, _) = card_placed(&mut card, area, scroll);
+    let lines = card.lines.iter().skip(offset).take(body.height as usize);
+    let noted = lines.flat_map(rows_noted);
+    noted
+        .filter_map(|r| match r {
+            Row::Line(n) => Some(n),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Put `card` on `area`, scrolled to `scroll`: where it goes, its first line there, and what is said of
+/// those above and below.
+fn card_placed(
+    card: &mut super::assistant::rich::CardLines,
+    area: Rect,
+    scroll: usize,
+) -> (Rect, usize, [Option<String>; 2]) {
+    let total = card.lines.len();
+    let (body, offset, up, down) = card_window(area, total, scroll, &card.whole);
+    let last = offset + body.height as usize;
+    if let Some(l) = card.lines.get_mut(last.wrapping_sub(1)).filter(|_| down) {
+        // The rule over what is under `more`, with nothing of it in view.
+        if l.to_string().starts_with(super::assistant::MORE_RULE) {
+            *l = Line::raw("");
+        }
+    }
+    let end = card.pin_at(offset, last);
+    let end = match down {
+        true => card.cut_steps(offset, end),
+        false => end,
+    };
+    let under = card.steps.iter().filter(|l| **l >= end).count();
+    let up = up.then(|| match (card.start, offset) {
+        (None, _) => "↑ more".to_owned(),
+        (_, 1) => "↑ 1 line".to_owned(),
+        (_, n) => format!("↑ {n} lines"),
+    });
+    let down = down.then(|| match under {
+        0 => "↓ more".to_owned(),
+        n => super::assistant::rich::steps_more(n),
+    });
+    (body, offset, [up, down])
+}
+
 /// A card's links where they are on screen: its lines from `offset` on, in `body`.
 fn card_links(
     links: Vec<super::assistant::rich::CardLink>,
@@ -1460,6 +1619,9 @@ fn card_links(
 struct Model {
     areas: Areas,
     assist: Option<Assist>,
+    /// Where they go, and whether that is over what is drawn there.
+    suggestions_at: Rect,
+    over: bool,
     suggestions: Vec<super::model::Suggestion>,
     /// The one picked.
     picked: usize,
@@ -1467,6 +1629,34 @@ struct Model {
     list: Option<List>,
     peek: Option<Peek>,
     input: (Vec<Line<'static>>, (usize, usize)),
+}
+
+impl Model {
+    /// What of the open decision is in sight.
+    fn noted(&self) -> Vec<super::assistant::rich::Row> {
+        let (lines, from, offset, rows) = match &self.assist {
+            Some(Assist::Card {
+                lines,
+                body,
+                offset,
+                ..
+            }) => (lines, body.y, *offset, body.height),
+            Some(Assist::Screen { lines, .. }) => {
+                (lines, self.areas.list.y, 0, self.areas.list.height)
+            }
+            None => return Vec::new(),
+        };
+        let at = self.suggestions_at;
+        let over = |y: u16| {
+            let some = self.over && !self.suggestions.is_empty();
+            some && (at.y..at.bottom()).contains(&y)
+        };
+        let lines = lines.iter().skip(offset).take(rows as usize);
+        let lines = (from..).zip(lines).filter(|(y, _)| !over(*y));
+        lines
+            .flat_map(|(_, l)| super::assistant::rich::rows_noted(l))
+            .collect()
+    }
 }
 
 /// What the last frame showed where: the links on screen, and the list rows for the mouse and
@@ -1510,6 +1700,7 @@ impl Hit {
 }
 
 fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
+    let _still = super::assistant::once::still();
     let width = area.width as usize;
     let peeking = app.selected_session().filter(|_| app.peek);
     let inner_w = peek_inner(area.width);
@@ -1551,12 +1742,14 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let wanted = peek_parts
         .as_ref()
         .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
+    // What the Assistant mode's words can be completed with goes over the rows beside them.
+    let over = app.mode == ViewMode::Assistant && choices.is_none();
     let areas = layout(
         area,
         foot_rows(app, area.width as usize),
         wanted,
         input.0.len(),
-        suggestions.len(),
+        if over { 0 } else { suggestions.len() },
     );
     let mut hit = Hit {
         list: areas.list,
@@ -1646,21 +1839,13 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     });
     let assist = (app.mode == ViewMode::Assistant).then(|| {
         if app.assistant.card_open() {
-            let rows = (areas.list.height as usize).saturating_sub(1);
-            let mut card = app.assistant_card_lines(width, rows, now_ms);
-            let (total, scroll) = (card.lines.len(), app.assistant.card_scroll());
-            let (body, offset, up, down) = card_window(areas.list, total, scroll, &card.whole);
-            let last = offset + body.height as usize;
-            if let Some(l) = card.lines.get_mut(last.wrapping_sub(1)).filter(|_| down) {
-                // The rule over what is under `more`, with nothing of it in view.
-                if l.to_string().starts_with(super::assistant::MORE_RULE) {
-                    *l = Line::raw("");
-                }
-            }
-            card.pin_at(offset, last);
+            let (card, body, offset, [up, down]) = card_drawn(app, areas.list, now_ms);
             // Its links, where they are on screen.
             hit.links.extend(card_links(card.links, body, offset));
             Assist::Card {
+                title: (card.title)
+                    .filter(|(at, _)| card.start.is_some() && offset > *at)
+                    .map(|(_, title)| title),
                 cursor: card.cursor,
                 lines: card.lines,
                 body,
@@ -1695,7 +1880,21 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             }
         }
     });
+    let mut suggestions_at = areas.suggestions;
+    if over && !suggestions.is_empty() {
+        suggestions_at = completions_at(app, area, &areas, assist.as_ref(), suggestions.len());
+        let under = |y: u16| (suggestions_at.y..suggestions_at.bottom()).contains(&y);
+        // Nothing under it can be clicked.
+        hit.links.retain(|l| !under(l.y));
+        for (n, row) in hit.assistant.0.iter_mut().enumerate() {
+            if under(areas.list.y + n as u16) {
+                *row = None;
+            }
+        }
+    }
     let model = Model {
+        suggestions_at,
+        over,
         areas,
         assist,
         suggestions,
@@ -1723,14 +1922,26 @@ fn typed_at(frame: &mut Frame, at: Option<(usize, usize)>, area: Rect) {
 
 /// Draw the screen; returns where things went, for links, the mouse and page keys.
 pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
+    super::assistant::once::frame();
     let area = frame.area();
     let width = area.width as usize;
-    let (m, hit) = model(app, area, now, now_ms);
+    // What `enter` does is said by what this very frame has in sight.
+    app.assistant_reads_on(false);
+    let (mut m, mut hit) = model(app, area, now, now_ms);
+    let mut noted = m.noted();
+    if !app.assistant_sends_from(width, &noted, now) {
+        app.assistant_reads_on(true);
+        (m, hit) = model(app, area, now, now_ms);
+        // What has room only beside this shorter row of keys goes again once all of it was read.
+        let had = std::mem::take(&mut noted);
+        noted = m.noted();
+        noted.retain(|r| had.contains(r));
+    }
     let a = &m.areas;
 
     draw_header(frame, app, a.head);
 
-    if !m.suggestions.is_empty() {
+    if !m.suggestions.is_empty() && !m.over {
         frame.render_widget(
             Paragraph::new(suggestion_lines(
                 &m.suggestions,
@@ -1754,6 +1965,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
                 offset,
                 up,
                 down,
+                title,
             }) => {
                 frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), body);
                 let line = cursor.and_then(|(line, col)| Some((line.checked_sub(offset)?, col)));
@@ -1771,11 +1983,21 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
                         at,
                     );
                 };
-                if up {
-                    mark(frame, "↑ more", a.list.y);
+                if let Some(title) = title {
+                    let used = up.as_ref().map_or(0, |u| u.width() + 3);
+                    let room = usize::from(right - a.list.x).saturating_sub(used + 1);
+                    let title = Line::styled(
+                        format!(" {}", truncate(&title, room)),
+                        Style::new().add_modifier(Modifier::BOLD),
+                    );
+                    let at = Rect::new(a.list.x, a.list.y, right - a.list.x, 1);
+                    frame.render_widget(Paragraph::new(title), at);
                 }
-                if down {
-                    mark(frame, "↓ more", a.list.bottom() - 1);
+                if let Some(up) = up {
+                    mark(frame, &up, a.list.y);
+                }
+                if let Some(down) = down {
+                    mark(frame, &down, a.list.bottom() - 1);
                 }
             }
             Some(Assist::Screen {
@@ -1862,6 +2084,27 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
         }
     }
+    if m.over && !m.suggestions.is_empty() {
+        let at = m.suggestions_at;
+        // Whole rows: what is left of the ones under it would read as part of it.
+        let rows = Rect {
+            x: area.x,
+            width: area.width,
+            ..at
+        };
+        frame.render_widget(ratatui::widgets::Clear, rows);
+        // An empty row between them and what goes on: after them, or before those over the line.
+        let above = app.assistant.on_line();
+        let list = Rect {
+            y: at.y + u16::from(above && at.height > 1),
+            height: at.height.saturating_sub(1).max(1),
+            ..at
+        };
+        let (window, _) = fit_completions(m.suggestions.len(), list.height);
+        let width = at.width as usize;
+        let lines = suggestion_lines(&m.suggestions, m.picked, window, width);
+        frame.render_widget(Paragraph::new(lines), list);
+    }
     if app.help {
         let mut lines = help_lines(app, width);
         let rows = a.foot.height as usize;
@@ -1875,6 +2118,11 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         lines.extend(picker_detail(app));
         frame.render_widget(Paragraph::new(lines), a.foot);
     }
+    let at = a.list;
+    let buf = frame.buffer_mut();
+    let row = |y| (at.x..at.right()).map(|x| buf[(x, y)].symbol()).collect();
+    let rows: Vec<String> = (at.y..at.bottom()).map(row).collect();
+    app.assistant_drew(width, &rows, &noted, now);
     hit
 }
 

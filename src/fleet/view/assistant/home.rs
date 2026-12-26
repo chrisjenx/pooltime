@@ -11,8 +11,8 @@ use super::brief::Rec;
 use super::rich::CardLines;
 use super::sends::Way;
 use super::{
-    budget_text, clock, is_draft, one_line, option_label, risk_tag, suggestion_text, AItem, App,
-    Budget, Open, ProjectRow, Scope, Sel,
+    budget_text, clock, is_draft, once, one_line, option_label, risk_tag, suggestion_text, AItem,
+    App, Budget, Open, ProjectRow, Scope, Sel,
 };
 use crate::config::{Care, Level};
 use crate::fleet::proto::FleetSession;
@@ -84,12 +84,16 @@ pub(super) struct Has<'a> {
     pub asking: usize,
     pub to_check: Vec<&'a AItem>,
     pub handled: Vec<&'a AItem>,
+    /// The jobs they put off.
+    pub jobs: Vec<&'a AItem>,
     pub sessions: Vec<&'a FleetSession>,
     /// Those of them with a flag up that the owner has not dismissed: a to-do each.
     pub todos: Vec<&'a FleetSession>,
     pub row: Option<&'a ProjectRow>,
     /// Answers that came back and wait on their decision.
     pub not_sent: usize,
+    /// Those of them that may have arrived.
+    pub unsure: usize,
     /// Words of the owner's that were queued and don't go, but for those of an open decision.
     pub lost: usize,
     /// The sessions the owner just answered.
@@ -320,7 +324,11 @@ impl App {
     /// Whether nothing is needed for item `i`: the assistant would leave it. Not one with an
     /// answer of the owner's that did not go.
     pub(super) fn assistant_leaves(&self, i: &AItem) -> bool {
-        let leaves = || self.assistant_brief_of(i, None, self.wall_ms()).rec;
+        let leaves = || {
+            once::of_item("rec", i, 0, || {
+                self.assistant_brief_of(i, None, self.wall_ms()).rec
+            })
+        };
         let back = self.assistant.returned.contains_key(&i.id) || self.assistant.note_lost(i.id);
         !back && matches!(leaves(), Rec::Leave(_))
     }
@@ -347,6 +355,11 @@ impl App {
             for i in self.assistant_items(&ov.to_check) {
                 if !self.assistant.taken(i.id) && !self.assistant.is_off(i.id) {
                     out.entry(key(i)).or_default().to_check.push(i);
+                }
+            }
+            for i in self.assistant_items(&ov.jobs) {
+                if !self.assistant.is_off(i.id) {
+                    out.entry(key(i)).or_default().jobs.push(i);
                 }
             }
         }
@@ -390,7 +403,9 @@ impl App {
         for r in self.assistant.returned.values() {
             let i = &r.item;
             if self.assistant_visible(&i.session_id, &i.profile) {
-                out.entry(key(i)).or_default().not_sent += 1;
+                let h = out.entry(key(i)).or_default();
+                h.not_sent += 1;
+                h.unsure += usize::from(r.unconfirmed);
             }
         }
         out
@@ -596,7 +611,7 @@ impl App {
         }
         if !h.handled.is_empty() {
             return format!(
-                "I handled {} since {}",
+                "I answered {} since {}",
                 h.handled.len(),
                 clock(self.assistant.since)
             );
@@ -985,7 +1000,8 @@ impl App {
                         name_style,
                     ),
                 ];
-                let not_sent = (h.not_sent > 0).then(|| format!("{} not sent", h.not_sent));
+                let not_sent =
+                    (h.not_sent > 0).then(|| super::sends::did_not_go(h.not_sent, h.unsure));
                 let wait = age(now_ms, h.oldest());
                 let end = if wide {
                     sessions_at
@@ -1067,7 +1083,7 @@ impl App {
                 units.push(plain(Line::raw("")));
                 units.push(plain(Line::styled(
                     format!(
-                        " Since {} I handled {handled} for you",
+                        " Since {} I answered {handled} for you",
                         clock(self.assistant.since)
                     ),
                     grey,

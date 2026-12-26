@@ -105,6 +105,17 @@ enum Msg {
     /// The server has the owner's answer to this item.
     AssistantSent {
         id: i64,
+        /// What it put in front of that.
+        in_front: Option<String>,
+    },
+    /// It said "later" once more of a job that was put off: that stays, and nothing was sent.
+    AssistantKept {
+        id: i64,
+    },
+    /// The same, with its several answers in one message.
+    AssistantSentAsOne {
+        id: i64,
+        in_front: Option<String>,
     },
     /// What came of asking an item's session for what its question lacks.
     AssistantAsked {
@@ -135,6 +146,12 @@ enum Msg {
     },
     /// What an open item card asked for.
     AssistantCard(Box<assistant::CardFetched>),
+    /// What came of opening what an item has to look at.
+    AssistantLooked {
+        id: i64,
+        failed: std::collections::HashMap<String, String>,
+        opened: bool,
+    },
     /// The tail of an open card's conversation (`None`: it couldn't be read).
     AssistantTranscript {
         id: i64,
@@ -186,11 +203,31 @@ struct Screen;
 /// Whether the terminal takes the kitty keyboard protocol, so Shift+Enter can be told from Enter.
 static KEYS_ENHANCED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the terminal also says that a key is held, or let go of.
+static KEYS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Have the terminal say, when it can, whether a key is held or pressed anew, only while that counts
+/// ([`App::assistant_asks_held`]): nothing else that reads its keys expects it.
+fn tell_held(on: bool) {
+    if !KEYS_ENHANCED.load(Ordering::Relaxed) || KEYS_HELD.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
+    let mut out = io::stdout();
+    let _ = if on {
+        execute!(out, PushKeyboardEnhancementFlags(flags))
+    } else {
+        execute!(out, PopKeyboardEnhancementFlags)
+    };
+}
+
 /// Ask the terminal to tell Shift+Enter from Enter (when it can), as Claude Code does.
 fn enhance_keys(on: bool) {
     if !KEYS_ENHANCED.load(Ordering::Relaxed) {
         return;
     }
+    tell_held(false);
     let mut out = io::stdout();
     let _ = if on {
         execute!(
@@ -454,7 +491,7 @@ fn ui_loop(
     sends.append(&mut answers);
     app.flags_quit();
     for a in app.held_due(now, true) {
-        sends.extend(send_answer(&rt, &client, &tx, a));
+        sends.extend(send_answer(&rt, &client, &tx, with_images(&app, a)));
     }
     if !sends.is_empty() {
         let _ = rt.block_on(async {
@@ -498,6 +535,8 @@ fn ui_turns(
         app.page = hit.list_rows().saturating_sub(1).max(1);
         app.set_machines_overflow(hit.machines_overflow);
         app.width = size.width;
+        app.assistant_fits();
+        tell_held(app.assistant_asks_held(now));
         let mut action = Action::None;
         let mut wait = FRAME;
         // Whether an event since the frame may have moved what is on screen.
@@ -518,6 +557,10 @@ fn ui_turns(
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     moved = true;
                     app.handle_key(k, now)
+                }
+                Event::Key(k) => {
+                    app.assistant_key_up(k.code);
+                    Action::None
                 }
                 Event::Paste(text) => {
                     moved = true;
@@ -679,7 +722,9 @@ fn ui_turns(
                     c.set_automated(&id, on).await
                 });
             }
-            a @ Action::DismissFlag(_) => answers.extend(send_answer(rt, client, tx, a)),
+            a @ Action::DismissFlag(_) => {
+                answers.extend(send_answer(rt, client, tx, (a, Vec::new())))
+            }
             Action::Respawn(s) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 rt.spawn(async move {
@@ -749,11 +794,17 @@ fn ui_turns(
                     c.reply(&id, &text, &clipboard::load(&images)?).await
                 });
             }
+            Action::AssistantSaw { id, job } => {
+                let c = client.clone();
+                // Nothing to say when it fails: only another view doesn't know it then.
+                rt.spawn(async move { c.assistant_looked(id, job).await.ok() });
+            }
             a @ (Action::AssistantAnswer { .. }
+            | Action::AssistantAnswers { .. }
             | Action::AssistantAsk(_)
             | Action::AssistantSay { .. }
             | Action::AssistantSettle { .. }) => {
-                answers.extend(send_answer(rt, client, tx, a));
+                answers.extend(send_answer(rt, client, tx, with_images(app, a)));
             }
             Action::AssistantSetting { scope, level, care } => {
                 let (c, tx) = (client.clone(), tx.clone());
@@ -876,6 +927,21 @@ fn ui_turns(
                     Ok("marked wrong".to_owned())
                 });
             }
+            Action::AssistantLook(o) => {
+                let (c, tx, links) = (client.clone(), tx.clone(), app.links.clone());
+                rt.spawn(async move {
+                    let browser = |url: &str| crate::cli::client::open_browser(url);
+                    let (failed, opened) = assistant::looks::open(&c, links, &o, browser).await;
+                    let _ = tx.send(Msg::AssistantLooked {
+                        id: o.id,
+                        failed,
+                        opened,
+                    });
+                });
+            }
+            Action::OpenUrl(url) if !links::shows_here(&url) => {
+                app.set_status("not opened: that file could run something", true, now);
+            }
             Action::OpenUrl(url) => {
                 if !crate::cli::client::open_browser(&url) {
                     app.set_status(format!("could not open {url}"), true, now);
@@ -909,7 +975,7 @@ fn ui_turns(
         }
         // What was held long enough; opening a session leaves the page, so all of it then.
         for a in app.held_due(now, attach.is_some()) {
-            answers.extend(send_answer(rt, client, tx, a));
+            answers.extend(send_answer(rt, client, tx, with_images(app, a)));
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
@@ -950,19 +1016,61 @@ struct End {
     unsent: Vec<String>,
 }
 
+/// `a` with the images its words name.
+fn with_images(app: &App, a: Action) -> (Action, assistant::Images) {
+    let images = app.images_with(&a);
+    (a, images)
+}
+
+/// An image of answer `id` could not be read: its words come back, as nothing goes without it.
+fn unread(id: i64, text: String, e: &anyhow::Error) -> Msg {
+    Msg::AssistantRestore {
+        id,
+        text,
+        reason: assistant::unread_image(e),
+        unconfirmed: false,
+    }
+}
+
 /// Send one of the owner's answers (or more words for an answered session), ask what became of
 /// one, or dismiss a flag; what comes of it is a message. `None` for any other action.
 fn send_answer(
     rt: &tokio::runtime::Handle,
     client: &Client,
     tx: &Sender<Msg>,
-    a: Action,
+    (a, images): (Action, assistant::Images),
 ) -> Option<tokio::task::JoinHandle<()>> {
     let (c, tx) = (client.clone(), tx.clone());
     Some(match a {
         Action::AssistantAnswer { id, text, force } => rt.spawn(async move {
-            let msg = match c.assistant_answer(id, &text, force).await {
-                Ok(_) => Msg::AssistantSent { id },
+            let images = match clipboard::load(&images) {
+                Ok(images) => images,
+                Err(e) => {
+                    let _ = tx.send(unread(id, text, &e));
+                    return;
+                }
+            };
+            let msg = match c.assistant_answer(id, &text, &images, force).await {
+                Ok(v) => answer_went(id, 1, &v),
+                Err(e) => answer_failed(id, text, force, &e),
+            };
+            let _ = tx.send(msg);
+        }),
+        Action::AssistantAnswers {
+            id,
+            answers,
+            text,
+            force,
+        } => rt.spawn(async move {
+            let images = match clipboard::load(&images) {
+                Ok(images) => images,
+                Err(e) => {
+                    let _ = tx.send(unread(id, text, &e));
+                    return;
+                }
+            };
+            let msg = match c.assistant_answers(id, &answers, &images, force).await {
+                Ok(v) => answer_went(id, answers.len(), &v),
                 Err(e) => answer_failed(id, text, force, &e),
             };
             let _ = tx.send(msg);
@@ -972,8 +1080,15 @@ fn send_answer(
             session_id,
             text,
         } => rt.spawn(async move {
-            let msg = match c.reply(&session_id, &text, &[]).await {
-                Ok((_, r)) if r.ok => Msg::AssistantSent { id },
+            let images = match clipboard::load(&images) {
+                Ok(images) => images,
+                Err(e) => {
+                    let _ = tx.send(unread(id, text, &e));
+                    return;
+                }
+            };
+            let msg = match c.reply(&session_id, &text, &images).await {
+                Ok((_, r)) if r.ok => Msg::AssistantSent { id, in_front: None },
                 Ok((m, r)) => say_refused(id, text, &m, r.error),
                 Err(e) => answer_failed(id, text, true, &e),
             };
@@ -1008,6 +1123,17 @@ fn send_answer(
         }
         _ => return None,
     })
+}
+
+/// What the server's `v` says of answer `id`, given to `n` questions.
+fn answer_went(id: i64, n: usize, v: &serde_json::Value) -> Msg {
+    let in_front = v["in_front"].as_str().map(str::to_owned);
+    match v["sent_as"].as_str() {
+        // A bare "later" to a job that was put off already: nothing went.
+        Some("kept") => Msg::AssistantKept { id },
+        Some("message") if n > 1 => Msg::AssistantSentAsOne { id, in_front },
+        _ => Msg::AssistantSent { id, in_front },
+    }
 }
 
 /// The words `text` to a session that `machine` answered with `error`: it did not take them, or
@@ -1286,6 +1412,12 @@ fn answer_failed(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg {
     };
     let reason = match refused {
         Some(r) if r.message.contains("already resolved") => assistant::ALREADY.to_owned(),
+        Some(r) if r.code.as_deref() == Some("answered_first") => {
+            "answered in the session first".to_owned()
+        }
+        Some(r) if r.code.as_deref() == Some("hidden_label") => {
+            "part of that label is hidden: answer in your own words".to_owned()
+        }
         _ if unconfirmed => assistant::UNCONFIRMED.to_owned(),
         Some(r) => r.message.lines().next().unwrap_or_default().to_owned(),
         None => "can't reach the fleet server".to_owned(),
@@ -1428,6 +1560,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(*fetched),
+            Msg::AssistantLooked { id, failed, opened } => app.assistant_looked(id, failed, opened),
             Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
             Msg::AssistantPeek { id, peek } => app.assistant_card_peek(id, peek.map(|p| *p)),
             Msg::AssistantSettingStored {
@@ -1442,7 +1575,15 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::AssistantSettingFailed { scope, level, care } => {
                 app.assistant_setting_failed(&scope, level, care);
             }
-            Msg::AssistantSent { id } => app.assistant_sent(id, now),
+            Msg::AssistantSent { id, in_front } => {
+                app.assistant_sent_with(id, in_front);
+                app.assistant_sent(id, now);
+            }
+            Msg::AssistantKept { id } => app.assistant_kept(id, now),
+            Msg::AssistantSentAsOne { id, in_front } => {
+                app.assistant_sent_with(id, in_front);
+                app.assistant_sent_as_one(id, now);
+            }
             Msg::AssistantAsked { id, end } => app.assistant_asked(id, end, now),
             Msg::AssistantRestore {
                 id,

@@ -195,12 +195,25 @@ mod tests {
         assert_eq!(watching(reads, false, SHORT), Ok(None), "no input");
         let reads = move |there: &AtomicBool| answer(stdin, &path, there);
         assert_eq!(watching(reads, true, LONG), Ok(None), "gone, no input");
-        // Once the agent has it, there is no limit.
-        let slow = |there: &AtomicBool| {
-            there.store(true, Ordering::Relaxed);
-            std::thread::sleep(SHORT * 5);
-            Some("x".to_owned())
-        };
-        assert_eq!(watching(slow, false, SHORT), Ok(Some("x".into())));
+    }
+
+    /// Once the agent has the input the owner may take their time: the limit is for reaching it.
+    #[test]
+    fn there_is_no_limit_once_the_agent_has_it() {
+        const REACHED: Duration = Duration::from_secs(1);
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s");
+        let l = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut line = String::new();
+            let mut from = BufReader::new(c.try_clone().unwrap());
+            from.read_line(&mut line).unwrap();
+            std::thread::sleep(REACHED * 2);
+            let _ = c.write_all(b"{\"answers\":{\"Which color?\":\"Red\"}}\n");
+        });
+        let ask = move |there: &AtomicBool| answer(input().as_bytes(), &path, there);
+        let out = watching(ask, false, REACHED).expect("it ends");
+        assert!(out.expect("the answer it waited for").contains("Red"));
     }
 }

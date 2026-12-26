@@ -2461,7 +2461,10 @@ simple endings such as "merged", "keys", "deployment", "migration" or "publicati
 is held with the reason "keyword screen: WORD": merge, release, tag, deploy, publish, public,
 force-push, push --force, push -f, delete, drop, rm -rf, rm -fr, rm -r, purge, migrate, pay,
 paid, purchase, invoice, price, email, message, slack, tweet, post, secret, token, password,
-credential, key. At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
+credential, key. The same goes for an act that can't be taken back in other words, whatever its form and with
+words between: remove, squash, truncate, charge or discard something, close an account, empty a bucket, notify
+your customers. What does such a thing is [never guessed at](#the-decision-as-a-dialog) either; a word that only names it
+is held here alone. At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
 unless the care is `relaxed` and the reply rests on one of your standing rules that is in the
 profile's file (a new profile's starting file has none, so nothing gets past the screen there until
 you add one). Merge, release, tag, deploy and publish hold even then: those are yours.
@@ -2482,12 +2485,19 @@ those missing from a stall it holds for you, the assistant can ask the session f
   it would ask for, and `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
   question named; what only an earlier look found missing still holds the item, and is yours to ask for.
 - Once per question: not again until you have written in that session yourself, by the command neither.
-- Never into an open question dialog or a permission prompt (it would count as the answer), never in a session you
+- Never into an open question dialog or a permission prompt (it would count as the answer). One exception, only when
+  you ask for it: a dialog with one question whose [hook](#each-question-of-a-dialog-its-own-answer) waits takes
+  the message as words of its own, which say that they are no answer. Never in a session you
   are driving or have open in a terminal, and never when the session has moved on or is working again. The command is
   refused there too. An item refused for a dialog, or because the session was asked before, is no longer offered; after
   any other refusal it still is.
 
-The item stays under Needs you meanwhile. When the session asks again, its new question takes the item's place. At
+The item stays under Needs you meanwhile. When the session asks again, in words or with nothing but a
+new dialog, its new question takes the item's place. A dialog about something else doesn't: nobody has answered the
+first question then, so both are listed, and an answer to one from a view closes only that one, also
+once the session stops on other words. The others close as ever: when the session settles them itself or asks something new, when it
+fails, is stopped or is gone, when you write there yourself, or on `x`. What the
+session asks in its text beside that dialog is listed too, in the first question's place if it is about that. At
 `safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
 answer, or when the session stops without asking anything more, or on the same words.
 
@@ -2632,11 +2642,72 @@ there before anything was read:
 
 - `asked_at`: when the session wrote the message that asks (Unix ms). Left out when its machine does
   not say (an older agent); `created_at` is when it was listed.
-- `looks`: up to 8 `{"label", "target"}` that message links to, in its order: `https://` addresses, and
-  the pictures, pages, `md` and `pdf` files it names by a link or a whole path. A relative path is put
-  after the session's folder, and one in its home starts with `~/`. A label that is or names an address
-  gives way to the name of the host it opens. Kept as the other text is, so not for a profile without `store_text`
+- `looks`: what there is to look at, up to 24 `{"label", "target"}`: what the dialog (each question, its
+  options, their descriptions and previews) and the message link to, in their order: `https://` addresses, a server of the session's own (`http://localhost:…`, or any other name of its machine for itself, read as a browser reads it: `0.0.0.0`, `[::1]`, `127.1`, `….localhost`),
+  any file a link names, and the pictures, pages, `md` and `pdf` files written out as a path; then the
+  issues and pull requests that the question, the brief, the answers and the message name: `owner/repo#12`,
+  and `#12` where the text calls it an issue or a pull request, or the session worked with that number
+  itself, and names no other project beside it ("infra #36" is nobody's). An issue of another tracker
+  that the dialog names (`ABC-1710`; without a dialog, the text around the question) opens at the address that the
+  session's messages or dialogs gave, or that you typed (not what you quote). Where two of those are of different workspaces
+  (`https://linear.app/<workspace>/issue/`, `https://<host>/browse/`) both are there as far as there is room, the session's first, each a `maybe`, and
+  the row says whose each is (`ABC-1710 (linear.app/acme)`). No address is ever guessed or replaced: without one an issue is only named,
+  with `wont: "no address"`, where the judge names it. A label that looks like a file on
+  a link to a web page says where that is (`notes.md (example.com)`). A relative path is from the folder the session worked in when it wrote it, its
+  worktree for one that has its own; where the file isn't there but is in the checkout of that worktree, it is that one. It is one
+  look, and `gone` where it is in neither, or where the session looked from another folder and nobody checked this one. The view's links
+  go by the same folder (`asked.folder`); for an item without it, from an older agent, by the session's own and what was found. The same path in another repository is another look. One in the session's home starts with `~/`. A label that is or names an address
+  gives way to the name of the host it opens, and a host in another alphabet is shown as it is looked up (`xn--…`). Kept as the other text is, so not for a profile without `store_text`
   once the server has restarted.
+
+  Where the judge names something to look at first, or the question asks about something shown ("Are the
+  seven drawings good?"), and none of these is that, code looks further, in the last 48 MB of the
+  transcript, and takes only what the question says of it: a link of an earlier message where its label, file
+  name or line shares a telling word with the question (two of them beyond an hour, up to a day), or the
+  links of the last message within the hour that has any of the kind the question names; else files that the
+  session's tools wrote or sent. Nothing else is taken: no link is better than another one. `maybe: true`
+  says that the match is weak: only the kind fits and the question doesn't name it, one word of several
+  fits, it is more than an hour old, or there are fewer than the question counts. Where nothing sure is found, what the
+  question and its message link to is a `maybe` too, whatever it is called; the `ask` for the `link` is then offered,
+  not suggested. What was found in an earlier message, or made before, has `at`, when
+  it was written (Unix ms), and `from: "made"` for a file: one that `Write` or `Edit` wrote or a command's
+  output names (`-o`, `>`, the target of `cp` and `mv`) and that is newer than that command, never one that
+  was only read. A folder a message names stands for its `index.html`, or for the files in it. The judge
+  never gives a target.
+
+  The session's machine looks whether each file opens, by the rules it [opens files by](#files-from-remote-sessions),
+  when the item is made: `wont` says why one doesn't (`gone`, `folder`, `big`, `refused`). It never
+  goes into a folder that macOS guards (Desktop, Documents, Downloads, …), as that may ask someone who isn't
+  there: such a file has `unchecked: true`, and is opened only when you do. An older agent says
+  none of this; the messages since you last wrote are then all that is searched. With nothing to
+  open of what the judge says to look at, the item's `ask` offers to ask the session for the `link` (a pull
+  request counts only where it may be meant: it is not "the drawings"). A document that is
+  not in the session's folder but on the repository's default branch is linked to on GitHub.
+- `brief.job` and `brief.todo`: the question wants you to do something yourself (not only to tell something: "What is in the way?" is no job), and what exactly:
+  up to 24 `{"do", "value", "open", "note", "from", "link"}`, `from` being `message` (the one that
+  asks), `an earlier message`, `a later message` or what the message names (`issue #163`, `docs/ops/shop.md`), and `link` where that opens. `do` is the source's own line; where that is a name and a value (a row of a table, `Retention: 30 days`), code cuts `value` out of it
+  (`do` ends in it). `open` says that it is not settled: that part is then its `note`, and `do` begins with
+  "Not settled yet: ", for a view that doesn't know `open`. `brief.job_what` is
+  the job in one clause, and left out where it has a value that the texts don't; `brief.job_where` the place
+  (`label`, and a web `target`), both only as the texts have them.
+  Only lines that the judge
+  quoted are steps, in the order they stand in, each by its place: the same words may be there twice.
+  `brief.passages` has where they stand, as written: `{"from", "link", "at", "of", "rest", "lines"}`, `at` being
+  when another message than the asking one was written, `of` how many lines the passage has and `rest` how many
+  more its text has. Each of `lines` is `{"n", "text", "deep", "step", "extra", "over", "after", "joined", "code"}`: `n` its place
+  from 1 to `of` (one that isn't there was left out: 60 lines and 8 KB at most, the steps first), `text` with its
+  markdown, `step` which of `todo` it is, `extra: true` a step for which `todo` has no room, `over: true` what says what the steps under it are (the line that leads
+  the list in, a table's head, the item they are in), `after: true` the line right after the last step (the ones right before and after each step are there before any other), whatever it
+  says (shown, dimmed, wherever that step is: it may turn the steps around), `joined: true` a further sentence of one paragraph, `code: true`
+  no markdown. A line without `step` or `extra` is only there to read: a client never shows it as something to do, and
+  one that shows fewer lines than `of` and `rest` together says so. `brief.also` names every other place that may have steps, whether it
+  does or not: `{"label", "link", "at", "why", "other", "more"}`, `why` having what the judge didn't get of it
+  (`unread`, `skipped`, `cut`, `section`, `comments`, `stranger`). In this order: what the message that asks names,
+  what the passages name, what was not read or not all, and then, with `other: true`, earlier messages with a list.
+  Issues, pull requests and documents that only the session's other messages name are one last entry (`7 named in its
+  other messages`); `more` is how many an entry only counts. A job without steps only means that none were found: `ask` then offers
+  to ask for the `steps`, and that is the suggestion only where there are no `passages` and `also` has nothing but those with `other`. Only you ask for a
+  `link` or `steps`: the assistant doesn't by itself, at any level.
 - `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
   restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
   that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is
@@ -2646,7 +2717,12 @@ there before anything was read:
   only the short parts (`short: true`: no `text`, descriptions or previews, and 200 characters of each
   question, header and label); `…/items/{id}` has it all. A label is sent as it stands: one with
   `cut: true` goes on, so never send that (a dialog with a label over 200 characters has no
-  ready-made answers either).
+  ready-made answers either, and a label with a masked part, `•••`, is none of them). For a question in
+  text, `quote` is the question as it stands in `text`; when it was asked more than once, `first_at` and
+  `times` say since when and how often, and `earlier` (`at`, `text`; 3 at most) what else it asked before.
+- `since`: what the session did after it asked, where it went on: `messages` (with `at_least` when older ones
+  are no longer read), `newest` (the first sentence of the last one) and `stopped_at`. `brief.since` is the
+  judge's one line on it. Counted anew at each look at the session.
 - `unread`: `{"why", "next_at", "final"}` while no judge has read it (and nothing at `watch`, where
   none does). On an item with a verdict it says that nobody could tell whether its question still
   stands after the session stopped on other words; the item keeps its own `reason` and brief. `next_at` (Unix ms) is left out where the time is not known; `final` means it is not
@@ -2666,10 +2742,88 @@ there before anything was read:
 Only what was seen before a machine went away is listed: a session that stops while its machine is
 offline shows once that is back. The item's `reason` says the same in words ("couldn't judge: daily run cap reached").
 
+#### The decision as a dialog
+
+With `assistant_dialog` in `server_capabilities`, `brief.dialog` has the decision in the shape of Claude
+Code's own question dialog, a question each:
+
+```json
+{"header": "Empty page", "question": "Which of these should the empty page open with?", "whose": "its_list",
+ "options": [{"label": "A) the last five searches", "description": "It keeps them in the browser."},
+             {"label": "B) the best sellers"}],
+ "pick": [1], "basis": "answer", "why": "You wanted the best sellers first on the home page too."}
+```
+
+| `whose` | The question | Its options |
+|---|---|---|
+| `its` | the session's open dialog, word for word | the same |
+| `its_list` | a whole sentence of the session's, word for word | its list: every item, whole and in its order; what an item goes on with is in `description` |
+| `my_options` | a sentence of the session's, word for word | the assistant's |
+| `my_wording` | the assistant's: the session's can't be read alone | the assistant's |
+| `nothing_asked` | the assistant's: the session asked nothing, not even for something to be done | the assistant's |
+
+The server compares the words with what the session wrote and goes by that, not by what the judge claims. An open dialog is never the judge's to word: only the picks are, and those only while the options
+are the ones it read.
+
+- `pick`: the options (from 0) the assistant would take, several only with `multi_select`; `basis`: what that
+  rests on, `rule`, `answer` (of yours, or your own words) or `guess`; `why`: one sentence, also on why there is
+  no pick. A pick that names no option is dropped. What the session itself recommends is no basis
+  ("It recommends 1; I have nothing of yours on this.").
+- `lasting`: an answer does something that can't simply be taken back. It has a pick only from a rule, or from
+  your own words on this very thing (a merge also from your answer to a like one), and a view shows that without
+  choosing it for you. The words of the question, the options and their descriptions decide, by what they do, as well as
+  the judge: "Post it to the channel" or "Drop the old column" lasts, a word that is only the topic ("What colour
+  for the price?", "Shows an error message") doesn't. What the assistant would send is held on either. No option of such a question is ever a guess, not even the harmless one; where the judge says it can't be undone and not of which question, all
+  of them last. `why` names an act only where the sentence that asks, the header or an option does: where only
+  what leads up to the question names one ("nothing is deployed yet"), there is no pick either, and the judge's reason stays. A sentence that says nothing by
+  itself ("Shall I go ahead?") is about what stands before it, and `why` is, too. Your own words count only where code found them in the session, typed by you.
+- With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
+  before you opened something.
+- On a job, an option `means` `done` or `later`, and `done` is never picked. Where nothing says the steps and
+  the session can be asked, the last option is the assistant's own (`means: "ask"`): it is no answer (the
+  answer route refuses it) but the `ask` route.
+- It is left out where no judge read a question in text, for a permission prompt, and by an older server or agent.
+  A dialog the session opened is never taken for a permission prompt, whatever its options are called ("Approve",
+  "Reject"): it is read and shown like any other. The assistant still never answers one that asks for approval.
+  `needs`, `parts`, `suggested_answers` and `recommend_*` still say the same as far as they can; `needs` and the
+  `ask` of a part are the sentence that asks, where a question is longer than 160 characters. Several
+  picks to one question are only in `dialog`.
+- It stays on an answered item, with `answers` (also for what the assistant sent) saying what was answered.
+
+`POST …/items/{id}/looked` says that you opened something of what there is to look at (`looked_at`), or with
+`{"job": true}` that you saw what a job asks of you (`job_seen_at`). The first time counts, for every view.
+
+**A job you put off.** An answer to a job that says it is not done yet (an option that `means` `later`, or words
+such as "Later" and "Not yet") goes to the session and closes the item, which is then listed under `jobs` with
+`later` (`at`, `text`) and waits on nobody. The `answer` route takes another answer to it: a bare "later" again,
+with nothing else said, is only noted (`sent_as: "kept"`). Anything else goes to the session, with
+`You asked: "…"` in front where those are its words, else with what the job is, and takes the job off unless it
+puts it off once more. That is refused with `409` while a dialog or permission prompt is open there
+(`code: "dialog"`), and where nothing says any more what the job was. `dismiss` takes it off too, and so does
+the session when it asks for the same job again: the same `job_what`, the same question about it in other words ("Set the data form", "Fill in the
+store's data form"), or, where one of the two has no `job_what`, the same question in the same message. In doubt
+both stay ("Is it done?" fits any job).
+
+**Answered in the session.** When an item closed because you wrote to its session yourself, or answered its dialog
+there, it is listed under `answered` with `answered` (`at`, and the start of your `text`); never with what
+pooltime or the assistant sent there. It needs an agent that says `judge_dialog`. The server knows its own by the
+lines it delivered: the agent gives those of your message as hashes under a salt that the server makes for that one
+question, so no view, log or file has a hash that a short line could be guessed from.
+
 `POST /fleet/v1/assistant/items/{id}/answer` takes `images` beside `text`, as
 `POST /fleet/v1/sessions/{id}/reply` does and within the same limits (`assistant_images` in
 `server_capabilities`). An item is answered once: a repeated request is refused with `409` and sends
-nothing. A `409` with `code: "moved_on"` sent nothing either and leaves the item open. A `502` with
+nothing. A `409` with `code: "moved_on"` sent nothing either and leaves the item open; `"force": true` sends it
+anyway. It is not refused where all that happened since the question is what pooltime sent there for the session's other
+items, and what it said on that; it is when you wrote there yourself, the session asks something new, or a dialog or
+permission prompt is open.
+
+Unless the question is still the last the session said, your words go with it in front, forced or not:
+`You asked: "…"`, or `About what you asked of me before (…):` where those aren't its own words. The response then has
+that line as `in_front`; `owner_text` stays your words alone. The assistant's own replies are never sent to a session
+that went on.
+
+A `502` with
 `code: "queued"` ("the reply is queued ...") means that the session's machine has the words and could
 not start the session: they go when it next starts, and the item is answered (`queued: true`), so do not
 send them again. Moving such a session does not take the waiting words along unless it is asked to wrap up
@@ -2699,7 +2853,7 @@ answer counts. In place of `text`, the route above takes `answers` (`assistant_a
 - An open item has `hook: true` while a hook waits beside its dialog, and the session has
   `dialog_hook`, the dialog's id. Without a hook, `answers` are sent as one text, as above: the
   first question gets all of it. The response's `sent_as` says which it was, `answers` or
-  `message`.
+  `message`; or `kept`: a bare "later" to a job you had put off before is noted, not sent.
 - The item is closed as answered, with `answers` on it: kept only for a profile that stores text.
   For any other they are on their way in memory only.
 
@@ -2843,7 +2997,7 @@ only a guess (`· 2 guesses`, never counted as ready; several questions of which
 as one, and their own line says `2 questions · 1 ready`), how many need nothing (`· 1 to leave`, not counted as decisions), how many wait for a session that was [asked first](#asking-the-session-first) (`· 1 asked`, neither), how many open pull requests fail their checks (`1 PR failing`, in red; drafts don't count), what is to check, its sessions, its level (with the care when it isn't `normal`, and "move to autopilot?" when
 the figures argue for it) and the longest wait. A project with one decision names its always-ask risk
 in red instead ("deletes data", "spends money", "goes public", "contacts someone", "physical step",
-"secrets", "risky deploy"). Under "Nothing needs you" are the rest, with what they are doing. Under
+"secrets", "risky deploy"; a [job](#the-question-dialog) that is only physical has none). Under "Nothing needs you" are the rest, with what they are doing. Under
 the cursor's project are its first three decisions, one to a line, each with what the assistant would
 say to it (in amber `your words, not sent` where an answer of yours waits), and how many more there are. On a
 screen of under 30 rows it is one line: the first
@@ -2870,10 +3024,10 @@ those that ask nothing. From 158 columns the right side lists the decisions inst
  Nothing needs you
   acme/analytics            4 working                            4, 4 working      safe
 
- Since 13:46 I handled 3 for you
+ Since 13:46 I answered 3 for you
 ```
 
-The last line is there when I handled any.
+The last line is there when I answered any.
 
 The order is most decisions first, then the longest wait. It is worked out when you come to the
 screen and holds while you are on it. When there are more projects than rows it scrolls (`↓ 3 more
@@ -2902,13 +3056,19 @@ opening a session:
 
  Decisions                                                   enter sends · u undoes it within 5s
 ❯ Empty-cart copy                                                              checkout-copy · 2h
-    Pick the short or the friendly empty-cart line.
-    Now        PR #88 has both drafts
-    Done       Both passed review
+    It asks    Both drafts passed review and are in PR #88.
 
-    I'd say    1  Keep the short one                                                    tab agree
-               2  Use the friendly one
-    Why        You said this the last 3 times a shop-app session asked you something.
+    Ask · Copy · its question, my options
+
+    Which line should the empty cart show?
+    ❯ ✦ 1. Keep the short one
+           "Your cart is empty." It fits every language.
+        2. Use the friendly one
+           Two lines on a phone.
+        3. Type something else
+    ✦ I'd say · You chose the short one on the wishlist page too.
+
+    enter to submit · 1-3 to pick · space to add a note
 
   Coupon stacking                                                                    coupons · 1h
     Decide whether two coupons stack.                              guess "One coupon per order"
@@ -2922,10 +3082,12 @@ pull requests (`Sessions  12: 4 wait on you · 5 working · 3 done`, `Open  #88 
 
 A decision is called by its topic when the judge wrote one, else by the first clause of what it needs
 of you (all of it up to 48 characters). It has the same name open or not; on a line that is not open the rest of
-that sentence follows in grey, where all of it fits.
+that sentence follows in grey, where all of it fits. A topic has up to 60 characters and is cut only where its row is
+full: the name of the session goes first.
 
-The decision under the cursor is open: the card's brief (below) and its answers, each in full. Once `enter` would send, a line under its answers says
-[what that does](#what-sending-does) (`enter  merges #12`). On an answered line the cursor shows
+The decision under the cursor is open: what the session said, and [the question dialog](#the-question-dialog); one that has
+no dialog (a permission prompt, a nudge, anything from an older fleet server) shows the card's brief (below) and its answers, each in full. Once `enter` would send, a line under its answers says
+[what that does](#what-sending-does) (`enter merges #12`). On an answered line the cursor shows
 the whole reply, an answer to a line. The others are two
 lines each, or one where the judge wrote no topic: the second would say the first again. When not all of them fit, room goes in this order: the blank lines between the closed
 decisions, those around the open one, the one inside it, the closed ones' second line, then of the
@@ -2937,7 +3099,7 @@ left alone, each by the longest wait; the order holds while the page is
 open, and what arrives meanwhile goes last (`· 1 new`). Above them, under `To do`, is a line for each
 session of the project that has a flag up, with what it needs you to do. They take half of the screen at most, and one
 line in all on a very short one while the cursor is on something else. Below them are the project's other sections:
-Working, Other sessions, To check and Handled since you last looked. They are folded, and open on a page with nothing
+Your jobs (what you put off), Working, Other sessions, To check and Answered for you. They are folded, and open on a page with nothing
 to decide. The [sessions](#the-sessions-of-a-project) of a folded one are named on its line. From 158 columns the right side shows
 what the open decision's session said and its recent lines (and, on the first screen, the decisions of
 the project under the cursor).
@@ -2945,22 +3107,148 @@ the project under the cursor).
 | Key | Does |
 |---|---|
 | `↑` `↓`, the wheel, a click | move between the to-dos, the decisions and the sections; a click never agrees, picks or sends |
-| `tab` | agree: the suggested answer, or [asking the session first](#asking-the-session-first), gets a tick; any other suggested action is done at once. It never sends |
-| `1`-`9` | tick that answer; of several questions, answer the marked one |
+| `tab` | agree: the suggested answer, or [asking the session first](#asking-the-session-first), is picked; any other suggested action is done at once. It never sends |
+| `1`-`9` | pick that answer; of several questions, answer the marked one |
 | `backspace` | of several questions, back to the one before |
-| `space`, `r` | write your own words under what the cursor is on: a question, an answered decision (more for its session), a to-do (to its session) or a session |
+| `space`, `r` | write your own words at what the cursor is on: a question (a note, where an option is picked), an answered decision (more for its session), a to-do (to its session) or a session |
+| `ctrl+v` | put the image on the clipboard in what you write |
 | `/` | write on the line at the bottom: new work in this project (below) |
 | `enter` | send what is given (see below). With nothing given it does nothing; with nothing left to decide, and once no answer is held, it opens the next project of the profile (a dismissed to-do goes then) |
 | `u` | take back the newest of what is held, an answer or a dismissed to-do; else bring back what `x` took off the list, the latest first; else undo a reply the assistant sent |
 | `→` | the item's card; on a session's row or a to-do, the session; on a section, open or close it; on `14 older ▸`, show them |
 | `o` | open the session |
 | `b` | open the pull request the footer names in the browser: the one the brief mentions, else the newest open one, else the newest draft; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
+| `v` | open what the decision has to look at (its `Look at` row), else its pull request |
 | `x` | take the decision off the list (`u` brings it back, unless the session has an open stall item, held or a shadow reply waiting, or a newer item by then). On a to-do: dismiss it, held for 5 seconds like an answer (`dismissed · sends in 3s · u take it back`) |
 | `t` | take the session over, or hand it back |
 | `k` / `w` | a reply it sent, or would have sent, was right / was wrong (with an optional note). Only kept replies count toward `autopilot` |
 | `l` / `L` / `c` | the project's level / this session's own level / the project's care |
 | `ctrl+c` | clear the answer to one question: the words being typed, else the marked question's, else the last one given (`ctrl+y` while writing puts the words back); with nothing given, press twice to quit |
 | `←`, `esc` | back to the projects (`esc` first stops writing, then takes the ticks off: `esc clear ticks` where words stay) |
+
+#### The question dialog
+
+A decision looks and works like Claude Code's own question dialog, filled in by the assistant. `✦`, on a colour of
+its own with the option in bold, marks what the assistant would answer. It stays there when you pick something else,
+and is never on what only the session recommends (`(Recommended)`). The title says whose words you read: `its question,
+my options`, `my wording of its question`, `it asked nothing; my question and options`. The row under the options says
+why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
+
+- **A question is shown as it was written**, in its order: what leads up to it under `It asks`, the sentence that asks
+  in white, and what follows it (a condition, a command) in grey straight below. Over 160 characters, or on several
+  lines, that is the last sentence that ends in a question mark; not one in quotes or in code, and one of a list only
+  where no other asks. Where none does, or two sentences or more follow it, all of it is the question. Of a message in
+  prose what stands around the question is shown the same way.
+- **What has no room gives way** in this order: the options' own words to a row each, then what leads up to the question,
+  from its start (its last two rows stay), then the options' own words, and last what follows the question. What is
+  missing is said where it stood: `… 8 lines before this`, `… goes on: 3 more lines`.
+- **What was not all on screen is read before it goes.** Where something of the question itself, or of what follows it,
+  is missing, `enter` sends nothing: it opens the card there (`enter for all of its question`), and each further one goes
+  on by a screen, whose first row was the last one before (`enter to read on`). At the end it goes to the options, and
+  from there it sends. With several questions that holds for each: `enter` goes from `Submit` to the first one that was
+  not read, on through it, and back. The window is too small only where a row of the question, what is picked and what
+  `enter` does have no room together.
+- What a session wrote before it opened a dialog is mostly where it stands, so only the card has that (`→ all 8 lines`).
+- **An address always shows whole.** A path does where its row has the room; else its middle gives way
+  (`config/…/settings.toml`), never its first folder or its name, and its link opens the whole. Two that would read
+  the same are both whole, and so is one that changed since you looked. What is sent is the text as the session wrote it.
+- **`enter` sends what the pointer (`❯`) is on**, and the row above the footer says so. The pointer starts on the
+  assistant's pick when that rests on a rule or an answer of yours. A guess and an answer that does something lasting
+  are only marked: `tab` or the number picks it, then `enter` sends. With something to look at first, a job, or a
+  question that was not read, there is no pick.
+- `↑` `↓` move the pointer and at the ends leave the decision; `1`-`9` pick; none of them ever sends. `tab` goes back to the
+  assistant's pick, `esc` to how the decision opened. The words you wrote stay.
+- **An answer goes only as the last screen showed it.** Every key that sends one (`enter`, `y` at `Send anyway?`) passes
+  the same check: the question, what is picked, your words, note and images, and the row that says what lasts were all on
+  the last screen drawn. Else nothing goes, what was missing comes in sight, and it says `look again`. A window too small
+  for all of it says so while it is.
+- The session's message comes a moment after the decision (`reading its message…`): no answer goes before it is here, or
+  before it says `couldn't read its message`.
+- When the session's message, the question, an option or what it says, their order, the pick, or whether an answer lasts
+  changed since the decision was in front of you, the first `enter` says `what it asks changed: look again` and sends
+  nothing. Another reason for a pick is no change.
+- **Your own words** go on the last row, `Type something else`: its number, or `space` with nothing picked, writes there.
+  `space` on an option adds a note to it (`Note: …`), and `backspace` at its start makes it your own answer. Picking an
+  option after you wrote your own words makes them its note, as in Claude Code. `r` is `space`. On an option other letters
+  are commands, never an answer.
+- **On the text field you just type.** Where the pointer is on that last row, and a question without options opens there,
+  the first key is the first of the answer, whatever it does elsewhere (`o`, `x`, `u`, `?`), and so is a digit: `30 days`
+  picks nothing. The hint says `type your answer · ↑ for the options`, and numbers pick there; without options it says
+  `esc for other keys`: after `esc` letters are commands again, digits never are. In an empty field the arrows and `tab` do
+  what they do elsewhere.
+- **A letter meant for what is gone does nothing.** When a question closes by itself, or changes so that the text field is
+  not where you are any more, while you are about to type, letters, digits, `space` and `enter` do nothing until you pause for
+  700 ms, and for 1.5 seconds at the least (`it changed: letters wait until you pause`, `that question closed: …`). A paste, an
+  arrow, `tab` or `esc` ends that. Once you write no letter is dropped: a change shows, and the next `enter` is only a look. After `Send anyway?` the `y` or `n` that answered it does nothing while it is held. Where the
+  terminal doesn't tell a held key from another press, the same letter waits for 0.6 seconds.
+- **Words are never lost, nor sent with something else.** When the question they were for is another now, a row says
+  `1 kept, not sent: "…"`: `space`, then `ctrl+y`, puts them in, `ctrl+c` clears them. Asking the session first takes no
+  words: yours stay here. Those of a decision that closed stay on its row, beside an answer that came back, and are in its
+  dialog again when it is asked again. Such a decision still has what it asked and its options, without numbers, with
+  `✔` at what you gave.
+- **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You left out 1 and added 3.`).
+- **Several questions** are tabs, `Ask  Guests ✔   Extras   Submit`: `←` `→` switch, and an answer goes on to the next
+  question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every question, whole
+  where it has up to 3 rows with what follows it and there is room for them, and its answer with why, and which are yours, and is
+  the only tab `enter` sends from: elsewhere it goes there once each question has one. A question that is cut there (`…`)
+  and was not read on its own tab is read first: `enter` goes to it, on the card. Without [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as
+  one message, and `Submit` says so.
+- `enter` does nothing for 600 ms after the cursor came to a decision by itself (`enter in a moment`).
+
+**A job for you** has its steps above the question: what to set, where, each value as the session or its issue has it,
+and `not settled` for what is still open.
+
+```
+    Your job   Set these 3 values, from #52
+    Where      Store console › Data safety
+                 Field           Answer
+               ▸ Email address   Collected
+               ▸ Payment card    Not collected
+               ▸ Advertising ID  not settled · #52 waits for marketing's answer
+                 The rest of the form stays as it is.
+               → 13 of 19 lines as written · Also see: #57 (not looked at)
+```
+
+- `▸` marks a step, and nothing else has it. Dimmed around them are the line that leads them in and, wherever the steps
+  are from, the one right before and the one right after each step, which may turn it around; more between two steps is
+  `… 3 lines left out here`, which also stands in the place of a line that had no room in what was kept. Where a list is cut
+  for room, the last steps go before such a line does. `→ 13 of 19 lines as written`: the card has that much of the text, its other
+  lines dimmed, and says what is left out (`… 2 lines left out here`, `+6 lines around this, not shown`). There an
+  unsettled step says `not settled` before its own words.
+- Steps that stand in the message that asks are marked in it on the card, and `Your job` says `as marked above`. Lines are
+  counted as written, each sentence as one, without blank ones, the marks around code and the rule under a table's head.
+- A job says `a job for you`; that a step is physical is no other mark on it.
+- A message that asks and has the steps in it is there once: the steps, with up to three more lines before what leads them
+  in. Else what it asks stays above the job, one line at least, unless fewer than three steps would fit under it. A
+  table's head goes first where it only names its columns (`Do not set` stays).
+- `Also see` names the other places that may have steps, as in the `Steps` row of [the card](#the-item-card).
+- Steps that don't fit beside the question are a tab of their own (`Ask  Job   Data form`), shown first: there `→` is the
+  question, and again `→` the card. A list longer than the screen scrolls and says what is under it (`↓ 14 more
+  steps`), with `Also see` in sight. Steps over the 24th are on the card alone (`+2 more steps on the card`). A card too small for all of it opens on the job: the session's message is above.
+- When a step changes, what the job is, where it is, what leads the steps in, a heading over them, or a line between or
+  right beside them, the first `enter` says `look again`.
+- `I found no steps` only means that: there may be some. To ask the session is then an option, and the pick only where
+  the question points to no other place; `enter` sends that and the job stays here.
+
+"Done" is never picked for you. "Later" puts the job under `Your jobs`, where only `Is it done now?` is left to answer.
+
+**A question nobody read** (at `watch`, or while a read waits) is a dialog too, with the session's own list, "Yes, go ahead" and "No,
+leave it" for an offer, or only your own words, and says why there is no pick.
+
+**Answered for you** lists what the assistant sent by itself: each question with its answer, and what that rests on.
+
+**Images.** `ctrl+v`, or an image file dropped on the terminal, puts `[Image #1]` in what you write: your own words, a
+note, words to a session, the line of a project. With nothing being written it starts that. A picked option alone
+carries none. The image goes with the words that name it: 25 MB at most, and for an answer the server needs
+`assistant_images`. One that can't be read stops the answer, and your words are back (`not sent: image 1 can't be
+read`). Quitting prints where the images of words that were not sent are.
+
+**Completions.** `@` lists the files of the session you write to and a leading `/` its skills and commands; on a project's
+line they are machines, and the skills and commands there. The list opens under the row you write on (over the line) and moves nothing. `tab` or
+`enter` takes the pick, `esc` closes the list. A second `enter` within 150 ms sends nothing. On the line a task that starts
+with just the name of a skill offers that skill: `ship` becomes `/ship`.
+
+#### Answers without a dialog
 
 **Answering in place.** What you give shows at its question, and only there. A tick (`✓`) takes the place of the
 number of the answer you picked. `space` opens a line under the question, and what you type on it is the answer:
@@ -3004,10 +3292,15 @@ answer is held for 5 seconds: `you said "Keep the short one" · sends in 4s · u
 and `sent 13:53`
 only once the server has confirmed it.
 
+An answer to a session that went on since it asked goes with its question in front (`You asked: "…"`). As only the server
+knows, the held line of one that did something since, or that goes past a refusal, says `with its question`. Once it went, the
+line has what was in front of your words, in grey (`you said "You asked: "Turn it off?" No, leave it"`). Where that doesn't fit it has
+only your words, and the rest is under it while the cursor is there.
+
 #### What sending does
 
-`enter` sends without asking. What the answer does is said before, on a line under the answers, from the moment `enter`
-would send it, and again on its held line for the 5 seconds in which `u` takes it back:
+`enter` sends without asking. What the answer does is said before, on a line under the answers (in a dialog in place of the keys: `enter merges
+#12 · 5 seconds to take it back with u`), from the moment `enter` would send it, and again on its held line for the 5 seconds in which `u` takes it back:
 
 ```
     I'd say    ✓  Merge it
@@ -3020,15 +3313,19 @@ would send it, and again on its held line for the 5 seconds in which `u` takes i
 The line is there for the suggested reply (`tab`), an answer picked by its number and a reply built from several
 questions, when what is asked or the answer names an act that can't be taken back, a sign-off or a word of the keyword
 screen, or the judge said that it can't be undone. It is amber for what the answer does for sure (`merges #12`,
-`signs off "Mock v2"`, `can't be undone: deletes "Old backups"`) and grey where an act is only named (`mentions a
-merge`). A number is
+`signs off "Mock v2"`, `can't be undone: deletes "Old backups"`) and grey where an act is only named: `mentions a
+merge` by the answer or your own words, `its question mentions a merge` by what is asked. The same act counts once, by its
+more exact name (`dropping a table`, not also `a drop`); the two weightiest are named, then how many more (`+1`). A number is
 named only when it is one of the session's open pull requests or is written `PR #12`: any other may be an issue's, and the
 line just says `merges`.
 Where the judge marked the decision with a risk (deletes data, spends money, goes public, contacts someone, a risky
 deploy, secrets, a physical step), the line always says so, whatever you ticked: `this decision is marked "deletes
 data"`, or beside other acts `merges #12 · marked "deletes data"`. It goes without only where the decision asks one
 thing, and the answer is named as doing that same act and no more (`deletes "Old backups"`). "Keep them" has it too: the line never says that something will not happen, as a
-"No" may be what lets it. A decision that can't be undone, with no act named, is `marked "can't be undone"` the same way.
+"No" may be what lets it. Where a question has an answer that lasts and the act has no name here, it says `does something
+that lasts` for the assistant's pick and `may do something that lasts` for another. An act that is only told on the
+way to a long question ("none of them is deployed yet, … Which goes first?") is no more than mentioned; `can't be undone` takes
+one that is named in the sentence that asks, in the question's header or in the answer. A decision that can't be undone, with no act named, is `marked "can't be undone"` the same way.
 Where there is little room a mark is `deletes data?`. Words you type yourself have none. With nothing ticked, nothing marks
 a decision that would have one. The line never gives way to make room (why does, first) and stays in sight when the
 answers are longer than the screen, on the page and on the card.
@@ -3041,7 +3338,7 @@ is open, `u` is a letter or does something else: the held line says `esc, then u
 
 `Send anyway?` is the only question left, for an answer the server refused since the session has moved on or could not be
 checked. It is the last line of the decision, right under the answers as they go out, and no other key acts while it
-asks. Answers longer than the screen show from their first line under the decision's title, `↑` `↓` scroll them, and the
+asks. It doesn't come where only your answers to the session's other items went there in between. Answers longer than the screen show from their first line under the decision's title, `↑` `↓` scroll them, and the
 question stays in sight. The rows around them say how much is cut (`↑ 9 lines`, `↓ 6 more lines`). Only lines you typed
 are ever cut when it comes: what is ticked further on, and a question that goes without an answer, stay above it.
 It is asked on the page, also when `enter` was pressed on the card. `n` or `esc`
@@ -3051,8 +3348,8 @@ goes back to the answers as they were (`nothing sent`).
 itself, a key meant for the decision before never acts on the next. After your own answer or `x`,
 the keys that act at once (`t` `l` `L` `c` `x` `k` `b`, and `u` on a reply the
 assistant sent) are ignored for 600 ms, and `tab` and `enter` for 150 ms: `tab` and
-`enter` in turn answer one decision after another without a wait, and `enter` alone does nothing there. A decision the
-cursor comes to by itself never has a live answer: what you gave there before is grey (`Not sent`) until `tab` takes it up
+`enter` in turn answer one decision after another without a wait, and `enter` alone does nothing there. What you gave earlier at a decision the
+cursor comes to by itself is grey (`Not sent`) until `tab` takes it up
 (`tab your answers again`). While an answer is held, `enter` never opens the next project, so it can't cut the 5
 seconds short. When the page changed under you instead (the row was answered
 elsewhere), `tab` and `enter` are ignored for 400 ms and the others for 1.5 seconds. Moving the cursor
@@ -3077,11 +3374,11 @@ An answer is never dropped quietly:
   counts them (`1 not sent`). When the session has
   moved on or could not be checked, `enter` there asks `Send anyway? y send · n cancel`; only `y`
   sends it. Sent that way the words answer whatever is open there, so the line above says what that is: `y`
-  `answers "Drop the old table?" with "Merge it"`, with the act that question names (`mentions a drop`), or
+  `answers "Drop the old table?" with "Merge it"`, with the act that question names (`its question mentions a drop`), or
   `sends "Merge it" to whatever it asks now` where the view doesn't know it. Only where the same question is
   still open does it say what the answer does (`merges #12`), and `It asks now: "Merge #12 now?"` under it.
 - One the server took but never answered for reads `not confirmed: no answer from the fleet server`,
-  and the view asks the server what became of it. A profile that keeps no text has no words to compare,
+  and the view asks the server what became of it. Its dialog says `it may have arrived: o opens the session`: look there before you send it again. A profile that keeps no text has no words to compare,
   so there it stays "not confirmed", and the view stops asking.
 - A held answer whose item was resolved or changed meanwhile is not sent: it comes back the same way.
 - An answer to a session that is moving to another machine waits for the move, or goes at once when
@@ -3095,11 +3392,11 @@ named).
 
 #### The sessions of a project
 
-Every session the page's header counts is on the page once: as a to-do, as a decision, under To check, under **Working**, or under
+Every session the page's header counts is on the page once: as a to-do, as a decision, under Your jobs, under To check, under **Working**, or under
 **Other sessions**, which has the rest: done, failed, stopped, idle, scheduled, and one that asks with no decision held.
 Automated sessions and those on a machine that is offline are not counted and have no row. None of the rows under
 Working and Other sessions adds to what needs you. A session has two lines only where each is about something else: a to-do
-beside its decision, or beside its row under Other sessions while it asks something no decision has yet. A dismissed to-do
+beside its decision or its job, or beside its row under Other sessions while it asks something no decision has yet. A dismissed to-do
 keeps its line until the page closes, and you can write to its session there. When a flag goes up while the cursor is on
 the session's row, that row stays until the cursor leaves it.
 
@@ -3152,7 +3449,7 @@ column:
 - **What it is called**, in bold, with an always-ask risk at the right edge.
 - **What it needs of you**, on the line under it without a label: amber when something is needed (the
   question itself, "Yes or no: …" for an offer, "Allow or deny: npm publish" for a permission prompt,
-  "A nudge: the checks passed and it doesn't know."), grey when nothing is ("Nothing was asked. #412
+  "A nudge: the checks passed and it doesn't know."), grey when nothing is ("I found no question. #412
   is ready and not merged.") or the assistant would leave it. Two lines at most on the page, all of
   it on the card, and none when the title as it is drawn says all of it. For several
   questions, their labels (`Photo · Size · Caption`).
@@ -3196,13 +3493,13 @@ to do. **Anything else the keyword screen names** (a message out, a post, a tag,
 price, going public): the suggestion stays. For both, [the line under the answers](#what-sending-does) says what sending
 does. Its words are the view's own, never the judge's. An act is named as done only when it is sure: for a plain yes
 to a question that asks to do it, or an answer that says only that ("Merge it", "Yes, merge #12", not "Merge later").
-Everything else that names one only `mentions a merge`. An answer `sends a message` when it
+Everything else that names one only `mentions a merge`, or `its question mentions a merge`. An answer `sends a message` when it
 is to email, notify, tell or reply to people, or to send or post a message (a mail, a newsletter, an invite, an
 announcement) to them, and it `goes to a client` when those are customers or clients; "Publish the post" only
 `mentions a message`. What the line says is settled when `tab` ticks
 the answer, so a brief that changes before `enter` doesn't drop it. Only what
 was asked and the reply count,
-never the rest of what the session said. A reply the judge read itself may be suggested even for an act that
+never the rest of what the session said, nor, in a dialog, the options that are not picked. A reply the judge read itself may be suggested even for an act that
 can't be taken back. A permission prompt always leads
 to opening the session, and an item you always decide gets no suggestion from a rule of thumb. At `shadow` and above the judge writes the brief in the
 same run that judges the item (no extra cost): what is going on (two to four separate facts, each done,
@@ -3213,8 +3510,9 @@ the transcript, the session's own recommendation, or a guess; Notes says so, wit
 For an act that can't be taken back or a sign-off, only a rule of yours or your own words on that very thing give a
 suggestion, never an answer to a like question; a merge may rest on one, whatever else the question names. Where the judge says that the
 answer can't be undone, the same goes for every answer that names no merge.
-It also names the decision in a few words (its topic), takes several questions apart, and says what
-you should look at first.
+It also names the decision in a few words (its topic), writes it as [a dialog](#the-decision-as-a-dialog) with a pick
+and a reason for each question, and says what you should look at first. A fact that the session's message says already is
+left out (four of five of its words, in order).
 The server tidies it before keeping it (one line each, cut to length at a word; a reply or an answer
 is never cut, one that is too long is left out; on a held item a reply to
 agree to must be one of its suggested answers, and on a shadow reply it is that reply, word for
@@ -3239,7 +3537,8 @@ haven't opened. The judge is told so, and the server checks what it can itself: 
 the judge named and whether it can be undone, and by the words of the question, of what it needs and of
 the answer (for a bare "yes", of everything said around it too: every fact, the summary, why, the
 judge's reason and the other answers, before any of it is cut): an act that can't be taken back, an
-approval, a step only you can take. A softer word of the keyword screen ("message", "key") bars nothing. A question about direction may name a payment ("Who pays the late
+approval, a step only you can take. In a decision with a `dialog` more acts in ordinary words bar it, too ("get rid of the old rows"). A word
+of the keyword screen that is only the topic ("message", "key") bars nothing, and a question about direction may name a payment ("Who pays the late
 fee?"), but not ask to make one ("Pay the invoice now?"). A
 guess that hits one becomes `No pick`, with why; the view checks the same again, for a server from
 before this. A guess changes nothing the assistant does by itself: the judge settles its verdict, reply
@@ -3251,7 +3550,72 @@ shows that you opened it, the closed decision says `look first · 3 options`, th
 several questions, once, beside the one that waits for it), and
 there is no guess. With several questions only the sign-off waits; the others keep their guesses.
 
-**Several questions** at once are answered one by one, on the page and on the card:
+Whatever a question links to is on its own row, on the page and on the card, each thing by its name:
+
+```
+    Look first The page on a phone · The page on a desktop · #163                        v look at all 3
+```
+
+(`Look at` where nothing says it has to be seen first.) A name is a link; `v` opens them all, one as it is,
+several on one page with each under its name. It works from any machine: each file is asked for on the
+session's machine first and then comes [as the links in a session do](#files-from-remote-sessions). The row
+says `opening…`, then `opened 15:01`, or under it why one did not: `couldn't open "The page on a phone": the
+file is gone` (or too big, a folder, not shared, or the machine is offline). What was linked to in an earlier
+message says so (`from 14:08`), and so does a file that was only made (`made 14:08`). Where the match is weak
+the row reads `Maybe` in place of `Look first`, and so it does where nothing is called what you are to look at but
+the question or its message has links: `Maybe      the log · ABC-1710 (no address)`, with asking for the link as `Or`. What else the message links to comes after `also`. Something
+that is gone is no link, and says `(gone)`; one in a folder that macOS guards says `(not checked)`. A session
+on this machine opens the kinds that are only shown: never a script, a program or a file without an ending. The
+closed row says `look first · 3 to see`. Where the session gave nothing to
+open that may be it, the row says `I found no link`, and `tab` asks it for one. `→` has all of the message that asks, with its
+links.
+
+**Steps.** Where a question wants you to do something outside the session, or asks whether you did, the steps
+stand above the answers, each with where it says so (a link):
+
+```
+    Steps      In the Data form:
+               - Set Retention to 30 days
+               - Set Shared with to nobody  issue #163
+               The rest stays as it is.
+               → all 7 lines as written · Also see: #170 · an earlier message, 14:02
+```
+
+They come from the session's message and what it names. The agent reads up to 3 issues or pull requests, of
+the session's own repository and of others you can write to (with `gh`, kept in memory for 30 minutes for
+that profile, a failure for one; of the text and the last 5 comments only what people with write access to
+that repository wrote), and up to 3 `md` or `txt` documents of the session's repository, from the worktree it was in when it asked, else from
+its checkout (the section that is named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
+finds the whole sentence, item, row or line of code that has the quote word for word. One that isn't there is
+dropped, and so is one that is ticked off or struck out. A "Don't do this yet." beside it drops nothing: you read it right there. A "not" in what leads
+it in, in a heading over it or in the remark over its code is put before it. Markdown's marks go only where they stand in pairs around words:
+`*.example.com` and `__init__` stay as they are. For a profile without `store_text` nothing it names is read: only
+the message counts.
+
+Only the quoted lines are steps, and never an answer that an open dialog offers. What the lines around them mean is yours to read: `→` has the passage as
+written, from its heading and the line that leads it in to the sentence after it and any short paragraphs right beside it, with the steps marked (`▸`) and
+the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
+decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right before and the one right after each, whatever they say (a picture or a mark alone says nothing: the next line with words is it); where such a line had no
+room in what was kept, `… 1 line left out here` stands in its place. It says
+`→ all 7 lines as written` whenever the message has more than that, also outside the passage.
+
+A line over the steps that says not to do them stands before each step too (`Never do these: Delete the bucket`); one
+that tells to do them and then how not to (`Run these in your own terminal, not in a container:`) stands over them once.
+
+`Also see` names every other place that may have steps, without a guess whether it does (the message that asks only
+where none of its steps are shown, or it was cut): the issues and
+documents that the message or its sources name, the web pages they link to (`http://` ones too, but no server the session runs itself), the session's other messages since you last wrote that have a
+list or an instruction, and what was not read (`couldn't read #163`, `docs/ops/shop.md (cut)`, `more comments`,
+`others' words not read`). What the question itself names comes first. What only the session's other messages name
+is counted at the end (`7 named in its other messages`). Without steps the row says `I found no steps`, never that there are none, and names
+those places; to ask the session is then offered beside them (`Or`), and is the suggestion (`I'd do`) only where
+the question points to no such place: an earlier message with a list is none. With an older server or agent, an item that offers "Done" says that `the steps are not listed here`.
+
+A new look at a question that is still open keeps the steps that were marked, and only adds to them, as long as the
+message that asks, what it names and every source with a step read the same and neither the session nor you said
+anything since. Else the steps are found anew.
+
+**Several questions** at once are tabs of [the dialog](#the-question-dialog). Without one (an older fleet server) they are answered one by one, on the page and on the card:
 
 ```
 ❯ Kettle page                                                                         kettles · 1h
@@ -3346,7 +3710,7 @@ its reply or how sure it is, and a level that sends gets none (raised to one whi
 flight, the stall is judged again without them): they never widen what the assistant
 sends by itself, which the hard limits, the keyword screen and the level's rules still decide.
 
-The numbered answers are the session's options, the assistant's
+Without [a dialog](#the-question-dialog) the numbered answers are the session's options, the assistant's
 suggested answers, or ready-made replies: "Merge it" once its checks passed (else "Merge it once the
 checks pass"), "Close it" for an open PR,
 none for a draft; "CI is done, carry on" only when it waits on CI or the checks; "Carry on" when it
@@ -3362,16 +3726,16 @@ several answers to pick, or assistant answers that aren't among the options list
 questions and options with `·` above it, and the numbers pick the assistant's answers.
 
 Below a thin `── more` line: **The session said**, the session's latest message in full (wrapped,
-with bold marks dropped and lists and paragraphs kept), read from its machine when the card opens
+with bold marks dropped, lists and paragraphs kept and tables in columns), read from its machine when the card opens
 (or, when that can't be read, the line the item is about from its transcript; left out when it is
 short and the brief quoted all of it); **Recent**, the last lines of the session's conversation
 (`you`, `session`, `assistant` for what the assistant sent, `pooltime` for its other notes, `message` for
 one from another session or agent, `task` for news of a background task; what else Claude Code puts
 in is left out; Claude Code's own record of who typed a message decides, so words you typed stay yours
 whatever they quote, and your `!` and `/` commands are shown as you typed them), the line it is about marked with an
-amber `▸` (when the transcript can't be read, the assistant's activity for the session instead,
+amber `?` (when the transcript can't be read, the assistant's activity for the session instead,
 titled "Assistant activity"); and **Notes** in grey, a sentence to a line under a label each: `Here`,
-why it is listed ("The session stopped with a pull request still open. It asked you nothing."); the
+why it is listed ("The session stopped with a pull request still open. I found no question for you."); the
 assistant's own reason when the why-line didn't say it, as `Yours`; `How sure` it was and what that rests on; and at `watch`, `Level`: "At watch I
 only list things. Raise the project to shadow (l) and I read the session before I suggest." An item
 listed before a raise, with no suggestion yet, says "Listed at watch, before the level went up." and
@@ -3394,7 +3758,7 @@ session can't be read (its machine is offline, or an older agent), the card show
 the server has it.
 
 The card opens for **reading**: nothing you type goes to the session. Answers are given on it as on the page, in the same
-places: **`tab` agrees** (a tick; `enter` then sends it, `esc` takes it off), `1`-`9` tick an answer, `space` writes your
+places: **`tab` agrees** (`enter` then sends it, `esc` takes it off), `1`-`9` pick an answer, `space` writes your
 own words under the question, and what is given on one shows on the other. Where the recommendation is an action (but [asking the session first](#asking-the-session-first), which is ticked), `tab` does it at once: opens the session for a
 permission prompt, keeps a sent reply, or leaves the item on the page and goes back to it; with no
 suggestion it does nothing and says so. `tab` never replaces words you typed, is ignored for the
@@ -3479,6 +3843,9 @@ goes on without you. The first is the line under a project on the first screen (
 nothing only under the cursor); both are at the top of its page. Where the page is short, `Moving` goes and
 then `Overall`, before a decision is out of sight. Under 100 columns only the project under the cursor has
 it: its first sentence, where nothing scrolls off for it; the page there has the facts.
+
+While a decision of the project is open, a sentence that says nothing waits on you is left out, whenever it
+was written.
 
 They only tell. They suggest nothing, send nothing and change no decision; the judge never sees them.
 

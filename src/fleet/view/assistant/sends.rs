@@ -8,7 +8,7 @@ use super::asks::{self, cut_cols, Act, Asks, NAME_MOST};
 use super::reply::Reply;
 use super::{clock, item_label, AItem, App, Confirm, State, ViewMode, AGREE_AFTER};
 use crate::fleet::proto::FleetSession;
-use crate::fleet::view::app::Action;
+use crate::fleet::view::app::{referenced, Action};
 use crate::fleet::view::model::{move_under_way, needs_input, work_group, Group};
 
 /// How long an answer given on a project's page waits before it goes: `u` takes it back. A flag
@@ -24,6 +24,8 @@ pub(super) struct Words {
     pub reply: Reply,
     /// What they do where they went past a refusal to another question than their own.
     pub anyway: Option<Asks>,
+    /// The dialog they were given in.
+    pub fill: Option<Box<super::dialog::Fill>>,
 }
 
 impl Words {
@@ -70,12 +72,27 @@ pub(super) struct Answered {
     pub way: Way,
     /// The machine its session was on when it went.
     pub machine: Option<String>,
+    /// What went in front of the words, as the server has it: the question, for a session that went on
+    /// since.
+    pub in_front: Option<String>,
     /// The answer that was sent before these further words: its line is back when they are
     /// taken back.
     pub before: Option<Box<Answered>>,
     /// These words had come back before: taken back again, they are where they were.
     pub returned: Option<Box<Returned>>,
 }
+
+impl Answered {
+    /// Whether the session may need to be told what it is an answer to: it did something since, or the
+    /// answer goes past a refusal. The server decides, and says so once it went ([`Answered::in_front`]).
+    pub fn goes_named(&self) -> bool {
+        let asks = self.words.reply.asking().is_some();
+        !self.more && !asks && (self.force || self.item.since.is_some())
+    }
+}
+
+/// What a held row says where the answer may go with its question.
+pub(super) const WITH_ITS: &str = "with its question · ";
 
 /// Words that a machine has and could not wake their session for: they go when that next starts, so
 /// they are never sent again from here. Nothing that is written, sent or taken back beside a note
@@ -160,6 +177,14 @@ impl Returned {
     }
 }
 
+/// How many answers came back, `unsure` of them without a word whether they arrived.
+pub(super) fn did_not_go(n: usize, unsure: usize) -> String {
+    match n == unsure {
+        true => format!("{n} not confirmed"),
+        false => format!("{n} not sent"),
+    }
+}
+
 /// The reason of an answer the server did not confirm in time.
 pub const UNCONFIRMED: &str = "not confirmed: no answer from the fleet server";
 /// The reason of an answer to an item that has one.
@@ -177,6 +202,29 @@ fn name_it(reason: &str, item: &AItem) -> String {
         Some(rest) if !item.name.is_empty() => format!("{} {rest}", item.name),
         _ => reason.to_owned(),
     }
+}
+
+/// Whether `answer`, as it was sent, has the owner's words `w`: as they are, or as its note.
+fn says(answer: &str, w: &str) -> bool {
+    let lines = |t: &str| {
+        t.lines()
+            .map(str::trim)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (all, w) = (lines(answer), lines(w));
+    let is = |a: &[String]| {
+        let first = a[0] == w[0] || a[0].ends_with(&format!(" {}", w[0]));
+        first && a[1..] == w[1..]
+    };
+    !w.is_empty() && all.windows(w.len()).any(is)
+}
+
+/// `line` for the terminal the view closed in: nothing in a session's text or the owner's may
+/// control it, hide or turn around.
+fn printed(line: &str) -> String {
+    let shows = |c: &char| !c.is_control() && !crate::fleet::looks::unseen(*c);
+    line.chars().filter(shows).collect()
 }
 
 /// What a lost note says after its machine.
@@ -221,11 +269,7 @@ impl State {
     /// Item `id` as the lists have it now.
     pub(super) fn listed(&self, id: i64) -> Option<&AItem> {
         let ov = self.overview.as_ref()?;
-        ov.needs_you
-            .iter()
-            .chain(&ov.to_check)
-            .chain(&ov.handled)
-            .find(|i| i.id == id)
+        ov.items().find(|i| i.id == id)
     }
 
     /// When the newest answer that is held goes.
@@ -326,6 +370,7 @@ impl App {
                 waits: false,
             },
             machine: None,
+            in_front: None,
             before,
             returned,
         });
@@ -368,6 +413,9 @@ impl App {
             .into_iter()
             .map(|(id, text)| Action::AssistantSettle { id, text })
             .collect();
+        let saw = std::mem::take(&mut self.assistant.saw).into_iter();
+        out.extend(saw.map(|(id, job)| Action::AssistantSaw { id, job }));
+        let by_question = self.dialog_by_question();
         let held: Vec<i64> = self
             .assistant
             .answered
@@ -389,6 +437,7 @@ impl App {
             if !asks && !self.answer_fits(a) {
                 self.assistant
                     .give_back(id, "the session has moved on".into(), false, false);
+                self.dialog_returned(id, false);
                 self.assistant_came_back(id, "", now);
                 continue;
             }
@@ -425,6 +474,8 @@ impl App {
             }
             a.way = Way::Sending;
             a.machine = machine;
+            let fill = a.words.fill.as_deref().filter(|_| by_question);
+            let answers = fill.map(super::dialog::Fill::answers);
             out.push(if asks {
                 Action::AssistantAsk(id)
             } else if more {
@@ -432,6 +483,13 @@ impl App {
                     id,
                     session_id,
                     text,
+                }
+            } else if let Some(answers) = answers {
+                Action::AssistantAnswers {
+                    id,
+                    answers,
+                    text,
+                    force,
                 }
             } else {
                 Action::AssistantAnswer { id, text, force }
@@ -457,6 +515,7 @@ impl App {
                 item.name.as_str()
             };
             let words = super::one_line(text);
+            let files = st.image_files(item.id, text);
             let l = match why {
                 Some(why) => {
                     let mut l = format!("pooltime: not sent to {name}: \"{words}\" ({why}).");
@@ -470,11 +529,10 @@ impl App {
                      server). It may have arrived: check the session before answering again."
                 ),
             };
-            // Session text: nothing in it may reach the terminal as a control.
-            l.chars().filter(|c| !c.is_control()).collect::<String>()
+            printed(&format!("{l}{files}"))
         };
         // As they are now, where they were taken up again.
-        let up = |id: &i64| (st.replies.get(id)).filter(|r| r.answers() > 0);
+        let up = |id: &i64| (st.replies.get(id)).filter(|r| st.is_up(*id) && r.answers() > 0);
         (st.returned.iter())
             // The words of its that are kept have a line below.
             .filter(|(id, r)| r.unconfirmed || up(id).is_some() || !st.is_up(**id))
@@ -483,8 +541,15 @@ impl App {
                 let text = up(id).map_or_else(|| r.words.text.clone(), Reply::text);
                 line(&r.item, &text, why)
             })
+            .chain((st.fills.iter()).filter_map(|(id, f)| {
+                // What came back has a line of its own.
+                let back = st.returned.get(id).map_or("", |r| &r.words.text);
+                let words: Vec<&str> = f.words().filter(|w| !says(back, w)).collect();
+                let own = !words.is_empty();
+                own.then(|| line(&f.item, &words.join(" "), Some("you had not sent it")))
+            }))
             .chain((st.replies.iter()).filter_map(|(id, r)| {
-                let own = r.has_typed() && !st.returned.contains_key(id);
+                let own = r.has_typed() && !(st.returned.contains_key(id) && st.is_up(*id));
                 let kept = r.kept().iter().filter_map(|g| g.typed()).map(str::to_owned);
                 let text: Vec<String> = own.then(|| r.text()).into_iter().chain(kept).collect();
                 let why = Some("you had not sent it");
@@ -493,10 +558,13 @@ impl App {
             .chain(
                 (st.starts.iter())
                     .filter(|(_, i)| !i.text.trim().is_empty())
-                    .map(|((_, project), i)| {
+                    .map(|(key, i)| {
                         let words = super::one_line(&i.text);
-                        let l = format!("pooltime: not started in {project}: \"{words}\".");
-                        l.chars().filter(|c| !c.is_control()).collect()
+                        let images = st.start_images.get(key).cloned().unwrap_or_default();
+                        let files = super::images::files_of(&referenced(&i.text, images));
+                        let project = &key.1;
+                        let l = format!("pooltime: not started in {project}: \"{words}\".{files}");
+                        printed(&l)
                     }),
             )
             .chain(
@@ -525,10 +593,18 @@ impl App {
                          starts."
                     ),
                 };
-                l.chars().filter(|c| !c.is_control()).collect()
+                printed(&l)
             }))
             .chain(st.asks_unsent())
             .collect()
+    }
+
+    /// What the server put in front of the answer to item `id`, which it has.
+    pub fn assistant_sent_with(&mut self, id: i64, in_front: Option<String>) {
+        let mut all = self.assistant.answered.iter_mut();
+        if let Some(a) = all.find(|a| a.item.id == id) {
+            a.in_front = in_front;
+        }
     }
 
     /// The server has the answer to item `id`.
@@ -537,6 +613,9 @@ impl App {
         let st = &mut self.assistant;
         // The line shows on the page it was given on; elsewhere the footer says it.
         let shown = self.mode == ViewMode::Assistant && st.page_has(id) && !st.card_open();
+        if !st.has_words(id) {
+            st.images.remove(&id);
+        }
         let mut name = None;
         if let Some(a) = st.answered.iter_mut().find(|a| a.item.id == id) {
             a.way = Way::Sent { at, asked };
@@ -685,6 +764,7 @@ impl App {
                     reply: Reply::own((*item).clone(), &text),
                     text,
                     anyway: None,
+                    fill: None,
                 },
                 item,
                 reason: "the session moved".into(),
@@ -741,7 +821,9 @@ impl App {
     ) {
         let settle = unconfirmed || reason == ALREADY;
         if self.assistant.answer_of(id).is_some() {
+            let closed = reason == ALREADY;
             self.assistant.give_back(id, reason, force, unconfirmed);
+            self.dialog_returned(id, closed);
         } else if let Some(item) = self.assistant.listed(id).cloned() {
             self.assistant.returned.insert(
                 id,
@@ -751,6 +833,7 @@ impl App {
                         text: text.to_owned(),
                         reply: Reply::own(item.clone(), text),
                         anyway: None,
+                        fill: None,
                     },
                     item: Box::new(item),
                     force,
@@ -764,6 +847,22 @@ impl App {
         // Whether it did arrive (a lost answer, or one that was sent twice).
         if settle && reason_is_checked(self.assistant.returned.get(&id)) {
             self.assistant.settle.push((id, text.to_owned()));
+        }
+    }
+
+    /// The answers to `id`, back from their way, are in their dialog again where that is still open.
+    fn dialog_returned(&mut self, id: i64, closed: bool) {
+        let open = self
+            .assistant
+            .listed(id)
+            .is_some_and(|i| i.resolution.is_none());
+        let st = &mut self.assistant;
+        let Some(r) = st.returned.get_mut(&id).filter(|_| open && !closed) else {
+            return;
+        };
+        if let Some(f) = r.words.fill.take() {
+            r.taken_up = true;
+            self.dialog_back(*f, true);
         }
     }
 
@@ -794,7 +893,7 @@ impl App {
         });
         // The same words ("Continue?") may be asked about something else: what is done for sure has
         // to be in them.
-        let sure = |all: &[Act]| all.iter().any(|a| a.sure);
+        let sure = |all: &[Act]| all.iter().any(Act::is_named);
         let plain = asks.map_or(&[][..], |a| &a.acts);
         if own.is_some() && (sure(&acts) || !sure(plain)) {
             return None;
@@ -832,8 +931,13 @@ impl App {
             Some(q) => format!("answers \"{q}\""),
             None => "goes to whatever it asks now".to_owned(),
         };
-        let (sure, lasts) = (true, false);
-        does.acts.insert(0, Act { text, sure, lasts });
+        let act = Act {
+            text,
+            sure: true,
+            asked: false,
+            lasts: false,
+        };
+        does.acts.insert(0, act);
         Some(does)
     }
 
@@ -899,6 +1003,25 @@ impl App {
                     return;
                 };
                 let st = &mut self.assistant;
+                // What was written there since is for its session, and its line stays open.
+                let writes = st.field == Some(super::Field::Dialog(id));
+                let sent = |w: &&str| !writes && r.words.text.contains(w);
+                let more: Vec<String> = (st.fills.remove(&id).iter())
+                    .flat_map(|f| f.words().filter(|w| !sent(w)).map(str::to_owned))
+                    .collect();
+                if !writes && st.replies.get(&id).is_some_and(Reply::has_words) {
+                    // Beside what is there already.
+                    let r = st.replies.get_mut(&id);
+                    r.into_iter()
+                        .for_each(|r| more.iter().for_each(|w| r.keep(w)));
+                } else if writes || !more.is_empty() {
+                    let mut own = Reply::own((*r.item).clone(), &more.join("\n"));
+                    own.at = Some(0);
+                    st.replies.insert(id, own);
+                }
+                if writes {
+                    st.field = Some(super::Field::Say(id));
+                }
                 let same = (st.replies.get(&id)).is_some_and(|x| x.text() == r.words.text);
                 if st.says_at(id) {
                     // More words for its session from now on: seen first.
@@ -915,6 +1038,7 @@ impl App {
                     more: r.more,
                     way: Way::Sending,
                     machine: None,
+                    in_front: None,
                     before: None,
                     returned: None,
                 });
@@ -933,6 +1057,72 @@ impl App {
     pub fn assistant_cant_say(&mut self, id: i64) {
         if let Some(r) = self.assistant.returned.get_mut(&id) {
             r.cant_say = true;
+        }
+    }
+
+    /// Words in the dialog of a decision that closed are words to its session.
+    pub(super) fn dialogs_close(&mut self) {
+        let st = &mut self.assistant;
+        let Some(ov) = &st.overview else {
+            return;
+        };
+        let listed: Vec<i64> = (ov.needs_you.iter())
+            .chain(&ov.to_check)
+            .chain(&ov.jobs)
+            .map(|i| i.id)
+            .collect();
+        let profile = st.fetched.as_ref().and_then(|(_, p, _)| p.clone());
+        let here = |i: &AItem| profile.as_ref().is_none_or(|p| *p == i.profile);
+        let gone = |id: &i64| !listed.contains(id);
+        let out = |id: &i64| st.answered.iter().any(|a| a.item.id == *id);
+        (st.shown).retain(|id, _| !gone(id) || out(id) || st.returned.contains_key(id));
+        let closed: Vec<i64> = (st.fills.iter())
+            .filter(|(id, f)| here(&f.item) && gone(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in closed {
+            let Some(f) = st.fills.remove(&id) else {
+                continue;
+            };
+            let mut words: Vec<String> = f.words().map(str::to_owned).collect();
+            let back = st.returned.get_mut(&id);
+            if st.field == Some(super::Field::Dialog(id)) {
+                // The line that is being written stays open, on the same words.
+                let own = f.slot().map(|s| s.words.clone()).unwrap_or_default();
+                if let Some(at) = words.iter().position(|w| w == own.text.trim()) {
+                    words.remove(at);
+                }
+                let mut r = Reply::new((*f.item).clone(), &[]);
+                r.of[0].words = own;
+                r.at = Some(0);
+                if let Some(back) = back {
+                    words.retain(|w| !says(&back.words.text, w));
+                    back.taken_up = false;
+                    back.words.fill = Some(Box::new(f));
+                }
+                words.iter().for_each(|w| r.keep(w));
+                st.replies.insert(id, r);
+                st.field = Some(super::Field::Say(id));
+                continue;
+            }
+            if back.is_none() && !words.is_empty() && !st.replies.contains_key(&id) {
+                let r = Reply::own((*f.item).clone(), &words.join("\n"));
+                st.replies.insert(id, r);
+                continue;
+            }
+            // Beside an answer that came back, which has its own line, and what is written there.
+            let sent = back.as_ref().map(|r| r.words.text.clone());
+            let item = (*f.item).clone();
+            if let Some(r) = back {
+                r.taken_up = false;
+                // For when it is asked again.
+                r.words.fill = Some(Box::new(f));
+            }
+            let more = |w: &&String| !sent.as_ref().is_some_and(|t| says(t, w));
+            for w in words.iter().filter(more) {
+                let r = st.replies.entry(id);
+                r.or_insert_with(|| Reply::new(item.clone(), &[])).keep(w);
+            }
         }
     }
 
@@ -961,6 +1151,13 @@ impl App {
             }
             _ => true,
         });
+        self.dialogs_close();
+        let st = &mut self.assistant;
+        // Its line stays open with what is written on it, also while that is nothing.
+        let writes = match st.field {
+            Some(super::Field::Say(id)) => Some(id),
+            _ => None,
+        };
         // What is ticked for a decision that closed is done with; the owner's own words never are.
         st.replies.retain(|id, r| {
             let here = profile.as_ref().is_none_or(|p| *p == r.item.profile);
@@ -968,7 +1165,7 @@ impl App {
                 return true;
             }
             r.drop_picks();
-            r.has_words()
+            r.has_words() || writes == Some(*id)
         });
         let ask: Vec<(i64, String)> = st
             .returned
@@ -981,6 +1178,28 @@ impl App {
                 st.settle.push(a);
             }
         }
+        // What came back for a decision that is listed again, and words to it, are in its dialog.
+        let back = st.returned.iter().filter(|(_, r)| r.words.fill.is_some());
+        for id in back.map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.dialog_returned(id, false);
+        }
+        let st = &self.assistant;
+        let kept = st.replies.iter();
+        let kept = kept.filter(|(id, r)| (r.has_words() && r.ask.is_none()) || st.says_at(**id));
+        let again = kept.filter_map(|(id, _)| st.listed(*id).cloned());
+        for i in again.collect::<Vec<_>>() {
+            if let Some(f) = self.dialog_fill(&i) {
+                let (given, asleep) = (f.given, f.asleep);
+                self.dialog_back(f, asleep);
+                if let Some(f) = self.assistant.fills.get_mut(&i.id) {
+                    f.given = given;
+                }
+            }
+        }
+        let st = &mut self.assistant;
+        // Nothing is typed where nothing would keep it.
+        st.field
+            .take_if(|f| matches!(f, super::Field::Say(id) if !st.replies.contains_key(id)));
     }
 
     /// What an answered decision says after `you said "…"`; its last part is a key when it can
@@ -991,23 +1210,36 @@ impl App {
                 now: true, waits, ..
             } if !waits => ("sending…".into(), false),
             Way::Held { waits: true, .. } => ("waits for the move".into(), true),
-            Way::Held { due, .. } => (sends_in(*due, now), true),
+            Way::Held { due, .. } => {
+                let with = if a.goes_named() { WITH_ITS } else { "" };
+                (format!("{with}{}", sends_in(*due, now)), true)
+            }
             Way::Sending => ("sending…".into(), false),
             Way::Sent { at, .. } => {
                 let mut t = format!("sent {}", clock(*at));
                 if !short {
-                    let again = self
-                        .assistant_session_of(&a.item)
-                        .is_some_and(|s| work_group(&s.info) == Group::Working);
-                    t.push_str(if again {
-                        " · working again"
-                    } else {
-                        " · not picked up yet"
+                    let s = self.assistant_session_of(&a.item);
+                    let again = s.is_some_and(|s| work_group(&s.info) == Group::Working);
+                    let done = s.and_then(|s| s.info.finished_at);
+                    t.push_str(match again {
+                        true => " · working again",
+                        false if done.is_some_and(|d| d > *at) || self.asked_since(a, *at) => {
+                            " · went on"
+                        }
+                        false => " · not picked up yet",
                     });
                 }
                 (t, false)
             }
         }
+    }
+
+    /// Whether the session of `a` asked something else after `at`.
+    fn asked_since(&self, a: &Answered, at: u64) -> bool {
+        let st = &self.assistant;
+        let listed = st.overview.iter().flat_map(|ov| ov.items());
+        let mut all = listed.chain(st.answered.iter().map(|a| &*a.item));
+        all.any(|i| i.session_id == a.item.session_id && i.id != a.item.id && i.created_at > at)
     }
 }
 

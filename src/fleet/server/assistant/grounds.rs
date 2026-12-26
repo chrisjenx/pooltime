@@ -32,12 +32,20 @@ pub fn proof(v: &JudgeVerdict, rules: &[Rule], project: &str, typed: bool) -> Pr
     }
 }
 
+/// Whether code found the owner's own words that `v`, as [`earned`], rests on.
+pub fn theirs(v: &JudgeVerdict) -> bool {
+    (v.grounds.as_ref()).is_some_and(|g| g.kind == Kind::Said && g.found_at.is_some())
+}
+
 /// `v` as far as it is earned: high confidence without a proof is medium, and a rule counts as
 /// cited, and as what a suggestion rests on, only when it was found. One that was not is a guess
 /// there, or the owner's own words where those were found.
 pub fn earned(v: &JudgeVerdict, proof: Proof) -> JudgeVerdict {
     let unfound = Unfound::of(v, proof);
     let mut v = v.clone();
+    if let Some(g) = v.grounds.as_mut().filter(|_| proof != Proof::Owner) {
+        g.found_at = None;
+    }
     if proof == Proof::None && v.confidence == Confidence::High {
         v.confidence = Confidence::Medium;
     }
@@ -48,7 +56,8 @@ pub fn earned(v: &JudgeVerdict, proof: Proof) -> JudgeVerdict {
             _ => "guess",
         };
         let bases = v.brief.parts.iter_mut().map(|p| &mut p.basis);
-        for basis in bases.chain([&mut v.brief.recommend_basis]) {
+        let picks = v.brief.dialog.iter_mut().map(|q| &mut q.rests);
+        for basis in bases.chain(picks).chain([&mut v.brief.recommend_basis]) {
             if is_rule(basis) {
                 *basis = Some(real.into());
             }
@@ -75,7 +84,8 @@ impl Unfound {
             return Unfound::default();
         }
         let rule = v.grounds.as_ref().filter(|g| g.kind == Kind::Rule);
-        let mut bases = v.brief.parts.iter().map(|p| &p.basis);
+        let bases = v.brief.parts.iter().map(|p| &p.basis);
+        let mut bases = bases.chain(v.brief.dialog.iter().map(|q| &q.rests));
         Unfound {
             leans: rule.is_some()
                 || v.rule_cited
@@ -223,6 +233,10 @@ mod tests {
         assert_eq!((e.confidence, e.rule_cited), (Confidence::Medium, false));
         let e = earned(&v, Proof::Owner);
         assert_eq!((e.confidence, e.rule_cited), (Confidence::High, false));
+        // Words that were found, but that something sent: not theirs.
+        let sent = resting(Kind::Said, "Use B now.", Some(5));
+        assert!(!theirs(&earned(&sent, Proof::None)) && !theirs(&earned(&sent, Proof::Rule)));
+        assert!(theirs(&earned(&sent, Proof::Owner)));
         assert_eq!(earned(&v, Proof::Rule), v);
         let mut on_rule = v.clone();
         on_rule.brief.recommend_basis = Some("rule".into());

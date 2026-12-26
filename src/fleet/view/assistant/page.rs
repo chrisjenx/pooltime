@@ -18,10 +18,12 @@ use super::home::{
     clip, decisions, ends, first_sentence, project_name, real_risk, todo_order, wanted, Drawn, Has,
     Key, WIDE,
 };
+use super::images::hidden_images;
+use super::once::{self, once};
 use super::parts::{self, Place};
 use super::reply::{Given, Reply, CHANGED};
-use super::rich::{CardLines, Linker};
-use super::sends::{sends_in, Answered, Way, HOLD};
+use super::rich::{steps_more, CardLines, Linker};
+use super::sends::{sends_in, Answered, Way, Words, HOLD, WITH_ITS};
 use super::{
     card_said, card_said_at, checks_short, clock, has_question, is_draft, item_peek, message_lines,
     one_line, option_label, pr_state, reviewable, row_parts, sent_and_open, AItem, Card, Confirm,
@@ -29,6 +31,7 @@ use super::{
     REPEAT_GAP, SENT_KINDS,
 };
 use crate::config::Level;
+use crate::fleet::asking::asking;
 use crate::fleet::proto::{FlagSource, FleetSession, NeedsYou, PrInfo, SessionState};
 use crate::fleet::view::app::{Action, App};
 use crate::fleet::view::flags::same_flag;
@@ -48,6 +51,12 @@ pub(super) const INDENT: usize = 4;
 pub(super) const LABEL: usize = 11;
 /// A page this short, or a narrow one, gives up its facts before it scrolls.
 const SHORT: usize = 22;
+/// From this many lines more of what a session said shows above its dialog.
+const TALL: usize = 32;
+/// All that a question is about, whatever that takes.
+const ALL: usize = usize::MAX;
+/// From this many lines a job has room for a row of what was said beside three of its steps.
+const ASKED: usize = 15;
 /// On fewer rows than this the to-dos are one line while the cursor is on something else.
 const ONE_TODO: usize = 14;
 /// How much of its project's name a page's heading keeps before the right side gives way.
@@ -56,6 +65,8 @@ const NAME_LEAST: usize = 24;
 /// A section under the decisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
+    /// What only the owner can do and said they do later.
+    Jobs,
     Working,
     /// Every other session that has no line above or under To check.
     Other,
@@ -66,7 +77,8 @@ pub enum Section {
     Older,
 }
 
-const SECTIONS: [Section; 4] = [
+const SECTIONS: [Section; 5] = [
+    Section::Jobs,
     Section::Working,
     Section::Other,
     Section::ToCheck,
@@ -143,6 +155,11 @@ struct Todo {
 const NO_ANSWER: &str = "nothing to answer here: x dismisses it";
 
 impl Page {
+    /// The first line of its open decision that shows, where the owner scrolled it.
+    pub(super) fn scrolled(&self) -> Option<usize> {
+        self.scroll
+    }
+
     fn todo(&self, n: u64) -> Option<&Todo> {
         self.todos.iter().find(|t| t.n == n)
     }
@@ -203,18 +220,26 @@ impl Room {
     }
 }
 
+/// Takes what gives way next.
+type Give<'a> = dyn FnMut(&dyn Fn(&mut Room)) + 'a;
+
 /// How the page is tried, in the order things give way until every decision is in sight. Neither
 /// what a decision is called, what it needs nor its answers ever go. `narrow`: one line a closed
 /// decision from the start; `short` or narrow: the project's own facts go before a decision's.
 /// `given`: there is an answer on the line, so why another was suggested goes before the facts.
-fn rooms(narrow: bool, short: bool, given: bool) -> Vec<Room> {
+/// `dialog`: the open one is drawn as a dialog, with so many rows at most, and at least, of what was
+/// said above it where not all of that fits.
+fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<(usize, usize)>) -> Vec<Room> {
     let mut r = Room {
         between: !narrow,
         around: true,
         one_line: narrow,
         head: true,
         standing: 2,
-        open: Fit::ALL,
+        open: Fit {
+            said: dialog.map_or(0, |(most, _)| if most > 0 { ALL } else { 0 }),
+            ..Fit::ALL
+        },
     };
     let mut out = vec![r];
     let mut give = |f: &dyn Fn(&mut Room)| {
@@ -223,6 +248,9 @@ fn rooms(narrow: bool, short: bool, given: bool) -> Vec<Room> {
             out.push(r);
         }
     };
+    if let Some((most, _)) = dialog {
+        give(&|r| r.open.said = most);
+    }
     if narrow {
         give(&|r| r.head = false);
     }
@@ -234,6 +262,50 @@ fn rooms(narrow: bool, short: bool, given: bool) -> Vec<Room> {
     give(&|r| r.standing = 0);
     if short {
         give(&|r| r.head = false);
+    }
+    // Last of all a question loses what follows it, and then its own beginning.
+    let asked = |give: &mut Give| {
+        for n in [12, 8, 6, 4, 2, 1, 0] {
+            give(&|r| r.open.after = n);
+        }
+        for n in [12, 8, 6, 5, 4, 3] {
+            give(&|r| r.open.ask = n);
+        }
+    };
+    if let Some((_, least)) = dialog.filter(|(most, _)| *most == ALL) {
+        give(&|r| r.open.told = false);
+        // What each option says of itself is worth less than two rows of what it is about.
+        for n in [12, 8, 6, 5, 4, 3, 2] {
+            give(&|r| r.open.said = n);
+        }
+        give(&|r| r.open.since = 1);
+        give(&|r| r.open.facts = 0);
+        give(&|r| r.open.why = false);
+        give(&|r| r.open.about = false);
+        give(&|r| r.open.here = false);
+        give(&|r| r.open.asks = 1);
+        give(&|r| r.open.asks = 0);
+        asked(&mut give);
+        give(&|r| r.open.said = 1);
+        give(&|r| r.open.said = least);
+        return out;
+    }
+    if let Some((_, least)) = dialog {
+        give(&|r| r.open.said = r.open.said.min(2));
+        give(&|r| r.open.table = false);
+        give(&|r| r.open.said = r.open.said.min(1));
+        give(&|r| r.open.told = false);
+        give(&|r| r.open.since = 1);
+        give(&|r| r.open.said = r.open.said.min(least));
+        give(&|r| r.open.facts = 0);
+        give(&|r| r.open.why = false);
+        // The question and all of its options are worth more than what each says of itself.
+        give(&|r| r.open.about = false);
+        give(&|r| r.open.here = false);
+        give(&|r| r.open.asks = 1);
+        give(&|r| r.open.asks = 0);
+        asked(&mut give);
+        return out;
     }
     if given {
         give(&|r| r.open.why = false);
@@ -320,7 +392,7 @@ impl App {
         if let Some(t) = b.topic {
             return t;
         }
-        if b.needs.starts_with("Nothing") {
+        if b.needs.starts_with("Nothing") || b.needs.starts_with("I found no question") {
             let left = row_parts(i, self.assistant_open_of(i).as_ref(), None).0;
             // What a session left open is no sentence: a list, each thing of it told apart.
             return if has_question(i) {
@@ -446,6 +518,13 @@ impl App {
         let Some(p) = st.page.as_mut() else {
             return;
         };
+        // A job that was put off has its line under its own heading, but for an answer to it.
+        let jobs: Vec<i64> = (ov.iter().flat_map(|ov| &ov.jobs)).map(|i| i.id).collect();
+        let out = |id: &i64| {
+            let held = st.answered.iter().any(|a| a.item.id == *id);
+            held || st.returned.contains_key(id) || st.notes.iter().any(|n| n.item.id == *id)
+        };
+        p.order.retain(|id| !jobs.contains(id) || out(id));
         let before = p.order.len();
         let p_cursor = p.cursor.clone();
         // A session that was asked first and asks again: its new question has the old one's place.
@@ -504,10 +583,7 @@ impl App {
             p.items.insert(i.id, i);
         }
         // The rest of its lines, where their item is listed elsewhere now.
-        for i in ov
-            .iter()
-            .flat_map(|ov| ov.needs_you.iter().chain(&ov.to_check).chain(&ov.handled))
-        {
+        for i in ov.iter().flat_map(|ov| ov.items()) {
             if p.order.contains(&i.id) || p.cursor == Some(Sel::Item(i.id)) {
                 p.items.insert(i.id, i.clone());
             }
@@ -783,6 +859,7 @@ impl App {
         match s {
             Section::ToCheck => items(&h.to_check),
             Section::Handled => items(&h.handled),
+            Section::Jobs => items(&h.jobs),
             Section::Working | Section::Other => {
                 let mut rows: Vec<(Stay, String)> = (h.sessions.iter())
                     .filter_map(|s| Some((self.session_stay(h, s)?, s.info.session_id.clone())))
@@ -835,8 +912,8 @@ impl App {
         matches!(cursor, Some(Sel::Session(on)) if on == id)
     }
 
-    /// Where the row of session `s` is; `None` for one that has a line among the to-dos, the decisions
-    /// or under To check. One with a to-do that also asks something has its row for that, where no
+    /// Where the row of session `s` is; `None` for one that has a line among the to-dos, the decisions,
+    /// the owner's jobs or under To check. One with a to-do that also asks something has its row for that, where no
     /// decision has it.
     fn session_stay(&self, h: &Has, s: &FleetSession) -> Option<Stay> {
         let id = &s.info.session_id;
@@ -854,7 +931,8 @@ impl App {
         }
         let place = (asks, work_age(&s.info).unwrap_or(0));
         let stay = |section| Some(Stay { section, place });
-        let decides = h.decisions.iter().any(|i| i.session_id == *id);
+        // One that was put off has its line under Your jobs.
+        let decides = (h.decisions.iter().chain(&h.jobs)).any(|i| i.session_id == *id);
         if todo && (!asks || decides) {
             return None;
         }
@@ -1041,8 +1119,10 @@ impl App {
     fn page_land(&mut self, sel: Option<Sel>, landed: Option<Instant>) {
         let st = &mut self.assistant;
         st.stop_writing();
+        st.arrived = landed.map(|t| t + super::dialog::ARRIVED);
         // Answers that came back and are as they were wait for `tab` again.
         if let Some(id) = st.here() {
+            st.dialog_left(id);
             let as_sent = st.returned.get(&id).map(|r| &r.words.text);
             let now = st.replies.get(&id).map(Reply::text);
             if now
@@ -1069,19 +1149,17 @@ impl App {
             None => p.displaced = None,
         }
         if let Some(Sel::Item(id)) = &sel {
-            let listed = st.overview.iter().flat_map(|ov| {
-                ov.needs_you
-                    .iter()
-                    .chain(&ov.to_check)
-                    .chain(&ov.handled)
-                    .find(|i| i.id == *id)
-            });
+            let listed = st
+                .overview
+                .iter()
+                .flat_map(|ov| ov.items().find(|i| i.id == *id));
             p.items.extend(listed.map(|i| (*id, i.clone())));
         }
         p.cursor.clone_from(&sel);
         p.scroll = None;
         if let Some(mut old) = st.card.take() {
             old.scroll = 0;
+            old.moved = false;
             old.full = false;
             p.read.insert(old.id, old);
         }
@@ -1091,6 +1169,13 @@ impl App {
             card.opened = landed;
             card.since = Instant::now();
             st.card = Some(card);
+        }
+        if let Some(id) = st.here() {
+            // Answers that wait there were given to what it showed then.
+            if !st.fills.get(&id).is_some_and(|f| f.kept()) {
+                st.shown.remove(&id);
+            }
+            st.dialog_landed(id, landed.is_some());
         }
         if let (Some(id), true) = (st.here(), landed.is_some()) {
             if let Some(r) = st.replies.get_mut(&id) {
@@ -1362,6 +1447,9 @@ impl App {
             self.switch_view();
             return Action::None;
         }
+        if let Some(a) = self.dialog_key(key, now) {
+            return a;
+        }
         if self.assistant.writing() {
             return self.say_key(key, now);
         }
@@ -1381,6 +1469,8 @@ impl App {
             KeyCode::Tab => return self.page_agree(now),
             KeyCode::Enter => return self.page_send(now),
             KeyCode::Char(c) if !ctrl && !alt => return self.page_letter(c, now),
+            // An image where nothing is written yet starts that.
+            KeyCode::Char('v') if ctrl => return Action::PasteImage,
             _ => {}
         }
         Action::None
@@ -1388,7 +1478,7 @@ impl App {
 
     /// `→`: one step in. A section opens or closes, a decision shows its card, a working
     /// session opens.
-    fn page_deeper(&mut self, now: Instant) -> Action {
+    pub(super) fn page_deeper(&mut self, now: Instant) -> Action {
         match self.assistant.page.as_ref().and_then(|p| p.cursor.clone()) {
             Some(Sel::Section(s)) => self.page_toggle(s),
             Some(Sel::Session(_) | Sel::Todo(_)) => return self.open_here(now),
@@ -1540,7 +1630,7 @@ impl App {
     /// Whether `u` is a key now, and not a letter or left out.
     fn undo_works(&self) -> bool {
         let st = &self.assistant;
-        !st.writing() && !st.confirming() && st.picker.is_none()
+        !st.writing() && !st.confirming() && st.picker.is_none() && !self.in_field()
     }
 
     /// The key that takes an answer back on its own row: where `esc` has to come first, that too.
@@ -1555,7 +1645,24 @@ impl App {
     }
 
     /// The keys that fit, with what `u` takes back as far as nothing that stays gives way to it.
-    fn fit_undo(&self, keys: Vec<(String, u8)>, room: usize, now: Instant) -> String {
+    fn fit_undo(&self, mut keys: Vec<(String, u8)>, room: usize, now: Instant) -> String {
+        if self.in_field() {
+            // A letter is text there.
+            let letter = |k: &str| {
+                let key = k.split(' ').next().unwrap_or_default();
+                key == "?" || (key.len() == 1 && key.bytes().all(|b| b.is_ascii_alphabetic()))
+            };
+            keys.retain(|(k, _)| k == TAKE || !letter(k));
+        }
+        let esc = if self.in_field() { "esc, " } else { "" };
+        let first = |t: String| {
+            let t = t.replacen(TAKE, &format!("{esc}{TAKE}"), 1);
+            t.replacen("u undo", &format!("{esc}u undo"), 1)
+        };
+        first(self.fit_taken(keys, room - esc.len().min(room), now))
+    }
+
+    fn fit_taken(&self, keys: Vec<(String, u8)>, room: usize, now: Instant) -> String {
         let with = |take: String| {
             let mut keys = keys.clone();
             for (k, _) in keys.iter_mut().filter(|(k, _)| k == TAKE) {
@@ -1574,7 +1681,23 @@ impl App {
         let left = self.undo_left(now);
         let named = |max| with(format!("{}{left}", self.undo_says(max)));
         let Some(least) = named(NAME_MIN) else {
-            return with(self.undo_says(NAME_MIN)).unwrap_or(plain);
+            let says = self.undo_says(NAME_MIN);
+            if let Some(all) = with(says.clone()) {
+                return all;
+            }
+            // What it does goes before every other key.
+            let short = says.replacen(TAKE, "u undo", 1);
+            let fits = [says, short].into_iter().find(|t| t.width() <= room);
+            let Some(mut out) = fits else {
+                return plain;
+            };
+            let stay = keys.iter().filter(|(k, d)| *d == 0 && k != TAKE);
+            for (k, _) in stay.rev() {
+                if out.width() + 3 + k.width() <= room {
+                    out = format!("{out} · {k}");
+                }
+            }
+            return out;
         };
         // More of a name only where no key goes for it.
         let long = (NAME_MIN + 1..=24).rev().filter_map(named);
@@ -1644,7 +1767,10 @@ impl App {
                 };
                 // Every answer at its question, as it was. Before the cursor is there: what came back
                 // earlier, which these were made from, is not to be taken up beside them.
-                self.assistant.put_back(id, a.words.reply);
+                match a.words.fill {
+                    Some(f) => self.dialog_back(*f, false),
+                    None => self.assistant.put_back(id, a.words.reply),
+                }
                 self.page_land(Some(sel), None);
                 self.asks_fit();
                 self.reply_fit(now);
@@ -1866,6 +1992,10 @@ impl App {
         let Some(id) = st.here() else {
             return;
         };
+        if !self.gate(now) {
+            return;
+        }
+        let st = &self.assistant;
         let returned = st.returned.get(&id);
         // To a session, or more words for one already answered.
         let more = id < 0 || st.taken(id) || returned.is_some_and(|r| r.more);
@@ -1918,6 +2048,13 @@ impl App {
             self.assistant.pause(now, "held: press again");
             return;
         }
+        self.page_held(item, words, force, now);
+    }
+
+    /// `words` to decision `item` are held, and the cursor goes on.
+    pub(super) fn page_held(&mut self, item: AItem, words: Words, force: bool, now: Instant) {
+        let id = item.id;
+        self.assistant.stop_writing();
         if let Some(p) = self.assistant.page.as_mut() {
             // An answered row of a section keeps its line among the decisions.
             if !p.order.contains(&id) {
@@ -2003,6 +2140,10 @@ impl App {
         let does = self.enter_does();
         let next = self.page_next();
         let next = next.filter(|_| does == Enter::Empty && !self.todo_here_open());
+        // A dialog has its own keys under it, and `←` `→` switch its tabs first.
+        let fill = self.dialog_here().map(|(_, f)| f);
+        let dialog = fill.is_some();
+        let turns = |by: isize| fill.as_ref().is_some_and(|f| f.beside(by).is_some());
         if let Some(n) = &next {
             add(n, 0);
         }
@@ -2027,8 +2168,11 @@ impl App {
                 if live {
                     // Once something is given, what answers and sends it stays longest.
                     let (pr, card) = if given { (4, 5) } else { (3, 2) };
+                    if self.looks_here() {
+                        add("v look", if given || dialog { 4 } else { 1 });
+                    }
                     if let Some((i, b)) = self.card_brief() {
-                        if let Some(p) = self.page_pr(&i, &b) {
+                        if let Some(p) = self.page_pr(&i, &b).filter(|_| !dialog) {
                             if wide {
                                 add(&format!("b PR #{}", p.number), pr);
                             } else {
@@ -2044,7 +2188,9 @@ impl App {
                             add("w wrong", 4);
                         }
                     }
-                    add("→ card", card);
+                    if !turns(1) {
+                        add("→ card", card);
+                    }
                 } else if self.page_can_write() && !given {
                     add("↑↓ move", 1);
                     add("space say more", 0);
@@ -2107,7 +2253,9 @@ impl App {
         if holding && !matches!(p.cursor, Some(Sel::Item(_))) {
             add(TAKE, 0);
         }
-        add("← back", 0);
+        if !turns(-1) {
+            add("← back", 0);
+        }
         add(if wide { "? keys" } else { "?" }, 0);
         if lost {
             keys.retain(|(k, _)| k != "x off the list");
@@ -2147,7 +2295,7 @@ impl App {
     pub(super) fn giving_keys(&self, wide: bool) -> Vec<(String, u8)> {
         let st = &self.assistant;
         let mut out: Vec<(String, u8)> = Vec::new();
-        let Some(id) = st.here() else {
+        let Some(id) = st.here().filter(|_| self.dialog_here().is_none()) else {
             return out;
         };
         let mut add = |k: String, drop: u8| out.push((k, drop));
@@ -2236,6 +2384,12 @@ impl App {
             _ => {}
         }
         keys.push(("shift+enter new line".into(), 1));
+        if self.takes_images(id) {
+            keys.push(("ctrl+v image".into(), 3));
+        }
+        if self.lists_files() {
+            keys.push(("@ file".into(), 4));
+        }
         if does != Enter::Close {
             keys.push(("esc stop writing".into(), 0));
             keys.push(("ctrl+c clear".into(), 0));
@@ -2251,6 +2405,9 @@ impl App {
         if let Some(i) = self.assistant.card_item() {
             let open = self.assistant_open_of(&i);
             let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
+            if self.looks_here() {
+                add("v look", if given { 4 } else { 1 });
+            }
             let take = if self.assistant.driving.contains(&i.session_id) {
                 "t hand back"
             } else {
@@ -2319,6 +2476,8 @@ impl App {
         now_ms: u64,
         now: Instant,
     ) -> Drawn {
+        let _still = once::still();
+        let beside = width >= SIDE_FROM;
         let width = page_width(width);
         let mut d = Drawn::default();
         let Some(p) = &self.assistant.page else {
@@ -2339,7 +2498,15 @@ impl App {
         let mut blocks = Vec::new();
         let mut scrolls = None;
         let given = self.assistant.reply().is_some();
-        for room in rooms(!wide, height < SHORT, given) {
+        // Beside the page all of what it said has a place of its own.
+        let dialog = (self.dialog_here().map(|(i, _)| i)).or_else(|| self.past_here());
+        let dialog = dialog.map(|i| match height {
+            _ if !super::dialog::is_job(&i) => (ALL, 0),
+            _ if beside => (0, 0),
+            TALL.. => (4, self.least_said(&i, height)),
+            _ => (2, self.least_said(&i, height)),
+        });
+        for room in rooms(!wide, height < SHORT, given, dialog) {
             d = Drawn::default();
             self.page_head(&mut d, h, width, (room.form(), room.standing), now_ms);
             // Where the page scrolls anyway, they leave the decisions more of it.
@@ -2361,7 +2528,31 @@ impl App {
             if scrolls.as_ref().is_some_and(more) {
                 break;
             }
+            // The question, what follows it and then what it is about have the rows that are left.
+            let grown = |left: usize| {
+                let of = |b: &[Block]| b.iter().map(|b| b.out.len()).sum::<usize>();
+                let (has, about) = (
+                    of(&blocks),
+                    blocks.iter().map(|b| b.out.about).sum::<usize>(),
+                );
+                let mut ways = [room; 3];
+                ways[0].open.ask = room.open.ask.saturating_add(left);
+                ways[1].open.after = room.open.after.saturating_add(left);
+                if matches!(dialog, Some((ALL, _))) && room.open.said < ALL {
+                    ways[2].open.said = about + left;
+                }
+                let more = ways.into_iter().filter(|r| left > 0 && *r != room);
+                let mut more = more.filter(|r| {
+                    let rows = of(&self.page_blocks(width, *r, now_ms, now));
+                    rows > has && rows <= has + left
+                });
+                more.next().unwrap_or(room)
+            };
             if d.out.len() + tall <= height {
+                let more = grown(height - d.out.len() - tall);
+                if more != room {
+                    blocks = self.page_blocks(width, more, now_ms, now);
+                }
                 for (n, b) in blocks.into_iter().enumerate() {
                     if b.gap && n > 0 {
                         d.line(Line::raw(""), None);
@@ -2376,10 +2567,14 @@ impl App {
                 room.standing == 0 && !room.around && (!room.head || (wide && height >= SHORT));
             let open = (blocks.iter()).position(|b| b.sel.is_some() && b.sel == p.cursor);
             // A row for what is below, and one for what is above.
-            let fits =
-                |at: usize| d.out.len() + blocks[at].out.len() + 1 + usize::from(at > 0) <= height;
-            if settled && open.is_none_or(fits) {
-                scrolls.get_or_insert((room, d));
+            let used = |at: usize| d.out.len() + blocks[at].out.len() + 1 + usize::from(at > 0);
+            if settled && open.is_none_or(|at| used(at) <= height) {
+                let left = open.map_or(0, |at| height - used(at));
+                scrolls.get_or_insert((grown(left), d));
+                // A dialog has the room: the others are counted.
+                if dialog.is_some() {
+                    break;
+                }
             }
         }
         if let Some((room, head)) = scrolls {
@@ -2387,7 +2582,7 @@ impl App {
             d = head;
         } else {
             d = Drawn::default();
-            let last = rooms(!wide, height < SHORT, given)
+            let last = rooms(!wide, height < SHORT, given, dialog)
                 .pop()
                 .map_or(2, |r| r.form());
             self.page_head(&mut d, h, width, (last, 0), now_ms);
@@ -2407,17 +2602,17 @@ impl App {
             .unwrap_or(0);
         // At a reply that is longer than the screen the decision's title stays above it, and
         // under it what is ticked further on, what sending it does and the y/n.
-        let (mut title, mut pinned) = (None, Vec::new());
+        let (mut title, mut pinned) = (None, CardLines::default());
         if let Some(b) = blocks.get_mut(at).filter(|b| b.out.len() >= room) {
             (title, pinned) = b.out.unpin(room);
-            let taken = pinned.len() + usize::from(title.is_some());
+            let taken = pinned.len() + title.as_ref().map_or(0, CardLines::len);
             room = room.saturating_sub(taken).max(1);
         }
         let tall = |b: &[Block]| b.iter().map(|b| b.out.len()).sum::<usize>();
         let less = room.saturating_sub(1).max(1);
         let long = blocks.get(at).map_or(0, |b| b.out.len());
         // What goes out is to be read: from its first line, and how much of it is cut.
-        let read = !pinned.is_empty() && !self.assistant.writing();
+        let read = pinned.len() > 0 && !self.assistant.writing();
         // Not scrolled by the owner: what the keys act on is in sight.
         let keep = blocks.get(at).and_then(|b| b.out.in_sight(less));
         let wanted = match (p.scroll, keep) {
@@ -2451,26 +2646,43 @@ impl App {
         d.step = less.saturating_sub(1).max(1);
         let above = count(&blocks[..from]);
         let cut = match keep {
-            _ if pinned.is_empty() => 0,
+            _ if pinned.len() == 0 => 0,
             Some((from, _)) if read => scroll.saturating_sub(from),
             _ => scroll,
         };
         let s = if cut == 1 { "" } else { "s" };
+        // What its session said has no row here.
+        let all = if dialog.is_some() {
+            "→ all of it · "
+        } else {
+            ""
+        };
         if cut > 0 {
             if let Some(t) = title.take() {
                 d.block(t, p.cursor.as_ref());
             }
-            d.line(mark(format!("↑ {cut} line{s}")), None);
+            d.line(mark(format!("{all}↑ {cut} line{s}")), None);
         } else if above > 0 {
             d.line(mark(format!("↑ {above} above")), None);
         } else if scroll > 0 {
-            d.line(mark("↑ more".into()), None);
+            d.line(mark(format!("{all}↑ more")), None);
         }
         if let Some(t) = title {
             d.block(t, p.cursor.as_ref());
         }
         let below = count(&blocks[to..]);
         let more = to < blocks.len();
+        let mut steps = 0;
+        if let Some(b) = blocks.get_mut(at).filter(|_| over > 0) {
+            let on = b.out.page_on(scroll, scroll + room);
+            d.step = d.step.min(on);
+            // The last screen of it ends where it does.
+            let end = match scroll < over {
+                true => b.out.cut_steps(scroll, scroll + room),
+                false => scroll + room,
+            };
+            steps = b.out.steps.iter().filter(|l| **l >= end).count();
+        }
         for mut b in blocks.drain(from..to) {
             if over > 0 {
                 b.out.lines = b.out.lines.into_iter().skip(scroll).take(room).collect();
@@ -2486,15 +2698,15 @@ impl App {
             d.block(b.out, b.sel.as_ref());
         }
         d.over = over;
-        if !pinned.is_empty() {
+        if pinned.len() > 0 {
             let left = over - scroll;
-            if left > 0 {
+            if steps > 0 {
+                d.line(mark(steps_more(steps)), None);
+            } else if left > 0 {
                 let s = if left == 1 { "" } else { "s" };
                 d.line(mark(format!("↓ {left} more line{s}")), None);
             }
-            for l in pinned {
-                d.line(l, None);
-            }
+            d.block(pinned, None);
         } else if below > 0 {
             d.line(mark(format!("↓ {below} below")), None);
         } else if more || scroll < over {
@@ -2602,7 +2814,13 @@ impl App {
             .count()
             + lost;
         if back > 0 {
-            left.extend([sep(), Span::styled(format!("{back} not sent"), amber)]);
+            let returned = |id: &&i64| {
+                let r = self.assistant.returned.get(id);
+                r.is_some_and(|r| r.unconfirmed)
+            };
+            let unsure = p.order.iter().filter(returned).count();
+            let text = super::sends::did_not_go(back, unsure);
+            left.extend([sep(), Span::styled(text, amber)]);
         }
         if self.assistant_paused() {
             left.extend([sep(), Span::styled("paused", amber)]);
@@ -2704,7 +2922,11 @@ impl App {
         } else {
             head
         };
-        let note = if (settled && !self.assistant_holding()) || !self.undo_works() {
+        let open = self.assistant.card_item();
+        // Nothing goes from one that is no longer open.
+        let dialog =
+            self.past_here().is_some() || open.is_some_and(|i| !self.dialog_of(&i).is_empty());
+        let note = if (settled && !self.assistant_holding()) || !self.undo_works() || dialog {
             ""
         } else if wide {
             "enter sends · u undoes it within 5s"
@@ -2898,6 +3120,18 @@ impl App {
         width >= WIDE && form < 2 && !open.is_empty() && all
     }
 
+    /// What is under the cursor, with the least around it.
+    pub(super) fn block_here(&self, width: usize, now_ms: u64, now: Instant) -> CardLines {
+        let width = page_width(width);
+        let Some(fit) = rooms(width < WIDE, false, true, None).pop() else {
+            return CardLines::default();
+        };
+        let here = self.assistant.page.as_ref().and_then(|p| p.cursor.as_ref());
+        let blocks = self.page_blocks(width, fit, now_ms, now).into_iter();
+        let mut at = blocks.filter(|b| b.sel.as_ref() == here && here.is_some());
+        at.next().map(|b| b.out).unwrap_or_default()
+    }
+
     /// The decisions, and the sections under them.
     fn page_blocks(&self, width: usize, fit: Room, now_ms: u64, now: Instant) -> Vec<Block> {
         let grey = Style::new().fg(GREY);
@@ -2925,7 +3159,7 @@ impl App {
             .map(|t| t.width())
             .max()
             .unwrap_or(0)
-            .min(if width >= WIDE { 26 } else { 24 });
+            .min(if width >= WIDE { edge / 2 } else { 24 });
         let undo = self.undo_works();
         let mut single = true;
         for id in &p.order {
@@ -2969,6 +3203,10 @@ impl App {
             };
             let line = |rest: Vec<Span<'static>>| line_at(title_w, rest);
             let is_open = notes.is_empty() && matches!(stand, Stand::Open | Stand::Returned);
+            let kept = match self.assistant.words_left(*id) {
+                0 => String::new(),
+                n => format!(" · {n} kept, not sent"),
+            };
             let mut block = match stand {
                 Stand::Answered(a) if a.words.reply.asking().is_some() => {
                     let (tail, back) = self.answer_tail(a, width < WIDE, now);
@@ -2989,20 +3227,19 @@ impl App {
                             Span::styled(key, grey),
                         ]);
                     }
+                    rest.push(Span::styled(kept, Style::new().fg(AMBER)));
                     line(rest)
                 }
                 Stand::Answered(a) => {
-                    let (tail, back) = self.answer_tail(a, width < WIDE, now);
+                    let (mut tail, back) = self.answer_tail(a, width < WIDE, now);
                     let key = if width < WIDE {
                         " · u undo"
                     } else {
                         " · u take it back"
                     };
-                    let kept = match self.assistant.replies.get(id).map_or(0, Reply::words) {
-                        0 => String::new(),
-                        n => format!(" · {n} kept, not sent"),
-                    };
                     let whole = option_label(&one_line(&a.words.text));
+                    let front = a.in_front.as_deref().map(one_line).unwrap_or_default();
+                    let mut named = front.is_empty();
                     let (mut l, cut) = match a.words.asks().filter(|_| back) {
                         Some(asks) => {
                             let row = HeldRow {
@@ -3027,32 +3264,74 @@ impl App {
                                 false => self.undo_key_of(width),
                             };
                             let back = back && !key.is_empty() && (undo || fits(key));
+                            // The words come first.
+                            let least = "you said \"\" · ".width() + key.width() + kept.width();
+                            let least = least + whole.width().min(2 * NAME_MIN);
+                            let (mut room, mut title_w) = (room, title_w);
+                            if tail.starts_with(WITH_ITS) && tail.width() + least > room {
+                                tail = tail.replacen("sends in ", "in ", 1);
+                                let short = tail.replacen(WITH_ITS, "", 1);
+                                // The key line has the seconds, too.
+                                if tail.width() + least > room && back {
+                                    tail = WITH_ITS.trim_end_matches(" · ").to_owned();
+                                }
+                                // The title gives way, as far as it still tells what it is.
+                                let more = (tail.width() + least).saturating_sub(room);
+                                if title_w >= more + 2 * NAME_MIN || more == 0 {
+                                    (room, title_w) = (room + more, title_w - more);
+                                } else {
+                                    tail = short;
+                                }
+                            }
                             let after = 3
                                 + tail.width()
                                 + kept.width()
                                 + if back { key.width() } else { 0 };
                             let max = room.saturating_sub(after + "you said \"\"".len()).max(4);
-                            let words = clip_cols(&whole, max);
+                            let mut words = clip_cols(&whole, max);
+                            let mut images = hidden_images(&whole, &words);
+                            if !images.is_empty() {
+                                let max = max.saturating_sub(images.width()).max(4);
+                                words = clip_cols(&whole, max);
+                                images = hidden_images(&whole, &words);
+                            }
                             let cut = words != whole;
+                            // What went in front of them, where there is room for all of it.
+                            let left = max.saturating_sub(words.width() + images.width());
+                            named |= !cut && front.width() < left;
+                            let lead = match named && !front.is_empty() {
+                                true => format!("{front} "),
+                                false => String::new(),
+                            };
                             let mut rest = vec![
                                 Span::styled("you said \"", grey),
+                                Span::styled(lead, grey),
                                 Span::raw(words),
-                                Span::styled(format!("\" · {tail}"), grey),
+                                Span::styled(format!("\"{images} · {tail}"), grey),
                             ];
                             if back {
                                 rest.extend(undo_key(key));
                             }
                             rest.push(Span::styled(kept, Style::new().fg(AMBER)));
-                            (line(rest), cut)
+                            (line_at(title_w, rest), cut)
                         }
                     };
                     // Under the cursor, all of what was cut.
-                    if selected && cut {
+                    if selected && (cut || !named) {
+                        let wide = edge.saturating_sub(INDENT + LABEL).max(8);
+                        if !front.is_empty() {
+                            let said = pad("you said", LABEL);
+                            l.push(Line::from(vec![
+                                Span::styled(format!("{}{said}", " ".repeat(INDENT)), grey),
+                                Span::styled(clip_cols(&front, wide), grey),
+                            ]));
+                        }
                         let whole = crate::fleet::guess::plain(&a.words.text);
-                        let all = super::wrap(&whole, edge.saturating_sub(INDENT + LABEL).max(8));
+                        let all = super::wrap(&whole, wide);
                         let more = all.len() > 3;
                         for (n, t) in all.into_iter().take(3).enumerate() {
-                            let label = if n == 0 { "you said" } else { "" };
+                            let first = n == 0 && front.is_empty();
+                            let label = if first { "you said" } else { "" };
                             let dots = if n == 2 && more { "…" } else { "" };
                             l.push(Line::from(vec![
                                 Span::raw(" ".repeat(INDENT)),
@@ -3101,10 +3380,16 @@ impl App {
                         Span::styled("resolved without you · ", grey),
                         Span::styled("your words, not sent", Style::new().fg(AMBER)),
                     ]),
-                    false => line(vec![Span::styled(
-                        clip("resolved without you · the session moved on", room),
-                        grey,
-                    )]),
+                    false => {
+                        let i = self.assistant.listed(*id);
+                        let said = i.and_then(|i| i.answered.as_ref()).map(|a| {
+                            let text = one_line(&a.text);
+                            format!("answered in the session at {}: \"{text}\"", clock(a.at))
+                        });
+                        let moved = "resolved without you · the session moved on";
+                        let said = said.unwrap_or_else(|| moved.to_owned());
+                        line(vec![Span::styled(clip(&said, room), grey)])
+                    }
                 },
                 Stand::Theirs if !selected => {
                     let said = p
@@ -3123,7 +3408,7 @@ impl App {
                     ..i
                 }) {
                     Some(i) if selected => {
-                        self.page_open_decision(&i, &title, width, fit.open, now_ms)
+                        self.page_open_decision(&i, &title, width, fit.open, now_ms, now)
                     }
                     Some(i) => self.page_closed_decision(&i, &title, width, form, now_ms),
                     None => continue,
@@ -3206,10 +3491,14 @@ impl App {
                 Section::Working => "Working".to_owned(),
                 Section::Other | Section::Older => "Other sessions".to_owned(),
                 Section::ToCheck => "To check".to_owned(),
-                Section::Handled => format!("Handled since {}", clock(self.assistant.since)),
+                Section::Handled => "Answered for you".to_owned(),
+                Section::Jobs => "Your jobs".to_owned(),
             };
             let of = rows.len() + older;
-            let text = format!("{name}  {of} {}", if open { "▾" } else { "▸" });
+            let mut text = format!("{name}  {of} {}", if open { "▾" } else { "▸" });
+            if s == Section::Handled {
+                text.push_str(&format!("  since {}", clock(self.assistant.since)));
+            }
             let mut head = if selected {
                 vec![Span::styled("❯ ", lavender), Span::styled(text, lavender)]
             } else {
@@ -3219,6 +3508,12 @@ impl App {
                 let used = head.iter().map(Span::width).sum::<usize>() + 2;
                 head.push(Span::raw("  "));
                 head.extend(self.session_names(s, edge.saturating_sub(used)));
+            }
+            if let (Section::Jobs, false, Some(Sel::Item(id))) = (s, open, rows.first()) {
+                let job = self.page_item(*id).map(|i| self.job_line(&i, now_ms));
+                let used = head.iter().map(Span::width).sum::<usize>() + 4;
+                let job = clip(&job.unwrap_or_default(), edge.saturating_sub(used));
+                head.push(Span::styled(format!("  {job}"), grey));
             }
             let mut l = CardLines::default();
             l.push(Line::from(head));
@@ -3246,8 +3541,14 @@ impl App {
                             continue;
                         };
                         let title = self.assistant_title(&i, now_ms);
-                        if selected {
-                            self.page_open_decision(&i, &title, width, fit.open, now_ms)
+                        if s == Section::Handled {
+                            let mut l = self.answered_for_you(&i, selected, edge);
+                            if selected {
+                                self.words_under(&mut l, *id, edge);
+                            }
+                            l
+                        } else if selected {
+                            self.page_open_decision(&i, &title, width, fit.open, now_ms, now)
                         } else {
                             self.page_closed_decision(&i, &title, width, 1, now_ms)
                         }
@@ -3342,6 +3643,7 @@ impl App {
         if let Some(c) = st.compose.as_ref().filter(|c| c.id == id) {
             parts::note_lines(out, &c.text, &place);
         }
+        self.image_links(out, from, id);
         if st.here() == Some(id) {
             self.sending_lines(out, (INDENT, INDENT + LABEL, edge), from);
         }
@@ -3628,10 +3930,42 @@ impl App {
             return one("reading it…".into());
         }
         let card = self.assistant.page.as_ref().and_then(|p| p.read.get(&i.id));
+        let fill = self.dialog_fill(i);
+        // What its session was asked comes first.
+        let asked = self
+            .owed(i)
+            .filter(|o| fill.is_some() && !matches!(o.stage, Stage::Offered | Stage::Barred));
+        if let Some(o) = asked {
+            let h = self.owed_hint(&o);
+            return vec![Span::styled(clip(&h.content, max), h.style)];
+        }
+        if let Some(h) = fill.as_ref().and_then(|f| self.dialog_closed(i, f)) {
+            return one(h);
+        }
         let b = self.assistant_brief_of(i, card, now_ms);
         if let Some(o) = &b.owed {
             let h = self.owed_hint(o);
             return vec![Span::styled(clip(&h.content, max), h.style)];
+        }
+        let quoted = |lead: &str, words: &str| {
+            let words = clip(words, max.saturating_sub(lead.len() + 3).max(8));
+            vec![
+                Span::styled(format!("{lead} \""), grey),
+                Span::raw(words),
+                Span::styled("\"", grey),
+            ]
+        };
+        // A brief may lack what its dialog has.
+        let lacks = matches!(b.rec, Rec::NoLean(_) | Rec::Ask(_)) && b.look_first.is_none();
+        let pick = fill.as_ref().filter(|_| lacks).and_then(App::dialog_pick);
+        if let Some((guess, words)) = pick {
+            return match guess {
+                true => one(format!(
+                    "guess \"{}\"",
+                    clip(&words, max.saturating_sub(8).max(8))
+                )),
+                false => quoted("I'd say", &words),
+            };
         }
         match &b.rec {
             Rec::Say(t) if b.guess => {
@@ -3642,12 +3976,7 @@ impl App {
             Rec::Parts => one(parts::parts_hint(&b)),
             Rec::Say(t) => {
                 let words = first_sentence(&option_label(t)).0;
-                let words = clip(&words, max.saturating_sub("I'd say \"\"".len()).max(8));
-                vec![
-                    Span::styled("I'd say \"", grey),
-                    Span::raw(words),
-                    Span::styled("\"", grey),
-                ]
+                quoted("I'd say", &words)
             }
             Rec::Open => one("answer in the session".into()),
             Rec::TakeOff => one("I'd take it off the list".into()),
@@ -3656,13 +3985,15 @@ impl App {
             Rec::NoLean(_) | Rec::Ask(_) => {
                 let open = self.assistant_open_of(i);
                 let peek = card.and_then(|c| c.peek.as_ref());
-                let none = if b.look_first.is_some() {
-                    "look first"
-                } else {
-                    "no suggestion"
+                let see = i.looks.iter().filter(|l| l.wont.is_none()).count();
+                let none = match (&b.look_first, see) {
+                    (Some(_), 0) => "look first".to_owned(),
+                    // Something to open is said rather than how many answers it has.
+                    (Some(_), n) => return one(format!("look first · {n} to see")),
+                    (None, _) => "no suggestion".to_owned(),
                 };
                 match super::picks(i, peek, open.as_ref()).0.len() {
-                    0 => one(none.into()),
+                    0 => one(none),
                     1 => one(format!("{none} · 1 option")),
                     n => one(format!("{none} · {n} options")),
                 }
@@ -3759,7 +4090,13 @@ impl App {
         }
         let right = match back.or(not_asked.map(str::to_owned)) {
             Some(t) => vec![Span::styled(clip(&t, edge / 2), amber)],
-            None => self.page_meta(i, true, now_ms),
+            None => {
+                let long = self.page_meta(i, true, now_ms);
+                match title.width() + w(&long) + 4 <= edge {
+                    true => long,
+                    false => self.page_meta(i, false, now_ms),
+                }
+            }
         };
         let drawn = clip(title, edge.saturating_sub(w(&right) + 4));
         out.push(row(title, right));
@@ -3777,7 +4114,7 @@ impl App {
                 Span::raw(" ".repeat(INDENT)),
                 // The line it has when it is open.
                 Span::styled(
-                    clip(&needs_line(&b, &drawn).unwrap_or_default(), room),
+                    row_line(i, needs_line(&b, &drawn).unwrap_or_default(), room),
                     grey,
                 ),
             ],
@@ -3785,6 +4122,102 @@ impl App {
             edge,
         ));
         out
+    }
+
+    /// What the assistant answered by itself: each question with its answer, as the tool writes them
+    /// down, and what it rests on.
+    fn answered_for_you(&self, i: &AItem, selected: bool, edge: usize) -> CardLines {
+        let grey = Style::new().fg(GREY);
+        let mut rows: Vec<(String, String)> = (i.answers.iter())
+            .map(|a| {
+                let mut said = a.picked.clone();
+                said.extend(a.words.clone());
+                let mut said = one_line(&said.join(", "));
+                if let Some(n) = a.note.as_deref() {
+                    said.push_str(&format!(" · note: {}", one_line(n)));
+                }
+                (one_line(&a.question), said)
+            })
+            .collect();
+        if rows.is_empty() {
+            let asked = i.question.as_deref().map(without_options);
+            let asked = asked.map_or_else(|| i.name.clone(), one_line);
+            let said = i.reply.as_deref().map(one_line);
+            rows.push((asked, said.unwrap_or_else(|| "(not kept)".into())));
+        }
+        let why = |question: &str| {
+            let of = i.brief.iter().flat_map(|b| &b.dialog);
+            let mut of = of.filter(|q| one_line(&q.question) == question);
+            let why = of.find_map(|q| q.why.as_deref()).unwrap_or(&i.reason);
+            match one_line(why) {
+                w if w.is_empty() => w,
+                w => super::sentence(&w),
+            }
+        };
+        let mut out = CardLines::default();
+        let when = clock(i.created_at);
+        let mut right = vec![Span::styled(
+            format!("{} · {when}", clip(&one_line(&i.name), 32)),
+            grey,
+        )];
+        for (n, (question, said)) in rows.iter().enumerate() {
+            let mark = if selected && n == 0 { "❯ " } else { "  " };
+            let right = std::mem::take(&mut right);
+            let taken: usize = right.iter().map(Span::width).sum();
+            let room = edge.saturating_sub(taken + 6 + 2);
+            // The answer has the room first.
+            let said = clip_cols(said, room.saturating_sub(14).max(8));
+            let asked = clip_cols(question, room.saturating_sub(said.width() + 3).max(8));
+            let left = vec![
+                Span::styled(mark, Style::new().fg(LAVENDER)),
+                Span::styled("  · ", grey),
+                Span::raw(asked),
+                Span::styled(" → ", grey),
+                Span::raw(said),
+            ];
+            out.push(ends(left, right, edge));
+            let why = why(question);
+            if !why.is_empty() {
+                let why = clip_cols(&why, edge.saturating_sub(6));
+                out.push(Line::styled(format!("      {why}"), grey));
+            }
+        }
+        out
+    }
+
+    /// A job the owner put off, on the line of its folded section.
+    fn job_line(&self, i: &AItem, now_ms: u64) -> String {
+        let title = self.assistant_title(i, now_ms);
+        match &i.later {
+            Some(l) => format!(
+                "{title} · you said \"{}\" at {}",
+                one_line(&l.text),
+                clock(l.at)
+            ),
+            None => title,
+        }
+    }
+
+    /// How many rows of what the session said always stay above the dialog of `i`: a job is not read
+    /// without it, unless too few of its steps would be left.
+    pub(super) fn least_said(&self, i: &AItem, height: usize) -> usize {
+        let beside = self.width as usize >= SIDE_FROM;
+        usize::from(!beside && height >= ASKED && super::dialog::is_job(i))
+    }
+
+    /// How wide the page is and how many lines an open decision can have on it without scrolling,
+    /// with the least around it.
+    pub(super) fn page_space(&self) -> Option<(usize, usize)> {
+        let key = self.page_key_of()?;
+        let (width, height) = (page_width(self.width as usize), self.page + 1);
+        let all = self.assistant_has();
+        let last = rooms(width < WIDE, height < SHORT, false, Some((0, 0))).pop()?;
+        let mut d = Drawn::default();
+        let h = all.get(&key)?;
+        self.page_head(&mut d, h, width, (last.form(), 0), self.wall_ms());
+        // A line for what is above and one for what is below, where there is any.
+        let marks = if self.page_stops().len() > 1 { 2 } else { 0 };
+        Some((width, height.saturating_sub(d.out.len() + marks)))
     }
 
     /// The decision under the cursor, as its card has it.
@@ -3795,6 +4228,7 @@ impl App {
         width: usize,
         fit: Fit,
         now_ms: u64,
+        now: Instant,
     ) -> CardLines {
         let wide = width >= WIDE;
         let edge = width.saturating_sub(1);
@@ -3812,18 +4246,31 @@ impl App {
                     let said = clip(said, (edge * 2) / 3);
                     vec![Span::styled(said, Style::new().fg(AMBER))]
                 }
-                None => self.page_meta(i, wide, now_ms),
+                None => {
+                    let meta = |named: bool| {
+                        let mut meta = self.page_meta(i, named, now_ms);
+                        if super::dialog::is_job(i) && !self.dialog_of(i).is_empty() {
+                            let amber = Style::new().fg(AMBER);
+                            meta.insert(0, Span::styled(" · ", Style::new().fg(GREY)));
+                            meta.insert(0, Span::styled("a job for you", amber));
+                        }
+                        meta
+                    };
+                    let long = meta(wide);
+                    // What it is called has the room before the name of its session.
+                    let used: usize = long.iter().map(Span::width).sum();
+                    match title.width() + used + 4 <= edge {
+                        true => long,
+                        false => meta(false),
+                    }
+                }
             },
         };
-        let frame = Frame {
-            lead: Span::styled("❯ ", Style::new().fg(LAVENDER)),
-            indent: INDENT,
-            text: INDENT + LABEL,
-            edge,
-            fit,
-            full: false,
-        };
-        self.decision_block(i, title, &b, card, right, &frame, now_ms)
+        let frame = page_frame(width, fit);
+        match self.dialog_fill(i).or_else(|| self.dialog_past(i)) {
+            Some(f) => self.dialog_block(i, title, &b, &f, right, &frame, self.dialog_waits(now)),
+            None => self.decision_block(i, title, &b, card, right, &frame, now_ms),
+        }
     }
 
     /// Beside the page on a wide screen: what the open decision's session said, and the last
@@ -3836,15 +4283,26 @@ impl App {
         let peek = item_peek(&i, card.peek.as_ref());
         let mut out = CardLines::default();
         let open = self.assistant_open_of(&i).unwrap_or_default();
-        let target = self
-            .assistant_session_of(&i)
-            .and_then(|s| self.link_target(s));
+        let (target, asked_in) = self.item_target(&i);
         let linker = Linker {
             target: target.as_ref(),
+            asked_in,
             prs: &open.prs,
+            repo: crate::fleet::looks::repo_of(&i.project),
+            looks: &i.looks,
+            names: None,
+            of: None,
         };
         let mut recent = CardLines::default();
-        self.card_recent(&mut recent, card, &i, width, linker, true);
+        // Those lines are from where it is now.
+        let now = self.assistant_session_of(&i);
+        let now = now.and_then(|s| self.link_target(s));
+        let linker_now = Linker {
+            target: now.as_ref(),
+            asked_in: false,
+            ..linker
+        };
+        self.card_recent(&mut recent, card, &i, width, linker_now, true);
         out.push(Line::styled(" The session said", bold));
         match card_said(card, &i, peek) {
             Some(text) => {
@@ -3887,6 +4345,18 @@ impl App {
         out.lines.truncate(height);
         out.links.retain(|l| l.line < height);
         Some(out)
+    }
+}
+
+/// Where the open decision's lines go on a page of `width`.
+pub(super) fn page_frame(width: usize, fit: Fit) -> Frame {
+    Frame {
+        lead: Span::styled("❯ ", Style::new().fg(LAVENDER)),
+        indent: INDENT,
+        text: INDENT + LABEL,
+        edge: width.saturating_sub(1),
+        fit,
+        full: false,
     }
 }
 
@@ -3969,7 +4439,8 @@ impl HeldRow<'_> {
                 if let Some(words) = words {
                     out.push(Span::styled("you said \"", grey));
                     out.push(Span::raw(words.to_owned()));
-                    out.push(Span::styled("\" · ", grey));
+                    let images = hidden_images(self.words, words);
+                    out.push(Span::styled(format!("\"{images} · "), grey));
                 }
                 out.extend(act_spans(acts));
                 out.push(Span::styled(format!(" · {tail}"), grey));
@@ -3999,6 +4470,8 @@ impl HeldRow<'_> {
             }
             let after = format!("{short}{undo}{kept}");
             let left = room.saturating_sub(said + wide(&brief, &after));
+            let images = hidden_images(self.words, &cut_cols(self.words, left)).width();
+            let left = left.saturating_sub(images);
             if left >= NAME_MIN {
                 let words = cut_cols(self.words, left);
                 return (
@@ -4024,6 +4497,7 @@ impl HeldRow<'_> {
         }
         // The title gives way, then the lesser of what it does.
         let short = short.replace("waits for the move", "moving");
+        let short = short.trim_start_matches(WITH_ITS);
         let after = format!("{short}{undo}");
         let most = width.saturating_sub(4);
         // On the narrowest screens the title goes further, then the warning, then all but the mark.
@@ -4040,7 +4514,7 @@ impl HeldRow<'_> {
         let at = forms.iter().position(fits).unwrap_or(forms.len() - 1);
         let (acts, _) = forms.into_iter().nth(at).unwrap_or_default();
         let title = most.saturating_sub(wide(&acts, &after)).min(title_w);
-        (title, spans(None, acts, &short, undo, ""), false)
+        (title, spans(None, acts, short, undo, ""), false)
     }
 }
 
@@ -4061,6 +4535,24 @@ fn waited(i: &AItem, now_ms: u64) -> String {
     } else {
         when
     }
+}
+
+/// `needs` in `room` characters. Where that is only the beginning of what `i` asks in a long sentence, or in
+/// none, it is the end of it.
+fn row_line(i: &AItem, needs: String, room: usize) -> String {
+    let dialog = i.brief.as_deref().map_or(&[][..], |b| &b.dialog);
+    let [q] = dialog else {
+        return clip(&needs, room);
+    };
+    let begins = needs.trim_end_matches(['…', '.', ' ']);
+    let ask = one_line(&once("asking", &[&q.question], || asking(&q.question)).ask);
+    if begins.is_empty() || ask.len() <= needs.len() || !ask.starts_with(begins) {
+        return clip(&needs, room);
+    }
+    let from = ask.chars().count().saturating_sub(room.saturating_sub(1));
+    let end: String = ask.chars().skip(from).collect();
+    let end = end.split_once(' ').map_or(end.as_str(), |(_, rest)| rest);
+    format!("…{end}")
 }
 
 /// How the project's sessions stand and its open pull requests, a line each.
@@ -4246,12 +4738,20 @@ mod tests {
         let act = |text: &str, lasts: bool| Act {
             text: text.into(),
             sure: true,
+            asked: false,
             lasts,
+        };
+        let named = |text: &str, asked: bool| Act {
+            sure: false,
+            asked,
+            ..act(text, false)
         };
         let long = "Quarterly backups of the old EU bucket";
         let all = [
             act("merges #5120", false),
-            act("mentions a migration", false),
+            named("dropping a database", true),
+            named("a migration", false),
+            named("a deploy", true),
             act(&format!("deletes \"{long}\""), true),
             act(&format!("turns \"{long}\" off for good"), true),
             act("takes out a subscription", true),

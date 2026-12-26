@@ -146,6 +146,20 @@ pub enum Action {
         text: String,
         force: bool,
     },
+    /// The same, an answer for each question of its dialog; `text`: all of them in words.
+    AssistantAnswers {
+        id: i64,
+        answers: Vec<crate::fleet::dialog::DialogAnswer>,
+        text: String,
+        force: bool,
+    },
+    /// The owner opened something a decision has to look at, or (`job`) saw a job's steps.
+    AssistantSaw {
+        id: i64,
+        job: bool,
+    },
+    /// Fetch what there is to look at for an item, and open it.
+    AssistantLook(Box<super::assistant::looks::LookOpen>),
     /// Have the session of an item asked for what its question lacks, before it is answered.
     AssistantAsk(i64),
     /// Set (not clear) a level or a care of a project or session.
@@ -460,6 +474,12 @@ pub struct App {
     pub machines_overflow: usize,
     /// The terminal's width, which the prompt and reply wrap at; the event loop sets it.
     pub width: u16,
+    /// In tests a frame of this size is drawn before a key that may send, as the event loop does.
+    #[cfg(test)]
+    pub draws: Option<(u16, u16)>,
+    /// Items as their own route has them, where a list has less; the card's fetch gets them at once.
+    #[cfg(test)]
+    pub server: Option<std::collections::HashMap<i64, super::assistant::AItem>>,
     /// The header's pool line, once the pool answered.
     pub pool: Option<super::pool::Pool>,
     /// Claude Code's version on this machine, until the snapshot reports one.
@@ -563,6 +583,10 @@ impl App {
             machines_scroll: 0,
             machines_overflow: 0,
             width: 80,
+            #[cfg(test)]
+            draws: Some((120, 60)),
+            #[cfg(test)]
+            server: Some(Default::default()),
             pool: None,
             local_cc: None,
             cleared: false,
@@ -1117,14 +1141,14 @@ impl App {
         {
             let (text, images) = std::mem::take(&mut self.starting[i].draft);
             match self.starting[i].line.take() {
-                Some(key) => self.line_back(key, &text),
+                Some(key) => self.line_back(key, text, images),
                 None => self.restore_draft(text, images),
             }
         }
         self.started(client_ref, None, now);
     }
 
-    fn restore_draft(&mut self, mut text: String, mut images: Vec<(u32, PathBuf)>) {
+    fn restore_draft(&mut self, text: String, images: Vec<(u32, PathBuf)>) {
         if text.trim().is_empty() {
             return;
         }
@@ -1133,23 +1157,7 @@ impl App {
             self.input.set(&text);
             return;
         }
-        let base = self
-            .input_images
-            .iter()
-            .map(|(id, _)| *id)
-            .max()
-            .unwrap_or(0);
-        if base > 0 {
-            // Highest first, so `#1` is not rewritten inside an already renumbered `#11`.
-            images.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (id, _) in &mut images {
-                text = text.replace(
-                    &format!("[Image #{id}]"),
-                    &format!("[Image #{}]", *id + base),
-                );
-                *id += base;
-            }
-        }
+        let (text, images) = super::assistant::images_after(text, images, &self.input_images);
         let typed = std::mem::take(&mut self.input.text);
         self.input.set(&format!("{text}\n{typed}"));
         self.input_images.extend(images);
@@ -1505,18 +1513,15 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
-        // In the Assistant mode words go where the owner writes, and never an image.
+        // In the Assistant mode it goes where the owner writes.
         let in_assistant = self.mode == ViewMode::Assistant;
         if in_assistant && self.renaming.is_none() {
-            if self.assistant.pasting_starts() {
-                // A paste on a card or a decision that is being read starts the writing.
-                self.reply_fit(now);
-                if self.assistant.on_page() && !self.page_can_write() {
-                    return Action::None;
-                }
-                self.card_start_writing();
+            if let Some(path) = image_file(text) {
+                self.assistant_image(path, now);
+                return Action::None;
             }
-            if !self.assistant.writing() {
+            // A paste on a card or a decision that is being read starts the writing.
+            if !self.starts_writing(now) {
                 return Action::None;
             }
         }
@@ -1548,7 +1553,11 @@ impl App {
 
     /// Add the image at `path` to the prompt or reply being typed as `[Image #n]`.
     pub fn add_image(&mut self, path: PathBuf, now: Instant) {
-        if self.renaming.is_some() || self.finding || self.mode == ViewMode::Assistant {
+        if self.mode == ViewMode::Assistant && self.renaming.is_none() {
+            self.assistant_image(path, now);
+            return;
+        }
+        if self.renaming.is_some() || self.finding {
             self.set_status("an image can only go in a prompt or a reply", true, now);
             return;
         }
@@ -1685,6 +1694,9 @@ impl App {
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
         let action = self.mouse(kind, at, now);
+        if kind != MouseEventKind::Moved {
+            self.assistant_letters();
+        }
         self.opened_other(&action);
         action
     }
@@ -1747,9 +1759,27 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        #[cfg(test)]
+        self.draw_before(key, now);
         let action = self.key(key, now);
+        self.assistant_letters();
         self.opened_other(&action);
+        #[cfg(test)]
+        self.served();
         action
+    }
+
+    #[cfg(test)]
+    fn draw_before(&self, key: KeyEvent, now: Instant) {
+        let sends = matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'));
+        let on = sends && self.mode == ViewMode::Assistant;
+        if let Some((w, h)) = self.draws.filter(|_| on) {
+            let screen = ratatui::backend::TestBackend::new(w, h);
+            let mut term = ratatui::Terminal::new(screen).unwrap();
+            let at = self.wall_ms();
+            term.draw(|f| drop(super::ui::render(f, self, now, at)))
+                .unwrap();
+        }
     }
 
     fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
@@ -1807,7 +1837,7 @@ impl App {
 
     fn key_in_view(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
         if self.peek {
-            if let Some(a) = self.suggestion_key(key) {
+            if let Some(a) = self.suggestion_key(key, now) {
                 return a;
             }
             if let Some(a) = self.peek_key(key, now) {
@@ -1996,19 +2026,34 @@ impl App {
         match word.strip_prefix('/') {
             // The prompt's first word: at the start, or after only `@machine`/`@repo` targets
             // (`@app /resume`), which are taken out of the prompt when the session starts.
-            Some(prefix) if self.only_targets_before(start) => {
-                let repo = self.target().map(|(r, _)| r);
-                let machine = self.placement();
-                command_suggestions(
-                    &self.snap,
-                    machine.as_deref(),
-                    repo.as_deref(),
-                    self.new_profile().as_deref(),
-                    prefix,
-                )
+            Some(prefix) if self.only_targets_before(start) => self.line_commands(prefix),
+            // On a project's line a task's first word that is a command's name offers that one.
+            None if on_line && !word.is_empty() && self.only_targets_before(start) => {
+                let ends = (input.text.chars().nth(input.cursor)).is_none_or(char::is_whitespace);
+                let named = format!("/{word}");
+                let mut all = if ends {
+                    self.line_commands(&word)
+                } else {
+                    Vec::new()
+                };
+                all.retain(|c| c.text == named);
+                all
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The commands a new session has where it will run, those matching `prefix`.
+    fn line_commands(&self, prefix: &str) -> Vec<Suggestion> {
+        let repo = self.target().map(|(r, _)| r);
+        let machine = self.placement();
+        command_suggestions(
+            &self.snap,
+            machine.as_deref(),
+            repo.as_deref(),
+            self.new_profile().as_deref(),
+            prefix,
+        )
     }
 
     /// What is typed to a session, and that session: in the peek box, or in the Assistant mode
@@ -2081,6 +2126,19 @@ impl App {
         lists.then(|| (s.info.session_id.clone(), query.to_owned()))
     }
 
+    /// What is typed to a session ([`Self::replying`]).
+    pub(super) fn typed_to_session(&self) -> Option<&Input> {
+        self.replying().map(|(words, _)| words)
+    }
+
+    /// Whether `@` lists files in what is typed to a session.
+    pub(super) fn lists_files(&self) -> bool {
+        self.replying().is_some_and(|(_, s)| {
+            let mut of = self.snap.machines.iter().filter(|m| m.name == s.machine);
+            of.any(|m| m.capabilities.iter().any(|c| c == capability::LIST_FILES))
+        })
+    }
+
     /// The files answered for `query` in session `id`; until that answer is in, those of the
     /// longest query it extends that has one, narrowed to `query`. Answers to other queries
     /// never show.
@@ -2150,7 +2208,7 @@ impl App {
     }
 
     /// Keys while completions are shown: ↑/↓ pick, Tab/Enter take, Esc dismisses.
-    fn suggestion_key(&mut self, key: KeyEvent) -> Option<Action> {
+    fn suggestion_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         let list = self.suggestions();
         if list.is_empty()
             || key
@@ -2185,6 +2243,7 @@ impl App {
                 self.sugg_index = 0;
                 if self.mode == ViewMode::Assistant {
                     self.say_edited();
+                    self.took_completion(now);
                 }
             }
             KeyCode::Esc => {
@@ -2200,7 +2259,7 @@ impl App {
     }
 
     fn list_key(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
-        if let Some(a) = self.suggestion_key(key) {
+        if let Some(a) = self.suggestion_key(key, now) {
             return a;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -2880,9 +2939,11 @@ impl App {
                 Action::None
             }
             Ok((repo, subdir)) => {
-                // The line takes no images: the box's stay with the box.
                 let (draft, pasted) = match &line {
-                    Some(key) => ((self.assistant.line_take(key), Vec::new()), Vec::new()),
+                    Some(key) => {
+                        let images = self.assistant.line_images(key);
+                        ((self.assistant.line_take(key), images.clone()), images)
+                    }
                     None => {
                         let text = self.input.text.clone();
                         self.input.clear();
@@ -3613,7 +3674,7 @@ fn why(p: &Placement) -> &str {
 }
 
 /// The images whose `[Image #id]` tag is still in `text`.
-fn referenced(text: &str, images: Vec<(u32, PathBuf)>) -> Vec<(u32, PathBuf)> {
+pub(super) fn referenced(text: &str, images: Vec<(u32, PathBuf)>) -> Vec<(u32, PathBuf)> {
     images
         .into_iter()
         .filter(|(id, _)| text.contains(&format!("[Image #{id}]")))

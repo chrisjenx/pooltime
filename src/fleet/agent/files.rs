@@ -413,13 +413,26 @@ const PRIVACY_FOLDERS: [&str; 3] = ["Desktop", "Documents", "Downloads"];
 
 /// The place macOS asks about before `path` (absolute) can be opened, as its privacy settings
 /// name it: one of the home folder's [`PRIVACY_FOLDERS`], or the volumes under `/Volumes`.
+/// However it is spelled: the disk ignores case, and has everything under `/System/Volumes/Data` too.
 pub fn privacy_folder(path: &Path, home: Option<&Path>) -> Option<&'static str> {
-    if path.starts_with("/Volumes") {
+    const DATA: [&str; 3] = ["system", "volumes", "data"];
+    let names = |p: &Path| -> Vec<String> {
+        let all = p.components().filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().to_lowercase()),
+            _ => None,
+        });
+        let all: Vec<String> = all.collect();
+        match all.strip_prefix(&DATA.map(str::to_owned)) {
+            Some(rest) => rest.to_vec(),
+            None => all,
+        }
+    };
+    let at = names(path);
+    if at.first().is_some_and(|f| f == "volumes") {
         return Some("network or removable volumes");
     }
-    let rel = path.strip_prefix(home?).ok()?;
-    let first = rel.components().next()?.as_os_str().to_str()?;
-    PRIVACY_FOLDERS.into_iter().find(|f| *f == first)
+    let first = at.strip_prefix(names(home?).as_slice())?.first()?;
+    (PRIVACY_FOLDERS.into_iter()).find(|f| f.eq_ignore_ascii_case(first))
 }
 
 /// Why a read of `path` on `machine` did not finish within `waited`: in a folder macOS guards
@@ -535,7 +548,12 @@ pub struct Lookup<'a> {
     pub folders: &'a [String],
     /// Its transcript, when found.
     pub transcript: Option<&'a Path>,
+    /// Nobody asked for the file: one in a folder macOS guards is not opened ([`GUARDED`]).
+    pub quiet: bool,
 }
+
+/// Why such a file was not opened.
+pub const GUARDED: &str = "in a folder macOS guards";
 
 /// What [`read_located`] read: the content, and the file really read when it is not the one
 /// asked for (absolute); for a [`Span`], the part asked for and the whole file's size.
@@ -637,7 +655,13 @@ fn read_located_span_in(
     // such files but none may.
     let first_of = |cands: Vec<PathBuf>| -> Result<Option<Located>, String> {
         let mut refused = None;
-        for cand in cands.iter().filter(|c| c.is_file()) {
+        for cand in &cands {
+            if lookup.quiet && crate::fleet::claude::shown::guarded(cand, home) {
+                return Err(GUARDED.into());
+            }
+            if !cand.is_file() {
+                continue;
+            }
             match open(cand) {
                 Ok(found) => return Ok(Some(found)),
                 Err(e) => {
@@ -1629,6 +1653,16 @@ mod tests {
             at("/Volumes/nas/share/a.txt"),
             Some("network or removable volumes")
         );
+        for other in [
+            "/Users/me/downloads/x.zip",
+            "/users/ME/DOWNLOADS/x.zip",
+            "/System/Volumes/Data/Users/me/Downloads/x.zip",
+            "/system/volumes/data/users/me/downloads/x.zip",
+        ] {
+            assert_eq!(at(other), Some("Downloads"), "{other}");
+        }
+        assert!(at("/System/Volumes/Data/Volumes/nas/a.txt").is_some());
+        assert_eq!(at("/System/Volumes/Data/Users/me/git/a.rs"), None);
         assert_eq!(at("/Users/me/git/repo/a.rs"), None);
         assert_eq!(at("/Users/me/DocumentsOld/a.txt"), None, "a prefix only");
         assert_eq!(at("/Users/other/Documents/a.txt"), None, "another user's");
@@ -3353,6 +3387,7 @@ mod tests {
             let lookup = Lookup {
                 folders: &folders,
                 transcript: Some(&self.transcript),
+                quiet: false,
             };
             read_located_in(
                 std::slice::from_ref(&self.wt),

@@ -515,7 +515,7 @@ fn a_flag_makes_where_it_stands_old() {
     let mut a = shop();
     let ov = a.assistant.overview.clone().unwrap();
     let mut row = project("default", SHOP, "safe", "normal", figures(json!({})));
-    row.overall = Some("The cart is built and nothing waits.".into());
+    row.overall = Some("The cart is built and waits for its tiles.".into());
     row.summary_at = Some(NOW - 60 * 60_000);
     load(&mut a, ov, vec![row]);
     let mut a = paged(a);
@@ -572,4 +572,22 @@ fn the_printed_report_lists_to_dos_under_needs_you() {
     assert!(lines[4].starts_with("  acme/shop-app · checkout-copy  "));
     let text = report(overview(vec![], vec![], vec![]), vec![], &a.snap, NOW);
     assert!(!text.contains("nothing needs you"), "{text}");
+}
+
+/// A session whose job was put off has its line under Your jobs, and a to-do beside that; no third one.
+#[test]
+fn a_job_put_off_and_a_to_do_are_all_a_session_has() {
+    use super::dialog::{page_with, samples};
+    for flagged in [false, true] {
+        let mut a = page_with(samples("needs_you", &[4]), samples("jobs", &[11]), vec![]);
+        let mut snap = a.snap.clone();
+        let job = snap.sessions.last_mut().unwrap();
+        job.info.state = SessionState::Blocked;
+        job.info.needs_you = flagged.then(|| flag("Plug in the test iPad", HOUR));
+        a.set_snapshot(snap);
+        let s = screen(&a, 120, 40);
+        assert!(s.contains("Your jobs  1 ▸  Store data form"), "{s}");
+        assert_eq!(s.contains("Plug in the test iPad"), flagged, "{s}");
+        assert!(!s.contains("Other sessions"), "{s}");
+    }
 }

@@ -1,12 +1,14 @@
 //! What sending a ticked answer does, said before it goes: by the words of the answer and of what it
 //! answers, never by the judge's. An act is named as done ("merges #12") only for a plain yes to a
-//! question that asks to do it or an answer that says only that; anything else that names one says
-//! "mentions a merge". A decision that is marked with a risk says that too, whatever the answer is:
+//! question that asks to do it or an answer that says only that; an answer that only names one
+//! "mentions a merge", and where the question does, "its question mentions a merge". A decision that is marked with a risk says that too, whatever the answer is:
 //! nothing here ever says that something does not happen.
 
 use unicode_width::UnicodeWidthStr;
 
+use super::once::once;
 use super::one_line;
+use crate::fleet::asking::asking;
 use crate::fleet::guess::{self, act, words_at, CANT_UNDO};
 use crate::fleet::server::assistant::act::first_word;
 use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
@@ -18,6 +20,8 @@ pub(super) struct Act {
     pub text: String,
     /// It does it for sure; else it only comes up ("mentions a merge").
     pub sure: bool,
+    /// Only what is asked names it, not the answer.
+    pub asked: bool,
     /// It can't be undone. A merge and a sign-off are said as they are.
     pub lasts: bool,
 }
@@ -32,18 +36,45 @@ pub(super) struct Asks {
     pub acts: Vec<Act>,
 }
 
+/// What an act that lasts is called where nothing has its name.
+const UNNAMED: &str = "something that lasts";
+
+impl Act {
+    /// It is said to be done, by its name.
+    pub(super) fn is_named(&self) -> bool {
+        self.sure && !self.text.ends_with(UNNAMED)
+    }
+}
+
 const LASTS: &str = "can't be undone";
+
+/// How many acts that only come up are named.
+const MENTIONS: usize = 2;
 
 /// The least of a name that still tells it, and the most of one that is said.
 pub(super) const NAME_MIN: usize = 8;
 pub(super) const NAME_MOST: usize = 40;
 
 impl Asks {
+    /// The same for an answer that does something lasting of no name, or (not `sure`) may do.
+    pub(super) fn lasting(mut self, sure: bool) -> Asks {
+        let does = if sure { "does" } else { "may do" };
+        let text = format!("{does} {UNNAMED}");
+        self.acts.push(Act {
+            text,
+            sure: true,
+            asked: false,
+            lasts: false,
+        });
+        self
+    }
+
     /// What it does, a piece each, with whether it is amber: sure, or never to be undone. Names in
     /// quotes have `max` characters at most. `short`: the mark in its short form.
     pub(super) fn pieces(&self, max: usize, short: bool) -> Vec<(String, bool)> {
+        let acts = self.told();
         // The warning covers all that follows it.
-        let first = self.acts.iter().position(|a| a.lasts);
+        let first = acts.iter().position(|a| a.lasts);
         let piece = |(n, a): (usize, &Act)| {
             let text = name_cut(&a.text, max);
             let text = match first == Some(n) {
@@ -52,9 +83,39 @@ impl Asks {
             };
             (text, a.sure || a.lasts)
         };
-        let mut out: Vec<(String, bool)> = self.acts.iter().enumerate().map(piece).collect();
+        let mut out: Vec<(String, bool)> = acts.iter().enumerate().map(piece).collect();
         if let Some(mark) = self.mark(short) {
             out.insert(first.unwrap_or(out.len()), (mark, true));
+        }
+        out
+    }
+
+    /// The acts as they are said: of those that only come up the two weightiest, together where the same
+    /// words name them, and how many more there are.
+    fn told(&self) -> Vec<Act> {
+        let all: Vec<&Act> = self.acts.iter().filter(|a| !a.sure).collect();
+        let more = all.len().saturating_sub(MENTIONS);
+        let mut told: Vec<Act> = Vec::new();
+        for a in all.into_iter().take(MENTIONS) {
+            match told.iter_mut().find(|t| t.asked == a.asked) {
+                Some(t) => t.text.push_str(&format!(" and {}", a.text)),
+                None => {
+                    let of = if a.asked { "its question " } else { "" };
+                    let text = format!("{of}mentions {}", a.text);
+                    told.push(Act { text, ..a.clone() });
+                }
+            }
+        }
+        if let Some(last) = told.last_mut().filter(|_| more > 0) {
+            last.text.push_str(&format!(" +{more}"));
+        }
+        // They stand where the first of them was.
+        let mut out = Vec::new();
+        for a in &self.acts {
+            match a.sure {
+                true => out.push(a.clone()),
+                false => out.append(&mut told),
+            }
         }
         out
     }
@@ -84,6 +145,9 @@ impl Asks {
             acts: act.into_iter().collect(),
         }
         .pieces(max, true);
+        for (text, _) in one.iter_mut().filter(|_| !warns) {
+            *text = text.replacen("its question mentions ", "its question: ", 1);
+        }
         if let (Some((text, _)), true) = (one.last_mut(), self.acts.len() > 1) {
             text.push_str(&format!(" +{}", self.acts.len() - 1));
         }
@@ -131,13 +195,24 @@ pub(super) struct Unit<'a> {
     pub prs: &'a [(u64, bool)],
 }
 
+impl Unit<'_> {
+    /// Whether what it does for sure has a name.
+    pub(super) fn is_named(&self) -> bool {
+        named(std::slice::from_ref(self))
+            .iter()
+            .any(|(_, a)| a.sure)
+    }
+}
+
 /// What sending `units` does or names, in code's words, each with its word. A word that can be taken
-/// back and only comes up is said only where nothing else is.
+/// back and only comes up is said only where nothing else is, and the same act once.
 fn named(units: &[Unit]) -> Vec<(&'static str, Act)> {
     let mut found: Vec<(&'static str, Act)> = Vec::new();
     for u in units {
-        let asked = u.asked.iter().flat_map(|t| acts(t));
-        for word in acts(u.reply).into_iter().chain(asked).collect::<Vec<_>>() {
+        let mut of_it: Vec<(&'static str, Act)> = Vec::new();
+        let own = acts(u.reply).into_iter().map(|w| (w, false));
+        let asked = u.asked.iter().flat_map(|t| acts(t)).map(|w| (w, true));
+        for (word, asked) in own.chain(asked).collect::<Vec<_>>() {
             let sure = does(u, word);
             let text = if sure {
                 said(u, word)
@@ -145,11 +220,31 @@ fn named(units: &[Unit]) -> Vec<(&'static str, Act)> {
                 // As often a thing that is talked of: "push notifications".
                 continue;
             } else {
-                format!("mentions {}", mention(word))
+                mention(word).to_owned()
             };
-            if !found.iter().any(|(_, a)| a.text == text) {
-                let lasts = sure && lasting(word) && !["merge", SIGNS].contains(&word);
-                found.push((word, Act { text, sure, lasts }));
+            let act = Act {
+                lasts: sure && lasting(word) && !["merge", SIGNS].contains(&word),
+                asked: asked && !sure,
+                text,
+                sure,
+            };
+            of_it.push((word, act));
+        }
+        // What it does for sure needs no mention: that of another question does.
+        let does: Vec<&'static str> = (of_it.iter())
+            .filter(|(_, a)| a.sure)
+            .map(|(w, _)| *w)
+            .collect();
+        let same = |w: &str| {
+            does.iter()
+                .any(|d| is_exacter(d, w) || mention(d) == mention(w))
+        };
+        of_it.retain(|(w, a)| a.sure || !same(w));
+        for (word, act) in of_it {
+            match found.iter_mut().find(|(_, a)| a.text == act.text) {
+                // One question's, and the answer to another's.
+                Some((_, a)) => a.asked &= act.asked,
+                None => found.push((word, act)),
             }
         }
     }
@@ -164,8 +259,56 @@ fn named(units: &[Unit]) -> Vec<(&'static str, Act)> {
     if found.iter().any(|(w, a)| weighs(w, a)) {
         found.retain(|(w, a)| weighs(w, a));
     }
-    found.sort_by_key(|(_, a)| (a.lasts, !a.sure));
+    // One act has one name, the more exact, and is the answer's where that names it at all.
+    let all = found.clone();
+    for (w, a) in found.iter_mut().filter(|(_, a)| a.asked) {
+        let own = |(by, b): &(&str, Act)| !b.sure && !b.asked && is_exacter(w, by);
+        a.asked = !all.iter().any(own);
+    }
+    found.retain(|(w, a)| {
+        let same = |(by, b): &(&str, Act)| !b.sure && is_exacter(by, w);
+        a.sure || !all.iter().any(same)
+    });
+    found.sort_by_key(|(w, a)| {
+        let weight = if a.sure { 0 } else { weight(w) };
+        (a.lasts, !a.sure, std::cmp::Reverse(weight))
+    });
     found
+}
+
+/// Whether `word` names the act of `than` more exactly.
+fn is_exacter(word: &str, than: &str) -> bool {
+    exacter(mention(than)).contains(&mention(word))
+}
+
+/// The more exact names of the act that is only named `noun`.
+fn exacter(noun: &str) -> &'static [&'static str] {
+    match noun {
+        "a drop" => &["dropping a table", "dropping a database"],
+        "dropping a table" => &["dropping a database"],
+        "a delete" => &["deleting files"],
+        "money" => &["paying"],
+        "a reset" => &["a hard reset"],
+        "a message" => &["a client"],
+        _ => &[],
+    }
+}
+
+/// How much an act weighs that only comes up: what loses data or can't be called back, then what others
+/// see or pay, then what can be done over.
+fn weight(word: &str) -> u8 {
+    match mention(word) {
+        "dropping a database" => 10,
+        "dropping a table" => 9,
+        "a drop" | "a truncate" | "a purge" | "wiping data" | "destroying" | "deleting files" => 8,
+        "a delete" | "clearing it out" | "a hard reset" | "overwriting" | "a force-push" => 7,
+        "paying" | "money" | "a refund" | "revoking access" | "a client" => 6,
+        "going live" | "publishing" | "going public" | "a push to main" | "a rollout" => 5,
+        "a deploy" | "a migration" => 4,
+        _ if word == "merge" => 2,
+        _ if lasting(word) => 3,
+        _ => 1,
+    }
 }
 
 /// What sending the answers `units` does, when that is worth a word: it, or what is asked, names an
@@ -185,9 +328,9 @@ pub(super) fn asks(
         return None;
     }
     let texts = (units.iter()).flat_map(|u| u.asked.iter().chain([&u.reply]));
-    let word = (texts.chain(&around).copied())
-        .chain(held_for)
-        .find_map(|t| guess::hit(&no_nouns(t)));
+    let of = |t: &str| once("hit", &[t], || guess::hit(&no_nouns(t)));
+    let own = units.iter().find_map(|u| of(u.reply));
+    let word = (texts.chain(&around).copied()).chain(held_for).find_map(of);
     let mut acts = named(units);
     if acts.is_empty() {
         acts = named(&[Unit {
@@ -198,9 +341,13 @@ pub(super) fn asks(
         }]);
     }
     if let Some(w) = word.filter(|_| acts.is_empty()) {
-        let text = format!("mentions {}", mention(w));
-        let (sure, lasts) = (false, false);
-        acts.push((w, Act { text, sure, lasts }));
+        let act = Act {
+            text: mention(w).to_owned(),
+            sure: false,
+            asked: own != Some(w),
+            lasts: false,
+        };
+        acts.push((w, act));
     }
     let alone = alone && !units.iter().any(joins);
     let mark = mark.filter(|m| !(alone && acts.iter().any(|(w, a)| a.sure && is_same(w, m))));
@@ -227,7 +374,7 @@ pub(super) fn of_question(question: &str, reply: &str, prs: &[(u64, bool)]) -> V
     let own = acts(question);
     let does = named(&[unit(reply)]);
     does.into_iter()
-        .filter(|(w, _)| own.contains(w))
+        .filter(|(w, _)| own.contains(w) || own.iter().any(|o| is_exacter(w, o)))
         .map(|(_, a)| a)
         .collect()
 }
@@ -442,6 +589,10 @@ fn lasting(word: &str) -> bool {
 /// Every act `text` names, by its word: those that can't be taken back, a sign-off, and those of
 /// the keyword screen.
 fn acts(text: &str) -> Vec<&'static str> {
+    once("acts", &[text], || find_acts(text))
+}
+
+fn find_acts(text: &str) -> Vec<&'static str> {
     let text = &no_nouns(text);
     let mut out: Vec<&'static str> = guess::all_acts(text);
     if guess::signs_off(text) {
@@ -514,7 +665,9 @@ fn told<'a>(reply: &'a str, word: &'static str) -> Option<&'a str> {
 /// Whether the answer does `word` for sure: it opens with the verb, or says a plain yes to a
 /// question that asks to do it.
 fn does(u: &Unit, word: &'static str) -> bool {
+    // Not by what is only told on the way to it.
     let asks_to = |s: &&str| {
+        let s = &once("asking", &[s], || asking(s)).ask;
         let words = words_at(s);
         let at = |n: usize| words[n].1.as_str();
         let clear = !(0..words.len()).any(|n| matches!(at(n), "or" | "not" | "don't"));
@@ -636,6 +789,21 @@ mod tests {
         all.join(" · ")
     }
 
+    /// A yes to a long question is to the sentence that asks: what is only told on the way to it is not done by it.
+    #[test]
+    fn a_yes_does_what_the_asking_sentence_names() {
+        let way = "Can I delete the old rows? I asked you that on Monday, and you said no. They \
+                   stay, then, and I made the list of them shorter, with those of April left out \
+                   and the rest by date.";
+        let q = format!("{way} Is the shorter list fine?");
+        assert_eq!(says("List", &[&q], "Yes"), "its question mentions a delete");
+        let q = "They are from May. Can I delete the old rows?";
+        assert_eq!(
+            says("Rows", &[q], "Yes"),
+            "can't be undone: deletes \"Rows\""
+        );
+    }
+
     #[test]
     fn an_answer_says_what_it_does_only_when_it_does_it_for_sure() {
         for (asked, reply, want) in [
@@ -680,27 +848,27 @@ mod tests {
             (
                 &["Send users to the new page?"],
                 "Yes",
-                "mentions a message",
+                "its question mentions a message",
             ),
             (
                 &["Send the users table to the archive?"],
                 "Yes",
-                "mentions a message",
+                "its question mentions a message",
             ),
             (
                 &["Send everyone back to the old version?"],
                 "Yes",
-                "mentions a message",
+                "its question mentions a message",
             ),
             (
                 &["Should we send the subscribers list to the backup?"],
                 "Yes",
-                "mentions a message",
+                "its question mentions a message",
             ),
             (
                 &["Send customers to the new page?"],
                 "Yes",
-                "mentions a client",
+                "its question mentions a client",
             ),
             (&["Can you tell me how many users we have?"], "Yes", ""),
             (&["Do the buyers hear it?"], "Yes", ""),
@@ -708,17 +876,17 @@ mod tests {
             (
                 &["Delete the old rows and email or call the customers?"],
                 "Yes, email them",
-                "sends a message · mentions a delete · mentions a client",
+                "sends a message · its question mentions a delete and a client",
             ),
             (
                 &["Merge #12 and drop the old table?"],
                 "Yes",
-                "merges #12 · mentions a drop",
+                "merges #12 · its question mentions a drop",
             ),
             (
                 &["Send it to all 1,200 people on the list?"],
                 "Yes",
-                "mentions a message",
+                "its question mentions a message",
             ),
             (
                 &["Send the invite to all 1,200 people on the list?"],
@@ -733,16 +901,20 @@ mod tests {
             (
                 &["Send the order table to the client folder?"],
                 "Yes",
-                "mentions a client",
+                "its question mentions a client",
             ),
             (
                 &["Send the email users to the new page?"],
                 "Yes",
-                "mentions a message",
+                "its question mentions a message",
             ),
             (&["Email the report?"], "Yes", "sends a message"),
             (&["Publish the post?"], "Yes", "can't be undone: publishes"),
-            (&["Post it on the wall?"], "Yes", "mentions a message"),
+            (
+                &["Post it on the wall?"],
+                "Yes",
+                "its question mentions a message",
+            ),
             (&["PR, #41. Merge it?"], "Merge it", "merges"),
             (&["Merge PR (#41)?"], "Yes", "merges"),
             (&["Merge PR/#41?"], "Yes", "merges"),
@@ -751,7 +923,7 @@ mod tests {
             (
                 &["Merge #12, or drop the branch?"],
                 "Drop the branch",
-                "mentions a drop · mentions a merge",
+                "mentions a drop · its question mentions a merge",
             ),
             (
                 &["The table"],
@@ -792,34 +964,42 @@ mod tests {
             (
                 &["Do you want to review before I merge #12?"],
                 "Yes",
-                "mentions a merge",
+                "its question mentions a merge",
             ),
             (
                 &["Do you want to review before I merge #12?"],
                 "No",
-                "mentions a merge",
+                "its question mentions a merge",
             ),
-            (&["Any objection to merging #12?"], "No", "mentions a merge"),
+            (
+                &["Any objection to merging #12?"],
+                "No",
+                "its question mentions a merge",
+            ),
             // "To merge" in a question about waiting, or about who does it.
-            (&["Can I wait to merge #12?"], "Yes", "mentions a merge"),
+            (
+                &["Can I wait to merge #12?"],
+                "Yes",
+                "its question mentions a merge",
+            ),
             (
                 &["Is it too early to merge #12?"],
                 "Yes",
-                "mentions a merge",
+                "its question mentions a merge",
             ),
             (
                 &["Do you need to merge #12 first?"],
                 "Yes",
-                "mentions a merge",
+                "its question mentions a merge",
             ),
             (
                 &["Would you like to delete the old photos yourself?"],
                 "Yes",
-                "mentions a delete",
+                "its question mentions a delete",
             ),
             (&["Want me to merge #12?"], "Yes", "merges #12"),
             // Nor does a no say that it does not happen.
-            (&["Merge #12?"], "No", "mentions a merge"),
+            (&["Merge #12?"], "No", "its question mentions a merge"),
             (&["Merge #12?"], "Merge #13", "merges"),
             (&["Merge #12?"], "Merge #20", "merges #20"),
             (&["Merge #12 and #13?"], "Yes", "merges"),
@@ -830,7 +1010,11 @@ mod tests {
             ),
             (&["Shall I tag it?"], "Yes, go ahead", "tags a release"),
             // Anything else that names one only mentions it.
-            (&["Merge #12?"], "No, hold it", "mentions a merge"),
+            (
+                &["Merge #12?"],
+                "No, hold it",
+                "its question mentions a merge",
+            ),
             (
                 &["Merge #12?"],
                 "Not yet, merge it later",
@@ -840,24 +1024,145 @@ mod tests {
             (
                 &["Merge #12?"],
                 "Yes, but show me first",
-                "mentions a merge",
+                "its question mentions a merge",
             ),
-            (&["Merge #12?"], "The small one", "mentions a merge"),
-            (&["Shall I hold the merge?"], "Yes", "mentions a merge"),
-            (&["Merge it or close it?"], "Yes", "mentions a merge"),
-            (&["OK to not merge it?"], "Yes", "mentions a merge"),
-            (&["Is the release done?"], "Yes", "mentions a release"),
+            (
+                &["Merge #12?"],
+                "The small one",
+                "its question mentions a merge",
+            ),
+            (
+                &["Shall I hold the merge?"],
+                "Yes",
+                "its question mentions a merge",
+            ),
+            (
+                &["Merge it or close it?"],
+                "Yes",
+                "its question mentions a merge",
+            ),
+            (
+                &["OK to not merge it?"],
+                "Yes",
+                "its question mentions a merge",
+            ),
+            (
+                &["Is the release done?"],
+                "Yes",
+                "its question mentions a release",
+            ),
             (&["What now?"], "Fix the merge conflict", "mentions a merge"),
-            (&["Delete it?"], "No, keep it", "mentions a delete"),
+            (
+                &["Delete it?"],
+                "No, keep it",
+                "its question mentions a delete",
+            ),
             (&["The bill"], "I'll refund it", "mentions a refund"),
             (
                 &["What next?"],
                 "Merge it and delete the branch",
-                "mentions a merge · mentions a delete",
+                "mentions a delete and a merge",
             ),
             (&["Which colour?"], "Red", ""),
         ] {
             assert_eq!(says("", asked, reply), want, "{asked:?} {reply}");
+        }
+    }
+
+    /// The same act counts once and by its more exact name, two are named, and each says whose it is.
+    #[test]
+    fn what_only_comes_up_is_said_once_and_by_whom() {
+        let its = |t: &str| format!("its question mentions {t}");
+        let run = "Shall I run this?\npsql -c 'drop table old'\nrm -rf old\nshop deploy";
+        for (asked, reply, want) in [
+            ("Shall I drop the old one?", "No, keep it", its("a drop")),
+            (
+                "Shall I drop the old one?",
+                "Drop it later",
+                "mentions a drop".into(),
+            ),
+            // The exact name stays, whoever says it.
+            ("Drop it with drop table?", "No", its("dropping a table")),
+            (
+                "Shall I drop it?",
+                "Drop table old later",
+                "mentions dropping a table".into(),
+            ),
+            (
+                "Is drop table old fine?",
+                "Drop it later",
+                "mentions dropping a table".into(),
+            ),
+            // The weightiest first.
+            (
+                run,
+                "Not yet",
+                its("dropping a table and deleting files +1"),
+            ),
+            (
+                "Deploy it and delete the rest?",
+                "No",
+                its("a delete and a deploy"),
+            ),
+            (
+                "Merge #12 and delete the rest?",
+                "Merge it later",
+                format!("{} · mentions a merge", its("a delete")),
+            ),
+            (
+                run,
+                "Merge it later, and delete the rest",
+                format!("{} · mentions deleting files +2", its("dropping a table")),
+            ),
+        ] {
+            let got = says("", &[asked], reply);
+            assert_eq!(got, want, "{asked} {reply}");
+        }
+        // The answer to one question and what another asks.
+        let unit = |asked, reply| Unit {
+            label: "",
+            asked: vec![asked],
+            reply,
+            prs: &[],
+        };
+        let all = [
+            unit("Delete it?", "No"),
+            unit("And then?", "Delete it later"),
+        ];
+        let all = named(&all);
+        assert_eq!(all.len(), 1);
+        assert!(!all[0].1.asked);
+        // What one question does hides no act that another only names, by whatever word.
+        for (first, second, want) in [
+            (
+                "Delete the old rows?",
+                "Delete the live database?",
+                "its question mentions a delete · can't be undone: deletes data",
+            ),
+            (
+                "Run rm -rf old?",
+                "Delete the live database?",
+                "its question mentions deleting files",
+            ),
+            (
+                "Merge #12?",
+                "Merge #13 too?",
+                "merges · its question mentions a merge",
+            ),
+        ] {
+            for turned in [false, true] {
+                let mut all = vec![unit(first, "Yes"), unit(second, "Only on Friday")];
+                if turned {
+                    all.reverse();
+                }
+                let got = asks(&all, vec![], None, false, (None, false)).unwrap();
+                let got = got.pieces(NAME_MOST, false).into_iter().map(|(t, _)| t);
+                assert_eq!(
+                    got.collect::<Vec<_>>().join(" · "),
+                    want,
+                    "{first} {second}"
+                );
+            }
         }
     }
 
@@ -910,7 +1215,7 @@ mod tests {
                 "Old photos",
                 "Delete them?",
                 "No, keep them",
-                "mentions a delete",
+                "its question mentions a delete",
             ),
         ] {
             assert_eq!(says(label, &[label, ask], reply), want, "{label} {reply}");

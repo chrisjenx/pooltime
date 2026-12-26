@@ -9,7 +9,7 @@ use super::asks::NAME_MOST;
 use super::brief::{self, Brief, Rec};
 use super::home::{clip, ends};
 use super::parts::{self, SAY_MOST};
-use super::reply::Shown;
+use super::reply::{Reply, Shown};
 use super::rich::{CardLines, Linker};
 use super::{
     answer_key, asked, item_peek, one_line, option_label, wrap, AItem, App, Card, Open, Source,
@@ -35,6 +35,22 @@ pub(super) struct Fit {
     /// How many facts show.
     pub facts: usize,
     pub why: bool,
+    /// Of a dialog: the rows of what the session said before it asked, those of what happened
+    /// since, and all of what it says of the options the pointer is not on.
+    pub said: usize,
+    /// Of a job: the head of the table that its steps are in.
+    pub table: bool,
+    pub since: usize,
+    pub told: bool,
+    /// What the options say of themselves, else only that of the one the pointer is on.
+    pub about: bool,
+    /// Then that one's, too.
+    pub here: bool,
+    /// Before all of the answers go: how many rows of what each question asks.
+    pub asks: usize,
+    /// How many rows of a question, from its end, and of what follows it.
+    pub ask: usize,
+    pub after: usize,
 }
 
 impl Fit {
@@ -42,6 +58,15 @@ impl Fit {
         gap: true,
         facts: ItemBrief::FACTS,
         why: true,
+        said: 2,
+        table: true,
+        since: 2,
+        told: true,
+        about: true,
+        here: true,
+        asks: super::dialog::ASK_MOST,
+        ask: usize::MAX,
+        after: usize::MAX,
     };
 
     /// What of a decision goes on its card, in the order it gives way there, as on the page: never
@@ -55,15 +80,45 @@ impl Fit {
             Fit {
                 gap: false,
                 facts: 2,
-                why: true,
+                ..Fit::ALL
             },
             Fit {
                 gap: false,
                 facts: 2,
                 why: false,
+                ..Fit::ALL
             },
         );
         [Fit::ALL, tight, two, bare, Fit { facts: 0, ..bare }]
+    };
+
+    /// The least of a dialog on the page.
+    pub const LEAST: Fit = Fit {
+        gap: false,
+        facts: 0,
+        why: false,
+        said: 0,
+        table: false,
+        since: 1,
+        told: false,
+        about: true,
+        here: true,
+        asks: 0,
+        ask: usize::MAX,
+        after: usize::MAX,
+    };
+
+    /// The same of a dialog.
+    pub const DIALOG: [Fit; 4] = {
+        let tight = Fit {
+            gap: false,
+            ..Fit::ALL
+        };
+        let told = Fit {
+            told: false,
+            ..tight
+        };
+        [Fit::ALL, tight, told, Fit { since: 1, ..told }]
     };
 }
 
@@ -109,12 +164,15 @@ impl App {
 
         let open = self.assistant_open_of(i);
         let peek = card.and_then(|c| item_peek(i, c.peek.as_ref()));
-        let target = self
-            .assistant_session_of(i)
-            .and_then(|s| self.link_target(s));
+        let (target, asked_in) = self.item_target(i);
         let linker = Linker {
             target: target.as_ref(),
+            asked_in,
             prs: open.as_ref().map_or(&[], Open::prs),
+            repo: crate::fleet::looks::repo_of(&i.project),
+            looks: &i.looks,
+            names: None,
+            of: None,
         };
         let text_w = f.edge.saturating_sub(f.text).max(8);
         let label = |l: &str| {
@@ -170,7 +228,10 @@ impl App {
         }
         let several = matches!(b.rec, Rec::Parts);
         let look = self.page_pr(i, b);
-        if let (true, Some(l), None) = (several, &b.look_first, &look) {
+        let rowed = !i.looks.is_empty() || self.gave_no_link(i, b);
+        // The row has its own key.
+        let look = look.filter(|_| !rowed);
+        if let (true, Some(l), None, false) = (several, &b.look_first, &look, rowed) {
             // With no pull request to name on its key, what to look at has its own line.
             out.push(Line::from(vec![
                 label("Look first"),
@@ -179,6 +240,9 @@ impl App {
         }
         // Colour is for what needs the owner: a pull request's number is only underlined.
         out.plain_links(from);
+        let answers = super::picks(i, peek, open.as_ref()).0;
+        self.todo_row(&mut out, i, b, &answers, linker, f);
+        self.look_row(&mut out, i, b, f);
 
         // A reply the assistant sent: on the card, what it was asked; and what it said.
         let sent = SENT_KINDS.contains(&i.kind.as_str());
@@ -256,14 +320,7 @@ impl App {
             if shown.waiting && asking {
                 // Its own line has the key.
             } else if shown.waiting {
-                // One that rests never went; one that came back did.
-                let lead = label(if r.rests() { "Not sent" } else { "You said" });
-                let mut said = Some(lead);
-                for l in answer_wrap(&r.text(), text_w) {
-                    let lead = said.take().unwrap_or_else(|| label(""));
-                    out.push(Line::from(vec![lead, Span::styled(l, grey)]));
-                }
-                self.take_up_line(&mut out, from, f);
+                self.said_lines(&mut out, r, from, f);
             } else if r.typed(0).is_some() || (shown.writing && !r.at_gone()) {
                 parts::row_words(&mut out, r, shown.writing, &place);
             }
@@ -287,6 +344,54 @@ impl App {
             why_lines(&mut out, &why, f.indent, f.text, text_w);
         }
         out
+    }
+
+    /// The owner's words at the decision `i` that is no longer open: those that were not sent, or
+    /// what is made of them.
+    pub(super) fn kept_words(&self, out: &mut CardLines, i: &AItem, b: &Brief, f: &Frame) {
+        let shown = self.shown_of(i, b);
+        let place = parts::Place {
+            indent: f.indent,
+            text: f.text,
+            edge: f.edge,
+            most: if shown.asked { usize::MAX } else { SAY_MOST },
+        };
+        let from = out.len();
+        let r = &shown.reply;
+        if shown.waiting && r.asking().is_none() {
+            self.said_lines(out, r, from, f);
+        } else if r.typed(0).is_some() || (shown.writing && !r.at_gone()) {
+            parts::row_words(out, r, shown.writing, &place);
+        }
+        if out.len() > from {
+            out.keep = Some((from, out.len()));
+        }
+        parts::gone_lines(out, r, shown.writing, &place);
+        if let Some(c) = self.assistant.compose.as_ref().filter(|c| c.id == i.id) {
+            let from = out.len();
+            parts::note_lines(out, &c.text, &place);
+            out.keep = Some((from, out.len()));
+        }
+        if self.assistant.here() == Some(i.id) {
+            self.sending_lines(out, (f.indent, f.text, f.edge), from);
+        }
+    }
+
+    /// The words of `r` that did not go, and at one of the lines from `at` on the key that takes them
+    /// up.
+    fn said_lines(&self, out: &mut CardLines, r: &Reply, at: usize, f: &Frame) {
+        let grey = Style::new().fg(GREY);
+        let text_w = f.edge.saturating_sub(f.text).max(8);
+        // One that rests never went; one that came back did.
+        let mut said = Some(if r.rests() { "Not sent" } else { "You said" });
+        for l in answer_wrap(&r.text(), text_w) {
+            let label = pad(said.take().unwrap_or_default(), f.text - f.indent);
+            out.push(Line::from(vec![
+                Span::styled(format!("{}{label}", " ".repeat(f.indent)), grey),
+                Span::styled(l, grey),
+            ]));
+        }
+        self.take_up_line(out, at, f);
     }
 
     /// Under the answers at the cursor, which start at line `answers`: what sending them does,
@@ -426,7 +531,10 @@ impl App {
                     } else {
                         words
                     };
-                    (b.looks().unwrap_or(head), words, style)
+                    let old = b
+                        .looks()
+                        .filter(|_| i.looks.is_empty() && !self.gave_no_link(i, b));
+                    (old.unwrap_or(head), words, style)
                 }
             };
             for (n, l) in wrap_even(&words, beside).into_iter().enumerate() {

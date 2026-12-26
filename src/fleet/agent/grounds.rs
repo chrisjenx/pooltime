@@ -109,6 +109,13 @@ fn said(transcript: &Path, quote: &str) -> Option<(u64, Vec<String>)> {
     Some((parse_iso_ms(e.at.as_deref()?)?, line_keys(&text)))
 }
 
+/// What the owner typed, where the transcript row `row` is that; not what pooltime wrote for them.
+pub(crate) fn typed(row: &str) -> Option<String> {
+    let e = transcript::entry(row, 0, None).filter(TranscriptEntry::is_prompt)?;
+    let text = is_typed(&e).then(|| text_of(&e))?;
+    (!ask::is_pooltimes(&text)).then_some(text)
+}
+
 fn text_of(e: &TranscriptEntry) -> String {
     let text = e.blocks.iter().filter_map(|b| match b {
         Block::Text { text, .. } => Some(text.as_str()),

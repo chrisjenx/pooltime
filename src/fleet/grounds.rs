@@ -123,6 +123,15 @@ pub fn line_keys(text: &str) -> Vec<String> {
     .collect()
 }
 
+/// `keys` ([`line_keys`]) under `salt`.
+pub fn salted(keys: &[String], salt: &str) -> Vec<String> {
+    let under = |k: &String| {
+        let hash = Sha256::digest(format!("{salt}\n{k}").as_bytes());
+        hash[..16].iter().map(|b| format!("{b:02x}")).collect()
+    };
+    keys.iter().map(under).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

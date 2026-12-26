@@ -6,6 +6,7 @@ pub mod act;
 pub mod budget;
 pub mod claims;
 pub mod closing;
+pub mod dialogs;
 pub mod grounds;
 pub mod levels;
 pub mod rules;
@@ -52,6 +53,8 @@ pub struct ItemText {
     pub brief: Option<crate::fleet::proto::ItemBrief>,
     pub looks: Vec<crate::fleet::looks::Look>,
     pub asked: Option<store::AskedOf>,
+    /// The session's newest message since ([`SinceAsked::newest`](crate::fleet::proto::SinceAsked)).
+    pub newest: Option<String>,
     /// Unix milliseconds the item was made (texts go with the retention).
     pub created_at: u64,
 }
@@ -83,9 +86,16 @@ struct Shared {
     judging: BTreeMap<String, Level>,
     /// When the owner last replied to a session from a view (Unix ms).
     owner_replied: HashMap<String, u64>,
+    /// The last of those that was no answer to an item.
+    owner_wrote: HashMap<String, u64>,
+    /// When they last answered each item of a session from a view, by the item's fingerprint.
+    owner_answered: HashMap<String, HashMap<String, u64>>,
     /// When the assistant last sent a reply to a session (Unix ms).
     sent: HashMap<String, u64>,
     texts: HashMap<i64, ItemText>,
+    /// Items that closed because their session went on, and what the owner said there is to be read
+    /// ([`Assistant::went_on`]).
+    went_on: Vec<i64>,
     /// By profile and project.
     standings: BTreeMap<(String, String), Standing>,
     /// Items an owner action is sending a reply for now ([`Assistant::claim`]).
@@ -117,6 +127,9 @@ pub struct Assistant {
     /// Only its `owner_quiet` is used (the loop keeps the grace clocks).
     quiet: Gate,
     shared: Mutex<Shared>,
+    /// What the loop has the lines of the owner's messages hashed with: made at each start, kept
+    /// nowhere.
+    pub(crate) salt: String,
     /// A delivery could not be recorded ([`Assistant::recovered`]). [`LOST`] in the folder says so
     /// across a restart.
     deliveries_lost: AtomicBool,
@@ -279,6 +292,11 @@ impl Assistant {
             rules: Mutex::new(RulesSet::new(dir)),
             budgets: tokio::sync::Mutex::new(Budgets::with_counts(cfg, counts, summaries)),
             quiet: Gate::new(cfg.grace, cfg.owner_quiet),
+            salt: format!(
+                "{:016x}{:016x}",
+                rand::random::<u64>(),
+                rand::random::<u64>()
+            ),
             shared: Mutex::new(Shared {
                 claim_slack_ms: CLAIM_SLACK_MS,
                 standings,
@@ -455,14 +473,57 @@ impl Assistant {
     /// The owner replied to the session from a view at `at_ms`: the assistant keeps quiet there
     /// for the quiet period.
     pub fn owner_replied(&self, session_id: &str, at_ms: u64) {
-        self.shared()
-            .owner_replied
-            .insert(session_id.to_string(), at_ms);
+        let mut sh = self.shared();
+        sh.owner_replied.insert(session_id.to_string(), at_ms);
+        sh.owner_wrote.insert(session_id.to_string(), at_ms);
+    }
+
+    /// [`Assistant::owner_replied`], as the answer to the item with the fingerprint `item`.
+    pub fn owner_answered(&self, session_id: &str, at_ms: u64, item: &str) {
+        let mut sh = self.shared();
+        sh.owner_replied.insert(session_id.to_string(), at_ms);
+        let answers = sh.owner_answered.entry(session_id.to_string());
+        answers.or_default().insert(item.to_string(), at_ms);
+    }
+
+    /// When the owner last replied to the session, but for an answer to another item than the
+    /// question `about`: that says nothing of it.
+    pub(crate) fn owner_replied_on(&self, session_id: &str, about: &str) -> Option<u64> {
+        let sh = self.shared();
+        let its = sh.owner_answered.get(session_id).and_then(|a| a.get(about));
+        its.max(sh.owner_wrote.get(session_id)).copied()
+    }
+
+    /// When the owner last answered another item of the session than `about`, from a view.
+    pub(crate) fn owner_answered_another(&self, session_id: &str, about: &str) -> Option<u64> {
+        let sh = self.shared();
+        let all = sh.owner_answered.get(session_id)?.iter();
+        all.filter(|(item, _)| *item != about)
+            .map(|(_, at)| *at)
+            .max()
+    }
+
+    /// What the open item `i` asks, in the words there are for it.
+    pub(crate) fn asks_of(&self, i: &store::Item) -> Vec<String> {
+        let i = self.with_text(i.clone());
+        let its = i.asked.as_ref();
+        let text = its.and_then(|k| stall::question_of(&k.text));
+        let dialog = its.into_iter().flat_map(|k| &k.dialog);
+        let dialog = dialog.map(|q| q.question.clone());
+        i.question
+            .clone()
+            .into_iter()
+            .chain(text)
+            .chain(dialog)
+            .collect()
     }
 
     /// The reply noted at `at_ms` was refused before it went anywhere: as it was `before`.
     pub(crate) fn take_back_reply(&self, session_id: &str, at_ms: u64, before: Option<u64>) {
         let mut sh = self.shared();
+        if let Some(answers) = sh.owner_answered.get_mut(session_id) {
+            answers.retain(|_, at| *at != at_ms);
+        }
         if sh.owner_replied.get(session_id) != Some(&at_ms) {
             return;
         }
@@ -731,6 +792,9 @@ impl Assistant {
             item.brief = t.brief;
             item.looks = t.looks;
             item.asked = t.asked;
+            if let Some(since) = &mut item.since {
+                since.newest = t.newest;
+            }
         }
         item
     }
@@ -760,6 +824,17 @@ impl Assistant {
             sh.version = sh.version.wrapping_add(1);
         }
         changed
+    }
+
+    /// These items closed, their sessions having gone on: the loop reads whether the owner answered
+    /// them there.
+    pub(crate) fn went_on(&self, ids: impl IntoIterator<Item = i64>) {
+        self.shared().went_on.extend(ids);
+    }
+
+    /// Those noted since the last time.
+    pub(crate) fn take_went_on(&self) -> Vec<i64> {
+        std::mem::take(&mut self.shared().went_on)
     }
 
     pub(crate) fn keep_text(&self, id: i64, text: ItemText) {
@@ -819,6 +894,8 @@ impl Assistant {
     pub(crate) fn retain_sessions(&self, present: &BTreeSet<String>) {
         let mut sh = self.shared();
         sh.owner_replied.retain(|k, _| present.contains(k));
+        sh.owner_wrote.retain(|k, _| present.contains(k));
+        sh.owner_answered.retain(|k, _| present.contains(k));
         sh.sent.retain(|k, _| present.contains(k));
         sh.push_claims.retain(present);
     }
@@ -903,9 +980,7 @@ impl Assistant {
         let look = || -> anyhow::Result<Proof> {
             let rules = self.with_rules(policy, |r| Ok(r.list()))?;
             let typed = match v.grounds.as_ref().map(|g| (g.found_at, &g.lines)) {
-                Some((Some(at), lines)) if self.recovered() => {
-                    self.store.was_typed(&s.info.session_id, at, lines)?
-                }
+                Some((Some(at), lines)) => self.typed_there(&s.info.session_id, at, lines, None)?,
                 _ => false,
             };
             let project = repo_project(&s.info.project);
@@ -916,6 +991,18 @@ impl Assistant {
             Proof::None
         });
         (grounds::earned(v, proof), proof)
+    }
+
+    /// Whether the message of these `lines` in session `sid` at `at` was typed there, not delivered
+    /// by pooltime; not where that isn't known. `salt`: what they are hashed with. Blocking.
+    pub(crate) fn typed_there(
+        &self,
+        sid: &str,
+        at: u64,
+        lines: &[String],
+        salt: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        Ok(self.recovered() && self.store.was_typed(sid, at, lines, salt)?)
     }
 
     /// Whether every delivery is on record from the time the store says. After one that was not,
@@ -966,6 +1053,7 @@ impl Assistant {
                 server_capability::ASSISTANT_LOOKS,
                 server_capability::ASSISTANT_IMAGES,
                 server_capability::ASSISTANT_ANSWERS,
+                server_capability::ASSISTANT_DIALOG,
             ]
             .map(String::from),
         );

@@ -88,6 +88,34 @@ impl Target {
     }
 }
 
+/// Files the system shows and never runs, by how their name ends. Not among them: scripts, programs
+/// and what has no ending.
+const SHOWN_HERE: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "html", "htm", "md", "markdown", "pdf", "txt",
+    "log", "csv", "tsv", "json", "jsonl", "yaml", "yml", "toml", "xml", "css", "diff", "patch",
+    "rs", "go", "c", "h", "cpp", "java", "kt", "swift", "ts", "tsx", "mp4", "mov", "webm", "mp3",
+    "m4a", "wav",
+];
+
+/// Whether `url` may be given to the system to open: any but a file that it could run.
+pub fn shows_here(url: &str) -> bool {
+    use std::os::unix::ffi::OsStringExt;
+    let Some(path) = url.strip_prefix("file://") else {
+        return true;
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let Some(path) = decode(path.as_bytes()) else {
+        return false;
+    };
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(path));
+    let shown = |p: &std::path::Path| {
+        let ends = p.extension().and_then(|e| e.to_str());
+        ends.is_some_and(|e| SHOWN_HERE.contains(&e.to_ascii_lowercase().as_str()))
+    };
+    // A link is what it leads to.
+    shown(&path) && std::fs::canonicalize(&path).map_or(true, |p| shown(&p) && !p.is_dir())
+}
+
 /// The view's link server: one loopback listener per remote session (machine and session), so
 /// each session's files are their own origin (`http://127.0.0.1:<port>`) with their own token.
 /// A page from a session then runs as it would opened locally (its scripts, sibling files,
@@ -103,6 +131,8 @@ pub struct Links {
 struct LinksInner {
     how: How,
     slots: Mutex<Slots>,
+    /// The pages of the view's own ([`Links::page`]), the newest last.
+    pages: Mutex<Vec<(u64, String)>>,
     /// How many listeners were started (the tests count them).
     #[cfg(test)]
     listens: std::sync::atomic::AtomicUsize,
@@ -163,6 +193,11 @@ pub fn serve(client: Client) -> std::io::Result<Links> {
     Ok(Links::with(How::Serve { client, rt }))
 }
 
+/// Where a session's base has the view's own pages: no absolute path of a machine is so called.
+const PAGE: &str = "~pooltime-page/";
+/// How many of those are kept.
+const MAX_PAGES: usize = 32;
+
 /// Most bytes asked of a machine at once, for a part of a file a browser asked for
 /// (under the agent's own cap per part).
 const PART: u64 = 4 << 20;
@@ -173,6 +208,7 @@ impl Links {
             inner: Arc::new(LinksInner {
                 how,
                 slots: Mutex::new(Slots::default()),
+                pages: Mutex::default(),
                 #[cfg(test)]
                 listens: Default::default(),
             }),
@@ -192,6 +228,23 @@ impl Links {
             base: Some(self.base(machine, session)?),
             cwd: cwd.to_owned(),
         })
+    }
+
+    /// Serve a page of the view's own among `session`'s files, which it shows: `html` makes it
+    /// from their links' base. Its address; none when the listener could not start.
+    pub fn page(
+        &self,
+        machine: &str,
+        session: &str,
+        html: impl FnOnce(&str) -> String,
+    ) -> Option<String> {
+        let base = self.base(machine, session)?;
+        let mut pages = self.inner.pages.lock().ok()?;
+        let n = pages.last().map_or(1, |(n, _)| n + 1);
+        pages.push((n, html(&base)));
+        let old = pages.len().saturating_sub(MAX_PAGES);
+        pages.drain(..old);
+        Some(format!("{base}/{PAGE}{n}"))
     }
 
     /// The links' base for `session` (`-` for none) on `machine`,
@@ -567,6 +620,27 @@ async fn fetch(
     // A page in use keeps its listener open.
     if let Some(links) = origin.links.upgrade() {
         links.touch(&machine, &session, Instant::now());
+        if let Some(n) = path.strip_prefix(PAGE) {
+            let pages = links.pages.lock();
+            let page = pages.ok().and_then(|p| {
+                let own = p.iter().find(|(k, _)| n.parse() == Ok(*k));
+                own.map(|(_, html)| html.clone())
+            });
+            return match page {
+                Some(html) => (
+                    file_headers("text/html; charset=utf-8"),
+                    // Only the session's files are shown in it, and nothing runs.
+                    [(
+                        header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; img-src 'self'; frame-src 'self'; \
+                         style-src 'unsafe-inline'",
+                    )],
+                    html,
+                )
+                    .into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
+        }
     }
     // The first page opened here clears what an earlier listener on this port (an earlier view
     // run, or a closed session's) left in the browser's storage for it. Cookies are per host,
@@ -939,7 +1013,7 @@ fn numbered(path: &str, text: &str, line: u32) -> String {
     page
 }
 
-fn html_escape(s: &str) -> String {
+pub(super) fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -1092,12 +1166,17 @@ pub(super) fn link_path(uri: &[u8], cwd: &str) -> Option<(Vec<u8>, Option<u32>)>
         return None;
     } else if body.starts_with(b"/") || body.starts_with(b"~/") {
         decode(body)?
-    } else if cwd.starts_with('/') {
+    } else if is_folder(cwd) {
         [cwd.as_bytes(), b"/", &decode(body)?].concat()
     } else {
         return None;
     };
     Some((normalize(&path), line))
+}
+
+/// Whether paths can be from `cwd`: one that is whole, or in the home folder.
+fn is_folder(cwd: &str) -> bool {
+    cwd.starts_with('/') || cwd == "~" || cwd.starts_with("~/")
 }
 
 /// Whether `uri` starts with a scheme (`https:`, `mailto:`).
@@ -1243,7 +1322,7 @@ pub(super) fn file_ref(s: &[u8], cwd: &str) -> Option<Found> {
     let path = if absolute {
         p.to_vec()
     } else {
-        if !cwd.starts_with('/') || p.contains(&b':') || p.contains(&b'%') {
+        if !is_folder(cwd) || p.contains(&b':') || p.contains(&b'%') {
             return None;
         }
         [cwd.as_bytes(), b"/", p].concat()
@@ -1306,6 +1385,35 @@ mod tests {
 
     fn at(path: &str) -> String {
         format!("{BASE}{path}")
+    }
+
+    #[test]
+    fn only_what_is_shown_is_given_to_the_system() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |n: &str| d.path().join(n);
+        std::fs::write(at("run.sh"), "x").unwrap();
+        std::fs::write(at("a b.png"), "x").unwrap();
+        std::fs::create_dir(at("Tool.html")).unwrap();
+        std::os::unix::fs::symlink(at("run.sh"), at("notes.md")).unwrap();
+        let url = |n: &str| format!("file://{}/{n}", d.path().display());
+        for (name, shows) in [
+            ("a%20b.png", true),
+            ("gone.md", true),
+            ("page.HTML#top", true),
+            ("run.sh", false),
+            ("x.command", false),
+            ("x.py", false),
+            ("x.app", false),
+            ("x.png.app", false),
+            ("run%2Esh", false),
+            ("tool", false),
+            ("Tool.html", false),
+            ("notes.md", false),
+            ("run.sh?a.png", false),
+        ] {
+            assert_eq!(shows_here(&url(name)), shows, "{name}");
+        }
+        assert!(shows_here("https://example.com/x.sh"));
     }
 
     #[test]

@@ -1535,6 +1535,16 @@ mod assistant {
         asked.or(lines.last()).cloned().unwrap_or_default()
     }
 
+    /// The line of Recent that is marked as the ask, and the only one that is.
+    fn marked(lines: &[String]) -> usize {
+        let all = (0..lines.len()).filter(|n| lines[*n].starts_with('?'));
+        let all: Vec<usize> = all.collect();
+        assert_eq!(all.len(), 1, "one ask is marked:\n{}", lines.join("\n"));
+        // `▸` means a step.
+        assert!(!lines[all[0]].contains('▸'));
+        all[0]
+    }
+
     fn row_with(lines: &[String], text: &str) -> usize {
         lines
             .iter()
@@ -3313,12 +3323,14 @@ mod assistant {
         press(&mut a, KeyCode::Enter);
         press(&mut a, KeyCode::Down);
         let text = screen(&a, 120, 30);
-        assert!(text.contains("seo-fixes · 12m"), "{text}");
+        assert!(text.contains("❯   · Fix? → "), "{text}");
+        assert!(text.contains("seo-fixes · "), "{text}");
         assert_eq!(ch(&mut a, 'u'), Action::AssistantUndo(9));
         assert_eq!(ch(&mut a, 'w'), Action::None);
         for c in "it was the wrong page".chars() {
             ch(&mut a, c);
         }
+        assert!(screen(&a, 120, 30).contains("it was the wrong page"));
         assert_eq!(
             press(&mut a, KeyCode::Enter),
             Action::AssistantWrong {
@@ -3778,7 +3790,7 @@ mod assistant {
         assert!(!a.assistant.writing());
         assert_eq!(
             act_line(&a, 120, 34),
-            "mentions a deploy · mentions a delete · mentions a migration"
+            "its question mentions a delete and a deploy +1"
         );
         assert_eq!(
             send_held(&mut a),
@@ -4058,14 +4070,17 @@ mod assistant {
         // The server's tag says which is the assistant's; the owner's same words stay "you".
         assert!(runs[0].contains("assistant"), "{}", runs[0]);
         assert!(runs[1].contains("you "), "{}", runs[1]);
-        let ask = row_with(&lines, "▸");
+        let ask = marked(&lines);
         assert!(
             ask > recent_at && lines[ask].contains("Ready to deploy"),
             "{text}"
         );
-        assert_eq!(text.matches('▸').count(), 1, "one ask is marked");
         let buf = rendered(&a, 120, 34);
-        assert_eq!(fg_at(&buf, "▸").0, Color::Rgb(0xff, 0xc1, 0x07), "amber");
+        assert_eq!(
+            buf[(0, ask as u16)].fg,
+            Color::Rgb(0xff, 0xc1, 0x07),
+            "amber"
+        );
     }
 
     #[test]
@@ -4101,7 +4116,7 @@ mod assistant {
         );
         assert!(lines[row_with(&lines, "You took this session over")].contains("you"));
         assert!(lines[row_with(&lines, "Answered")].contains("assistant"));
-        assert!(!text.contains('▸'));
+        assert!(!lines.iter().any(|l| l.starts_with('?')));
     }
 
     #[test]
@@ -4730,7 +4745,7 @@ mod assistant {
         let top = lines_of(&a, 60, 17);
         assert!(top.iter().any(|l| l.contains("shop-app · checkout-v2")));
         assert!(
-            !top.iter().any(|l| l.contains("▸")),
+            !top.iter().any(|l| l.starts_with('?')),
             "the end of the card doesn't fit: {top:#?}"
         );
         assert!(top.iter().any(|l| l.trim() == "↓ more"), "{top:#?}");
@@ -4744,7 +4759,7 @@ mod assistant {
         let end = lines_of(&a, 60, 17);
         assert!(end
             .iter()
-            .any(|l| l.contains("▸") && l.contains("history line 0")));
+            .any(|l| l.starts_with('?') && l.contains("history line 0")));
         press(&mut a, KeyCode::PageDown);
         assert_eq!(lines_of(&a, 60, 17), end);
 
@@ -5076,9 +5091,8 @@ mod assistant {
             ]),
         );
         let lines = lines_of(&a, 120, 34);
-        let ask = row_with(&lines, "▸");
+        let ask = marked(&lines);
         assert!(lines[ask].contains("Ready to deploy"), "{}", lines[ask]);
-        assert_eq!(lines.join("\n").matches('▸').count(), 1);
     }
 
     #[test]
@@ -5231,7 +5245,7 @@ mod assistant {
             }]),
         );
         let tall = lines_of(&a, 120, 80);
-        let ask = &tall[row_with(&tall, "▸")];
+        let ask = &tall[marked(&tall)];
         assert!(
             ask.contains("The review is back.") && !ask.contains("**"),
             "{ask}"
@@ -5782,10 +5796,10 @@ mod assistant {
         assert_eq!(fg_at(&buf, "#412  PR").0, GREY);
         assert_eq!(
             lines[head + 3].trim(),
-            "Nothing was asked. #412 is ready and not merged."
+            "I found no question. #412 is ready and not merged."
         );
         assert_eq!(
-            fg_at(&buf, "Nothing was asked").0,
+            fg_at(&buf, "I found no question").0,
             GREY,
             "nothing needed: grey"
         );
@@ -5805,7 +5819,7 @@ mod assistant {
             &lines,
             " Here        The session stopped with a pull request still open.",
         );
-        assert_eq!(lines[here + 1].trim(), "It asked you nothing.");
+        assert_eq!(lines[here + 1].trim(), "I found no question for you.");
         row_with(&lines, "At watch I only list things.");
         for gone in [
             "What you can do",
@@ -6351,15 +6365,43 @@ mod assistant {
     mod by_project {
         use super::*;
 
+        /// A test of many cases as several with a share of them each, to run side by side: one that
+        /// takes a minute on a slow machine is stopped.
+        macro_rules! in_parts {
+            ($of:ident: $($part:ident $with:tt),+ $(,)?) => {
+                mod $of {
+                    #[allow(unused_imports)]
+                    use super::*;
+                    $(
+                        #[test]
+                        fn $part() {
+                            super::$of $with;
+                        }
+                    )+
+                }
+            };
+        }
+
+        mod asked;
+        mod dialog;
+        mod enter;
+        mod field;
         mod first;
         mod flags_and_sessions;
         mod footer;
+        mod gate;
+        mod jobs;
         mod line;
+        mod looks;
         mod random;
         mod replies;
+        mod seen;
         mod sessions;
         mod todos;
         mod two_keys;
+        mod waits;
+        mod writing;
+        mod written;
 
         const SHOP: &str = "acme/shop-app";
 
@@ -7631,6 +7673,27 @@ mod assistant {
             crate::fleet::view::assistant::as_of(NOW - mins * 60_000, NOW)
         }
 
+        #[test]
+        fn nothing_waits_is_not_said_over_a_decision() {
+            let says = |needs: Vec<Value>| {
+                let mut a = stands(needs, 5, false);
+                let ov = a.assistant.overview.clone().unwrap();
+                let mut rows = a.assistant.projects.clone();
+                let one = rows.iter_mut().find(|p| p.project == SHOP).unwrap();
+                one.overall = Some("Nothing waits on you. Checkout is built.".into());
+                one.moving = Some("Nothing waits on you.".into());
+                load(&mut a, ov, rows);
+                let first = screen(&a, 120, 40);
+                (first, screen(&paged(a), 120, 40))
+            };
+            let (first, page) = says(two());
+            for s in [&first, &page] {
+                assert!(s.contains("Checkout is built."), "{s}");
+                // (The first screen has a list of that name.)
+                assert!(!s.contains("Nothing waits on you"), "{s}");
+            }
+        }
+
         /// `stands` with the cursor on the other project.
         fn beside(needs: Vec<Value>, mins: u64, stale: bool) -> App {
             let mut a = stands(needs, mins, stale);
@@ -8608,23 +8671,31 @@ mod assistant {
                 (
                     "Merge #12?",
                     "Wait for CI, then go ahead",
-                    "mentions a merge",
+                    "its question mentions a merge",
                 ),
-                ("Merge #12?", "No problem, do it", "mentions a merge"),
-                ("Merge #12?", "No", "mentions a merge"),
-                (review, "No, go ahead", "mentions a merge"),
-                (review, "No", "mentions a merge"),
-                (review, "Yes", "mentions a merge"),
-                ("Any objection to merging #12?", "No", "mentions a merge"),
+                (
+                    "Merge #12?",
+                    "No problem, do it",
+                    "its question mentions a merge",
+                ),
+                ("Merge #12?", "No", "its question mentions a merge"),
+                (review, "No, go ahead", "its question mentions a merge"),
+                (review, "No", "its question mentions a merge"),
+                (review, "Yes", "its question mentions a merge"),
+                (
+                    "Any objection to merging #12?",
+                    "No",
+                    "its question mentions a merge",
+                ),
                 (
                     "Should I keep the old table or delete it?",
                     "No, get rid of it",
-                    "mentions a delete",
+                    "its question mentions a delete",
                 ),
                 (
                     "Shall I carry on deleting the old photos?",
                     "Keep going",
-                    "mentions a delete",
+                    "its question mentions a delete",
                 ),
             ] {
                 assert_eq!(
@@ -8640,8 +8711,7 @@ mod assistant {
         /// of several. So is that it can't be undone. An item that is always the owner's says nothing by
         /// itself. An answer that says no or to keep something has the line too: it may be what lets
         /// it happen.
-        #[test]
-        fn every_act_is_said_whichever_way_it_is_answered() {
+        fn every_act_is_said_whichever_way_it_is_answered(share: usize) {
             use crate::fleet::guess::CANT_UNDO;
             use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
             let more = [
@@ -8659,7 +8729,7 @@ mod assistant {
                 "looks good",
             ];
             let all = CANT_UNDO.iter().chain(KEYWORD_SCREEN).chain(&more);
-            for word in all {
+            for word in all.skip(share).step_by(SHARES) {
                 let (ask, plain) = (format!("What about {word}?"), &|_: &mut Value| {});
                 assert_eq!(
                     asks_first("What now?", &format!("I say {word}"), plain),
@@ -8676,6 +8746,15 @@ mod assistant {
                     assert_eq!(asks_first(&ask, no, plain), [true; 4], "{word}: {no}");
                 }
             }
+        }
+
+        const SHARES: usize = 5;
+        in_parts!(every_act_is_said_whichever_way_it_is_answered:
+            from_1(0), from_2(1), from_3(2), from_4(3), from_5(4),
+        );
+
+        #[test]
+        fn a_decision_marked_for_good_says_so() {
             let plain = |_: &mut Value| {};
             assert_eq!(
                 asks_first("Which one?", "The small one", &plain),
@@ -8730,7 +8809,7 @@ mod assistant {
             };
             let merge = ("Merge PR #12", ["Yes, merge it", "No, hold it"]);
             let s = line("hard limit: direction", merge, ['1', '2']);
-            assert_eq!(s, "merges #12 · mentions a delete");
+            assert_eq!(s, "merges #12 · its question mentions a delete");
             let size = ("Page size", ["Small", "Large"]);
             let s = line("hard limit: destructive", size, ['1', '2']);
             assert_eq!(s, "this decision is marked \"deletes data\"");
@@ -8804,7 +8883,7 @@ mod assistant {
                     assert!(!text.contains("can't be undone"), "{text}");
                     later(&mut a, KeyCode::Tab);
                     let says = act_line(&a, 120, 40);
-                    assert!(says.starts_with("mentions a merge"), "{says}");
+                    assert!(says.contains("mentions a merge"), "{says}");
                 }
             }
         }
@@ -8961,7 +9040,9 @@ mod assistant {
                     for no in ["Not yet", "Another day", "Wait, I'll merge it"] {
                         for parts in [true, false] {
                             let line = foot(always, parts, label, no, 120);
-                            assert_eq!(line, "mentions a merge");
+                            let own = no.contains("merge");
+                            let whose = if own { "" } else { "its question " };
+                            assert_eq!(line, format!("{whose}mentions a merge"));
                         }
                     }
                 }
@@ -9046,14 +9127,14 @@ mod assistant {
                     assert_eq!(says, "can't be undone: deploys", "{yes}, card: {card}");
                     for no in ['2', '3', '4'] {
                         let says = send("Shall I deploy it now?", &all, no, card);
-                        assert_eq!(says, "mentions a deploy", "{no}, card: {card}");
+                        assert_eq!(says, "its question mentions a deploy", "{no}, card: {card}");
                     }
                 }
                 let fine = send("Is the blue one fine?", &["Yes", "No"], '1', card);
                 assert_eq!(fine, "");
                 // A word of the keyword screen in the question is enough.
                 let says = send("Which side is the price on?", &["Right", "Left"], '1', card);
-                assert_eq!(says, "mentions money");
+                assert_eq!(says, "its question mentions money");
             }
         }
 
@@ -9312,7 +9393,7 @@ mod assistant {
             assert_eq!(sent(&one), "can't be undone: deploys");
             let mut one = v.clone();
             one["brief"]["parts"][1]["ask"] = json!("Which size do I deploy?");
-            assert_eq!(sent(&one), "mentions a deploy");
+            assert_eq!(sent(&one), "its question mentions a deploy");
         }
 
         #[test]
@@ -10820,7 +10901,7 @@ mod assistant {
                 vec![open_pr(412, "open", 9, 2, 0)],
                 None,
                 12,
-                "Nothing was asked. #412 has 2 failed checks.",
+                "I found no question. #412 has 2 failed checks.",
                 "say \"The checks failed. Fix them.\"",
             ),
             (
@@ -10834,21 +10915,21 @@ mod assistant {
                 vec![open_pr(412, "open", 3, 0, 2)],
                 None,
                 12,
-                "Nothing was asked. #412 has checks still running.",
+                "I found no question. #412 has checks still running.",
                 "do Leave it until they end.",
             ),
             (
                 vec![open_pr(412, "open", 14, 0, 0)],
                 Some("2 background shells"),
                 120,
-                "Nothing was asked. #412 is ready and not merged.",
+                "I found no question. #412 is ready and not merged.",
                 "no pick: Merging is yours to decide.",
             ),
             (
                 vec![],
                 Some("2 background shells"),
                 120,
-                "Nothing. It asked no question.",
+                "Nothing. I found no question.",
                 "say \"Stop what you left running, unless something still needs it.\"",
             ),
             (
@@ -11244,7 +11325,7 @@ mod assistant {
         assert_eq!(a.assistant.reply_text(), "Run it now");
         assert_eq!(
             act_line(&a, 140, 45),
-            "mentions a migration · marked \"deletes data\" · can't be undone: deploys"
+            "its question mentions a migration · marked \"deletes data\" · can't be undone: deploys"
         );
         assert_eq!(
             send_held(&mut a),
@@ -11584,7 +11665,7 @@ mod assistant {
         let (_, lean, _) = brief_rows(&a);
         assert!(lean.starts_with("say \"Yes, go ahead\""), "{lean}");
         tab(&mut a);
-        assert_eq!(act_line(&a, 140, 45), "mentions a message");
+        assert_eq!(act_line(&a, 140, 45), "its question mentions a message");
         assert_eq!(
             send_held(&mut a),
             Action::AssistantAnswer {
@@ -11611,10 +11692,7 @@ mod assistant {
         to_card(&mut a);
         tab(&mut a);
         assert_eq!(a.assistant.reply_text(), "Deploy without the purge");
-        assert_eq!(
-            act_line(&a, 140, 45),
-            "mentions a deploy · mentions a purge"
-        );
+        assert_eq!(act_line(&a, 140, 45), "mentions a purge and a deploy");
         assert_eq!(
             send_held(&mut a),
             Action::AssistantAnswer {
@@ -11655,9 +11733,9 @@ mod assistant {
         );
         assert!(a.assistant.card_open());
         assert!(brief_rows(&a).1.starts_with("do Take it off the list."));
-        assert_eq!(act_line(&a, 140, 45), "mentions a message");
+        assert_eq!(act_line(&a, 140, 45), "its question mentions a message");
         assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        assert!(screen(&a, 140, 45).contains("\" · mentions a message · sends in "));
+        assert!(screen(&a, 140, 45).contains("\" · its question mentions a message · sends in "));
     }
 
     #[test]
@@ -11677,10 +11755,7 @@ mod assistant {
         let mut a = card();
         ch(&mut a, '3');
         assert_eq!(a.assistant.reply_text(), "Deploy without the purge");
-        assert_eq!(
-            act_line(&a, 120, 34),
-            "mentions a deploy · mentions a purge"
-        );
+        assert_eq!(act_line(&a, 120, 34), "mentions a purge and a deploy");
         // The owner's own words go as they are.
         let mut a = card();
         ch(&mut a, ' ');
@@ -13017,7 +13092,7 @@ mod assistant_settings {
     async fn dismiss(s: &Server, action: Action) -> Option<super::super::Msg> {
         let (tx, rx) = std::sync::mpsc::channel();
         let rt = tokio::runtime::Handle::current();
-        let sent = super::super::send_answer(&rt, &s.view, &tx, action);
+        let sent = super::super::send_answer(&rt, &s.view, &tx, (action, Vec::new()));
         // Quitting waits for it.
         sent.expect("sent").await.unwrap();
         rx.try_recv().ok()

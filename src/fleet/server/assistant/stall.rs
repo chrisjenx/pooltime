@@ -157,6 +157,10 @@ pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
         if peek.question.is_none() && tool_running {
             return Some(StallKind::Permission);
         }
+        let needs = s.info.needs.as_deref().unwrap_or_default();
+        if open_dialog(peek).is_some_and(|q| waits_on(needs, q)) {
+            return Some(StallKind::Question);
+        }
         return suspect(s);
     }
     match s.info.state {
@@ -220,7 +224,7 @@ pub fn takes_a_message(s: &FleetSession, peek: &Peek, stall: StallKind) -> bool 
         && !tool_running
         && !is_permission(Some(needs))
         // How Claude Code puts an open dialog.
-        && !needs.trim_start().starts_with("answer:")
+        && !is_dialog(needs)
 }
 
 /// [`takes_a_message`], with an open dialog named as why not.
@@ -238,7 +242,7 @@ pub fn askable(s: &FleetSession, peek: &Peek, stall: StallKind) -> Askable {
         || (waits && running)
         || peek.question.is_some()
         || is_permission(Some(needs))
-        || needs.trim_start().starts_with("answer:");
+        || is_dialog(needs);
     Askable::No(dialog.then_some(Refusal::Dialog))
 }
 
@@ -426,6 +430,48 @@ pub fn questions(peek: &Peek) -> Vec<Asked<'_>> {
     waits.into_iter().collect()
 }
 
+/// How a question that was put more than once was asked: when first, how often, and what the
+/// session asked before that.
+#[derive(Debug, Default, PartialEq)]
+pub struct Again {
+    pub first_at: Option<u64>,
+    pub times: usize,
+    /// The other questions, oldest first, with when each was put.
+    pub earlier: Vec<(u64, String)>,
+}
+
+/// What the session asked, since the owner last wrote, before the question of `message`.
+pub fn asked_again(peek: &Peek, message: &str) -> Again {
+    /// The most other questions that are told.
+    const EARLIER: usize = 3;
+    let Some(now) = question_of(message) else {
+        return Again::default();
+    };
+    let all = questions(peek);
+    let Some(last) = all.iter().rposition(|a| a.text == message) else {
+        return Again::default();
+    };
+    let mut again = Again::default();
+    for a in &all[..=last] {
+        let Some(q) = question_of(a.text) else {
+            continue;
+        };
+        if same_question(&q, &now) {
+            again.times += 1;
+            again.first_at = again.first_at.or(a.at);
+        } else if let Some(at) = a.at.filter(|_| !owner_asks(a.text).is_empty()) {
+            again.earlier.retain(|(_, e)| !same_question(e, &q));
+            again.earlier.push((at, q));
+        }
+    }
+    if again.times < 2 {
+        (again.times, again.first_at) = (0, None);
+    }
+    let old = again.earlier.len().saturating_sub(EARLIER);
+    again.earlier.drain(..old);
+    again
+}
+
 /// Whether the session's agent says when each message was written.
 pub fn timed(peek: &Peek) -> bool {
     peek.said_ats.len() == peek.said.len() && !peek.said.is_empty()
@@ -549,6 +595,18 @@ fn same_question(a: &str, b: &str) -> bool {
     is_question(raw) && says >= ENOUGH && format!(" {long} ").contains(&format!(" {short} "))
 }
 
+/// Whether a dialog with these questions asks again what one of `asked` did: in the same words, or
+/// with at least half of the words that say what the shorter of the two is about. In doubt it does
+/// not: a question listed twice is better than one that is lost.
+pub fn is_about(asked: &[String], dialog: &[pooltime_plugin::Question]) -> bool {
+    let again = |q: &String, d: &str| {
+        let (a, b) = (telling(q), telling(d));
+        let both = a.iter().filter(|w| b.contains(w)).count();
+        same_question(q, d) || (both > 0 && both * 2 >= a.len().min(b.len()))
+    };
+    (dialog.iter()).any(|d| asked.iter().any(|q| again(q, &d.question)))
+}
+
 /// The dialog the session waits on: not one the owner wrote after (a session that was stopped and
 /// went on without it).
 pub fn open_dialog(peek: &Peek) -> Option<&OpenQuestion> {
@@ -627,7 +685,7 @@ pub fn renamed(s: &FleetSession, peek: &Peek) -> Vec<(String, String)> {
 /// Whether what a session `needs`, by Claude Code's word, is an answer to an open dialog or
 /// permission prompt.
 pub fn prompts(needs: &str) -> bool {
-    is_permission(Some(needs)) || needs.trim_start().starts_with("answer:")
+    is_permission(Some(needs)) || is_dialog(needs)
 }
 
 /// A tool that still runs while the session waits: one that waits for approval.
@@ -819,6 +877,28 @@ pub fn still_at(
     }
 }
 
+/// Whether the session said or did nothing to the owner since what the item with this stall, fingerprint
+/// and place asks: words of theirs with nothing else are to that.
+pub fn is_last_said(
+    s: &FleetSession,
+    peek: &Peek,
+    kind: StallKind,
+    print: &str,
+    was: Option<&str>,
+) -> bool {
+    if let Some(q) = open_dialog(peek) {
+        return dialog_print(&s.info.session_id, q) == print;
+    }
+    let peek = &with_listed(s, peek, &[print]);
+    let last = peek.said.last().map(String::as_str);
+    let is = |a: &Asked| Some(a.text) == last && has_print(&s.info.session_id, peek, a, print);
+    if questions(peek).last().is_some_and(is) || standing(s, peek).as_ref().is_some_and(is) {
+        return true;
+    }
+    // By all it said.
+    kind != StallKind::BuriedAsk && was.is_none_or(|w| w == print) && place(s, peek, kind) == print
+}
+
 /// A session that may go on from a question of its own: at work, or with a wake-up to come.
 pub fn goes_on(s: &FleetSession) -> bool {
     s.info.state == SessionState::Working
@@ -973,9 +1053,31 @@ fn activity_kind(s: &FleetSession) -> Option<ActivityKind> {
     s.info.activity.as_ref().map(|a| a.kind)
 }
 
+/// How Claude Code puts an open `AskUserQuestion` dialog in what a session `needs`: the question
+/// and its options follow.
+pub fn is_dialog(needs: &str) -> bool {
+    needs.trim_start().starts_with("answer:")
+}
+
+/// Whether what the session `needs` is an answer to its open dialog `q`, and not to a prompt of
+/// another call, which may quote the dialog.
+fn waits_on(needs: &str, q: &OpenQuestion) -> bool {
+    let said = words(needs);
+    let asks = |q: &pooltime_plugin::Question| {
+        let asked = words(&q.question);
+        !asked.trim().is_empty() && said.trim() == asked.trim()
+    };
+    needs.trim().is_empty() || is_dialog(needs) || q.questions.iter().any(asks)
+}
+
 /// Wide on purpose: a permission prompt taken for a question could be answered by the assistant.
+/// Never a dialog, whatever its question and options say.
 fn is_permission(needs: Option<&str>) -> bool {
-    let Some(needs) = needs else { return false };
+    needs.is_some_and(|n| !is_dialog(n) && speaks_of_approval(n))
+}
+
+/// Whether what a session `needs` is to have something approved or allowed.
+pub fn speaks_of_approval(needs: &str) -> bool {
     let needs = words(needs);
     has_cue(&needs, PERMISSION_CUES) || starts_with_cue(&needs, PERMISSION_LEADS)
 }
@@ -1259,6 +1361,91 @@ mod tests {
             suspect(&sess(Blocked, Some("approve Bash: rm -rf build"))),
             Some(StallKind::Permission)
         );
+    }
+
+    /// Told apart by the tool: only `AskUserQuestion` opens a dialog, whatever its options say.
+    #[test]
+    fn a_dialog_is_no_permission_prompt() {
+        let ask = "Do the new badges look right?";
+        let mut open = peek(&["Here they are."]);
+        open.tools = vec![tool(ToolStatus::Running)];
+        open.question = Some(OpenQuestion {
+            tool_use_id: "t".into(),
+            questions: vec![pooltime_plugin::Question {
+                question: ask.into(),
+                header: None,
+                multi_select: false,
+                options: Vec::new(),
+            }],
+            ..OpenQuestion::default()
+        });
+        let dialog = "answer: Do the new badges look right? (Approve \u{b7} Reject)";
+        let approve = "Approve the new badges?";
+        assert_eq!(
+            suspect(&sess(Blocked, Some(dialog))),
+            Some(StallKind::Question)
+        );
+        for needs in [None, Some(dialog)] {
+            let s = sess(Blocked, needs);
+            assert_eq!(confirm(&s, &open), Some(StallKind::Question), "{needs:?}");
+            assert_eq!(
+                askable(&s, &open, StallKind::Question),
+                Askable::No(Some(Refusal::Dialog))
+            );
+        }
+        // By its own words alone, too.
+        let mut own = open.clone();
+        own.question.as_mut().unwrap().questions[0].question = approve.into();
+        let s = sess(Blocked, Some(approve));
+        assert_eq!(confirm(&s, &own), Some(StallKind::Question));
+        assert!(prompts(dialog) && prompts(approve));
+        // Another call of the same turn waits for approval.
+        for needs in [
+            "approve Bash: rm -rf build",
+            "approve Bash: echo Do the new badges look right?",
+        ] {
+            let s = sess(Blocked, Some(needs));
+            assert_eq!(confirm(&s, &open), Some(StallKind::Permission), "{needs}");
+        }
+        // Its dialog's words with no dialog there are a prompt's.
+        let mut none = open.clone();
+        none.question = None;
+        assert_eq!(
+            confirm(&sess(Blocked, Some(approve)), &none),
+            Some(StallKind::Permission)
+        );
+    }
+
+    #[test]
+    fn a_dialog_is_about_a_question_where_they_share_what_they_say() {
+        let of = |asked: &str, dialog: &str| {
+            let q = pooltime_plugin::Question {
+                question: dialog.into(),
+                ..Default::default()
+            };
+            is_about(&[asked.into()], &[q])
+        };
+        for (asked, dialog) in [
+            ("Which region?", "Which region now?"),
+            (
+                "Do you sign off the first sale badge?",
+                "Is the sale badge approved?",
+            ),
+            ("Shall I go ahead?", "Shall I go ahead?"),
+        ] {
+            assert!(of(asked, dialog), "{asked} {dialog}");
+        }
+        for (asked, dialog) in [
+            ("Which region?", "Who is told about the release?"),
+            (
+                "Do you sign off the first sale badge?",
+                "Which shop branch is the first to go?",
+            ),
+            // Nothing says that it is the same.
+            ("Which region?", "Which one do you prefer?"),
+        ] {
+            assert!(!of(asked, dialog), "{asked} {dialog}");
+        }
     }
 
     #[test]
@@ -2330,5 +2517,28 @@ mod tests {
         assert!(!g.owner_quiet(None, Some(now - 1), now));
         // A timestamp from the future (clock skew) counts as just now, never underflows.
         assert!(!g.owner_quiet(Some(now + 5_000), None, now));
+    }
+
+    #[test]
+    fn a_question_put_again_knows_when_it_was_first_and_what_came_before() {
+        let all = [
+            "Which name do you want for the export? I can't tell.",
+            "Should I also backfill the old rows?",
+            "Rows are read.",
+            "All done. Should I also backfill the old rows?",
+        ];
+        let p = Peek {
+            said_ats: (1..=4).map(|n| Some(n * 10)).collect(),
+            said_at: Some(40),
+            ..peek(&all)
+        };
+        let again = asked_again(&p, all[3]);
+        assert_eq!((again.times, again.first_at), (2, Some(20)));
+        let earlier = "Which name do you want for the export?".to_owned();
+        assert_eq!(again.earlier, [(10, earlier)]);
+        // Once: nothing is said of it.
+        let once = asked_again(&p, all[1]);
+        assert_eq!((once.times, once.first_at), (0, None));
+        assert_eq!(asked_again(&p, "Rows are read."), Again::default());
     }
 }

@@ -10,12 +10,18 @@
 //!
 //! [`App::link_target`]: crate::fleet::view::app::App::link_target
 
+use std::ops::Range;
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::super::links::{self, Target};
 use super::super::ui::{safe_url, tone_color};
+use super::todo::{as_written, commands, is_coded};
+use super::{once, AItem};
+use crate::fleet::claude::passage::spans as code_spans;
+use crate::fleet::looks::{self, Look, Numbered};
 use crate::fleet::proto::PrInfo;
 
 /// Where a run of text links to, and the colour it keeps (a PR number keeps its PR's).
@@ -33,7 +39,7 @@ pub struct Piece {
 }
 
 impl Piece {
-    fn plain(text: impl Into<String>) -> Piece {
+    pub fn plain(text: impl Into<String>) -> Piece {
         Piece {
             text: text.into(),
             to: None,
@@ -47,7 +53,7 @@ impl Piece {
 }
 
 /// A word: the pieces it is made of, with no space between them.
-type Word = Vec<Piece>;
+pub type Word = Vec<Piece>;
 
 /// What a session's text on the card links to: its files (none when the session isn't in the
 /// fleet or the link server couldn't start: then nothing is linked but web addresses and PRs)
@@ -56,13 +62,147 @@ type Word = Vec<Piece>;
 pub struct Linker<'a> {
     pub target: Option<&'a Target>,
     pub prs: &'a [PrInfo],
+    /// Its repository, `owner/repo`, for the issues it names by number; empty for none.
+    pub repo: &'a str,
+    /// Its issues and pull requests the server knows ([`crate::fleet::looks::numbered`]).
+    pub looks: &'a [Look],
+    /// `target` has the folder the session was in when it asked: nothing about a path is guessed.
+    pub asked_in: bool,
+    /// A path that is longer than its row is shortened among these; none: it goes over several rows.
+    pub names: Option<&'a Names>,
+    /// The decision whose texts these are, where all the rest follows from it: they are read once for a
+    /// screen.
+    pub of: Option<&'a AItem>,
+}
+
+/// The paths of a text, to tell where two would read the same once they are shortened.
+#[derive(Debug, Default)]
+pub struct Names {
+    all: Vec<String>,
+    /// Those that are never shortened.
+    whole: Vec<String>,
+}
+
+impl Names {
+    /// `whole`: what changed since the owner looked.
+    pub fn of<'a>(texts: impl Iterator<Item = &'a str>, whole: Vec<String>) -> Names {
+        Names {
+            all: Names::paths(texts),
+            whole,
+        }
+    }
+
+    /// The paths that `texts` name.
+    pub fn paths<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<String> {
+        let marks = [
+            '(', ')', '<', '>', '"', '\'', '`', ',', ';', ':', '!', '?', '.', '[', ']',
+        ];
+        let words =
+            texts.flat_map(|t| t.split(|c: char| c.is_whitespace() || "()<>[]".contains(c)));
+        let words = words.map(|w| {
+            w.trim_end_matches(marks)
+                .trim_start_matches(['(', '<', '"', '\'', '`'])
+        });
+        let mut all: Vec<String> = (words.filter(|w| w.contains('/') && !w.contains("://")))
+            .map(str::to_owned)
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    /// The first folder of `path` with what stands before it, the folders between, and its name.
+    fn parts(path: &str) -> Option<(&str, Vec<&str>, &str)> {
+        let rooted = path.strip_prefix("~/").or(path.strip_prefix('/'));
+        let from = path.len() - rooted.unwrap_or(path).len();
+        let first = from + path[from..].find('/')?;
+        let name = path.trim_end_matches('/').rfind('/')?;
+        let between = path.get(first + 1..name)?;
+        Some((
+            &path[..first],
+            between.split('/').collect(),
+            &path[name + 1..],
+        ))
+    }
+
+    /// `path` in `room` columns: some of the folders between its first one and its name give way. It
+    /// stays whole where that is not enough, and where another would read the same.
+    fn short(&self, path: &str, room: usize) -> String {
+        let ends = |p: &str| Names::parts(p).map(|(a, _, b)| (a.to_owned(), b.to_owned()));
+        let own = ends(path);
+        let same = |o: &&String| o.as_str() != path && ends(o) == own;
+        let Some((first, between, name)) = Names::parts(path) else {
+            return path.to_owned();
+        };
+        if self.whole.iter().any(|w| w == path) || self.all.iter().any(|o| same(&o)) {
+            return path.to_owned();
+        }
+        let ways = (1..=between.len()).map(|n| {
+            let kept = between[n..].iter().map(|f| format!("{f}/"));
+            format!("{first}/…/{}{name}", kept.collect::<String>())
+        });
+        let mut ways = ways.filter(|w| w.width() <= room);
+        ways.next().unwrap_or_else(|| path.to_owned())
+    }
 }
 
 impl Linker<'_> {
+    /// [`Linker::words`] for rows of `room` columns: a path that is longer than one gives way in its
+    /// middle. Its link still opens it.
+    pub fn fitted(&self, text: &str, room: usize) -> Vec<Word> {
+        let mut words = self.words(text);
+        let Some(names) = self.names else {
+            return words;
+        };
+        for w in &mut words {
+            let long = w
+                .iter()
+                .map(Piece::width)
+                .sum::<usize>()
+                .saturating_sub(room);
+            if long == 0 {
+                continue;
+            }
+            let path = |p: &&mut Piece| p.text.contains('/') && !p.text.contains("://");
+            if let Some(p) = w.iter_mut().filter(path).max_by_key(|p| p.width()) {
+                p.text = names.short(&p.text, p.width().saturating_sub(long));
+            }
+        }
+        words
+    }
+
+    /// `text` as [`Linker::words`] has it, without its links.
+    pub fn shown(&self, text: &str) -> String {
+        let words = self.words(text).into_iter();
+        let words = words.map(|w| w.into_iter().map(|p| p.text).collect::<String>());
+        words.collect::<Vec<_>>().join(" ")
+    }
+
     /// `text` (one line of it: line breaks count as spaces) as words: markdown links become
     /// their labels, linked to their address where it may be opened; bare web addresses, file
     /// paths and the session's PR numbers are linked.
     pub fn words(&self, text: &str) -> Vec<Word> {
+        let read = || match self.names {
+            // A command keeps what it names.
+            Some(_) => {
+                let text = &commands(text);
+                self.linked(text, segments(text))
+            }
+            None => self.linked(text, segments(text)),
+        };
+        match self.of {
+            Some(i) => once::of_item("words", i, (self.names.is_some(), text), read),
+            None => read(),
+        }
+    }
+
+    /// The same for text without markdown, such as code: what looks like a link stays as it is.
+    pub fn as_written(&self, text: &str) -> Vec<Word> {
+        self.linked(text, vec![(text.to_owned(), None)])
+    }
+
+    fn linked(&self, text: &str, segments: Vec<(String, Option<String>)>) -> Vec<Word> {
+        let own = self.own_numbers(text);
         let mut words: Vec<Word> = Vec::new();
         let mut cur: Word = Vec::new();
         // Whether `cur` holds only text outside any markdown link (it is then looked at for
@@ -75,7 +215,7 @@ impl Linker<'_> {
             let word = std::mem::take(cur);
             if *bare {
                 let text: String = word.iter().map(|p| p.text.as_str()).collect();
-                words.push(self.bare(&text));
+                words.push(self.bare(&text, &own));
             } else {
                 words.push(word);
             }
@@ -88,7 +228,7 @@ impl Linker<'_> {
                 to: to.cloned(),
             }),
         };
-        for (seg, link) in segments(text) {
+        for (seg, link) in segments {
             let to = link.as_ref().and_then(|addr| self.address(addr));
             let shown = match (&to, &link) {
                 // A label that looks like an address of its own shows where it really goes.
@@ -116,28 +256,91 @@ impl Linker<'_> {
         words
     }
 
+    /// The numbers written bare in `text` (`#12`) that are its repository's.
+    fn own_numbers(&self, text: &str) -> Vec<u64> {
+        if !text.contains('#') {
+            return Vec::new();
+        }
+        let prs = self.prs.iter().filter_map(|p| Numbered::at(&p.url));
+        let looks = self.looks.iter().filter_map(|l| Numbered::at(&l.target));
+        let known: Vec<Numbered> = prs.chain(looks).collect();
+        // A session in no repository's folder may still have pull requests in one.
+        let repo = match (self.repo, known.first()) {
+            ("", Some(k)) => k.of.clone(),
+            (repo, _) => repo.to_owned(),
+        };
+        let own = |k: &&Numbered| k.of.eq_ignore_ascii_case(&repo);
+        let known: Vec<u64> = known.iter().filter(own).map(|k| k.n).collect();
+        let all = looks::numbered(text, &repo, &known, false);
+        all.iter().filter(own).map(|k| k.n).collect()
+    }
+
     /// A markdown link's address, opened from the view: a plain web link as it is, a file
     /// through the session's target; with what it names (the address, or the file's path).
     fn address(&self, addr: &str) -> Option<(To, String)> {
         let addr = addr.trim();
         if addr.starts_with("http://") || addr.starts_with("https://") {
+            let url = looks::as_opened(addr);
             return safe_url(addr).then(|| {
                 (
                     To {
-                        url: addr.to_owned(),
+                        url: url.clone(),
                         fg: None,
                     },
-                    addr.to_owned(),
+                    url,
                 )
             });
         }
         let (url, path) = links::address(addr, self.target?)?;
+        let (url, path) = self.in_worktree(addr, &url).unwrap_or((url, path));
         Some((To { url, fg: None }, path))
+    }
+
+    /// Where the file that was `written` with a path from the session's folder is really, when `url` has it
+    /// in the checkout and the session works in a worktree of that: its agent found that file there, or
+    /// others and none in the checkout.
+    fn in_worktree(&self, written: &str, url: &str) -> Option<(String, String)> {
+        let target = self.target?;
+        if self.asked_in || written.starts_with(['/', '~']) || written.starts_with("file:") {
+            return None;
+        }
+        let folder = target.cwd.trim_end_matches('/');
+        let named = format!("{}/", looks::from_home(folder, folder));
+        // `url`, which is that of the file `rel` in the checkout, as that of `path`.
+        let as_file = |rel: &str, path: &str| {
+            let there = target.url(format!("{folder}/{rel}").as_bytes(), None)?;
+            // Only which line of it.
+            let line = url.strip_prefix(&there)?;
+            let is = line.is_empty() || line.starts_with("?line=");
+            let found = target.url(path.as_bytes(), None)?;
+            is.then(|| (found + line, path.to_owned()))
+        };
+        // The files of the session's own folder, each with the worktree it is in.
+        let own = self.looks.iter().filter_map(|l| {
+            let gone = l.wont.as_deref() == Some("gone");
+            let here = looks::in_checkout(&l.target);
+            let rel = here.as_deref().unwrap_or(&l.target);
+            let rel = rel.strip_prefix(&named)?.to_owned();
+            let tree = l.target.strip_suffix(&rel).filter(|_| here.is_some());
+            Some((l, gone, tree, rel))
+        });
+        let mut trees = Vec::new();
+        for (l, gone, tree, rel) in own {
+            if let Some(is) = as_file(&rel, &l.target) {
+                return (!gone && tree.is_some()).then_some(is);
+            }
+            trees.extend((!gone).then_some(tree));
+        }
+        let tree = trees.first().copied().flatten()?;
+        let one = trees.iter().all(|t| *t == Some(tree));
+        let (written, _) = written.rsplit_once(':').unwrap_or((written, ""));
+        let rel = written.trim_start_matches("./");
+        as_file(rel, &format!("{tree}{rel}")).filter(|_| one)
     }
 
     /// A word outside any markdown link: a web address, one of the session's PR numbers, or
     /// the file paths it holds, linked; the rest plain.
-    fn bare(&self, word: &str) -> Word {
+    fn bare(&self, word: &str, own: &[u64]) -> Word {
         // A `file://` address shows as the path it names (and links as that path).
         let word = &no_file_scheme(word);
         let lead_len = word
@@ -161,15 +364,14 @@ impl Linker<'_> {
             w
         };
         if (core.starts_with("https://") || core.starts_with("http://")) && safe_url(core) {
+            let url = looks::as_opened(core);
             return around(Piece {
-                text: core.to_owned(),
-                to: Some(To {
-                    url: core.to_owned(),
-                    fg: None,
-                }),
+                text: url.clone(),
+                to: Some(To { url, fg: None }),
             });
         }
-        if let Some(n) = core.strip_prefix('#').and_then(|n| n.parse::<u64>().ok()) {
+        let number = core.strip_prefix('#').and_then(|n| n.parse::<u64>().ok());
+        if let Some(n) = number.filter(|n| own.contains(n)) {
             if let Some(p) = self.prs.iter().find(|p| p.number == n && safe_url(&p.url)) {
                 return around(Piece {
                     text: core.to_owned(),
@@ -180,18 +382,56 @@ impl Linker<'_> {
                 });
             }
         }
-        let Some(target) = self.target else {
-            return vec![Piece::plain(word)];
+        let found = looks::number_at(core, self.repo);
+        // A bare one may be another project's, or no issue at all.
+        let found = found.filter(|(f, _)| !core.starts_with('#') || own.contains(&f.n));
+        if let Some((found, len)) = found {
+            let mut w = around(Piece {
+                text: core[..len].to_owned(),
+                to: Some(To {
+                    url: found.url(),
+                    fg: None,
+                }),
+            });
+            if len < core.len() {
+                let at = w.len() - usize::from(!tail.is_empty());
+                w.insert(at, Piece::plain(&core[len..]));
+            }
+            return w;
+        }
+        // A folder has nothing but its place to be known by.
+        if self.names.is_some()
+            && links::starts_abs(core.as_bytes())
+            && links::refs(core, &Target::local("/")).is_empty()
+        {
+            let to = self.address(core).map(|(to, _)| to);
+            let text = core.to_owned();
+            return around(Piece { text, to });
+        }
+        let found = self.target.map_or(Vec::new(), |t| links::refs(word, t));
+        let there = |(n, l, url): (usize, usize, String)| {
+            let is = self.in_worktree(&word[n..n + l], &url);
+            (n, l, Some(is.map_or(url, |(url, _)| url)))
         };
+        let mut found: Vec<_> = found.into_iter().map(there).collect();
+        // One is shortened also where nothing opens it.
+        if self.names.is_some() {
+            for (start, len, _) in links::refs(word, &Target::local("/")) {
+                if !found.iter().any(|(at, ..)| *at == start) {
+                    found.push((start, len, None));
+                }
+            }
+            found.sort_unstable_by_key(|(at, ..)| *at);
+        }
         let mut out = Vec::new();
         let mut at = 0;
-        for (start, len, url) in links::refs(word, target) {
+        for (start, len, url) in found {
             if start > at {
                 out.push(Piece::plain(&word[at..start]));
             }
             out.push(Piece {
                 text: word[start..start + len].to_owned(),
-                to: Some(To { url, fg: None }),
+                to: url.map(|url| To { url, fg: None }),
             });
             at = start + len;
         }
@@ -203,14 +443,28 @@ impl Linker<'_> {
 }
 
 /// `text` cut into runs outside and inside markdown links (`[label](address)`): each run's text
-/// and, for a link's label, its address.
-fn segments(text: &str) -> Vec<(String, Option<String>)> {
+/// and, for a link's label, its address. None is in code, nor is "f[0](1)" one.
+pub fn segments(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
+    // What of the text is code, a line at a time.
+    let mut code: Vec<Range<usize>> = Vec::new();
+    let mut begins = 0;
+    for line in text.split_inclusive('\n') {
+        let spans = code_spans(line).into_iter();
+        code.extend(spans.map(|r| begins + r.start..begins + r.end));
+        begins += line.len();
+    }
+    let mut code = code.into_iter().peekable();
     while let Some(open) = rest.find('[') {
+        let at = text.len() - rest.len() + open;
+        while code.next_if(|r| r.end <= at).is_some() {}
+        let in_code = code.peek().is_some_and(|r| r.contains(&at));
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let in_word = text[..at].ends_with(word);
         let after = &rest[open + 1..];
-        let found = after.find(']').and_then(|close| {
+        let found = after.find(']').filter(|_| !in_code).and_then(|close| {
             let label = &after[..close];
             let tail = after[close + 1..].strip_prefix('(')?;
             // One level of parentheses inside the address.
@@ -234,12 +488,12 @@ fn segments(text: &str) -> Vec<(String, Option<String>)> {
                 .strip_prefix('<')
                 .and_then(|a| a.strip_suffix('>'))
                 .unwrap_or(addr);
-            (!label.contains('[') && !addr.is_empty() && !addr.contains(char::is_whitespace)).then(
-                || {
-                    let used = open + 1 + close + 1 + 1 + end + 1;
-                    (label.to_owned(), addr.to_owned(), used)
-                },
-            )
+            let call = in_word && !addr.contains('/');
+            let fine = !label.contains('[') && !addr.contains(char::is_whitespace);
+            (fine && !call && !addr.is_empty()).then(|| {
+                let used = open + 1 + close + 1 + 1 + end + 1;
+                (label.to_owned(), addr.to_owned(), used)
+            })
         });
         match found {
             Some((label, addr, used)) => {
@@ -556,6 +810,78 @@ pub struct CardLink {
     pub bold: bool,
 }
 
+/// That `n` steps are under what is in sight.
+pub fn steps_more(n: usize) -> String {
+    format!("↓ {n} more step{}", if n == 1 { "" } else { "s" })
+}
+
+/// What of a decision a line is, for whether that was on screen: it goes with the line, wherever that is
+/// drawn. Each has the count of the rows of its kind before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Row {
+    /// Of what is to be read before an answer goes.
+    Read(usize),
+    /// Of what is picked and written.
+    Must(usize),
+    /// Of what `enter` does.
+    Does(usize),
+    /// Beside the answers together: row `at` of the `of` rows that question `n` has, all of which are there.
+    Asks { n: usize, at: usize, of: usize },
+    /// The line of that place, for where a screen has it.
+    Line(usize),
+}
+
+/// A span without a character, which draws nothing, has it in a colour that is not seen either.
+const ROW: std::ops::Range<u8> = 0xA0..0xA5;
+
+/// Say what `line` is.
+pub fn note_row(line: &mut Line, is: Row) {
+    let (kind, n) = match is {
+        Row::Read(n) => (0, n),
+        Row::Must(n) => (1, n),
+        Row::Does(n) => (2, n),
+        // No more than `ASK_MOST` rows.
+        Row::Asks { n, at, of } => (3, (n << 4) | ((at & 3) << 2) | (of & 3)),
+        Row::Line(n) => (4, n),
+    };
+    let n = u16::try_from(n).unwrap_or(u16::MAX).to_be_bytes();
+    let colour = Color::Rgb(ROW.start + kind, n[0], n[1]);
+    let style = Style::new().underline_color(colour);
+    line.spans.push(Span::styled("", style));
+}
+
+/// What `line` is.
+pub fn rows_noted<'a>(line: &'a Line) -> impl Iterator<Item = Row> + 'a {
+    let spans = line.spans.iter().filter(|s| s.content.is_empty());
+    spans.filter_map(|s| {
+        let Some(Color::Rgb(kind, a, b)) = s.style.underline_color else {
+            return None;
+        };
+        let n = usize::from(u16::from_be_bytes([a, b]));
+        let kind = ROW.contains(&kind).then(|| kind - ROW.start)?;
+        Some(match kind {
+            0 => Row::Read(n),
+            1 => Row::Must(n),
+            2 => Row::Does(n),
+            3 => Row::Asks {
+                n: n >> 4,
+                at: (n >> 2) & 3,
+                of: n & 3,
+            },
+            _ => Row::Line(n),
+        })
+    })
+}
+
+/// The lines of a step of a job, from `step` to `end`, with what stands right before it and right after it,
+/// which may turn it around: it is never shown without them at the end of a screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Together {
+    pub from: usize,
+    pub step: usize,
+    pub end: usize,
+}
+
 /// The card's lines and the links on them.
 #[derive(Clone, Debug, Default)]
 pub struct CardLines {
@@ -568,12 +894,108 @@ pub struct CardLines {
     /// The lines that stay on screen under the rest, however long that is; what sending does, and
     /// "Send anyway?", are the last.
     pub pinned: Vec<(usize, usize)>,
+    /// The lines of the question that is answered: with the title, over the rest.
+    pub head: Option<(usize, usize)>,
+    /// They are only the end of a long question: over the rest once that is scrolled past them.
+    pub head_ends: bool,
+    /// The lines of the question and of what follows it.
+    pub asked: Option<(usize, usize)>,
+    /// How many rows there are to be read before an answer goes, with those that are not here.
+    pub reads: usize,
+    /// How many rows it has of what its question is about.
+    pub about: usize,
+    /// The first line of each step of a job.
+    pub steps: Vec<usize>,
+    /// The steps with what is beside each.
+    pub together: Vec<Together>,
+    /// Where the card opens when it is longer than the screen.
+    pub start: Option<usize>,
+    /// What the card is about, and the line that says so, for where that is scrolled off.
+    pub title: Option<(usize, String)>,
+    /// What has to be in sight for an answer to go: what is picked and written.
+    pub must: Vec<(usize, usize)>,
     /// Where the cursor is (line, column), in what is being typed.
     pub cursor: Option<(usize, usize)>,
 }
 
+impl Together {
+    fn moved(self, by: impl Fn(usize) -> usize) -> Together {
+        Together {
+            from: by(self.from),
+            step: by(self.step),
+            end: by(self.end),
+        }
+    }
+}
+
 impl CardLines {
-    pub fn push(&mut self, line: Line<'static>) {
+    /// Where the lines `from..to` of a screen end, so that no step is there without what follows it: the
+    /// last ones go before that does. All of them, where the first one is too long for any screen.
+    fn whole_steps(&self, from: usize, to: usize) -> usize {
+        let mut end = to;
+        for t in self.together.iter().rev() {
+            if (from..end).contains(&t.step) && t.end > end {
+                // What is before it may be what is after the last one.
+                let last = self.together.iter().filter(|o| o.step < t.step);
+                let last = last.map(|o| o.end.min(t.step)).max();
+                end = last.map_or(t.from, |l| l.max(t.from));
+            }
+        }
+        let first = self.together.iter().find(|t| (from..to).contains(&t.step));
+        let long = first.is_some_and(|t| t.step >= end && t.end - t.from > to - from);
+        if long {
+            to
+        } else {
+            end
+        }
+    }
+
+    /// The same card with nothing on its lines but their place, to try it on a screen.
+    pub fn bare(&self) -> CardLines {
+        let line = |n| {
+            let mut l = Line::default();
+            note_row(&mut l, Row::Line(n));
+            l
+        };
+        CardLines {
+            lines: (0..self.lines.len()).map(line).collect(),
+            whole: self.whole.clone(),
+            pinned: self.pinned.clone(),
+            head: self.head,
+            head_ends: self.head_ends,
+            cursor: self.cursor,
+            steps: self.steps.clone(),
+            together: self.together.clone(),
+            start: self.start,
+            ..CardLines::default()
+        }
+    }
+
+    /// Clear the steps at the end of the lines `from..to` of a screen that have no room there for what
+    /// follows them. The first line that is not in sight for it.
+    pub fn cut_steps(&mut self, from: usize, to: usize) -> usize {
+        let to = to.min(self.lines.len());
+        let end = self.whole_steps(from, to);
+        for l in self.lines.iter_mut().take(to).skip(end) {
+            *l = Line::raw("");
+        }
+        self.links.retain(|l| !(end..to).contains(&l.line));
+        end
+    }
+
+    /// How far to go on from the lines `from..to` of a screen, so that no step is passed over, and the next
+    /// one is there with what is before it.
+    pub fn page_on(&self, from: usize, to: usize) -> usize {
+        let end = self.whole_steps(from, to);
+        let next = self.together.iter().filter(|t| t.step >= end);
+        let next = next.map(|t| t.from).min().filter(|l| *l > from);
+        next.map_or(end, |l| l.min(end)).max(from + 1) - from
+    }
+
+    pub fn push(&mut self, mut line: Line<'static>) {
+        for s in line.spans.iter_mut().filter(|s| is_coded(&s.content)) {
+            s.content = as_written(&s.content).into();
+        }
         self.lines.push(line);
     }
 
@@ -590,6 +1012,10 @@ impl CardLines {
         }
         let whole = more.whole.into_iter();
         self.whole.extend(whole.map(|(a, b)| (a + at, b + at)));
+        self.steps.extend(more.steps.into_iter().map(|l| l + at));
+        let of = more.together.into_iter();
+        self.together.extend(of.map(|t| t.moved(|l| l + at)));
+        self.start = self.start.or(more.start.map(|l| l + at));
         self.links.extend(more.links.into_iter().map(|mut l| {
             l.line += at;
             l
@@ -598,22 +1024,24 @@ impl CardLines {
 
     /// Take the title (the first line) and the pinned lines out, for a screen of `rows`. One too
     /// small for them has the last of those alone.
-    pub fn unpin(&mut self, rows: usize) -> (Option<CardLines>, Vec<Line<'static>>) {
+    pub fn unpin(&mut self, rows: usize) -> (Option<CardLines>, CardLines) {
         // The rows that say how much is cut, and some of the text.
         const REST: usize = 4;
         let mut pins = std::mem::take(&mut self.pinned);
         let Some(yn) = pins.last().copied() else {
-            return (None, Vec::new());
+            return (None, CardLines::default());
         };
         let of = |pins: &[(usize, usize)]| pins.iter().map(|(a, b)| b - a).sum::<usize>();
+        // The question goes before some of the text does.
+        let asked = self.head.take().map_or(0..0, |(from, end)| from..end);
+        if !asked.is_empty() && 1 + asked.len() + of(&pins) + REST <= rows {
+            return self.unpin_asked(pins, asked);
+        }
         if 1 + of(&pins) + REST > rows {
             pins = vec![yn];
         }
         let titled = 1 + of(&pins) + REST <= rows;
-        let mut out = Vec::new();
-        for (from, end) in pins.into_iter().rev() {
-            out.splice(0..0, self.lines.drain(from..end));
-        }
+        let out = self.take_pins(pins);
         let title = titled.then(|| {
             let (own, mut rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.links)
                 .into_iter()
@@ -628,28 +1056,140 @@ impl CardLines {
         });
         let up = usize::from(titled);
         let len = self.lines.len();
+        self.steps
+            .iter_mut()
+            .for_each(|l| *l = l.saturating_sub(up));
+        for t in &mut self.together {
+            *t = t.moved(|l| l.saturating_sub(up));
+        }
         self.keep = (self.keep).map(|(from, end)| (from.saturating_sub(up), end.min(len)));
         (title, out)
     }
 
-    /// Put the last pinned lines at the end of the screen that shows the lines `from..to`, where
-    /// they are not in it: over what is there, but never over what is being typed.
-    pub fn pin_at(&mut self, from: usize, to: usize) {
-        let Some((a, b)) = self.pinned.last().copied() else {
-            return;
-        };
-        let at = to.saturating_sub(b - a).max(from);
-        let typing = self.cursor.is_some_and(|(l, _)| (at..to).contains(&l));
-        if (a >= from && b <= to) || typing || to > self.lines.len() {
-            return;
-        }
-        let pinned = self.lines[a..b].to_vec();
-        for (n, line) in pinned.into_iter().enumerate() {
-            if at + n < to {
-                self.lines[at + n] = line;
+    /// The lines of `pins` with their links, taken out.
+    fn take_pins(&mut self, pins: Vec<(usize, usize)>) -> CardLines {
+        let mut out = CardLines::default();
+        for (from, end) in pins.into_iter().rev() {
+            let rows = end - from;
+            out.links.iter_mut().for_each(|l| l.line += rows);
+            out.lines.splice(0..0, self.lines.drain(from..end));
+            for mut l in std::mem::take(&mut self.links) {
+                if (from..end).contains(&l.line) {
+                    l.line -= from;
+                    out.links.push(l);
+                } else {
+                    l.line -= if l.line < from { 0 } else { rows };
+                    self.links.push(l);
+                }
             }
         }
-        self.links.retain(|l| !(at..to).contains(&l.line));
+        out
+    }
+
+    /// The lines `from..end` with their links.
+    fn part(&self, (from, end): (usize, usize)) -> CardLines {
+        let links = self.links.iter().filter(|l| (from..end).contains(&l.line));
+        CardLines {
+            lines: self.lines[from..end].to_vec(),
+            links: (links.cloned())
+                .map(|mut l| {
+                    l.line -= from;
+                    l
+                })
+                .collect(),
+            ..CardLines::default()
+        }
+    }
+
+    /// The same where the lines of the question, `asked`, stay under the title.
+    fn unpin_asked(
+        &mut self,
+        pins: Vec<(usize, usize)>,
+        asked: std::ops::Range<usize>,
+    ) -> (Option<CardLines>, CardLines) {
+        let out = self.take_pins(pins);
+        let up = 1 + asked.len();
+        let mut title = CardLines::default();
+        title.lines.extend(self.lines.drain(asked.clone()));
+        title.lines.insert(0, self.lines.remove(0));
+        for mut l in std::mem::take(&mut self.links) {
+            if l.line == 0 {
+                title.links.push(l);
+            } else if asked.contains(&l.line) {
+                l.line = l.line + 1 - asked.start;
+                title.links.push(l);
+            } else {
+                l.line -= if l.line < asked.start { 1 } else { up };
+                self.links.push(l);
+            }
+        }
+        let len = self.lines.len();
+        let moved = |n: usize| n.saturating_sub(if n < asked.end { 1 } else { up });
+        self.keep = (self.keep).map(|(from, end)| (moved(from).min(len), moved(end).min(len)));
+        self.cursor = self.cursor.map(|(line, col)| (moved(line), col));
+        self.steps.iter_mut().for_each(|l| *l = moved(*l));
+        self.together.iter_mut().for_each(|t| *t = t.moved(moved));
+        (Some(title), out)
+    }
+
+    /// Put the last pinned lines at the end of the screen that shows the lines `from..to`, where
+    /// they are not in it, and the question above what is left: over what is there, but never over
+    /// what is being typed. The first line that is not in sight for it.
+    pub fn pin_at(&mut self, from: usize, to: usize) -> usize {
+        let Some((a, b)) = self.pinned.last().copied() else {
+            return to;
+        };
+        if to > self.lines.len() {
+            return to;
+        }
+        // Before anything is drawn over them.
+        let question = self.head.map(|at| self.part(at));
+        let typed = self.cursor.map(|(l, _)| l);
+        let mut at = a.min(to);
+        if a < from || b > to {
+            at = to.saturating_sub(b - a).max(from);
+            if typed.is_some_and(|l| (at..to).contains(&l)) {
+                return to;
+            }
+            self.cover(at, self.part((a, b)), to);
+        }
+        let ends = self.head_ends;
+        let out = |(q, end): &(usize, usize)| *q < from || (*end > at && !ends);
+        let Some((q, end)) = self.head.filter(out) else {
+            return at;
+        };
+        let rows = end - q;
+        let on = if q < from {
+            from
+        } else {
+            at.saturating_sub(rows)
+        };
+        let covers = |l: usize| (on..on + rows).contains(&l);
+        // Something else is in sight too.
+        if at.saturating_sub(from) <= rows || typed.is_some_and(covers) {
+            return at;
+        }
+        self.cover(on, question.unwrap_or_default(), at);
+        if on > from {
+            on
+        } else {
+            at
+        }
+    }
+
+    /// Draw `part` over the lines from `at` on, up to `to`.
+    fn cover(&mut self, at: usize, part: CardLines, to: usize) {
+        let end = to.min(at + part.len());
+        self.links.retain(|l| !(at..end).contains(&l.line));
+        for (n, line) in (at..end).zip(part.lines) {
+            self.lines[n] = line;
+        }
+        for mut l in part.links {
+            l.line += at;
+            if l.line < end {
+                self.links.push(l);
+            }
+        }
     }
 
     /// Keep the title (the first line) and as many of the others as fit in `rows` with it: those to have
@@ -694,7 +1234,10 @@ impl CardLines {
     pub fn rich(&mut self, lead: Vec<Span<'static>>, pieces: Vec<Piece>, style: Style) {
         let mut col: usize = lead.iter().map(Span::width).sum();
         let mut spans = lead;
-        for p in pieces {
+        for mut p in pieces {
+            if is_coded(&p.text) {
+                p.text = as_written(&p.text);
+            }
             let w = p.width();
             match p.to {
                 Some(to) => {
@@ -788,8 +1331,20 @@ impl CardLines {
         max: Option<usize>,
         style: Style,
     ) {
-        let words = linker.words(text);
-        for (n, l) in wrap(&words, width, max).into_iter().enumerate() {
+        self.wrapped_words(first, next, &linker.fitted(text, width), width, max, style);
+    }
+
+    /// The same for words that are there already.
+    pub fn wrapped_words(
+        &mut self,
+        first: Vec<Span<'static>>,
+        next: Vec<Span<'static>>,
+        words: &[Word],
+        width: usize,
+        max: Option<usize>,
+        style: Style,
+    ) {
+        for (n, l) in wrap(words, width, max).into_iter().enumerate() {
             let lead = if n == 0 { first.clone() } else { next.clone() };
             self.rich(lead, l, style);
         }
@@ -818,6 +1373,11 @@ mod tests {
         let l = Linker {
             target: Some(&target),
             prs: &[],
+            repo: "",
+            looks: &[],
+            asked_in: false,
+            names: None,
+            of: None,
         };
         let words = l.words(
             "see [the shot](file:///home/u/repo/a%20b.png) and [docs](https://example.com/x).",
@@ -842,6 +1402,11 @@ mod tests {
         let l = Linker {
             target: Some(&target),
             prs: &[],
+            repo: "",
+            looks: &[],
+            asked_in: false,
+            names: None,
+            of: None,
         };
         let words = l.words("[shot.png](file:///home/u/repo/shot.png) and src/app.rs:12");
         let urls: Vec<String> = words
@@ -857,6 +1422,90 @@ mod tests {
             ]
         );
         assert!(!words.iter().flatten().any(|p| p.text.contains("file://")));
+    }
+
+    /// A path from the session's folder is a file of the worktree it works in, where its agent found that.
+    #[test]
+    fn a_relative_path_opens_the_file_of_the_worktree() {
+        for (root, base, before) in [
+            ("/tmp/shop", None, "file://"),
+            (
+                "/tmp/shop",
+                Some("http://127.0.0.1:9/t".to_owned()),
+                "http://127.0.0.1:9/t",
+            ),
+            (
+                "/home/u/shop",
+                Some("http://127.0.0.1:9/t".to_owned()),
+                "http://127.0.0.1:9/t",
+            ),
+        ] {
+            let target = Target {
+                base,
+                cwd: root.into(),
+            };
+            let shown = looks::from_home(root, root);
+            let look = |path: &str, wont: Option<&str>| Look {
+                target: format!("{shown}/.claude/worktrees/badges/{path}"),
+                wont: wont.map(str::to_owned),
+                ..Look::default()
+            };
+            let looks = [
+                look("docs/one.svg", None),
+                look("docs/gone.svg", Some("gone")),
+            ];
+            let l = Linker {
+                target: Some(&target),
+                looks: &looks,
+                ..Linker::default()
+            };
+            let to = |text: &str| -> String {
+                let words = l.words(text);
+                let mut all = words.iter().flatten().filter_map(|p| p.to.as_ref());
+                all.next()
+                    .unwrap_or_else(|| panic!("{text} {root}"))
+                    .url
+                    .clone()
+            };
+            let tree = format!(
+                "{}.claude/worktrees/badges/docs/one.svg",
+                match shown.as_str() {
+                    "/tmp/shop" => format!("{before}/tmp/shop/"),
+                    _ => format!("{before}/~/shop/"),
+                }
+            );
+            assert_eq!(to("see docs/one.svg."), tree);
+            assert_eq!(to("[the badge](docs/one.svg)"), tree);
+            assert_eq!(
+                to("docs/one.svg:3"),
+                format!(
+                    "{tree}{}",
+                    match before {
+                        "file://" => "",
+                        _ => "?line=3#L3",
+                    }
+                )
+            );
+            // Nobody looked for this one, but it is where the others are.
+            let other = tree.replace("one.svg", "two.md");
+            assert_eq!(to("docs/two.md"), other);
+            assert_eq!(to("[it](./docs/two.md)"), other);
+            // One that isn't there, and one that is written whole, are what they say.
+            let gone = "docs/gone.svg";
+            assert_eq!(to(gone), format!("{before}{root}/{gone}"));
+            let whole = format!("{root}/docs/one.svg");
+            assert_eq!(to(&whole), format!("{before}{whole}"));
+            // With a file of the checkout among them nobody knows.
+            let mut mixed = looks.to_vec();
+            mixed.push(Look {
+                target: format!("{shown}/docs/three.md"),
+                ..Look::default()
+            });
+            let l = Linker { looks: &mixed, ..l };
+            let words = l.words("docs/two.md");
+            let url = words.iter().flatten().find_map(|p| p.to.as_ref());
+            assert_eq!(url.unwrap().url, format!("{before}{root}/docs/two.md"));
+        }
     }
 
     #[test]
@@ -942,6 +1591,11 @@ mod tests {
         let l = Linker {
             target: Some(&target),
             prs: &[],
+            repo: "",
+            looks: &[],
+            asked_in: false,
+            names: None,
+            of: None,
         };
         let words = l.words("see file:///home/u/a.txt now");
         assert!(!words.iter().flatten().any(|p| p.text.contains("file://")));
@@ -1004,6 +1658,11 @@ mod tests {
         let l = Linker {
             target: None,
             prs: &prs,
+            repo: "",
+            looks: &[],
+            asked_in: false,
+            names: None,
+            of: None,
         };
         let words = l.words("(see https://example.com/a), #412. #9");
         let t: Vec<_> = words.iter().flat_map(|w| texts(w)).collect();
@@ -1017,6 +1676,48 @@ mod tests {
             Some("https://github.com/o/r/pull/412".into())
         )));
         assert!(t.contains(&("#9".into(), None)));
+    }
+
+    #[test]
+    fn code_that_looks_like_a_link_stays_as_written() {
+        let l = Linker::default();
+        let read = |words: Vec<Word>| {
+            let words = words.iter().map(|w| w.iter().map(|p| &*p.text).collect());
+            words.collect::<Vec<String>>().join(" ")
+        };
+        for text in [
+            "Run `a[b](c)` and `[b](c)`",
+            "Run a[b](c) now",
+            "Call run_[0](1)",
+            "``x ` [b](c)``",
+        ] {
+            assert_eq!(read(l.words(text)), text);
+        }
+        for (text, want) in [
+            ("[`a.rs`](https://example.com/a) and [b](c)", "`a.rs` and b"),
+            ("see[the PR](https://example.com/9)", "seethe PR"),
+            ("完了[地図](docs/map.md)", "完了地図"),
+            // A lone mark opens no code.
+            ("it's ` so\n[b](c) ` d", "it's ` so b ` d"),
+        ] {
+            assert_eq!(read(l.words(text)), want, "{text}");
+        }
+        assert_eq!(read(l.as_written("x [b](c)")), "x [b](c)");
+    }
+
+    #[test]
+    fn a_host_of_another_alphabet_shows_as_it_is_looked_up() {
+        let l = Linker::default();
+        let real = "https://xn--pple-43d.example/a";
+        let odd = "https://\u{430}pple.example/a";
+        for text in [odd.to_owned(), format!("[{odd}]({odd})")] {
+            let words = l.words(&text);
+            assert_eq!(
+                texts(&words[0]),
+                [(real.into(), Some(real.into()))],
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -1045,5 +1746,41 @@ mod tests {
             "one two…"
         );
         assert_eq!(text(wrap(&l.words("abcdefgh ijk"), 8, Some(1))), "abcdefg…");
+    }
+
+    /// An address is always whole. A path is, too, in a row that has the room; else some of its middle
+    /// gives way, and never where another would read the same or where it is new.
+    #[test]
+    fn a_path_gives_way_in_its_middle() {
+        let text = "Is ~/shop/docs/a/b/plan.md:12 (or /tmp/x/y/new/) like \
+                    https://live.shop.example/a/b/c.html?x=1#y, config/prod/a/set.toml, \
+                    config/test/a/set.toml, dist/*.js, `cat ~/shop/a/b/c/d.md` and either/or?";
+        let names = Names::of([text].into_iter(), vec!["art/a/b/c/new.png".into()]);
+        let l = Linker {
+            asked_in: false,
+            names: Some(&names),
+            ..Linker::default()
+        };
+        assert_eq!(as_written(&l.shown(text)), text);
+        let at = |room: usize, word: &str| -> String {
+            let words = l.fitted(text, room).into_iter();
+            let mut words = words.map(|w| w.into_iter().map(|p| p.text).collect::<String>());
+            as_written(&words.find(|w| w.contains(word)).unwrap())
+        };
+        assert_eq!(at(26, "plan"), "~/shop/docs/a/b/plan.md:12");
+        assert_eq!(at(25, "plan"), "~/shop/…/a/b/plan.md:12");
+        assert_eq!(at(20, "plan"), "~/shop/…/plan.md:12");
+        assert_eq!(
+            at(9, "plan"),
+            "~/shop/docs/a/b/plan.md:12",
+            "no room for its name"
+        );
+        assert_eq!(at(12, "/new/"), "/tmp/…/new/)");
+        assert_eq!(at(9, "html"), "https://live.shop.example/a/b/c.html?x=1#y,");
+        assert_eq!(at(20, "prod"), "config/prod/a/set.toml,");
+        assert_eq!(at(20, "test"), "config/test/a/set.toml,");
+        assert_eq!(at(9, "either"), "either/or?");
+        assert_eq!(names.short("art/a/b/c/new.png", 14), "art/a/b/c/new.png");
+        assert_eq!(names.short("art/a/b/c/old.png", 14), "art/…/old.png");
     }
 }

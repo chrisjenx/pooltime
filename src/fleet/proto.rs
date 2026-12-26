@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Care, Level};
+use crate::fleet::asking::asking;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -63,6 +64,8 @@ pub mod capability {
     /// Its judge says whether the question it is told of ([`super::Command::Judge`]'s `earlier`)
     /// still stands ([`super::JudgeVerdict::earlier_stands`]).
     pub const JUDGE_EARLIER: &str = "judge_earlier";
+    /// Its judge writes a decision as a question dialog ([`super::ItemBrief`]'s `dialog`).
+    pub const JUDGE_DIALOG: &str = "judge_dialog";
     /// Answers [`super::Command::Summarise`]: two lines on where a project stands.
     pub const SUMMARISE: &str = "summarise";
     /// Opens tunnels to the loopback ports its sessions listen on ([`super::Command::OpenTunnel`]);
@@ -1477,6 +1480,11 @@ pub mod server_capability {
     /// Takes `answers` (one per question of a dialog) for an answer's `text`, says how they went
     /// (`sent_as`), and on an item whether a hook waits for them (`hook`).
     pub const ASSISTANT_ANSWERS: &str = "assistant_answers";
+    /// Gives a decision as a question dialog (an item's `brief.dialog`), with what happened `since`
+    /// it was asked, how it was asked before (`asked.quote`, `first_at`, `times`, `earlier`) and how
+    /// it was `answered` in its session (listed under `answered`); keeps a job the owner put off
+    /// (`later`, listed under `jobs`); takes `POST /fleet/v1/assistant/items/{id}/looked`.
+    pub const ASSISTANT_DIALOG: &str = "assistant_dialog";
     /// Pages a transcript from a given time (`GET …/transcript_page?at=`), on machines with
     /// [`super::capability::TRANSCRIPT_AT`].
     pub const TRANSCRIPT_AT: &str = "transcript_at";
@@ -2114,6 +2122,50 @@ pub struct ItemBrief {
     /// What the owner has to see before answering ("the new layout in PR #88").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_first: Option<String>,
+    /// The question wants the owner to do something themselves, or asks whether they did. None from
+    /// an agent that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<bool>,
+    /// The job in one clause ("Set the values of the data form").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_what: Option<String>,
+    /// The place to do it, where the session or what it names says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_where: Option<Place>,
+    /// What exactly, step by step: only what stands in the texts the judge was given.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "steps_or_none"
+    )]
+    pub todo: Vec<TodoStep>,
+    /// The decision as Claude Code's question dialog, a question each: the session's own with the
+    /// assistant's picks, or the one the assistant made of what it wrote. It says all that `needs`,
+    /// `parts` and `recommend_reply` do, which stay for views that don't know it. Empty: a view
+    /// makes it from what the session asked.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "dialog_or_none"
+    )]
+    pub dialog: Vec<DialogQuestion>,
+    /// What the session did since it asked, on one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// What the owner wrote to it since, where that answers nothing ("the footer").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yours_about: Option<String>,
+    /// Where those stand, as written: of each text with a step the lines around them too, so that the
+    /// owner reads what the steps are said to be. Set by the agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passages: Vec<TodoPassage>,
+    /// Every other place that may have steps, whether it does or not. Set by the agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<TodoAlso>,
+    /// What those were read from, for the next look at the same question. Set by the agent, and only
+    /// for an agent: views don't get it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_read: Option<TodoRead>,
     /// The judge said that the answer can't be undone. Set by the server when it is tidied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irreversible: bool,
@@ -2128,6 +2180,341 @@ fn facts_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BriefFact
         .into_iter()
         .filter_map(|f| serde_json::from_value(f).ok())
         .collect())
+}
+
+/// The steps that read as steps ([`facts_or_none`]).
+fn steps_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<TodoStep>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let all = v.as_array().cloned().unwrap_or_default();
+    Ok(all
+        .into_iter()
+        .filter_map(|f| serde_json::from_value(f).ok())
+        .collect())
+}
+
+/// The questions that read as questions ([`facts_or_none`]).
+fn dialog_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<DialogQuestion>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let all = v.as_array().cloned().unwrap_or_default();
+    Ok(all
+        .into_iter()
+        .filter_map(|q| serde_json::from_value(q).ok())
+        .collect())
+}
+
+/// One question of a decision, as Claude Code's question dialog has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DialogQuestion {
+    /// Its tab: a word or two.
+    pub header: String,
+    pub question: String,
+    /// Whose words the question and its options are.
+    pub whose: Whose,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub multi_select: bool,
+    /// In order. "Type something else" is never among them.
+    pub options: Vec<DialogOption>,
+    /// The options (from 0) the assistant would pick: one, or more with `multi_select`. Empty: it
+    /// has none, and `why` says why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pick: Vec<usize>,
+    /// What the pick rests on; none without a pick, and for one that asks the session
+    /// ([`OptionMeans::Ask`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basis: Option<PickBasis>,
+    /// Why this pick, or why none, as one sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// An answer does something that lasts (a merge, a release, a delete): the pick is shown, and
+    /// never chosen for the owner before they do.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lasting: bool,
+    /// From an agent to its server only, which goes by them and drops them: what the pick rests on
+    /// in the judge's own word ([`ItemBrief::BASES`]), and whether the question asks for a sign-off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rests: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_off: Option<bool>,
+}
+
+/// One option of a [`DialogQuestion`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DialogOption {
+    /// The answer: what goes to the session, word for word.
+    pub label: String,
+    /// What happens then. Never sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// What it says of a job, where it does.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "means_or_none"
+    )]
+    pub means: Option<OptionMeans>,
+}
+
+/// What an option comes to beyond its words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionMeans {
+    /// The owner did it. Never picked for them.
+    Done,
+    /// Not yet: the job stays on the owner's page.
+    Later,
+    /// Not an answer: the assistant asks the session for what is missing (the item's `ask` route)
+    /// and the decision stays. The one option that is the assistant's in a dialog of the session's.
+    Ask,
+}
+
+fn means_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<OptionMeans>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
+/// Whose words a question and its options are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Whose {
+    /// All the session's: the dialog it has open, word for word.
+    Its,
+    /// The question and its options stand in the session's message; the header is the assistant's.
+    ItsList,
+    /// The question does; the options are the assistant's.
+    MyOptions,
+    /// All the assistant's, for a question that can't be read alone. Anything this version doesn't
+    /// know too: it is then never shown as the session's.
+    #[default]
+    MyWording,
+    /// All the assistant's: the session asked nothing.
+    NothingAsked,
+}
+
+impl<'de> Deserialize<'de> for Whose {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Whose, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(match v.as_str().unwrap_or_default() {
+            "its" => Whose::Its,
+            "its_list" => Whose::ItsList,
+            "my_options" => Whose::MyOptions,
+            "nothing_asked" => Whose::NothingAsked,
+            _ => Whose::MyWording,
+        })
+    }
+}
+
+/// What a pick rests on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickBasis {
+    /// A standing rule of the owner's.
+    Rule,
+    /// What the owner answered or said before.
+    Answer,
+    /// Nothing of the owner's; anything this version doesn't know too.
+    Guess,
+}
+
+impl<'de> Deserialize<'de> for PickBasis {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<PickBasis, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(match v.as_str().unwrap_or_default() {
+            "rule" => PickBasis::Rule,
+            "answer" => PickBasis::Answer,
+            _ => PickBasis::Guess,
+        })
+    }
+}
+
+/// A place the owner opens.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Place {
+    pub label: String,
+    /// An address or a path on the session's machine; empty where only words say it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub target: String,
+}
+
+/// What happened in the session since it asked, counted by code.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SinceAsked {
+    /// Its messages since, and the owner's to it.
+    pub messages: u32,
+    pub yours: u32,
+    /// `messages` is at least that: older ones are no longer read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
+    /// The first sentence of its newest one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newest: Option<String>,
+    /// When it stopped after it went on (Unix ms); none while it works, or when it never went on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<u64>,
+}
+
+/// Something that was said at a time (Unix ms).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaidAt {
+    pub at: u64,
+    pub text: String,
+}
+
+/// One thing the owner is to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoStep {
+    /// The action, with its value and where, as the text it comes from says it. A judge gives the
+    /// words it quotes. With a `value` or a `note` it ends in `: ` and that. One that is `open`
+    /// begins with [`TodoStep::OPEN`], as a view that doesn't know `open` shows it as it stands.
+    #[serde(rename = "do", alias = "quote")]
+    pub text: String,
+    /// The exact value to set, as the source has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Not settled yet: it can't be done now, and `note` says what it waits for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Where that stands: `message` (the one that asks), `an earlier message`, `a later message`,
+    /// `issue #163`, `docs/ops/shop.md`.
+    #[serde(default)]
+    pub from: String,
+    /// Where that opens. Set by the agent, never by the judge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+impl TodoStep {
+    pub const OPEN: &'static str = "Not settled yet: ";
+
+    /// What it is about, without its value or note, and without the mark of an open one.
+    pub fn what(&self) -> &str {
+        let text = self.text.strip_prefix(Self::OPEN).filter(|_| self.open);
+        let text = text.unwrap_or(&self.text);
+        let rest = self.value.as_deref().or(self.note.as_deref());
+        let name = rest.and_then(|r| text.strip_suffix(r)?.strip_suffix(": "));
+        name.unwrap_or(text)
+    }
+}
+
+/// The part of a text that has steps, or something the judge took for one: from its heading and the
+/// line that leads it in to the sentence after it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoPassage {
+    /// As [`TodoStep::from`] and [`TodoStep::link`]. One without a line left says how many it had.
+    pub from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// When it was written (Unix ms), where it is another message than the one that asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// How many lines the passage has: those of 1 to `of` that `lines` hasn't are left out.
+    pub of: u32,
+    /// How many more the text has outside of the passage.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rest: u32,
+    pub lines: Vec<TodoLine>,
+}
+
+/// A line of a [`TodoPassage`]: an item, a row, a line of code, or a sentence of a paragraph.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoLine {
+    /// Its place in the passage, from 1.
+    pub n: u32,
+    /// As written, with its markdown and its mark (`- `, `2. `).
+    pub text: String,
+    /// How far in it begins.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub deep: u32,
+    /// Which step of [`ItemBrief::todo`] it is; none for what only stands around those.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    /// It says what the steps under it are: the line that leads them in, the head of their table, the
+    /// item they are in.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub over: bool,
+    /// It is right after the last step of the passage, whatever it says: shown wherever that step is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after: bool,
+    /// A step too, one more than [`ItemBrief::todo`] has room for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub extra: bool,
+    /// It goes on in the paragraph of the line before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
+    /// A line of code: no markdown.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub code: bool,
+}
+
+/// A place that may have steps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoAlso {
+    /// `#163`, `docs/ops/shop.md`, `an earlier message`.
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// When a message was written (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// What of it the judge didn't have ([`TodoAlso::UNREAD`] and those after it).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub why: Vec<String>,
+    /// Nothing the question says points there: another message of the session, or what only those name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other: bool,
+    /// How many places it stands for, where it only counts them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+/// What steps were read from, and which lines were marked: hashes and places, no text. While the
+/// message that asks and its sources are the same, the next look keeps those marks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoRead {
+    /// Of what asks.
+    pub asks: String,
+    /// Of each source that what asks names, or that has a mark, by its title.
+    pub sources: BTreeMap<String, String>,
+    pub marks: Vec<TodoMark>,
+}
+
+/// Lines that were marked as one step.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoMark {
+    /// Of the text they are in.
+    pub text: String,
+    pub line: u32,
+    pub lines: u32,
+    /// Of what they say: another version may tell the lines apart otherwise.
+    pub says: String,
+    /// The judge said that what it wants is not settled.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+}
+
+impl TodoAlso {
+    /// It couldn't be read.
+    pub const UNREAD: &'static str = "unread";
+    /// It was not looked at.
+    pub const SKIPPED: &'static str = "skipped";
+    /// Only its start was read.
+    pub const CUT: &'static str = "cut";
+    /// Only one section of it was read.
+    pub const SECTION: &'static str = "section";
+    /// It has more comments than the last ones.
+    pub const COMMENTS: &'static str = "comments";
+    /// Some of it is by someone who may not write to its repository.
+    pub const STRANGER: &'static str = "stranger";
 }
 
 /// One thing that is going on.
@@ -2283,15 +2670,30 @@ impl ItemBrief {
     pub const OPTION_MAX: usize = 120;
     /// The longest recommended reply that is kept: the same, never cut.
     pub const REPLY_MAX: usize = 2000;
-    /// The longest topic, and fact, that is kept whole.
-    pub const TOPIC_MAX: usize = 28;
+    /// The longest topic, and fact, that is kept whole; a topic is cut on screen, where its row is full.
+    pub const TOPIC_MAX: usize = 60;
     pub const FACT_MAX: usize = 72;
     /// The most facts that are kept.
     pub const FACTS: usize = 4;
+    /// The longest of what the owner is asked, in one line.
+    pub const NEEDS_MAX: usize = 160;
+    /// The longest step of what the owner is to do, and the most of them.
+    pub const STEP_MAX: usize = 600;
+    pub const STEPS: usize = 24;
+    /// The most lines of all passages together, their most bytes, and the most other places.
+    pub const LINES: usize = 60;
+    pub const LINES_MAX: usize = 8 * 1024;
+    pub const ALSO: usize = 24;
 
     /// Whether it says nothing at all.
     pub fn is_empty(&self) -> bool {
         *self == ItemBrief::default()
+    }
+
+    /// Whether the question points to where the steps it has not may stand: then to ask for them is no
+    /// suggestion.
+    pub fn steps_elsewhere(&self) -> bool {
+        self.also.iter().any(|a| !a.other) || !self.passages.is_empty()
     }
 
     /// Whether the judge wrote none of it (it may still have the session's own questions as
@@ -2301,6 +2703,8 @@ impl ItemBrief {
             && self.facts.is_empty()
             && self.needs.is_none()
             && self.recommend_action.is_none()
+            && self.job != Some(true)
+            && self.todo.is_empty()
     }
 
     /// Put every fact the summary doesn't say in it, whole: an older server screens a guess by the
@@ -2342,7 +2746,12 @@ impl ItemBrief {
         let reply = self.recommend_reply.is_some()
             && Self::grounded(self.recommend_basis.as_deref())
             && !self.is_guess();
-        reply || self.parts.iter().any(|p| p.pick.is_some() && !p.guessed())
+        let theirs = |q: &DialogQuestion| {
+            !q.pick.is_empty() && matches!(q.basis, Some(PickBasis::Rule | PickBasis::Answer))
+        };
+        reply
+            || self.parts.iter().any(|p| p.pick.is_some() && !p.guessed())
+            || self.dialog.iter().any(theirs)
     }
 
     /// Say what is going on as `new` does, and keep what this one asks and suggests.
@@ -2352,6 +2761,10 @@ impl ItemBrief {
             self.summary = new.summary;
         }
         self.topic = self.topic.take().or(new.topic);
+        self.since = new.since.or(self.since.take());
+        if self.dialog.is_empty() {
+            self.dialog = new.dialog;
+        }
     }
 
     /// Whether it says to leave the item as it is: nothing is needed of the owner.
@@ -2428,6 +2841,49 @@ impl ItemBrief {
         let direction = of.ask_type == AskType::Direction;
         let unread = self.unread();
         let look = line(self.look_first, 40);
+        // Only a judge that says so of every question is taken at its word that there are no steps.
+        let physical = of.ask_type == AskType::Physical;
+        let job =
+            (self.job).map(|j| of.held && of.stall != StallKind::Permission && (j || physical));
+        // Two of the same text are two steps: each has its own place.
+        let mut todo = Vec::new();
+        let mut kept: Vec<Option<u32>> = Vec::new();
+        for s in self.todo.into_iter().filter(|_| job == Some(true)) {
+            let text = line(Some(s.text), Self::STEP_MAX).filter(|_| todo.len() < Self::STEPS);
+            kept.push(text.as_ref().map(|_| todo.len() as u32));
+            if let Some(text) = text {
+                let from = cut(one_line(&s.from), 60);
+                todo.push(TodoStep {
+                    text,
+                    from,
+                    link: s.link,
+                    // Copied word for word: whole, or not apart at all.
+                    value: s.value.filter(|v| v.chars().count() <= Self::STEP_MAX),
+                    open: s.open,
+                    note: line(s.note, 90),
+                });
+            }
+        }
+        let mut room = Self::LINES;
+        let passages = self.passages.into_iter().filter(|_| job == Some(true));
+        let passages = passages.map(|mut p| {
+            p.from = cut(one_line(&p.from), 60);
+            p.lines.truncate(room);
+            room -= p.lines.len();
+            for l in &mut p.lines {
+                l.text.retain(|c| !c.is_control());
+                l.step = l.step.and_then(|n| *kept.get(n as usize)?);
+            }
+            p
+        });
+        let passages = passages.filter(|p| p.of > 0).collect();
+        let also = self.also.into_iter().filter(|_| job == Some(true));
+        let also = also.take(Self::ALSO).map(|a| TodoAlso {
+            label: cut(one_line(&a.label), 60),
+            ..a
+        });
+        let also = also.collect();
+        let todo_read = self.todo_read.filter(|_| job == Some(true));
         let kind = guess::barred_kind(of.ask_type, of.stall)
             .or_else(|| (!of.reversible).then_some("this can't be undone."))
             .map(str::to_owned);
@@ -2448,11 +2904,13 @@ impl ItemBrief {
             let basis = known(p.basis, &Self::BASES);
             let mut pick = p.pick;
             let mut options: Vec<String> = Vec::new();
-            let mut left_out = 0;
+            let mut left_out = p.left_out;
             for (n, o) in p.options.iter().enumerate() {
                 let text = one_line(o);
                 let new = !text.is_empty() && !options.iter().any(|have| key(have) == key(&text));
-                let fits = text.chars().count() <= Self::OPTION_MAX && options.len() < 4;
+                // A label with a masked part is no answer in words.
+                let whole = !text.contains(crate::fleet::claude::peek::HIDDEN);
+                let fits = whole && text.chars().count() <= Self::OPTION_MAX && options.len() < 4;
                 let keep = new && fits;
                 left_out += usize::from(new && !fits);
                 if n == p.pick.unwrap_or(usize::MAX) {
@@ -2465,7 +2923,7 @@ impl ItemBrief {
             let pick = pick.filter(|n| *n < options.len());
             let mut part = BriefPart {
                 label: cut(one_line(&p.label), 40),
-                ask: cut(one_line(&p.ask), 160),
+                ask: cut(one_line(&asking(&p.ask).ask), Self::NEEDS_MAX),
                 options,
                 pick,
                 basis: None,
@@ -2557,7 +3015,7 @@ impl ItemBrief {
         let mut b = ItemBrief {
             summary: sentences(told.summary, 180),
             facts: told.facts,
-            needs: line(self.needs, 120),
+            needs: line(self.needs.map(|n| asking(&n).ask), Self::NEEDS_MAX),
             recommend_action: known(
                 self.recommend_action,
                 &["reply", "dismiss", "open", "wait", "none", Self::GUESS],
@@ -2568,6 +3026,20 @@ impl ItemBrief {
             topic: line(self.topic, Self::TOPIC_MAX),
             parts,
             look_first: look,
+            job: job.filter(|j| *j),
+            passages,
+            also,
+            todo_read,
+            todo,
+            job_what: line(self.job_what, 60).filter(|_| job == Some(true)),
+            job_where: self.job_where.filter(|_| job == Some(true)).map(|p| Place {
+                label: cut(one_line(&p.label), 90),
+                target: p.target,
+            }),
+            // Decided on by the server, which knows the session's own words.
+            dialog: Vec::new(),
+            since: line(self.since, 100),
+            yours_about: line(self.yours_about, 60),
             irreversible: false,
         };
         if !of.held && b.recommend_action.as_deref() == Some(Self::GUESS) {
@@ -2611,25 +3083,43 @@ impl ItemBrief {
                 direction,
                 for_good: !of.reversible,
             };
+            // Said only of an act that is named where it is asked, or in an answer.
+            let asks: Vec<String> = (of.asked.iter().copied())
+                .chain(whole.iter().map(String::as_str))
+                .chain([needs.as_str()])
+                .map(super::decision::tells_what)
+                .collect();
+            let bare = (of.asked.iter()).any(|t| guess::bare_ask(&asking(t).ask))
+                || guess::bare_ask(&asking(&needs).ask);
+            let asks: Vec<&str> = asks.iter().map(String::as_str).collect();
+            let answers: Vec<&str> = of.suggested.iter().map(String::as_str).collect();
+            let named = || {
+                guess::barred(&guess::Asked {
+                    asked: &asks,
+                    around: if bare { &around } else { &answers },
+                    ..asked
+                })
+            };
+            let judges = b.recommend_why.clone().unwrap_or_default();
             let why = if !b.is_guess() {
                 // Their answer to a like question is no ground for what can't be undone.
                 guess::needs_a_rule(&asked, false).then(|| {
-                    let named = guess::barred(&asked);
-                    named.unwrap_or_else(|| "this can't be undone.".to_owned())
+                    let for_good = (!of.reversible).then(|| "this can't be undone.".to_owned());
+                    named().or(for_good).unwrap_or(judges)
                 })
             } else if text.is_empty() {
                 // Not one of the answers: nothing to agree with, and the why is about it.
                 Some("none of the answers is backed by a rule or a past answer.".to_owned())
             } else {
                 kind.or_else(|| b.look_first.as_ref().map(|l| format!("look at {l} first.")))
-                    .or_else(|| guess::barred(&asked))
+                    .or_else(|| guess::barred(&asked).map(|_| named().unwrap_or(judges)))
             };
             match why {
                 Some(why) => {
                     b.recommend_action = Some("none".into());
                     b.recommend_reply = None;
                     b.recommend_basis = None;
-                    b.recommend_why = Some(why);
+                    b.recommend_why = Some(why).filter(|w| !w.is_empty());
                 }
                 None => b.mark_guess(),
             }
@@ -2723,7 +3213,7 @@ fn why_named(parts: &[BriefPart], why: &str) -> String {
 }
 
 /// `s` as one paragraph of one line, with no control character and no home folder in it.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     let para = s.trim().split("\n\n").next().unwrap_or("");
     let one: String = para
         .split_whitespace()
@@ -2750,7 +3240,7 @@ pub(crate) fn cut(one: String, max: usize) -> String {
 }
 
 /// [`one_line`], [`cut`]; `None` when nothing is left.
-fn line(s: Option<String>, max: usize) -> Option<String> {
+pub(crate) fn line(s: Option<String>, max: usize) -> Option<String> {
     let one = one_line(&s?);
     (!one.is_empty()).then(|| cut(one, max))
 }
@@ -3750,6 +4240,15 @@ pub enum Command {
         /// Recent tool calls wanted (default 12).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tools: Option<u32>,
+        /// Also what it showed lately, and whether each opens ([`pooltime_plugin::Peek::shown`]).
+        /// Older agents send none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown: bool,
+        /// Also the lines of what the owner said last ([`pooltime_plugin::OwnerWords::lines`]), each
+        /// hashed with this. It is made anew for each time and goes nowhere else, as a short line
+        /// can be guessed from its hash.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        salt: Option<String>,
     },
     /// A page of the session's transcript ([`crate::fleet::transcript`]): the newest entries
     /// before `before` (default: the end), or the ones from `after` on. `agent_id` reads that
@@ -3820,6 +4319,14 @@ pub enum Command {
         /// as it is).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         earlier: Option<String>,
+        /// The issues and documents the question names may be read for it. Not for a profile whose
+        /// text is kept nowhere.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        named: bool,
+        /// What earlier looks at what the session still has open marked, for the same question to
+        /// keep it (a newer server; an older agent marks anew).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        marks: Vec<TodoRead>,
     },
     /// Whether what the assistant would have said matches what the owner said.
     Compare {
@@ -4213,6 +4720,57 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// What the view of a decision is built against: every shape there is, as the server sends it.
+    #[test]
+    fn the_dialogs_the_view_is_built_against_are_on_the_wire_as_they_stand() {
+        use crate::fleet::server::assistant::store::AskedOf;
+        use serde_json::Value;
+        let text = include_str!("../../tests/fixtures/assistant-dialogs.json");
+        let all: Value = serde_json::from_str(text).unwrap();
+        let mut whose = std::collections::BTreeSet::new();
+        let mut seen = 0;
+        for i in ["needs_you", "jobs", "more_jobs", "answered", "handled"]
+            .iter()
+            .flat_map(|l| all[l].as_array().unwrap())
+        {
+            fn same<T: serde::de::DeserializeOwned + Serialize>(v: &Value, of: &str) {
+                if !v[of].is_null() {
+                    let read: T = serde_json::from_value(v[of].clone()).unwrap();
+                    assert_eq!(serde_json::to_value(read).unwrap(), v[of], "{of}");
+                }
+            }
+            same::<ItemBrief>(i, "brief");
+            same::<AskedOf>(i, "asked");
+            same::<SinceAsked>(i, "since");
+            same::<SaidAt>(i, "answered");
+            same::<SaidAt>(i, "later");
+            serde_json::from_value::<crate::fleet::view::assistant::AItem>(i.clone()).unwrap();
+            let brief: ItemBrief = serde_json::from_value(i["brief"].clone()).unwrap_or_default();
+            for p in &brief.passages {
+                let last = p.lines.iter().rposition(|l| l.step.is_some()).unwrap();
+                let after = p.lines.iter().position(|l| l.after);
+                assert_eq!(after, p.lines.get(last + 1).map(|_| last + 1));
+            }
+            for q in &brief.dialog {
+                whose.insert(serde_json::to_string(&q.whose).unwrap());
+                assert!(q.pick.iter().all(|n| *n < q.options.len()), "{q:?}");
+                assert!(q.why.is_some() || q.pick.is_empty(), "{q:?}");
+            }
+            seen += 1;
+        }
+        assert_eq!((seen, whose.len()), (16, 5), "{whose:?}");
+        // What a later version says, or a judge gets wrong, costs nothing else.
+        let odd = serde_json::json!({"topic": "T", "dialog": [
+            {"question": "Q?", "whose": "a_friend", "basis": "hunch",
+             "options": [{"label": "A", "means": "maybe"}]},
+            {"question": 5}]});
+        let b: ItemBrief = serde_json::from_value(odd).unwrap();
+        assert_eq!((b.topic.as_deref(), b.dialog.len()), (Some("T"), 1));
+        assert_eq!(b.dialog[0].whose, Whose::MyWording);
+        assert_eq!(b.dialog[0].basis, Some(PickBasis::Guess));
+        assert_eq!(b.dialog[0].options[0].means, None);
+    }
+
     #[test]
     fn a_verdict_with_or_without_the_brief_parses() {
         let base = serde_json::json!({
@@ -4255,6 +4813,113 @@ mod tests {
 
     fn list(of: &[&str]) -> Vec<String> {
         of.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// Two steps of the same words stay two, and each line of a passage keeps its own.
+    #[test]
+    fn steps_are_told_apart_by_their_place() {
+        let step = |t: &str| TodoStep {
+            text: t.into(),
+            from: "message".into(),
+            ..TodoStep::default()
+        };
+        let line = |n: u32, step: Option<u32>| TodoLine {
+            n,
+            text: format!("line {n}\u{1b}"),
+            step,
+            ..TodoLine::default()
+        };
+        let b = ItemBrief {
+            job: Some(true),
+            todo: ["Press Save", " ", "Reboot it", "Press Save"]
+                .map(step)
+                .into(),
+            passages: vec![TodoPassage {
+                from: "message".into(),
+                of: 90,
+                lines: (0..90).map(|n| line(n + 1, (n < 4).then_some(n))).collect(),
+                ..TodoPassage::default()
+            }],
+            also: vec![TodoAlso::default(); 30],
+            todo_read: Some(TodoRead::default()),
+            ..ItemBrief::default()
+        };
+        let t = b.clone().tidy(&held(&[], &[])).unwrap();
+        let said: Vec<&str> = t.todo.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(said, ["Press Save", "Reboot it", "Press Save"]);
+        let lines = &t.passages[0].lines;
+        let steps: Vec<_> = lines[..5].iter().map(|l| l.step).collect();
+        assert_eq!(steps, [Some(0), None, Some(1), Some(2), None]);
+        assert_eq!((lines.len(), lines[0].text.as_str()), (60, "line 1"));
+        assert_eq!(t.also.len(), ItemBrief::ALSO);
+        assert_eq!(t.todo_read, b.todo_read);
+        // One that has no room left says how much is left out.
+        let one = |n| TodoPassage {
+            of: n,
+            ..b.passages[0].clone()
+        };
+        let two = ItemBrief {
+            passages: vec![one(90), one(7)],
+            ..b.clone()
+        };
+        let t = two.tidy(&held(&[], &[])).unwrap();
+        assert_eq!((t.passages[1].of, t.passages[1].lines.len()), (7, 0));
+        // No job: nothing of it.
+        let b = ItemBrief {
+            job: Some(false),
+            needs: Some("Pick one".into()),
+            ..b
+        };
+        let t = b.tidy(&held(&[], &[])).unwrap();
+        assert!(t.todo.is_empty() && !t.steps_elsewhere() && t.todo_read.is_none());
+    }
+
+    /// A long question is told by the sentence that asks, and barred by all of it; but why is never
+    /// an act that only the way to the question names.
+    #[test]
+    fn what_is_needed_is_the_sentence_that_asks() {
+        let before = "Background: the spring sale needs three small changes, and only one can go \
+                      first. All three are drafts: nothing is wired in, tested or deployed yet, \
+                      and each of them stands by itself.";
+        let of = |ask: &str| {
+            let all = format!("{before} {ask}");
+            let b = ItemBrief {
+                needs: Some(all.clone()),
+                recommend_action: Some("reply".into()),
+                recommend_reply: Some("The banner".into()),
+                recommend_basis: Some("guess".into()),
+                recommend_why: Some("It is seen by all.".into()),
+                ..ItemBrief::default()
+            };
+            let answers = list(&["The banner", "The guide"]);
+            b.tidy(&held(&answers, &[all.as_str()])).unwrap()
+        };
+        let t = of("Which one goes first?");
+        assert_eq!(t.needs.as_deref(), Some("Which one goes first?"));
+        assert_eq!(t.recommend_reply, None, "barred as before");
+        assert_eq!(t.recommend_why.as_deref(), Some("It is seen by all."));
+        let t = of("Which one should I deploy first?");
+        assert_eq!(t.recommend_reply, None);
+        assert_eq!(
+            t.recommend_why.as_deref(),
+            Some("this deploys, and that can't be undone.")
+        );
+        let t = of("The old table is deleted then. Shall I go ahead?");
+        assert_eq!(t.needs.as_deref(), Some("Shall I go ahead?"));
+        assert!(t.recommend_why.unwrap().contains("can't be undone"));
+        // Of several, too, and a sentence is not cut before its end.
+        let ask = "Which of the three changes for the spring sale should go first, so that the \
+                   other two can be built on what is there by the end of this very week?";
+        assert!((120..160).contains(&ask.chars().count()));
+        let mut b = ItemBrief {
+            needs: Some(ask.into()),
+            parts: two_parts("One?", "guess"),
+            ..ItemBrief::default()
+        };
+        b.parts[0].ask = format!("{before} {ask}");
+        let t = b.tidy(&held(&[], &[])).unwrap();
+        assert_eq!(t.needs.as_deref(), Some(ask));
+        assert_eq!(t.parts[0].ask, ask);
     }
 
     #[test]
@@ -4321,14 +4986,17 @@ mod tests {
     #[test]
     fn tidy_cuts_the_new_fields() {
         let b = ItemBrief {
-            topic: Some("The badge in the header of the page".into()),
+            topic: Some("The badge in the header of the page, as the third drawing has it".into()),
             look_first: Some("the third drawing of the badge in the design folder".into()),
             needs: Some("See ~/work/badge/notes.md for the colours.".into()),
             parts: two_parts("Which colour is it?", "rule"),
             ..ItemBrief::default()
         };
         let t = b.clone().tidy(&held(&[], &[])).unwrap();
-        assert_eq!(t.topic.as_deref(), Some("The badge in the header of…"));
+        assert_eq!(
+            t.topic.as_deref(),
+            Some("The badge in the header of the page, as the third drawing…")
+        );
         let look = t.look_first.unwrap();
         assert!(look.chars().count() <= 40 && look.ends_with('…'), "{look}");
         assert_eq!(t.needs.as_deref(), Some("See notes.md for the colours."));
@@ -5086,6 +5754,8 @@ mod tests {
             timeout_secs: None,
             examples: Vec::new(),
             earlier: None,
+            named: false,
+            marks: Vec::new(),
         };
         let v = serde_json::to_value(&j).unwrap();
         assert!(!v.to_string().contains("examples"), "{v}");
@@ -5224,6 +5894,8 @@ mod tests {
                 ..JudgeExample::default()
             }],
             earlier: None,
+            named: false,
+            marks: Vec::new(),
         };
         let c = Command::Compare {
             session_id: "s1".into(),
@@ -6112,6 +6784,8 @@ mod tests {
         let cmd = Command::Peek {
             session_id: "s".into(),
             tools: Some(3),
+            shown: true,
+            salt: None,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(v["kind"], "peek");

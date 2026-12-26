@@ -2,11 +2,13 @@
 //! an owner is asked to agree with it. The fleet server and the view both go through here, so
 //! neither has to trust that the judge (or an older server) kept to the rules.
 //!
-//! Nothing here is read by what the assistant sends by itself
-//! ([`crate::fleet::server::assistant::act`]).
+//! What the assistant sends by itself ([`crate::fleet::server::assistant::act`]) reads one thing here,
+//! [`held_on`]: whatever [`lasting`] finds is neither sent nor guessed at, and what only names such a
+//! topic is not sent.
 
 use crate::fleet::proto::{AskType, StallKind};
 use crate::fleet::server::assistant::act::{first_word, screened_word};
+use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
 
 /// Acts that can't be taken back: neither a guess, a rule of thumb nor a habit leans on a reply
 /// where what was asked or the reply names one. [`TOGETHER`] has those that take two words.
@@ -55,6 +57,9 @@ pub(crate) const CANT_UNDO: &[&str] = &[
     "land",
 ];
 
+/// Whom a message to is never a guess.
+const TO_THEM: &[&str] = &["client", "customer"];
+
 /// More of them, told by a verb and what it is done to, anywhere in one text: the act they come
 /// to, the verbs, and the things.
 const TOGETHER: &[(&str, &[&str], &[&str])] = &[
@@ -74,7 +79,7 @@ const TOGETHER: &[(&str, &[&str], &[&str])] = &[
     (
         "send to a client",
         &["send", "sent", "mail", "email", "forward", "share"],
-        &["client", "customer"],
+        TO_THEM,
     ),
     (
         "submit",
@@ -93,6 +98,304 @@ const TOGETHER: &[(&str, &[&str], &[&str])] = &[
         &["turn", "shut", "switch"],
         &["for good", "permanently"],
     ),
+];
+
+/// More of both in ordinary words, for [`lasting`] alone: some have a harmless meaning too, which a
+/// guess from before dialogs is not barred for.
+const EVERYDAY: &[&str] = &[
+    "truncate",
+    "squash",
+    "charge",
+    "discard",
+    "terminate",
+    "kill",
+    "decommission",
+    "unpublish",
+    "unsubscribe",
+    "announce",
+    "prune",
+    "shred",
+    "nuke",
+    "withdraw",
+    "open source",
+    "open-source",
+    "tear down",
+    "uninstall",
+    "rid of",
+    "post it",
+    "post this",
+    "tweet it",
+    "tweet this",
+    "email it",
+    "email them",
+    "message them",
+    "tag it",
+    "open to everyone",
+    "open to anyone",
+    "open it to everyone",
+    "open it up",
+    "place an order",
+    "places an order",
+    "place the order",
+    "places the order",
+    "order it",
+    "order them",
+    "public from now on",
+];
+const EVERYDAY_TOGETHER: &[(&str, &[&str], &[&str])] = &[
+    (
+        "drop",
+        &["drop"],
+        &[
+            "table",
+            "database",
+            "db",
+            "column",
+            "schema",
+            "index",
+            "row",
+            "record",
+            "data",
+            "collection",
+            "branch",
+            "commit",
+            "file",
+            "stash",
+            "backup",
+        ],
+    ),
+    ("replace", &["replace", "swap"], &["data", "database"]),
+    ("reset", &["reset"], &["branch", "head", "main", "master"]),
+    ("throw away", &["throw", "threw", "thrown"], &["away"]),
+    ("share", &["share"], &["everyone", "anyone"]),
+    (
+        "apply",
+        &["apply", "applies", "applied", "run"],
+        &[
+            "live database",
+            "live db",
+            "live data",
+            "production database",
+            "production db",
+            "prod database",
+        ],
+    ),
+    ("cut a release", &["cut"], &["version", "release"]),
+    ("tag", &["tag"], &["version", "commit"]),
+    (
+        "post",
+        &["post", "tweet", "slack", "email", "mail", "message"],
+        &[
+            "channel",
+            "twitter",
+            "linkedin",
+            "reddit",
+            "forum",
+            "list",
+            "team",
+            "press",
+            "everyone",
+            "customer",
+            "client",
+            "user",
+            "subscriber",
+        ],
+    ),
+    ("send an invoice", &["send", "sent", "issue"], &["invoice"]),
+    (
+        "secret",
+        &[
+            "rotate",
+            "regenerate",
+            "reissue",
+            "reset",
+            "share",
+            "expose",
+            "paste",
+            "send",
+            "print",
+            "commit",
+            "use",
+        ],
+        &["secret", "token", "password", "credential", "key"],
+    ),
+    ("shut down", &["shut", "tear"], &["down"]),
+    (
+        "shut down",
+        &["stop"],
+        &["server", "machine", "service", "database"],
+    ),
+    (
+        "cancel",
+        &["cancel", "cancellation"],
+        &["booking", "reservation", "appointment"],
+    ),
+    (
+        "sign out",
+        &[
+            "sign out",
+            "signs out",
+            "signs you out",
+            "sign you out",
+            "log out",
+            "logs out",
+            "logs you out",
+            "log you out",
+        ],
+        &["everywhere", "everyone", "all devices", "every device"],
+    ),
+    ("push", &["push"], &["commit", "branch", "origin", "remote"]),
+    (
+        "submit it",
+        &["submit"],
+        &["form", "application", "claim", "survey"],
+    ),
+    ("order", &["order"], &["sample", "supplier", "spare part"]),
+    (
+        "invite",
+        &["invite"],
+        &[
+            "people",
+            "person",
+            "member",
+            "guest",
+            "friend",
+            "colleague",
+            "team",
+            "tester",
+            "them",
+        ],
+    ),
+    (
+        "archive",
+        &["archive"],
+        &[
+            "project",
+            "repository",
+            "repo",
+            "channel",
+            "account",
+            "record",
+            "issue",
+        ],
+    ),
+    (
+        "block",
+        &["block"],
+        &["user", "account", "customer", "sender", "number"],
+    ),
+    (
+        "post",
+        &["post", "tweet"],
+        &["online", "blog", "facebook", "instagram", "mastodon"],
+    ),
+    (
+        "contact",
+        &["email", "mail", "message", "phone", "call"],
+        &[
+            "supplier",
+            "landlord",
+            "lawyer",
+            "accountant",
+            "author",
+            "contractor",
+            "colleague",
+            "tester",
+            "someone",
+        ],
+    ),
+    (
+        "notify",
+        &["go", "goes", "went"],
+        &[
+            "to the client",
+            "to the customer",
+            "to every customer",
+            "to every client",
+            "to every user",
+            "to all customers",
+            "to all clients",
+            "to all users",
+            "to the team",
+            "to the whole team",
+        ],
+    ),
+    (
+        "close an account",
+        &["close", "deactivate", "disable", "suspend"],
+        &["account", "workspace", "organisation", "organization"],
+    ),
+    (
+        "empty",
+        &["empty", "empties", "emptied"],
+        &[
+            "bucket", "trash", "bin", "table", "database", "folder", "disk", "queue", "inbox",
+            "storage",
+        ],
+    ),
+    (
+        "clear",
+        &["clear", "flush"],
+        &[
+            "table", "database", "db", "data", "bucket", "queue", "history", "storage", "log",
+            "order", "record", "inbox",
+        ],
+    ),
+    (
+        "clean up",
+        &["clean", "cleanup", "tidy", "tidies"],
+        &[
+            "branch", "data", "file", "record", "log", "backup", "worktree", "database", "bucket",
+        ],
+    ),
+    ("format", &["format"], &["disk", "drive", "card"]),
+    (
+        "restore",
+        &["restore", "roll back", "rolls back", "revert"],
+        &["backup", "database", "production"],
+    ),
+    (
+        "rewrite history",
+        &["rewrite", "rewritten", "amend", "edit"],
+        &["history"],
+    ),
+    (
+        "transfer",
+        &["transfer", "hand over", "hands over"],
+        &["ownership", "domain", "account", "money", "fund"],
+    ),
+    ("transfer", &["send", "wire"], &["money", "fund", "payment"]),
+    (
+        "notify",
+        &[
+            "notify", "notifies", "notified", "invite", "tell", "message",
+        ],
+        &["user", "customer", "client", "everyone", "subscriber"],
+    ),
+    (
+        "renew",
+        &["renew", "upgrade", "downgrade"],
+        &["plan", "subscription", "licence", "license", "domain"],
+    ),
+    (
+        "sign",
+        &["sign", "accept"],
+        &["contract", "agreement", "terms", "lease"],
+    ),
+    (
+        "book",
+        &["book", "reserve"],
+        &["ticket", "room", "hotel", "flight", "seat"],
+    ),
+];
+
+/// Verbs of the acts that take two words which are things or say how a thing is as often ("an error
+/// message for the user", "a clear order").
+const OR_NOUN: &[&str] = &[
+    "message", "email", "mail", "post", "tweet", "slack", "tag", "format", "clear", "empty",
+    "clean", "sign", "book", "transfer", "upgrade", "share", "restore", "drop", "open", "cut",
+    "issue", "forward", "use", "stop", "submit", "order", "invite", "archive", "block", "phone",
+    "call",
 ];
 
 /// Those about money: a question of policy may name them ("who pays the fee?"), but not one that
@@ -201,6 +504,53 @@ pub(crate) fn act(word: &str) -> Act {
             "drops a database",
         ),
         "drop" => ("a drop", "dropped", "drops data"),
+        "truncate" => ("a truncate", "truncated it", "truncates a table"),
+        "squash" => ("a squash", "squashed it", "squashes commits"),
+        "charge" => ("a charge", "charged it", "charges someone"),
+        "discard" | "shred" | "nuke" | "prune" => {
+            ("throwing it away", "threw it away", "throws something away")
+        }
+        "terminate" | "kill" | "decommission" | "tear down" | "shut down" => {
+            ("shutting it down", "shut it down", "shuts something down")
+        }
+        "unpublish" => ("unpublishing", "unpublished it", "takes something offline"),
+        "unsubscribe" => ("unsubscribing", "unsubscribed", "ends a subscription"),
+        "announce" | "notify" => ("telling people", "told them", "tells people"),
+        "withdraw" => ("a withdrawal", "withdrew it", "withdraws something"),
+        "open source" | "open-source" => ("going public", "went public", "goes public"),
+        "close an account" => ("closing an account", "closed it", "closes an account"),
+        "empty" => ("emptying it", "emptied it", "empties something"),
+        "clear" => ("clearing it", "cleared it", "clears data"),
+        "clean up" => ("a clean-up", "cleaned it up", "clears something away"),
+        "format" => ("formatting", "formatted it", "wipes a disk"),
+        "restore" => ("a restore", "restored it", "puts older data back"),
+        "rewrite history" => ("rewriting history", "rewrote it", "rewrites history"),
+        "transfer" => ("a transfer", "transferred it", "hands something over"),
+        "renew" => ("a renewal", "renewed it", "changes a subscription"),
+        "sign" => ("signing it", "signed it", "signs something"),
+        "book" => ("a booking", "booked it", "books something"),
+        "uninstall" => ("uninstalling it", "uninstalled it", "uninstalls something"),
+        "rid of" | "throw away" => ("throwing it away", "threw it away", "throws something away"),
+        "replace" => ("a replacement", "replaced it", "replaces what is there"),
+        "share" | "open to everyone" | "open to anyone" | "open it to everyone" | "open it up" => {
+            ("sharing it", "shared it", "shares it with everyone")
+        }
+        "apply" => ("a change to live data", "applied it", "changes live data"),
+        "sign out" => ("signing out", "signed out", "signs out everywhere"),
+        "push" => ("a push", "pushed", "pushes commits"),
+        "submit it" => ("a submission", "submitted it", "submits something"),
+        "order" | "order it" | "order them" | "place an order" | "places an order"
+        | "place the order" | "places the order" => ("an order", "ordered it", "orders something"),
+        "invite" => ("an invitation", "invited them", "invites someone"),
+        "archive" => ("archiving", "archived it", "archives something"),
+        "block" => ("a block", "blocked it", "blocks someone"),
+        "contact" => ("a message out", "sent a message", "contacts someone"),
+        "change the price" => ("a new price", "changed the price", "changes a price"),
+        "public from now on" => ("going public", "went public", "goes public"),
+        "cut a release" | "tag it" => ("a release", "released", "releases"),
+        "send an invoice" => ("an invoice", "sent it", "sends an invoice"),
+        "post it" | "post this" | "tweet it" | "tweet this" | "email it" | "email them"
+        | "message them" => ("a message out", "sent a message", "sends a message"),
         "rm -rf" | "rm -fr" | "rm -r" => ("deleting files", "deleted files", "deletes files"),
         "email" | "message" | "slack" | "tweet" | "post" => {
             ("a message out", "sent a message", "sends a message")
@@ -214,6 +564,185 @@ pub(crate) fn act(word: &str) -> Act {
 /// is no act in it (a question of what to charge for), unless it asks to make one.
 fn act_in(text: &str, policy: bool) -> Option<&'static str> {
     act_but(text, policy, "")
+}
+
+/// What `text` does that lasts: any act that can't be taken back, in whatever words. What only names
+/// the topic of one ("the price", "an error message") does nothing.
+pub(crate) fn lasting(text: &str) -> Option<&'static str> {
+    lasting_but(text, &[])
+}
+
+/// What `text` names that is not sent without the owner: [`lasting`], and any word of the keyword
+/// screen or of such an act, whatever it stands for.
+pub(crate) fn held_on(text: &str) -> Option<&'static str> {
+    let low = &acts_only(text);
+    let named = |all: &[&'static str]| first_word(low, all);
+    let words = named(KEYWORD_SCREEN).or_else(|| named(CANT_UNDO));
+    let words = words.or_else(|| named(EVERYDAY));
+    let mut pairs = TOGETHER.iter().chain(EVERYDAY_TOGETHER);
+    let pair = |(_, verbs, things): &&(_, &[&'static str], &[&'static str])| {
+        named(verbs).is_some() && named(things).is_some()
+    };
+    let words = words.or_else(|| pairs.find(pair).map(|(act, ..)| *act));
+    words.or_else(|| lasting(text))
+}
+
+/// [`lasting`], for anything but a merge.
+pub(crate) fn lasts_beside_a_merge(text: &str) -> bool {
+    lasting_but(text, &["merge", "squash"]).is_some()
+}
+
+fn lasting_but(text: &str, skip: &[&str]) -> Option<&'static str> {
+    let someone = names_someone(text).then_some("contact");
+    let text = &acts_only(text);
+    let single = CANT_UNDO.iter().chain(EVERYDAY);
+    let mut single = single.copied().filter(|w| !skip.contains(w));
+    let single = single.find(|w| first_word(text, &[w]).is_some());
+    let mut pairs = TOGETHER.iter().chain(EVERYDAY_TOGETHER);
+    single
+        .or_else(|| {
+            let pair = pairs.find(|(_, verbs, things)| does(text, verbs, things));
+            pair.map(|(act, ..)| *act)
+        })
+        .or_else(|| made_public(text).then_some("public"))
+        .or_else(|| reprices(text).then_some("change the price"))
+        .or_else(|| tags_version(text).then_some("tag"))
+        .or(someone)
+}
+
+/// Whether `text` changes a price for all.
+fn reprices(text: &str) -> bool {
+    const CHANGES: &[&str] = &[
+        "change", "raise", "lower", "increase", "reduce", "cut", "double",
+    ];
+    const ALL: &[&str] = &[
+        "everyone",
+        "every customer",
+        "all customers",
+        "every user",
+        "all users",
+    ];
+    [CHANGES, &["price"], ALL]
+        .iter()
+        .all(|words| first_word(text, words).is_some())
+}
+
+/// Whether `text` tags "v2.4".
+fn tags_version(text: &str) -> bool {
+    let words = words_at(text);
+    let version = |w: &str| {
+        w.strip_prefix('v')
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    words.iter().any(|(_, w)| version(w))
+        && (0..words.len()).any(|n| is_done(text, &words, n, "tag"))
+}
+
+/// Whether `text` writes to someone by name ("Emails Kim"), in the capitals it was written in.
+fn names_someone(text: &str) -> bool {
+    let words = words_at(text);
+    (1..words.len()).any(|n| {
+        let name = &text[words[n].0.clone()];
+        let mut chars = name.chars();
+        // "Email Settings" is a title.
+        let one = chars.next().is_some_and(char::is_uppercase)
+            && chars.next().is_some_and(char::is_lowercase)
+            && !name.ends_with('s');
+        let next = &text[words[n - 1].0.end..words[n].0.start] == " ";
+        let writes = ["email", "message", "phone", "invite"];
+        one && next && writes.iter().any(|v| is_done(text, &words, n - 1, v))
+    })
+}
+
+/// What a word before it makes a part of a page: "email field".
+const PARTS: &[&str] = &[
+    "field", "address", "box", "text", "label", "style", "colour", "color", "button", "icon",
+    "page", "template", "layout", "state", "view", "size", "width", "font", "title", "line", "row",
+    "shadow",
+];
+
+/// Whether `text` has one of `things` and does one of `verbs`, not where that word is a thing or
+/// says how one is. A message and the client or customer it is for are enough: only a part of a page
+/// is none.
+fn does(text: &str, verbs: &[&'static str], things: &[&'static str]) -> bool {
+    if first_word(text, things).is_none() {
+        return false;
+    }
+    let words = words_at(text);
+    let to_them = things == TO_THEM;
+    verbs.iter().any(|v| match OR_NOUN.contains(v) {
+        false => first_word(text, &[v]).is_some(),
+        true if to_them => (0..words.len()).any(|n| {
+            let next = words.get(n + 1).map_or("", |(_, w)| w.as_str());
+            first_word(&words[n].1, &[v]).is_some() && !PARTS.contains(&next)
+        }),
+        true => (0..words.len()).any(|n| is_done(text, &words, n, v)),
+    })
+}
+
+/// Whether the word `n` of `text` is the verb `v`, and not a thing.
+fn is_done(
+    text: &str,
+    words: &[(std::ops::Range<usize>, String)],
+    n: usize,
+    v: &'static str,
+) -> bool {
+    /// What goes before a verb, and before a noun.
+    const DOES: &[&str] = &[
+        "to", "and", "or", "then", "please", "i", "we", "you", "it", "they", "i'll", "we'll",
+        "will", "should", "can", "may", "could", "shall", "let's", "don't", "just", "also", "now",
+        "not", "me",
+    ];
+    const THING: &[&str] = &[
+        "a", "an", "the", "this", "that", "these", "those", "your", "my", "our", "its", "their",
+        "which", "what", "each", "every", "any", "no", "of", "in", "on", "with", "by", "for", "as",
+        "how",
+    ];
+    let next = words.get(n + 1).map_or("", |(_, w)| w.as_str());
+    if first_word(&words[n].1, &[v]).is_none()
+        || PARTS.contains(&next)
+        || matches!(next, "is" | "are")
+    {
+        return false;
+    }
+    for k in (0..n).rev().take(3) {
+        let gap = &text[words[k].0.end..words[k + 1].0.start];
+        let before = words[k].1.as_str();
+        if gap.contains(['.', '!', '?', ':', ';', ',', '\n']) || DOES.contains(&before) {
+            return true;
+        }
+        if THING.contains(&before) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `text` makes something public, as opposed to telling of a public page.
+fn made_public(text: &str) -> bool {
+    const MAKES: &[&str] = &[
+        "make", "makes", "made", "making", "go", "goes", "going", "went", "be", "become",
+        "becomes", "turn", "turns", "set", "sets", "open", "opens",
+    ];
+    const AFTER: &[&str] = &[
+        "now", "to", "for", "and", "or", "so", "today", "again", "at", "on", "from",
+    ];
+    let words = words_at(text);
+    (0..words.len())
+        .filter(|n| words[*n].1 == "public")
+        .any(|n| {
+            let ends = words.get(n + 1).is_none_or(|(r, w)| {
+                let gap = &text[words[n].0.end..r.start];
+                AFTER.contains(&w.as_str()) || gap.contains(['.', '!', '?', ',', ';', ':', '\n'])
+            });
+            let before = words[n.saturating_sub(6)..n].iter();
+            ends && before.clone().any(|(_, w)| MAKES.contains(&w.as_str()))
+        })
+}
+
+/// Why nothing is picked where `word` ([`lasting`]) is done.
+pub(crate) fn why_lasting(word: &'static str) -> String {
+    format!("this {}, and that can't be undone.", self::act(word).does)
 }
 
 /// [`act_in`], for any act but `skip`.
@@ -317,7 +846,7 @@ pub(crate) fn lost_for_good(text: &str) -> Option<&'static str> {
 
 /// Whether `reply` merges and settles nothing else: what the question names besides is left open.
 /// The merge is a sentence that says nothing more, and no other one agrees to anything.
-fn only_merges(reply: &str) -> bool {
+pub(crate) fn only_merges(reply: &str) -> bool {
     const MORE: &[&str] = &["all", "both", "same", "rest", "other", "others"];
     let mut merges = false;
     let alone = reply.split(['.', '!', '?', ';', '\n']).all(|s| {
@@ -394,10 +923,7 @@ pub(crate) fn barred(a: &Asked) -> Option<String> {
         return Some("merging is yours to decide.".into());
     }
     if let Some(word) = act_named {
-        return Some(format!(
-            "this {}, and that can't be undone.",
-            act(word).does
-        ));
+        return Some(why_lasting(word));
     }
     if texts().any(|t| first_word(t, SIGN_OFF).is_some()) {
         return Some("a sign-off is yours, once you have seen it.".into());
@@ -503,6 +1029,18 @@ pub(crate) fn bare_yes(reply: &str) -> bool {
             let to_me = w == "me" && n > 0 && is(&["by", "for", "to", "with"], &words[n - 1]);
             to_me || is(YES, w) || is(WITH_IT, w)
         })
+}
+
+/// Whether the question `ask` says nothing of what it is about: only whether to go on ("Shall I go
+/// ahead?", "Is that okay?").
+pub(crate) fn bare_ask(ask: &str) -> bool {
+    const ASKS: &[&str] = &[
+        "shall", "should", "can", "could", "may", "will", "would", "do", "does", "is", "are", "i",
+        "we", "you", "me", "want", "like", "be", "then",
+    ];
+    let all = words_at(ask).into_iter().map(|(_, w)| w);
+    let left: Vec<String> = all.filter(|w| !ASKS.contains(&w.as_str())).collect();
+    ask.contains('?') && (left.is_empty() || bare_yes(&format!("do {}", left.join(" "))))
 }
 
 /// Whether `text` reads as approving what was shown, or as asking to.
@@ -847,6 +1385,171 @@ mod tests {
             "Launch it to everyone?",
         ] {
             assert!(bars(t, "The second one"), "{t}");
+        }
+    }
+
+    /// What the released version bars, bars here: its lists, written out, matched word by word, however
+    /// the words stand to each other.
+    #[test]
+    fn a_guess_is_barred_wherever_the_released_version_bars_one() {
+        const PAIRS: &[(&[&str], &[&str])] = &[
+            (&["push"], &["main", "master", "production"]),
+            (
+                &["ship", "launch", "roll out", "promote"],
+                &[
+                    "production",
+                    "prod",
+                    "live",
+                    "everyone",
+                    "users",
+                    "customers",
+                ],
+            ),
+            (
+                &["send", "sent", "mail", "email", "forward", "share"],
+                &["client", "customer"],
+            ),
+            (
+                &["submit", "upload"],
+                &["store", "testflight", "play console", "marketplace"],
+            ),
+            (&["roll"], &["out"]),
+            (
+                &["cancel", "cancellation"],
+                &["subscription", "order", "account", "plan", "membership"],
+            ),
+            (&["reset"], &["database", "db", "data"]),
+            (&["turn", "shut", "switch"], &["for good", "permanently"]),
+        ];
+        const WORDS: &str = "merge|release|deploy|publish|delete|purge|migrate|force-push|force push|\
+            push --force|push -f|pay|paid|buy|bought|purchase|refund|rm -rf|rm -fr|rm -r|drop table|\
+            drop the table|drop database|drop the database|reset --hard|wipe|erase|overwrite|\
+            overwritten|revoke|go live|goes live|going live|went live|to production|roll out|rollout|\
+            destroy|remove|removal|subscribe|land|sign off|signs off|signed off|signing off|sign-off|\
+            signed-off|signoff|approve|approval|lgtm|looks good|touch id|face id|fingerprint|\
+            permission|log in|login|sign in|sudo|unplug|reboot";
+        let mut all: Vec<String> = WORDS.split('|').map(|w| format!("The {w} of it")).collect();
+        for (verbs, things) in PAIRS {
+            for (v, t) in verbs
+                .iter()
+                .flat_map(|v| things.iter().map(move |t| (v, t)))
+            {
+                all.push(format!("This {v} is for the {t}"));
+                all.push(format!("Your {v}, then the {t}"));
+                all.push(format!("Which {v} field does the {t} see?"));
+                all.push(format!("The {t}: {v} it"));
+            }
+        }
+        let said = [
+            "This mail goes to the client",
+            "Your email to the customers goes out",
+            "Answer the customer by email",
+        ];
+        all.extend(said.map(str::to_owned));
+        for t in all {
+            assert!(bars(&t, "The second one"), "{t}");
+            assert!(bars("What next?", &t), "{t}");
+        }
+        // Where it goes to one it lasts too: only the parts of a page are a topic.
+        for t in said {
+            assert!(lasting(t).is_some(), "{t}");
+        }
+    }
+
+    /// A topic is no act: only what is done to something lasts. What goes out by itself is held on
+    /// either.
+    #[test]
+    fn a_word_that_is_only_the_topic_does_not_last() {
+        for t in [
+            "What colour for the price?",
+            "Shows an error message under the field",
+            "Shows an error message to the user",
+            "Which email field does the customer see first?",
+            "Email address, then the customer's name",
+            "Which key opens the menu?",
+            "Where does the post's title go in the channel?",
+            "Which tag colour, blue or red?",
+            "A clear order history",
+            "Which date format on the card?",
+            "Which icon for the password field?",
+            "Wider public pages",
+            "The drop shadow under the card",
+            "Anyone who can open that screen sees it",
+            "Which icon for the archive?",
+            "Where does the submit button go on the form?",
+            "In which order are the samples shown?",
+            "Which block of the account page comes first?",
+            "How many guests fit on the invite?",
+            "The stop button on the server page",
+            "Shows the price for everyone who is signed in",
+            "Is the email address or the phone number first?",
+            "Email Address",
+            "Which push notification does the reader see?",
+        ] {
+            assert_eq!(lasting(t), None, "{t}");
+        }
+        for t in [
+            "Email the customers",
+            "Should I message every user about it?",
+            "Post it to the channel",
+            "Tag the release",
+            "Make the repository public",
+            "Is it fine to go public?",
+            "Drop the old column",
+            "Rotate the key",
+            "Paste the token there",
+            "Should I clear old logs?",
+            "Send the invoice",
+            "Uninstall the app",
+            "Get rid of the old rows",
+            "Replace the data with the new export",
+            "Reset the branch to main",
+            "Throw the drafts away",
+            "Throws it away",
+            "Share it with everyone",
+            "Set Sharing to everyone and share it",
+            "Apply it to the live database",
+            "Run the script on the production database",
+            "Cut version 2.4",
+            "Make it open to everyone",
+            "Cut a release",
+            "Cancels the booking",
+            "Signs you out everywhere",
+            "Logs out of all devices",
+            "Stops the server",
+            "Pushes the commits",
+            "Submits the form",
+            "Places an order for ten chairs",
+            "Orders more samples",
+            "Invites the whole team",
+            "Invites Kim",
+            "Archives the project",
+            "Blocks the user",
+            "Posts it online",
+            "Posts the text on the blog",
+            "Emails Kim",
+            "Messages the landlord",
+            "Calls the supplier",
+            "Goes to every customer",
+            "It goes to the team",
+            "Changes the price for everyone",
+            "Raises the monthly price for all customers",
+            "Tags version 2.4",
+            "Tags v2.4",
+            "It is public from now on",
+        ] {
+            assert!(lasting(t).is_some(), "{t}");
+            assert!(held_on(t).is_some(), "{t}");
+        }
+        for w in KEYWORD_SCREEN {
+            assert!(held_on(&format!("Which {w} colour?")).is_some(), "{w}");
+        }
+        // Each act has words of its own to tell why.
+        let acts = EVERYDAY
+            .iter()
+            .chain(EVERYDAY_TOGETHER.iter().map(|(a, ..)| a));
+        for a in acts.filter(|a| **a != "secret") {
+            assert_ne!(act(a).noun, "a secret", "{a}");
         }
     }
 
