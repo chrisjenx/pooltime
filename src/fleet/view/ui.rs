@@ -262,7 +262,8 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     };
     let (text, text_style) = if st.armed {
         (ARMED.to_owned(), Style::new().fg(ROSE))
-    } else if let Some(note) = super::model::offline_note(s, &app.snap, now_ms) {
+    } else if let Some(note) = super::model::offline_note(s, &app.snap, app.local_machine(), now_ms)
+    {
         (note, Style::new().fg(AMBER))
     } else if let Some(m) = &s.info.moving {
         let (text, tone) = super::model::move_note(m);
@@ -557,7 +558,9 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
     let armed = app.armed(now);
     let focus = list_has_focus(app);
     for m in app.snap.machines.iter().filter(|m| !m.online) {
-        view.push(Line::styled(format!("  {} offline", m.name), grey()), None);
+        let (text, look) = super::model::offline_banner(&m.name, app.local_machine());
+        let style = if look { Style::new().fg(AMBER) } else { grey() };
+        view.push(Line::styled(format!("  {text}"), style), None);
     }
     let mut first = view.lines.is_empty();
     for e in &entries {

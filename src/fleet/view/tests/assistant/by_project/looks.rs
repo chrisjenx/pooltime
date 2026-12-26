@@ -711,6 +711,15 @@ fn what_is_right_beside_a_step_is_on_the_row() {
             assert!(!got.join("\n").contains("as written"), "{got:?}");
         }
     }
+    // A picture between them has no words.
+    let text = format!("Don't do this yet.\n\n![a shot](https://e.example/a.png)\n\n{share}\n\n![b](https://e.example/b.png)\n\nOr rather, don't.");
+    let got = rows(&with(&text, &[share], &[]), 120, 40);
+    let want = [
+        "Don't do this yet.",
+        "- Set Sharing to Everyone.  its message",
+        "Or rather, don't.",
+    ];
+    assert_eq!(got[..3], want, "{got:?}");
     // Of six steps four are on the row, each with what is beside it, once.
     let steps: Vec<String> = (1..=6).map(|n| format!("Set box {n} to on.")).collect();
     let quotes: Vec<&str> = steps.iter().map(String::as_str).collect();

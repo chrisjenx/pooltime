@@ -251,7 +251,10 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
   secret to the new keys. The tap job checks the published signatures before it updates the
   formula. `FIRST_SIGNED_RELEASE` (`src/release.rs`) names the first signed release (1.28.0):
   pooltime refuses fleet pins and installs below it, since those releases carry no signatures.
-- `packaging/homebrew/pooltime.rb` is only the template; the tap is the source of truth.
+- `packaging/homebrew/pooltime.rb` is only the template; the tap is the source of truth. The macOS
+  build also makes a Homebrew bottle (`packaging/homebrew/make-bottle.sh`), so `brew upgrade`
+  unpacks it instead of running the formula's install step; `update-formula.sh` names it in the
+  formula.
 - The "Release" workflow can be run manually: without a tag it only builds the three targets as a
   check; with the tag of a release release-please created (`v1.15.0`) it builds, uploads and
   publishes that release, to recover one whose build failed (re-running the failed jobs works too).

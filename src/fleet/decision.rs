@@ -377,7 +377,8 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
         let named = texts.copied().find_map(guess::lasting);
         // What bars a pick is read in all of it; what is said of it, only where it is asked: what
         // leads up to the question may name an act that no answer does.
-        let ask = asking(&q.question).ask;
+        let ask = tells_what(&q.question);
+        let bare = guess::bare_ask(&asking(&q.question).ask);
         let asks = [ask.as_str(), q.header.as_str()];
         let told = asks.iter().chain(&answers);
         let told = told.copied().find_map(guess::lasting);
@@ -429,7 +430,7 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
             };
             let true_of = guess::Asked {
                 asked: &asks,
-                around: &answers,
+                around: if bare { &around } else { &answers },
                 ..a
             };
             let named_why = || guess::barred(&true_of).or_else(|| guess::barred(&b));
@@ -508,13 +509,23 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
     }
 }
 
+/// The part of `question` that says what is asked: the sentence that asks, or all of it where that says
+/// nothing by itself ("... Shall I go ahead?").
+pub(crate) fn tells_what(question: &str) -> String {
+    let ask = asking(question).ask;
+    match guess::bare_ask(&ask) {
+        true => question.to_owned(),
+        false => ask,
+    }
+}
+
 /// Whether an act that can't be undone is named in what leads up to the question `q`, and neither
 /// where it is asked nor in an answer.
 pub(crate) fn named_on_the_way(q: &DialogQuestion) -> bool {
     let lasts = |t: &str| guess::lasting(t).is_some();
     let does = |o: &DialogOption| lasts(&o.label) || o.description.as_deref().is_some_and(lasts);
     lasts(&q.question)
-        && !lasts(&asking(&q.question).ask)
+        && !lasts(&tells_what(&q.question))
         && !lasts(&q.header)
         && !q.options.iter().any(does)
 }
@@ -1015,6 +1026,39 @@ mod tests {
             left(other, FINE).why.as_deref(),
             Some("Another answer here can't be undone.")
         );
+        // One that says nothing by itself is about what is said before it.
+        let gone = "This deletes the old table. It has not been read since March, and everything \
+                    in it is in the new one too, as I checked twice with both of the scripts.";
+        for ask in [
+            "Shall I go ahead?",
+            "Is that okay?",
+            "Do you want me to go on?",
+        ] {
+            let q = q(&format!("{gone} {ask}"), &["Yes", "No"], &[0], "guess");
+            let q = left(q, FINE);
+            assert!(q.pick.is_empty());
+            assert_eq!(
+                q.why.as_deref(),
+                Some("This deletes data, and that can't be undone."),
+                "{ask}"
+            );
+        }
+        // Or what is said around it, where nothing stands before.
+        for (question, why) in [
+            (
+                "Shall I go ahead?",
+                "This deletes data, and that can't be undone.",
+            ),
+            ("Do the new badges look right?", "As before."),
+        ] {
+            let of = About {
+                around: &["This deletes the old table."],
+                ..FINE
+            };
+            let q = left(q(question, &["Yes", "No"], &[0], "guess"), of);
+            assert!(q.pick.is_empty());
+            assert_eq!(q.why.as_deref(), Some(why), "{question}");
+        }
         // The judge says so itself.
         let mut said = long("guess", "Which one goes first?");
         said.lasting = true;

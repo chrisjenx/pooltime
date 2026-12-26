@@ -838,7 +838,9 @@ list, under **Offline** at the bottom, as it last reported them: `mini-1 offline
 reconnects when it is back`. They don't count toward the header's totals. Opening one waits:
 the status line says so until the session opens by itself once its machine lists it again.
 `Esc`, opening or starting another session, or 10 minutes without the machine stop the wait. Replies, stop, remove, pin, rename and moves are refused with the machine's name
-rather than sent. The phone app lists them the same way and marks the session's own screen.
+rather than sent. In the view running on that machine itself, which is plainly on, only
+its agent is away: the top of the list says `this machine's agent is not connected · run pooltime agent
+doctor`, its rows `agent not connected for 12m`, and refusals name the agent. The phone app lists them the same way and marks the session's own screen.
 
 When the machine is back, the sessions it lists again are live under their own ids. Those it
 does not list yet show `mini-1 is back: reconnecting…` for up to 2 minutes while its agent
@@ -2491,7 +2493,9 @@ those missing from a stall it holds for you, the assistant can ask the session f
   any other refusal it still is.
 
 The item stays under Needs you meanwhile. When the session asks again, in words or with nothing but a
-new dialog, its new question takes the item's place. At
+new dialog, its new question takes the item's place. A dialog about something else doesn't: nobody has answered the
+first question then, so both are listed, and an answer to one from a view closes only that one. What the
+session asks in its text beside that dialog is listed too, in the first question's place if it is about that. At
 `safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
 answer, or when the session stops without asking anything more, or on the same words.
 
@@ -2649,7 +2653,7 @@ there before anything was read:
   with `wont: "no address"`, where the judge names it. A label that looks like a file on
   a link to a web page says where that is (`notes.md (example.com)`). A relative path is from the folder the session worked in when it wrote it, its
   worktree for one that has its own; where the file isn't there but is in the checkout of that worktree, it is that one. It is one
-  look, and `gone` where it is in neither. One in the session's home starts with `~/`. A label that is or names an address
+  look, and `gone` where it is in neither, or where the session looked from another folder and nobody checked this one. The same path in another repository is another look. One in the session's home starts with `~/`. A label that is or names an address
   gives way to the name of the host it opens, and a host in another alphabet is shown as it is looked up (`xn--…`). Kept as the other text is, so not for a profile without `store_text`
   once the server has restarted.
 
@@ -2768,7 +2772,8 @@ are the ones it read.
   the judge: "Post it to the channel" or "Drop the old column" lasts, a word that is only the topic ("What colour
   for the price?", "Shows an error message") doesn't. What the assistant would send is held on either. No option of such a question is ever a guess, not even the harmless one; where the judge says it can't be undone and not of which question, all
   of them last. `why` names an act only where the sentence that asks, the header or an option does: where only
-  what leads up to the question names one ("nothing is deployed yet"), there is no pick either, and the judge's reason stays. Your own words count only where code found them in the session, typed by you.
+  what leads up to the question names one ("nothing is deployed yet"), there is no pick either, and the judge's reason stays. A sentence that says nothing by
+  itself ("Shall I go ahead?") is about what stands before it, and `why` is, too. Your own words count only where code found them in the session, typed by you.
 - With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
   before you opened something.
 - On a job, an option `means` `done` or `later`, and `done` is never picked. Where nothing says the steps and
@@ -3568,7 +3573,7 @@ the message counts.
 Only the quoted lines are steps, and never an answer that an open dialog offers. What the lines around them mean is yours to read: `→` has the passage as
 written, from its heading and the line that leads it in to the sentence after it and any short paragraphs right beside it, with the steps marked (`▸`) and
 the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
-decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right before and the one right after each, whatever they say; where such a line had no
+decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right before and the one right after each, whatever they say (a picture or a mark alone says nothing: the next line with words is it); where such a line had no
 room in what was kept, `… 1 line left out here` stands in its place. It says
 `→ all 7 lines as written` whenever the message has more than that, also outside the passage.
 
@@ -4375,7 +4380,7 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
   only moves and restarts. A host that can't update itself this way (Homebrew, a root-owned or
   source-built binary, no pool or fleet server service to restart, or macOS without the
   self-update timer: `pooltime server self-update --timer on` once) is reported with what to do.
-- **Every machine's agent** is asked to update now (for 30 minutes after the command): it doesn't
+- **Every machine's agent** is asked to update now, [one at a time](#one-machine-first): it doesn't
   wait for session turns (sessions keep running; only a command changing sessions still holds it
   for its few seconds), and what didn't work yet is tried again every minute instead of hourly.
   Before it restarts, an agent lets the answers its inference relay carries finish (up to 5
@@ -4388,14 +4393,37 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
   ([below](#ssh-connections-and-restarts)).
 - **Progress:** one line per machine listed when the command started, as it changes; it ends
   when the server and every machine are there. Machines that are offline, have auto-update off or
-  run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
-  who is still behind and why, and exits 1. While a machine installs, its line says which step
-  runs (`running \`brew upgrade\` (up to 30 min)`): a Homebrew install can take that long.
+  run an agent too old to update itself are listed but not waited for. When an update fails, the
+  machines after it stay on their version and the command exits 1. So it does, listing who is
+  still behind, when no machine has got further for 20 minutes. While a machine installs, its line says which step
+  runs (`running \`brew upgrade\` (up to 5 min)`).
 - **The server's self-update failed:** the server keeps running, and naming, its old version, so
   machines that follow it (the default) stay there too. The command says so and waits for them
   only up to that version: fix the server (the line says why it failed) and run it again.
 - **First time:** a server older than this command answers that it can't be updated from here;
   run `pooltime server self-update` on its host once.
+
+### One machine first
+
+Machines go to a new version one at a time, whether or not anyone ran `pooltime fleet update`, so
+a bad release reaches one machine and not all of them. The server decides whose turn it is:
+
+- Remote machines go before local ones (`location`), and of those the one with the fewest running
+  turns. One whose update waits for its turns lets a machine without any go first. Machines that
+  are offline, have auto-update off or can't update themselves are passed over. One that doesn't
+  begin within 15 minutes, or that Homebrew doesn't offer the version to yet, is tried again later, at
+  most an hour apart.
+  Set `pooltime agent set --location local` on a laptop: a remote machine that goes offline when
+  its turn comes counts as failed.
+- The next one goes once the last has been online on the new version for a minute.
+- **The first failure stops it**: an update that fails, isn't done within an hour, or leaves the
+  machine offline for 10 minutes (it stays stopped when the machine comes back). The others stay on the version they run. It goes on with the next
+  release, or when you run `pooltime fleet update` again.
+
+A waiting machine's agent is told the version it already runs, so agents from before this wait too;
+`pooltime agent doctor` there says what it waits for. The state is in `rollout.json` in the server's
+fleet dir. With `--target latest` on a server that can't look up releases itself, each machine
+still finds the newest one on its own, all at once.
 
 ### What the machines follow
 
@@ -4423,8 +4451,14 @@ whenever the server's target changes, and every hour:
 
 - **Behind the target** it installs the target the way pooltime was installed on that machine. It
   never goes back to an older version unless the server pins one.
-  - **Homebrew** (`chrisjenx/tap/pooltime`): `brew update`, then `brew upgrade
-    chrisjenx/tap/pooltime`, non-interactively. With `HOMEBREW_NO_AUTO_UPDATE` set in the agent's
+  - **Homebrew** (`chrisjenx/tap/pooltime`): `brew update`, `brew fetch` (the download, while the
+    old version still works), then `brew upgrade chrisjenx/tap/pooltime`, non-interactively. An
+    upgrade that takes over 5 minutes is stuck: brew and everything it started is ended. When an
+    upgrade fails or was killed and left no working `pooltime` command, the newest version in the
+    Cellar that runs is linked back, within a minute or so. (So to
+    remove pooltime for good, first `pooltime agent service uninstall`, then `brew uninstall --force
+    pooltime`: while the agent runs it puts the command back.) The version before stays in the Cellar for that until the next
+    upgrade. With `HOMEBREW_NO_AUTO_UPDATE` set in the agent's
     environment `brew update` is left out, and the agent reports the version Homebrew still offers.
     Homebrew installs only the tap's newest release: a machine can end up newer than the target,
     and a pin older than the installed version is reported, not installed.
@@ -4466,7 +4500,12 @@ A report answer the agent can't read changes nothing: it keeps the last target.
 
 ### Seeing where it stands
 
-- `pooltime agent doctor` on a machine: auto-update on or off, the machine's version against the
+- `pooltime agent restart` on a machine (also over `pooltime ssh`) restarts its agent, and is
+  the fix when macOS refuses to start it: launchd can hold a service to the exact binary it was
+  loaded with, and then refuses the one an update put there (`EX_CONFIG`, "needs LWCR update").
+  Don't use `launchctl kickstart -k` after an update: it doesn't load the service again.
+- `pooltime agent doctor` on a machine: whether the agent's service runs, or launchd refuses it; a
+  missing `pooltime` command or a stuck Homebrew upgrade; auto-update on or off, the machine's version against the
   fleet's target, why it can't update (needs root, Homebrew can't go back, a source build), and
   the last attempt with its result.
 - `pooltime server tokens` and `pooltime server update-policy` on the server: each machine's

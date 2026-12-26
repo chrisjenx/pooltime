@@ -2952,14 +2952,16 @@ impl ItemBrief {
             let asks: Vec<String> = (of.asked.iter().copied())
                 .chain(whole.iter().map(String::as_str))
                 .chain([needs.as_str()])
-                .map(|t| asking(t).ask)
+                .map(super::decision::tells_what)
                 .collect();
+            let bare = (of.asked.iter()).any(|t| guess::bare_ask(&asking(t).ask))
+                || guess::bare_ask(&asking(&needs).ask);
             let asks: Vec<&str> = asks.iter().map(String::as_str).collect();
             let answers: Vec<&str> = of.suggested.iter().map(String::as_str).collect();
             let named = || {
                 guess::barred(&guess::Asked {
                     asked: &asks,
-                    around: &answers,
+                    around: if bare { &around } else { &answers },
                     ..asked
                 })
             };
@@ -3435,6 +3437,29 @@ pub struct FleetUpdate {
     /// update now, without waiting for session turns, and retry soon. Older agents ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nudge_ms: Option<u64>,
+    /// This machine waits for its turn to go to another version, and why; `version` is then the
+    /// one it runs. Left out by older servers, which send every machine at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<String>,
+}
+
+/// Where the fleet's update is, one machine at a time (`fleet/server/rollout.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RolloutStatus {
+    /// The version machines go to.
+    pub target: String,
+    /// The machine that may update now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// The machine whose failure stopped it, and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Machines passed over, and why: they can't go there, or are tried again later.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub passed: BTreeMap<String, String>,
 }
 
 /// The fleet server's own update, for `pooltime fleet update` (`GET`/`POST /fleet/v1/update`).
@@ -3469,6 +3494,9 @@ pub struct ServerUpdate {
     /// supervised pool). False from older servers, whose restart cuts them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keeps_ssh: bool,
+    /// Whose turn it is. `None` from older servers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RolloutStatus>,
 }
 
 /// One self-update of the server's host, as `self-update.json` keeps it.
@@ -4735,6 +4763,9 @@ mod tests {
             t.recommend_why.as_deref(),
             Some("this deploys, and that can't be undone.")
         );
+        let t = of("The old table is deleted then. Shall I go ahead?");
+        assert_eq!(t.needs.as_deref(), Some("Shall I go ahead?"));
+        assert!(t.recommend_why.unwrap().contains("can't be undone"));
         // Of several, too, and a sentence is not cut before its end.
         let ask = "Which of the three changes for the spring sale should go first, so that the \
                    other two can be built on what is there by the end of this very week?";

@@ -449,7 +449,10 @@ impl Supervisor {
             }
             self.tracked.insert(sid.clone());
             let replied = self.a.owner_replied_at(sid);
-            let stands = |i: &Item| asked_stands(i, s, replied);
+            let stands = |i: &Item| {
+                let replied = self.a.owner_replied_on(sid, &i.fingerprint);
+                asked_stands(i, s, replied)
+            };
             match stall::suspect(s) {
                 Some(kind) => {
                     let key = stall_key(s, kind);
@@ -1534,7 +1537,7 @@ async fn look(
         place: String::new(),
         in_text: false,
         cut_short: false,
-        beside: None,
+        beside: Vec::new(),
         joined: None,
         asked: None,
         own: None,
@@ -1562,9 +1565,19 @@ async fn look(
         stall::with_listed(&job.session, &peek, &prints)
     };
     // The item its session was asked for something about, while the owner hasn't written since.
-    let asked = rec.asked().await.filter(|i| {
-        asked_stands(i, &job.session, replied) && i.asked_at().is_some_and(|at| !wrote_since(at))
-    });
+    let asked = match rec.asked().await {
+        Some(i) => {
+            let replied = a.owner_replied_on(job.sid(), &i.fingerprint);
+            // Another dialog opened since: what was answered there is not this.
+            let mark = apart_mark(&i.fingerprint);
+            let apart = matches!(db(&a, move |st| st.seen(&mark)).await, Ok(true));
+            let answered = peek.answered_at.filter(|_| !apart);
+            let wrote = typed.max(replied).max(answered);
+            let still = i.asked_at().is_some_and(|at| wrote.is_none_or(|t| t <= at));
+            Some(i).filter(|i| still && asked_stands(i, &job.session, replied))
+        }
+        None => None,
+    };
     let state_of = |i: &Item| i.ask.as_ref().map(|k| k.state);
     let waits = |i: &Item| state_of(i) == Some(AskState::Waiting);
     // A dialog it opened since is what it says, also without a word beside it.
@@ -1574,7 +1587,9 @@ async fn look(
         let new = opened.as_ref().is_some_and(|fp| *fp != i.fingerprint);
         peek.said.is_empty() && !new
     };
-    if asked.as_ref().is_some_and(|i| job.scan || silent(i)) {
+    // What it asks beside an open dialog is looked at as if at work, and is something it said.
+    let scan = job.scan && job.behind.is_none();
+    if asked.as_ref().is_some_and(|i| scan || silent(i)) {
         // It has the message and has said nothing since.
         return End::Retry(ASK_LOOK);
     }
@@ -1618,9 +1633,34 @@ async fn look(
     // Where it stood before is over, whatever comes of this look.
     let kept = asked.as_ref().map(|i| i.id);
     let beside = (job.behind.clone()).or_else(|| stall::beside(&job.session, &peek));
-    let here = [Some(fp.clone()), Some(place.clone()), beside.clone()];
-    rec.moved_on_from(here.into_iter().flatten().collect(), kept)
-        .await;
+    let mut beside: Vec<String> = beside.into_iter().collect();
+    if let Some(i) = asked.as_ref().filter(|i| i.fingerprint != fp) {
+        // Nobody answered it: a dialog about something else doesn't take its place, and nor does
+        // another question beside that.
+        let now = match stall::open_dialog(&peek) {
+            Some(q) => q.questions.clone(),
+            None if job.behind.is_some() => {
+                let text = stall::asking_message(Some(&job.session), &peek, stall);
+                let question = text.and_then(|(text, _)| stall::question_of(text));
+                let one = |question| pooltime_plugin::Question {
+                    question,
+                    ..Default::default()
+                };
+                question.map(one).into_iter().collect()
+            }
+            None => Vec::new(),
+        };
+        if !now.is_empty() && !stall::is_about(&a.asks_of(i), &now) {
+            beside.push(i.fingerprint.clone());
+            let mark = apart_mark(&i.fingerprint);
+            if let Err(e) = db(&a, move |st| st.mark_seen(&mark, now_ms())).await {
+                tracing::warn!(error = %e, "assistant: fingerprint store failed");
+            }
+        }
+    }
+    let mut here = vec![fp.clone(), place.clone()];
+    here.extend(beside.iter().cloned());
+    rec.moved_on_from(here, kept).await;
     let now = now_ms();
     // What they typed there, so a conversation is not read at every turn. An answer from a view
     // holds back only what the assistant would send ([`Recorder::just_answered`]).
@@ -1814,6 +1854,11 @@ async fn look(
         Decided::Send(to) => rec.send(*to, started).await,
         Decided::Done(end) => end,
     }
+}
+
+/// The mark of an asked question whose session opened a dialog about something else since.
+fn apart_mark(fp: &str) -> String {
+    format!("apart:{fp}")
 }
 
 /// The mark of all a session had said when its item was filed (`exact`): only for telling that one
@@ -2146,8 +2191,7 @@ pub(crate) fn looks_of(
         peek.shown.iter().filter(of).map(looks::plain)
     };
     let add = |to: &mut Vec<Look>, mut found: Vec<Look>| {
-        looks::as_found(to, &found, cwd);
-        looks::not_gone(&mut found, to, cwd);
+        looks::as_found(to, &mut found, cwd, looks::repo_of(&s.info.project));
         to.extend(found);
     };
     add(&mut own, there("dialog", opened.flatten()).collect());
@@ -2516,8 +2560,9 @@ struct Recorder<'a> {
     in_text: bool,
     /// An answer to it was cut short on its way ([`sending_mark`]): no other is sent.
     cut_short: bool,
-    /// The question in its text that waits beside a dialog about something else.
-    beside: Option<String>,
+    /// The questions that wait beside a dialog about something else: in its text, and one its session
+    /// was asked for something about.
+    beside: Vec<String>,
     /// The question in its text that its dialog asks too.
     joined: Option<String>,
     /// What it asked, as the owner reads it.
@@ -3253,11 +3298,13 @@ impl Recorder<'_> {
             && named.trim().is_empty()
     }
 
-    /// Whether the session's open dialog asks to approve something, by its words or the judge's.
+    /// Whether the session's open dialog asks to approve something, by its words or the judge's. By
+    /// Claude Code's word for it, too: its transcript may not have the dialog, or not be read.
     fn signs_off(&self, v: &JudgeVerdict) -> bool {
         let needs = self.job.session.info.needs.as_deref().unwrap_or_default();
         self.stall != StallKind::Permission
-            && self.peek.is_some_and(|p| stall::open_dialog(p).is_some())
+            && (stall::is_dialog(needs)
+                || self.peek.is_some_and(|p| stall::open_dialog(p).is_some()))
             && (v.stall == StallKind::Permission || stall::speaks_of_approval(needs))
     }
 
@@ -4107,7 +4154,7 @@ impl Recorder<'_> {
             }
             for old in st.open_items_for_session(&item.session_id)? {
                 // But for a question that waits beside a dialog about something else.
-                if about_a_stall(old.kind) && beside.as_ref() != Some(&old.fingerprint) {
+                if about_a_stall(old.kind) && !beside.contains(&old.fingerprint) {
                     if old.fingerprint == item.fingerprint {
                         // What was asked stays as it was, but for a dialog that asks it since.
                         let since = item.asked.as_ref().is_some_and(|a| !a.dialog.is_empty());
@@ -9204,12 +9251,123 @@ mod tests {
         }
     }
 
+    /// A dialog about something else is no answer to the ask and none of the owner's to the question:
+    /// both are listed, also once that dialog is answered.
+    #[tokio::test]
+    async fn a_dialog_about_something_else_leaves_the_asked_question_listed() {
+        for l in [Level::Safe, Level::Autopilot] {
+            let mut t = Asking::new(l);
+            t.run().await;
+            let (first, ask) = t.item();
+            assert_eq!(ask, Some(AskState::Waiting));
+            t.working();
+            t.run().await;
+            const Q: &str = "Who is told about the release?";
+            t.shows(Peek {
+                said: Vec::new(),
+                said_ats: Vec::new(),
+                last_text: None,
+                question: Some(pooltime_plugin::OpenQuestion {
+                    tool_use_id: "t2".into(),
+                    questions: vec![asks(Q, "Told", &["All", "Nobody"])],
+                    ..Default::default()
+                }),
+                ..the_peek(REGION)
+            });
+            t.desk.lock().unwrap().verdict.missing = Vec::new();
+            let needs = format!("answer: {Q} (All \u{b7} Nobody)");
+            t.now(blocked("s1", "default", "o/shop", &needs));
+            for _ in 0..3 {
+                t.run().await;
+            }
+            let dialog = stall::dialog_of("s1", "t2");
+            let mut is: Vec<_> = open(&t.state)
+                .into_iter()
+                .map(|i| (i.id, i.fingerprint))
+                .collect();
+            is.sort();
+            assert_eq!(is.len(), 2, "{l:?}: {is:?}");
+            assert_eq!((is[0].0, &is[1].1), (first.id, &dialog));
+            assert_eq!(t.fake.replies().len(), 1, "{l:?}: asked once");
+            // The owner answers the dialog, from a view.
+            let at = now_ms() + 1;
+            a(&t.state).owner_answered("s1", at, &dialog);
+            t.shows(Peek {
+                said: Vec::new(),
+                said_ats: Vec::new(),
+                last_text: None,
+                answered_at: Some(at),
+                ..the_peek(REGION)
+            });
+            t.working();
+            t.run().await;
+            assert_eq!(t.item().0.id, first.id, "{l:?}: nobody answered that one");
+            t.shows(Peek {
+                answered_at: Some(at),
+                ..the_peek(&["All of them are told."])
+            });
+            t.now(done("s1", "o/shop"));
+            t.run().await;
+            t.run().await;
+            assert_eq!(t.item().0.id, first.id, "{l:?}");
+            // What they write there themselves is about it.
+            a(&t.state).owner_replied("s1", at + 1);
+            t.working();
+            t.run().await;
+            assert!(open(&t.state).is_empty(), "{l:?}");
+        }
+    }
+
+    /// What it asks in its text beside that dialog is listed, too: in the first question's place where
+    /// it is about that.
+    #[tokio::test]
+    async fn a_new_question_beside_a_dialog_is_listed_after_the_ask() {
+        const Q: &str = "Who is told about the release?";
+        for (text, listed) in [
+            (
+                "The old table is still there. Should I delete it for you?",
+                3,
+            ),
+            ("Two are drawn now. Which region should I use then?", 2),
+        ] {
+            let mut t = Asking::new(Level::Safe);
+            t.run().await;
+            let (first, _) = t.item();
+            t.working();
+            t.run().await;
+            let mut peek = the_peek(&[text]);
+            peek.question = Some(pooltime_plugin::OpenQuestion {
+                tool_use_id: "t2".into(),
+                questions: vec![asks(Q, "Told", &["All", "Nobody"])],
+                ..Default::default()
+            });
+            t.shows(peek);
+            t.desk.lock().unwrap().verdict.missing = Vec::new();
+            let needs = format!("answer: {Q} (All \u{b7} Nobody)");
+            t.now(blocked("s1", "default", "o/shop", &needs));
+            for _ in 0..3 {
+                t.run().await;
+            }
+            let is = open(&t.state);
+            let of: Vec<_> = is
+                .iter()
+                .map(|i| (i.id, i.in_text, &i.fingerprint))
+                .collect();
+            assert_eq!(is.len(), listed, "{text}: {of:?}");
+            let dialog = stall::dialog_of("s1", "t2");
+            assert!(is.iter().any(|i| i.fingerprint == dialog), "{of:?}");
+            assert_eq!(is.iter().any(|i| i.id == first.id), listed == 3, "{of:?}");
+            assert!(is.iter().any(|i| i.in_text && i.id != first.id), "{of:?}");
+            assert_eq!(t.fake.replies().len(), 1, "only the ask");
+        }
+    }
+
     /// A dialog to approve something is the owner's to answer, as it was when it was taken for a
     /// permission prompt.
     #[tokio::test]
     async fn a_reply_to_a_dialog_that_asks_for_approval_is_never_sent() {
         const Q: &str = "Do the new badges look right?";
-        let peek = Peek {
+        let shown = Peek {
             question: Some(pooltime_plugin::OpenQuestion {
                 tool_use_id: "t".into(),
                 questions: vec![asks(Q, "Badges", &["Approve", "Reject"])],
@@ -9217,39 +9375,48 @@ mod tests {
             }),
             ..the_peek(&["Here they are."])
         };
+        // Claude Code writes an open dialog to the transcript only with the plugin.
+        let not_there = the_peek(&["Here they are."]);
+        let unread = Peek {
+            transcript: false,
+            ..not_there.clone()
+        };
         let approves = format!("answer: {Q} (Approve \u{b7} Reject)");
+        let approval =
+            "answer: Do I have your approval for the new badge? (Yes \u{b7} No)".to_owned();
         let plain = format!("answer: {Q} (Good \u{b7} Bad)");
         for (needs, says) in [
             (&approves, StallKind::Question),
             (&approves, StallKind::Permission),
+            (&approval, StallKind::Question),
             (&plain, StallKind::Permission),
         ] {
-            for verdict_is in [Verdict::Reply, Verdict::Leave] {
-                let mut t = Asking::new(Level::Autopilot);
-                level(
-                    &t.state,
-                    "default",
-                    "o/shop",
-                    Level::Autopilot,
-                    Care::Relaxed,
-                );
-                t.desk.lock().unwrap().verdict = JudgeVerdict {
-                    stall: says,
-                    grounds: Some(a_rule()),
-                    rule_cited: true,
-                    ..verdict(verdict_is, Confidence::High, Some("Approve"))
-                };
-                t.shows(peek.clone());
-                t.now(blocked("s1", "default", "o/shop", needs));
-                t.run().await;
-                t.run().await;
-                assert!(t.fake.replies().is_empty(), "{needs} {says:?}");
-                let (item, _) = t.item();
-                assert_eq!(
-                    (item.kind, item.stall),
-                    (ItemKind::Held, StallKind::Question)
-                );
-                assert!(!item.reason.contains("permission"), "{}", item.reason);
+            for peek in [&shown, &not_there, &unread] {
+                for l in [Level::Safe, Level::Autopilot] {
+                    for verdict_is in [Verdict::Reply, Verdict::Leave] {
+                        let mut t = Asking::new(l);
+                        level(&t.state, "default", "o/shop", l, Care::Relaxed);
+                        t.desk.lock().unwrap().verdict = JudgeVerdict {
+                            stall: says,
+                            grounds: Some(a_rule()),
+                            rule_cited: true,
+                            ..verdict(verdict_is, Confidence::High, Some("Approve"))
+                        };
+                        t.shows(peek.clone());
+                        t.now(blocked("s1", "default", "o/shop", needs));
+                        t.run().await;
+                        t.run().await;
+                        let case = format!("{needs} {says:?} {l:?} {}", peek.transcript);
+                        assert!(t.fake.replies().is_empty(), "{case}");
+                        let (item, _) = t.item();
+                        assert_eq!(
+                            (item.kind, item.stall),
+                            (ItemKind::Held, StallKind::Question),
+                            "{case}"
+                        );
+                        assert!(!item.reason.contains("permission"), "{}", item.reason);
+                    }
+                }
             }
         }
     }
@@ -10626,6 +10793,23 @@ mod tests {
                 assert_eq!(got, [(found.as_str(), wont)], "{from}");
             }
         }
+        // The same path in another repository is another file: both are there.
+        for other in [
+            format!("https://github.com/o/other/blob/main/{REL}"),
+            format!("/x/other/{REL}"),
+        ] {
+            for wont in [None, Some("gone")] {
+                let mut p = the_peek(&[&format!("[first.svg]({REL}) and [first.svg]({other})")]);
+                (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+                p.shown = vec![shown(&other, "message", wont)];
+                let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
+                let got: Vec<_> = looks.iter().map(|l| l.target.as_str()).collect();
+                assert_eq!(got, [root.as_str(), other.as_str()], "{wont:?}");
+                // Nobody looked for the one here, but a web page says nothing of that.
+                let gone = (!other.contains("://")).then_some("gone");
+                assert_eq!(looks[0].wont.as_deref(), gone);
+            }
+        }
         // Both are given: both are there. And a folder it went into on the way says nothing of a
         // file that isn't there.
         let mut p = the_peek(&[&format!("[one](/w/{REL}) and [two]({tree})")]);
@@ -10641,7 +10825,25 @@ mod tests {
         )];
         let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
         assert_eq!(looks.len(), 1);
-        assert_eq!(looks[0].target, root);
+        // Nobody looked for it here.
+        assert_eq!(
+            (&looks[0].target, looks[0].wont.as_deref()),
+            (&root, Some("gone"))
+        );
+        // One given by its whole path in a worktree, and only in the checkout by now.
+        for cwd in ["/w", "/w/.claude/worktrees/badges"] {
+            let mut s = s.clone();
+            s.info.cwd = cwd.into();
+            let mut p = the_peek(&[&format!("Drawn: [first.svg]({tree}).")]);
+            (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+            p.shown = vec![shown(&root, "message", None)];
+            let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
+            let got: Vec<_> = looks
+                .iter()
+                .map(|l| (&l.target, l.wont.as_deref()))
+                .collect();
+            assert_eq!(got, [(&root, None)], "{cwd}");
+        }
     }
 
     /// All that a dialog says is read for what there is to look at: each question, its options and

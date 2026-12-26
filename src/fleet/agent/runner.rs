@@ -598,6 +598,7 @@ pub async fn run(
         _ = resource_loop(&cfg, &profiles, &tracker, &updates) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
+        _ = super::update::keep_command(state_dir(&cfg)) => {}
         _ = super::update::update_loop(
             cfg.auto_update,
             updates.clone(),

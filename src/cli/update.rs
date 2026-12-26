@@ -591,19 +591,36 @@ impl Sys for RealSys {
     }
 
     async fn brew_upgrade(&self, brew: &Path) -> anyhow::Result<()> {
-        let brew = if brew.exists() {
+        let program = if brew.exists() {
             brew.to_path_buf()
         } else {
             PathBuf::from("brew")
         };
-        let st = tokio::process::Command::new(&brew)
+        if let (Some(prefix), Some(mine)) = (
+            crate::brew::prefix_of(brew),
+            Version::parse(env!("CARGO_PKG_VERSION")),
+        ) {
+            crate::brew::prune(&prefix, &mine);
+        }
+        let st = tokio::process::Command::new(&program)
             .args(["upgrade", FORMULA])
+            .envs(crate::brew::KEEP_OLD.iter().copied())
             .stdin(std::process::Stdio::null())
             .status()
             .await
-            .with_context(|| format!("running {}", brew.display()))?;
+            .with_context(|| format!("running {}", program.display()))?;
         if !st.success() {
-            return Err(anyhow!("`brew upgrade {FORMULA}` failed ({st})"));
+            let bin = brew.with_file_name("pooltime");
+            let back = tokio::task::spawn_blocking(move || crate::brew::relink_now(&bin)).await?;
+            let back = match back {
+                Ok(crate::brew::Relinked::To(v)) => format!("; pooltime {v} was linked back"),
+                Ok(crate::brew::Relinked::Fine) => String::new(),
+                Ok(crate::brew::Relinked::Busy) => {
+                    "; the `pooltime` command is gone while another brew runs".into()
+                }
+                Err(e) => format!("; the `pooltime` command is gone: {e:#}"),
+            };
+            return Err(anyhow!("`brew upgrade {FORMULA}` failed ({st}){back}"));
         }
         Ok(())
     }
