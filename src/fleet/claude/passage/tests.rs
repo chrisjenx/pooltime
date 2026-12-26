@@ -679,6 +679,37 @@ fn a_link_in_angle_brackets_is_a_line_with_words() {
     let text = "1. Open the form.\n2. `<Enter>`\n3. Press Save.";
     let got = quoted(text, &["Open the form", "Press Save"]);
     assert_eq!(drawn(&got)[1], "  2. `<Enter>`");
+    // The line after a list, with one that has no words before it.
+    let text = "- Set Sharing to Everyone.\n- Press Save.\n\n<br>\n\nNot on the live shop. One. Two. Three.";
+    let got = quoted(text, &["Set Sharing to Everyone"]);
+    assert_eq!(
+        drawn(&got),
+        [
+            "* - Set Sharing to Everyone.",
+            "  - Press Save.",
+            "  <br>",
+            "  Not on the live shop."
+        ]
+    );
+    // One at the end of a list is no part of what is under it.
+    let text = "- One\n- <br>\n\nSet Sharing to Everyone.";
+    let got = quoted(text, &["Set Sharing to Everyone"]);
+    assert_eq!(
+        drawn(&got),
+        ["  - One", "  - <br>", "* Set Sharing to Everyone."]
+    );
+    // Between two items it doesn't end their list.
+    let text = "Never do these:\n- Set Sharing to Everyone.\n\n<br>\n\n- Press Save.";
+    let got = quoted(text, &["Press Save"]);
+    assert_eq!(
+        drawn(&got),
+        [
+            ": Never do these:",
+            "  - Set Sharing to Everyone.",
+            "  <br>",
+            "* - Press Save."
+        ]
+    );
     for said in [
         "<https://shop.example/admin>",
         "<mailto:a@shop.example>",

@@ -886,6 +886,15 @@ impl AssistantStore {
              CREATE INDEX IF NOT EXISTS assistant_delivered_line ON assistant_delivered (line);
              CREATE INDEX IF NOT EXISTS assistant_delivered_at
                  ON assistant_delivered (session_id, at);
+             CREATE TABLE IF NOT EXISTS assistant_answers (
+                 session_id TEXT NOT NULL,
+                 item TEXT NOT NULL,
+                 at INTEGER NOT NULL,
+                 lines TEXT NOT NULL,
+                 shown INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS assistant_answers_at
+                 ON assistant_answers (session_id, at);
              CREATE TABLE IF NOT EXISTS assistant_kv (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
@@ -2215,6 +2224,85 @@ impl AssistantStore {
         Ok(())
     }
 
+    /// Session `sid` is sent `text` at `at`, as the answer to its item with the fingerprint `item`.
+    /// Its words are not kept ([`Self::note_delivery`]); none for an answer that is no message.
+    pub fn note_answer(&self, sid: &str, item: &str, text: &str, at: u64) -> anyhow::Result<()> {
+        let lines = grounds::line_keys(text).join(" ");
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM assistant_answers WHERE session_id = ?1 AND item = ?2 AND at = ?3",
+            params![sid, item, at as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO assistant_answers (session_id, item, at, lines) VALUES (?1, ?2, ?3, ?4)",
+            params![sid, item, at as i64, lines],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The answer noted at `at` did not go out.
+    pub fn forget_answer(&self, sid: &str, item: &str, at: u64) -> anyhow::Result<()> {
+        self.conn().execute(
+            "DELETE FROM assistant_answers WHERE session_id = ?1 AND item = ?2 AND at = ?3",
+            params![sid, item, at as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Which items of session `sid` were answered from here, by fingerprint, and when.
+    pub fn answers_sent(&self, sid: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        let conn = self.conn();
+        let mut all =
+            conn.prepare("SELECT item, at FROM assistant_answers WHERE session_id = ?1")?;
+        let all = all.query_map([sid], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(all.collect::<Result<_, _>>()?)
+    }
+
+    /// The item whose answer from here is the message of these `lines`, hashed with `salt`, that
+    /// shows in session `sid` at `at`. An answer is one message, the first that shows with its words
+    /// from `slack` before it was sent (by another clock): the same words later are the owner's own.
+    pub fn answer_shown(
+        &self,
+        sid: &str,
+        at: u64,
+        (lines, salt): (&[String], &str),
+        slack: u64,
+    ) -> anyhow::Result<Option<String>> {
+        let conn = self.conn();
+        let mut all = conn.prepare(
+            "SELECT rowid, item, lines, shown FROM assistant_answers \
+             WHERE session_id = ?1 AND at <= ?2 AND lines != '' ORDER BY at DESC, rowid DESC",
+        )?;
+        let all = all.query_map(params![sid, at.saturating_add(slack) as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        let all = all.collect::<Result<Vec<_>, _>>()?;
+        if let Some((_, item, ..)) = all.iter().find(|a| a.3 == Some(at as i64)) {
+            return Ok(Some(item.clone()));
+        }
+        let is = |sent: &str| {
+            let sent: Vec<String> = sent.split(' ').map(str::to_owned).collect();
+            // With pictures it says more than was typed.
+            let sent = grounds::salted(&sent, salt);
+            sent.iter().all(|l| lines.contains(l))
+        };
+        let Some((row, item, ..)) = all.iter().find(|a| a.3.is_none() && is(&a.2)) else {
+            return Ok(None);
+        };
+        conn.execute(
+            "UPDATE assistant_answers SET shown = ?2 WHERE rowid = ?1",
+            params![row, at as i64],
+        )?;
+        Ok(Some(item.clone()))
+    }
+
     /// Deliveries are recorded without a gap from `at` on, unless they were already.
     pub fn deliveries_from(&self, at: u64) -> anyhow::Result<()> {
         if self.note(DELIVERIES)?.is_none() {
@@ -2411,6 +2499,7 @@ impl AssistantStore {
         conn.execute("DELETE FROM assistant_seen WHERE at < ?1", [before])?;
         // A message older than the deliveries kept is no longer known to be typed.
         conn.execute("DELETE FROM assistant_delivered WHERE at < ?1", [before])?;
+        conn.execute("DELETE FROM assistant_answers WHERE at < ?1", [before])?;
         conn.execute(
             "UPDATE assistant_kv SET value = ?2 WHERE key = ?1 AND CAST(value AS INTEGER) < ?3",
             params![format!("note/{DELIVERIES}"), before_ms.to_string(), before],
@@ -2825,6 +2914,31 @@ pub(crate) mod tests {
             s.resolve(id, Resolution::Dismissed, 90).unwrap();
             assert!(!s.set_brief(id, &ItemBrief::default(), new, held).unwrap());
         }
+    }
+
+    /// Known by its words, whenever it shows: once, and not from long before it was sent.
+    #[test]
+    fn a_message_from_here_is_the_answer_to_its_item_once() {
+        let (s, _d) = store();
+        let shown = |at: u64, text: &str| {
+            let lines = grounds::salted(&grounds::line_keys(text), "x");
+            s.answer_shown("s1", at, (&lines, "x"), 10).unwrap()
+        };
+        s.note_answer("s1", "a", "Yes.", 100).unwrap();
+        s.note_answer("s1", "b", "", 200).unwrap();
+        assert_eq!(shown(80, "yes"), None);
+        assert_eq!(shown(150, "no"), None);
+        for _ in 0..2 {
+            assert_eq!(shown(9000, "yes\n[Image #1]").as_deref(), Some("a"));
+        }
+        assert_eq!(shown(9001, "yes"), None, "typed there");
+        s.note_answer("s1", "c", "Yes.", 9100).unwrap();
+        s.forget_answer("s1", "c", 9100).unwrap();
+        assert_eq!(shown(9200, "yes"), None, "never went");
+        let sent = [("a".to_string(), 100), ("b".to_string(), 200)];
+        assert_eq!(s.answers_sent("s1").unwrap(), sent);
+        s.prune(150).unwrap();
+        assert_eq!(s.answers_sent("s1").unwrap(), sent[1..]);
     }
 
     #[test]

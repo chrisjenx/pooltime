@@ -1035,7 +1035,8 @@ async fn answer_job(
     };
     let words = format!("{about}\n\n{text}");
     let (before, at) = (a.owner_replied_at(&item.session_id), now);
-    a.owner_replied(&item.session_id, at);
+    a.owner_answered(&item.session_id, at, &item.fingerprint);
+    note_answer(&a, &item, &words, at).await?;
     let to = stall::expects(&s, &peek);
     let sent = send_reply(&state, &machine, &item.session_id, (words, req.images), to).await;
     let queued = match sent {
@@ -1043,6 +1044,7 @@ async fn answer_job(
         Err(e) => {
             if e.code() == Some(Refusal::MovedOn.as_str()) {
                 a.take_back_reply(&item.session_id, at, before);
+                forget_answer(&a, &item, at).await?;
             }
             return Err(e);
         }
@@ -1072,6 +1074,19 @@ async fn answer_job(
             sent_as: AS_MESSAGE,
         }),
     }
+}
+
+/// `text` goes to the session at `at` as the owner's answer to `item`: no word on its other items.
+async fn note_answer(a: &Arc<Assistant>, item: &Item, text: &str, at: u64) -> Result<(), ApiError> {
+    let (sid, fp) = (item.session_id.clone(), item.fingerprint.clone());
+    let text = text.to_owned();
+    db(a, move |st| st.note_answer(&sid, &fp, &text, at)).await
+}
+
+/// That answer went nowhere.
+async fn forget_answer(a: &Arc<Assistant>, item: &Item, at: u64) -> Result<(), ApiError> {
+    let (sid, fp) = (item.session_id.clone(), item.fingerprint.clone());
+    db(a, move |st| st.forget_answer(&sid, &fp, at)).await
 }
 
 /// Send the answer and record it; the compare starts in the background.
@@ -1107,6 +1122,8 @@ async fn deliver_answer(
         Ok(seen)
     })
     .await?;
+    // Through the dialog it is no message there.
+    note_answer(&a, &item, "", at).await?;
     let sid = &item.session_id;
     let by_question = match &dialog {
         Some(d) if in_dialog => send_answers(&state, &machine, sid, (&answers, &images), d).await,
@@ -1115,6 +1132,7 @@ async fn deliver_answer(
     let sent = match by_question {
         Ok(false) => match sayable(&answers) {
             Ok(()) => {
+                note_answer(&a, &item, &text, at).await?;
                 let words = (text.clone(), images);
                 let sent = send_reply(&state, &machine, sid, words, dialog).await;
                 sent.map(|()| AS_MESSAGE)
@@ -1135,6 +1153,7 @@ async fn deliver_answer(
         {
             // Nothing went there, and what is open now is not to wait for the owner to be quiet.
             a.take_back_reply(&item.session_id, at, before);
+            forget_answer(&a, &item, at).await?;
             changed(&state, &a);
         }
     }
@@ -1673,15 +1692,10 @@ async fn undo(
     sent(&item)?;
     undone_already(&item)?;
     let (machine, _, _) = holder(&state, &a, &item.session_id)?;
-    a.owner_replied(&item.session_id, now_ms());
-    send_reply(
-        &state,
-        &machine,
-        &item.session_id,
-        (undo_text(item.reply.as_deref()), Vec::new()),
-        None,
-    )
-    .await?;
+    let (text, at) = (undo_text(item.reply.as_deref()), now_ms());
+    a.owner_answered(&item.session_id, at, &item.fingerprint);
+    note_answer(&a, &item, &text, at).await?;
+    send_reply(&state, &machine, &item.session_id, (text, Vec::new()), None).await?;
     let now = now_ms();
     let entry = owner_entry(&item, "undone", "You undid my reply".into(), now);
     db(&a, move |st| {
@@ -5805,6 +5819,8 @@ mod tests {
         let own = stored(&state, id).fingerprint;
         assert_eq!(a(&state).owner_replied_on("s1", &own), at);
         assert_eq!(a(&state).owner_replied_on("s1", "another question"), None);
+        let noted = a(&state).store().answers_sent("s1").unwrap();
+        assert_eq!(noted, [(own, at.unwrap())]);
     }
 
     /// Its machine looks once more right before it sends, for the dialog the server saw. Refused
