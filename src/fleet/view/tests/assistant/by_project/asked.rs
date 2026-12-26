@@ -185,7 +185,7 @@ fn what_asks_is_the_last_sentence_that_does() {
     let (ask, _) = shows(&format!(
         "{more} Is v1.2 of `docs/list.md`, e.g. The short one, fine?"
     ));
-    assert_eq!(ask, "Is v1.2 of `docs/list.md`, e.g. The short one, fine?");
+    assert_eq!(ask, "Is v1.2 of docs/list.md, e.g. The short one, fine?");
     // A short one is not cut up.
     let (ask, _) = shows("The badge is red. Keep it?");
     assert_eq!(ask, "The badge is red. Keep it?");

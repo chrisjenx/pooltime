@@ -1915,11 +1915,15 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     // What `enter` does is said by what this very frame has in sight.
     app.assistant_reads_on(false);
     let (mut m, mut hit) = model(app, area, now, now_ms);
-    if !app.assistant_sends_from(width, &m.noted(), now) {
+    let mut noted = m.noted();
+    if !app.assistant_sends_from(width, &noted, now) {
         app.assistant_reads_on(true);
         (m, hit) = model(app, area, now, now_ms);
+        // What has room only beside this shorter row of keys goes again once all of it was read.
+        let had = std::mem::take(&mut noted);
+        noted = m.noted();
+        noted.retain(|r| had.contains(r));
     }
-    let noted = m.noted();
     let a = &m.areas;
 
     draw_header(frame, app, a.head);

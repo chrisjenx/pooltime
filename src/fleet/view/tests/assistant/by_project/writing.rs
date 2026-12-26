@@ -103,7 +103,10 @@ fn an_image_on_the_line_starts_with_the_session() {
 
 /// `a` with a session machine that lists files, writing its own words with `@src` in them.
 fn files(needs: Vec<Value>, n: usize) -> App {
-    let mut a = page_of(needs);
+    files_at(page_of(needs), n)
+}
+
+pub fn files_at(mut a: App, n: usize) -> App {
     for m in &mut a.snap.machines {
         m.capabilities.push(capability::LIST_FILES.into());
     }

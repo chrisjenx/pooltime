@@ -5,6 +5,7 @@ use super::asked::at;
 use super::dialog::samples;
 use super::gate::{by_hand, draw, keys, status, went};
 use super::*;
+use crate::fleet::view::assistant::rich::Row;
 
 const TOO_SMALL: &str = "the window is too small to show it all: not sent";
 
@@ -304,6 +305,177 @@ fn a_condition_at_its_end_is_read_first() {
     }
     keys(&mut a, size, &[KeyCode::Enter]);
     assert_eq!(went(&mut a), 1);
+}
+
+/// Beside its answer a question has no marks of markdown, as on its own tab.
+#[test]
+fn a_question_beside_its_answer_has_no_marks() {
+    let mut v = dialog(Made::List, 1, 2, false);
+    let q = json!("Is **the old one** in `docs/old.md` [still used](https://example.com/used)?");
+    for of in ["brief", "asked"] {
+        v[of]["dialog"][0]["question"] = q.clone();
+    }
+    for card in [false, true] {
+        let mut a = by_hand(at(v.clone(), (120, 40)), (120, 40));
+        if card {
+            keys(&mut a, (120, 40), &[KeyCode::Right]);
+        }
+        let s = draw(&a, (120, 40));
+        assert!(s.contains("Submit answers"), "{s}");
+        assert!(
+            s.contains("Is the old one in docs/old.md still used?"),
+            "{s}"
+        );
+    }
+}
+
+/// Of several questions where any may be ticked the keys say where `enter` goes from there.
+#[test]
+fn boxes_among_several_say_where_enter_goes() {
+    for size in [(120, 40), (80, 24), (60, 24)] {
+        let mut v = dialog(Made::List, 1, 3, false);
+        for of in ["brief", "asked"] {
+            for q in v[of]["dialog"].as_array_mut().unwrap() {
+                q["multi_select"] = json!(true);
+                q["pick"] = json!([]);
+            }
+        }
+        let mut a = by_hand(at(v, size), size);
+        let hint = |a: &App| {
+            let s = draw(a, size);
+            let l = s.lines().find(|l| l.contains("to toggle"));
+            l.unwrap_or_else(|| panic!("{s}")).trim().to_owned()
+        };
+        assert!(
+            hint(&a).ends_with("then enter for the next question"),
+            "{}",
+            hint(&a)
+        );
+        keys(&mut a, size, &[KeyCode::Char('1')]);
+        assert!(
+            hint(&a).ends_with("· enter for the next question"),
+            "{}",
+            hint(&a)
+        );
+        keys(
+            &mut a,
+            size,
+            &[KeyCode::Enter, KeyCode::Char('1'), KeyCode::Enter],
+        );
+        assert!(
+            hint(&a).ends_with("then enter for all 3 answers"),
+            "{}",
+            hint(&a)
+        );
+        keys(&mut a, size, &[KeyCode::Char('1')]);
+        assert!(
+            hint(&a).ends_with("· enter for all 3 answers"),
+            "{}",
+            hint(&a)
+        );
+        keys(&mut a, size, &[KeyCode::Enter]);
+        assert!(draw(&a, size).contains("Part 3:"));
+    }
+}
+
+/// The rows that the answers together have of the question `n` of `of` rows, but for `not`.
+fn beside(n: usize, of: usize, not: Option<usize>) -> Vec<Row> {
+    let all = (0..of).filter(|at| Some(*at) != not);
+    all.map(|at| Row::Asks { n, at, of }).collect()
+}
+
+/// A question counts as read with all of its rows, on its own tab and beside its answer.
+#[test]
+fn one_row_that_was_not_on_screen_is_not_read() {
+    let press = |a: &mut App| {
+        later(a, KeyCode::Enter);
+        went(a)
+    };
+    let last: Vec<Row> = (0..9).flat_map(|n| [Row::Must(n), Row::Does(n)]).collect();
+    // On its own: item 4 has one row, this one has three.
+    let v = dialog(Made::Condition, 3, 1, false);
+    for not in 0..9 {
+        let mut a = by_hand(at(v.clone(), (120, 40)), (120, 40));
+        a.assistant.forget_read();
+        let rows = |not: Option<usize>| {
+            let all = (0..9).filter(|n| Some(*n) != not).map(Row::Read);
+            [all.collect(), last.clone()].concat()
+        };
+        a.assistant_drew(120, &[], &rows(Some(not)), Instant::now());
+        let of = a.assistant.rows_read(9, 0).1;
+        assert!(of > 1);
+        assert_eq!(press(&mut a), usize::from(not >= of), "row {not} of {of}");
+    }
+    let v = dialog(Made::Condition, 2, 2, false);
+    for not in 0..2 {
+        for of in 0..2 {
+            let mut a = by_hand(at(v.clone(), (120, 40)), (120, 40));
+            a.assistant.forget_read();
+            let mut rows = [(0..40).map(Row::Read).collect(), last.clone()].concat();
+            for n in 0..2 {
+                rows.extend(beside(n, 2, (n == of).then_some(not)));
+            }
+            a.assistant_drew(120, &[], &rows, Instant::now());
+            assert_eq!(press(&mut a), 0, "row {not} of question {of}");
+            let mut a = by_hand(at(v.clone(), (120, 40)), (120, 40));
+            a.assistant.forget_read();
+            // The other row a frame later is enough.
+            a.assistant_drew(120, &[], &rows, Instant::now());
+            rows.extend(beside(of, 2, Some(1 - not)));
+            a.assistant_drew(120, &[], &rows, Instant::now());
+            assert_eq!(press(&mut a), 1, "row {not} of question {of}");
+        }
+    }
+}
+
+/// What was read is forgotten once another decision is on screen.
+#[test]
+fn nothing_read_is_kept_for_another_decision() {
+    let v = dialog(Made::Condition, 2, 2, false);
+    let mut other = v.clone();
+    other["id"] = json!(8);
+    let mut a = by_hand(super::dialog::page_of(vec![v, other]), (120, 40));
+    super::dialog::go(&mut a, 9);
+    draw(&a, (120, 40));
+    assert_ne!(a.assistant.rows_read(9, 0).0, 0);
+    super::dialog::go(&mut a, 8);
+    draw(&a, (120, 40));
+    assert_ne!(a.assistant.rows_read(8, 0).0, 0);
+    assert_eq!(a.assistant.rows_read(9, 0).0, 0);
+}
+
+/// Rows under a list of completions were not on screen, such as the one that says what `enter` does.
+#[test]
+fn rows_under_the_completions_are_not_seen() {
+    let size = (80, 24);
+    let v = samples("needs_you", &[4]);
+    let a = by_hand(super::dialog::page_of(v), size);
+    let mut a = super::writing::files_at(a, 12);
+    let s = draw(&a, size);
+    assert!(
+        s.contains("@src/file") && !s.contains("enter to submit"),
+        "{s}"
+    );
+    assert!(!a.assistant.frame_whole(), "{s}");
+    keys(&mut a, size, &[KeyCode::Esc]);
+    let s = draw(&a, size);
+    assert!(
+        s.contains("enter to submit") && a.assistant.frame_whole(),
+        "{s}"
+    );
+}
+
+/// What has room only while the row of keys is a short one was on screen for a moment: it is not read by that.
+#[test]
+fn what_shows_for_one_frame_is_not_read() {
+    for (size, n, of) in [((60, 25), 1, 4), ((80, 22), 1, 3), ((100, 21), 3, 2)] {
+        let v = dialog(Made::Condition, n, of, false);
+        let mut a = by_hand(at(v, size), size);
+        let (first, then) = (draw(&a, size), draw(&a, size));
+        assert_eq!(first, then, "{size:?}");
+        keys(&mut a, size, &[KeyCode::Enter]);
+        assert_eq!(went(&mut a), 0, "{size:?} {then}");
+    }
 }
 
 #[test]

@@ -99,7 +99,7 @@ fn rows_of(lines: &[Said], linker: Linker, width: usize) -> Vec<Row> {
 
 /// The lines of `question` with its marks.
 fn asked_lines(question: &str) -> Vec<Said> {
-    lines_in(question, |_| false, one_line)
+    lines_of(question, |_| false)
 }
 
 /// The lines of `text` that say something, without those that `skip`, as they are read.

@@ -367,7 +367,7 @@ impl App {
                 let r = read_of.entry((i.id, ANSWERS)).or_default();
                 r.see(all, cut, rows.iter().copied());
                 // Only the card scrolls: what the page has no room for goes from there.
-                let all = r.whole && (card || rows.len() == block.reads);
+                let all = r.whole && (card || (0..block.reads).all(|n| rows.contains(&n)));
                 let was = |n: &usize| {
                     let r = read_of.get(&(i.id, *n));
                     r.is_some_and(|r| r.whole && r.text == asked(*n))
@@ -549,10 +549,7 @@ impl App {
             self.assistant.card = old;
             return self.too_small(now);
         }
-        // The last of it came with the frame that still said to read on: the next one says what it sends.
-        let on = self.assistant.reads_on.get();
-        let to = self.card_sends();
-        match to.filter(|to| on || *to != self.card_scrolled()) {
+        match self.card_sends().filter(|to| *to != self.card_scrolled()) {
             Some(to) => {
                 self.card_to(to);
                 self.set_status(LOOK, false, now);
@@ -702,6 +699,23 @@ impl super::State {
     /// Image 1 of the words to `id` is another file.
     pub fn swap_image(&mut self, id: i64, path: &str) {
         self.images.insert(id, vec![(1, path.into())]);
+    }
+
+    /// How many rows of question `n` of `id` were on screen, and how many it has.
+    pub fn rows_read(&self, id: i64, n: usize) -> (usize, usize) {
+        let read = self.read.borrow();
+        read.get(&(id, n))
+            .map_or((0, 0), |r| (r.had.len(), r.cut.of))
+    }
+
+    /// Whether all that an answer needs was in the last frame.
+    pub fn frame_whole(&self) -> bool {
+        self.frame.borrow().as_ref().is_some_and(|f| f.whole)
+    }
+
+    /// Nothing was read yet.
+    pub fn forget_read(&self) {
+        self.read.borrow_mut().clear();
     }
 
     /// Nothing was drawn yet.

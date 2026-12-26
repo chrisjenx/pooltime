@@ -1323,11 +1323,20 @@ impl App {
                     out.push(Line::from(vec![lead(), Span::styled(way.clone(), grey)]));
                     return;
                 }
+                let enter = match (s.answered(), several) {
+                    (true, _) => enter,
+                    (false, false) => "then enter to submit".to_owned(),
+                    // This one is the last without an answer, or there are more.
+                    (false, true) => match f.of.iter().filter(|s| !s.answered()).count() {
+                        1 => format!("then enter for all {} answers", f.of.len()),
+                        _ => "then enter for the next question".to_owned(),
+                    },
+                };
                 let turn = if several { " · ←/→ to switch" } else { "" };
                 let short = if several { " · ←/→" } else { "" };
                 vec![
                     format!("space or {n} to toggle{turn} · {enter}"),
-                    format!("space or {n} to toggle{short} · enter to submit"),
+                    format!("space or {n} to toggle{short} · {enter}"),
                     format!("{n} to toggle · {enter}"),
                 ]
             } else if f.asks_first() {
