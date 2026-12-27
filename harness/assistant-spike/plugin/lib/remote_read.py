@@ -1,5 +1,5 @@
 """Reads the sessions of one project on this machine. Runs there with `python3 -I -`; ASK is put before it. Only reads."""
-import glob, hashlib, json, os, re, subprocess, sys
+import base64, glob, hashlib, json, os, re, subprocess, sys
 
 os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # a look must not take a lock a session needs
 
@@ -51,18 +51,73 @@ def project_of(cwd):
     return found.group(1).lower() if found else None
 
 
+LINK = re.compile(r"\[([^\]\n]+)\]\(<?((?:/|~/|file:///)[^)>\n]+?\.(?:png|jpe?g|gif|webp|svg|pdf|html|mp4))>?\)", re.I)
+
+
+def links_in(text, at):
+    return [{"caption": c.strip("*` "), "path": re.sub("^file://", "", p), "at": at} for c, p in LINK.findall(text)]
+
+
+def pictures(path):
+    """The pictures it showed the owner, newest message first, each with what the owner said next."""
+    out = []
+    with open(path, "rb") as f:
+        for raw in f:
+            if b'"human"' not in raw and not (b'"assistant"' in raw and b"](" in raw):
+                continue
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            said = from_owner(row)
+            if said and said[1].strip():
+                for m in reversed(out):
+                    if m["reply"]:
+                        break
+                    m["reply"], m["replied"] = said[1][:400], row.get("timestamp")
+            elif row.get("type") == "assistant" and not row.get("isSidechain"):
+                text = text_of((row.get("message") or {}).get("content"))
+                found = links_in(text, row.get("timestamp"))
+                if found:
+                    out.append({"at": row.get("timestamp"), "text": text[:300], "pictures": found, "reply": "", "replied": None})
+    return out[:-41:-1]
+
+
+def fetch(ask):
+    """Files for the owner to look at: of the kinds a page shows, out of a work tree of this project, 5 MB at most."""
+    out = {}
+    for path in ask["fetch"][:20]:
+        real = os.path.realpath(os.path.expanduser(path))
+        try:
+            if not re.search(r"\.(png|jpe?g|gif|webp|svg|pdf|html|mp4)$", real, re.I):
+                out[path] = {"why": "not a picture, page or video"}
+            elif project_of(os.path.dirname(real)) != ask["project"].lower():
+                out[path] = {"why": "not in a folder of this project, or gone"}
+            elif os.path.getsize(real) > 5_000_000:
+                out[path] = {"why": "larger than 5 MB"}
+            else:
+                with open(real, "rb") as f:
+                    out[path] = {"data": base64.b64encode(f.read()).decode()}
+        except (OSError, subprocess.TimeoutExpired) as why:
+            out[path] = {"why": type(why).__name__}
+    return out
+
+
 def tail_of(path):
-    """What it said last, and the questions of a dialog that is open."""
+    """What it said last, the questions of a dialog that is open, and the pictures it showed since the owner last wrote."""
     with open(path, "rb") as f:
         f.seek(max(0, os.path.getsize(path) - TAIL))
         data = f.read()
-    said, asked = "", {}
+    said, asked, shown = "", {}, []
     for row in rows(data):
         if row.get("isSidechain"):
             continue
+        if from_owner(row):
+            shown = []
         content = (row.get("message") or {}).get("content")
         if row.get("type") == "assistant" and isinstance(content, list):
             said = text_of(content).strip() or said
+            shown += links_in(text_of(content), row.get("timestamp"))
             for b in content:
                 if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
                     asked[b["id"]] = b["input"].get("questions", [])
@@ -70,7 +125,7 @@ def tail_of(path):
             for b in content:
                 if isinstance(b, dict) and b.get("type") == "tool_result":
                     asked.pop(b.get("tool_use_id"), None)
-    return said, [{"key": key, "questions": q} for key, q in asked.items()]
+    return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:]
 
 
 def mark_at(f, offset):
@@ -131,13 +186,15 @@ def read(ask):
                  "state": job.get("state"), "tempo": job.get("tempo"), "needs": job.get("needs"), "detail": job.get("detail"),
                  "updated": job.get("updatedAt"), "cwd": cwd, "branch": job.get("worktreeBranch"), "running": kinds,
                  "prs": [c["href"] for c in job.get("children") or [] if c.get("kind") == "pr" and c.get("href")][-8:],
-                 "said": "", "dialogs": [], "owner": [], "look": None}
+                 "said": "", "dialogs": [], "shown": [], "owner": [], "look": None}
         paths = glob.glob(os.path.join(home, "projects", "*", glob.escape(sid) + ".jsonl"))
         if paths:
             path = max(paths, key=os.path.getmtime)
             found["written"] = int(os.path.getmtime(path))
-            found["said"], found["dialogs"] = tail_of(path)
-            found["said"] = found["said"][-1500:]
+            found["said"], found["dialogs"], found["shown"] = tail_of(path)
+            found["said"] = found["said"][-3000:]
+            if ask.get("pictures"):
+                found["messages"] = pictures(path)
             if not ask.get("name"):
                 found["owner"], found["look"] = new_from_owner(path, ask["looks"].get(sid), ask["since"])
         out.append(found)
@@ -185,6 +242,8 @@ def folder_state(cwd):
 def peek(ask):
     for s in read(ask).get("sessions", []):
         if ask["name"] in (s["name"], s["id"], s["job"]):
+            if ask.get("pictures"):
+                return s
             s["git"] = folder_state(s["cwd"]) if os.path.isdir(s["cwd"]) and git(s["cwd"], "rev-parse", "--is-inside-work-tree") == "true" else None
             s["main"] = os.path.isdir(os.path.join(s["cwd"], ".git"))
             return s
@@ -192,4 +251,4 @@ def peek(ask):
 
 
 if __name__ == "__main__":
-    json.dump((peek if ASK.get("name") else read)(ASK), sys.stdout)  # noqa: F821 - put before this text
+    json.dump((fetch if ASK.get("fetch") else peek if ASK.get("name") else read)(ASK), sys.stdout)  # noqa: F821 - put before this text

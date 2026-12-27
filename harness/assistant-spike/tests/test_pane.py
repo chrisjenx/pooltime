@@ -56,10 +56,26 @@ class Pane(unittest.TestCase):
         self.fill(LOOSE)
         seen = text(screen(self.s, 78))
         self.assertLess(seen.index("Search finds"), seen.index("Refund flow"))
-        for words in ("2 for you", "4 open", "watching", "quiet 6h", "for you", "nobody has it yet", "sorting", "1 Short"):
+        for words in ("2 for you", "4 open", "quiet 6h", "for you", "nobody has it yet", "sorting", " Short ✦"):
             self.assertIn(words, seen)
         self.assertNotIn("Refund email", seen)
         self.assertIn("Refund email", text(screen(self.s, 78, ["R2"])))
+
+    def test_many_stages(self):
+        self.fill(COMPLEX)
+        for q in self.s.read("questions.json", []):
+            self.s.answered(q["id"], "ok")
+        self.s.ask("Merge it?", ["Yes", "No"], about="R4, R2")
+        self.s.ask("And this?", ["Yes", "No"])
+        for r in ("R4", "R2", "R5"):
+            for stage in ("ticket", "building"):
+                self.s.passed(r, stage, "check", "x")
+        wide, thin = text(screen(self.s, 78, ["Q4"])), text(screen(self.s, 40))
+        self.assertIn("Q4: 1 Yes", wide)
+        self.assertIn(" Yes", thin)
+        self.assertIn("waits for you", wide)
+        self.assertNotIn("waits for you", thin)
+        self.assertIn("QA  2", wide)
 
     def test_down_is_said(self):
         self.s.write("beat.json", {"at": now() - 400})

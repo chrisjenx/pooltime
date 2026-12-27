@@ -1,9 +1,10 @@
 #!/usr/bin/env -S python3 -I
 """sessions next              wait for news of the project's sessions, print it and end
 sessions list              every session of the project, as last seen
+sessions pictures NAME [WORD]   what it showed the owner, and what they said to it
 sessions peek NAME         what it said last, its branch, what it hasn't pushed
 sessions safe-to-remove NAME"""
-import os, subprocess, sys, time
+import json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 from collect import HOLD, IDLE, one_line, run_on  # noqa: E402
@@ -69,10 +70,10 @@ def find(store, name):
     sys.exit(f"There is no session {name!r}. `sessions list` has their names.")
 
 
-def peek(store, name):
+def peek(store, name, **more):
     s = find(store, name)
     settings = store.settings()
-    seen = run_on(s["machine"], {"profile": settings["profile"], "project": settings["project"], "name": s["id"]}, 30)
+    seen = run_on(s["machine"], {"profile": settings["profile"], "project": settings["project"], "name": s["id"], **more}, 30)
     if not seen:
         sys.exit(f"{s['machine']} doesn't answer, or no longer has it.")
     return s, seen
@@ -88,6 +89,16 @@ def main():
         for s in store.read("sessions.json", {"sessions": []})["sessions"]:
             print(f"{s['name']} · {s['machine']} · {'works' if s['active'] else s['state']} · {one_line(s['needs'] or s['detail'], 100)}"
                   f"{' · #' + s['prs'][-1].split('/')[-1] if s['prs'] else ''}")
+    elif args[:1] == ["pictures"] and len(args) in (2, 3):
+        s, seen = peek(store, args[1], pictures=True)
+        word = args[2].lower() if len(args) > 2 else ""
+        had = [m for m in seen.get("messages", []) if word in json.dumps(m, ensure_ascii=False).lower()][:12]
+        for m in had:
+            print(f"{m['at'][:16]} {one_line(m['text'], 140)}")
+            for x in m["pictures"]:
+                print(f"   {x['caption']}\n      {x['path']}")
+            print(f"   the owner then: {one_line(m['reply'], 300)!r}" if m["reply"] else "   no answer yet")
+        print("" if had else "It showed no pictures." if not word else "None with that word.")
     elif args[:1] == ["peek"] and len(args) == 2:
         s, seen = peek(store, args[1])
         g = seen["git"] or {}

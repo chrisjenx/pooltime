@@ -208,8 +208,44 @@ class Collect(unittest.TestCase):
         with open(path, "w") as f:  # rewritten, and longer than before
             f.write("".join(json.dumps(r) + "\n" for r in [{"type": "x", "pad": "." * 5000}, *rows]))
         self.assertEqual(len(remote_read.new_from_owner(path, look, since)[0]), 3)
-        said, dialogs = remote_read.tail_of(path)
-        self.assertEqual((said, dialogs[0]["key"]), ("ok", "t1"))
+        said, dialogs, shown = remote_read.tail_of(path)
+        self.assertEqual((said, dialogs[0]["key"], shown), ("ok", "t1", []))
+
+    def test_a_question_comes_with_its_pictures(self):
+        home, repo = os.path.join(self.tmp.name, "home"), os.path.join(self.tmp.name, "repo")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "remote", "add", "origin", "https://github.com/o/shop.git"], check=True)
+        os.makedirs(f"{home}/jobs/j1"), os.makedirs(f"{home}/projects/p"), os.makedirs(f"{repo}/pics dir")
+        for name in ("a.png", "b.png", "old.png", "id.txt"):
+            with open(f"{repo}/pics dir/{name}", "wb") as f:
+                f.write(b"PNG" + name.encode())
+        human, says = {"kind": "human"}, lambda t, at: {"type": "assistant", "timestamp": at, "message": {"content": [{"type": "text", "text": t}]}}  # noqa: E731
+        rows = [{"type": "user", "uuid": "a", "origin": human, "timestamp": "2026-01-02T10:00:00Z", "message": {"content": "start"}},
+                says(f"[Old]({repo}/pics dir/old.png)", "2026-01-02T10:01:00Z"),
+                {"type": "user", "uuid": "b", "origin": human, "timestamp": "2026-01-02T10:02:00Z", "message": {"content": "the second is better"}},
+                says(f"Two <ways>: [**Way A**]({repo}/pics dir/a.png) and [Way B]({repo}/pics dir/b.png)", "2026-01-02T10:03:00Z")]
+        with open(f"{home}/projects/p/s1.jsonl", "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+        with open(f"{home}/jobs/j1/state.json", "w") as f:
+            json.dump({"sessionId": "s1", "name": "cart", "cwd": repo, "state": "blocked", "tempo": "idle", "needs": "Which way?"}, f)
+        self.s.write("settings.json", {"assistant": "x", "project": "o/shop", "machines": ["."], "profile": home, "since": "", "repo": repo, "on": True})
+        c = collect.Collector(self.s)
+        c.took(c.look())
+        collect.make_pages(self.s, collect.queue.Queue())
+        q = self.s.read("questions.json", [])[0]
+        self.assertEqual(q["page"]["pictures"], 2)
+        with open(q["page"]["path"]) as f:
+            page = f.read()
+        for words in ("Which way?", "<h2>Way A</h2>", "Two &lt;ways&gt;: Way A and Way B", "cart"):
+            self.assertIn(words, page)
+        self.assertNotIn("Old", page)
+        with open(os.path.join(os.path.dirname(q["page"]["path"]), "2.png"), "rb") as f:
+            self.assertEqual(f.read(), b"PNGb.png")
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        out = subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "sessions"), "pictures", "cart"], env=env, capture_output=True, text=True).stdout
+        self.assertIn("the owner then: 'the second is better'", out)
+        got = remote_read.fetch({"project": "o/shop", "fetch": [f"{repo}/pics dir/id.txt", "/etc/hosts.png", f"{repo}/none.png"]})
+        self.assertTrue(all("why" in x for x in got.values()), got)
 
     def test_only_this_project(self):
         home = os.path.join(self.tmp.name, "home")

@@ -1,7 +1,8 @@
 """What the pane shows, as lines of coloured pieces for a given width. All of the layout is here, so it can be tested."""
 import os, time, unicodedata
+from urllib.parse import quote
 
-from store import DONE_FOR, UNSORTED_AMBER, now
+from store import DONE_FOR, UNSORTED_AMBER, about, now
 
 AMBER, GREEN, RED = "warning", "success", "error"
 MARK = {"check": "●", "owner": "●", "session": "◐"}
@@ -59,8 +60,8 @@ def pressed(stage, request):
 
 
 class Pane:
-    def __init__(self, store, columns, opened=()):
-        self.store, self.columns, self.opened = store, max(24, columns), set(opened)
+    def __init__(self, store, columns, opened=(), rows=0):
+        self.store, self.columns, self.opened, self.rows = store, max(24, columns), set(opened), rows
         self.data, self.settings = store.list(), store.settings()
         self.wide = self.columns >= 60
         stages = self.data["stages"]
@@ -68,21 +69,27 @@ class Pane:
         checked = [s for s in stages if s["group"] != "waiting"]
         self.dots = checked if len(checked) <= 3 else out[:4]
         self.many = len(checked) > 3
+        self.grouped = self.many  # a column for each of many stages would leave the titles no room
+        self.said_often = set()
+        for r in self.data["requests"]:
+            if not r["done_at"]:
+                store.move_on(self.data, r)
         self.quiet = {r["id"]: s for r, s in store.quiet()}
         asked = [q for q in store.read("questions.json", []) if q["open"]]
         self.asked = sorted(asked, key=lambda q: q["who"] != "assistant")  # those answered here first, so `1` is the top one's
 
-    def head(self, waiting, count):
+    def finished(self, r):
+        return self.grouped and not r["done_at"] and any(s["name"] == r["stage"] and s["group"] == "done" and not s.get("check") for s in self.data["stages"])
+
+    def head(self, waiting, count, finished=0):
         right = [p(f"{waiting} for you", AMBER), p(" · ", dim=True)] if waiting else []
-        right.append(p(f"{count} open", dim=True))
+        right.append(p(f"{count - finished} open" + (f" · {finished} finished" if finished and self.columns > 40 else ""), dim=True))
         beat = self.store.read("beat.json", {}).get("at", 0)
         listening = self.store.read("waiting.json", {}).get("beat", 0)
         if now() - beat > 300:
             right += [p(" · ", dim=True), p("not watching", RED)]
         elif now() - listening > 900:
             right += [p(" · ", dim=True), p("assistant down", RED)]
-        elif self.wide:
-            right.append(p(" · watching", dim=True))
         return line(*between([p(cut(self.settings.get("title", ""), 20), bold=True)], right, self.columns))
 
     def draw(self):
@@ -94,7 +101,7 @@ class Pane:
         mine = [r for r in requests if not r["own"] and not r["parent"]]
         still = [r for r in mine if not r["done_at"]]
         done = [r for r in mine if r["done_at"] and now() - r["done_at"] < DONE_FOR]
-        out = [self.head(len(self.asked), len(still))]
+        out = [self.head(len(self.asked), len(still), sum(map(self.finished, still)))]
         for m in self.store.unsorted():
             late = now() - m["at"] > UNSORTED_AMBER
             text = f"{'not sorted yet' if late else 'sorting'}: \"{m['text']}"
@@ -110,7 +117,9 @@ class Pane:
                 top = False
             if len(self.asked) > 6:
                 out.append(line(p(f"  {len(self.asked) - 6} more", dim=True)))
-        if still:
+        if still and self.grouped:
+            out += self.groups(still, len(out) + (min(5, len(done)) + 2 if done else 0) + 2)
+        elif still:
             out += [line(), self.titles()]
             still.sort(key=lambda r: (r["id"] not in self.quiet, -r["asked_at"]))
             for r in still:
@@ -123,7 +132,7 @@ class Pane:
             out += [line(), line(p("Nothing here yet. Tell the assistant what you want.", dim=True))]
         own = [r for r in requests if r["own"] and not r["done_at"]]
         before = [r for r in mine if r["done_at"] and r not in done]
-        rest = [f"{n} {len(x)}" for n, x in (("Its own", own), ("Sessions", self.store.read("sessions.json", {"sessions": []})["sessions"]),
+        rest = [f"{n} {len(x)}" for n, x in (("The assistant's own jobs", own), ("Sessions", self.store.read("sessions.json", {"sessions": []})["sessions"]),
                                               ("Done before", before)) if x]
         if rest:
             out += [line()]
@@ -134,7 +143,48 @@ class Pane:
                         out += self.request(r)
                 rest = rest[1:]
             out.append(line(p("  " + "   ".join(rest), dim=True)))
+        out += [line(), line(p(cut("  keys: ctrl+x tab, ↑ ↓, enter" + (", 1-3" if self.asked and self.asked[0]["who"] == "assistant" else "") + " · esc: back", self.columns), dim=True))]
         return out
+
+    def groups(self, still, used):
+        """The requests under the stage they stand at, so that it is said once. Long groups fold until all of them fit."""
+        starts = [" ".join(r["state"].split()[:3]) for r in still if r["state"]]
+        self.said_often = {x for x in starts if starts.count(x) > 2}  # said of many, it tells them apart no more
+        groups, before = [("", "Quiet", AMBER, [r for r in still if r["id"] in self.quiet])], None
+        for s in self.data["stages"]:
+            name = f"{before} ✓ · next {s['name']}" if s.get("check") and before else s["name"] + (" · for you" if s["group"] == "yours" else "")
+            groups.append((s["name"], name, AMBER if s["group"] == "yours" else None,
+                           [r for r in still if r["stage"] == s["name"] and r["id"] not in self.quiet and not self.finished(r)]))
+            before = s["name"] if s["group"] == "moving" else before  # an owner's stage may be for some kinds only
+        groups = [g for g in groups if g[3]]
+        finished = sorted((r for r in still if self.finished(r) and r["id"] not in self.quiet), key=lambda r: -r["last_sign"])
+        most = {g[0]: len(g[3]) for g in groups if f"g:{g[0]}" not in self.opened}
+        free = (self.rows or 45) - used - 3 * len(groups) - 6 - sum(len(g[3]) for g in groups if g[0] not in most)
+        while most and sum(most.values()) > free and max(most.values()) > 4:
+            most[max(most, key=most.get)] -= 1
+        out = []
+        for key, name, color, asked in groups:
+            asked.sort(key=lambda r: (not self.waits(r), -r["last_sign"]))
+            shown = most.get(key, len(asked))
+            if len(asked) - shown == 1:
+                shown += 1
+            out += [line(), line(p(cut(name, self.columns - 5), color, dim=not color), p(f"  {len(asked)}", dim=True))]
+            for r in asked[:shown]:
+                out += self.request(r)
+            if len(asked) > shown:
+                out.append(line(p(f"  ▸ {len(asked) - shown} more", dim=True), open=f"g:{key}"))
+            elif key not in most and len(asked) > 4:
+                out.append(line(p("  ▾ fewer", dim=True), open=f"g:{key}"))
+        if finished:
+            whole = "g:done" in self.opened
+            words = f"{'▾' if whole else '▸'} Finished  {len(finished)}"
+            out += [line(), line(p(words, dim=True), p("  " + cut(f"latest: {finished[0]['title']}", self.columns - width(words) - 2) if not whole and self.wide else "", dim=True), open="g:done")]
+            for r in finished if whole else []:
+                out += self.request(r)
+        return out
+
+    def waits(self, r):
+        return any(r["id"] in about(q) for q in self.asked) or self.store.yours(self.data, r)
 
     def titles(self):
         if not self.wide or not self.dots:
@@ -147,18 +197,21 @@ class Pane:
         return min(8, width(stage["name"])) + 2
 
     def question(self, q, whole):
-        who = q["who"] if q["who"] != "assistant" else ""
-        room = self.columns - 7 - (min(20, width(who)) + 1 if who and self.wide else 0)
-        right = [p(cut(who, 20) + " " if who and self.wide else "", dim=True), p(age(q["at"]).rjust(4), dim=True)]
-        rows = wrap(q["text"], room, 4) if whole else [cut(q["text"], room)]
-        out = [line(*between([p("  "), p(rows[0] if rows else "", bold=whole)], right, self.columns), open=q["id"])]
+        who, first = q["who"] if q["who"] != "assistant" else "", q is self.asked[0]
+        rows = wrap(q["text"], self.columns - 7, 8 if whole else 2)
+        out = [line(*between([p("  "), p(rows[0] if rows else "", bold=whole)], [p(age(q["at"]).rjust(4), dim=True)], self.columns), open=q["id"])]
+        out += [line(p("  " + r, bold=whole)) for r in rows[1:]]
         if not whole:
             return out
-        out += [line(p("  " + r, bold=True)) for r in rows[1:]]
         for n, option in enumerate(q["options"], 1):
             pick = q.get("pick") == n
-            pieces = [p(f"   {n} ", GREEN if pick else None, bold=pick), p(cut(option, self.columns - 9)), p(" ✦" if pick else "", AMBER)]
-            out.append(line(*pieces, answer=f"{q['id']}: {n}") if not who else line(*pieces))
+            number = " " if first and not who and n < 10 else f"   {n} " if first or who else f"   {q['id']}: {n} "  # a bare number answers the first one; its key is drawn before it
+            pieces = [p(number, GREEN if pick else None, bold=pick), p(cut(option, self.columns - len(number) - 4)), p(" ✦" if pick else "", AMBER)]
+            key = {"key": str(n)} if first and n < 10 else {}
+            out.append(line(*pieces, answer=f"{q['id']}: {n}", **key) if not who else line(*pieces))
+        if q.get("page"):
+            n = q["page"]["pictures"]
+            out.append(line(p("   ▣ " + (f"see {n} picture{'s' * (n > 1)}, and what was said" if n else "read what was said")), link="file://" + quote(q["page"]["path"])))
         if q.get("why"):
             out += [line(p("   " + r, dim=True)) for r in wrap("✦ " + q["why"], self.columns - 4, 2)]
         if who:
@@ -171,12 +224,12 @@ class Pane:
             return "", r["state"] or "done", GREEN
         if r["id"] in self.quiet:
             return "", f"quiet {self.quiet[r['id']] // 3600}h · {r['state'] or (r['who'] or ['nobody has it'])[0]}", AMBER
-        if any(q.get("for") == r["id"] for q in self.asked) or self.store.yours(self.data, r):
-            return "", f"{r['stage']} · for you" if self.many else "for you", AMBER
+        if self.waits(r):
+            return "", f"{r['stage']} · for you" if self.many and not self.grouped else r["state"] or "waits for you", AMBER
         if parts:
             return "", f"{sum(bool(x['done_at']) for x in parts)} of {len(parts)}" + (f" · {r['state']}" if r["state"] else ""), None
         mark = ""
-        if self.many:
+        if self.many and not self.grouped:
             passed = [s for s in self.store.stages_for(self.data, r) if s["name"] in r["passed"]]
             mark = pressed(passed[-1], r) if passed else ""
             words = r["stage"] + (f" · {r['state']}" if r["state"] else "")
@@ -189,16 +242,22 @@ class Pane:
         mark, words, color = self.state(r, parts)
         whole = r["id"] in self.opened
         dots = [p(pad(pressed(s, r) or ("○" if s in self.store.stages_for(self.data, r) else "·"), self.dot_width(s)),
-                  {"●": GREEN}.get(pressed(s, r)), dim=not pressed(s, r)) for s in self.dots] if self.wide and self.dots else []
+                  {"●": GREEN}.get(pressed(s, r)), dim=not pressed(s, r)) for s in self.dots] if self.wide and self.dots and not self.grouped else []
         if self.many and dots and not any(pressed(s, r) for s in self.dots) and not r["done_at"]:
             dots = [p(" " * sum(self.dot_width(s) for s in self.dots))]
         used = sum(width(d["t"]) for d in dots) + 5
         lead = "  " * deep + ("▾ " if parts and whole else "▸ " if parts else "  ")
         title = min(30, (self.columns - used) // 2 + (2 if self.wide else 3)) - 2 * deep
+        if self.grouped and not self.wide:
+            title = min(30, self.columns - used - 3) - 2 * deep
         room = self.columns - used - width(lead) - title - 1 - (2 if mark else 0)
+        if self.grouped and (not self.wide or color is None and " ".join(words.split()[:3]) in self.said_often):
+            words = ""
+        if words and width(words) > room:  # cut at the end of a word
+            words = cut(words, room)[:-1].rsplit(" ", 1)[0].rstrip(" ,;:·") + "…" if " " in cut(words, room) else ""
         when = r["done_at"] or r["asked_at"]
-        left = [p(lead, dim=True), p(pad(r["title"], title), AMBER if color == AMBER and r["id"] in self.quiet else None), p(" "),
-                p(mark + " " if mark else "", GREEN if mark == "●" else None), p(cut(words, room), color, dim=not color)]
+        left = [p(lead, dim=True), p(pad(r["title"], title), AMBER if color == AMBER and (r["id"] in self.quiet or not self.wide) else None), p(" "),
+                p(mark + " " if mark else "", GREEN if mark == "●" else None), p(words, color, dim=not color)]
         out = [line(*between(left, [*dots, p(age(when).rjust(4), dim=True)], self.columns), open=r["id"])]
         if whole:
             out += self.details(r, parts, deep)
@@ -213,7 +272,10 @@ class Pane:
             out.append(line(p(lead + f"{sum(bool(x['done_at']) for x in parts)} done", dim=True)))
         if r["words"]:
             out += [line(p(lead + w)) for w in wrap(f"\"{r['words']}\"", room, 5)]
-        seen = [f"{(pressed(s, r) or '○')} {s['name']}{': ' + r['passed'][s['name']]['proof'] if s['name'] in r['passed'] else ''}"
+        far = [s["name"] for s in self.store.stages_for(self.data, r) if s["name"] in r["passed"]][-1:]
+        behind = [s["name"] for s in self.store.stages_for(self.data, r)]
+        behind = [x for x in behind[:behind.index(far[0])] if not any(s["name"] == x and s.get("check") for s in self.data["stages"])] if far else []
+        seen = [f"{pressed(s, r) or ('◐' if s['name'] in behind else '→' if s['name'] == r['stage'] else '○')} {s['name']}{': ' + r['passed'][s['name']]['proof'] if s['name'] in r['passed'] else ''}"
                 for s in self.store.stages_for(self.data, r) if s["group"] != "waiting"]
         blind = self.store.read("blind.json", {})
         for text, s in zip(seen, [s for s in self.store.stages_for(self.data, r) if s["group"] != "waiting"]):
@@ -284,8 +346,8 @@ class Pane:
         return out
 
 
-def screen(store, columns, opened=()):
+def screen(store, columns, opened=(), rows=0):
     try:
-        return Pane(store, columns, opened).draw()
+        return Pane(store, columns, opened, rows).draw()
     except Exception as why:  # noqa: BLE001 - the pane says so rather than show an old list as new
         return [line(p("The list can't be read: ", RED), p(f"{type(why).__name__}: {why}"[:200]))]

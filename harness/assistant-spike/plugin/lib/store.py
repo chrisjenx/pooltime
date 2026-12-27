@@ -21,6 +21,11 @@ def clean(text):
     return text.encode("utf-8", "replace").decode() if isinstance(text, str) else text
 
 
+def about(question):
+    """The requests a question is for."""
+    return [r.strip() for r in (question.get("for") or "").split(",") if r.strip()]
+
+
 def squash(text):
     return re.sub(r"\s+", " ", text).strip().casefold()
 
@@ -218,10 +223,13 @@ class Store:
         return [s["name"] for s in self.stages_for(data, request) if s["group"] != "waiting" and s["name"] not in request["passed"]]
 
     def move_on(self, data, request):
-        """The stage a request stands at: the first that applies and has not passed. Once somebody has it, it no longer waits."""
-        begun = bool(request["who"] or request["passed"])
-        for stage in self.stages_for(data, request):
-            if stage["name"] not in request["passed"] and not (begun and stage["group"] == "waiting"):
+        """The stage a request stands at: the first that applies and has not passed. Once somebody has it, it no longer waits.
+        What only a session can say is behind it when something after it has passed: a merged change isn't being built."""
+        begun, stages = bool(request["who"] or request["passed"]), self.stages_for(data, request)
+        far = max([n for n, s in enumerate(stages) if s["name"] in request["passed"]], default=-1)
+        for n, stage in enumerate(stages):
+            behind = n < far and not stage.get("check")
+            if stage["name"] not in request["passed"] and not behind and not (begun and stage["group"] == "waiting"):
                 request["stage"] = stage["name"]
                 return
 
@@ -230,12 +238,21 @@ class Store:
         data = self.list()
         request, known = self.find(data, rid), next((s for s in data["stages"] if s["name"] == stage), None)
         if known and known["group"] == "yours":
-            raise Refused(f"{stage} is the owner's: `asks question`.")
+            raise Refused(f"{stage} is the owner's. Did they say yes already? `asks pass {rid} \"{stage}\" --by owner --said \"their exact words\"`. If not: `asks question`.")
         if known and known.get("check"):
             answer, why = self.run_check(known["check"], request)
             if answer != "unknown":
                 raise Refused(f"{stage} has a check, and it says {answer}: {why}")
         return self.passed(rid, stage, "session", proof)
+
+    def owner_said(self, rid, stage, words):
+        """A stage the owner passed in their own words. They have to be there, in something they typed."""
+        said = squash(words)
+        where = next((m for m in reversed(self.messages()) if said and said in squash(m["text"]) and not m["source"].startswith("start of ")), None)
+        if not where:
+            raise Refused(f"The owner typed no such words: {words!r}. Quote them exactly, or ask.")
+        place = "" if where["source"] == "owner" else f", in {where['source'].removeprefix('worker ')}"
+        return self.passed(rid, stage, "owner", f'you: "{words[:90]}" ({time.strftime("%-d %b", time.localtime(where["at"]))}{place})')
 
     def undone(self, rid, stage, why):
         def apply(data):
@@ -346,7 +363,7 @@ class Store:
         data, busy = self.list(), {}
         for s in self.read("sessions.json", {"sessions": []})["sessions"]:
             busy[s["name"]] = now() if s.get("active") else s.get("last", 0)
-        waiting = {q.get("for") for q in self.read("questions.json", []) if q.get("open")}
+        waiting = {r for q in self.read("questions.json", []) if q.get("open") for r in about(q)}
         out = []
         for r in data["requests"]:
             sign = max([r["last_sign"], *(busy.get(name, 0) for name in r["who"])])
@@ -361,15 +378,18 @@ class Store:
 
     # questions to the owner
 
-    def ask(self, text, options=(), pick=None, why="", about=None, who="assistant", key=None, detail=""):
+    def ask(self, text, options=(), pick=None, why="", about=None, who="assistant", key=None, detail="", more=None):
         with self.lock():
             asked = self.read("questions.json", [])
             for q in asked:
                 if q["open"] and (key and q.get("key") == key or squash(q["text"]) == squash(text)):
+                    if more and "about_it" not in q:
+                        q.update(more)
+                        self.write("questions.json", asked)
                     return q["id"], False
             qid = f"Q{len(asked) + 1}"
             asked.append({"id": qid, "text": text, "options": list(options)[:3], "pick": pick, "why": why, "for": about,
-                          "who": who, "key": key, "detail": detail, "open": True, "at": now(), "answer": None})
+                          "who": who, "key": key, "detail": detail, "open": True, "at": now(), "answer": None, **(more or {})})
             self.write("questions.json", asked)
             return qid, True
 

@@ -33,10 +33,15 @@ sentence. When the owner wrote in a session, leave it alone for two hours.
 session than the one that built it. Close a request once its stages have passed, with a note: what was done, what was decided and why.
 
 **The owner's decisions** are merges of product changes, releases, money, whatever can't be undone, and taste. Ask once with
-`asks question`, with up to three options, your pick and one line of why, and call `fleet_needs_you` for yourself so the session list shows it.
+`asks question`, with up to three options, your pick and one line of why: the decision
+first, in 140 characters ("Merge the exit lanes as pictured?"). They answer from what they see there, so bring it: `sessions pictures NAME`
+has what a session showed and what the owner said to it; give those with --show, one caption each, before and after where there is one,
+and tests or a pull request with --links. No picture of a look yet: have the session make one before you ask. What they said yes to
+already is no question: `asks pass R STAGE --by owner --said "their exact words"`. Then call `fleet_needs_you` for yourself so the session list shows it.
 Settle both when it is answered. Never ask in the chat.
 
-**A session's question to the owner is the owner's.** They answer it there. Add your pick with `asks pick Q N --why "…"`, and send the
+**A session's question to the owner is the owner's.** They answer it there; its pictures come with it by themselves, and `asks show-with`
+adds what is missing. Add your pick with `asks pick Q N --why "…"`, and send the
 session nothing about it. The same question from two sessions: say so in the why.
 
 **Double work and clashes.** Two sessions on one thing: tell one to stop, and say who has it. Two deploys or merges in each other's way:

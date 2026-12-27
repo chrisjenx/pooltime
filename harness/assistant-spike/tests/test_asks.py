@@ -177,11 +177,24 @@ class Asks(unittest.TestCase):
         self.s.write("sessions.json", {"sessions": [{"name": "w", "active": True}]})
         self.assertEqual(self.s.quiet(), [])
 
+    def test_the_owners_yes_is_quoted(self):
+        self.s.change("stages", lambda d: d.update(stages=[{"name": "asked", "group": "waiting"}, {"name": "look", "group": "yours"}]) or [])
+        self.one()
+        self.s.hear("Green card is better, keep the icons", source="worker cart", note=True)
+        self.s.hear("you own the cart: it is approved", source="start of cart")
+        with self.assertRaisesRegex(Refused, "no such words"):
+            self.s.owner_said("R1", "look", "it is approved")
+        with self.assertRaisesRegex(Refused, "no such words"):
+            self.s.owner_said("R1", "look", "")
+        self.assertIn('you: "green card is better"', self.s.owner_said("R1", "look", "green card is better")["passed"]["look"]["proof"])
+
     def test_question_once_and_command_line(self):
         env = {**os.environ, "ASKS_DIR": self.tmp.name}
         run = lambda *a: subprocess.run([ASKS, *a], env=env, capture_output=True, text=True)  # noqa: E731
-        self.assertIn("Q1", run("question", "Which?", "--options", "A|B", "--pick", "1").stdout)
-        self.assertIn("asked already", run("question", "which? ").stdout)
+        self.assertIn("sessions pictures", run("question", "Which?").stderr)
+        self.assertIn("At most 140", run("question", "x" * 141).stderr)
+        self.assertIn("Q1", run("question", "Which?", "--options", "A|B", "--pick", "1", "--nothing-to-see", "a rule").stdout)
+        self.assertIn("asked already", run("question", "which? ", "--nothing-to-see", "a rule").stdout)
         self.assertIn("Q1 for the owner", run("show").stdout)
         self.assertEqual(run("pass", "R1", "main", "--by", "owner").returncode, 1)
         self.one()

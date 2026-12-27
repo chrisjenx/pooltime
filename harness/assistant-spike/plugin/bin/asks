@@ -13,7 +13,11 @@ asks note R TEXT        a line in its history
 asks pass R STAGE --by session --proof TEXT
 asks check [R]          runs the approved checks
 asks try CHECK URL ..   runs a check before it is approved; changes nothing
-asks question TEXT [--options "A|B|C"] [--pick 1] [--why TEXT] [--for R]
+asks pass R STAGE --by owner --said WORDS     they said yes already: their exact words
+asks question TEXT --show FILE or --links URL,.. [--options "A|B|C"] [--pick 1] [--why TEXT] [--for R]
+                        FILE: [{"session","path","caption","said"?}], from `sessions pictures NAME`: what they need to see to answer.
+                        Nothing to see at all: --nothing-to-see WHY
+asks show-with Q FILE [--links URL,..]        gives a question its pictures afterwards
 asks pick Q N --why TEXT     your pick for a worker's question
 asks settle Q --why TEXT     a question that is no longer one
 asks close R --note TEXT
@@ -124,6 +128,8 @@ def main():
             r["last_sign"] = now()
             return r
         store.change("note", apply, text=" ".join(plain[1:]))
+    elif command == "pass" and named.get("by") == "owner":
+        store.owner_said(plain[0], plain[1], named.get("said") or "")
     elif command == "pass":
         if named.get("by") != "session":
             raise Refused("Only `--by session` here. Checks and the owner pass a stage by themselves.")
@@ -138,11 +144,27 @@ def main():
         if plain[0] not in os.listdir(store.path("checks")):
             raise Refused(f"There is no check {plain[0]}.")
         os.chmod(store.path(f"checks/{plain[0]}"), 0o700)
+    elif command == "show-with":
+        from look import attach
+        print("\n".join(attach(store, plain[0], file(), links=named.get("links", "").split(","))) or "The owner sees it with the question.")
     elif command == "question":
+        items = []
+        if len(plain[0]) > 140:
+            raise Refused("At most 140 characters, the decision first: \"Merge the exit lanes as pictured?\" What they need to know goes in --why and --show.")
+        if named.get("show"):
+            plain.append(named["show"])
+            items = file()
+        elif not named.get("nothing-to-see") and not named.get("links"):
+            raise Refused("Show the owner what they decide on: `sessions pictures NAME` has what the sessions showed and what the owner said to it. "
+                          "Put those in drafts/ and give --show FILE. If there is a look to judge and no picture, have the session make one first. "
+                          "Only for a question with nothing to see: --nothing-to-see WHY.")
         pick = int(named["pick"]) if named.get("pick") else None
         qid, new = store.ask(plain[0], [o.strip() for o in named.get("options", "").split("|") if o.strip()], pick,
                              named.get("why", ""), named.get("for", "").upper() or None)
         print(qid, "" if new else "is asked already")
+        if new and (items or named.get("links")):
+            from look import attach
+            print("\n".join(attach(store, qid, items, links=named.get("links", "").split(","))))
     elif command in ("pick", "settle"):
         with store.lock():
             asked = store.read("questions.json", [])
@@ -188,7 +210,7 @@ def main():
         print("The owner sees it in the pane. It holds once they approve.")
     elif command == "pane":
         from pane import screen
-        print(json.dumps(screen(store, int(plain[0]), plain[1:]), ensure_ascii=False))
+        print(json.dumps(screen(store, int(plain[0].split("x")[0]), plain[1:], int((plain[0].split("x") + ["0"])[1])), ensure_ascii=False))
     elif command == "rebuild":
         print(len(store.rebuild()["requests"]), "requests")
     else:
