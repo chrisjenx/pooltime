@@ -150,7 +150,7 @@ class Pane:
             out.append(line(p(f"{'▾' if whole else '▸'} Sessions {len(sessions)}", dim=True), open="sessions"))
             out += [self.door(s["name"], "    " + ("● " if s["active"] else "○ ")) for s in sessions] if whole else []
         out += self.learning() if self.data["stages"] else []
-        out += [line(), line(p(cut("  keys: ctrl+x tab, ↑ ↓, enter" + (", 1-3" if self.asked and self.asked[0]["who"] == "assistant" else "") + " · esc: back", self.columns), dim=True))]
+        out += [line(), line(p("  " + cut("keys: ctrl+x tab, ↑ ↓, enter" + (", 1-3" if self.asked and self.asked[0]["who"] == "assistant" else "") + " · esc: back", self.columns - 2), dim=True))]
         return out
 
     def groups(self, still, used):
@@ -250,7 +250,7 @@ class Pane:
         words += [f"decided for you {len(made)}"] if made else []
         out = [line(p(cut(("▾ " if whole else "▸ ") + " · ".join(words), self.columns), dim=True), open="learned")]
         if whole:
-            out += [line(p(cut(f"    {k}: {x[0]} of {x[1]}", self.columns), dim=True)) for k, x in sorted(counts.items())]
+            out += [line(p("    " + cut(f"{k}: {x[0]} of {x[1]}", self.columns - 5), dim=True)) for k, x in sorted(counts.items())]
             for r in rules:
                 out += [line(p("    " + x)) for x in wrap(f"I decide: {r['text']}", self.columns - 5, 3)] + [line(p("      ask me again", dim=True), fill=f"end {r['id']}")]
             for d in made[-5:]:
