@@ -13280,6 +13280,71 @@ mod tests {
         }
     }
 
+    /// Another session's `fleet_answer` with `words` to the dialog `q` of `s-safe`: whether that took it.
+    async fn passed_on(state: &Arc<FleetState>, q: &str, words: &str) -> bool {
+        use crate::fleet::server::auth::{CodeTrust, JoinCode, Role, JOIN_TTL};
+        use tower::ServiceExt;
+        let url = "https://fleet.example";
+        let code =
+            state
+                .auth
+                .create_join_code(Role::Machine, "m1", JOIN_TTL, url, CodeTrust::System);
+        let code = JoinCode::decode(&code.unwrap()).unwrap().code;
+        let token = state.auth.redeem(&code).unwrap().0;
+        let args = serde_json::json!({"session": "s-safe",
+            "answers": [{"question": q, "words": words}]});
+        let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "fleet_answer", "arguments": args}});
+        let req = axum::http::Request::post("/fleet/v1/fleet-mcp/default")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::from(msg.to_string()));
+        let app = crate::fleet::server::router(state.clone());
+        let resp = app.oneshot(req.unwrap()).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+        let v: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        v["result"]["isError"] == false
+    }
+
+    /// The item of a dialog closes when a session passes the owner's answer on, as when they answer
+    /// it there; only then does it say that they did. A session at `off` takes one too.
+    #[tokio::test]
+    async fn a_dialog_answered_through_fleet_answer_closes_its_item() {
+        const Q: &str = "Which layout do you want?";
+        const CAPS: &[&str] = &[
+            capability::PEEK,
+            capability::REPLY,
+            capability::JUDGE,
+            capability::JUDGE_FACTS,
+            capability::JUDGE_DIALOG,
+            capability::DIALOG_ANSWERS,
+        ];
+        for passes_on in [true, false] {
+            let mut t = Story::new().await;
+            (t.caps, t.told.live) = (CAPS, true);
+            t.told.dialog(Q);
+            let needs = format!("answer: {Q} (A / B)");
+            t.goes(SessionState::Blocked, Some(&needs)).await;
+            let (item, _, pushes) = t.at().await;
+            let id = item.expect("listed").id;
+            if passes_on {
+                assert!(passed_on(&t.state, Q, "Yes.").await);
+            }
+            t.told.answered(&[Q]).says("Building it.");
+            t.goes(SessionState::Working, None).await;
+            assert_eq!(t.at().await, (None, 1, pushes));
+            let closed = a(&t.state).store().item(id).unwrap().unwrap();
+            assert_eq!(closed.resolution, Some(Resolution::ResolvedWithoutYou));
+            assert_eq!(closed.answered.is_none(), passes_on, "{closed:?}");
+        }
+        let mut t = Story::new().await;
+        t.caps = CAPS;
+        level(&t.state, "default", "o/shop", Level::Off, Care::Normal);
+        t.told.dialog(Q);
+        t.goes(SessionState::Blocked, Some("answer: ...")).await;
+        assert!(open(&t.state).is_empty());
+        assert!(passed_on(&t.state, Q, "Yes.").await);
+    }
+
     #[tokio::test]
     async fn a_dialog_about_something_else_loses_no_question_in_the_text() {
         let mut t = Story::new().await;

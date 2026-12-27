@@ -2835,8 +2835,9 @@ line to each (`Header: answer`), or answer each question by itself, as follows.
 #### Each question of a dialog its own answer
 
 The pooltime plugin has a hook that Claude Code runs beside an open `AskUserQuestion` dialog. It
-waits for an answer from a view, while you can still answer the dialog in the session. The first
-answer counts. In place of `text`, the route above takes `answers` (`assistant_answers` in
+waits for an answer from a view, or one that another session passes on
+([`fleet_answer`](#answering-another-sessions-question-fleet_answer)), while you can still answer the dialog in
+the session. The first answer counts. In place of `text`, the route above takes `answers` (`assistant_answers` in
 `server_capabilities`):
 
 ```json
@@ -5915,7 +5916,7 @@ sleeping ones and ones that run without prompts included. See the trust note bel
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, `fleet_move` and `fleet_tag` (below), and `fleet_needs_you`
+tools, `fleet_move`, `fleet_tag` and `fleet_answer` (below), and `fleet_needs_you`
 ([Sessions that need you while they work](#sessions-that-need-you-while-they-work)). Files and apps go between machines over SSH
 ([Fetching files and showing apps over SSH](#fetching-files-and-showing-apps-over-ssh)): the
 `fleet_fetch`, `fleet_show_app` and `fleet_action_status` tools of earlier versions are gone, and
@@ -5984,6 +5985,34 @@ answer them or count them under "need you".
 
 The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
 tag of a session no machine has listed for 90 days is forgotten.
+
+### Answering another session's question: `fleet_answer`
+
+`fleet_answer { session, answers, dialog, from }` puts your answer into the question dialog that another
+session of the same profile has open, on any machine. It is for a session that shows you the questions of
+others: you pick there, and it passes on what you chose, in your words. The tool tells sessions never to answer
+from their own judgement; the server can't check that. It works whatever the Assistant's level is, and with the Assistant off.
+
+- `session`: its id, job id or exact name.
+- `answers`: a list of `{question, picked, words, note}`, as in
+  [Each question of a dialog its own answer](#each-question-of-a-dialog-its-own-answer). The dialog closes with
+  them, so a question left out counts as skipped.
+- `dialog`, optional: the id of the dialog's tool call. Refused when another dialog is open by now.
+- `from`, optional: the caller's own session id. Its own dialog is refused; without `from` the server can't tell,
+  as it knows only the caller's machine.
+
+The server looks at the session first and sends the answer only when a dialog is open that has those questions and
+labels, and only to the [hook that waits beside it](#each-question-of-a-dialog-its-own-answer). It never goes as a
+message. The caller hears one of these:
+
+| What it hears | When |
+|---|---|
+| the session took the answer | it is in the dialog; says how many questions got none |
+| nothing was sent | no dialog is open, another one is, the answer doesn't fit it, the session can't be looked at, or no hook waits: then open the session and answer there |
+| it was answered already | you or another view were first; this answer was not used |
+| not sure | the machine did not confirm it: look at the session before sending it again |
+
+An open item of the Assistant's for that dialog closes at the next look, as when you answer in the session.
 
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 

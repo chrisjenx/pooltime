@@ -281,7 +281,7 @@ async fn send_reply(
 }
 
 /// The code of a refused answer whose dialog had one already.
-const FIRST: &str = "answered_first";
+pub(super) const FIRST: &str = "answered_first";
 
 /// The code of a refused answer that picks an option with a hidden part.
 const HIDDEN_LABEL: &str = "hidden_label";
@@ -299,9 +299,29 @@ fn sayable(answers: &[DialogAnswer]) -> Result<(), ApiError> {
     .coded(HIDDEN_LABEL))
 }
 
+/// Have `answers` name the `questions` of the open dialog as it does itself: an item says one
+/// shorter, and without the home folder's name. One that fits several keeps the name it has.
+pub(super) fn own_names(
+    (s, p): (&FleetSession, &Peek),
+    stall: StallKind,
+    questions: &[Question],
+    answers: &mut [DialogAnswer],
+) {
+    let said = asked_of(s, p, stall).map_or(Vec::new(), |a| a.dialog);
+    for a in answers {
+        if questions.iter().any(|o| o.question == a.question) {
+            continue;
+        }
+        let mut at = (said.iter().zip(questions)).filter(|(i, _)| i.question == a.question);
+        if let (Some((_, own)), None) = (at.next(), at.next()) {
+            a.question.clone_from(&own.question);
+        }
+    }
+}
+
 /// Send the owner's `answers` to the open `dialog`, each to its own question, through the hook that
 /// waits beside it. `false`: none does, or its machine knows nothing of them, and nothing was sent.
-async fn send_answers(
+pub(super) async fn send_answers(
     state: &Shared,
     machine: &str,
     session_id: &str,
@@ -704,7 +724,7 @@ fn mark_hooks<'a>(snap: &Snapshot, items: impl IntoIterator<Item = &'a mut Item>
 
 /// The online session `session_id` and a quiet peek of it; `None` when it is not online or the
 /// peek fails.
-async fn peek_session(state: &Shared, session_id: &str) -> Option<(FleetSession, Peek)> {
+pub(super) async fn peek_session(state: &Shared, session_id: &str) -> Option<(FleetSession, Peek)> {
     let s = state
         .snapshot()
         .sessions
@@ -896,15 +916,7 @@ async fn answer(
                 last = is_last(&s, &p);
                 dialog = stall::expects(&s, &p);
                 if let (Some(q), false) = (stall::open_dialog(&p), req.answers.is_empty()) {
-                    // An item says a question shorter, and without the home folder's name.
-                    let said = asked_of(&s, &p, item.stall).map_or(Vec::new(), |a| a.dialog);
-                    for a in &mut req.answers {
-                        let own = q.questions.iter().any(|o| o.question == a.question);
-                        let at = said.iter().position(|i| i.question == a.question);
-                        if let (false, Some(o)) = (own, at.and_then(|i| q.questions.get(i))) {
-                            a.question.clone_from(&o.question);
-                        }
-                    }
+                    own_names((&s, &p), item.stall, &q.questions, &mut req.answers);
                     dialog::places(&q.questions, &req.answers)
                         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
                     (asks, in_dialog) = (q.questions.clone(), true);
@@ -6421,6 +6433,30 @@ mod tests {
             _ => None,
         });
         assert_eq!(sent, Some(long));
+    }
+
+    /// Two long questions that read the same once cut: the answer names neither.
+    #[tokio::test]
+    async fn a_shortened_name_that_fits_two_questions_is_left_as_it_is() {
+        let mut p = two_questions();
+        let asks = &mut p.question.as_mut().unwrap().questions;
+        for (i, q) in asks.iter_mut().enumerate() {
+            q.question = format!("Which one? {} {i}", "x".repeat(20_000));
+        }
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        at_a_dialog(&state, true);
+        let s = state.snapshot().sessions.remove(0);
+        let short = asked_of(&s, &p, StallKind::Question).unwrap().dialog;
+        assert_eq!(short[0].question, short[1].question);
+        let mut answers = [DialogAnswer {
+            question: short[0].question.clone(),
+            ..DialogAnswer::default()
+        }];
+        let before = answers.clone();
+        let asks = &p.question.as_ref().unwrap().questions;
+        own_names((&s, &p), StallKind::Question, asks, &mut answers);
+        assert_eq!(answers, before);
     }
 
     /// Answers by question to a question in the session's text: one message.
