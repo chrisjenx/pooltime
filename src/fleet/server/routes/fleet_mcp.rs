@@ -1012,7 +1012,8 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             left - skipped
         ));
     }
-    let sent = super::assistant::answer_dialog(state, &s, &passed.dialog, asked, passed.answers);
+    let sent =
+        super::assistant::answer_dialog(state, caller, &s, &passed.dialog, asked, passed.answers);
     let (outcome, said) = match sent.await {
         Ok(()) => {
             let skipped = match left {

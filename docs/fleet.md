@@ -6035,7 +6035,8 @@ message. The caller hears one of these:
 | not sure | nothing confirmed it: look at the session before sending it again |
 
 With the Assistant on, it counts as your answer from a view: the dialog's own item is closed as answered, with what you
-said, and the session's other questions stay listed.
+said, and the session's other questions stay listed. The activity says that it came through a session, and on which
+machine; such an answer never counts in [the figures](#figures-and-suggestions) that a raise of the level goes by.
 
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 
