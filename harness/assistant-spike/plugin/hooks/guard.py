@@ -15,8 +15,9 @@ READING = re.compile(r"^(get|list|search|read|query|view|retrieve|describe|resol
 
 
 def split(command):
-    """The words of one plain command, or why it isn't one."""
-    quote, i = None, 0
+    """The commands in one line, each as its words, or why it can't be read. They may be joined; nothing is written to a file."""
+    command = re.sub(r"\s2>(&1|/dev/null)(?=[\s;|&]|$)", " ", command)
+    parts, begin, quote, i = [], 0, None, 0
     while i < len(command):
         c = command[i]
         if quote != "'" and (c == "`" or command.startswith("$(", i) or command.startswith("${", i)):
@@ -28,11 +29,20 @@ def split(command):
             quote = None if c == quote else quote
         elif c in "'\"":
             quote = c
-        elif c in ";&|<>\n":
-            return None, "one command at a time, and nothing written to files"
+        elif c in "<>()":
+            return None, "nothing is read from or written to files this way"
+        elif c in ";|&\n":
+            wide = 2 if command[i:i + 2] in ("&&", "||") else 1
+            if c == "&" and wide == 1:
+                return None, "use run_in_background, not &"
+            parts.append(command[begin:i])
+            i += wide
+            begin = i
+            continue
         i += 1
+    parts.append(command[begin:])
     try:
-        return shlex.split(command), None
+        return [w for w in map(shlex.split, parts) if w], None
     except ValueError as why:
         return None, str(why)
 
@@ -43,32 +53,55 @@ def inside(path, roots, cwd):
 
 
 def bash(command, store, cwd):
-    words, why = split(command.strip())
+    commands, why = split(command.strip())
     if why:
         return why
-    if not words:
-        return "nothing to run"
+    for words in commands:
+        no = one(words, store, cwd, piped=len(commands) > 1)
+        if no:
+            return f"`{' '.join(words)[:60]}`: {no}"
+    return None if commands else "nothing to run"
+
+
+def one(words, store, cwd, piped=False):
     name, args = words[0], words[1:]
     if name == "asks":
         return "Only the owner approves and only a person rebuilds." if args[:1] in (["rebuild"], ["approve"]) else None
     if name == "sessions":
-        return None if args[:1] and args[0] in ("next", "peek", "safe-to-remove", "list") else ONLY
+        if args[:1] == ["next"]:
+            return "run `sessions next` alone" if piped else None
+        return None if not args or args[0] in ("peek", "safe-to-remove", "list") else ONLY
+    if name in ("pwd", "true", "echo", "sort", "uniq", "date"):
+        return ONLY if any(a.startswith(("-o", "--output")) for a in args) else None
     if name in READS:
         roots = [cwd, store.dir, store.settings().get("repo") or cwd]
-        if any(a.startswith("-") and name == "tail" and "f" in a.lstrip("-")[:1] for a in args):
+        if name == "tail" and any(re.match(r"-\w*f|--follow", a, re.I) for a in args):
             return "`tail -f` never ends. `sessions next` waits for news."
         paths = [a for a in args if not a.startswith("-")][1 if name == "grep" else 0:]
-        out = [p for p in paths if not inside(p, roots, cwd)]
+        out = [p for p in paths if not inside(p, roots, cwd) and not p.isdigit()]
         return f"Outside the project and the list: {out[0]}. `sessions peek NAME` reads a session." if out else None
     if name == "git":
         if any(a.startswith(("--output", "--ext-diff", "-c", "--exec", "--upload-pack", "-C")) for a in args):
             return ONLY
-        if args[:1] and args[0] in GIT or args[:2] in (["branch", "--list"], ["worktree", "list"]):
+        if args[:1] and args[0] in GIT or args[:2] in (["branch", "--list"], ["worktree", "list"], ["remote", "-v"]):
             return None
         return ONLY
     if name == "gh":
-        return None if len(args) > 1 and args[1] in GH.get(args[0], ()) and "--web" not in args else ONLY
+        return github(args, (store.settings().get("project") or "").lower())
     return ONLY
+
+
+def github(args, project):
+    for n, a in enumerate(args):
+        where = args[n + 1] if a in ("-R", "--repo") and n + 1 < len(args) else a.split("=", 1)[1] if a.startswith("--repo=") else a[2:] if re.match(r"-R.", a) else None
+        if where is None and re.match(r"https://github\.com/", a):
+            where = "/".join(a.split("/")[3:5])
+        if where is not None and where.lower().removeprefix("https://github.com/") != project:
+            return f"Only this project's repository, {project}."
+    if args[:1] == ["api"]:  # a plain read
+        flags = {a.split("=")[0] for a in args[1:] if a.startswith("-")}
+        return None if len(args) > 1 and args[1].lstrip("/").lower().startswith(f"repos/{project}/") and flags <= {"--jq", "-q", "--paginate"} else ONLY
+    return None if args[:2] == ["repo", "view"] and len(args) < 3 or len(args) > 1 and args[1] in GH.get(args[0], ()) and "--web" not in args else ONLY
 
 
 def removing(given, store):
@@ -84,6 +117,8 @@ def removing(given, store):
 
 
 def verdict(tool, given, store, cwd):
+    if tool in store.settings().get("refuse", []):
+        return "Not in this try-out. Go on without it."
     if tool == "Bash":
         return bash(given.get("command", ""), store, cwd)
     if tool in ("Write", "Edit"):

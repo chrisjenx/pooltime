@@ -231,7 +231,7 @@ class Pane:
 
         def part(title, rows, note=""):
             if rows:
-                out.append(line(p(title, bold=True), p("  " + note if note else "", dim=True)))
+                out.append(line(p(title, bold=True), p("  " + cut(note, c - width(title) - 2) if note else "", dim=True)))
                 out.extend(rows)
                 out.append(line())
         stages = " → ".join(s["name"] + ("*" if s["group"] == "yours" else "") for s in page["stages"])

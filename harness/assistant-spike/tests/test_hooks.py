@@ -10,6 +10,13 @@ ALLOWED = """asks show
 asks note R1 'costs $(5) `x`'
 asks sort M1 drafts/m1.json
 sessions next
+sessions
+sessions; echo ---; sessions list
+git remote -v; git log --oneline -15 2>&1 | head -5
+cat README.md 2>/dev/null || true
+gh pr list -R o/shop --state merged
+gh api repos/o/shop/contents/x --jq .name
+gh pr view https://github.com/o/shop/pull/4
 sessions peek "shop: cart copy"
 ls
 cat README.md
@@ -41,13 +48,21 @@ gh release create v1
 gh workflow run deploy
 cat a > b
 cat a | sh
+cat a 2> b
+ls & sleep 1
+sessions next | head
+gh pr list -R o/other
+gh pr list --repo=o/other
+gh pr view https://github.com/o/other/pull/4
+gh api repos/o/other/contents/x
+gh api repos/o/shop/issues -f title=x
+gh api repos/o/shop/issues --method POST
 cat /etc/passwd
 cat ~/.ssh/config
 cat ../../../../../../../etc/hosts
 tail -f log
 asks note R1 "$(id)"
 asks note R1 "`id`"
-echo hi
 touch x
 rm -rf x
 python3 -c 1
@@ -66,6 +81,7 @@ class Hooks(unittest.TestCase):
         self.cwd = os.path.join(self.tmp.name, "work")
         os.makedirs(self.cwd)
         self.s = Store(os.path.join(self.tmp.name, "asks"))
+        self.s.write("settings.json", {"project": "o/shop"})
 
     def guard(self, tool, **given):
         return guard.verdict(tool, given, self.s, self.cwd)
@@ -86,7 +102,7 @@ class Hooks(unittest.TestCase):
         for tool in ("AskUserQuestion", "Skill", "NotebookEdit", "mcp__f__fleet_move", "mcp__linear__CreateIssue", "Whatever"):
             self.assertTrue(self.guard(tool), tool)
         self.assertIsNone(self.guard("mcp__linear__ListIssues"))
-        self.s.write("settings.json", {"tracker_tools": ["mcp__linear__CreateIssue"]})
+        self.s.write("settings.json", {"project": "o/shop", "tracker_tools": ["mcp__linear__CreateIssue"]})
         self.assertIsNone(self.guard("mcp__linear__CreateIssue"))
 
     def test_removal(self):
@@ -102,7 +118,7 @@ class Hooks(unittest.TestCase):
 
     def test_heard_and_not(self):
         for t in ('<cross-session-message from="x">hi</cross-session-message>', "<task-notification>x", "/compact", "/crew:x y", " ",
-                  "This session is being continued from a previous conversation"):
+                  "This session is being continued from a previous conversation", "<assistant-start>\nset up"):
             self.assertIsNone(hear.hear(t, self.s), t)
         self.assertEqual(self.s.messages(), [])
         self.assertIn("M1", hear.hear("fix it [Image: source: /tmp/a b.png] and ~/x/y.jpg", self.s))

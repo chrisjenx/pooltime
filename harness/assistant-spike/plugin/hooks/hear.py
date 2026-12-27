@@ -2,7 +2,7 @@
 import hashlib, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-TAGGED = re.compile(r"^\s*(<(cross-session-message|agent-message|task-notification|system-reminder|local-command|command-)|\[SYSTEM|"
+TAGGED = re.compile(r"^\s*(<(assistant-start|cross-session-message|agent-message|task-notification|system-reminder|local-command|command-)|\[SYSTEM|"
                     r"\[Cross-session|This session is being continued)")
 PICTURE = re.compile(r"\[Image[^\]]*?source: ([^\]]+)\]|(?<![\w/])((?:~|/)[^\s'\"\]]+\.(?:png|jpe?g|gif|webp))", re.I)
 

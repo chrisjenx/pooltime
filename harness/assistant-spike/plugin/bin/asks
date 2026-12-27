@@ -154,6 +154,14 @@ def main():
         store.close(plain[0], named["note"])
     elif command == "propose":
         page = file()
+        long = [s["name"] for s in page.get("stages", []) if len(s.get("name", "")) > 14]
+        long += [w for key, most in (("wrong", 90), ("looks", 60), ("questions", 140)) for w in page.get(key, []) if len(w) > most]
+        if len(page.get("tried", "")) > 40:
+            long.append(page["tried"])
+        if long:
+            raise Refused("Too long for the page. Stage names 14 characters, tried 40, looks 60, wrong 90, questions 140:\n" + "\n".join(long))
+        if len(page.get("wrong", [])) > 4 or len(page.get("questions", [])) > 3 or len(page.get("looks", [])) > 4:
+            raise Refused("At most 4 wrong, 4 looks and 3 questions: only what changes what the owner decides.")
         for s in page.get("stages", []):
             if s.get("group") not in ("waiting", "moving", "yours", "done") or not s.get("name"):
                 raise Refused(f"A stage has a name and a group (waiting, moving, yours, done): {s}")
