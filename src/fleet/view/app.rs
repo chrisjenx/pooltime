@@ -22,6 +22,7 @@ use crate::fleet::proto::{
 use crate::fleet::server::placement::{
     choose, default_target, parse_target, Candidate, PlacementError, Request, Target, Weights,
 };
+use crate::fleet::server::registry::named;
 use crate::util::now_ms;
 
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
@@ -536,7 +537,7 @@ pub struct App {
     /// The session to open next: a clicked link's, or the one gone back to.
     linked: Option<Linked>,
     /// The sessions that links were clicked in on the way to the one being opened, oldest first:
-    /// leaving it goes back to the last. Set only by [`App::linked_or`].
+    /// leaving it goes back to the last. Set only by [`App::open_linked`].
     pub(super) trail: Vec<String>,
     /// The session an attach just ended on, and when: a move first seen soon after closed it.
     left: Option<(String, Instant)>,
@@ -1332,18 +1333,32 @@ impl App {
         self.left_into_move(now);
     }
 
+    /// The session a link names `id`, by the fleet's own rule ([`named`]); not one just removed
+    /// here.
+    fn linkable(&self, id: &str) -> Option<&FleetSession> {
+        named(&self.snap.sessions, &[], id)
+            .filter(|s| !self.pending.removed.contains_key(&s.info.session_id))
+    }
+
+    /// The ids a link names `s` by.
+    pub fn link_ids(&self, s: &FleetSession) -> Vec<String> {
+        let id = &s.info.session_id;
+        let mut ids = s.info.other_ids.clone();
+        ids.retain(|o| {
+            self.linkable(o)
+                .is_some_and(|other| other.info.session_id == *id)
+        });
+        ids.push(id.clone());
+        ids
+    }
+
     /// `s`, opened over `trail`, was left by `end`: a clicked link opens its session next, and
     /// leaving goes back to where the link was clicked. One that ended by itself goes to the
     /// list, which says why.
     pub fn follow(&mut self, s: &FleetSession, end: &End, mut trail: Vec<String>) {
         self.linked = match end {
             End::Open(id) => {
-                if *id != s.info.session_id {
-                    trail.push(s.info.session_id.clone());
-                    if trail.len() > TRAIL_MAX {
-                        trail.remove(0);
-                    }
-                }
+                trail.push(s.info.session_id.clone());
                 let id = id.clone();
                 Some(Linked { id, trail })
             }
@@ -1352,26 +1367,32 @@ impl App {
         };
     }
 
+    /// Whether [`App::open_linked`] has a session to open: until then what is typed is dropped,
+    /// as it was meant for the session just left.
     pub fn has_linked(&self) -> bool {
         self.linked.is_some()
     }
 
-    /// `action`, or when it is none, opening the session [`App::follow`] set: only one listed
-    /// here, in the profiles shown.
-    pub fn linked_or(&mut self, action: Action, now: Instant) -> Action {
-        let Some(Linked { id, trail }) = self.linked.take() else {
-            return action;
+    /// Open the session [`App::follow`] set, if there is one: only one listed here, in the
+    /// profiles shown.
+    pub fn open_linked(&mut self, now: Instant) -> Action {
+        let Some(Linked { id, mut trail }) = self.linked.take() else {
+            return Action::None;
         };
-        if action != Action::None {
-            return action;
-        }
-        let row = self.snap.sessions.iter().find(|s| s.info.session_id == id);
-        let why = match row {
+        let why = match self.linkable(&id) {
             Some(s) if !self.profile.matches(&s.info) => {
                 "that session is in a profile not shown here (p changes it)"
             }
             Some(s) => {
                 let s = s.clone();
+                // Clicked in this same session (it was not known by that id then): nothing to
+                // go back to.
+                let last = trail.last().and_then(|t| self.linkable(t));
+                if last.is_some_and(|t| t.info.session_id == s.info.session_id) {
+                    trail.pop();
+                }
+                let over = trail.len().saturating_sub(TRAIL_MAX);
+                trail.drain(..over);
                 self.waiting_open = None;
                 self.left = None;
                 // One that has to be waited for is waited for in the list, and leads back there.
@@ -4043,7 +4064,7 @@ mod tests {
     fn leave(a: &mut App, from: &str, end: End) -> Option<String> {
         let (s, trail) = (listed(a, from), std::mem::take(&mut a.trail));
         a.follow(&s, &end, trail);
-        match a.linked_or(Action::None, Instant::now()) {
+        match a.open_linked(Instant::now()) {
             Action::Attach(s) => Some(s.info.session_id),
             Action::None => None,
             other => panic!("{other:?}"),
@@ -4072,10 +4093,27 @@ mod tests {
             leave(&mut a, "2", to("1"));
         }
         assert_eq!(a.trail.len(), TRAIL_MAX);
-        // What the owner did in the list meanwhile comes first.
-        a.follow(&listed(&a, "1"), &to("2"), Vec::new());
-        assert_eq!(a.linked_or(Action::Quit, Instant::now()), Action::Quit);
-        assert!(!a.has_linked());
+    }
+
+    #[test]
+    fn a_link_may_name_a_session_by_another_of_its_ids() {
+        let mut a = app();
+        let to = |id: &str| End::Open(id.into());
+        let mut others = |i: usize, ids: &[&str]| {
+            a.snap.sessions[i].info.other_ids = ids.iter().map(|s| s.to_string()).collect();
+        };
+        // Session 1 went by 3 once too, which is another's own id now; `both` names two.
+        others(0, &["1-old", "3", "both"]);
+        others(1, &["2-old", "both"]);
+        assert_eq!(leave(&mut a, "1", to("2-old")).as_deref(), Some("2"));
+        assert_eq!(leave(&mut a, "2", End::Returned).as_deref(), Some("1"));
+        assert_eq!(leave(&mut a, "1", to("3")).as_deref(), Some("3"));
+        assert_eq!(leave(&mut a, "1", to("both")), None, "never a guess");
+        // To itself by its other id: nothing to go back to.
+        a.trail.clear();
+        assert_eq!(leave(&mut a, "1", to("1-old")).as_deref(), Some("1"));
+        assert!(a.trail.is_empty());
+        assert_eq!(a.link_ids(&listed(&a, "1")), ["1-old", "1"]);
     }
 
     #[test]
@@ -4085,6 +4123,10 @@ mod tests {
         assert_eq!(leave(&mut a, "1", End::Open("nope".into())), None);
         assert!(said(&a).contains("not in the list"), "{}", said(&a));
         assert!(!a.has_linked() && a.trail.is_empty());
+        // Just removed here, though the fleet still lists it.
+        a.pending.removed.insert("3".into(), Instant::now());
+        assert_eq!(leave(&mut a, "1", End::Open("3".into())), None);
+        assert!(said(&a).contains("not in the list"), "{}", said(&a));
         // In a profile that is not shown.
         let i = a
             .snap

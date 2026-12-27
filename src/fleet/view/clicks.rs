@@ -44,8 +44,8 @@ pub struct Clicks {
 pub struct Judged {
     /// What goes to the session.
     pub pass: Vec<u8>,
-    /// The links clicked.
-    pub open: Vec<String>,
+    /// The links clicked, each with how much of `pass` was typed before it.
+    pub open: Vec<(String, usize)>,
 }
 
 impl Clicks {
@@ -73,7 +73,7 @@ impl Clicks {
                             *url == down.url && now.saturating_duration_since(*t) < DOUBLE
                         });
                         if !again {
-                            out.open.push(down.url.clone());
+                            out.open.push((down.url.clone(), out.pass.len()));
                         }
                         self.opened = Some((down.url, now));
                         continue;
@@ -153,8 +153,11 @@ mod tests {
     fn a_click_on_a_link_opens_it_and_never_reaches_the_session() {
         let (mut c, now) = (Clicks::default(), Instant::now());
         let j = c.input(b"\x1b[<0;11;5M\x1b[<0;11;5m", now, link);
-        assert_eq!(j.open, ["https://example.com/a"]);
+        assert_eq!(j.open, [("https://example.com/a".to_owned(), 0)]);
         assert!(j.pass.is_empty());
+        // What was typed around it goes on, and it says what came first.
+        let j = Clicks::default().input(b"hi\x1b[<0;11;5M\x1b[<0;11;5m!", now, link);
+        assert_eq!((j.open[0].1, &j.pass[..]), (2, &b"hi!"[..]));
         // In reads of its own, the pointer reported still in between.
         let later = now + Duration::from_secs(2);
         assert_eq!(run(&mut c, "\x1b[<0;12;5M", later), (String::new(), 0));

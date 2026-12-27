@@ -50,6 +50,10 @@ const RESEND_SLOW: Duration = Duration::from_secs(30);
 const RESEND_STOP: Duration = Duration::from_secs(10 * 60);
 /// A child that has drawn nothing this long after leaving gets its key anyway.
 const READY_WAIT: Duration = Duration::from_secs(5);
+/// What was typed right before the click that left goes to the child first, for at most this
+/// long; its leave key follows after [`LAST_GAP`], so it is read as a key of its own.
+const LAST_FOR: Duration = Duration::from_secs(2);
+const LAST_GAP: Duration = Duration::from_millis(100);
 /// Replies to terminal queries the child sent land after the relay ends; they are dropped
 /// until the input has been quiet this long, for at most [`SETTLE_MAX`], instead of being
 /// read as typed keys. The terminal answers within milliseconds, so keys typed just after
@@ -842,6 +846,27 @@ fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Write what of `data` a terminal that is ready takes, without waiting for more room. Its
+/// descriptor is made non-blocking only meanwhile: the [`Keeper`] shares that.
+fn write_ready(fd: RawFd, data: &[u8]) -> io::Result<usize> {
+    // SAFETY: fcntl on an open descriptor; `data` is a valid buffer of the length passed.
+    let (n, e) = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = libc::write(fd, data.as_ptr().cast(), data.len());
+        let e = io::Error::last_os_error();
+        libc::fcntl(fd, libc::F_SETFL, flags);
+        (n, e)
+    };
+    match e.kind() {
+        _ if n >= 0 => Ok(n as usize),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => Ok(0),
+        _ => Err(e),
+    }
+}
+
 fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         // SAFETY: `buf` is a valid writable buffer of the length passed.
@@ -1058,6 +1083,7 @@ fn relay(
         .map_or((24, 80), |w| (w.ws_row, w.ws_col));
     let mut screen = vt100::Parser::new(dim(rows, 24), dim(cols, 80), 0);
     let mut notice = None;
+    let mut last = Vec::new();
     let res = pump(
         master.as_raw_fd(),
         io,
@@ -1067,6 +1093,7 @@ fn relay(
         &mut screen,
         keeper.as_mut(),
         &mut notice,
+        &mut last,
     );
     let (end, sent) = match res {
         Ok((end, sent)) => (Ok(end), sent),
@@ -1095,13 +1122,23 @@ fn relay(
             if flags.hangup.load(Ordering::Relaxed) {
                 break true;
             }
+            let to_write = if last.is_empty() { 0 } else { libc::POLLOUT };
             let mut p = [libc::pollfd {
                 fd: m,
-                events: libc::POLLIN,
+                events: libc::POLLIN | to_write,
                 revents: 0,
             }];
             wait_readable(&mut p, 100);
-            if p[0].revents != 0 {
+            if p[0].revents & to_write != 0 {
+                match write_ready(m, &last) {
+                    Ok(n) => drop(last.drain(..n)),
+                    Err(_) => last.clear(),
+                }
+                if last.is_empty() {
+                    leaver.next = Instant::now() + LAST_GAP;
+                }
+            }
+            if p[0].revents & !to_write != 0 {
                 match read_fd(m, &mut buf) {
                     Ok(n) if n > 0 => screen.process(&buf[..n]),
                     // The child closed its terminal: it is going.
@@ -1115,6 +1152,12 @@ fn relay(
                 k.hint(screen.screen());
             }
             let now = Instant::now();
+            if !last.is_empty() {
+                if now - left < LAST_FOR {
+                    continue;
+                }
+                last.clear();
+            }
             if let Some(key) = leaver.due(now, screen.screen()) {
                 let _ = write_all_fd(m, key);
             }
@@ -1398,6 +1441,8 @@ pub struct PtyIo<'a> {
     /// Opens a link clicked in a session on another machine ([`super::clicks`]); None leaves
     /// every click to the session but one on a link of pooltime's own.
     pub open: Option<OpenLink<'a>>,
+    /// The ids links name the open session by: a click on one does nothing.
+    pub own: &'a [String],
 }
 
 /// See [`PtyIo::open`].
@@ -1568,6 +1613,7 @@ fn pasted_path(path: &str) -> Vec<u8> {
 /// token ([`super::marks`]). While the helper says its link is down, the session's screen
 /// stays with `notice` over it and nothing typed goes on but the ways out (`Ctrl+]`, `←` at
 /// an empty prompt); the attach it then gets back is held and shown afresh, as an opening is.
+/// `last`: what the child is still to get before it is asked out.
 #[allow(clippy::too_many_arguments)]
 fn pump(
     m: RawFd,
@@ -1578,6 +1624,7 @@ fn pump(
     screen: &mut vt100::Parser,
     mut keeper: Option<&mut Keeper>,
     notice: &mut Option<Notice>,
+    last: &mut Vec<u8>,
 ) -> io::Result<(End, bool)> {
     let PtyIo {
         input,
@@ -1587,6 +1634,7 @@ fn pump(
         ending,
         paste,
         open,
+        own,
     } = io;
     let mut buf = vec![0u8; 65536];
     let started = Instant::now();
@@ -1851,9 +1899,14 @@ fn pump(
                         let judged = clicks.input(&data, now, |r, c| {
                             out.url_at(r, c).filter(|u| open.is_some() || is_own(u))
                         });
-                        for url in &judged.open {
+                        for (url, before) in &judged.open {
                             if let Some(id) = session_of(url) {
-                                // What else was typed in this read goes nowhere.
+                                if own.iter().any(|o| o == id) {
+                                    continue;
+                                }
+                                // What came before the click goes to the session first (the end
+                                // of a paste, say); what came after it goes nowhere.
+                                *last = judged.pass[..*before].to_vec();
                                 return Ok((End::Open(id.to_owned()), false));
                             }
                             if let Some(open) = open.filter(|_| !is_own(url)) {
@@ -2590,11 +2643,13 @@ pub fn settle_input() {
 
 /// Attach on the real terminal: raw mode and window-size sync around the relay, everything
 /// restored afterwards. The caller runs [`settle_input`] once it has redrawn.
-/// While the session is not shown yet, `interstitial` draws the view's opening screen.
+/// While the session is not shown yet, `interstitial` draws the view's opening screen. `own`:
+/// see [`PtyIo::own`].
 pub fn attach(
     launch: Launch,
     session: &str,
     links: Option<&Target>,
+    own: &[String],
     paste: Option<PasteImage>,
     mut interstitial: Option<Interstitial>,
 ) -> io::Result<End> {
@@ -2622,6 +2677,7 @@ pub fn attach(
         ending: Some(super::ending::flag()),
         paste,
         open: crate::cli::client::may_open_browser().then_some(&open_here as OpenLink),
+        own,
     };
     let size = winsize(0);
     let res = launch
@@ -2798,6 +2854,7 @@ mod tests {
             ending: None,
             paste: None,
             open: None,
+            own: &[],
         }
     }
 
@@ -3123,14 +3180,19 @@ mod tests {
         assert!(opened[0].ends_with("docs/a.md"), "{opened:?}");
     }
 
-    /// A click on the session's own link to `url`, with `then` typed right after it: how the
-    /// relay ended, and the first 3 bytes the session got.
-    fn click_on_link(url: &str, open: Option<OpenLink>, then: &[u8]) -> (io::Result<End>, Vec<u8>) {
+    /// Types `keys`, in which `CLICK` is a click on the session's own link to `url`: how the
+    /// relay ended, and the first `n` bytes the session got.
+    fn type_at_link(
+        url: &str,
+        open: Option<OpenLink>,
+        keys: &str,
+        n: usize,
+    ) -> (io::Result<End>, String) {
         let dir = tempfile::tempdir().unwrap();
         let got = dir.path().join("got");
         let script = format!(
             "stty raw -echo; printf '\\033]8;;{url}\\033\\\\the login\\033]8;;\\033\\\\ READY'; \
-             head -c 3 > {}; echo DONE; sleep 0.2",
+             head -c {n} > {}; echo DONE; sleep 0.2",
             got.display()
         );
         let target = super::super::links::Links::fixed("http://127.0.0.1:9/t")
@@ -3143,17 +3205,18 @@ mod tests {
             let h = s.spawn(move || {
                 let io = PtyIo {
                     open,
+                    own: &["me".to_owned(), "me-before".to_owned()],
                     ..plain_io(i, o)
                 };
                 run_pty(&sh(&script), None, io, false, Some(target))
             });
             read_until(output.r.as_raw_fd(), "READY");
-            let click = [b"\x1b[<0;3;1M\x1b[<0;3;1m", then].concat();
-            write_all_fd(input.w.as_raw_fd(), &click).unwrap();
+            let keys = keys.replace("CLICK", "\x1b[<0;3;1M\x1b[<0;3;1m");
+            write_all_fd(input.w.as_raw_fd(), keys.as_bytes()).unwrap();
             h.join().unwrap()
         });
-        wait_until(|| std::fs::read(&got).is_ok_and(|b| b.len() == 3));
-        (end, std::fs::read(&got).unwrap())
+        wait_until(|| std::fs::read(&got).is_ok_and(|b| b.len() == n));
+        (end, std::fs::read_to_string(&got).unwrap())
     }
 
     #[test]
@@ -3161,23 +3224,64 @@ mod tests {
         let opened = std::sync::Mutex::new(Vec::new());
         let browser = |url: &str| opened.lock().unwrap().push(url.to_owned());
         for open in [None, Some(&browser as OpenLink)] {
-            let (end, got) = click_on_link("pooltime://session/0a1b-2c", open, b"hi");
+            let (end, got) = type_at_link("pooltime://session/0a1b-2c", open, "CLICKhi", 2);
             assert_eq!(end.unwrap(), End::Open("0a1b-2c".into()));
             // Only the Ctrl+Z that asks `claude attach` out, as on the way back to the list.
-            assert_eq!(got, [CTRL_Z; 3].concat());
+            assert_eq!(got, "\x1a\x1a");
         }
-        // Any other link of pooltime's own does nothing: what is typed after it still goes on.
-        for url in ["pooltime://session/a?b", "pooltime://join/abc"] {
+        // Any other link of pooltime's own does nothing, nor does one to this session: what is
+        // typed around it still goes on.
+        for url in [
+            "pooltime://session/a?b",
+            "pooltime://join/abc",
+            "pooltime://session/me",
+            "pooltime://session/me-before",
+        ] {
             for open in [None, Some(&browser as OpenLink)] {
-                let (end, got) = click_on_link(url, open, b"abc");
+                let (end, got) = type_at_link(url, open, "aCLICKbc", 3);
                 assert!(matches!(end.unwrap(), End::Exited(_)), "{url}");
-                assert_eq!(got, b"abc", "{url}");
+                assert_eq!(got, "abc", "{url}");
             }
         }
         assert!(opened.lock().unwrap().is_empty(), "never a browser");
         // A web link with no browser to open it in stays the session's, as before.
-        let (_, got) = click_on_link("https://example.com/a", None, b"");
-        assert_eq!(got, b"\x1b[<");
+        let (_, got) = type_at_link("https://example.com/a", None, "CLICK", 3);
+        assert_eq!(got, "\x1b[<");
+    }
+
+    #[test]
+    fn what_was_typed_before_the_click_reaches_the_session_before_it_is_left() {
+        // The end of a paste too: the key that leaves must not land inside it.
+        for before in ["hi", "\x1b[200~some text\x1b[201~"] {
+            let keys = format!("{before}CLICKmore");
+            let n = before.len() + 1;
+            let (end, got) = type_at_link("pooltime://session/0a1b-2c", None, &keys, n);
+            assert_eq!(end.unwrap(), End::Open("0a1b-2c".into()));
+            assert_eq!(got, format!("{before}\x1a"));
+        }
+    }
+
+    /// A session that takes no input doesn't hold up leaving it, nor the thread that asks it out.
+    #[test]
+    fn a_session_that_takes_no_input_is_written_to_without_waiting() {
+        let run = spawn_pty(&sh("stty raw -echo; printf READY; sleep 30"), None, None).unwrap();
+        let m = run.master.as_raw_fd();
+        read_until(m, "READY");
+        // SAFETY: fcntl on an open descriptor.
+        let blocking = || unsafe { libc::fcntl(m, libc::F_GETFL) } & libc::O_NONBLOCK == 0;
+        assert!(blocking());
+        let t = Instant::now();
+        let data = [b'x'; 1 << 20];
+        let mut taken = 0;
+        for _ in 0..8 {
+            taken += write_ready(m, &data).unwrap();
+        }
+        assert!(taken > 0 && taken < data.len(), "{taken}");
+        assert!(t.elapsed() < Duration::from_secs(10));
+        assert!(blocking(), "again, for the keeper");
+        let mut child = run.child;
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
@@ -3571,6 +3675,7 @@ mod tests {
                     ending: None,
                     paste: None,
                     open: None,
+                    own: &[],
                 };
                 run_pty(&sh(&script), None, io, true, None)
             }

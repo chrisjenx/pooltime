@@ -557,37 +557,7 @@ fn ui_turns(
             if is_input(&ev) {
                 presence::touch();
             }
-            action = match ev {
-                Event::Key(k) if k.kind != KeyEventKind::Release => {
-                    moved = true;
-                    app.handle_key(k, now)
-                }
-                Event::Key(k) => {
-                    app.assistant_key_up(k.code);
-                    Action::None
-                }
-                Event::Paste(text) => {
-                    moved = true;
-                    app.paste(&text, now)
-                }
-                Event::Mouse(m) => {
-                    if std::mem::take(&mut moved) {
-                        hit = ui::hit(app, size, now, now_ms());
-                    }
-                    // Hovering only shades a row; anything else may scroll the list.
-                    moved = m.kind != event::MouseEventKind::Moved;
-                    app.handle_mouse(m.kind, hit.at(m.column, m.row), now)
-                }
-                Event::FocusGained => {
-                    presence::set_focus(Some(true));
-                    Action::None
-                }
-                Event::FocusLost => {
-                    presence::set_focus(Some(false));
-                    Action::None
-                }
-                _ => Action::None,
-            };
+            action = act_on(app, ev, &mut hit, size, &mut moved, now);
         }
         let now = Instant::now();
         drain(app, places, rx, now);
@@ -654,7 +624,9 @@ fn ui_turns(
         }
 
         // After `drain`: a session started while another was open is listed by now.
-        let action = app.linked_or(action, now);
+        if app.has_linked() {
+            action = app.open_linked(now);
+        }
         let mut attach = app.take_pending_attach(now);
         let action = match refuse_offline(action, app) {
             Ok(a) => a,
@@ -987,6 +959,51 @@ fn ui_turns(
         if let Some(s) = attach {
             attach_session(&mut term, app, &s)?;
         }
+    }
+}
+
+/// What `ev` does on the page last drawn as `hit` in `size`; `moved`: whether an event since may
+/// have moved what is on screen. Nothing typed or clicked acts on the list while a linked
+/// session is about to open ([`App::has_linked`]).
+fn act_on(
+    app: &mut App,
+    ev: Event,
+    hit: &mut ui::Hit,
+    size: ratatui::layout::Rect,
+    moved: &mut bool,
+    now: Instant,
+) -> Action {
+    match ev {
+        Event::Key(k) if k.kind == KeyEventKind::Release => {
+            app.assistant_key_up(k.code);
+            Action::None
+        }
+        Event::Key(_) | Event::Paste(_) | Event::Mouse(_) if app.has_linked() => Action::None,
+        Event::Key(k) => {
+            *moved = true;
+            app.handle_key(k, now)
+        }
+        Event::Paste(text) => {
+            *moved = true;
+            app.paste(&text, now)
+        }
+        Event::Mouse(m) => {
+            if std::mem::take(moved) {
+                *hit = ui::hit(app, size, now, now_ms());
+            }
+            // Hovering only shades a row; anything else may scroll the list.
+            *moved = m.kind != event::MouseEventKind::Moved;
+            app.handle_mouse(m.kind, hit.at(m.column, m.row), now)
+        }
+        Event::FocusGained => {
+            presence::set_focus(Some(true));
+            Action::None
+        }
+        Event::FocusLost => {
+            presence::set_focus(Some(false));
+            Action::None
+        }
+        _ => Action::None,
     }
 }
 
@@ -1891,6 +1908,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     let session = format!("{}/{}", s.machine, s.info.job_id);
     // An earlier attach of this session that never left is not left beside the new one.
     relay::reap_stuck(&session);
+    let own = app.link_ids(s);
     let mut opening = |w: &relay::Waiting| -> io::Result<()> {
         term.draw(|f| ui::render_opening(f, app, s, w))?;
         Ok(())
@@ -1916,6 +1934,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         launch,
         &session,
         links.as_ref(),
+        &own,
         (!local).then_some(&paste as relay::PasteImage),
         Some(&mut opening),
     );
