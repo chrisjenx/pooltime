@@ -49,6 +49,7 @@ class Collector:
 
     def took(self, answers):
         store, state = self.store, self.store.read("collect.json", {"seen": {}, "said": {}, "missed": {}, "looks": 0})
+        state.setdefault("missed", {})
         state["said"] = {t: at for t, at in state["said"].items() if now() - at < 7 * 86400}
         me, started = self.s.get("assistant"), store.read("started.json", [])
         here = []

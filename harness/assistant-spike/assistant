@@ -85,7 +85,9 @@ def end_collector(store):
         try:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:  # one runs, and it is ours: it holds the lock
-            os.kill(store.read("beat.json", {})["pid"], signal.SIGTERM)
+            found = subprocess.run(["pgrep", "-f", f"collect.py {store.dir}$"], capture_output=True, text=True).stdout.split()
+            for pid in found:
+                os.kill(int(pid), signal.SIGTERM)
 
 
 def end(store):
