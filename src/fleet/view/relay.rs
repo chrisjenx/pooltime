@@ -120,6 +120,8 @@ pub enum End {
     /// `←` left the session: at an empty prompt at once, else once agent view showed (and Esc
     /// was sent to leave `claude attach`).
     Returned,
+    /// A link to the session with this id was clicked ([`super::clicks::session_of`]).
+    Open(String),
     /// The child ended, leaving this last line on screen (for explaining an attach that ended
     /// at once: "No session matching …").
     Exited(String),
@@ -1394,7 +1396,7 @@ pub struct PtyIo<'a> {
     /// key through.
     pub paste: Option<PasteImage<'a>>,
     /// Opens a link clicked in a session on another machine ([`super::clicks`]); None leaves
-    /// every click to the session.
+    /// every click to the session but one on a link of pooltime's own.
     pub open: Option<OpenLink<'a>>,
 }
 
@@ -1844,10 +1846,19 @@ fn pump(
                         pasting = Some(PasteNote::sending_now(now, sending));
                         continue;
                     }
-                    if let Some(open) = open.filter(|_| gated == Gated::Pass) {
-                        let judged = clicks.input(&data, now, |r, c| out.url_at(r, c));
+                    if gated == Gated::Pass {
+                        use super::clicks::{is_own, session_of};
+                        let judged = clicks.input(&data, now, |r, c| {
+                            out.url_at(r, c).filter(|u| open.is_some() || is_own(u))
+                        });
                         for url in &judged.open {
-                            open(url);
+                            if let Some(id) = session_of(url) {
+                                // What else was typed in this read goes nowhere.
+                                return Ok((End::Open(id.to_owned()), false));
+                            }
+                            if let Some(open) = open.filter(|_| !is_own(url)) {
+                                open(url);
+                            }
                         }
                         data = judged.pass;
                         if data.is_empty() {
@@ -3110,6 +3121,63 @@ mod tests {
         let opened = opened.into_inner().unwrap();
         assert_eq!(opened.len(), 1);
         assert!(opened[0].ends_with("docs/a.md"), "{opened:?}");
+    }
+
+    /// A click on the session's own link to `url`, with `then` typed right after it: how the
+    /// relay ended, and the first 3 bytes the session got.
+    fn click_on_link(url: &str, open: Option<OpenLink>, then: &[u8]) -> (io::Result<End>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let script = format!(
+            "stty raw -echo; printf '\\033]8;;{url}\\033\\\\the login\\033]8;;\\033\\\\ READY'; \
+             head -c 3 > {}; echo DONE; sleep 0.2",
+            got.display()
+        );
+        let target = super::super::links::Links::fixed("http://127.0.0.1:9/t")
+            .target("mini", "s-1", "/Users/me/app")
+            .unwrap();
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let end = std::thread::scope(|s| {
+            let target = &target;
+            let h = s.spawn(move || {
+                let io = PtyIo {
+                    open,
+                    ..plain_io(i, o)
+                };
+                run_pty(&sh(&script), None, io, false, Some(target))
+            });
+            read_until(output.r.as_raw_fd(), "READY");
+            let click = [b"\x1b[<0;3;1M\x1b[<0;3;1m", then].concat();
+            write_all_fd(input.w.as_raw_fd(), &click).unwrap();
+            h.join().unwrap()
+        });
+        wait_until(|| std::fs::read(&got).is_ok_and(|b| b.len() == 3));
+        (end, std::fs::read(&got).unwrap())
+    }
+
+    #[test]
+    fn a_click_on_a_link_to_a_session_leaves_for_it() {
+        let opened = std::sync::Mutex::new(Vec::new());
+        let browser = |url: &str| opened.lock().unwrap().push(url.to_owned());
+        for open in [None, Some(&browser as OpenLink)] {
+            let (end, got) = click_on_link("pooltime://session/0a1b-2c", open, b"hi");
+            assert_eq!(end.unwrap(), End::Open("0a1b-2c".into()));
+            // Only the Ctrl+Z that asks `claude attach` out, as on the way back to the list.
+            assert_eq!(got, [CTRL_Z; 3].concat());
+        }
+        // Any other link of pooltime's own does nothing: what is typed after it still goes on.
+        for url in ["pooltime://session/a?b", "pooltime://join/abc"] {
+            for open in [None, Some(&browser as OpenLink)] {
+                let (end, got) = click_on_link(url, open, b"abc");
+                assert!(matches!(end.unwrap(), End::Exited(_)), "{url}");
+                assert_eq!(got, b"abc", "{url}");
+            }
+        }
+        assert!(opened.lock().unwrap().is_empty(), "never a browser");
+        // A web link with no browser to open it in stays the session's, as before.
+        let (_, got) = click_on_link("https://example.com/a", None, b"");
+        assert_eq!(got, b"\x1b[<");
     }
 
     #[test]

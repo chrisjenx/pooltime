@@ -1109,6 +1109,13 @@ terminal's own Cmd-click has it); a drag still selects, and every other click go
 Your browser opens the file:
 images, HTML mocks, PDFs and text show in place.
 
+A session's own link (OSC 8) to `pooltime://session/<session id>` opens that session in the view
+instead: a plain click leaves the one you are in, which keeps running, and leaving the other
+(`←`, `Ctrl+]`) brings you back to it, through up to 10 such clicks. It opens only a session in the
+view's list, in the profiles shown; otherwise you are in the list, which says why, as it does when
+the session's machine is offline or it is moving. A click on any other `pooltime:` link does
+nothing. In a session on the view's own machine clicks are Claude Code's, these links' too.
+
 A path too long for its line, which Claude Code breaks over two or more, is one link to the whole
 file on each of them, in answers, lists, quotes, tables, tool calls and their output, and the
 prompt. The view takes the end of one line and the start of the next for one path only when the

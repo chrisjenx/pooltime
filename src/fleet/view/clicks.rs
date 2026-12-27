@@ -6,6 +6,22 @@ use std::time::{Duration, Instant};
 
 use super::escapes::pieces;
 
+/// How a link to a session starts; its id follows, and nothing else.
+const SESSION_LINK: &str = "pooltime://session/";
+
+/// Whether `url` is one of pooltime's own links, which no browser is ever given.
+pub fn is_own(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("pooltime"))
+}
+
+/// The id in a link to a session. The link's text comes from a session, so it must be exactly
+/// an id as Claude Code makes them.
+pub fn session_of(url: &str) -> Option<&str> {
+    url.strip_prefix(SESSION_LINK)
+        .filter(|id| crate::fleet::attach::frame::plain_session_id(id))
+}
+
 /// A second click on the same link this soon is a double click: it opens nothing more.
 const DOUBLE: Duration = Duration::from_millis(500);
 
@@ -100,6 +116,28 @@ fn report(seq: &[u8]) -> Option<(u16, (u16, u16), bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_exact_link_to_a_session_names_one() {
+        let long = format!("pooltime://session/{}", "a".repeat(65));
+        for (url, own, id) in [
+            ("pooltime://session/0a1b-2c", true, Some("0a1b-2c")),
+            ("pooltime://session/", true, None),
+            ("pooltime://session/a/b", true, None),
+            ("pooltime://session/a?x=1", true, None),
+            ("pooltime://session/a%20b", true, None),
+            ("pooltime://session/--a b", true, None),
+            ("pooltime://session/é", true, None),
+            (&long, true, None),
+            ("pooltime://join/abc", true, None),
+            ("pooltime:session/a", true, None),
+            ("PoolTime://session/a", true, None),
+            ("https://session/a", false, None),
+            ("https://example.com/pooltime://session/a", false, None),
+        ] {
+            assert_eq!((is_own(url), session_of(url)), (own, id), "{url}");
+        }
+    }
 
     /// Row 4, columns 10 to 19 are a link.
     fn link(row: u16, col: u16) -> Option<String> {
