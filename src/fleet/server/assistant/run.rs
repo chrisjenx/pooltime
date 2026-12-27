@@ -36,7 +36,7 @@ use crate::fleet::claude::peek::{HIDDEN, MAX_SAID};
 use crate::fleet::decision;
 use crate::fleet::dialog::DialogAnswer;
 use crate::fleet::guess;
-use crate::fleet::looks::{self, Look};
+use crate::fleet::looks::{self, Look, Tracker};
 use crate::fleet::proto::{
     capability, ActivityKind, AskType, BriefOf, BriefPart, Command, CommandResult, Confidence,
     FleetSession, ItemBrief, JudgeVerdict, SaidAt, SessionState, SinceAsked, StallKind, Verdict,
@@ -2406,12 +2406,13 @@ pub(crate) fn looks_of(
     (found, at)
 }
 
-/// Add every issue and pull request an item names to its `looks`: first those the owner reads of on
+/// Add every issue and pull request an item names to its `looks`, those of a tracker where the owner
+/// set its address (`trackers`): first those the owner reads of on
 /// its card (`said`, the brief) and of the message that `asked`, then those of its dialog.
 pub(crate) fn name_numbers<'a>(
     looks: &mut Vec<Look>,
     project: &str,
-    known: &[u64],
+    (known, trackers): (&[u64], &[Tracker]),
     said: impl Iterator<Item = &'a str>,
     brief: Option<&'a ItemBrief>,
     asked: Option<&'a AskedOf>,
@@ -2453,6 +2454,8 @@ pub(crate) fn name_numbers<'a>(
         }
     }
     looks::numbers(&dialog.join("\n"), repo, known, looks);
+    all.extend(dialog);
+    looks::at_trackers(&all.join("\n"), trackers, looks);
 }
 
 /// The issues and pull requests of its own repository that a session has or worked with.
@@ -4187,6 +4190,14 @@ impl Recorder<'_> {
         self.file(d, true).await
     }
 
+    /// Where the tracker of the session's project is, as the owner set it.
+    async fn trackers(&self) -> Vec<Tracker> {
+        let profile = self.job.policy.profile.clone();
+        let project = super::repo_project(&self.job.session.info.project);
+        let set = db(self.a, move |st| st.trackers_of(&profile, &project)).await;
+        set.unwrap_or_default()
+    }
+
     /// [`Recorder::record`]; `settles` marks the stall seen. The item, once it is stored.
     async fn file(&self, mut d: Draft, settles: bool) -> Option<Stored> {
         let s = &self.job.session;
@@ -4203,6 +4214,8 @@ impl Recorder<'_> {
             (Some(p), Some(_)) => looks_of(&self.job.session, p, self.stall, first).0,
             _ => self.looks.clone(),
         };
+        let trackers = self.trackers().await;
+        looks::at_trackers(first.unwrap_or_default(), &trackers, &mut looks);
         // Told to look, with nothing to open: the session is to say where it is.
         let blind = first.is_some()
             && matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
@@ -4231,7 +4244,7 @@ impl Recorder<'_> {
         name_numbers(
             &mut looks,
             project,
-            &known_numbers(&self.job.session, self.peek),
+            (&known_numbers(&self.job.session, self.peek), &trackers),
             said,
             d.brief.as_ref(),
             self.asked.as_ref(),
@@ -11133,7 +11146,7 @@ mod tests {
             name_numbers(
                 &mut looks,
                 "o/shop",
-                &[],
+                (&[], &[]),
                 std::iter::empty(),
                 None,
                 asked.as_ref(),
@@ -11188,7 +11201,7 @@ mod tests {
         name_numbers(
             &mut looks,
             "o/shop",
-            &[],
+            (&[], &[]),
             std::iter::empty(),
             None,
             Some(&merge),

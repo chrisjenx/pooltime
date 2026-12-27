@@ -1099,6 +1099,7 @@ impl Assistant {
                 server_capability::ASSISTANT,
                 server_capability::ASSISTANT_ASK,
                 server_capability::ASSISTANT_RULES,
+                server_capability::ASSISTANT_OWNERS,
                 server_capability::ASSISTANT_LOOKS,
                 server_capability::ASSISTANT_IMAGES,
                 server_capability::ASSISTANT_ANSWERS,

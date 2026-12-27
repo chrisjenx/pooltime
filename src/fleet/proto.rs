@@ -1472,6 +1472,9 @@ pub mod server_capability {
     pub const ASSISTANT_ASK: &str = "assistant_ask";
     /// Shows and changes the assistant's rules (`/fleet/v1/assistant/rules`, admin).
     pub const ASSISTANT_RULES: &str = "assistant_rules";
+    /// Keeps a rule that a session proposes until the owner accepts it, and the addresses of
+    /// projects' trackers (`/fleet/v1/assistant/trackers`).
+    pub const ASSISTANT_OWNERS: &str = "assistant_owners";
     /// Says on an item what its question links to (`looks`), when it was asked (`asked_at`) and
     /// why no judge has read it (`unread`).
     pub const ASSISTANT_LOOKS: &str = "assistant_looks";

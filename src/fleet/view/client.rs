@@ -1042,6 +1042,63 @@ impl Client {
         .await
     }
 
+    /// The same for a rule a session asks for: it waits for the owner's yes.
+    pub async fn assistant_rule_propose(
+        &self,
+        profile: Option<&str>,
+        rule: &str,
+        project: Option<&str>,
+        always_ask: bool,
+    ) -> anyhow::Result<Value> {
+        let body = json!({ "profile": profile, "rule": rule, "project": project,
+            "always_ask": always_ask, "proposed": true });
+        let path = "/assistant/rules/add";
+        self.assistant_write(reqwest::Method::POST, path, Some(body))
+            .await
+    }
+
+    /// `POST /assistant/rules/accept` or `/decline` (an admin view): a proposed rule, by its words.
+    pub async fn assistant_rule_settle(
+        &self,
+        profile: Option<&str>,
+        rule: &str,
+        project: Option<&str>,
+        accept: bool,
+    ) -> anyhow::Result<Value> {
+        let what = if accept { "accept" } else { "decline" };
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/rules/{what}"),
+            Some(json!({ "profile": profile, "rule": rule, "project": project })),
+        )
+        .await
+    }
+
+    /// `GET /assistant/trackers`: where the trackers of `profile`'s projects are.
+    pub async fn assistant_trackers(&self, profile: Option<&str>) -> anyhow::Result<Value> {
+        let query: Vec<String> = profile
+            .map(|p| format!("profile={}", crate::cli::client::seg(p)))
+            .into_iter()
+            .collect();
+        self.assistant_get(&with_query("/assistant/trackers", &query))
+            .await
+    }
+
+    /// `POST /assistant/trackers` (an admin view): set one's address, or (`None`) forget it.
+    pub async fn assistant_tracker_set(
+        &self,
+        profile: Option<&str>,
+        project: &str,
+        prefix: &str,
+        address: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let body = json!({ "profile": profile, "project": project, "prefix": prefix,
+            "address": address });
+        let path = "/assistant/trackers";
+        self.assistant_write(reqwest::Method::POST, path, Some(body))
+            .await
+    }
+
     /// `POST /assistant/rules/remove` (an admin view): the rule that says `rule`, word for word.
     pub async fn assistant_rule_remove(
         &self,

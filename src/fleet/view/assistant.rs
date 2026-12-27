@@ -5021,6 +5021,60 @@ pub struct RulesAnswer {
     pub retired: bool,
     #[serde(default)]
     pub changed: Option<ARule>,
+    #[serde(default)]
+    pub proposed: Vec<AProposal>,
+}
+
+/// A rule a session asked for.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AProposal {
+    pub rule: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub always_ask: bool,
+}
+
+/// Where a project's tracker is.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ATracker {
+    pub project: String,
+    pub prefix: String,
+    pub address: String,
+}
+
+/// What `pooltime view assistant tracker` prints.
+pub fn trackers_report(all: &[ATracker]) -> String {
+    if all.is_empty() {
+        return "no tracker has an address yet: pooltime view assistant tracker set OWNER/REPO ABC \
+                https://linear.app/acme\n"
+            .into();
+    }
+    let line = |t: &ATracker| format!("{}  {}  {}\n", t.project, t.prefix, t.address);
+    all.iter().map(line).collect()
+}
+
+/// The proposed rule `arg` names: its number in the list (`p2`), or its words.
+pub fn pick_proposal(
+    arg: &str,
+    project: Option<&str>,
+    all: &[AProposal],
+) -> Result<AProposal, String> {
+    let here = |p: &&AProposal| project.is_none() || p.project.as_deref() == project;
+    let n = arg.trim().strip_prefix(['p', 'P']);
+    if let Some(n) = n.and_then(|n| n.parse::<usize>().ok()) {
+        let found = n.checked_sub(1).and_then(|n| all.get(n));
+        let found = found.filter(here).cloned();
+        return found.ok_or_else(|| {
+            format!("no proposed rule p{n}: `pooltime view assistant rules` numbers them")
+        });
+    }
+    let mut found = all.iter().filter(here).filter(|p| p.rule == arg.trim());
+    match (found.next(), found.next()) {
+        (Some(p), None) => Ok(p.clone()),
+        (Some(_), Some(_)) => Err("more than one proposed rule says that: name its project".into()),
+        (None, _) => Err("no proposed rule says that, word for word".into()),
+    }
 }
 
 /// One rule of the file.
@@ -5067,6 +5121,18 @@ pub fn rules_report(r: &RulesAnswer) -> String {
         out.push_str("\nOnly a rule that names the decision backs an answer.\n");
     } else {
         out.push_str("\nNone of these can back an answer: nothing is answered on a rule.\n");
+    }
+    if !r.proposed.is_empty() {
+        out.push_str("\nProposed by sessions, followed only once you accept them\n");
+        for (n, p) in r.proposed.iter().enumerate() {
+            let at = p.project.as_deref().map(|p| format!("  ({p})"));
+            let asks = if p.always_ask { "  (always ask)" } else { "" };
+            let at = at.unwrap_or_default();
+            out.push_str(&format!("  p{}  {}{at}{asks}\n", n + 1, p.rule));
+        }
+        out.push_str(
+            "\nAt your own terminal: pooltime view assistant rules accept p1, or decline p1\n",
+        );
     }
     if r.retired {
         out.push_str(
@@ -5551,6 +5617,39 @@ mod tests {
             (said.text.as_str(), said.project.as_deref()),
             ("Paint it blue.", Some("o/shop"))
         );
+    }
+
+    #[test]
+    fn what_sessions_propose_is_listed_apart_from_the_rules() {
+        let r: RulesAnswer = serde_json::from_value(json!({
+            "profile": "default", "rules": [],
+            "proposed": [
+                {"rule": "Paint it blue.", "project": "o/shop", "at": 1},
+                {"rule": "Paint it blue.", "at": 2},
+                {"rule": "A new font.", "always_ask": true, "at": 3}]
+        }))
+        .unwrap();
+        let said = rules_report(&r);
+        let want = "\nProposed by sessions, followed only once you accept them\n  \
+                    p1  Paint it blue.  (o/shop)\n  p2  Paint it blue.\n  \
+                    p3  A new font.  (always ask)\n";
+        assert!(said.contains(want), "{said}");
+        let pick = |arg: &str, of: Option<&str>| pick_proposal(arg, of, &r.proposed);
+        assert_eq!(pick("p2", None).unwrap(), r.proposed[1]);
+        assert_eq!(
+            pick("Paint it blue.", Some("o/shop")).unwrap(),
+            r.proposed[0]
+        );
+        assert_eq!(pick("A new font.", None).unwrap(), r.proposed[2]);
+        for (no, of) in [
+            ("p0", None),
+            ("p4", None),
+            ("1", None),
+            ("Paint it blue.", None),
+            ("p2", Some("o/shop")),
+        ] {
+            assert!(pick(no, of).is_err(), "{no}");
+        }
     }
 
     #[test]

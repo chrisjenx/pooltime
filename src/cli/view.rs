@@ -166,13 +166,42 @@ pub enum AssistantSub {
         #[command(subcommand)]
         cmd: Option<RulesSub>,
     },
+    /// Where a project's tracker is, so that ticket ids (ABC-123) open from a question.
+    /// Setting it needs an admin view.
+    Tracker {
+        #[command(subcommand)]
+        cmd: Option<TrackerSub>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TrackerSub {
+    /// List them.
+    Show,
+    /// Set the address for the ids that start with PREFIX. Only at your own terminal.
+    Set {
+        #[arg(value_name = "OWNER/REPO")]
+        project: String,
+        /// ABC, for ABC-123.
+        prefix: String,
+        /// The workspace (https://linear.app/acme, https://acme.atlassian.net), or any address with
+        /// {id} where the id goes.
+        address: String,
+    },
+    /// Forget it.
+    Remove {
+        #[arg(value_name = "OWNER/REPO")]
+        project: String,
+        prefix: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum RulesSub {
     /// List them, numbered.
     Show,
-    /// Add one, in your own words: say which decision it settles.
+    /// Add one, in your own words: say which decision it settles. From inside a session it is only
+    /// proposed, and waits for your `accept`.
     Add {
         rule: String,
         /// For this project alone (`owner/repo`).
@@ -181,6 +210,19 @@ pub enum RulesSub {
         /// Something to always ask you, not something to never ask.
         #[arg(long)]
         always_ask: bool,
+    },
+    /// Accept a rule that a session proposed, by its number (p1) or its exact words. Only at your own
+    /// terminal.
+    Accept {
+        rule: String,
+        #[arg(long, value_name = "OWNER/REPO")]
+        project: Option<String>,
+    },
+    /// Drop a rule that a session proposed.
+    Decline {
+        rule: String,
+        #[arg(long, value_name = "OWNER/REPO")]
+        project: Option<String>,
     },
     /// Remove one, by its number in the list or its exact words.
     Remove {
@@ -384,6 +426,17 @@ async fn run_assistant(
                 print!("{}", assistant::rules_report(&r));
             }
         }
+        Some(AssistantSub::Tracker { cmd: sub }) => {
+            let answer = run_tracker(client, profile, sub.unwrap_or(TrackerSub::Show))
+                .await
+                .map_err(admin_only)?;
+            if cmd.json {
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+            } else {
+                let all: Vec<assistant::ATracker> = serde_json::from_value(answer)?;
+                print!("{}", assistant::trackers_report(&all));
+            }
+        }
         Some(AssistantSub::Level {
             target,
             level,
@@ -424,14 +477,46 @@ async fn run_rules(
             project,
             always_ask,
         } => {
-            let add = client.assistant_rule_add(profile, &rule, project.as_deref(), always_ask);
-            (add.await?, "added")
+            let of = project.as_deref();
+            if super::owner::at_own_terminal() {
+                let add = client.assistant_rule_add(profile, &rule, of, always_ask);
+                (add.await?, "added")
+            } else {
+                has_owners(client).await?;
+                let add = client.assistant_rule_propose(profile, &rule, of, always_ask);
+                let answer = add.await?;
+                eprintln!(
+                    "proposed: it is followed only once the owner accepts it at their own terminal \
+                     (pooltime view assistant rules accept)"
+                );
+                return Ok(answer);
+            }
+        }
+        RulesSub::Accept { rule, project } => {
+            super::owner::only_at_own_terminal("accept a rule")?;
+            has_owners(client).await?;
+            (
+                settle(client, profile, &rule, project, true).await?,
+                "accepted",
+            )
+        }
+        RulesSub::Decline { rule, project } => {
+            has_owners(client).await?;
+            return settle(client, profile, &rule, project, false).await;
         }
         RulesSub::Remove { rule, project } => {
             let now: assistant::RulesAnswer =
                 serde_json::from_value(client.assistant_rules(profile).await?)?;
             let r = assistant::pick_rule(&rule, project.as_deref(), &now.rules)
                 .map_err(|why| anyhow::anyhow!(why))?;
+            // Less is asked without it.
+            let words = |t: &str| t.trim().to_lowercase();
+            let asks = now.rules.iter().any(|o| {
+                words(&o.text) == words(&r.text) && o.section.eq_ignore_ascii_case("always ask")
+            });
+            if asks {
+                super::owner::only_at_own_terminal("remove a rule on what to always ask")?;
+            }
             let gone = client.assistant_rule_remove(profile, &r.text, r.project.as_deref());
             (gone.await?, "removed")
         }
@@ -450,12 +535,64 @@ async fn run_rules(
     Ok(answer)
 }
 
+/// Accept or decline the proposed rule `rule` names.
+async fn settle(
+    client: &Client,
+    profile: Option<&str>,
+    rule: &str,
+    project: Option<String>,
+    accept: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let now: assistant::RulesAnswer =
+        serde_json::from_value(client.assistant_rules(profile).await?)?;
+    let p = assistant::pick_proposal(rule, project.as_deref(), &now.proposed)
+        .map_err(|why| anyhow::anyhow!(why))?;
+    client
+        .assistant_rule_settle(profile, &p.rule, p.project.as_deref(), accept)
+        .await
+}
+
+/// `pooltime view assistant tracker …`: the addresses as they are after it.
+async fn run_tracker(
+    client: &Client,
+    profile: Option<&str>,
+    cmd: TrackerSub,
+) -> anyhow::Result<serde_json::Value> {
+    match cmd {
+        TrackerSub::Show => client.assistant_trackers(profile).await,
+        TrackerSub::Set {
+            project,
+            prefix,
+            address,
+        } => {
+            super::owner::only_at_own_terminal("set a tracker's address")?;
+            let set = client.assistant_tracker_set(profile, &project, &prefix, Some(&address));
+            set.await
+        }
+        TrackerSub::Remove { project, prefix } => {
+            let set = client.assistant_tracker_set(profile, &project, &prefix, None);
+            set.await
+        }
+    }
+}
+
+const NO_OWNERS: &str = "the fleet server's pooltime is too old for proposed rules and tracker \
+                         addresses: upgrade it";
+
+/// An older server would take a proposal for a rule.
+async fn has_owners(client: &Client) -> anyhow::Result<()> {
+    let snap = client.snapshot().await?;
+    let has = crate::fleet::proto::server_capability::ASSISTANT_OWNERS;
+    anyhow::ensure!(snap.server_capabilities.iter().any(|c| c == has), NO_OWNERS);
+    Ok(())
+}
+
 /// `e`, saying what to do when it is that this view is no admin.
 fn admin_only(e: anyhow::Error) -> anyhow::Error {
     let refused = e.downcast_ref::<crate::fleet::retry::Refused>();
     if refused.is_some_and(|r| r.status == reqwest::StatusCode::FORBIDDEN) {
         return anyhow::anyhow!(
-            "only an admin view may see or change the rules: run `pooltime server promote NAME` \
+            "only an admin view may see or change the rules, or set a tracker's address: run `pooltime server promote NAME` \
              on the fleet server with this view's name"
         );
     }
@@ -712,7 +849,9 @@ fn too_old(
     snap: &crate::fleet::proto::Snapshot,
     cmd: Option<&AssistantSub>,
 ) -> Option<&'static str> {
-    use crate::fleet::proto::server_capability::{ASSISTANT_ASK, ASSISTANT_RULES};
+    use crate::fleet::proto::server_capability::{
+        ASSISTANT_ASK, ASSISTANT_OWNERS, ASSISTANT_RULES,
+    };
     let (needs, why) = match cmd? {
         AssistantSub::Ask { .. } => (
             ASSISTANT_ASK,
@@ -723,6 +862,7 @@ fn too_old(
             "the fleet server's pooltime is too old to show or change rules from here: upgrade \
              it (until then they are only in its rules files)",
         ),
+        AssistantSub::Tracker { .. } => (ASSISTANT_OWNERS, NO_OWNERS),
         _ => return None,
     };
     (!snap.server_capabilities.iter().any(|c| c == needs)).then_some(why)
@@ -895,8 +1035,27 @@ mod tests {
             rules(&["remove", "3"]),
             Some(RulesSub::Remove { project: None, .. })
         ));
+        assert!(matches!(
+            rules(&["accept", "p1"]),
+            Some(RulesSub::Accept { project: None, .. })
+        ));
+        assert!(matches!(
+            rules(&["decline", "p1"]),
+            Some(RulesSub::Decline { project: None, .. })
+        ));
+        assert!(matches!(
+            assistant(&["tracker"]).cmd,
+            Some(AssistantSub::Tracker { cmd: None })
+        ));
+        assert!(matches!(
+            assistant(&["tracker", "set", "o/shop", "ABC", "https://linear.app/acme"]).cmd,
+            Some(AssistantSub::Tracker {
+                cmd: Some(TrackerSub::Set { .. })
+            })
+        ));
         for bad in [
-            &["rules", "add"][..],
+            &["tracker", "set", "o/shop", "ABC"][..],
+            &["rules", "add"],
             &["rules", "add", "x", "--project", "o/a", "--always-ask"],
             &["ask", "twelve"],
             &["ask"],
@@ -914,15 +1073,19 @@ mod tests {
         };
         let ask = AssistantSub::Ask { id: 1 };
         let rules = AssistantSub::Rules { cmd: None };
+        let tracker = AssistantSub::Tracker { cmd: None };
         assert_eq!(too_old(&snap, None), None);
         assert_eq!(too_old(&snap, Some(&AssistantSub::Pause)), None);
-        for cmd in [&ask, &rules] {
+        for cmd in [&ask, &rules, &tracker] {
             assert!(too_old(&snap, Some(cmd)).unwrap().contains("too old"));
         }
         snap.server_capabilities
             .extend(["assistant_ask".into(), "assistant_rules".into()]);
         assert_eq!(too_old(&snap, Some(&ask)), None);
         assert_eq!(too_old(&snap, Some(&rules)), None);
+        assert!(too_old(&snap, Some(&tracker)).is_some());
+        snap.server_capabilities.push("assistant_owners".into());
+        assert_eq!(too_old(&snap, Some(&tracker)), None);
     }
 
     #[test]

@@ -1182,6 +1182,86 @@ pub fn trackers(text: &str, shown: &[Shown], judge: Option<&str>, looks: &mut Ve
     }
 }
 
+/// Where the issues of a project's tracker are, as its owner set it: those whose id starts with
+/// `prefix` ("ABC" of "ABC-123").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tracker {
+    /// `owner/repo`.
+    pub project: String,
+    pub prefix: String,
+    /// An `https://` address with `{id}` where the id goes.
+    pub address: String,
+}
+
+impl Tracker {
+    /// The one of `project` for `prefix` at `address`: the page of any issue there with `{id}` in
+    /// place of its id, or the workspace alone of a tracker known here. The error says what is
+    /// wrong.
+    pub fn new(project: &str, prefix: &str, address: &str) -> Result<Tracker, String> {
+        let (project, prefix) = (project.trim(), prefix.trim().trim_end_matches('-'));
+        if repo_of(project) != project || project.is_empty() {
+            return Err("name the project as owner/repo".into());
+        }
+        let prefix = prefix.to_ascii_uppercase();
+        if tracker_ids(&format!("{prefix}-1")).is_empty() {
+            return Err(format!(
+                "{prefix:?} is no start of an issue's id: ABC, for ABC-123"
+            ));
+        }
+        let address = address.trim().trim_end_matches('/');
+        let host = host_of(address).map(|h| h.split('/').next().unwrap_or_default());
+        let odd = |c: char| c.is_whitespace() || c.is_control() || "\"<>\\`".contains(c);
+        let host = host.filter(|h| h.contains('.') && !h.contains(['{', '@']));
+        let Some(host) = host.filter(|_| address.starts_with("https://") && !address.contains(odd))
+        else {
+            return Err("the address starts with https://".into());
+        };
+        let after = address["https://".len() + host.len()..].trim_matches('/');
+        let address = match address.matches("{id}").count() {
+            1 => address.to_owned(),
+            0 if host == "linear.app" && !after.is_empty() && !after.contains(['/', '?', '#']) => {
+                format!("{address}/issue/{{id}}")
+            }
+            0 if host.ends_with(".atlassian.net") && after.is_empty() => {
+                format!("{address}/browse/{{id}}")
+            }
+            _ => {
+                return Err("say where the id goes, once: https://tracker.example.com/{id}".into())
+            }
+        };
+        Ok(Tracker {
+            project: project.to_owned(),
+            prefix,
+            address,
+        })
+    }
+
+    fn page(&self, id: &str) -> Option<String> {
+        let (prefix, _) = id.rsplit_once('-')?;
+        (prefix == self.prefix).then(|| self.address.replace("{id}", id))
+    }
+}
+
+/// Every issue that `text` names and one of `set` (the project's) has the address of opens there, and
+/// at no other address that the session gave for it.
+pub fn at_trackers(text: &str, set: &[Tracker], looks: &mut Vec<Look>) {
+    if set.is_empty() {
+        return;
+    }
+    for id in tracker_ids(text).into_iter().take(MAX_NUMBERS) {
+        let Some(page) = set.iter().find_map(|t| t.page(&id)) else {
+            continue;
+        };
+        let given = |l: &Look| {
+            let bare = l.label == id && l.wont.is_some();
+            l.target == page || bare || issue_in(&l.target).is_some_and(|(_, i)| i == id)
+        };
+        let at = looks.iter().position(given).unwrap_or(looks.len());
+        looks.retain(|l| !given(l));
+        looks.insert(at, Look::new(id, page));
+    }
+}
+
 /// Whether one of `looks` opens and may be meant, though nothing says so.
 pub fn maybe(looks: &[Look]) -> bool {
     looks.iter().any(|l| l.maybe && l.wont.is_none())
@@ -2367,6 +2447,93 @@ mod tests {
         assert_eq!(l, []);
         assert_eq!(repo_of("o/shop/web/app"), "o/shop");
         assert_eq!(repo_of("shop"), "");
+    }
+
+    #[test]
+    fn a_trackers_address_is_the_page_of_any_issue_there() {
+        let page = |address: &str| {
+            let t = Tracker::new(" o/shop ", "abc-", address)?;
+            assert_eq!((&*t.project, &*t.prefix), ("o/shop", "ABC"));
+            assert_eq!(t.page("ABD-12"), None);
+            Ok::<_, String>(t.page("ABC-12").unwrap())
+        };
+        for (address, want) in [
+            (
+                "https://linear.app/acme/",
+                "https://linear.app/acme/issue/ABC-12",
+            ),
+            (
+                "https://acme.atlassian.net",
+                "https://acme.atlassian.net/browse/ABC-12",
+            ),
+            (
+                "https://t.example.com/{id}?x=1",
+                "https://t.example.com/ABC-12?x=1",
+            ),
+        ] {
+            assert_eq!(page(address).as_deref(), Ok(want));
+        }
+        for bad in [
+            "",
+            "http://t.example.com/{id}",
+            "https://t.example.com",
+            "https://linear.app",
+            "https://linear.app/acme?x",
+            "https://linear.app/acme/team",
+            "https://{id}.example.com/",
+            "https://linear.app@t.example.com/{id}",
+            "https://t.example.com/{id}/{id}",
+            "https://t.example.com/a b/{id}",
+            "javascript:alert({id})",
+        ] {
+            assert!(page(bad).is_err(), "{bad}");
+        }
+        let fine = "https://linear.app/acme";
+        for (project, prefix) in [
+            ("shop", "ABC"),
+            ("", "ABC"),
+            ("o/shop", "A"),
+            ("o/shop", "SHA"),
+        ] {
+            assert!(
+                Tracker::new(project, prefix, fine).is_err(),
+                "{project} {prefix}"
+            );
+        }
+    }
+
+    /// The address the owner set stands in place of those the session gave, and of none else.
+    #[test]
+    fn an_issue_opens_at_the_tracker_the_owner_set() {
+        let set = [Tracker::new("o/shop", "ABC", "https://linear.app/acme").unwrap()];
+        let own = "https://linear.app/acme/issue/ABC-12";
+        let named = |l: &str, t: &str| Look::new(l.into(), t.into());
+        let mut l = vec![
+            named("the plan", "https://linear.app/other/issue/ABC-12/plan"),
+            named("notes.md", "/w/notes.md"),
+            named("ABC-12", "https://t.example.com/browse/ABC-12"),
+            named("ABC-12", "/w/abc-12.png"),
+        ];
+        at_trackers("Close ABC-12? Not XYZ-3.", &set, &mut l);
+        let got: Vec<_> = l.iter().map(|l| (&*l.label, &*l.target)).collect();
+        assert_eq!(
+            got,
+            [
+                ("ABC-12", own),
+                ("notes.md", "/w/notes.md"),
+                ("ABC-12", "/w/abc-12.png")
+            ]
+        );
+        let was = l.clone();
+        at_trackers("ABC-12, XYZ-3 and UTF-8.", &set, &mut l);
+        assert_eq!(l, was);
+        at_trackers("ABC-13?", &[], &mut l);
+        assert_eq!(l, was);
+        at_trackers("ABC-13?", &set, &mut l);
+        assert_eq!(
+            l.last().unwrap().target,
+            "https://linear.app/acme/issue/ABC-13"
+        );
     }
 
     #[test]

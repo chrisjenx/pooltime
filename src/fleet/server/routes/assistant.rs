@@ -31,6 +31,7 @@ use crate::fleet::ask::{self, Askable, Refusal};
 use crate::fleet::claude::actions::REPLY_QUEUED;
 use crate::fleet::decision;
 use crate::fleet::dialog::{self, DialogAnswer};
+use crate::fleet::looks::Tracker;
 use crate::fleet::proto::{
     Command, FleetSession, OptionMeans, PastedImage, ProjectSummary, ReportAnswer, SaidAt,
     SessionState, Snapshot, StallKind, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, NO_HOOK,
@@ -46,7 +47,7 @@ use crate::fleet::server::assistant::run::{
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
     answer_key, ActivityEntry, AskState, AskedOf, AssistantStore, Figures, Habit, Item, ItemKind,
-    Outcome, Reopen, Resolution, Scope, Setting,
+    Outcome, Proposal, Reopen, Resolution, Scope, Setting,
 };
 use crate::fleet::server::assistant::{repo_project, Assistant, Lookup};
 use crate::fleet::server::auth::Role;
@@ -86,6 +87,12 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/fleet/v1/assistant/rules", get(rules_show))
         .route("/fleet/v1/assistant/rules/add", post(rules_add))
         .route("/fleet/v1/assistant/rules/remove", post(rules_remove))
+        .route("/fleet/v1/assistant/rules/accept", post(rules_accept))
+        .route("/fleet/v1/assistant/rules/decline", post(rules_decline))
+        .route(
+            "/fleet/v1/assistant/trackers",
+            get(trackers_show).post(tracker_set),
+        )
         .route("/fleet/v1/assistant/pause", post(pause))
         .route("/fleet/v1/assistant/activity", get(activity))
         .route(
@@ -682,7 +689,17 @@ async fn item_get(
             let said = item.question.as_deref().into_iter();
             let (brief, asked) = (item.brief.as_ref(), item.asked.as_ref());
             let known = run::known_numbers(&s, Some(&peek));
-            name_numbers(&mut item.looks, &s.info.project, &known, said, brief, asked);
+            let (profile, project) = (item.profile.clone(), item.project.clone());
+            let set = db(&a, move |st| st.trackers_of(&profile, &project)).await?;
+            let numbers = (&known[..], &set[..]);
+            name_numbers(
+                &mut item.looks,
+                &s.info.project,
+                numbers,
+                said,
+                brief,
+                asked,
+            );
         }
     }
     mark_hooks(&state.snapshot(), [&mut item]);
@@ -2412,6 +2429,9 @@ struct RulesView {
     /// The rule just added or removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     changed: Option<Rule>,
+    /// What sessions asked for: these back nothing until the owner accepts them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    proposed: Vec<Proposal>,
 }
 
 #[derive(Deserialize)]
@@ -2430,6 +2450,9 @@ struct RuleRequest {
     /// Added to what is always asked, not to what never is.
     #[serde(default)]
     always_ask: bool,
+    /// A session asks for it, not the owner: it waits for their yes.
+    #[serde(default)]
+    proposed: bool,
 }
 
 /// Work a change out on the rules of `profile` (`default` when not given), if `f` is one, make it
@@ -2479,6 +2502,7 @@ async fn with_rules(
                 rules: r.list(),
                 retired: r.has_retired(),
                 changed,
+                proposed: a2.store().proposals(&policy.profile)?,
             }))
         })
     })
@@ -2520,6 +2544,9 @@ async fn rules_add(
 ) -> Result<Json<RulesView>, ApiError> {
     let a = admin(&state, &headers)?;
     let req: RuleRequest = json_body(&body, RULE_SHAPE)?;
+    if req.proposed {
+        return rules_propose(&state, &a, req).await;
+    }
     let project = filter_of(req.project);
     with_rules(&state, &a, req.profile, "added", move |r| {
         r.add(&req.rule, project.as_deref(), req.always_ask)
@@ -2540,6 +2567,176 @@ async fn rules_remove(
         r.remove(&req.rule, project.as_deref()).map(Some)
     })
     .await
+}
+
+/// Keep a rule that a session asks for, checked as if it were added, until the owner says yes.
+async fn rules_propose(
+    state: &Shared,
+    a: &Arc<Assistant>,
+    req: RuleRequest,
+) -> Result<Json<RulesView>, ApiError> {
+    let profile = filter_of(req.profile).unwrap_or_else(|| "default".into());
+    if !profile_policy(a, &state.snapshot(), &profile).store_text {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "this profile keeps no text, so a session can't propose a rule there: its owner adds \
+             it at their own terminal",
+        ));
+    }
+    let project = filter_of(req.project);
+    let (st, of) = (a.store().clone(), profile.clone());
+    let kept = with_rules(state, a, Some(profile.clone()), "", move |r| {
+        let rule = r.add(&req.rule, project.as_deref(), req.always_ask)?.rule;
+        let new = Proposal {
+            rule: rule.text,
+            project: rule.project,
+            always_ask: req.always_ask,
+            at: now_ms(),
+        };
+        match st.propose(&of, new) {
+            Ok(true) => Ok(None),
+            Ok(false) => Err("that rule is proposed already, or too many wait for a yes".into()),
+            Err(_) => Err("the proposal could not be kept".into()),
+        }
+    })
+    .await?;
+    if let Some(p) = kept.0.proposed.last() {
+        let entry = ActivityEntry {
+            at: p.at,
+            profile,
+            session_id: None,
+            project: p.project.clone(),
+            kind: "rules".into(),
+            text: format!(
+                "A session proposed a rule, which waits for your yes: {}",
+                p.rule
+            ),
+            item_id: None,
+            by_owner: false,
+            text_stored: true,
+        };
+        db(a, move |st| st.log(&entry)).await?;
+    }
+    changed(state, a);
+    Ok(kept)
+}
+
+/// The owner accepts a proposed rule: from now on it is one of theirs.
+async fn rules_accept(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<RulesView>, ApiError> {
+    let a = admin(&state, &headers)?;
+    let req: RuleRequest = json_body(&body, RULE_SHAPE)?;
+    let (profile, p) = proposed(&a, &req).await?;
+    let (rule, project) = (p.rule.clone(), p.project.clone());
+    let done = with_rules(&state, &a, Some(profile.clone()), "accepted", move |r| {
+        r.add(&rule, project.as_deref(), p.always_ask).map(Some)
+    })
+    .await?;
+    settle_proposal(&a, profile, &req, done).await
+}
+
+/// The owner, or whoever asked for it, drops a proposed rule.
+async fn rules_decline(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<RulesView>, ApiError> {
+    let a = admin(&state, &headers)?;
+    let req: RuleRequest = json_body(&body, RULE_SHAPE)?;
+    let (profile, _) = proposed(&a, &req).await?;
+    let now = with_rules(&state, &a, Some(profile.clone()), "", |_| Ok(None)).await?;
+    settle_proposal(&a, profile, &req, now).await
+}
+
+/// The proposal `req` names, and its profile.
+async fn proposed(a: &Arc<Assistant>, req: &RuleRequest) -> Result<(String, Proposal), ApiError> {
+    let profile = filter_of(req.profile.clone()).unwrap_or_else(|| "default".into());
+    let of = profile.clone();
+    let all = db(a, move |st| st.proposals(&of)).await?;
+    let project = filter_of(req.project.clone());
+    let found = all
+        .into_iter()
+        .find(|p| p.is(&req.rule, project.as_deref()));
+    let found = found.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no proposed rule says that, word for word",
+        )
+    })?;
+    Ok((profile, found))
+}
+
+/// The proposal `req` names is settled: `v` without it.
+async fn settle_proposal(
+    a: &Arc<Assistant>,
+    profile: String,
+    req: &RuleRequest,
+    mut v: Json<RulesView>,
+) -> Result<Json<RulesView>, ApiError> {
+    let (rule, project) = (req.rule.clone(), filter_of(req.project.clone()));
+    v.0.proposed.retain(|p| !p.is(&rule, project.as_deref()));
+    db(a, move |st| {
+        st.drop_proposal(&profile, &rule, project.as_deref())
+    })
+    .await?;
+    Ok(v)
+}
+
+// ---- the addresses of trackers ----
+
+#[derive(Deserialize)]
+struct TrackerRequest {
+    #[serde(default)]
+    profile: Option<String>,
+    project: String,
+    prefix: String,
+    /// None: forget it.
+    #[serde(default)]
+    address: Option<String>,
+}
+
+async fn trackers_show(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<RulesQuery>,
+) -> Result<Json<Vec<Tracker>>, ApiError> {
+    let a = view(&state, &headers)?;
+    let profile = filter_of(q.profile).unwrap_or_else(|| "default".into());
+    db(&a, move |st| st.trackers(&profile)).await.map(Json)
+}
+
+/// Set where the issues of a project's tracker are, or forget it; answers with all of the profile's.
+/// Items filed from then on link there.
+async fn tracker_set(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Vec<Tracker>>, ApiError> {
+    let a = admin(&state, &headers)?;
+    let shape = r#"{"project": "o/repo", "prefix": "ABC", "address": "https://linear.app/acme"}"#;
+    let req: TrackerRequest = json_body(&body, shape)?;
+    let profile = filter_of(req.profile).unwrap_or_else(|| "default".into());
+    let set = req.address.as_deref();
+    let set = set.map(|to| Tracker::new(&req.project, &req.prefix, to));
+    let set = set.transpose();
+    let set = set.map_err(|why| ApiError::new(StatusCode::BAD_REQUEST, why))?;
+    let forgets = set.is_none();
+    let (project, prefix) = (req.project, req.prefix.trim_end_matches('-').to_owned());
+    let (all, did) = db(&a, move |st| {
+        let did = st.set_tracker(&profile, (&project, &prefix), set)?;
+        Ok((st.trackers(&profile)?, did))
+    })
+    .await?;
+    if forgets && !did {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no address is set for that prefix in that project",
+        ));
+    }
+    Ok(Json(all))
 }
 
 // ---- pause, activity, driving ----
@@ -4458,6 +4655,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rule_a_session_asks_for_waits_for_the_owners_yes() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        let profiles = vec![profile("default", true), profile("claude-work", false)];
+        report(&state, "m1", profiles, vec![]);
+        let admin = token(&state, Role::Admin, "laptop");
+        const RULES: &str = "/fleet/v1/assistant/rules";
+        let state = &state;
+        let admin = &admin;
+        let post = |what: &str, body: Value| {
+            let path = format!("{RULES}/{what}");
+            async move { send(state, "POST", &path, admin, Some(body)).await }
+        };
+        let rule = "Use the blue theme for charts.";
+        let ask = json!({"rule": rule, "project": "o/shop", "proposed": true});
+        let (_, before) = send(state, "GET", RULES, admin, None).await;
+        let file = d.path().join("assistant/rules/default.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+
+        let (status, v) = post("add", ask.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["changed"], Value::Null);
+        assert_eq!(v["proposed"][0]["rule"], rule);
+        assert_eq!(v["proposed"][0]["project"], "o/shop");
+        assert_eq!(v["rules"], before["rules"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "no rule yet");
+        let log = a(state).store().activity(1, None, None).unwrap();
+        assert!(!log[0].by_owner);
+        assert!(
+            log[0].text.contains("waits for your yes"),
+            "{}",
+            log[0].text
+        );
+
+        // Twice, what no rule can be, and one in a profile that keeps no text: refused.
+        for bad in [
+            ask.clone(),
+            json!({"rule": " ", "proposed": true}),
+            json!({"rule": rule, "proposed": true, "profile": "claude-work"}),
+        ] {
+            let (status, v) = post("add", bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        }
+        // The same words elsewhere are another proposal.
+        let elsewhere = json!({"rule": rule, "project": "o/other"});
+        for what in ["accept", "decline"] {
+            let (status, _) = post(what, elsewhere.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{what}");
+        }
+
+        let (status, v) = post("decline", ask.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["proposed"], Value::Null);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+        post("add", ask.clone()).await;
+        let (status, v) = post("accept", ask.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["changed"]["text"], rule);
+        assert_eq!(v["proposed"], Value::Null);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(&format!("### o/shop\n- {rule}\n")), "{text}");
+        let (status, _) = post("accept", ask).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, v) = send(state, "GET", RULES, admin, None).await;
+        assert_eq!(v["proposed"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn only_so_many_proposed_rules_wait() {
+        use crate::fleet::server::assistant::store::MAX_PROPOSALS;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![]);
+        let admin = token(&state, Role::Admin, "laptop");
+        for n in 0..=MAX_PROPOSALS {
+            let body =
+                json!({"rule": format!("Use the blue theme for chart {n}."), "proposed": true});
+            let path = "/fleet/v1/assistant/rules/add";
+            let (status, v) = send(&state, "POST", path, &admin, Some(body)).await;
+            assert_eq!(status == StatusCode::OK, n < MAX_PROPOSALS, "{n}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ticket_opens_at_the_address_set_for_its_project() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![]);
+        let admin = token(&state, Role::Admin, "laptop");
+        let phone = token(&state, Role::View, "phone");
+        const PATH: &str = "/fleet/v1/assistant/trackers";
+        let mut body = json!({"project": "o/shop", "prefix": "abc", "address": "nowhere"});
+        let (status, _) = send(&state, "POST", PATH, &admin, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for address in ["https://linear.app/old", "https://linear.app/acme"] {
+            body["address"] = json!(address);
+            let (status, v) = send(&state, "POST", PATH, &admin, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            assert_eq!(v.as_array().unwrap().len(), 1, "set anew: {v}");
+        }
+        let (status, v) = send(&state, "GET", PATH, &phone, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let set = json!([{"project": "o/shop", "prefix": "ABC",
+            "address": "https://linear.app/acme/issue/{id}"}]);
+        assert_eq!(v, set);
+        let of = |profile: &str, project: &str| {
+            a(&state)
+                .store()
+                .trackers_of(profile, project)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(
+            (
+                of("default", "O/Shop"),
+                of("default", "o/x"),
+                of("work", "o/shop")
+            ),
+            (1, 0, 0)
+        );
+        body["address"] = Value::Null;
+        for want in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            let (status, _) = send(&state, "POST", PATH, &admin, Some(body.clone())).await;
+            assert_eq!(status, want);
+        }
+        assert_eq!(of("default", "o/shop"), 0);
+    }
+
+    #[tokio::test]
     async fn each_profile_has_its_own_rules_and_only_a_known_one_gets_a_file() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
@@ -4587,6 +4914,14 @@ mod tests {
                 ("GET", "/fleet/v1/assistant/rules", None),
                 ("POST", "/fleet/v1/assistant/rules/add", body()),
                 ("POST", "/fleet/v1/assistant/rules/remove", body()),
+                ("POST", "/fleet/v1/assistant/rules/accept", body()),
+                ("POST", "/fleet/v1/assistant/rules/decline", body()),
+                (
+                    "POST",
+                    "/fleet/v1/assistant/trackers",
+                    Some(json!({"project": "o/shop", "prefix": "ABC",
+                        "address": "https://linear.app/acme"})),
+                ),
             ] {
                 let (status, _) = send(&state, method, path, &t, body).await;
                 assert_eq!(status, StatusCode::FORBIDDEN, "{role:?} {path}");
