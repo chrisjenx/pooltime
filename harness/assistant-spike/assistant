@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""assistant start PROJECT_FOLDER --title shop [--name "shop assistant"] [--machines a,b] [--backup MACHINE] [--tools mcp__x__Y,..] [--model M]
+"""assistant start PROJECT_FOLDER --title shop [--name "shop assistant"] [--machines a,b] [--backup MACHINE] [--tools mcp__x__Y,..] [--model M] [--since 2026-01-31T00:00:00Z]
 assistant replace FOLDER | stop FOLDER | status          FOLDER: ~/pooltime-sessions/assistants/<title>"""
 import fcntl, json, os, re, signal, subprocess, sys, time
 
@@ -70,7 +70,7 @@ def start(folder, named):
     store.write("settings.json", {
         **store.settings(), "title": title, "assistant": named.get("name") or f"{title} assistant", "repo": folder, "project": named.get("project") or project_of(folder),
         "profile": re.sub("^" + re.escape(os.path.expanduser("~")) + "/", "~/", named.get("profile") or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"),
-        "since": store.settings().get("since") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "repo_root": named.get("root") or folder, "machines": [".", *filter(None, named.get("machines", "").split(","))],
+        "since": store.settings().get("since") or named.get("since") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "repo_root": named.get("root") or folder, "machines": [".", *filter(None, named.get("machines", "").split(","))],
         "backup_on": named.get("backup"), "backup": f"~/pooltime-sessions/assistants-copy/{title}" if named.get("backup") else None,
         "tracker_tools": [t for t in named.get("tools", "").split(",") if t], "model": named.get("model"), "refuse": [t for t in named.get("refuse", "").split(",") if t], "watch_over": others, "on": True})
     for o in others:

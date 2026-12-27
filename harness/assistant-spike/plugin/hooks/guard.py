@@ -95,13 +95,19 @@ def one(words, store, cwd, piped=False):
     if name in READS:
         if name == "grep" and any(re.match(r"-\w*f|--file", a) for a in args):
             return "no patterns from files"
+        if name == "grep" and any(re.match(r"-[a-zA-Z]*[rRd]|--(recursive|deref|dir)", a) for a in args):
+            return "search folders with the Grep tool; it leaves out what git ignores"
         if name == "tail" and any(re.match(r"-\w*f|--follow", a, re.I) for a in args):
             return "`tail -f` never ends. `sessions next` waits for news."
         paths = [a for a in args if not a.startswith("-")][1 if name == "grep" else 0:]
+        if any(c in p for p in paths for c in "*?["):
+            return "name each file; `*` can catch a secret one"
         return next(filter(None, (may_read(p, store, cwd) for p in paths if not p.isdigit())), None)
     if name == "git":
         if any(a.startswith(("--output", "--ext-diff", "--no-index", "-c", "--exec", "--upload-pack", "-C")) for a in args):
             return ONLY
+        if any(SECRET.search(part) for a in args[1:] for part in a.split(":")):
+            return "That may hold a secret."
         if args[:1] and args[0] in GIT or args[:2] in (["branch", "--list"], ["worktree", "list"], ["remote", "-v"]):
             return None
         return ONLY
@@ -132,7 +138,7 @@ def known(store):
 
 
 def removing(given, store):
-    """A session it started, named by its id, seen to be safe in the last ten minutes."""
+    """A session it started, named by its id, seen to be safe in the last two minutes."""
     which = str(given.get("session", ""))
     session = next((s for s in known(store) if which in (s["id"], s.get("job"))), None)
     if not session:
@@ -140,8 +146,10 @@ def removing(given, store):
         return f"Name it by its id: {', '.join(s['id'] for s in named)}" if named else "No session of this project has that id."
     if session["id"] not in store.read("started.json", []):
         return "You didn't start this session. Ask the owner with `asks question`."
+    if session.get("active"):
+        return "It is working."
     seen = store.read("safe.json", {}).get(session["id"])
-    if not seen or not seen["safe"] or time.time() - seen["at"] > 600:
+    if not seen or not seen["safe"] or time.time() - seen["at"] > 120:
         return f"Run `sessions safe-to-remove \"{session['name']}\"` first."
 
 
@@ -155,10 +163,10 @@ def starting(given, store):
 
 
 def writing(given, store):
-    to = re.sub(r" \[[0-9a-f]+\]$", "", str(given.get("to", "")))
-    if to.startswith("uds:") or any(to in (s["name"], s["id"]) or to == f"{s['name']} ({s['machine']})" for s in known(store)):
+    to = str(given.get("to", ""))
+    if any(to in (s["name"], s["id"]) or to == f"{s['name']} ({s['machine']})" for s in known(store)):
         return None
-    return "Only this project's sessions: `sessions list` has their names."
+    return "Only this project's sessions, by the name alone: `sessions list` has them."
 
 
 def verdict(tool, given, store, cwd):
@@ -167,6 +175,8 @@ def verdict(tool, given, store, cwd):
     if tool == "Bash":
         return bash(given.get("command", ""), store, cwd)
     if tool in ("Read", "Grep", "Glob"):
+        if any(SECRET.search(str(given.get(k) or "")) for k in (("glob",) if tool == "Grep" else ("pattern",) if tool == "Glob" else ())):
+            return "That may hold a secret."
         return may_read(given.get("file_path") or given.get("path") or cwd, store, cwd)
     if tool == "SendMessage":
         return writing(given, store)

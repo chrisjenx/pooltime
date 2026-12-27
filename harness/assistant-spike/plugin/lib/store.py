@@ -384,8 +384,11 @@ class Store:
         raise Refused(f"{qid} is not open.")
 
 
+FILLER = {"and", "also", "oh", "ok", "okay", "so", "then", "plus", "but", "or", "please", "the", "a", "um", "well", "too"}
+
+
 def uncovered(whole, quotes):
-    """The parts of a message that no quote covers and that are long enough to ask for something."""
+    """The parts of a message that no quote covers. "Fix it" is a request too, so all but filler counts."""
     covered = [False] * len(whole)
     for quote in quotes:
         at = whole.find(quote)
@@ -393,7 +396,7 @@ def uncovered(whole, quotes):
             covered[at:at + len(quote)] = [True] * len(quote)
             at = whole.find(quote, at + 1)
     left = "".join("\0" if c else x for x, c in zip(whole, covered)).split("\0")
-    return [part.strip(" .,;:!?-") for part in left if len(re.findall(r"\w+", part)) >= 4]
+    return [part.strip(" .,;:!?-") for part in left if {w.lower() for w in re.findall(r"\w+", part)} - FILLER]
 
 
 def gh(args, limit):

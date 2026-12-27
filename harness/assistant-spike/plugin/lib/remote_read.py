@@ -43,7 +43,10 @@ def git(cwd, *args):
 
 
 def project_of(cwd):
-    url = git(cwd, "config", "--get", "remote.origin.url") or ""
+    try:
+        url = subprocess.run(["git", "-C", cwd, "config", "--get", "remote.origin.url"], capture_output=True, text=True, timeout=8).stdout.strip()
+    except OSError:
+        url = ""
     found = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", url)
     return found.group(1).lower() if found else None
 
@@ -116,7 +119,10 @@ def read(ask):
             continue
         cwd = job.get("worktreePath") or job.get("cwd") or ""
         where = cwd if os.path.isdir(cwd) else job.get("cwd") or ""
-        known.setdefault(where, project_of(where))
+        try:
+            known.setdefault(where, None if where in known else project_of(where))
+        except subprocess.TimeoutExpired:  # no answer is not "another project"
+            return {"error": "git is too slow here"}
         sid = job.get("sessionId")
         if known[where] != ask["project"].lower() or not sid:
             continue
@@ -168,9 +174,9 @@ def folder_state(cwd):
             lost += [f"{os.path.relpath(inner, cwd)}: {x}" for x in below["lost"]]
     for path in ignored:
         parts = path.rstrip("/").split("/")
-        if parts[0] in (".scratch", ".superpowers"):
+        if parts[0] in (".scratch", ".superpowers", ".claude"):
             gone_with.append(path)
-        elif not MADE & set(parts) and not path.endswith((".pyc", ".log")) and parts[0] != ".claude":
+        elif not MADE & set(parts) and not path.endswith((".pyc", ".log")):
             lost.append(f"{path} is not in git")
     return {"branch": branch, "changed": changed, "unpushed": (unpushed or "").splitlines(), "lost": lost[:8], "gone_with": gone_with[:8],
             "last": git(cwd, "log", "-1", "--format=%h %s (%cr)")}

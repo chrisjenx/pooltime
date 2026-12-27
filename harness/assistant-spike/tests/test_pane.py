@@ -29,7 +29,8 @@ class Pane(unittest.TestCase):
         mid, _ = self.s.hear("search finds nothing in dutch, refunds, bigger buttons, 日本語 text, faster photos")
         self.s.sort(mid, {"requests": [{"title": "Search finds nothing in Dutch", "words": "search finds nothing in dutch"},
                                        {"title": "Refund flow", "words": "refunds"}, {"title": "Refund email", "words": "refunds", "parent": "R2"},
-                                       {"title": "日本語 text that is long", "words": "日本語 text"}, {"title": "Faster photos", "words": "faster photos"}]})
+                                       {"title": "日本語 text that is long", "words": "日本語 text"}, {"title": "Faster photos", "words": "faster photos"}],
+                          "left_out": [{"quote": "bigger buttons", "why": "you took it back"}]})
 
         def old(d):
             d["requests"][0]["last_sign"] = now() - 6 * 3600

@@ -36,13 +36,67 @@ class Collect(unittest.TestCase):
 
     def test_machine_that_fails(self):
         self.took(session(), m2={"sessions": [session("far")]})
-        self.took(session(), m2=None)
-        self.took(session(), m2=None)
+        for back in range(4):  # one that comes and goes says nothing
+            self.took(session(), m2=None)
+            self.took(session(), m2={"sessions": [session("far")]})
+        self.assertEqual(self.events(), [])
+        for _ in range(5):
+            self.took(session(), m2=None)
         self.assertEqual(len(self.events()), 1)
         self.assertIn("can't reach m2", self.events()[0])
         self.assertEqual([s["name"] for s in self.s.read("sessions.json", {})["sessions"]], ["cart", "far"])
         self.took(session(), m2={"sessions": []})
+        self.took(session(), m2={"sessions": []})
+        self.assertEqual(len(self.events()), 1)
+        self.took(session(), m2={"sessions": []})
         self.assertEqual(self.events()[1:], ["gone: far"])
+
+    def test_renamed_assistant_is_still_itself(self):
+        self.s.write("settings.json", {**self.s.settings(), "job": "j-new"})
+        self.took(session("shop assistant", id="i", job="j-new"))
+        self.took(session("my shop", id="i", job="j-new", tempo="idle", owner=[{"key": "u", "at": None, "text": "x " * 200, "first": False}]))
+        self.assertEqual((self.events(), self.s.messages(), self.s.read("sessions.json", {})["sessions"]), ([], [], []))
+
+    def test_copy_that_fails_ends(self):
+        with open(self.s.path("big"), "wb") as f:
+            f.write(os.urandom(400_000))
+        self.s.write("settings.json", {**self.s.settings(), "backup": "~/x", "backup_on": "m2"})
+        with tempfile.TemporaryDirectory() as fake:
+            with open(f"{fake}/pooltime", "w") as f:
+                f.write("#!/bin/sh\necho no route >&2\nexit 255\n")
+            os.chmod(f"{fake}/pooltime", 0o755)
+            told, began = collect.queue.Queue(), time.time()
+            with mock.patch.dict(os.environ, {"PATH": f"{fake}:{os.environ['PATH']}"}):
+                collect.slow_part(self.s, told)
+            self.assertLess(time.time() - began, 5)
+        self.assertEqual(told.get()[0], "checks")
+        self.assertIn("no route", told.get()[2])
+
+    def test_dead_collector_is_started_again_then_told_once(self):
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        tool = os.path.join(HERE, "..", "plugin", "bin", "sessions")
+        beat = st.now() - 3600
+        self.s.write("beat.json", {"at": beat})
+        self.s.write("revived.json", {"beat": beat, "at": st.now() - 400})
+        done = subprocess.run([tool, "next"], env=env, capture_output=True, text=True, timeout=5)
+        self.assertIn("Tell the owner", done.stdout)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            subprocess.run([tool, "next"], env=env, capture_output=True, timeout=1.5)
+        # another outage: a collector is started first
+        self.s.write("settings.json", {**self.s.settings(), "machines": ["."], "profile": self.tmp.name, "since": ""})
+        os.makedirs(self.s.path("projects"))
+        self.s.write("beat.json", {"at": beat + 1})
+        waits = subprocess.Popen([tool, "next"], env=env, stdout=subprocess.PIPE)
+        for _ in range(50):
+            if self.s.read("beat.json", {})["at"] > beat + 1:
+                break
+            time.sleep(0.1)
+        waits.kill()
+        waits.communicate()
+        fresh = self.s.read("beat.json", {})
+        self.assertGreater(fresh["at"], beat + 1)
+        os.kill(fresh["pid"], 15)
+        time.sleep(0.3)
 
     def test_moved_session_is_not_new(self):
         self.took(session(), m2={"sessions": []})
@@ -97,7 +151,8 @@ class Collect(unittest.TestCase):
         self.took(session(), m2=None)
         self.assertFalse(self.s.read("questions.json", [])[0]["open"])
         self.took(session(needs="again?"))
-        self.took(session("other"))
+        for _ in range(3):
+            self.took(session("other"))
         self.assertFalse(any(q["open"] for q in self.s.read("questions.json", [])))
 
     def test_question_stays_while_its_machine_is_away(self):
@@ -190,6 +245,9 @@ class Collect(unittest.TestCase):
             open(f"{repo}/{d}/x", "w").close()
         state = remote_read.folder_state(repo)
         self.assertEqual((state["lost"], state["gone_with"]), ([], [".scratch/"]))
+        with mock.patch.object(remote_read.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 8)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                remote_read.project_of(repo)
         open(f"{repo}/notes.txt", "w").close()
         self.assertEqual(lost(), ["notes.txt is not in git"])
         os.remove(f"{repo}/notes.txt")

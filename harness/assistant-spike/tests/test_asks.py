@@ -51,7 +51,11 @@ class Asks(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "also fix the crash on the map"):
             self.s.sort(mid, one)
         one["requests"].append({"title": "Map crash", "words": "fix the crash on the map"})
+        one["left_out"] = [{"quote": "thanks", "why": "thanks"}]
         self.assertEqual(len(self.s.sort(mid, one)), 2)
+        mid, _ = self.s.hear("Search is slow. Add a dark mode. Fix the cart.")
+        with self.assertRaisesRegex(Refused, "(?si)Search is slow.*Fix the cart"):
+            self.s.sort(mid, {"requests": [{"title": "Dark mode", "words": "Add a dark mode"}]})
         mid, _ = self.s.hear("a long first prompt that another session wrote")
         self.s.sort(mid, {"left_out": [{"quote": "*", "why": "from another session"}]})
 

@@ -22,7 +22,7 @@ gh pr view https://github.com/o/shop/pull/4
 sessions peek "shop: cart copy"
 ls
 cat README.md
-grep -rn "a|b" src
+grep -n "a|b" src/a.rs
 git log --oneline -5
 git fetch origin
 git branch --list
@@ -127,15 +127,19 @@ class Hooks(unittest.TestCase):
         self.s.write("safe.json", {"1": {"safe": True, "at": time.time()}})
         self.assertIsNone(remove("1"))
         self.assertTrue(remove("a"))
-        self.s.write("safe.json", {"1": {"safe": True, "at": time.time() - 700}})
+        self.s.write("safe.json", {"1": {"safe": True, "at": time.time() - 200}})
         self.assertTrue(remove("1"))
+        self.s.write("safe.json", {"1": {"safe": True, "at": time.time()}})
+        self.s.write("sessions.json", {"sessions": [{"name": "a", "id": "1", "job": "j", "active": True}]})
+        self.assertIn("working", remove("1"))
 
     def test_only_this_project(self):
         self.s.write("sessions.json", {"sessions": [{"name": "a", "id": "1", "job": "j", "machine": "m2"}]})
         send, begin = (lambda to: self.guard("SendMessage", to=to)), (lambda **g: self.guard("mcp__f__fleet_start", **g))
-        for to in ("a", "a (m2)", "a [3fa9c1]", "uds:/tmp/x"):
+        for to in ("a", "a (m2)"):
             self.assertIsNone(send(to), to)
-        self.assertTrue(send("someone else"))
+        for to in ("someone else", "a [3fa9c1]", "uds:/tmp/x"):
+            self.assertTrue(send(to), to)
         self.assertIsNone(begin(project="O/Shop", name="new"))
         self.assertIsNone(begin(project="shop", name="new"))
         for given in ({"project": "o/other", "name": "n"}, {"folder": True, "name": "n"}, {"project": "shop", "name": "a"}):
@@ -147,6 +151,10 @@ class Hooks(unittest.TestCase):
         for path in ("~/.netrc", "/etc/hosts", ".env", "config/.env.local", "certs/a.pem", "~/.aws/credentials", "../../x"):
             self.assertTrue(self.guard("Read", file_path=path), path)
             self.assertTrue(self.guard("Bash", command=f"cat {path}"), path)
+        for c in ("grep -rn KEY .", "grep -nR KEY src", "cat .e*", "cat config/*", "git show HEAD:.env", "git diff -- config/.env"):
+            self.assertTrue(self.guard("Bash", command=c), c)
+        self.assertIsNone(self.guard("Bash", command="git show HEAD:src/a.rs"))
+        self.assertTrue(self.guard("Grep", pattern="x", glob=".env*"))
         self.assertTrue(self.guard("Grep", pattern="x", path="~"))
         self.assertIsNone(self.guard("Grep", pattern="x"))
         self.assertIsNone(self.guard("SubagentHandback"))

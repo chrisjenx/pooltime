@@ -3,17 +3,36 @@
 sessions list              every session of the project, as last seen
 sessions peek NAME         what it said last, its branch, what it hasn't pushed
 sessions safe-to-remove NAME"""
-import os, sys, time
+import os, subprocess, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 from collect import HOLD, IDLE, one_line, run_on  # noqa: E402
 from store import Store, now  # noqa: E402
 
 
+def watched(store):
+    """Something still looks at the sessions. If not, it is started again; if that doesn't help, the assistant is told, once."""
+    beat, tried = store.read("beat.json", {}).get("at", 0), store.read("revived.json", {})
+    if not store.settings().get("on") or now() - beat < 300 or not beat:
+        return None
+    if tried.get("beat") != beat:
+        store.write("revived.json", {"beat": beat, "at": now()})
+        lib = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "collect.py")
+        with open(store.path("collect.out"), "a") as log:
+            subprocess.Popen([sys.executable, "-I", os.path.realpath(lib), store.dir], stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    elif now() - tried["at"] > 300 and not tried.get("told"):
+        store.write("revived.json", {**tried, "told": True})
+        return "Nothing has looked at the sessions since " + time.strftime("%H:%M", time.localtime(beat)) + ", and starting that again didn't help. Tell the owner with fleet_needs_you."
+
+
 def next_news(store, most=2 * 3600, tick=5):
     began = time.time()
     while time.time() - began < most:
         store.write("waiting.json", {"pid": os.getpid(), "beat": now()})
+        blind = watched(store)
+        if blind:
+            print(blind)
+            return
         done = store.read("read.json", {}).get("lines", 0)
         fresh = store.lines("events.jsonl")[done:]
         if fresh and (any(e["urgent"] for e in fresh) or any(now() - e["at"] >= (IDLE if e.get("idle") else HOLD) for e in fresh)):

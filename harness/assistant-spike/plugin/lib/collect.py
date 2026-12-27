@@ -1,5 +1,5 @@
 """Looks at the project's sessions on every machine and writes down what is new. One process per project."""
-import calendar, concurrent.futures, fcntl, json, os, re, signal, subprocess, sys, time
+import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from store import LONG, Store, now  # noqa: E402
@@ -48,18 +48,17 @@ class Collector:
             self.store.add_line("events.jsonl", {"at": now(), "text": text, "urgent": urgent, **({"idle": idle} if idle else {})})
 
     def took(self, answers):
-        store, state = self.store, self.store.read("collect.json", {"seen": {}, "said": {}, "down": [], "looks": 0})
+        store, state = self.store, self.store.read("collect.json", {"seen": {}, "said": {}, "missed": {}, "looks": 0})
         state["said"] = {t: at for t, at in state["said"].items() if now() - at < 7 * 86400}
         me, started = self.s.get("assistant"), store.read("started.json", [])
         here = []
         for machine, answer in answers.items():
             if answer is None:
-                if machine not in state["down"]:
-                    state["down"].append(machine)
+                state["missed"][machine] = state["missed"].get(machine, 0) + 1
+                if state["missed"][machine] == 3:
                     self.event(state, f"can't reach {machine}: its sessions show as they were", key=f"away:{machine}")
                 continue
-            if machine in state["down"]:
-                state["down"].remove(machine)
+            if state["missed"].pop(machine, 0) >= 3:
                 state["said"].pop(f"away:{machine}", None)
             here += [{**s, "machine": machine} for s in answer["sessions"]]
         # A session that is moving is on two machines: the one written last counts.
@@ -70,7 +69,7 @@ class Collector:
         shown, open_keys = [], set()
         for sid, s in latest.items():
             before, first = state["seen"].get(sid), s["machine"] not in met
-            mine = s["name"] == me
+            mine = s["name"] == me or bool(s["job"]) and s["job"] == self.s.get("job")  # also when the owner renames it
             active = s["state"] == "working" and (s["tempo"] == "active" or bool(s["running"]))
             last = max(s.get("written") or 0, seconds(s["updated"]))
             row = {k: s[k] for k in ("id", "job", "name", "machine", "state", "tempo", "detail", "needs", "prs", "branch", "running")}
@@ -86,13 +85,17 @@ class Collector:
                 open_keys |= self.asks(state, s)
                 self.moved(state, s, before, active, last, first)
             state["seen"][sid] = {"look": s["look"] or (before or {}).get("look"), "machine": s["machine"], "name": s["name"], "state": s["state"], "active": active,
-                                  "last": last, "gone": False, "still": (before or {}).get("still")}
+                                  "last": last, "gone": False, "missing": 0, "mine": mine, "still": (before or {}).get("still")}
         for sid, seen in state["seen"].items():
-            if sid not in latest and not seen["gone"] and answers.get(seen["machine"]) is not None:
+            if sid in latest or seen["gone"]:
+                continue
+            if answers.get(seen["machine"]) is not None:
+                seen["missing"] = seen.get("missing", 0) + 1  # one look can miss it: a file half written, git too slow
+            if seen.get("missing", 0) >= 3:
                 seen["gone"] = True
-                if seen["name"] != me:
+                if not seen.get("mine"):
                     self.event(state, f"gone: {seen['name']}", key=f"gone:{sid}:{seen['last']}")
-            elif sid not in latest and not seen["gone"] and seen["name"] != me:
+            elif not seen.get("mine"):
                 old = next((o for o in store.read("sessions.json", {"sessions": []})["sessions"] if o["id"] == sid), None)
                 shown += [old] if old else []
         state["met"] = sorted({*met, *(m for m, a in answers.items() if a is not None)})
@@ -202,10 +205,29 @@ def back_up(store):
     if where:
         source = subprocess.Popen(["tar", "-C", store.dir, "-cf", "-", "."], stdout=subprocess.PIPE)
         target = f"mkdir -p {where} && tar -C {where} -xf -"
-        done = subprocess.run(["pooltime", "ssh", store.settings()["backup_on"], "--", target], stdin=source.stdout, timeout=60, capture_output=True, text=True)
-        source.wait()
-        if done.returncode or source.returncode:
-            raise OSError(f"the copy to {store.settings()['backup_on']} failed: {done.stderr.strip()[-120:]}")
+        try:
+            to = subprocess.Popen(["pooltime", "ssh", store.settings()["backup_on"], "--", target], stdin=source.stdout, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, text=True)
+            source.stdout.close()  # or tar never learns that nobody reads
+            try:
+                _, said = to.communicate(timeout=60)
+            finally:
+                to.kill()
+            source.wait(10)
+        finally:
+            source.kill()
+            source.wait()
+        if to.returncode or source.returncode:
+            raise OSError(f"the copy to {store.settings()['backup_on']} failed: {said.strip()[-120:]}")
+
+
+def slow_part(store, told):
+    """The checks and the copy, beside the looks: a `gh` that hangs must not stop those."""
+    for name, work in (("checks", store.check), ("copy", lambda: back_up(store))):
+        try:
+            told.put((name, work(), None))
+        except Exception as why:  # noqa: BLE001
+            told.put((name, None, f"{type(why).__name__}: {why}"))
 
 
 def main(folder):
@@ -216,7 +238,7 @@ def main(folder):
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         sys.exit("one collects for this project already")
-    checked = copied = 0
+    checked, copied, told, beside = 0, time.time(), queue.Queue(), None
     while store.settings().get("on"):
         began = time.time()
         try:
@@ -225,21 +247,23 @@ def main(folder):
             c.others(state)
             store.write("collect.json", state)
             store.write("beat.json", {"at": now(), "pid": os.getpid()})
-            if time.time() - checked > CHECKS:
+            if time.time() - checked > CHECKS and not (beside and beside.is_alive()):
                 checked = time.time()
-                news, _ = store.check()
-                for n in news:
-                    c.event(state, n)
-                store.write("collect.json", state)
-                try:
-                    back_up(store)
+                beside = threading.Thread(target=slow_part, args=(store, told), daemon=True)
+                beside.start()
+            while not told.empty():
+                name, got, why = told.get()
+                if why:
+                    store.add_line("collect.log", {"at": now(), "error": f"{name}: {why}"})
+                elif name == "checks":
+                    for n in got[0]:
+                        c.event(state, n)
+                else:
                     copied = time.time()
                     state["said"].pop("copy", None)
-                except (OSError, subprocess.TimeoutExpired) as why:
-                    store.add_line("collect.log", {"at": now(), "error": str(why)})
-                    if time.time() - copied > 6 * 3600:
-                        c.event(state, f"The list has no fresh copy on {store.settings()['backup_on']}. Tell the owner.", key="copy")
-                store.write("collect.json", state)
+            if store.settings().get("backup") and time.time() - copied > 6 * 3600:
+                c.event(state, f"The list has no fresh copy on {store.settings()['backup_on']}. Tell the owner.", key="copy")
+            store.write("collect.json", state)
         except Exception as why:  # noqa: BLE001 - one bad look must not end it
             store.add_line("collect.log", {"at": now(), "error": f"{type(why).__name__}: {why}"})
         time.sleep(max(5, EVERY - (time.time() - began)))
