@@ -341,6 +341,7 @@ class Collect(unittest.TestCase):
         run(repo, "worktree", "add", "-q", "-b", "inner", f"{repo}/.claude/worktrees/inner")
         open(f"{repo}/.claude/worktrees/inner/new", "w").close()
         self.assertIn("not committed", " ".join(lost()))
+        self.assertEqual(remote_read.folder_state(repo, nested=False)["lost"], [])  # the checkout stays, and others' worktrees in it
         run(repo, "worktree", "remove", "--force", f"{repo}/.claude/worktrees/inner")
         with open(f"{repo}/.gitignore", "a") as f:
             f.write("more\n")
@@ -348,6 +349,14 @@ class Collect(unittest.TestCase):
         self.assertEqual(lost(), ["a stash of its branch"])
         with mock.patch.object(remote_read, "git", return_value=None):
             self.assertIn("git gave no answer", lost())
+
+    def test_finished_with_what_it_was_given_is_soon_news(self):
+        rid = self.s.change("added", lambda d: self.s.new(d, {"title": "Tidy", "words": "tidy"}))["id"]
+        self.s.change("set", lambda d: self.s.find(d, rid).update(who=["cart"]) or self.s.find(d, rid))
+        self.took(session(tempo="active"), session("other", tempo="active"))
+        self.took(session(state="done"), session("other", state="done"))
+        got = {e["text"].split(":")[0] + e["text"].split(":")[1]: e.get("hold") for e in self.s.lines("events.jsonl")}
+        self.assertEqual((got["finished cart"], got["idle other"]), (collect.DONE, None))
 
     def test_next_waits_for_what_is_not_urgent(self):
         env = {**os.environ, "ASKS_DIR": self.tmp.name}

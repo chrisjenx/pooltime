@@ -173,6 +173,14 @@ class Hooks(unittest.TestCase):
             self.assertIsNone(hear.hear(t, self.s), t)
         self.assertIn("nothing else", hear.hear("List", self.s))
 
+    def test_a_session_the_owner_names_can_be_written_to(self):
+        self.assertTrue(self.guard("SendMessage", to="Shop:Design room", message="x"))
+        self.s.hear("do what Shop:Design room said", source="worker cart", note=True)
+        self.assertTrue(self.guard("SendMessage", to="Shop:Design room", message="x"))
+        self.s.hear('pass the gap to @"Shop:Design  room" please')
+        self.assertIsNone(self.guard("SendMessage", to="Shop:Design room", message="x"))
+        self.assertTrue(self.guard("SendMessage", to="Shop:Other", message="x"))
+
     def test_an_answer_goes_back_to_the_session_that_asked(self):
         self.s.write("sessions.json", {"sessions": [{"name": "board", "id": "b2", "machine": "."}, {"name": "check", "id": "c3", "machine": "."}]})
         self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c3:toolu_1:0")

@@ -4,7 +4,7 @@ import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subproc
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from store import LONG, Store, now, pass_on  # noqa: E402
 
-EVERY, HOLD, IDLE, CHECKS, STILL = 60, 180, 1200, 600, 4 * 3600
+EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
 HERE = os.path.dirname(os.path.realpath(__file__))
 
 
@@ -40,12 +40,12 @@ class Collector:
         self.store = store
         self.s = store.settings()
 
-    def event(self, state, text, urgent=False, key=None, idle=None):
+    def event(self, state, text, urgent=False, key=None, idle=None, hold=None):
         """Said once for a key: what happened to whom, and when."""
         key = key or text
         if key not in state["said"]:
             state["said"][key] = now()
-            self.store.add_line("events.jsonl", {"at": now(), "text": text, "urgent": urgent, **({"idle": idle} if idle else {})})
+            self.store.add_line("events.jsonl", {"at": now(), "text": text, "urgent": urgent, **({"idle": idle} if idle else {}), **({"hold": hold} if hold else {})})
 
     def took(self, answers):
         store, state = self.store, self.store.read("collect.json", {"seen": {}, "said": {}, "missed": {}, "looks": 0})
@@ -185,11 +185,15 @@ class Collector:
         elif s["state"] == "stopped" and before["state"] != "stopped":
             self.event(state, f"stopped: {name}: {one_line(s['detail'])}", key=f"stopped:{sid}:{last}")
         elif before["active"] and not active and not s["needs"]:
-            self.event(state, f"idle: {name}: {one_line(s['said'].splitlines()[-1] if s['said'] else s['detail'])}",
-                       key=f"idle:{sid}:{last}", idle=sid)
+            done = s["state"] == "done" and self.at_work_for_us(s)  # it says it is finished with what it was given: soon, not in 20 minutes
+            self.event(state, f"{'finished' if done else 'idle'}: {name}: {one_line(s['said'].splitlines()[-1] if s['said'] else s['detail'])}",
+                       key=f"idle:{sid}:{last}", idle=sid, hold=DONE if done else None)
         if s["state"] == "working" and not active and now() - last > STILL and before.get("still") != last:
             self.event(state, f"still for {(now() - last) // 3600}h though it says it works: {name}: {one_line(s['detail'])}", key=f"still:{sid}:{last}")
             before["still"] = last
+
+    def at_work_for_us(self, s):
+        return s["id"] in self.store.read("started.json", []) or any(s["name"] in r["who"] and not r["done_at"] for r in self.store.list()["requests"])
 
     def others(self, state):
         """The other assistant, seen by its folder: down when its session is, or its collector."""

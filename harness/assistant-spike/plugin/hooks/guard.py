@@ -1,6 +1,9 @@
 """Keeps the assistant to delegating. Against drift, not against malice: a check script can do what a shell can."""
 import os, re, shlex, sys, time
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from store import squash  # noqa: E402
+
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 ONLY = "You only delegate. Hand this to a session."
@@ -166,7 +169,9 @@ def writing(given, store):
     to = str(given.get("to", ""))
     if any(to in (s["name"], s["id"]) or to == f"{s['name']} ({s['machine']})" for s in known(store)):
         return None
-    return "Only this project's sessions, by the name alone: `sessions list` has them."
+    if len(to) > 5 and any(squash(to) in squash(m["text"]) for m in store.messages()[-8:] if m["source"] == "owner" and time.time() - m["at"] < 1800):
+        return None  # the owner named it themselves, just now
+    return "Only this project's sessions, by the name alone: `sessions list` has them. Another only when the owner names it in a message."
 
 
 def answering(given, store):

@@ -47,7 +47,7 @@ def next_news(store, most=2 * 3600, tick=5):
             return
         done = store.read("read.json", {}).get("lines", 0)
         fresh = store.lines("events.jsonl")[done:]
-        if fresh and (any(e["urgent"] for e in fresh) or any(now() - e["at"] >= (IDLE if e.get("idle") else HOLD) for e in fresh)):
+        if fresh and (any(e["urgent"] for e in fresh) or any(now() - e["at"] >= (e.get("hold") or (IDLE if e.get("idle") else HOLD)) for e in fresh)):
             busy = {s["id"] for s in store.read("sessions.json", {"sessions": []})["sessions"] if s["active"]}
             latest = {e["idle"]: n for n, e in enumerate(fresh[:10]) if e.get("idle")}
             news = [e["text"] for n, e in enumerate(fresh[:10]) if not e.get("idle") or e["idle"] not in busy and latest[e["idle"]] == n]
@@ -112,7 +112,7 @@ def main():
         else:
             why += g["lost"]
         if seen["main"]:
-            why = [w for w in why if not w.endswith("is not in git")]  # the project's own checkout stays
+            why = [w for w in why if not w.endswith("is not in git")]  # the project's own checkout stays, and so do the worktrees in it
         if seen["running"] or seen["tempo"] == "active":
             why.append("something runs in it")
         if seen["needs"] or seen["dialogs"]:

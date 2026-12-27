@@ -239,8 +239,8 @@ MADE = {"target", "node_modules", "build", "dist", ".gradle", ".kotlin", "__pyca
         ".worktrees", "coverage"}
 
 
-def folder_state(cwd):
-    """What would be lost with this folder. A question git doesn't answer is a reason to keep it."""
+def folder_state(cwd, nested=True):
+    """What would be lost with this folder, with the worktrees in it where they go too. A question git doesn't answer is a reason to keep it."""
     lost, gone_with = [], []
     status = git(cwd, "status", "--porcelain", "--ignored", "--untracked-files=normal")
     unpushed = git(cwd, "log", "--oneline", "HEAD", "--not", "--remotes")
@@ -260,7 +260,7 @@ def folder_state(cwd):
     real = os.path.realpath(cwd)
     for line in (trees or "").splitlines():
         inner = line[9:] if line.startswith("worktree ") else ""
-        if inner and os.path.realpath(inner).startswith(real + os.sep):
+        if nested and inner and os.path.realpath(inner).startswith(real + os.sep):
             below = folder_state(inner)
             lost += [f"{os.path.relpath(inner, cwd)}: {x}" for x in below["lost"]]
     for path in ignored:
@@ -278,8 +278,8 @@ def peek(ask):
         if ask["name"] in (s["name"], s["id"], s["job"]):
             if ask.get("pictures"):
                 return s
-            s["git"] = folder_state(s["cwd"]) if os.path.isdir(s["cwd"]) and git(s["cwd"], "rev-parse", "--is-inside-work-tree") == "true" else None
-            s["main"] = os.path.isdir(os.path.join(s["cwd"], ".git"))
+            s["main"] = os.path.isdir(os.path.join(s["cwd"], ".git"))  # the project's own checkout, which stays: the worktrees in it are others'
+            s["git"] = folder_state(s["cwd"], not s["main"]) if os.path.isdir(s["cwd"]) and git(s["cwd"], "rev-parse", "--is-inside-work-tree") == "true" else None
             return s
     return None
 
