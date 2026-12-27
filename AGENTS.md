@@ -165,6 +165,8 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
     unit tests), never from a `bind("127.0.0.1:0")` that is closed: another test gets that one.
   - Wait for what happens, not for a time: a child that waits for a file the test writes, a poll
     until the state is there. Never assert that something took less than so many seconds.
+  - A test that needs a pipe to be seen closing runs in a process of its own
+    (`crate::test_support::alone`): on macOS another test's child can hold a copy of its end.
   - No short marker (`xyz`, `r1`) in "does not contain" checks on text with random names or ids.
   - Many cases that mostly wait run at once (`at_once` in `src/fleet/server/assistant/run.rs`).
 - Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`,

@@ -300,10 +300,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_refused_reports_a_clear_error() {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = crate::test_ports::reserve();
         let e = open(
             &cfg(true, false),
             &dialer(),

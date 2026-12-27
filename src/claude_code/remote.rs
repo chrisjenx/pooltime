@@ -1011,11 +1011,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_pool_is_reported_as_such() {
-        // Bind then drop: nothing listens on this port any more.
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        // Nothing listens on it.
+        let port = crate::test_ports::reserve();
         let url = format!("http://127.0.0.1:{port}");
         let http = http_client().unwrap();
         assert!(matches!(

@@ -14,14 +14,18 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 const FIRST: u16 = 20_000;
-const COUNT: u16 = 12_000;
+/// Up to 27999: the phone app's tests (`TunnelSessionTest.kt`) take theirs from there on.
+const COUNT: u16 = 8_000;
 
 /// The locks of the ports this process was given, held until it ends.
 static HELD: Mutex<Vec<File>> = Mutex::new(Vec::new());
 
 /// A port nothing listens on, on either loopback, that no other test is given meanwhile.
 pub fn reserve() -> u16 {
-    let dir = std::env::temp_dir().join("pooltime-test-ports");
+    // One folder for all runs of this user, whatever their `TMPDIR`, and none shared with another
+    // user, who couldn't write to it.
+    let uid = unsafe { libc::getuid() };
+    let dir = std::path::PathBuf::from(format!("/tmp/pooltime-test-ports-{uid}"));
     std::fs::create_dir_all(&dir).unwrap();
     let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
     // Tests running side by side have neighbouring pids: start each somewhere else.

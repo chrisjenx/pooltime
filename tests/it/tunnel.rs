@@ -551,6 +551,7 @@ esac
                     let _permit = permit.await.unwrap();
                     // As the app does: the server counts a tunnel until it has seen it close, a
                     // moment after the phone let go of its place, so one more may be refused.
+                    let mut tries = 0;
                     let g: Value = loop {
                         let r = client
                             .post(format!("{base}/fleet/v1/tunnels"))
@@ -566,6 +567,8 @@ esac
                         if r.status() != 429 {
                             break r.json().await.unwrap();
                         }
+                        tries += 1;
+                        assert!(tries < 40, "the server never let go of a tunnel");
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     };
                     let id = g["id"].as_str().expect("a grant").to_owned();
@@ -694,21 +697,16 @@ esac
             read += resp.chunk().await.unwrap().unwrap().len();
         }
         // The dev server is held up once the socket buffers on four hops and a frame or two per
-        // side are full. How much that is, the system decides (48 MB were seen on Linux), so what
-        // counts is that it stops short of the end: unbounded buffering would take it all.
-        let mut made = r.produced().await;
-        loop {
+        // side are full. How much that is, the system decides: 48 MB were seen on Linux. Held up
+        // means nothing more for three seconds in a row, not one the machine was too busy in.
+        let (mut made, mut quiet) = (r.produced().await, 0);
+        while quiet < 3 {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let now = r.produced().await;
-            if now == made {
-                break;
-            }
+            quiet = if now == made { quiet + 1 } else { 0 };
             made = now;
         }
-        assert!(
-            made < CHUNK * BIG_CHUNKS,
-            "all of it was buffered on the way"
-        );
+        assert!(made < 96 << 20, "{made} bytes were buffered on the way");
         // Then the rest arrives intact.
         let mut sum = 0u64;
         let mut total = read;

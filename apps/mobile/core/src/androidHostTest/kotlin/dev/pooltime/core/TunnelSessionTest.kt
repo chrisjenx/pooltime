@@ -74,7 +74,8 @@ class TunnelSessionTest {
 
     /**
      * A port nothing listens on, each given once. From below the range the system hands out to every
-     * `bind(0)` and outgoing connection, where another process could take it before its use here.
+     * `bind(0)` and outgoing connection, where another process could take it before its use here; the Rust tests
+     * (`tests/support/ports.rs`) take theirs from below 28000.
      */
     private fun freePort(): Int {
         while (true) {
@@ -84,7 +85,7 @@ class TunnelSessionTest {
     }
 
     private companion object {
-        val nextPort = AtomicInteger(20_000 + (ProcessHandle.current().pid() * 101 % 11_000).toInt())
+        val nextPort = AtomicInteger(28_000 + (ProcessHandle.current().pid() * 101 % 3_000).toInt())
     }
 
     private fun session(ports: List<Int>, primary: Int, fleet: TunnelConnector = FakeFleet()) =

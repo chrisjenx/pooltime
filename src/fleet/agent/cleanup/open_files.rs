@@ -453,11 +453,14 @@ mod tests {
         let m = std::fs::metadata(&path).unwrap();
         let held = std::fs::File::open(&path).unwrap();
         // A look while processes come and go too fast fails, as it should: look again.
+        let until = std::time::Instant::now() + Duration::from_secs(20);
         let sample = || loop {
             match sample() {
                 Ok(open) => break open,
+                Err(e) if std::time::Instant::now() > until => panic!("{e:#}"),
                 Err(e) => eprintln!("listing open files again: {e:#}"),
             }
+            std::thread::sleep(Duration::from_millis(50));
         };
         let open = sample();
         assert!(open.ids.contains(&(m.dev(), m.ino())));
