@@ -414,8 +414,14 @@ fn checked(rule: &str, always_ask: bool) -> Result<String, String> {
     if !rule.chars().any(char::is_alphanumeric) {
         return Err("the rule is empty".into());
     }
-    if rule.chars().any(char::is_control) {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if rule.contains(breaks) {
         return Err("a rule is one line".into());
+    }
+    if rule.contains(crate::fleet::proto::hides) {
+        return Err(
+            "a rule can't have characters that show nothing or turn the text around".into(),
+        );
     }
     if rule.chars().count() > RULE_MAX {
         return Err(format!("a rule is at most {RULE_MAX} characters"));
@@ -546,6 +552,14 @@ impl Rules {
         &self.path
     }
 
+    /// Whether the file has `rule` for that place already.
+    pub fn has(&self, rule: &str, project: Option<&str>, always_ask: bool) -> bool {
+        self.list().iter().any(|r| {
+            let asks = r.section.eq_ignore_ascii_case(ALWAYS_ASK);
+            r.is(rule) && r.of(project) && asks == always_ask
+        })
+    }
+
     /// Whether the [`RETIRED`] rule still stands in the file: written there again by hand.
     pub fn has_retired(&self) -> bool {
         without_retired(&self.text) != self.text
@@ -607,7 +621,9 @@ impl Rules {
             return Err("a project's rules are never-ask rules".into());
         }
         if project.is_some_and(|p| {
-            !is_project(p) || p.chars().any(char::is_control) || p.starts_with('#')
+            !is_project(p)
+                || p.contains(|c: char| c.is_control() || crate::fleet::proto::hides(c))
+                || p.starts_with('#')
         }) {
             return Err("name the project as owner/repo".into());
         }

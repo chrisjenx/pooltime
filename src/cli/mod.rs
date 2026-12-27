@@ -15,6 +15,7 @@ pub mod logs;
 pub mod models;
 pub mod open;
 pub mod overview;
+pub mod owner;
 pub mod plugin;
 pub mod remote;
 pub mod secrets;

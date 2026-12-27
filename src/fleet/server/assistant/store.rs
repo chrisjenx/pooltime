@@ -24,7 +24,7 @@ use crate::config::{Care, Level};
 use crate::fleet::ask::{self, Askable, Missing, Refusal};
 use crate::fleet::dialog::DialogAnswer;
 use crate::fleet::grounds;
-use crate::fleet::looks::Look;
+use crate::fleet::looks::{Look, Tracker};
 use crate::fleet::proto::{
     BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, SaidAt, SinceAsked, StallKind,
 };
@@ -616,6 +616,35 @@ struct Like<'a> {
     project: Option<&'a str>,
     to_check: Option<bool>,
     since: u64,
+}
+
+/// The most rules that wait for the owner's yes in one profile.
+pub const MAX_PROPOSALS: usize = 20;
+
+/// A rule that a session asked for: it backs nothing until the owner accepts it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_ask: bool,
+    /// Unix ms.
+    pub at: u64,
+}
+
+impl Proposal {
+    fn of(&self) -> Option<&str> {
+        self.project.as_deref()
+    }
+
+    pub fn is(&self, rule: &str, project: Option<&str>) -> bool {
+        let same = match (self.of(), project) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        same && self.rule == rule.trim()
+    }
 }
 
 /// What is kept of a delivered `text`: its lines' hashes.
@@ -2425,6 +2454,109 @@ impl AssistantStore {
         sent.extend(asked.into_iter().filter_map(said));
         sent.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
         Ok(sent)
+    }
+
+    // ---- what the owner sets, and what sessions ask them to ----
+
+    /// Where the trackers of `profile`'s projects are.
+    pub fn trackers(&self, profile: &str) -> anyhow::Result<Vec<Tracker>> {
+        self.list_note(&format!("trackers/{profile}"))
+    }
+
+    /// Those of one `project`.
+    pub fn trackers_of(&self, profile: &str, project: &str) -> anyhow::Result<Vec<Tracker>> {
+        let mut all = self.trackers(profile)?;
+        all.retain(|t| t.project.eq_ignore_ascii_case(project));
+        Ok(all)
+    }
+
+    /// Set `t` for its project and prefix, or (`None`) forget what those had. Whether that changed
+    /// anything.
+    pub fn set_tracker(
+        &self,
+        profile: &str,
+        (project, prefix): (&str, &str),
+        t: Option<Tracker>,
+    ) -> anyhow::Result<bool> {
+        self.change_list(&format!("trackers/{profile}"), |all: &mut Vec<Tracker>| {
+            let was = all.clone();
+            all.retain(|o| {
+                !(o.project.eq_ignore_ascii_case(project) && o.prefix.eq_ignore_ascii_case(prefix))
+            });
+            all.extend(t);
+            all.sort_by(|a, b| (&a.project, &a.prefix).cmp(&(&b.project, &b.prefix)));
+            *all != was
+        })
+    }
+
+    /// The rules that sessions asked for in `profile`, oldest first.
+    pub fn proposals(&self, profile: &str) -> anyhow::Result<Vec<Proposal>> {
+        self.list_note(&format!("rules-proposed/{profile}"))
+    }
+
+    /// Keep `p` for the owner to accept. `false`: it is there already, or [`MAX_PROPOSALS`] are.
+    pub fn propose(&self, profile: &str, p: Proposal) -> anyhow::Result<bool> {
+        let key = format!("rules-proposed/{profile}");
+        self.change_list(&key, |all: &mut Vec<Proposal>| {
+            let fits = all.len() < MAX_PROPOSALS && !all.iter().any(|o| o.is(&p.rule, p.of()));
+            if fits {
+                all.push(p);
+            }
+            fits
+        })
+    }
+
+    /// Drop the proposal with these words. Whether it was there.
+    pub fn drop_proposal(
+        &self,
+        profile: &str,
+        rule: &str,
+        project: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let key = format!("rules-proposed/{profile}");
+        self.change_list(&key, |all: &mut Vec<Proposal>| {
+            let had = all.len();
+            all.retain(|p| !p.is(rule, project));
+            all.len() < had
+        })
+    }
+
+    fn list_note<T: serde::de::DeserializeOwned>(&self, key: &str) -> anyhow::Result<Vec<T>> {
+        Ok(match self.note(key)? {
+            Some(v) => serde_json::from_str(&v)?,
+            None => Vec::new(),
+        })
+    }
+
+    /// Change the list kept under `key` in one step; written only where `f` says that it changed.
+    fn change_list<T: Serialize + serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+        f: impl FnOnce(&mut Vec<T>) -> bool,
+    ) -> anyhow::Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let key = format!("note/{key}");
+        let was: Option<String> = tx
+            .query_row(
+                "SELECT value FROM assistant_kv WHERE key = ?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut all: Vec<T> = match was {
+            Some(v) => serde_json::from_str(&v)?,
+            None => Vec::new(),
+        };
+        let changed = f(&mut all);
+        if changed {
+            tx.execute(
+                "INSERT OR REPLACE INTO assistant_kv (key, value) VALUES (?1, ?2)",
+                params![key, serde_json::to_string(&all)?],
+            )?;
+            tx.commit()?;
+        }
+        Ok(changed)
     }
 
     pub fn set_note(&self, key: &str, value: &str) -> anyhow::Result<()> {

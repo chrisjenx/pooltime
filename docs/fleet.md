@@ -2665,7 +2665,8 @@ there before anything was read:
   that the dialog names (`ABC-1710`; without a dialog, the text around the question) opens at the address that the
   session's messages or dialogs gave, or that you typed (not what you quote). Where two of those are of different workspaces
   (`https://linear.app/<workspace>/issue/`, `https://<host>/browse/`) both are there as far as there is room, the session's first, each a `maybe`, and
-  the row says whose each is (`ABC-1710 (linear.app/acme)`). No address is ever guessed or replaced: without one an issue is only named,
+  the row says whose each is (`ABC-1710 (linear.app/acme)`). Where you [set the address of the project's tracker](#the-item-card),
+  the issue opens there, and no other tracker page of it is listed. No address is ever guessed: without one an issue is only named,
   with `wont: "no address"`, where the judge names it. A label that looks like a file on
   a link to a web page says where that is (`notes.md (example.com)`). A relative path is from the folder the session worked in when it wrote it, its
   worktree for one that has its own; where the file isn't there but is in the checkout of that worktree, it is that one. It is one
@@ -3809,10 +3810,33 @@ pooltime view assistant rules            # the rules it may answer on, numbered 
 pooltime view assistant rules add "Fix flaky tests in this repo." --project o/shop-app
 pooltime view assistant rules add "A new colour or font." --always-ask
 pooltime view assistant rules remove 3   # by number, or by its exact words
+pooltime view assistant rules accept p1  # a rule a session proposed (or decline p1)
+pooltime view assistant tracker          # where each project's tickets open
+pooltime view assistant tracker set o/shop-app ABC https://linear.app/acme
+pooltime view assistant tracker remove o/shop-app ABC
 ```
 
-`rules` is of one profile: `--profile ID`, else the one `CLAUDE_CONFIG_DIR` names, else `default`. It needs an
-admin view (`pooltime server promote NAME`), and an older server says so instead.
+`rules` and `tracker` are of one profile: `--profile ID`, else the one `CLAUDE_CONFIG_DIR` names, else `default`.
+They need an admin view (`pooltime server promote NAME`; any view may list the trackers), and an older server says so instead.
+
+**Only you decide its rules.** `rules add` from inside a session, or anywhere that is no terminal of your own,
+only proposes the rule: `rules` lists it under `Proposed by sessions`, with where it is for before its words, the
+activity feed says so, and nothing follows it until you run `rules accept`. That shows the rule once more and asks
+`y/N`. Up to 20 wait at a time; a profile that keeps no text takes none. A session may decline a proposal, and
+remove a rule that lets the assistant answer (in the file: a rule under `## Never ask` or a project's heading that is
+not marked "(backs no answer)"; so put what must not go under `## Always ask`); any other rule, and a tracker's address, only you change. For that the
+command wants a terminal with a keyboard, with no Claude Code session and no fleet agent (`pooltime ssh`) above it,
+and says why when it doesn't take yours for one (such as a terminal that was opened from a session). This stops a
+session that was talked into something by what it read. It is no wall: what runs as you, with your admin view's token,
+can type into a terminal of yours (`tmux`), use an older pooltime, or ask the server directly. Levels and the pause
+are not covered: `level` and `resume` work from a session too, so look at the feed.
+
+`tracker set` says where the tickets of a project open, for the ids that start with `ABC-`: a Linear workspace
+(`https://linear.app/acme`), a Jira site (`https://acme.atlassian.net`), or any `https://` address with `{id}`
+where the id goes. Questions listed from then on link there, whatever other tracker page a session gives for the
+id. A link to a place on the ticket's own page (a comment) stays, and so does what is no tracker page: a pull request
+or a drawing put under the id is listed beside it, by its own name. A page under the id that has the id in its address
+counts as a tracker's.
 
 `level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
@@ -3937,7 +3961,7 @@ The assistant's files are in the fleet server's `assistant` folder, beside `flee
   made on first use: the pooled profile's with the personal starting rules, every other profile's
   with the always-ask list alone. See and change them with `pooltime view assistant rules` (an admin
   view; each change is in the activity feed, without its words for a profile that keeps no text), or in any editor; the next judge run reads the change.
-  Any session on a machine with an admin view can run that command too, so look at the feed. A rule
+  A session's `rules add` [only proposes the rule](#the-item-card) until you accept it. A rule
   backs an answer only in the file's own form: a list item under `## Never ask`, or under a project's
   heading, with no other heading over it and no sentence of its own in that section (one could turn
   the rules around). Rules in comments and code blocks, of a word or two ("Small follow-ups."), and
