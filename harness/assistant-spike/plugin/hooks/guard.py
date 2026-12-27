@@ -147,7 +147,7 @@ def removing(given, store):
     if not session:
         named = [s for s in known(store) if s["name"] == which]
         return f"Name it by its id: {', '.join(s['id'] for s in named)}" if named else "No session of this project has that id."
-    if session["id"] not in store.read("started.json", []):
+    if session["id"] not in store.read("started.json", []) and not store.settings().get("removes_all"):
         return "You didn't start this session. Ask the owner with `asks question`."
     if session.get("active"):
         return "It is working."

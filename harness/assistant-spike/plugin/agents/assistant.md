@@ -59,8 +59,9 @@ settle the order.
 
 **Quiet.** Peek first. If it stopped, tell it to carry on, in a sentence. If it is waiting for something, put that in the state.
 
-**Clean up.** When a session you started has nothing left: write the note, `sessions safe-to-remove NAME`, and on "yes, as ID" `fleet_remove` that ID. One you
-didn't start: propose it with `asks question`.
+**Clean up.** A session goes as soon as its own part is finished, not when the request is: what is left to a release or a deploy, the checks
+see without it. Pass its stage, write the note, `sessions safe-to-remove NAME`, and on "yes, as ID" `fleet_remove` that ID. On "no" have the
+session put right what is said (push it, stop what runs), then try again. One you didn't start and may not remove: `asks question`, all of them in one.
 
 **End of every turn.** `sessions next` must be running in the background (Bash with run_in_background). It ends when there is news.
 When it ends, read what it printed, act, and start it again.

@@ -358,6 +358,27 @@ class Collect(unittest.TestCase):
         got = {e["text"].split(":")[0] + e["text"].split(":")[1]: e.get("hold") for e in self.s.lines("events.jsonl")}
         self.assertEqual((got["finished cart"], got["idle other"]), (collect.DONE, None))
 
+    def test_a_session_goes_when_only_checks_are_left(self):
+        self.s.change("stages", lambda d: d.update(stages=[{"name": "asked", "group": "waiting"}, {"name": "built", "group": "moving"}, {"name": "merged", "group": "moving", "check": "pr-merged"},
+                                                          {"name": "released", "group": "done", "check": "in-release"}]) or [])
+        rid = self.s.change("added", lambda d: self.s.new(d, {"title": "Tidy", "words": "tidy", "who": ["cart"]}))["id"]
+        old = {"state": "done", "tempo": "idle", "written": int(time.time()) - 1300}
+        self.took(session())
+        self.took(session(**old))
+        self.assertEqual([r["id"] for r in self.s.holding("cart")], [rid])
+        self.assertFalse(any("nothing left" in e for e in self.events()))
+        self.s.passed(rid, "merged", "check", "#1 merged")
+        self.assertEqual(self.s.holding("cart"), [])
+        for _ in range(3):
+            self.took(session(**old))
+        self.assertEqual(sum("nothing left to do: cart" in e for e in self.events()), 1)
+
+    def test_a_session_waits_for_the_owners_look(self):
+        self.s.change("stages", lambda d: d.update(stages=[{"name": "built", "group": "moving"}, {"name": "look", "group": "yours"}, {"name": "out", "group": "done", "check": "in-release"}]) or [])
+        rid = self.s.change("added", lambda d: self.s.new(d, {"title": "Tidy", "words": "tidy", "who": ["cart"]}))["id"]
+        self.s.passed(rid, "built", "session", "said")
+        self.assertEqual(len(self.s.holding("cart")), 1)
+
     def test_next_waits_for_what_is_not_urgent(self):
         env = {**os.environ, "ASKS_DIR": self.tmp.name}
         tool = os.path.join(HERE, "..", "plugin", "bin", "sessions")

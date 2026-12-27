@@ -117,9 +117,12 @@ def main():
             why.append("something runs in it")
         if seen["needs"] or seen["dialogs"]:
             why.append("it asks the owner something")
-        had = [r["id"] for r in store.list()["requests"] if s["name"] in r["who"] and not r["done_at"]]
+        had = store.holding(s["name"])
         if had:
-            why.append(f"it has open requests: {', '.join(had)}")
+            why.append(f"it is still needed for {', '.join(r['id'] + ' at ' + r['stage'] for r in had)}. Is its part finished? Then pass that stage (`asks pass`) and ask again")
+        wrote = max((m["at"] for m in store.messages() if m.get("source") == f"worker {s['name']}"), default=0)
+        if now() - wrote < 4 * 3600:
+            why.append(f"the owner wrote there at {time.strftime('%H:%M', time.localtime(wrote))}: give it four hours, or ask them")
         with store.lock():
             store.write("safe.json", {**store.read("safe.json", {}), s["id"]: {"safe": not why, "at": now()}})
         print(f"yes, as {s['id']}" + (f"; this goes with it: {', '.join(g['gone_with'])}" if g and g["gone_with"] else "") if not why else "no: " + "; ".join(why))

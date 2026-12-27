@@ -233,6 +233,19 @@ class Store:
     def open_stages(self, data, request):
         return [s["name"] for s in self.stages_for(data, request) if s["group"] != "waiting" and s["name"] not in request["passed"]]
 
+    def holding(self, name):
+        """The open requests that still need this session. Once only checks are left (a release, a deploy), it can go."""
+        data, out = self.list(), []
+        for r in data["requests"]:
+            if name in r["who"] and not r["done_at"]:
+                self.move_on(data, r)
+                stages = self.stages_for(data, r)
+                left = stages[next((n for n, s in enumerate(stages) if s["name"] == r["stage"]), 0):]
+                left = [s for s in left if s["name"] not in r["passed"]]
+                if any(s["group"] in ("yours", "waiting") or s["group"] == "moving" and not s.get("check") for s in left) or not stages:
+                    out.append(r)
+        return out
+
     def move_on(self, data, request):
         """The stage a request stands at: the first that applies and has not passed. Once somebody has it, it no longer waits.
         What only a session can say is behind it when something after it has passed: a merged change isn't being built."""
