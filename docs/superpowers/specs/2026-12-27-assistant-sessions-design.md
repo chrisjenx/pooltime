@@ -111,9 +111,9 @@ of it ships as it is. The steps are in `docs/superpowers/plans/2026-12-27-assist
   stages and its check scripts. The hook refuses any other write and any shell command outside a short list.
 - **The list**: a small command over one file there. Add a request with the owner's words, change its stage, note, close.
 - **Stages and checks**, which the assistant writes and tries itself, with what any session there may run.
-- **A watcher** that wakes it: a script reads the states of the project's sessions on every machine and says one line when one
-  asks something, finishes, fails, has been still for 4 hours, or the owner wrote in it. It runs in the background until it has
-  something to say, and its end wakes the assistant. A hook doesn't let a turn end without it running.
+- **A collector** that wakes it, a process of its own: it reads the states of the project's sessions on every machine and says one line when one
+  asks something, finishes, fails, has been still for 4 hours, or the owner wrote in it. The assistant waits for it with
+  one background command, and a hook doesn't let a turn end without that. It outlives the assistant and says when that is down.
 - **The page as a pane** beside the assistant's chat, drawn from the list by a mod in the same plugin. The owner opens the
   assistant from the session list and sees both.
 
@@ -125,6 +125,7 @@ Nothing changes in the fleet server or in what is installed on the machines.
   for this week. That is the safety net: automated ones can't raise a flag and are removed after 30 minutes.
 - **Questions** reach the owner as today, from the worker. The assistant gets them too, and writes its suggestion and what
   it would have joined or answered into the list. It answers none. So the week shows what the hold would have been worth.
+- **Today's Assistant** is set to `watch` for these projects: it keeps the question dialog and judges nothing.
 - **Merging, deploying, releasing** follow the project's own instructions, as they do now. The assistant gives a worker no
   permission it doesn't have, and takes none away.
 - **The hub session** there now hands over its open requests, stops sorting, and goes back to watching errors. Its
@@ -236,15 +237,15 @@ Two examples:
 
 ```
  loose    asked → on main → released
- complex  idea → spec ✋ → ticket → building → QA → review → land ✋ → release branch → backend · android · ios · web
+ complex  idea → spec* → ticket → building → QA → review → land* → release branch → backend · android · ios · web
 ```
 
-(✋: group `yours`, so a request there is under "For you". The last four are side by side: each applies or not.)
+(`*`: group `yours`, so a request there is under "For you". The last four are side by side: each applies or not.)
 
 - A project may have **no stages at all**. Then there are two: `asked` and `done`, and done means its pull request is
   merged, or the owner or a second session said so.
-- More than 4 stages don't fit as dots on a row. The project picks up to 4 to show; the row names the current stage in
-  words, and the details show them all.
+- More than 3 stages don't fit as dots on a row. Then the row names the current stage in words, with a mark for how it is
+  known, and dots only for where the work goes out. The details show them all.
 - **Changing them later** goes the same way: the assistant proposes, the owner approves. Requests keep their place by
   stage name, and one whose stage is gone goes to the nearest earlier one.
 - Stages and scripts are kept on the fleet server, per profile and project, not in the repo: repos may be public or shared.
@@ -483,7 +484,7 @@ Table layouts, tool names and shapes, how events are batched, the exact read-onl
 is picked for scripts, wording, and how today's code is split up to keep the left column of "What goes".
 
 Calls made here by the designer, open to correction: the 2-minute hold, 10 minutes unsorted, 4 hours quiet, 2 hours to
-give a worker back, 4 stages shown as dots, renewing after one compaction, scripts kept on the server.
+give a worker back, renewing after one compaction, scripts kept on the server.
 
 ## Checked already
 
