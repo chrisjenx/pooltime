@@ -21,7 +21,8 @@ const FIRST: u16 = 20_000;
 const COUNT: u16 = 8_000;
 
 /// The file whose byte `n` is locked by the process that was given port `n`, and the ports this
-/// process was given. Never closed: that would let go of the locks.
+/// process was given. Never closed, nor opened a second time in this process: closing any
+/// descriptor of it would let go of all its locks.
 static GIVEN: Mutex<Option<(File, HashSet<u16>)>> = Mutex::new(None);
 
 /// A port nothing listens on, on either loopback, that no other test is given meanwhile.

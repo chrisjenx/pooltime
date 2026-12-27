@@ -4805,7 +4805,8 @@ mod tests {
 
     /// `case` for each of `cases`, many at a time: each has a fleet of its own, and most of its
     /// time goes in waiting. Not all at once, counted over all tests of this process: each fleet
-    /// holds files open, and a Mac's shell allows a process 256.
+    /// holds files open, and a Mac's shell allows a process 256. Never from inside a `case`: it
+    /// would wait for the place it holds.
     async fn at_once<T>(cases: impl IntoIterator<Item = T>, case: impl AsyncFn(T)) {
         static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
         let case = &case;
