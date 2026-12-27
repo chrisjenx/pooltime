@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.73.0](https://github.com/chrisjenx/pooltime/compare/v1.72.0...v1.73.0) (2026-12-27)
+
+
+### Features
+
+* **view:** a link to a session opens it ([#437](https://github.com/chrisjenx/pooltime/issues/437)) ([dcf6982](https://github.com/chrisjenx/pooltime/commit/dcf698242a09b535186c3e580fcbb2f415f15738))
+
+
+### Bug Fixes
+
+* **accounts:** login signs in to the fleet server's pool when that is the one in use ([#439](https://github.com/chrisjenx/pooltime/issues/439)) ([d8da062](https://github.com/chrisjenx/pooltime/commit/d8da062976b6798560a2ba27d9888e7d5f494d2e))
+* **assistant:** questions close and stay when they should, and an answer reaches only the question it was for ([#438](https://github.com/chrisjenx/pooltime/issues/438)) ([589fbe7](https://github.com/chrisjenx/pooltime/commit/589fbe7216867d05dcfdeef081a2445f90466bab))
+* **connect:** a profile moved off a remote pool always loses its record ([#447](https://github.com/chrisjenx/pooltime/issues/447)) ([6942624](https://github.com/chrisjenx/pooltime/commit/69426244dac34ff9f909c51f89902bcffd96d205))
+* flaky and slow tests, a lost page for refused tunnels, and moves that gave up on a cut connection ([#440](https://github.com/chrisjenx/pooltime/issues/440)) ([aa908a5](https://github.com/chrisjenx/pooltime/commit/aa908a53921f6b85a5e49bfc147a1085d593e85c))
+
 ## [1.72.0](https://github.com/chrisjenx/pooltime/compare/v1.71.0...v1.72.0) (2026-12-26)
 
 
