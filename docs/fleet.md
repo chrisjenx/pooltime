@@ -2600,7 +2600,7 @@ punctuation and markdown, or with the whole of the shorter question in the longe
 at least four telling words. In doubt they are two items. A dialog goes as soon as it is over, and
 answering one does not hold back what the session asks next. Only the questions of a dialog that got an
 answer count as answered: one you skipped stays open where the text asks it too, and so does an older
-question in the text that the dialog didn't ask.
+question in the text that the dialog didn't ask (where the machine's agent says when each message was written).
 
 A message that leads straight into a dialog, with nothing between, is taken for that dialog's
 question when each question in it is the same by the rule above, or asks only which, what, who, where,

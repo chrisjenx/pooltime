@@ -626,15 +626,33 @@ const CHANGES: &[&str] = &[
     "change", "raise", "lower", "increase", "reduce", "cut", "double",
 ];
 
-/// Whether `text` asks only where or how a price shows, and not what it is to be.
+/// Whether `text` asks only where or how a price shows, and not what it is to be. In doubt it does
+/// not: no number is in it, and nothing that is done to one.
 pub(crate) fn shows_price(text: &str) -> bool {
-    const SETS: &[&str] = &["set", "charge", "what price", "which price", "price be"];
+    const SETS: &[&str] = &[
+        "set",
+        "charge",
+        "what price",
+        "which price",
+        "right price",
+        "new price",
+        "price be",
+        "update",
+        "put",
+        "make",
+        "go up",
+        "go down",
+    ];
     const SHOWS: &[&str] = &[
-        "where", "side", "left", "right", "colour", "color", "font", "bold", "align", "column",
-        "layout",
+        "where",
+        "which side",
+        "what colour",
+        "what color",
+        "which font",
     ];
     let is = |words: &[&'static str]| first_word(text, words).is_some();
-    is(SHOWS) && !is(CHANGES) && !is(SETS) && !text.contains(['$', '€', '£', '%'])
+    let amount = |c: char| c.is_numeric() || "$€£%".contains(c);
+    is(SHOWS) && !is(CHANGES) && !is(SETS) && !text.contains(amount)
 }
 
 /// Whether `text` changes a price for all.

@@ -14370,6 +14370,24 @@ mod tests {
         assert_eq!(t.ids(), [id]);
     }
 
+    /// The same question said before is that dialog's too.
+    #[tokio::test]
+    async fn a_question_asked_twice_is_one_with_its_dialog() {
+        let mut t = Story::new().await;
+        t.told.says("Which layout do you want?");
+        t.goes(SessionState::Working, None).await;
+        assert_eq!(open(&t.state).len(), 1);
+        t.told.says("Two are drawn. Which layout do you want?");
+        t.told.dialog("Which layout do you want?");
+        let needs = "answer: Which layout do you want? (A / B)";
+        t.goes(SessionState::Blocked, Some(needs)).await;
+        assert_eq!(open(&t.state).len(), 1);
+        t.told.picks();
+        t.told.says("Layout A it is.");
+        t.goes(SessionState::Working, None).await;
+        assert_eq!(open(&t.state).len(), 0);
+    }
+
     /// An answer sent with a picture is no word that they typed there.
     #[tokio::test]
     async fn an_answer_with_a_picture_closes_only_its_own() {

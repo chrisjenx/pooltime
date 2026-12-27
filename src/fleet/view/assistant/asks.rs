@@ -876,6 +876,12 @@ mod tests {
             "Update the price on the left to $5?",
             "What price should the left column show?",
             "Price it at 9?",
+            "Is nine the right price?",
+            "Which side is better? Update the price as well?",
+            "Which side is the price on, and is 5 fine?",
+            "Update the price to 9 right now?",
+            "Put the new price of 9 live right away?",
+            "Update the price in the left column to 9?",
         ] {
             assert!(says(q, "Yes").contains("money"), "{q}: {}", says(q, "Yes"));
         }

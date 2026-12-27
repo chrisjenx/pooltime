@@ -734,12 +734,19 @@ fn joins(peek: &Peek) -> Option<Asked<'_>> {
     (dialog.len() == 1 && asked_by(asked.text, dialog)).then_some(asked)
 }
 
+/// Whether the open dialog asks all that this message does.
+fn in_dialog(peek: &Peek, asked: &Asked) -> bool {
+    open_dialog(peek).is_some_and(|q| asked_by(asked.text, &q.questions))
+}
+
 /// What is read of a session as it would be without its open dialog, and without the question in
 /// its text that the dialog asks too. `None` where an older agent doesn't say which message that is.
 pub fn without_dialog(peek: &Peek) -> Option<Peek> {
     let mut rest = peek.clone();
-    if let Some(its) = joins(peek) {
-        rest.asked_in_dialog.push(its.known?);
+    if joins(peek).is_some() {
+        for its in questions(peek).iter().filter(|a| in_dialog(peek, a)) {
+            rest.asked_in_dialog.push(its.known?);
+        }
     }
     rest.question = None;
     rest.tools.clear();
@@ -996,10 +1003,10 @@ pub fn beside(s: &FleetSession, peek: &Peek) -> Option<String> {
         return None;
     }
     // The one that the dialog asks too is the dialog's; an older one waits on.
-    let own = joined(s, peek);
-    let prints = questions(peek).into_iter();
-    let mut prints = prints.map(|a| question_print(&s.info.session_id, peek, &a));
-    prints.rfind(|p| Some(p) != own.as_ref())
+    let own = joined(s, peek).is_some();
+    let all = questions(peek).into_iter();
+    let left = all.filter(|a| !(own && in_dialog(peek, a))).next_back()?;
+    Some(question_print(&s.info.session_id, peek, &left))
 }
 
 /// The fingerprint of a message that asks: its words and when it was written, or, where that is
