@@ -157,6 +157,21 @@ class Collect(unittest.TestCase):
             self.took(session("other"))
         self.assertFalse(any(q["open"] for q in self.s.read("questions.json", [])))
 
+    def test_a_held_answer_goes_on_once_it_can(self):
+        dialog = [{"key": "t1", "questions": [{"question": "Which line?", "options": [{"label": "A"}, {"label": "B"}]}]}]
+        look = lambda: self.took(session(state="blocked", needs="input", dialogs=dialog))  # noqa: E731
+        self.took(session())
+        look()
+        self.s.hold("Q1", "B")
+        look()
+        self.assertEqual([q["held"] for q in self.s.held()], ["B"])
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        look()
+        self.assertRegex(self.events()[-1], "answered Q1 .* before: B. .*`fleet_answer`.*picked")
+        look()  # still open there a moment later: neither asked nor told again
+        self.assertEqual([(q["open"], q["answer"]) for q in self.s.read("questions.json", [])], [(False, "B")])
+        self.assertEqual(sum("before: B" in e for e in self.events()), 1)
+
     def test_question_stays_while_its_machine_is_away(self):
         dialog = [{"key": "t1", "questions": [{"question": "OK to merge?"}]}]
         self.took(m2={"sessions": [session("far", needs="input", dialogs=dialog)]})

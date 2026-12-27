@@ -397,7 +397,7 @@ class Store:
                         self.write("questions.json", asked)
                     return q["id"], False
             qid = f"Q{len(asked) + 1}"
-            asked.append({"id": qid, "text": text, "options": list(options)[:3], "pick": pick, "why": why, "for": about,
+            asked.append({"id": qid, "text": text, "options": list(options)[:4], "pick": pick, "why": why, "for": about,
                           "who": who, "key": key, "detail": detail, "open": True, "at": now(), "answer": None, **(more or {})})
             self.write("questions.json", asked)
             return qid, True
@@ -437,12 +437,22 @@ class Store:
             return made[-1]["id"]
 
     def asked(self):
-        """The open questions, those that take an answer here first: `1` is for the first of these."""
-        return sorted((q for q in self.read("questions.json", []) if q["open"]), key=lambda q: not self.answerable(q))
+        """The open questions without an answer, those whose answer gets there at once first: `1` is for the first of these."""
+        return sorted((q for q in self.read("questions.json", []) if q["open"] and not q.get("held")), key=lambda q: not self.answerable(q))
+
+    def held(self):
+        """Answered here, but not with the session that asked yet."""
+        return [q for q in self.read("questions.json", []) if q["open"] and q.get("held")]
 
     def answerable(self, q):
         """Whether an answer given here reaches who asked. An open dialog in another session takes one only through `fleet_answer`."""
         return q["who"] == "assistant" or ":needs:" in (q.get("key") or "") or bool(self.settings().get("answers"))
+
+    def hold(self, qid, answer):
+        with self.lock():
+            asked = self.read("questions.json", [])
+            next(q for q in asked if q["id"] == qid and q["open"])["held"] = answer
+            self.write("questions.json", asked)
 
     def answered(self, qid, answer):
         with self.lock():
@@ -454,6 +464,15 @@ class Store:
                     self.rule_answered(q, answer)
                     return q
         raise Refused(f"{qid} is not open.")
+
+
+def pass_on(q, chosen=None):
+    """How the answer to a session's question gets there."""
+    if q["who"] == "assistant":
+        return ""
+    dialog = ":needs:" not in (q.get("key") or "")
+    how = (f"`fleet_answer` with session \"{q['key'].split(':')[0]}\" and that question, " + ("picked" if chosen else "words")) if dialog else f"SendMessage to \"{q['who']}\""
+    return f"{q['who']} asked it and waits. Pass it on now, before anything else: {how}, in the owner's exact words, adding nothing. If it doesn't get there, say so in one line."
 
 
 FILLER = {"and", "also", "oh", "ok", "okay", "so", "then", "plus", "but", "or", "please", "the", "a", "um", "well", "too"}

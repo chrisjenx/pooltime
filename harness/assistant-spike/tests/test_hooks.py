@@ -180,8 +180,9 @@ class Hooks(unittest.TestCase):
         told = hear.hear("1", self.s)  # the first that takes an answer, not the first asked
         self.assertIn("Compact", told)
         self.assertIn('SendMessage to "board"', told)
-        self.assertNotIn("fleet_answer", hear.hear("Q1: 2", self.s) or "")
-        self.assertTrue(next(q for q in self.s.read("questions.json", []) if q["id"] == "Q1")["open"])
+        self.assertIn("send it nothing", hear.hear("Q1: 1", self.s))  # nothing brings it into that dialog yet: kept
+        self.assertIn("send it nothing", hear.hear("q1: neither, on my phone", self.s))
+        self.assertEqual([(q["id"], q["held"]) for q in self.s.held()], [("Q1", "neither, on my phone")])
         tool, right = "mcp__plugin_pooltime_pooltime-fleet__fleet_answer", {"session": "c3", "answers": [{"question": "Where does it run?", "picked": ["There"]}]}
         self.assertIn("own answer", guard.verdict(tool, right, self.s, self.s.dir))  # nobody answered yet
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
@@ -205,7 +206,7 @@ class Hooks(unittest.TestCase):
         self.assertIn("Q3 (Other?): D", hear.hear("q3: 2", self.s))
         self.assertIn("Q2 (Which?): B", hear.hear("2", self.s))
         self.s.ask("Which grey?", ["Dark", "Light"])
-        self.assertIn("Kept as", hear.hear("Q1: mine", self.s))  # a worker's: not answered here
+        self.assertIn("kept in the list", hear.hear("Q1: mine", self.s))  # a worker's open dialog: held
         self.assertIn("Q4 (Which grey?) in their own words, kept as", hear.hear("q4: the darker, but\nwarmer ~/a.png", self.s))
         asked = self.s.read("questions.json", [])
         self.assertEqual([(q["open"], q["answer"]) for q in asked if q["id"] in ("Q1", "Q4")], [(True, None), (False, "the darker, but\nwarmer ~/a.png")])
