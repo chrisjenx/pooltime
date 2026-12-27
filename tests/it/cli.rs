@@ -1351,6 +1351,14 @@ async fn login_goes_to_the_fleet_servers_pool_with_an_admin_view() {
             let _d = host.serve();
             let port = if tunnel { host.port } else { free_port() };
             let m = fleet_machine(&host, true, &server, port);
+            // `agent join` leaves the entry of a profile that was on a pool here before.
+            let dir = m.dir.path().join(".claude");
+            let cfg = m.config()
+                + &format!(
+                    "\n[[profiles]]\nid = \"default\"\nsettings_dir = \"{}\"\n",
+                    dir.display()
+                );
+            std::fs::write(m.pt().join("config.toml"), cfg).unwrap();
             let args = ["accounts", "login", "work", "--email", EMAIL];
             let (ok, out, url) = headless_login(&m, &args);
             assert_signed_in(&host, &fake, ok, &out, &url);
@@ -1434,6 +1442,8 @@ fn a_refused_login_points_at_the_view_and_never_at_loopback() {
                 "{err}"
             );
             assert!(!err.contains("--ssh 127.0.0.1"), "{err}");
+            // The right server, but no admin view: the server's own reason.
+            assert_eq!(err.contains("needs a admin token"), !admin, "{err}");
             host.cli(&["server", "revoke", "desk"]).success();
         }
     }

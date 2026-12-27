@@ -187,9 +187,11 @@ async fn fleet_pool(paths: &Paths) -> Option<(String, Client)> {
     let view = ViewConfig::load(&dir).ok()?;
     let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
     let relay = agent.inference.relay_url();
-    let own = Config::load(paths).ok()?.profiles;
     let used = crate::claude_code::remote::records(paths);
-    if !own.is_empty()
+    // `agent join` records a profile as remote but leaves its entry of a pool here before.
+    let on_own_pool = |id: &str| !used.iter().any(|r| r.id == id);
+    let own = Config::load(paths).ok()?.profiles;
+    if own.iter().any(|p| on_own_pool(&p.id))
         || used.is_empty()
         || !used.iter().all(|r| same(&r.base_url, &relay))
         || !same(&agent.server, &view.server)
@@ -540,7 +542,7 @@ impl Client {
             return Ok(Some(v));
         }
         self.refused(status)?;
-        match v["error"]["message"].as_str() {
+        match error_text(&v) {
             Some(m) => bail!("{m}"),
             None => bail!("pooltime answered HTTP {status}"),
         }
@@ -583,7 +585,7 @@ impl Client {
         if auth {
             self.refused(status)?;
         }
-        match v["error"]["message"].as_str() {
+        match error_text(&v) {
             Some(m) => bail!("{m}"),
             None => bail!("pooltime answered HTTP {status}"),
         }
@@ -599,6 +601,13 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// What a refusal says: the pool's `{"error": {"message": …}}` or the fleet server's
+/// `{"error": …}`.
+fn error_text(v: &Value) -> Option<&str> {
+    let e = &v["error"];
+    e["message"].as_str().or_else(|| e.as_str())
 }
 
 /// Percent-encode one path segment (account ids are `[a-z0-9_-]`, but never trust input).
