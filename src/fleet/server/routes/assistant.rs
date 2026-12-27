@@ -34,6 +34,7 @@ use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::proto::{
     Command, FleetSession, OptionMeans, PastedImage, ProjectSummary, ReportAnswer, SaidAt,
     SessionState, Snapshot, StallKind, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, NO_HOOK,
+    STOPPED_FOR_MOVE,
 };
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::dialogs;
@@ -299,29 +300,29 @@ fn sayable(answers: &[DialogAnswer]) -> Result<(), ApiError> {
     .coded(HIDDEN_LABEL))
 }
 
-/// Have `answers` name the `questions` of the open dialog as it does itself: an item says one
-/// shorter, and without the home folder's name. One that fits several keeps the name it has.
-pub(super) fn own_names(
+/// Make each of `names` the name that a question of the open dialog has there: an item says one
+/// shorter, and without the home folder's name. One that fits several of the `questions` stays.
+pub(super) fn own_names<'a>(
     (s, p): (&FleetSession, &Peek),
     stall: StallKind,
     questions: &[Question],
-    answers: &mut [DialogAnswer],
+    names: impl IntoIterator<Item = &'a mut String>,
 ) {
     let said = asked_of(s, p, stall).map_or(Vec::new(), |a| a.dialog);
-    for a in answers {
-        if questions.iter().any(|o| o.question == a.question) {
+    for name in names {
+        if questions.iter().any(|o| o.question == *name) {
             continue;
         }
-        let mut at = (said.iter().zip(questions)).filter(|(i, _)| i.question == a.question);
+        let mut at = (said.iter().zip(questions)).filter(|(i, _)| i.question == *name);
         if let (Some((_, own)), None) = (at.next(), at.next()) {
-            a.question.clone_from(&own.question);
+            name.clone_from(&own.question);
         }
     }
 }
 
 /// Send the owner's `answers` to the open `dialog`, each to its own question, through the hook that
 /// waits beside it. `false`: none does, or its machine knows nothing of them, and nothing was sent.
-pub(super) async fn send_answers(
+async fn send_answers(
     state: &Shared,
     machine: &str,
     session_id: &str,
@@ -357,6 +358,10 @@ pub(super) async fn send_answers(
     }
     Err(match r.error.as_deref().unwrap_or_default() {
         NO_HOOK => return Ok(false),
+        STOPPED_FOR_MOVE => ApiError::new(
+            StatusCode::CONFLICT,
+            "the session is stopped while it moves to another machine: see what it asks once it runs there",
+        ),
         ANSWERED_FIRST => ApiError::new(
             StatusCode::CONFLICT,
             "that dialog was answered in the session first: your answer was not used",
@@ -834,6 +839,8 @@ struct Words {
     /// go to its hook, if one waits.
     dialog: Option<String>,
     in_dialog: bool,
+    /// Without a hook they are not sent, in place of going as a message.
+    hook_only: bool,
 }
 
 /// Send the owner's own words to the session, then resolve the item `Answered` (first wins).
@@ -916,7 +923,8 @@ async fn answer(
                 last = is_last(&s, &p);
                 dialog = stall::expects(&s, &p);
                 if let (Some(q), false) = (stall::open_dialog(&p), req.answers.is_empty()) {
-                    own_names((&s, &p), item.stall, &q.questions, &mut req.answers);
+                    let names = req.answers.iter_mut().map(|a| &mut a.question);
+                    own_names((&s, &p), item.stall, &q.questions, names);
                     dialog::places(&q.questions, &req.answers)
                         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
                     (asks, in_dialog) = (q.questions.clone(), true);
@@ -952,6 +960,7 @@ async fn answer(
         answers: req.answers,
         dialog,
         in_dialog,
+        hook_only: false,
     };
     not_blank(&words.text, "an answer")?;
     // Its own task, so a view that disconnects mid-send can't leave a delivered reply
@@ -1075,7 +1084,7 @@ async fn answer_job(
     let words = format!("{about}\n\n{text}");
     let (before, at) = (a.owner_replied_at(&item.session_id), now);
     a.owner_answered(&item.session_id, at, &item.fingerprint);
-    note_answer(&a, &item, &words, at).await?;
+    note_answer(&a, asking(&item), &words, at).await?;
     let to = stall::expects(&s, &peek);
     let sent = send_reply(&state, &machine, &item.session_id, (words, req.images), to).await;
     let queued = match sent {
@@ -1084,7 +1093,7 @@ async fn answer_job(
             if e.code() == Some(Refusal::MovedOn.as_str()) {
                 a.take_back_reply(&item.session_id, at, before);
             }
-            forget_refused(&a, &item, at, &e).await?;
+            forget_refused(&a, asking(&item), at, &e).await?;
             return Err(e);
         }
         Ok(()) => None,
@@ -1116,9 +1125,21 @@ async fn answer_job(
     }
 }
 
-/// `text` goes to the session at `at` as the owner's answer to `item`: no word on its other items.
-async fn note_answer(a: &Arc<Assistant>, item: &Item, text: &str, at: u64) -> Result<(), ApiError> {
-    let (sid, fp) = (item.session_id.clone(), item.fingerprint.clone());
+/// A question by its session and its fingerprint, which it has with or without an item.
+type Asking<'a> = (&'a str, &'a str);
+
+fn asking(item: &Item) -> Asking<'_> {
+    (&item.session_id, &item.fingerprint)
+}
+
+/// `text` goes to the session at `at` as the owner's answer to that question: no word on its others.
+async fn note_answer(
+    a: &Arc<Assistant>,
+    (sid, fp): Asking<'_>,
+    text: &str,
+    at: u64,
+) -> Result<(), ApiError> {
+    let (sid, fp) = (sid.to_owned(), fp.to_owned());
     let text = text.to_owned();
     db(a, move |st| st.note_answer(&sid, &fp, &text, at)).await
 }
@@ -1126,15 +1147,149 @@ async fn note_answer(a: &Arc<Assistant>, item: &Item, text: &str, at: u64) -> Re
 /// That answer went nowhere, unless it waits there or may have arrived.
 async fn forget_refused(
     a: &Arc<Assistant>,
-    item: &Item,
+    (sid, fp): Asking<'_>,
     at: u64,
     e: &ApiError,
 ) -> Result<(), ApiError> {
     if e.code() == Some(QUEUED) || e.0 == StatusCode::GATEWAY_TIMEOUT {
         return Ok(());
     }
-    let (sid, fp) = (item.session_id.clone(), item.fingerprint.clone());
+    let (sid, fp) = (sid.to_owned(), fp.to_owned());
     db(a, move |st| st.forget_answer(&sid, &fp, at)).await
+}
+
+/// An answer of the owner's on its way to a question, noted before it goes.
+struct Noted {
+    at: u64,
+    /// When they last replied to the session before it, and whether the question was looked at.
+    before: Option<u64>,
+    seen: bool,
+}
+
+impl Noted {
+    async fn new(a: &Arc<Assistant>, to: Asking<'_>) -> Result<Noted, ApiError> {
+        let (sid, fp) = to;
+        // Marked before sending, so the loop's check before its own send sees the owner's reply
+        // while it is in flight. A send that may have failed only holds the assistant back for a
+        // while.
+        let (before, at) = (a.owner_replied_at(sid), now_ms());
+        a.owner_answered(sid, at, fp);
+        // Before it goes: a look at the session meanwhile, or after it, doesn't list it once more.
+        let fp = fp.to_owned();
+        let seen = db(a, move |st| {
+            let seen = st.seen(&fp)?;
+            if !seen {
+                st.mark_seen(&fp, at)?;
+            }
+            Ok(seen)
+        })
+        .await?;
+        // Through the dialog it is no message there.
+        note_answer(a, to, "", at).await?;
+        Ok(Noted { at, before, seen })
+    }
+
+    /// It was not taken, for `e`: what that says did not go is as it was before.
+    async fn failed(
+        &self,
+        state: &Shared,
+        a: &Arc<Assistant>,
+        to: Asking<'_>,
+        e: &ApiError,
+    ) -> Result<(), ApiError> {
+        forget_refused(a, to, self.at, e).await?;
+        if !self.seen && e.code() != Some(QUEUED) {
+            // Still open, to be read as before.
+            let fp = to.1.to_owned();
+            db(a, move |st| st.forget_seen(&fp)).await?;
+        }
+        if [StatusCode::CONFLICT, StatusCode::BAD_REQUEST].contains(&e.0) {
+            // Nothing went there, and what is open now is not to wait for the owner to be quiet.
+            a.take_back_reply(to.0, self.at, self.before);
+            changed(state, a);
+        }
+        Ok(())
+    }
+}
+
+/// The code of an answer that only a hook may take, where none waits.
+pub(super) const HOOKLESS: &str = "no_hook";
+
+fn hookless() -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, NO_HOOK).coded(HOOKLESS)
+}
+
+/// Hand the owner's `answers` to the open dialog `id` of `s`, which asks `asked`: through the hook
+/// that waits beside it or not at all ([`HOOKLESS`]). With the assistant on it is noted, and the
+/// dialog's open item answered, as from a view.
+pub(super) async fn answer_dialog(
+    state: &Shared,
+    s: &FleetSession,
+    id: &str,
+    asked: &[Question],
+    answers: Vec<DialogAnswer>,
+) -> Result<(), ApiError> {
+    let (state, s, id) = (state.clone(), s.clone(), id.to_owned());
+    let text = dialog::as_text(asked, &answers);
+    // Its own task: a caller that goes away can't leave a delivered answer unrecorded.
+    let task = tokio::spawn(async move {
+        let sid = s.info.session_id.clone();
+        let sent = async |id: &str, answers: &[DialogAnswer]| match send_answers(
+            &state,
+            &s.machine,
+            &sid,
+            (answers, &[]),
+            id,
+        )
+        .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(hookless()),
+            Err(e) => Err(e),
+        };
+        let Some(a) = state.assistant.clone() else {
+            return sent(&id, &answers).await;
+        };
+        let fp = stall::dialog_of(&sid, &id);
+        let of = sid.clone();
+        let open = db(&a, move |st| st.open_items_for_session(&of)).await?;
+        let its = |i: &&Item| run::about_a_stall(i.kind) && i.fingerprint == fp;
+        if let Some(item) = open.iter().find(its) {
+            let claim = Claim::take(&a, item.id)?;
+            let item = load(&a, item.id).await?;
+            // Else it was answered just now, which the machine will say.
+            if item.resolution.is_none() {
+                let policy = a.policy_for(&s, &state.snapshot());
+                let words = Words {
+                    text,
+                    front: None,
+                    images: Vec::new(),
+                    answers,
+                    dialog: Some(id),
+                    in_dialog: true,
+                    hook_only: true,
+                };
+                let machine = s.machine.clone();
+                let done = deliver_answer(state.clone(), a, item, machine, policy, words, claim);
+                return done.await.map(drop);
+            }
+        }
+        // Nothing lists it (yet): the session's other questions hear of it all the same.
+        let to = (sid.as_str(), fp.as_str());
+        let noted = Noted::new(&a, to).await?;
+        let r = sent(&id, &answers).await;
+        match &r {
+            Ok(()) => changed(&state, &a),
+            Err(e) => noted.failed(&state, &a, to, e).await?,
+        }
+        r
+    });
+    task.await.unwrap_or_else(|_| {
+        Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the answer failed",
+        ))
+    })
 }
 
 /// Send the answer and record it; the compare starts in the background.
@@ -1154,38 +1309,26 @@ async fn deliver_answer(
         answers,
         dialog,
         in_dialog,
+        hook_only,
     } = words;
     let id = item.id;
     let with_images = !images.is_empty();
-    // Marked before sending, so the loop's check before its own send sees the owner's reply
-    // while it is in flight. A failed send only holds the assistant back for a while.
-    let (before, at) = (a.owner_replied_at(&item.session_id), now_ms());
-    a.owner_answered(&item.session_id, at, &item.fingerprint);
-    // Before it goes: a look at the session meanwhile, or after it, doesn't list it once more.
-    let fp = item.fingerprint.clone();
-    let seen = db(&a, move |st| {
-        let seen = st.seen(&fp)?;
-        if !seen {
-            st.mark_seen(&fp, at)?;
-        }
-        Ok(seen)
-    })
-    .await?;
-    // Through the dialog it is no message there.
-    note_answer(&a, &item, "", at).await?;
+    let noted = Noted::new(&a, asking(&item)).await?;
+    let at = noted.at;
     let sid = &item.session_id;
     let by_question = match &dialog {
         Some(d) if in_dialog => send_answers(&state, &machine, sid, (&answers, &images), d).await,
         _ => Ok(false),
     };
     let sent = match by_question {
+        Ok(false) if hook_only => Err(hookless()),
         Ok(false) => match sayable(&answers) {
             Ok(()) => {
                 let said = match &front {
                     Some(front) => format!("{front}\n\n{text}"),
                     None => text.clone(),
                 };
-                note_answer(&a, &item, &said, at).await?;
+                note_answer(&a, asking(&item), &said, at).await?;
                 let words = (said, images);
                 let sent = send_reply(&state, &machine, sid, words, dialog).await;
                 sent.map(|()| AS_MESSAGE)
@@ -1195,20 +1338,7 @@ async fn deliver_answer(
         sent => sent.map(|_| AS_ANSWERS),
     };
     if let Err(e) = &sent {
-        forget_refused(&a, &item, at, e).await?;
-        if !seen && e.code() != Some(QUEUED) {
-            // Still open, to be read as before.
-            let fp = item.fingerprint.clone();
-            db(&a, move |st| st.forget_seen(&fp)).await?;
-        }
-        if [Refusal::MovedOn.as_str(), FIRST, HIDDEN_LABEL]
-            .map(Some)
-            .contains(&e.code())
-        {
-            // Nothing went there, and what is open now is not to wait for the owner to be quiet.
-            a.take_back_reply(&item.session_id, at, before);
-            changed(&state, &a);
-        }
+        noted.failed(&state, &a, asking(&item), e).await?;
     }
     // With the session, though that did not start: a second answer would go after this one.
     let (sent_as, queued) = match sent {
@@ -1749,13 +1879,13 @@ async fn undo(
     let (text, at) = (undo_text(item.reply.as_deref()), now_ms());
     let before = a.owner_replied_at(&item.session_id);
     a.owner_answered(&item.session_id, at, &item.fingerprint);
-    note_answer(&a, &item, &text, at).await?;
+    note_answer(&a, asking(&item), &text, at).await?;
     let words = (text, Vec::new());
     if let Err(e) = send_reply(&state, &machine, &item.session_id, words, None).await {
         if e.code() == Some(Refusal::MovedOn.as_str()) {
             a.take_back_reply(&item.session_id, at, before);
         }
-        forget_refused(&a, &item, at, &e).await?;
+        forget_refused(&a, asking(&item), at, &e).await?;
         return Err(e);
     }
     let now = now_ms();
@@ -6322,6 +6452,7 @@ mod tests {
                 json!("moved_on"),
             ),
             (two(two_answers()), ANSWER_UNSURE, 504, Value::Null),
+            (two(two_answers()), STOPPED_FOR_MOVE, 409, Value::Null),
             (
                 two(two_answers()),
                 "the answer does not fit the dialog: x",
@@ -6435,28 +6566,90 @@ mod tests {
         assert_eq!(sent, Some(long));
     }
 
-    /// Two long questions that read the same once cut: the answer names neither.
+    /// Two long questions that read the same once cut: an answer to one of them is for neither.
     #[tokio::test]
-    async fn a_shortened_name_that_fits_two_questions_is_left_as_it_is() {
+    async fn a_shortened_name_that_fits_two_questions_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        at_a_dialog(&state, true);
         let mut p = two_questions();
         let asks = &mut p.question.as_mut().unwrap().questions;
         for (i, q) in asks.iter_mut().enumerate() {
             q.question = format!("Which one? {} {i}", "x".repeat(20_000));
         }
-        let d = tempfile::tempdir().unwrap();
-        let state = fleet(d.path(), on());
-        at_a_dialog(&state, true);
+        let held = item("default", "s1", ItemKind::Held, None, true);
+        let (id, seen) = (insert_for(&state, &held, &p), p.clone());
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(p.clone()),
+            _ => ok(),
+        });
         let s = state.snapshot().sessions.remove(0);
-        let short = asked_of(&s, &p, StallKind::Question).unwrap().dialog;
+        let short = asked_of(&s, &seen, StallKind::Question).unwrap().dialog;
         assert_eq!(short[0].question, short[1].question);
-        let mut answers = [DialogAnswer {
-            question: short[0].question.clone(),
-            ..DialogAnswer::default()
-        }];
-        let before = answers.clone();
-        let asks = &p.question.as_ref().unwrap().questions;
-        own_names((&s, &p), StallKind::Question, asks, &mut answers);
-        assert_eq!(answers, before);
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        let body = json!({"answers": [{"question": short[0].question, "words": "Any."}]});
+        let (status, v) = send(&state, "POST", &path, &view, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("names no question"));
+        assert_eq!(f.commands().len(), f.peeks(), "nothing sent");
+    }
+
+    /// The owner's answer that a session passes on is noted as one from a view is, with an item or
+    /// before there is one, and as if it had never been where nothing went.
+    #[tokio::test]
+    async fn an_answer_passed_on_is_noted_and_taken_back_when_refused() {
+        let own = stall::dialog_of("s1", "t1");
+        for (result, listed, went) in [
+            ("", true, true),
+            ("", false, true),
+            (NO_HOOK, true, false),
+            (NO_HOOK, false, false),
+            (ANSWERED_FIRST, true, false),
+            (crate::fleet::proto::MOVED_ON, false, false),
+            (STOPPED_FOR_MOVE, true, false),
+            (BAD_ANSWER, true, false),
+            // It may have arrived.
+            (ANSWER_UNSURE, true, true),
+            (ANSWER_UNSURE, false, true),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            at_a_dialog(&state, true);
+            let held = item("default", "s1", ItemKind::Held, None, true);
+            let id = listed.then(|| insert_for(&state, &held, &two_questions()));
+            let f = fake(&state, "m1", move |_| match result {
+                "" => ok(),
+                e => CommandResult::err(e),
+            });
+            a(&state).owner_replied("s1", 5);
+            let s = state.snapshot().sessions.remove(0);
+            let asked = two_questions().question.unwrap().questions;
+            let answers: Vec<DialogAnswer> = serde_json::from_value(two_answers()).unwrap();
+            let r = answer_dialog(&state, &s, "t1", &asked, answers).await;
+            assert_eq!(r.is_ok(), result.is_empty(), "{result}");
+            assert!(f.replies().is_empty(), "never a message");
+            assert_eq!(f.commands().len(), 1, "{result}");
+            let st = a(&state).store();
+            let at = a(&state).owner_replied_at("s1").unwrap();
+            assert_eq!(at > 5, went, "{result} {listed}");
+            let noted = st.answers_sent("s1").unwrap();
+            assert_eq!(
+                noted,
+                if went {
+                    vec![(own.clone(), at)]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(st.seen(&own).unwrap(), result.is_empty(), "{result}");
+            if let Some(id) = id {
+                let i = stored(&state, id);
+                let taken = result.is_empty();
+                assert_eq!(i.resolution, taken.then_some(Resolution::Answered));
+                assert_eq!(i.owner_text.as_deref(), taken.then_some(AS_ONE));
+            }
+        }
     }
 
     /// Answers by question to a question in the session's text: one message.

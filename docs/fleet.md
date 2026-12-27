@@ -2863,6 +2863,7 @@ the session. The first answer counts. In place of `text`, the route above takes 
 | `400` | the answers don't fit the dialog: another question or label, two answers to one question, nothing in one | stays open |
 | `409`, `code: "moved_on"` | that dialog is not the one open now | stays open |
 | `409`, `code: "hidden_label"` | no hook waits, and a picked label has a hidden part (`•••`, as for a token): a message with it would not say which option. Pick it in the session, or answer in your own words | stays open |
+| `409` | the session is stopped for a move: see what it asks once it runs on the other machine (`502` from an older agent) | stays open |
 | `409`, `code: "answered_first"` | you answered in the session first; what you sent was not used | closes at the next look |
 | `504` | the answer was handed over, and the session did not show within 10 s that it took it: look there before you send again | stays open |
 
@@ -5988,18 +5989,22 @@ tag of a session no machine has listed for 90 days is forgotten.
 
 ### Answering another session's question: `fleet_answer`
 
-`fleet_answer { session, answers, dialog, from }` puts your answer into the question dialog that another
+`fleet_answer { session, dialog, answers, skipped, from }` puts your answer into the question dialog that another
 session of the same profile has open, on any machine. It is for a session that shows you the questions of
 others: you pick there, and it passes on what you chose, in your words. The tool tells sessions never to answer
 from their own judgement; the server can't check that. It works whatever the Assistant's level is, and with the Assistant off.
 
 - `session`: its id, job id or exact name.
+- `dialog`: the `tool_use` id (`toolu_…`) of the `AskUserQuestion` call in that session's transcript. Refused when
+  another dialog is open by now, also one that asks in the same words ("Merge this PR?" about the next one).
 - `answers`: a list of `{question, picked, words, note}`, as in
-  [Each question of a dialog its own answer](#each-question-of-a-dialog-its-own-answer). The dialog closes with
-  them, so a question left out counts as skipped.
-- `dialog`, optional: the id of the dialog's tool call. Refused when another dialog is open by now.
+  [Each question of a dialog its own answer](#each-question-of-a-dialog-its-own-answer).
+- `skipped`, optional: the texts of the questions you chose not to answer. The dialog closes with the answer, so
+  one that leaves out a question without naming it here is refused.
 - `from`, optional: the caller's own session id. Its own dialog is refused; without `from` the server can't tell,
   as it knows only the caller's machine.
+
+Anything else in the call is refused, so that nothing you said is dropped unseen.
 
 The server looks at the session first and sends the answer only when a dialog is open that has those questions and
 labels, and only to the [hook that waits beside it](#each-question-of-a-dialog-its-own-answer). It never goes as a
@@ -6007,12 +6012,13 @@ message. The caller hears one of these:
 
 | What it hears | When |
 |---|---|
-| the session took the answer | it is in the dialog; says how many questions got none |
-| nothing was sent | no dialog is open, another one is, the answer doesn't fit it, the session can't be looked at, or no hook waits: then open the session and answer there |
+| the session took the answer | it is in the dialog; says how many questions were skipped |
+| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or no hook waits. Where part of the question is hidden (`•••`) or no hook waits, open the session and answer there |
 | it was answered already | you or another view were first; this answer was not used |
-| not sure | the machine did not confirm it: look at the session before sending it again |
+| not sure | nothing confirmed it: look at the session before sending it again |
 
-An open item of the Assistant's for that dialog closes at the next look, as when you answer in the session.
+With the Assistant on, it counts as your answer from a view: the dialog's own item is closed as answered, with what you
+said, and the session's other questions stay listed.
 
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 

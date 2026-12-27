@@ -4102,6 +4102,8 @@ pub const MOVED_ON: &str = "the session has moved on: that dialog is not the one
 /// An agent's refusals of a [`Command::Answer`]; nothing went to the session but for
 /// [`ANSWER_UNSURE`]. No hook waits for the dialog, which is open: it takes one text.
 pub const NO_HOOK: &str = "no hook waits for that dialog";
+/// The session is stopped for a move: it runs on another machine next, without its dialog.
+pub const STOPPED_FOR_MOVE: &str = "the session takes no answer while it moves";
 /// The dialog was answered (or cancelled) in the session, or by an earlier answer.
 pub const ANSWERED_FIRST: &str = "that dialog was answered already";
 /// How the error begins for answers that don't fit the dialog; what is wrong follows.
@@ -4189,7 +4191,7 @@ pub enum Command {
     },
     /// Answer the open question dialog `dialog` (the id of its call) question by question,
     /// through the hook that waits beside it. Refused with [`MOVED_ON`], [`ANSWERED_FIRST`],
-    /// [`NO_HOOK`] or [`BAD_ANSWER`]. Only sent to agents listing
+    /// [`NO_HOOK`], [`STOPPED_FOR_MOVE`] or [`BAD_ANSWER`]. Only sent to agents listing
     /// [`capability::DIALOG_ANSWERS`].
     Answer {
         session_id: String,
