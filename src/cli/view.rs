@@ -729,7 +729,7 @@ fn too_old(
 }
 
 /// The management API of the server's pool, reached with this view's token.
-fn pool_client(cfg: &ViewConfig) -> anyhow::Result<crate::cli::client::Client> {
+pub(super) fn pool_client(cfg: &ViewConfig) -> anyhow::Result<crate::cli::client::Client> {
     let http = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)?;
     Ok(crate::cli::client::Client::via_fleet(
         &cfg.server,
