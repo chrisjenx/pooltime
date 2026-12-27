@@ -3473,7 +3473,7 @@ pub(crate) fn hides(c: char) -> bool {
     matches!(c,
         '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
         | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
-        | '\u{E0000}'..='\u{E007F}')
+        | '\u{E0000}'..='\u{E01EF}')
 }
 
 /// A session's text as it goes into a [`SummaryInput`]: one line of at most `max` characters,

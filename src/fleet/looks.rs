@@ -1267,7 +1267,9 @@ fn is_on(target: &str, page: &str) -> bool {
             "." | ".."
         )
     };
-    target.strip_prefix(page).is_some_and(|r| {
+    let start = target.get(..page.len());
+    let start = start.filter(|s| s.eq_ignore_ascii_case(page));
+    start.map(|s| &target[s.len()..]).is_some_and(|r| {
         let on = r.is_empty() || r.starts_with(['/', '?', '#', '&']);
         // A browser goes up from there.
         on && !r.split(['/', '\\', '?', '#']).any(up)
@@ -1317,10 +1319,13 @@ pub fn at_trackers(text: &str, set: &[Tracker], looks: &mut Vec<Look>) {
             !on(l) && (bare || passes_for(&l.label, &l.target, &id))
         };
         let at = looks.iter().position(passes);
+        let others = looks.iter().filter(|l| passes(l) && l.wont.is_none());
+        let others: Vec<bool> = others.map(|l| l.maybe).collect();
         looks.retain(|l| !passes(l));
         for l in looks.iter_mut() {
             if on(l) {
-                l.maybe = false;
+                // It was in doubt which of them it is, not whether it is meant.
+                l.maybe &= others.is_empty();
             } else if l.label == id && web(&l.target).is_some() {
                 let pr = Numbered::at(&l.target).map(|n| n.label(""));
                 let host = || host_of(&l.target).unwrap_or(&l.target).to_owned();
@@ -1338,7 +1343,9 @@ pub fn at_trackers(text: &str, set: &[Tracker], looks: &mut Vec<Look>) {
             room -= 1;
         }
         let at = at.unwrap_or(looks.len()).min(looks.len());
-        looks.insert(at, Look::new(id, page));
+        let mut own = Look::new(id, page);
+        own.maybe = others == [true];
+        looks.insert(at, own);
     }
 }
 
@@ -2671,7 +2678,22 @@ mod tests {
             assert_eq!(got, [(label, target), ("ABC-12", own)]);
             assert_eq!(at_tracker("ABC-12", target, &set), None);
         }
-        // However many it names, no other page stays for want of room, and the right one is sure.
+        // Of two pages for it the right one is sure; a page that only may be meant still is that.
+        let given = |targets: &[&str]| {
+            let look = |t: &&str| Look::new("ABC-12".into(), (*t).into());
+            let mut l: Vec<Look> = targets.iter().map(look).collect();
+            l.iter_mut().for_each(|l| l.maybe = true);
+            at_trackers("ABC-12", &set, &mut l);
+            assert_eq!((l.len(), l[0].target.as_str()), (1, own));
+            l[0].maybe
+        };
+        let other = "https://linear.app/other/issue/ABC-12";
+        let third = "https://linear.app/third/issue/ABC-12";
+        assert!(!given(&[own, other]) && !given(&[other, third]));
+        assert!(given(&[own]) && given(&[other]));
+        let small = "https://linear.app/acme/issue/abc-12/t#comment-9";
+        assert_eq!(after("Is ABC-12 fine?", "this comment", small), [small]);
+        // However many it names, no other page stays for want of room.
         let mut l = vec![
             Look::new(
                 "ABC-12".into(),
@@ -2685,7 +2707,7 @@ mod tests {
         l[1].maybe = true;
         let many: Vec<String> = (20..40).map(|n| format!("ABC-{n}")).collect();
         at_trackers(&many.join(" "), &set, &mut l);
-        assert_eq!((l[0].target.as_str(), l[1].maybe), (own, false));
+        assert_eq!((l[0].target.as_str(), l[1].maybe), (own, true));
         assert_eq!(l.len(), 2 + MAX_NUMBERS);
         // Ids of other trackers take none of the room.
         let many = "M-1 AB-2 AB-3 AB-4 AB-5 AB-6 AB-7 AB-8 AB-9 ABC-12";

@@ -3824,7 +3824,8 @@ are not covered: `level` and `resume` work from a session too, so look at the fe
 (`https://linear.app/acme`), a Jira site (`https://acme.atlassian.net`), or any `https://` address with `{id}`
 where the id goes. Questions listed from then on link there, whatever other tracker page a session gives for the
 id. A link to a place on the ticket's own page (a comment) stays, and so does what is no tracker page: a pull request
-or a drawing put under the id is listed beside it, by its own name.
+or a drawing put under the id is listed beside it, by its own name. A page under the id that has the id in its address
+counts as a tracker's.
 
 `level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
