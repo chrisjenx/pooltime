@@ -2,7 +2,7 @@
 import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from store import LONG, Store, now, pass_on  # noqa: E402
+from store import LONG, Store, now  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -168,13 +168,12 @@ class Collector:
                         q["answer"] = answer
                         self.event(state, f"the owner answered {q['who']} ({q['id']}): {one_line(q['text'], 90)} → {one_line(answer, 200)}", key=f"answered:{q['key']}")
                     changed = True
-                elif q["open"] and q.get("held") and self.store.answerable(q):  # it can get there now
-                    held = q.pop("held")
-                    q.update(open=False, answer=held, answered_at=now(), given=True)
-                    self.event(state, f"the owner answered {q['id']} ({q['text']}) before: {held}. {pass_on(q, held in q['options'])}", urgent=True, key=f"held:{q['id']}")
-                    changed = True
             if changed:
                 self.store.write("questions.json", asked)
+        for q in self.store.held():
+            told = self.store.hand_over(q["id"]) if q["id"] in {x["id"] for x in self.store.held()} else None  # a dialog goes as one
+            if told:
+                self.event(state, told, urgent=True, key=f"held:{q['id']}:{now()}")
 
     def moved(self, state, s, before, active, last, first):
         name, sid = s["name"], s["id"]

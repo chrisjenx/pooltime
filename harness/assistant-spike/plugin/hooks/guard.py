@@ -178,14 +178,17 @@ def answering(given, store):
     """Only what the owner answered here, to the very question."""
     which = str(given.get("session", ""))
     ids = {s["id"] for s in known(store) if which in (s["id"], s["name"], s.get("job"))}
-    answers = given.get("answers")
+    answers, dialog = given.get("answers"), given.get("dialog")
     if not ids or not isinstance(answers, list) or not answers:
         return "Name the session by its id, with its answers."
     for a in answers:
-        said = [q["answer"] for q in store.read("questions.json", []) if q.get("given") and q["text"] == a.get("question") and (q.get("key") or "").split(":")[0] in ids]
+        said = [q["answer"] for q in store.read("questions.json", []) if q.get("given") and q["text"] == a.get("question") and (q.get("key") or "").split(":")[0] in ids and dialog in (None, q["key"].split(":")[1])]
         gives = a.get("words") or "".join(a.get("picked") or [])
         if a.get("note") or a.get("words") and a.get("picked") or gives not in said:
             return "Only the owner's own answer to that very question, in their exact words, and nothing beside it."
+    names = {a.get("question") for a in answers}
+    if any(q["text"] not in names for q in store.read("questions.json", []) if dialog and q["open"] and (q.get("key") or "").startswith(tuple(f"{i}:{dialog}:" for i in ids))):
+        return "That dialog has a question the owner has not answered yet, and sending closes it. You are told when all are answered."
 
 
 def verdict(tool, given, store, cwd):

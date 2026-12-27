@@ -116,7 +116,8 @@ class Pane:
             if n > most:
                 out.append(line(p(f"  ▸ {n - most} more", dim=True), open="asked"))
         if self.held:
-            out += [line(), line(p(cut(f"{len(self.held)} answered, kept until pooltime can hand {'them' if len(self.held) > 1 else 'it'} over", self.columns), GREEN))]
+            out += [line(), line(p(cut(f"{len(self.held)} answered, kept until " + ("the rest of that question box is answered too" if self.settings.get("answers") else
+                                       f"pooltime can hand {'them' if len(self.held) > 1 else 'it'} over"), self.columns), GREEN))]
             for q in self.held:
                 out += self.answer_held(q)
         if still and self.grouped:
@@ -238,7 +239,7 @@ class Pane:
         if who:
             out.append(self.door(who, "    ", "asked by "))
             if not self.store.answerable(q):
-                out += [line(p("    " + r, dim=True)) for r in wrap("Kept here until pooltime can hand it over; pick again to change it." if q.get("held") else
+                out += [line(p("    " + r, dim=True)) for r in wrap("Pick again to change it." if q.get("held") else
                                                                     "Your pick is kept here until pooltime can hand it over. Quicker: answer it there.", c - 5, 3)]
         return out + [line()]
 

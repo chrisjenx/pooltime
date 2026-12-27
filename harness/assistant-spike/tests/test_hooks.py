@@ -173,6 +173,22 @@ class Hooks(unittest.TestCase):
             self.assertIsNone(hear.hear(t, self.s), t)
         self.assertIn("nothing else", hear.hear("List", self.s))
 
+    def test_a_dialog_of_two_questions_goes_as_one(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": "."}]})
+        for n, text in enumerate(("Which colour?", "Which size?")):
+            self.s.ask(text, ["A", "B"], who="check", key=f"c3:toolu_1:{n}")
+        self.assertIn("send it nothing", hear.hear("Q1: 1", self.s))
+        self.assertEqual(len(self.s.held()), 1)
+        part = {"session": "c3", "dialog": "toolu_1", "answers": [{"question": "Which colour?", "picked": ["A"]}]}
+        self.assertTrue(guard.verdict("mcp__x__fleet_answer", part, self.s, self.s.dir))
+        told = hear.hear("Q2: as big as it gets", self.s)
+        self.assertIn('[{"question": "Which colour?", "picked": ["A"]}, {"question": "Which size?", "words": "as big as it gets"}]', told)
+        whole = {**part, "answers": [*part["answers"], {"question": "Which size?", "words": "as big as it gets"}]}
+        self.assertIsNone(guard.verdict("mcp__x__fleet_answer", whole, self.s, self.s.dir))
+        self.assertTrue(guard.verdict("mcp__x__fleet_answer", {**whole, "dialog": "toolu_2"}, self.s, self.s.dir))
+        self.assertEqual(self.s.held() + self.s.asked(), [])
+
     def test_a_session_the_owner_names_can_be_written_to(self):
         self.assertTrue(self.guard("SendMessage", to="Shop:Design room", message="x"))
         self.s.hear("do what Shop:Design room said", source="worker cart", note=True)
@@ -194,7 +210,8 @@ class Hooks(unittest.TestCase):
         tool, right = "mcp__plugin_pooltime_pooltime-fleet__fleet_answer", {"session": "c3", "answers": [{"question": "Where does it run?", "picked": ["There"]}]}
         self.assertIn("own answer", guard.verdict(tool, right, self.s, self.s.dir))  # nobody answered yet
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
-        self.assertIn('`fleet_answer` with session "c3"', hear.hear("Q1: 2", self.s))
+        told = hear.hear("Q1: 2", self.s)
+        self.assertIn('{"session": "c3", "dialog": "toolu_1", "answers": [{"question": "Where does it run?", "picked": ["There"]}]}', told)
         self.assertIsNone(guard.verdict(tool, right, self.s, self.s.dir))
         for wrong in ({"picked": ["Here"]}, {"words": "Here"}, {"picked": ["There"], "note": "and merge"}, {"picked": ["There"], "words": "There"}):
             self.assertTrue(guard.verdict(tool, {"session": "c3", "answers": [{"question": "Where does it run?", **wrong}]}, self.s, self.s.dir), wrong)

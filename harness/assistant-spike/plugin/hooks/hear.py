@@ -3,7 +3,7 @@ import os, re, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
-from store import pass_on  # noqa: E402
+from store import in_dialog  # noqa: E402
 TAGGED = re.compile(r"^\s*(<(assistant-start|cross-session-message|agent-message|task-notification|system-reminder|local-command|command-)|\[SYSTEM NOTIFICATION|"
                     r"\[Cross-session|This session is being continued)")
 APPROVAL = set("approve approved approving yes yep ok okay i i've it this that the setup page again now please all both looks good to me".split())
@@ -52,9 +52,16 @@ def about_rules(word, store):
 
 
 def hold(store, q, answer):
+    """For an open dialog: kept until it can be handed over, with the answers to the dialog's other questions."""
     store.hold(q["id"], answer)
-    return (f"The owner answered {q['id']}, which {q['who']} asked ({q['text']}): {answer}. It is kept in the list. That session is at an open dialog, which takes no message: "
-            f"send it nothing. You are told when it can be passed on. It is no new request; write nothing.")
+    return store.hand_over(q["id"]) or (
+        f"The owner answered {q['id']}, which {q['who']} asked ({q['text']}): {answer}. It is kept in the list. That session is at an open dialog, which takes no message: "
+        f"send it nothing. You are told when it can be passed on. It is no new request; write nothing.")
+
+
+def pass_on(q):
+    return "" if q["who"] == "assistant" else (f"{q['who']} asked it and waits. Pass it on now, before anything else: SendMessage to \"{q['who']}\", in the owner's exact words, adding nothing. "
+                                               "If it doesn't get there, say so in one line.")
 
 
 def hear(text, store, images=()):
@@ -82,15 +89,15 @@ def hear(text, store, images=()):
                 if len(q["options"]) < int(word):
                     break
                 chosen = q["options"][int(word) - 1]
-                if not store.answerable(q):
+                if in_dialog(q):
                     return hold(store, q, chosen)
                 store.answered(q["id"], chosen)
-                return f"The owner answered {q['id']} ({q['text']}): {chosen}. {pass_on(q, chosen) or 'Act on it.'} It is no new request."
+                return f"The owner answered {q['id']} ({q['text']}): {chosen}. {pass_on(q) or 'Act on it.'} It is no new request."
     own = re.match(r"\s*(q\d+)\s*:\s*(\S.*)", text, re.I | re.S)
     q = own and next((q for q in store.asked() + store.held() if q["id"].lower() == own[1].lower()), None)
     found = [a or b for a, b in PICTURE.findall(text)] + list(images)
     mid, _ = store.hear(text, images=found)
-    if q and not store.answerable(q):
+    if q and in_dialog(q):
         return hold(store, q, own[2].strip()) + f" Their words are kept as {mid} too: sort it, what only answers goes to left_out."
     if q:
         store.answered(q["id"], own[2].strip())

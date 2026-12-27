@@ -27,6 +27,10 @@ def about(question):
     return [r.strip() for r in (question.get("for") or "").split(",") if r.strip()]
 
 
+def in_dialog(q):
+    return q["who"] != "assistant" and ":needs:" not in (q.get("key") or "")
+
+
 def squash(text):
     return re.sub(r"\s+", " ", text).strip().casefold()
 
@@ -446,13 +450,32 @@ class Store:
 
     def answerable(self, q):
         """Whether an answer given here reaches who asked. An open dialog in another session takes one only through `fleet_answer`."""
-        return q["who"] == "assistant" or ":needs:" in (q.get("key") or "") or bool(self.settings().get("answers"))
+        return not in_dialog(q) or bool(self.settings().get("answers"))
 
     def hold(self, qid, answer):
         with self.lock():
             asked = self.read("questions.json", [])
             next(q for q in asked if q["id"] == qid and q["open"])["held"] = answer
             self.write("questions.json", asked)
+
+    def hand_over(self, qid):
+        """What takes the kept answers of a dialog to its session, once none of its questions lacks one: sent in parts, the rest would never be asked."""
+        if not self.settings().get("answers"):
+            return None
+        with self.lock():
+            asked = self.read("questions.json", [])
+            sid, dialog = next(q for q in asked if q["id"] == qid)["key"].split(":")[:2]
+            all_of_it = [q for q in asked if q["open"] and (q.get("key") or "").startswith(f"{sid}:{dialog}:")]
+            if not all_of_it or any(not q.get("held") for q in all_of_it):
+                return None
+            for q in all_of_it:
+                q.update(open=False, answer=q.pop("held"), answered_at=now(), given=True)
+            self.write("questions.json", asked)
+        me = (self.read("collect.json", {}).get("me") or {}).get("id")
+        call = {"session": sid, "dialog": dialog, **({"from": me} if me else {}),
+                "answers": [{"question": q["text"], **({"picked": [q["answer"]]} if q["answer"] in q["options"] else {"words": q["answer"]})} for q in all_of_it]}
+        return (f"The owner answered {', '.join(q['id'] for q in all_of_it)}, which {all_of_it[0]['who']} asked in a dialog that waits. Pass it on now, before anything else: `fleet_answer` with exactly "
+                f"{json.dumps(call, ensure_ascii=False)}. If it says that it wasn't taken, say so in one line. It is no new request.")
 
     def answered(self, qid, answer):
         with self.lock():
@@ -464,15 +487,6 @@ class Store:
                     self.rule_answered(q, answer)
                     return q
         raise Refused(f"{qid} is not open.")
-
-
-def pass_on(q, chosen=None):
-    """How the answer to a session's question gets there."""
-    if q["who"] == "assistant":
-        return ""
-    dialog = ":needs:" not in (q.get("key") or "")
-    how = (f"`fleet_answer` with session \"{q['key'].split(':')[0]}\" and that question, " + ("picked" if chosen else "words")) if dialog else f"SendMessage to \"{q['who']}\""
-    return f"{q['who']} asked it and waits. Pass it on now, before anything else: {how}, in the owner's exact words, adding nothing. If it doesn't get there, say so in one line."
 
 
 FILLER = {"and", "also", "oh", "ok", "okay", "so", "then", "plus", "but", "or", "please", "the", "a", "um", "well", "too"}
