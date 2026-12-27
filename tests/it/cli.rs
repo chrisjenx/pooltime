@@ -1295,3 +1295,179 @@ fn enable_with_any_warns_that_this_machines_key_counts_from_anywhere() {
         .success()
         .stdout(predicate::str::contains("WARNING").not());
 }
+
+/// A pool with a fleet server inside it (`[fleet]`), and that server's URL.
+fn home_with_fleet(upstream: &str) -> (Home, String) {
+    let h = Home::with_upstream(upstream);
+    let port = free_port();
+    let cfg =
+        h.config() + &format!("\n[fleet]\nenabled = true\nbind = \"127.0.0.1\"\nport = {port}\n");
+    std::fs::write(h.pt().join("config.toml"), cfg).unwrap();
+    (h, format!("https://127.0.0.1:{port}"))
+}
+
+/// The relay a fleet machine's agent serves, as its profiles name it.
+const RELAY: &str = "http://127.0.0.1:3466";
+
+/// Point the Claude Code profile in `m`'s `name` folder at the pool at `url`.
+fn point_profile(m: &Home, name: &str, url: &str) {
+    let dir = m.dir.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = json!({"env": {"ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "t"}});
+    std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+}
+
+/// List the profile in `m`'s `name` folder as one of the pool on `m`.
+fn own_profile(m: &Home, id: &str, name: &str) {
+    let dir = m.dir.path().join(name);
+    let cfg = m.config()
+        + &format!(
+            "\n[[profiles]]\nid = \"{id}\"\nsettings_dir = \"{}\"\n",
+            dir.display()
+        );
+    std::fs::write(m.pt().join("config.toml"), cfg).unwrap();
+}
+
+/// A fleet machine: its agent is on `agent_server`, its profiles use the agent's relay, and it
+/// has a view of `host`'s fleet server. `pool_port`: where it looks for a pool of its own.
+fn fleet_machine(host: &Home, admin: bool, agent_server: &str, pool_port: u16) -> Home {
+    let m = Home::new();
+    std::fs::write(m.pt().join("config.toml"), format!("port = {pool_port}\n")).unwrap();
+    let mut add = vec!["server", "add-view", "desk"];
+    if admin {
+        add.push("--admin");
+    }
+    let code = stdout_of(&host.cli(&add).success());
+    m.cli(&["view", "join", code.trim()]).success();
+    std::fs::write(
+        m.pt().join("fleet/agent.toml"),
+        format!(
+            "server = \"{agent_server}\"\ntoken = \"t\"\nmachine = \"mini\"\ncert = \"none.pem\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(m.pt().join("run")).unwrap();
+    // A key of a pool that ran here once, or (not an admin's machine) none.
+    if admin {
+        std::fs::write(m.pt().join("run/mgmt.key"), "ab".repeat(32)).unwrap();
+    }
+    point_profile(&m, ".claude", RELAY);
+    let records = json!({"profiles": [
+        {"id": "default", "settings_dir": m.dir.path().join(".claude"), "base_url": RELAY}
+    ]});
+    std::fs::write(m.pt().join("run/remote-profiles.json"), records.to_string()).unwrap();
+    m
+}
+
+/// Issue 436: the profiles use the pool in the fleet server (through the agent's relay) and this
+/// machine has an admin view of that server, so `accounts login` signs in there, whether a
+/// tunnel to a pool answers on this machine's pool port or nothing does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_goes_to_the_fleet_servers_pool_with_an_admin_view() {
+    for tunnel in [true, false] {
+        let fake = fake_signin_upstream().await;
+        tokio::task::block_in_place(|| {
+            let (host, server) = home_with_fleet(&fake.url());
+            let _d = host.serve();
+            let port = if tunnel { host.port } else { free_port() };
+            let m = fleet_machine(&host, true, &server, port);
+            // `agent join` leaves the entry of a profile that was on a pool here before.
+            own_profile(&m, "default", ".claude");
+            let args = ["accounts", "login", "work", "--email", EMAIL];
+            let (ok, out, url) = headless_login(&m, &args);
+            assert_signed_in(&host, &fake, ok, &out, &url);
+            assert!(out.contains("pooltime view login"), "says where: {out}");
+            assert!(!m.pt().join("accounts/work").exists(), "nothing made here");
+
+            // The sign-in callback would listen on the server's machine.
+            let (ok, _, err) =
+                cli_with_input(&m, &[&args[..], &["--mode", "callback"]].concat(), "");
+            assert!(!ok);
+            assert!(err.contains("--mode paste"), "{err}");
+
+            // `relogin` picks the accounts of the same pool.
+            let (ok, out, err) = cli_with_input(&m, &["accounts", "relogin", "--dead"], "");
+            assert!(ok, "{out}{err}");
+            assert!(out.contains("no accounts to re-login"), "{out}");
+            assert!(err.contains("the pool in the fleet server"), "{err}");
+        });
+    }
+}
+
+/// A machine with a pool of its own too (a profile is on it): which pool an account belongs to
+/// isn't certain, so nothing is signed in while its own pool is down. Where the profiles point
+/// now counts, not the record of the remote ones, which can be out of date.
+#[test]
+fn login_never_picks_the_fleets_pool_on_a_machine_with_its_own() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let _d = host.serve();
+    // Another profile is on the pool here; the recorded one is back on it; or that one is, and
+    // only its settings say so.
+    for (id, name, listed) in [
+        ("claude-own", ".claude-own", true),
+        ("default", ".claude", true),
+        ("default", ".claude", false),
+    ] {
+        let m = fleet_machine(&host, true, &server, free_port());
+        point_profile(&m, name, "http://127.0.0.1:3460");
+        if listed {
+            own_profile(&m, id, name);
+        }
+        for args in [
+            &["accounts", "login", "work"][..],
+            &["accounts", "relogin", "--dead"],
+        ] {
+            let (ok, out, err) = cli_with_input(&m, args, "");
+            assert!(!ok, "{out}{err}");
+            assert!(err.contains("no pool runs on this machine"), "{err}");
+        }
+        host.cli(&["server", "revoke", "desk"]).success();
+    }
+    let out = stdout_of(&host.cli(&["accounts", "list"]).success());
+    assert!(out.contains("no accounts"), "{out}");
+}
+
+/// The right fleet server, but it can't be used: say why, not only what to set up.
+#[test]
+fn login_says_why_the_fleet_server_was_no_use() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let served = host.serve();
+    let m = fleet_machine(&host, true, &server, free_port());
+    drop(served);
+    let (ok, out, err) = cli_with_input(&m, &["accounts", "login", "work"], "");
+    assert!(!ok, "{out}{err}");
+    assert!(
+        err.contains(&format!(
+            "can't sign in through the fleet server at {server}"
+        )),
+        "{err}"
+    );
+}
+
+/// Without a view that is an admin of the server this machine's inference goes to, `accounts
+/// login` only says what to run, and never names this machine as the other one.
+#[test]
+fn a_refused_login_points_at_the_view_and_never_at_loopback() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let _d = host.serve();
+    let elsewhere = "https://fleet.example.com:3470";
+    for (admin, agent_server) in [(false, server.as_str()), (true, elsewhere)] {
+        for port in [host.port, free_port()] {
+            let m = fleet_machine(&host, admin, agent_server, port);
+            let (ok, out, err) = cli_with_input(&m, &["accounts", "login", "work"], "");
+            assert!(!ok, "{out}{err}");
+            assert!(err.contains("`pooltime view login NAME`"), "{err}");
+            assert!(err.contains("pooltime server promote desk"), "{err}");
+            assert!(
+                err.contains("pool use-remote http://<pool-host>:3460 --ssh <pool-host>"),
+                "{err}"
+            );
+            assert!(!err.contains("--ssh 127.0.0.1"), "{err}");
+            // The right server, but no admin view: the server's own reason.
+            assert_eq!(err.contains("needs a admin token"), !admin, "{err}");
+            host.cli(&["server", "revoke", "desk"]).success();
+        }
+    }
+    let out = stdout_of(&host.cli(&["accounts", "list"]).success());
+    assert!(out.contains("no accounts"), "{out}");
+}

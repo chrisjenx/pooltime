@@ -596,7 +596,7 @@ async fn route_remote(
         if !managed {
             println!(
                 "Accounts, sign-ins and the dashboard unlock are managed on that machine. {}",
-                client::setup_remote_hint(url)
+                client::setup_remote_hint(paths, url)
             );
         }
     }

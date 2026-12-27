@@ -304,9 +304,9 @@ pub async fn doctor_checks(paths: &Paths) -> Vec<Check> {
                     Check::new(
                         Level::Info,
                         "remote management",
-                        format!("not set up for the pool at {url}"),
+                        format!("not set up for {}", client::pool_words(&url)),
                     )
-                    .hint(client::use_remote_cmd(&url)),
+                    .hint(client::setup_remote_hint(paths, &url)),
                 );
             }
             return out;

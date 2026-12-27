@@ -6455,8 +6455,9 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
   - `admin`: everything a view can do, plus the pool the server runs in (`pooltime serve` with
     `[fleet]`): `pooltime view status` shows its accounts, and `pooltime view login NAME` signs an
     account in from here (open the URL in any browser, paste the code it shows; a new name creates
-    the account). Only those calls reach the pool. Managing tokens is done with `pooltime server`
-    on the server host.
+    the account; `pooltime accounts login NAME` does the same on a machine whose pooled
+    profiles all use this pool through the relay). Only those calls reach the pool. Managing tokens is
+    done with `pooltime server` on the server host.
   A view token can't report; a machine token can't start or list sessions.
 - **Bind address.** The server binds 127.0.0.1 unless you pass `--bind`. Prefer a private network
   or overlay (Tailscale, WireGuard) over the open internet. [Remote access](remote-access.md)
