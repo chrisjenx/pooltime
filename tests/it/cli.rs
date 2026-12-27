@@ -1367,8 +1367,52 @@ async fn login_goes_to_the_fleet_servers_pool_with_an_admin_view() {
             let (ok, out, err) = cli_with_input(&m, &["accounts", "relogin", "--dead"], "");
             assert!(ok, "{out}{err}");
             assert!(out.contains("no accounts to re-login"), "{out}");
+            assert!(err.contains("the pool in the fleet server"), "{err}");
         });
     }
+}
+
+/// A machine with a pool of its own too (one profile on it, another on the relay): which pool an
+/// account belongs to isn't certain, so nothing is signed in while its own pool is down.
+#[test]
+fn login_never_picks_the_fleets_pool_on_a_machine_with_its_own() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let _d = host.serve();
+    let m = fleet_machine(&host, true, &server, free_port());
+    let dir = m.dir.path().join(".claude-own");
+    let cfg = m.config()
+        + &format!(
+            "\n[[profiles]]\nid = \"claude-own\"\nsettings_dir = \"{}\"\n",
+            dir.display()
+        );
+    std::fs::write(m.pt().join("config.toml"), cfg).unwrap();
+    for args in [
+        &["accounts", "login", "work"][..],
+        &["accounts", "relogin", "--dead"],
+    ] {
+        let (ok, out, err) = cli_with_input(&m, args, "");
+        assert!(!ok, "{out}{err}");
+        assert!(err.contains("no pool runs on this machine"), "{err}");
+    }
+    let out = stdout_of(&host.cli(&["accounts", "list"]).success());
+    assert!(out.contains("no accounts"), "{out}");
+}
+
+/// The right fleet server, but it can't be used: say why, not only what to set up.
+#[test]
+fn login_says_why_the_fleet_server_was_no_use() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let served = host.serve();
+    let m = fleet_machine(&host, true, &server, free_port());
+    drop(served);
+    let (ok, out, err) = cli_with_input(&m, &["accounts", "login", "work"], "");
+    assert!(!ok, "{out}{err}");
+    assert!(
+        err.contains(&format!(
+            "can't sign in through the fleet server at {server}"
+        )),
+        "{err}"
+    );
 }
 
 /// Without a view that is an admin of the server this machine's inference goes to, `accounts

@@ -177,25 +177,39 @@ pub async fn find_for_signin(paths: &Paths) -> anyhow::Result<Option<Client>> {
 }
 
 /// The pool in the fleet server and that server's URL, when it is certain that this machine's
-/// profiles use that pool (every one pointed at a remote pool goes through the agent's relay, and
-/// the agent and the view are on the same server) and the view may manage it (it is an admin's,
-/// and the server runs inside the pool).
+/// profiles use that pool (none is on a pool of this machine, every one pointed at a remote pool
+/// goes through the agent's relay, and the agent and the view are on the same server) and the
+/// view may manage it (it is an admin's, and the server runs inside the pool). Says why when only
+/// that last part fails.
 async fn fleet_pool(paths: &Paths) -> Option<(String, Client)> {
     let dir = paths.fleet_dir();
     let agent = AgentConfig::load(&dir).ok()?;
     let view = ViewConfig::load(&dir).ok()?;
     let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
     let relay = agent.inference.relay_url();
+    let own = Config::load(paths).ok()?.profiles;
     let used = crate::claude_code::remote::records(paths);
-    if used.is_empty()
+    if !own.is_empty()
+        || used.is_empty()
         || !used.iter().all(|r| same(&r.base_url, &relay))
         || !same(&agent.server, &view.server)
     {
         return None;
     }
     let c = super::view::pool_client(&view).ok()?;
-    let status = tokio::time::timeout(Duration::from_secs(10), c.get("/api/v1/status")).await;
-    matches!(status, Ok(Ok(_))).then_some((view.server, c))
+    let status = tokio::time::timeout(Duration::from_secs(10), c.get("/api/v1/status"))
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("no answer within 10 s")));
+    match status {
+        Ok(_) => Some((view.server, c)),
+        Err(e) => {
+            eprintln!(
+                "note: can't sign in through the fleet server at {}: {e:#}",
+                view.server
+            );
+            None
+        }
+    }
 }
 
 /// What to say when no pool can be managed from here: start one, or, when this machine's Claude
@@ -273,8 +287,9 @@ pub fn setup_remote_hint(paths: &Paths, url: &str) -> String {
 fn view_login_hint(paths: &Paths) -> String {
     match ViewConfig::load(&paths.fleet_dir()) {
         Ok(v) => format!(
-            "If that pool runs in your fleet server, sign accounts in with `pooltime view login \
-             NAME` (it needs an admin view: `pooltime server promote {}` on the server). ",
+            "If that pool runs in your fleet server, `pooltime view login NAME` signs an account \
+             in (a new name makes a Claude account). It needs an admin view: if this one isn't \
+             yet, run `pooltime server promote {}` on the server. ",
             v.name
         ),
         Err(_) => String::new(),

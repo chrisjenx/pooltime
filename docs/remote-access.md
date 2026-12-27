@@ -573,14 +573,15 @@ pooltime unlock                           # on mini-1, or here once remote manag
 admin view of that server needs none of the setup below to sign accounts in:
 
 ```sh
-pooltime view login NAME      # sign an account in (a new name creates it)
+pooltime view login NAME      # sign an account in (a new name makes a Claude account)
 pooltime view status          # the pool's accounts
 ```
 
 A view that isn't an admin's becomes one with `pooltime server promote VIEW-NAME` on the server. On a
-fleet machine whose profiles go through its agent's relay (`http://127.0.0.1:3466`), with the agent
-and the admin view on the same fleet server, `pooltime accounts login NAME` and `pooltime accounts
-relogin` go to that pool by themselves (and say so) when no pool here takes this machine's key.
+fleet machine whose pooled profiles all go through its agent's relay (`http://127.0.0.1:3466`; none
+is on a pool of its own), with the agent and the admin view on the same fleet server, `pooltime
+accounts login NAME` and `pooltime accounts relogin` go to that pool by themselves (and say so) when
+no pool here takes this machine's key.
 Removing accounts and changing weights still need the remote admin key below, or a shell on the
 pool's machine.
 
