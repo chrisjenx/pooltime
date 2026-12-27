@@ -180,6 +180,12 @@ class Hooks(unittest.TestCase):
         self.assertIn("Kept as", hear.hear("3", self.s))
         self.assertIn("Q3 (Other?): D", hear.hear("q3: 2", self.s))
         self.assertIn("Q2 (Which?): B", hear.hear("2", self.s))
+        self.s.ask("Which grey?", ["Dark", "Light"])
+        self.assertIn("Kept as", hear.hear("Q1: mine", self.s))  # a worker's: not answered here
+        self.assertIn("Q4 (Which grey?) in their own words, kept as", hear.hear("q4: the darker, but\nwarmer ~/a.png", self.s))
+        asked = self.s.read("questions.json", [])
+        self.assertEqual([(q["open"], q["answer"]) for q in asked if q["id"] in ("Q1", "Q4")], [(True, None), (False, "the darker, but\nwarmer ~/a.png")])
+        self.assertEqual((self.s.messages()[-1]["status"], self.s.messages()[-1]["images"]), ("unsorted", ["~/a.png"]))
         self.assertIn("Kept as", hear.hear("1", self.s))
 
     def test_approve(self):

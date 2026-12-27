@@ -76,8 +76,14 @@ def hear(text, store, images=()):
                 chosen = q["options"][int(word) - 1]
                 store.answered(q["id"], chosen)
                 return f"The owner answered {q['id']} ({q['text']}): {chosen}. Act on it. It is no new request."
+    own = re.match(r"\s*(q\d+)\s*:\s*(\S.*)", text, re.I | re.S)
+    q = own and next((q for q in store.read("questions.json", []) if q["open"] and q["who"] == "assistant" and q["id"].lower() == own[1].lower()), None)
     found = [a or b for a, b in PICTURE.findall(text)] + list(images)
     mid, _ = store.hear(text, images=found)
+    if q:
+        store.answered(q["id"], own[2].strip())
+        return (f"The owner answered {q['id']} ({q['text']}) in their own words, kept as {mid}. Act on it as they say, also where it fits none of the options. "
+                f"Then `asks sort {mid} FILE`: what only answers goes to left_out, a new wish in it becomes a request." + (f" Pictures: {', '.join(found)}" if found else ""))
     return (f"Kept as {mid}. Sort it first (`asks sort {mid} FILE`), then answer in one line." +
             (f" Pictures: {', '.join(found)}" if found else ""))
 

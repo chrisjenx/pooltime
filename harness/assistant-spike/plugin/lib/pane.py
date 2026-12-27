@@ -1,5 +1,5 @@
 """What the pane shows, as lines of coloured pieces for a given width. All of the layout is here, so it can be tested."""
-import os, time, unicodedata
+import os, re, time, unicodedata
 from urllib.parse import quote
 
 from store import DONE_FOR, UNSORTED_AMBER, about, now
@@ -221,15 +221,18 @@ class Pane:
         for n, option in enumerate(q["options"], 1):
             pick = q.get("pick") == n
             keyed = first and not who and n < 10  # its key is drawn before it; a bare number typed answers the first one too
-            number = "" if keyed else f"    {n}: " if first or who else f"    {q['id']}: {n} "
+            number = "" if keyed else "    · " if who else f"    {n}: "
+            option = re.sub(r"\s*\(recommended\)", "", option, flags=re.I)
             pieces = [p(number), p(cut(option, c - (width(number) or 7) - 13), GREEN if pick else None, bold=pick), p("  ✦ my pick" if pick else "", GREEN)]
             out.append(line(*pieces, answer=f"{q['id']}: {n}", **({"key": str(n)} if keyed else {})) if not who else line(*pieces))
+        if not who:  # the last choice, as in Claude Code's own questions
+            n = len(q["options"]) + 1
+            keyed = first and n < 10
+            out.append(line(p("" if keyed else f"    {n}: "), p(cut("✎ In my own words" if q["options"] else "✎ Answer in my own words", c - 8)), fill=f"{q['id']}: ", **({"key": str(n)} if keyed else {})))
         if q.get("why"):
             out += [line(p("    " + r, dim=True)) for r in wrap(("✦ " if q.get("pick") or not q["options"] else "") + q["why"], c - 5, 3)]
         if who:
-            out.append(self.door(who, "    ", "answer it in "))
-        else:
-            out.append(line(p("    " + cut("click one, or type the number" + (", or your own words" if first else ""), c - 5), dim=True)))
+            out.append(self.door(who, "    ", "Open and answer: "))
         return out + [line()]
 
     def door(self, name, lead="", before=""):

@@ -53,7 +53,10 @@ export const register: Register = on => {
           opened: was.opened.includes(id) ? was.opened.filter(o => o !== id) : [...was.opened, id],
         }))
         await load($)
-      } else if (what.fill) await $.prompt.fill({ text: what.fill })
+      } else if (what.fill) {
+        const draft = (await $.prompt.read()).text // what the person had typed stays, after it
+        await $.prompt.fill({ text: what.fill + draft.replace(/^Q\d+: /, '') })
+      }
       else if (what.answer ?? what.submit) await $.prompt.submit({ text: (what.answer ?? what.submit)!, asUser: true })
     }
 
@@ -76,9 +79,9 @@ export const register: Register = on => {
           if (!what) return <Box flexDirection="row">{pieces}</Box>
           if (what.key)
             return (
-              <Box key={`row-${what.answer}`} flexDirection="row">
+              <Box key={`row-${what.key}`} flexDirection="row">
                 <Text>{'    '}</Text>
-                <Button key={what.answer} plain hotkey={what.key} onPress={() => press(what)}>
+                <Button key={what.answer ?? what.fill} plain hotkey={what.key} onPress={() => press(what)}>
                   {pieces}
                 </Button>
               </Box>

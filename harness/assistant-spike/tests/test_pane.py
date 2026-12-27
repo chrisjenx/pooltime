@@ -72,7 +72,8 @@ class Pane(unittest.TestCase):
             for stage in ("ticket", "building"):
                 self.s.passed(r, stage, "check", "x")
         wide, thin = text(screen(self.s, 78, ["Q4"])), text(screen(self.s, 40))
-        self.assertIn("Q4: 1 Yes", wide)
+        self.assertIn("    1: Yes", wide)
+        self.assertEqual(wide.count("✎ In my own words"), 2)
         self.assertIn("Yes", thin)
         self.assertIn("waits for you", wide)
         self.assertNotIn("waits for you", thin)
