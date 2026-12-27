@@ -75,8 +75,7 @@ class Pane:
             if not r["done_at"]:
                 store.move_on(self.data, r)
         self.quiet = {r["id"]: s for r, s in store.quiet()}
-        asked = [q for q in store.read("questions.json", []) if q["open"]]
-        self.asked = sorted(asked, key=lambda q: q["who"] != "assistant")  # those answered here first, so `1` is the top one's
+        self.asked = store.asked()
 
     def finished(self, r):
         return self.grouped and not r["done_at"] and any(s["name"] == r["stage"] and s["group"] == "done" and not s.get("check") for s in self.data["stages"])
@@ -150,7 +149,7 @@ class Pane:
             out.append(line(p(f"{'▾' if whole else '▸'} Sessions {len(sessions)}", dim=True), open="sessions"))
             out += [self.door(s["name"], "    " + ("● " if s["active"] else "○ ")) for s in sessions] if whole else []
         out += self.learning() if self.data["stages"] else []
-        out += [line(), line(p("  " + cut("keys: ctrl+x tab, ↑ ↓, enter" + (", 1-3" if self.asked and self.asked[0]["who"] == "assistant" else "") + " · esc: back", self.columns - 2), dim=True))]
+        out += [line(), line(p("  " + cut("↓ on an empty line: into this list · ↑ ↓ enter" + (" 1-3" if self.asked and self.store.answerable(self.asked[0]) else "") + " · esc: back", self.columns - 2), dim=True))]
         return out
 
     def groups(self, still, used):
@@ -205,12 +204,12 @@ class Pane:
 
     def question(self, q, whole):
         """`?` and one line for each; the first, and those opened, with all it takes to answer."""
-        who, first, c = q["who"] if q["who"] != "assistant" else "", q is self.asked[0], self.columns
+        who, first, here, c = q["who"] if q["who"] != "assistant" else "", q is self.asked[0], self.store.answerable(q), self.columns
         text = " ".join(q["text"].split())
         ask, rest = (text[:text.index("?") + 1], text[text.index("?") + 1:].strip()) if "?" in text else (text, "")
         there = f"in {cut(who, 20)} " if who and self.wide and not whole else ""
         rows = wrap(ask, c - 9 - width(there), 6 if whole else 1 if self.wide else 2)
-        out = [line(*between([p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), open=q["id"])]
+        out = [line(*between([p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **({} if first else {"open": q["id"]}))]  # the first is always open
         out += [line(p("    " + r, bold=whole)) for r in rows[1:]]
         if not whole:
             return out
@@ -220,19 +219,19 @@ class Pane:
             out.append(line(p("    ▣ " + (f"See {n} picture{'s' * (n > 1)}, and what was said" if n else "Read what was said")), link="file://" + quote(q["page"]["path"])))
         for n, option in enumerate(q["options"], 1):
             pick = q.get("pick") == n
-            keyed = first and not who and n < 10  # its key is drawn before it; a bare number typed answers the first one too
-            number = "" if keyed else "    · " if who else f"    {n}: "
+            keyed = first and here and n < 10  # its key is drawn before it; a bare number typed answers the first one too
+            number = "" if keyed else f"    {n}: " if here else "    · "
             option = re.sub(r"\s*\(recommended\)", "", option, flags=re.I)
             pieces = [p(number), p(cut(option, c - (width(number) or 7) - 13), GREEN if pick else None, bold=pick), p("  ✦ my pick" if pick else "", GREEN)]
-            out.append(line(*pieces, answer=f"{q['id']}: {n}", **({"key": str(n)} if keyed else {})) if not who else line(*pieces))
-        if not who:  # the last choice, as in Claude Code's own questions
+            out.append(line(*pieces, answer=f"{q['id']}: {n}", **({"key": str(n)} if keyed else {})) if here else line(*pieces))
+        if here:  # the last choice, as in Claude Code's own questions
             n = len(q["options"]) + 1
             keyed = first and n < 10
             out.append(line(p("" if keyed else f"    {n}: "), p(cut("✎ In my own words" if q["options"] else "✎ Answer in my own words", c - 8)), fill=f"{q['id']}: ", **({"key": str(n)} if keyed else {})))
         if q.get("why"):
             out += [line(p("    " + r, dim=True)) for r in wrap(("✦ " if q.get("pick") or not q["options"] else "") + q["why"], c - 5, 3)]
         if who:
-            out.append(self.door(who, "    ", "Open and answer: "))
+            out.append(self.door(who, "    ", "asked by " if here else "answer it in " if self.wide else "in "))
         return out + [line()]
 
     def door(self, name, lead="", before=""):

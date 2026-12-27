@@ -7,6 +7,8 @@ const PANE = 'list'
 const nothing: Shown = { lines: [], columns: 78, rows: 0, opened: [] }
 const shown = atom({ plugin: 'crew', key: 'shown' } as const, nothing, { shape: 'shown-2' })
 
+let mine = false // whether this session has a list
+
 const load = async ($: EngineInterface) => {
   try {
     const { columns, rows, opened } = await read($, shown)
@@ -25,6 +27,7 @@ const load = async ($: EngineInterface) => {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     if (!(await $.env.get('ASKS_DIR'))) return next(e)
+    mine = true
     await load($)
     $.clock.every(2000, () => load($))
     await $.command.register({ name: 'pane', description: 'Show the list beside the chat' })
@@ -37,6 +40,13 @@ export const register: Register = on => {
     return { text: 'The list is open.' }
   })
 
+  // Down on an empty prompt goes into the list, as it goes from a line to the next.
+  on('ui.key', { component: 'Prompt', key: 'down' }, async ($, e, next) => {
+    if (!mine || e.ctrl || e.shift || e.meta || (await $.prompt.read()).text) return next(e)
+    void $.ui.open({ id: PANE, title: 'List', focus: true }) // not waited for: a key that takes 50 ms goes on to the footer
+    return {}
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Link } = $.ui.resolve(e)
     const now = await read($, shown)
@@ -44,7 +54,8 @@ export const register: Register = on => {
     const rows = Math.floor(e.props.scroll.bodyRows)
     if (columns !== now.columns || rows !== now.rows) void update($, shown, was => ({ ...was, columns, rows })).then(() => load($))
 
-    const first = now.lines.find(l => l.press && !l.press.link)?.press
+    const presses = now.lines.flatMap(l => (l.press && !l.press.link ? [l.press] : []))
+    const first = presses.find(x => x.answer ?? x.submit) ?? presses[0] // the ring starts on the first answer
     const press = async (what: Press) => {
       if (what.open) {
         const id = what.open
@@ -81,7 +92,7 @@ export const register: Register = on => {
             return (
               <Box key={`row-${what.key}`} flexDirection="row">
                 <Text>{'    '}</Text>
-                <Button key={what.answer ?? what.fill} plain hotkey={what.key} onPress={() => press(what)}>
+                <Button key={what.answer ?? what.fill} plain hotkey={what.key} autoFocus={what === first ? true : undefined} onPress={() => press(what)}>
                   {pieces}
                 </Button>
               </Box>

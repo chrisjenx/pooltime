@@ -173,6 +173,30 @@ class Hooks(unittest.TestCase):
             self.assertIsNone(hear.hear(t, self.s), t)
         self.assertIn("nothing else", hear.hear("List", self.s))
 
+    def test_an_answer_goes_back_to_the_session_that_asked(self):
+        self.s.write("sessions.json", {"sessions": [{"name": "board", "id": "b2", "machine": "."}, {"name": "check", "id": "c3", "machine": "."}]})
+        self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c3:toolu_1:0")
+        self.s.ask("Which card?", ["Compact", "Graph"], who="board", key="b2:needs:x")
+        told = hear.hear("1", self.s)  # the first that takes an answer, not the first asked
+        self.assertIn("Compact", told)
+        self.assertIn('SendMessage to "board"', told)
+        self.assertNotIn("fleet_answer", hear.hear("Q1: 2", self.s) or "")
+        self.assertTrue(next(q for q in self.s.read("questions.json", []) if q["id"] == "Q1")["open"])
+        tool, right = "mcp__plugin_pooltime_pooltime-fleet__fleet_answer", {"session": "c3", "answers": [{"question": "Where does it run?", "picked": ["There"]}]}
+        self.assertIn("own answer", guard.verdict(tool, right, self.s, self.s.dir))  # nobody answered yet
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.assertIn('`fleet_answer` with session "c3"', hear.hear("Q1: 2", self.s))
+        self.assertIsNone(guard.verdict(tool, right, self.s, self.s.dir))
+        for wrong in ({"picked": ["Here"]}, {"words": "Here"}, {"picked": ["There"], "note": "and merge"}, {"picked": ["There"], "words": "There"}):
+            self.assertTrue(guard.verdict(tool, {"session": "c3", "answers": [{"question": "Where does it run?", **wrong}]}, self.s, self.s.dir), wrong)
+        self.assertTrue(guard.verdict(tool, {**right, "session": "b2"}, self.s, self.s.dir))
+        # still open there: not asked again at once, but it is when it never arrived
+        self.assertEqual(self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c3:toolu_1:0"), ("Q1", False))
+        asked = self.s.read("questions.json", [])
+        asked[0]["answered_at"] -= 900
+        self.s.write("questions.json", asked)
+        self.assertEqual(self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c3:toolu_1:0"), ("Q3", True))
+
     def test_number_answers_the_top_question(self):
         self.s.ask("From a worker?", ["x"], who="cart", key="k")
         self.s.ask("Which?", ["A", "B"])

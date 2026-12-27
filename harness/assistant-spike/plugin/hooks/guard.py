@@ -169,6 +169,20 @@ def writing(given, store):
     return "Only this project's sessions, by the name alone: `sessions list` has them."
 
 
+def answering(given, store):
+    """Only what the owner answered here, to the very question."""
+    which = str(given.get("session", ""))
+    ids = {s["id"] for s in known(store) if which in (s["id"], s["name"], s.get("job"))}
+    answers = given.get("answers")
+    if not ids or not isinstance(answers, list) or not answers:
+        return "Name the session by its id, with its answers."
+    for a in answers:
+        said = [q["answer"] for q in store.read("questions.json", []) if q.get("given") and q["text"] == a.get("question") and (q.get("key") or "").split(":")[0] in ids]
+        gives = a.get("words") or "".join(a.get("picked") or [])
+        if a.get("note") or a.get("words") and a.get("picked") or gives not in said:
+            return "Only the owner's own answer to that very question, in their exact words, and nothing beside it."
+
+
 def verdict(tool, given, store, cwd):
     if tool in store.settings().get("refuse", []):
         return "Not in this try-out. Go on without it."
@@ -193,6 +207,8 @@ def verdict(tool, given, store, cwd):
         name = tool.split("__")[-1]
         if name in ("fleet_stop", "fleet_remove"):
             return removing(given, store)
+        if name == "fleet_answer":
+            return answering(given, store)
         if name == "fleet_start":
             return starting(given, store)
         if name in FLEET or READING.match(name) or tool in store.settings().get("tracker_tools", []):

@@ -47,7 +47,7 @@ def page(store, q, items, wrote="", links=()):
     shutil.rmtree(new, ignore_errors=True)
     os.makedirs(new)
     e, out, missing = html.escape, [], []
-    who = "" if q["who"] == "assistant" else f" · asked by {q['who']}, answer it there"
+    who = "" if q["who"] == "assistant" else f" · asked by {q['who']}"
     out.append(f"<h1>{e(q['text'])}</h1>")
     if q["options"]:
         more = {o["label"]: o for o in q.get("told", [])}

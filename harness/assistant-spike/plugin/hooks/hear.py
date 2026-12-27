@@ -49,6 +49,15 @@ def about_rules(word, store):
             f"and if the rule was wrong for this, propose better words for it.")
 
 
+def pass_on(q, chosen=None):
+    """How the answer to a session's question gets there."""
+    if q["who"] == "assistant":
+        return ""
+    dialog = ":needs:" not in (q.get("key") or "")
+    how = (f"`fleet_answer` with session \"{q['key'].split(':')[0]}\" and that question, " + ("picked" if chosen else "words")) if dialog else f"SendMessage to \"{q['who']}\""
+    return f"{q['who']} asked it and waits. Pass it on now, before anything else: {how}, in the owner's exact words, adding nothing. If it doesn't get there, say so in one line."
+
+
 def hear(text, store, images=()):
     """What the assistant is told about it, or None when it isn't the owner's."""
     if TAGGED.match(text) or not text.strip() or COMMAND.match(text):
@@ -69,20 +78,20 @@ def hear(text, store, images=()):
     number = re.fullmatch(r"(?:(q\d+): )?([1-9])", word)
     if number:
         which, word = number.groups()
-        for q in store.read("questions.json", []):
-            if q["open"] and q["who"] == "assistant" and (not which or q["id"].lower() == which):
+        for q in store.asked():
+            if store.answerable(q) and (not which or q["id"].lower() == which):
                 if len(q["options"]) < int(word):
                     break
                 chosen = q["options"][int(word) - 1]
                 store.answered(q["id"], chosen)
-                return f"The owner answered {q['id']} ({q['text']}): {chosen}. Act on it. It is no new request."
+                return f"The owner answered {q['id']} ({q['text']}): {chosen}. {pass_on(q, chosen) or 'Act on it.'} It is no new request."
     own = re.match(r"\s*(q\d+)\s*:\s*(\S.*)", text, re.I | re.S)
-    q = own and next((q for q in store.read("questions.json", []) if q["open"] and q["who"] == "assistant" and q["id"].lower() == own[1].lower()), None)
+    q = own and next((q for q in store.asked() if store.answerable(q) and q["id"].lower() == own[1].lower()), None)
     found = [a or b for a, b in PICTURE.findall(text)] + list(images)
     mid, _ = store.hear(text, images=found)
     if q:
         store.answered(q["id"], own[2].strip())
-        return (f"The owner answered {q['id']} ({q['text']}) in their own words, kept as {mid}. Act on it as they say, also where it fits none of the options. "
+        return (f"The owner answered {q['id']} ({q['text']}) in their own words, kept as {mid}. {pass_on(q) or 'Act on it as they say, also where it fits none of the options.'} "
                 f"Then `asks sort {mid} FILE`: what only answers goes to left_out, a new wish in it becomes a request." + (f" Pictures: {', '.join(found)}" if found else ""))
     return (f"Kept as {mid}. Sort it first (`asks sort {mid} FILE`), then answer in one line." +
             (f" Pictures: {', '.join(found)}" if found else ""))

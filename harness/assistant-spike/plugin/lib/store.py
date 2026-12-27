@@ -4,6 +4,7 @@ import concurrent.futures, contextlib, fcntl, hashlib, json, os, re, subprocess,
 DONE_FOR = 24 * 3600
 QUIET = 4 * 3600
 UNSORTED_AMBER = 600
+ON_ITS_WAY = 300  # seconds an answer may take to reach the session that asked
 LONG = 200  # characters from which words typed in another session have to be sorted
 TITLE = 30
 
@@ -388,6 +389,8 @@ class Store:
         with self.lock():
             asked = self.read("questions.json", [])
             for q in asked:
+                if key and q.get("key") == key and q.get("given") and now() - q["answered_at"] < ON_ITS_WAY:
+                    return q["id"], False  # answered here a moment ago; one that never arrives is asked again
                 if q["open"] and (key and q.get("key") == key or squash(q["text"]) == squash(text)):
                     if more and "about_it" not in q:
                         q.update(more)
@@ -433,12 +436,20 @@ class Store:
             self.write("decided.json", made)
             return made[-1]["id"]
 
+    def asked(self):
+        """The open questions, those that take an answer here first: `1` is for the first of these."""
+        return sorted((q for q in self.read("questions.json", []) if q["open"]), key=lambda q: not self.answerable(q))
+
+    def answerable(self, q):
+        """Whether an answer given here reaches who asked. An open dialog in another session takes one only through `fleet_answer`."""
+        return q["who"] == "assistant" or ":needs:" in (q.get("key") or "") or bool(self.settings().get("answers"))
+
     def answered(self, qid, answer):
         with self.lock():
             asked = self.read("questions.json", [])
             for q in asked:
                 if q["id"] == qid.upper() and q["open"]:
-                    q.update(open=False, answer=answer, answered_at=now())
+                    q.update(open=False, answer=answer, answered_at=now(), given=True)
                     self.write("questions.json", asked)
                     self.rule_answered(q, answer)
                     return q

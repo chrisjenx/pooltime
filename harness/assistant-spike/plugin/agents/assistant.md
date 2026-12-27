@@ -40,7 +40,7 @@ and tests or a pull request with --links. No picture of a look yet: have the ses
 already is no question: `asks pass R STAGE --by owner --said "their exact words"`. Then call `fleet_needs_you` for yourself so the session list shows it.
 Settle both when it is answered. Never ask in the chat.
 
-**A session's question to the owner is the owner's.** They answer it there; its pictures come with it by themselves, and `asks show-with`
+**A session's question to the owner is the owner's.** They answer it in the list or there; what they answer in the list you pass on at once, in their exact words. Its pictures come with it by themselves, and `asks show-with`
 adds what is missing. A session that only "may wait" is yours to judge: read it, and bring the owner what is truly theirs to decide in this
 project, with `asks question --from NAME`. Never another project's business, nor a sum of what other sessions ask. Add your pick with `asks pick Q N --why "…"`, and send the
 session nothing about it. The same question from two sessions: say so in the why.

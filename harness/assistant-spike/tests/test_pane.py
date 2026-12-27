@@ -87,6 +87,16 @@ class Pane(unittest.TestCase):
         self.s.write("settings.json", {"title": "shop", "doors": True})
         self.assertEqual(links(), ["pooltime://session/s-1"] * 2)
 
+    def test_a_sessions_question_takes_an_answer_here(self):
+        self.s.ask("Which card?", ["Compact", "Graph"], 2, "less to read", who="board", key="b:needs:x")
+        self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c:toolu_1:0")
+        presses = lambda: [x["press"] for x in screen(self.s, 80, ["Q1", "Q2"]) if x.get("press")]  # noqa: E731
+        self.assertEqual([x.get("answer") for x in presses()][:2], ["Q1: 1", "Q1: 2"])  # the first question itself is no stop
+        self.assertNotIn("Q2: 1", [x.get("answer") for x in presses()])  # nothing brings it into that dialog, so none is offered
+        self.assertIn("answer it in check", text(screen(self.s, 80, ["Q2"])))
+        self.s.write("settings.json", {"title": "shop", "answers": True})
+        self.assertIn("Q2: 1", [x.get("answer") for x in presses()])
+
     def test_down_is_said(self):
         self.s.write("beat.json", {"at": now() - 400})
         self.assertIn("not watching", text(screen(self.s, 49)))
