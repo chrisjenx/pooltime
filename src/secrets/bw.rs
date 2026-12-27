@@ -98,7 +98,15 @@ pub fn private_state(dir: &Path) -> Result<()> {
 pub const LOCK_WAIT: Duration = Duration::from_secs(300);
 
 /// Holds the lock on `bw`'s state (`bw.lock` beside the state folder) until dropped.
-pub struct StateLock(#[allow(dead_code)] File);
+pub struct StateLock(File);
+
+impl Drop for StateLock {
+    /// Unlocked, not just closed: a child another thread is starting at this moment has a copy of
+    /// the open file until it runs its program, and the lock would last as long.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// The error when another `pooltime secrets` command kept the lock past the wait. Callers that
 /// shouldn't wait long (the doctor) look for it with `downcast_ref`.
@@ -956,6 +964,15 @@ esac
                 "argv: lock",
             ]
         );
+    }
+
+    #[test]
+    fn a_dropped_state_lock_is_free_though_a_child_being_started_has_a_copy() {
+        let s = Stub::new();
+        let held = lock_state(&s.state()).unwrap();
+        let _copy = held.0.try_clone().unwrap();
+        drop(held);
+        lock_state_within(&s.state(), Duration::ZERO).unwrap();
     }
 
     #[test]

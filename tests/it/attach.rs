@@ -539,7 +539,7 @@ esac
             .envs(env.iter().copied())
             .args(["view", "attach-pty", "--machine", "laptop"])
             .args(args);
-        let child = crate::support::procs::gated(|| pty::spawn_in_pty(&mut cmd, slave)).unwrap();
+        let child = pty::spawn_in_pty(&mut cmd, slave).unwrap();
         // `cmd` holds the slave as stdio: release it so the master sees the helper's end.
         drop(cmd);
         let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

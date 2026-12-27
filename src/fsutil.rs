@@ -279,7 +279,15 @@ pub fn guarded_patch(
 /// is created 0600 and never deleted (deleting it would let two holders lock
 /// different inodes). The lock is released on drop or process exit.
 #[derive(Debug)]
-pub struct FileLock(#[allow(dead_code)] File);
+pub struct FileLock(File);
+
+impl Drop for FileLock {
+    /// Unlocked, not just closed: a child another thread is starting at this moment has a copy of
+    /// the open file until it runs its program, and the lock would last as long.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 impl FileLock {
     fn open(path: &Path) -> io::Result<File> {
@@ -615,9 +623,11 @@ mod tests {
         // SAFETY: F_GETFD on a descriptor this test owns.
         let flags = unsafe { libc::fcntl(first.0.as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "flags {flags}");
+        // Let go at once, though a child being started still has a copy of the open file.
+        let copy = first.0.try_clone().unwrap();
         drop(first);
-        let again =
-            crate::test_support::once_forked_children_exec(|| FileLock::try_acquire(&p).unwrap());
+        let again = FileLock::try_acquire(&p).unwrap();
+        drop(copy);
         assert!(again.is_some());
         assert!(FileLock::try_acquire(&p).unwrap().is_none());
         assert_eq!(mode_of(&p), 0o600);

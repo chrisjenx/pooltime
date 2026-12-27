@@ -763,7 +763,7 @@ fn logs_request_prints_the_journaled_attempt_chain() {
     let addr = SocketAddr::from(([127, 0, 0, 1], h.port));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    s.write_all(b"GET /v1/nope?state=xyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    s.write_all(b"GET /v1/nope?state=not-to-be-logged HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut raw = String::new();
     s.read_to_string(&mut raw).unwrap();
@@ -784,7 +784,7 @@ fn logs_request_prints_the_journaled_attempt_chain() {
         "{out}"
     );
     assert!(
-        lines[0].contains("/v1/nope") && !out.contains("xyz"),
+        lines[0].contains("/v1/nope") && !out.contains("not-to-be-logged"),
         "{out}"
     );
     assert_eq!(lines[1], "  (no upstream attempt)", "{out}");

@@ -65,10 +65,6 @@ mod tests {
         assert!(e.contains("already running"), "{e}");
         assert!(e.contains(&format!("pid {}", std::process::id())), "{e}");
         drop(first);
-        let again = crate::test_support::once_forked_children_exec(|| acquire(&fleet).ok());
-        assert!(
-            again.is_some(),
-            "still refused after the first agent stopped"
-        );
+        acquire(&fleet).expect("free once the first agent stopped");
     }
 }

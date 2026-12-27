@@ -75,13 +75,9 @@ impl Fix {
         registry::run(c, &cx, mode)
     }
 
-    /// Delete for real, with the real list of open files and nothing else running.
+    /// Delete for real, with the real list of this process's open files and nothing else running.
     fn clean(&self) -> Vec<Decision> {
-        self.run(
-            &self.cleaner(&open_files::sample),
-            CleanupMode::On,
-            &quiet(),
-        )
+        self.run(&self.cleaner(&mine), CleanupMode::On, &quiet())
     }
 
     fn names(&self) -> Vec<String> {
@@ -99,6 +95,11 @@ impl Fix {
         let p = self.root.join(q).join(name);
         p.symlink_metadata().is_ok().then_some(p)
     }
+}
+
+/// What this test's own process holds open.
+fn mine() -> anyhow::Result<OpenFiles> {
+    open_files::of(&[std::process::id()])
 }
 
 fn touch(p: &Path, at: SystemTime) {
@@ -151,7 +152,7 @@ fn old_files_and_folders_go_and_the_rest_stays() {
 fn report_mode_only_says_what_would_go() {
     let f = Fix::new();
     f.file("raw123/a.txt");
-    let c = f.cleaner(&open_files::sample);
+    let c = f.cleaner(&mine);
     let ds = f.run(&c, CleanupMode::Report, &quiet());
     assert_eq!(of(&ds, "raw123").0, Action::WouldRemove);
     assert!(ds[0].bytes >= Some(4096));
@@ -192,7 +193,8 @@ fn an_open_file_or_a_working_folder_keeps_its_entry() {
         .current_dir(f.root.join("worked-in/sub"))
         .spawn()
         .unwrap();
-    let ds = f.clean();
+    let probe = || open_files::of(&[std::process::id(), child.id()]);
+    let ds = f.run(&f.cleaner(&probe), CleanupMode::On, &quiet());
     child.kill().unwrap();
     child.wait().unwrap();
     for n in ["open", "worked-in", "linked.txt"] {
@@ -219,7 +221,7 @@ fn a_name_on_a_command_line_keeps_its_entry_however_it_is_written() {
         ]),
         ..quiet()
     };
-    let ds = f.run(&f.cleaner(&open_files::sample), CleanupMode::On, &snap);
+    let ds = f.run(&f.cleaner(&mine), CleanupMode::On, &snap);
     for n in ["one-dir", "two-dir", "three-dir"] {
         kept(&ds, n, "process names it");
     }
@@ -264,7 +266,7 @@ fn sessions_and_transcripts_keep_their_folders() {
         ]),
         ..quiet()
     };
-    let c = f.cleaner(&open_files::sample);
+    let c = f.cleaner(&mine);
     let ds = f.run(&c, CleanupMode::On, &snap);
     for n in ["s-cwd", "t-cwd", "t-project"] {
         kept(&ds, n, "session");
@@ -281,7 +283,7 @@ fn sessions_and_transcripts_keep_their_folders() {
 fn anything_unknown_keeps_everything() {
     let f = Fix::new();
     f.file("entry/a.txt");
-    let c = f.cleaner(&open_files::sample);
+    let c = f.cleaner(&mine);
     for snap in [
         Snapshot {
             processes: None,
@@ -323,7 +325,7 @@ fn anything_unknown_keeps_everything() {
             if n.get() > good {
                 anyhow::bail!("gone");
             }
-            open_files::sample()
+            mine()
         };
         let ds = f.run(&f.cleaner(&probe), CleanupMode::On, &quiet());
         assert_eq!(n.get(), good + 1);
@@ -407,7 +409,7 @@ fn names_of_running_services_stay() {
         ]),
         ..quiet()
     };
-    let c = f.cleaner(&open_files::sample);
+    let c = f.cleaner(&mine);
     let ds = f.run(&c, CleanupMode::On, &snap);
     for n in always.iter().chain(&gradle) {
         kept(&ds, n, "service");
@@ -438,7 +440,7 @@ fn links_are_never_followed() {
     let link = f.outside.join("root-link");
     symlink(&f.root, &link).unwrap();
     f.file("again/a.txt");
-    let mut c = f.cleaner(&open_files::sample);
+    let mut c = f.cleaner(&mine);
     c.roots = vec![link];
     let ds = f.run(&c, CleanupMode::On, &quiet());
     assert!(ds.iter().all(|d| d.action == Action::Kept), "{ds:?}");
@@ -471,7 +473,7 @@ fn folders_pooltime_uses_and_other_roots_stay() {
     f.file("tmp-user/a.txt");
     f.file("home-dir/me/a.txt");
     f.file("free/a.txt");
-    let mut c = f.cleaner(&open_files::sample);
+    let mut c = f.cleaner(&mine);
     c.roots.push(f.root.join("tmp-user"));
     c.keep = vec![f.root.join("home-dir/me"), f.outside.clone()];
     let ds = f.run(&c, CleanupMode::On, &quiet());
@@ -493,7 +495,7 @@ fn after_the_move<'a>(hook: impl Fn() + 'a) -> impl Fn() -> anyhow::Result<OpenF
         if n.get() == 3 {
             hook();
         }
-        open_files::sample()
+        mine()
     }
 }
 
@@ -556,7 +558,7 @@ fn an_entry_swapped_after_the_plan_is_judged_as_it_is_now() {
             fs::remove_dir_all(f.root.join("linked")).unwrap();
             symlink(&f.outside, f.root.join("linked")).unwrap();
         }
-        open_files::sample()
+        mine()
     };
     let ds = f.run(&f.cleaner(&probe), CleanupMode::On, &quiet());
     kept(&ds, "swapped", "changed");
@@ -591,14 +593,14 @@ fn what_an_interrupted_pass_left_aside_is_put_back() {
 fn out_of_time_means_kept() {
     let f = Fix::new();
     f.file("entry/a.txt");
-    let mut c = f.cleaner(&open_files::sample);
+    let mut c = f.cleaner(&mine);
     c.plan_for = Duration::ZERO;
     kept(
         &f.run(&c, CleanupMode::On, &quiet()),
         "entry",
         "out of time",
     );
-    let mut c = f.cleaner(&open_files::sample);
+    let mut c = f.cleaner(&mine);
     c.apply_for = Duration::ZERO;
     kept(
         &f.run(&c, CleanupMode::On, &quiet()),
@@ -971,7 +973,7 @@ fn what_is_left_of_a_deletion_is_never_put_back() {
     let left = format!("{ASIDE}1-1");
     let part = f.file(&format!("{left}/{DOOMED}77/half.txt"));
     f.file(&format!("{left}/entry/a.txt"));
-    let c = f.cleaner(&open_files::sample);
+    let c = f.cleaner(&mine);
     recover_left_in(&c.roots);
     assert_eq!(
         f.names(),
@@ -1098,13 +1100,13 @@ fn a_repository_with_no_remote_goes_after_its_own_longer_wait() {
     }
     // Kept for good when so set.
     f.now = start + 40 * DAY;
-    let mut c = f.cleaner(&open_files::sample);
+    let mut c = f.cleaner(&mine);
     c.repo_age = None;
     let ds = f.run(&c, CleanupMode::On, &quiet());
     kept(&ds, "plain-repo", "git");
     // Looking at them is not using them.
     for _ in 0..2 {
-        let c = f.cleaner(&open_files::sample);
+        let c = f.cleaner(&mine);
         let ds = f.run(&c, CleanupMode::Report, &quiet());
         assert_eq!(of(&ds, "plain-repo").0, Action::WouldRemove);
     }

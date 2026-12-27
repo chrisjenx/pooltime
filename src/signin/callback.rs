@@ -376,9 +376,7 @@ mod tests {
             .expect("busy");
         assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
         // A port asked for and taken on [::1]: an error at once.
-        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let asked = free.local_addr().unwrap().port();
-        drop(free);
+        let asked = crate::test_ports::reserve();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let e = bind_loopback_with(asked, "/callback", |_| {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -406,16 +404,13 @@ mod tests {
         let missing = |_| Err(io::Error::from(io::ErrorKind::AddrNotAvailable));
         let b = bind_loopback_with(0, "/callback", missing).unwrap();
         assert!(b.v6.is_none());
-        // A real [::1] listener on the port the 127.0.0.1 one got: busy too.
-        if let Ok(l) = std::net::TcpListener::bind(("::1", 0)) {
-            let port = l.local_addr().unwrap().port();
-            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-                // (dropped at once: the port is free on 127.0.0.1)
-                let e = bind_loopback(port, "/callback")
-                    .err()
-                    .expect("busy on [::1]");
-                assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
-            }
+        // A real [::1] listener on a port that is free on 127.0.0.1: busy too.
+        let port = crate::test_ports::reserve();
+        if let Ok(_l) = std::net::TcpListener::bind(("::1", port)) {
+            let e = bind_loopback(port, "/callback")
+                .err()
+                .expect("busy on [::1]");
+            assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
         }
     }
 
