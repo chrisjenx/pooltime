@@ -794,6 +794,8 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let said_ats: Vec<Option<u64>> = said_ats.into_iter().skip(skip_said).collect();
     let kept = asks.as_ref().and_then(|a| a.at);
     asked_in_dialog.retain(|at| kept == Some(*at) || said_ats.contains(&Some(*at)));
+    // An answered one that led into its dialog is there twice.
+    asked_in_dialog.dedup();
     let mut images = Vec::new();
     for t in &said {
         local_images(t, &mut images);

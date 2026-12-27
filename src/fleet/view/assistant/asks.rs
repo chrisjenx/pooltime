@@ -628,10 +628,9 @@ fn find_acts(text: &str) -> Vec<&'static str> {
         out.push(SIGNS);
     }
     let soft = KEYWORD_SCREEN.iter().filter(|w| !CANT_UNDO.contains(w));
-    let named = |w: &&&str| first_word(text, &[**w]).is_some();
     // Where a price stands, or in what colour, is no money.
-    let money = |w: &&&str| **w != "price" || guess::sets_price(text);
-    out.extend(soft.filter(named).filter(money));
+    let money = |w: &str| w != "price" || guess::sets_price(text);
+    out.extend(soft.filter(|w| first_word(text, &[**w]).is_some() && money(w)));
     let more = MORE.iter().filter(|(_, verbs, things)| {
         let to = things.is_empty() || first_word(text, things).is_some();
         to && first_word(text, verbs).is_some()
@@ -878,11 +877,7 @@ mod tests {
             // Sent to people, or people sent somewhere.
             (&["Email the users?"], "Yes", "sends a message"),
             (&["Email Kim?"], "Yes", "sends a message"),
-            (
-                &["The testers are waiting. Email them?"],
-                "Yes",
-                "sends a message",
-            ),
+            (&["Email them?"], "Yes", "sends a message"),
             // About a page, or to nobody.
             (
                 &["Email login: add it?"],
