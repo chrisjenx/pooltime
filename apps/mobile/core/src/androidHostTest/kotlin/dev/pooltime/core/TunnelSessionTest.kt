@@ -72,7 +72,20 @@ class TunnelSessionTest {
         held.forEach { it.close() }
     }
 
-    private fun freePort(): Int = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
+    /**
+     * A port nothing listens on, each given once. From below the range the system hands out to every
+     * `bind(0)` and outgoing connection, where another process could take it before its use here.
+     */
+    private fun freePort(): Int {
+        while (true) {
+            val port = nextPort.incrementAndGet()
+            if (runCatching { ServerSocket(port, 1, InetAddress.getByName("127.0.0.1")).close() }.isSuccess) return port
+        }
+    }
+
+    private companion object {
+        val nextPort = AtomicInteger(20_000 + (ProcessHandle.current().pid() * 101 % 11_000).toInt())
+    }
 
     private fun session(ports: List<Int>, primary: Int, fleet: TunnelConnector = FakeFleet()) =
         TunnelSession("laptop", (ports + primary).associateWith { false }, fleet, loopbackListeners()).also { sessions.add(it) }
@@ -147,8 +160,8 @@ class TunnelSessionTest {
     @Test
     fun a_port_another_app_holds_on_ipv6_loopback_is_unavailable() = runBlocking {
         if (!ipv6) return@runBlocking
-        val taken = ServerSocket(0, 1, InetAddress.getByName("::1")).also { held.add(it) }
-        val port = taken.localPort
+        val port = freePort()
+        ServerSocket(port, 1, InetAddress.getByName("::1")).also { held.add(it) }
         // The IPv4 side is free, but `localhost` could still reach the other app on `::1`.
         val s = session(emptyList(), primary = port)
         val st = s.start()[port]
@@ -215,6 +228,31 @@ class TunnelSessionTest {
     }
 
     @Test
+    fun a_refusal_is_shown_though_the_request_was_not_read() = runBlocking {
+        // Refused before anything was read, or by the tunnel after a part of it.
+        val never = TunnelConnector { _, _ -> error("not allowed") }
+        val later = TunnelConnector { _, _ -> object : TunnelLink {
+            override suspend fun receive(): ByteArray? = null
+            override suspend fun send(bytes: ByteArray) = error("closed")
+            override val closeReason = "not allowed"
+            override suspend fun close() {}
+        } }
+        for (refusing in listOf(never, later)) {
+            val port = freePort()
+            val s = session(emptyList(), primary = port, fleet = refusing)
+            s.start()
+            val page = Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 10_000
+                val head = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 300000\r\n\r\n"
+                sock.getOutputStream().write(head.encodeToByteArray() + ByteArray(300_000))
+                sock.getInputStream().readBytes().decodeToString()
+            }
+            assertTrue(page.startsWith("HTTP/1.1 502"), page)
+            assertTrue(page.contains("not allowed"), page)
+        }
+    }
+
+    @Test
     fun more_connections_than_the_cap_wait_their_turn() = runBlocking {
         val fleet = FakeFleet()
         val port = freePort()
@@ -222,11 +260,13 @@ class TunnelSessionTest {
         s.start()
         val socks = (1..4).map { Socket("127.0.0.1", port).apply { soTimeout = 10_000 } }
         socks.forEach { it.getOutputStream().write("x".encodeToByteArray()) }
-        eventually("two tunnels") { fleet.count.get() == 2 }
+        // Which two get a tunnel first is open: those that are answered.
+        val served = { socks.filter { it.getInputStream().available() > 0 } }
+        eventually("two tunnels") { served().size == 2 }
         Thread.sleep(200)
         assertEquals(2, fleet.count.get())
         // One closes: the next waiting connection gets its tunnel.
-        socks[0].close()
+        served().first().close()
         eventually("a third tunnel") { fleet.count.get() == 3 }
         socks.forEach { it.close() }
         eventually("the fourth") { fleet.count.get() == 4 }

@@ -94,7 +94,8 @@ const MAX_NUDGES: usize = 3;
 /// How long the one-column-narrower size is held before the real one is put back.
 const NUDGE_HOLD: Duration = Duration::from_millis(60);
 /// How long after the real size returns the nudge's redraw stays inside one synchronized frame.
-const NUDGE_SETTLE: Duration = Duration::from_millis(200);
+/// Longer in tests, whose child must get to run in it on a machine busy with other tests.
+const NUDGE_SETTLE: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 200 });
 /// How often [`warm_ssh`] re-opens a machine's shared connection (it lasts 10 idle minutes).
 const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A [`Spare`] younger than this is not used: its shell may not have turned echo off yet.
@@ -3275,29 +3276,25 @@ mod tests {
         drop(output.w);
         let rest = String::from_utf8_lossy(&read_all(output.r)).into_owned();
         assert!(!rest.contains("return"), "frame leaked: {rest:?}");
-        for _ in 0..50 {
-            if std::fs::read_to_string(&got).is_ok_and(|s| s.contains("1b")) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        panic!(
-            "the child never saw Esc: {:?}",
-            std::fs::read_to_string(&got)
-        );
+        assert_eq!(wait_for_file(&got), "1b", "the child sees Esc");
     }
 
     #[test]
     fn returning_does_not_wait_for_the_child() {
-        let script = "stty raw -echo; echo READY; dd bs=3 count=1 >/dev/null 2>&1; \
-                      printf 'enter to return'; dd bs=1 count=1 >/dev/null 2>&1; sleep 5";
+        let dir = tempfile::tempdir().unwrap();
+        let returned = dir.path().join("returned");
+        let script = format!(
+            "stty raw -echo; echo READY; dd bs=3 count=1 >/dev/null 2>&1; \
+             printf 'enter to return'; dd bs=1 count=1 >/dev/null 2>&1; {}",
+            wait_for(&returned)
+        );
         let (input, output) = (pipe(), pipe());
-        let h = run_in_thread(sh(script), input.r.as_raw_fd(), output.w.as_raw_fd());
+        let h = run_in_thread(sh(&script), input.r.as_raw_fd(), output.w.as_raw_fd());
         read_until(output.r.as_raw_fd(), "READY");
-        let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
+        // The child ends only after this.
         assert_eq!(joined(h).unwrap(), End::Returned);
-        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        std::fs::write(&returned, "").unwrap();
     }
 
     fn screen_of(bytes: &str) -> vt100::Parser {
@@ -3378,20 +3375,21 @@ mod tests {
             .replace('\x1b', "\\033")
             .replace("\r\n", "\\r\\n");
         // This child ignores Ctrl+Z, as an attach that missed it would; it reads two keys,
-        // then lives on a while.
+        // then lives on until the relay has returned.
+        let returned = dir.path().join("returned");
         let script = format!(
             "stty raw -echo; printf '{draw}'; printf '\\033%s\\033[10;1HREADY\\033%s' 7 8; \
-             dd bs=1 count=2 2>/dev/null | od -An -tx1 > {}; sleep 1; echo yes > {}",
+             dd bs=1 count=2 2>/dev/null | od -An -tx1 > {}; {}; echo yes > {}",
             got.display(),
+            wait_for(&returned),
             alive.display()
         );
         let (input, output) = (pipe(), pipe());
         let h = run_in_thread(sh(&script), input.r.as_raw_fd(), output.w.as_raw_fd());
         read_until(output.r.as_raw_fd(), "READY");
-        let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
         assert_eq!(joined(h).unwrap(), End::Returned);
-        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        std::fs::write(&returned, "").unwrap();
         // Afterwards it gets Ctrl+Z, and as it stayed, Ctrl+Z again: never `←` or an Esc
         // that could reach the session, and no hangup however long it stays.
         wait_until(|| alive.exists());
@@ -3408,11 +3406,12 @@ mod tests {
         }
     }
 
-    /// A child that writes the first byte it reads, in hex, to a file, then exits.
-    fn first_key_to(got: &Path, ready_draw: &str) -> Vec<String> {
+    /// A child that writes the first byte it reads, in hex, to a file, then does `then` and
+    /// exits.
+    fn first_key_to(got: &Path, ready_draw: &str, then: &str) -> Vec<String> {
         sh(&format!(
             "stty raw -echo; printf '{ready_draw}'; printf '\\033%s\\033[10;1HREADY\\033%s' 7 8; \
-             dd bs=1 count=1 2>/dev/null | od -An -tx1 > {}; sleep 0.2",
+             dd bs=1 count=1 2>/dev/null | od -An -tx1 > {}; {then}",
             got.display()
         ))
     }
@@ -3432,7 +3431,7 @@ mod tests {
             .replace("\r\n", "\\r\\n");
         let (input, output) = (pipe(), pipe());
         let h = run_in_thread(
-            first_key_to(&got, &draw),
+            first_key_to(&got, &draw, "sleep 0.2"),
             input.r.as_raw_fd(),
             output.w.as_raw_fd(),
         );
@@ -3445,21 +3444,21 @@ mod tests {
     #[test]
     fn ctrl_close_bracket_asks_the_session_to_detach() {
         let dir = tempfile::tempdir().unwrap();
-        let got = dir.path().join("got");
+        let (got, detached) = (dir.path().join("got"), dir.path().join("detached"));
         let (input, output) = (pipe(), pipe());
         let draw = session(&["typed text"], 0)
             .replace('\x1b', "\\033")
             .replace("\r\n", "\\r\\n");
         let h = run_in_thread(
-            first_key_to(&got, &draw),
+            first_key_to(&got, &draw, &wait_for(&detached)),
             input.r.as_raw_fd(),
             output.w.as_raw_fd(),
         );
         read_until(output.r.as_raw_fd(), "READY");
-        let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        // The child ends only after this.
         assert_eq!(joined(h).unwrap(), End::Detached);
-        assert!(t.elapsed() < Duration::from_secs(3));
+        std::fs::write(&detached, "").unwrap();
         assert_eq!(wait_for_file(&got), "1a");
     }
 
@@ -3469,19 +3468,21 @@ mod tests {
     }
 
     /// `rule_cols` wide rules around an empty prompt, on a PTY `cols` wide that reports each
-    /// SIGWINCH; what the relay passed on, until DONE.
-    fn run_box(cols: u16, rule_cols: usize) -> String {
+    /// SIGWINCH; what the relay passed on, until `until`.
+    fn run_box(cols: u16, rule_cols: usize, until: &str) -> String {
         let r = rule(rule_cols);
         run_drawing(
             cols,
             &format!("printf '{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'"),
+            until,
         )
     }
 
-    fn run_drawing(cols: u16, draw: &str) -> String {
+    fn run_drawing(cols: u16, draw: &str, until: &str) -> String {
+        // A signal ends `wait` at once, where a `sleep` in front would hold its trap back.
         let script = format!(
             "trap 'printf WINCH' WINCH; {draw}; \
-             i=0; while [ $i -lt 12 ]; do sleep 0.1; i=$((i+1)); done; echo DONE; sleep 2"
+             sleep 1.2 & while kill -0 $! 2>/dev/null; do wait $!; done; echo DONE; sleep 2"
         );
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         ws.ws_row = 20;
@@ -3504,10 +3505,23 @@ mod tests {
                     paste: None,
                     open: None,
                 };
-                run_pty(&sh(&script), None, io, true, None)
+                // As the view opens a session: with an opening screen up meanwhile, a slow start
+                // doesn't end the hold.
+                let hold = Hold {
+                    lead: b"",
+                    on_view_screen: false,
+                    interstitial: Some(&mut |_| Ok(())),
+                };
+                relay(
+                    spawn_pty(&sh(&script), None, Some(ws))?,
+                    io,
+                    Some(hold),
+                    None,
+                    "",
+                )
             }
         });
-        let got = read_until(output.r.as_raw_fd(), "DONE");
+        let got = read_until(output.r.as_raw_fd(), until);
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
         joined(h).unwrap();
         got
@@ -3515,7 +3529,7 @@ mod tests {
 
     #[test]
     fn a_box_drawn_at_our_size_is_shown_without_a_resize() {
-        let got = run_box(30, 30);
+        let got = run_box(30, 30, "DONE");
         assert!(!got.contains("WINCH"), "{got:?}");
         assert_eq!(got.matches("\x1b[?2026l").count(), 1, "{got:?}");
     }
@@ -3531,6 +3545,7 @@ mod tests {
                 "printf '{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n\\033[38;2;136;'; \
                  sleep 0.3; printf '136;136mPR #15 \\302\\267 1 shell'"
             ),
+            "DONE",
         );
         assert!(
             got.contains("\x1b[38;2;136;136;136mPR #15 · 1 shell"),
@@ -3563,7 +3578,7 @@ mod tests {
 
     #[test]
     fn a_box_drawn_at_another_size_gets_a_resize_inside_the_held_frame() {
-        let got = run_box(30, 20);
+        let got = run_box(30, 20, "\x1b[?2026l");
         assert!(got.contains("WINCH"), "{got:?}");
         // The misfit frame never shows: the hold runs on until the resize has settled.
         let end = got.find("\x1b[?2026l").expect("hold ended");
@@ -3988,29 +4003,28 @@ mod tests {
         assert!(again.ends_with("\x1b[?2026l"));
     }
 
-    /// End to end through a PTY: a path the child prints and then stops on is shown within a
-    /// moment, with nothing more from the child or the user.
+    /// End to end through a PTY: a path the child prints and then stops on is shown with nothing
+    /// more from the child (it waits until the path was seen) or the user.
     #[test]
     fn an_unfinished_path_reaches_the_terminal_without_more_output() {
         let target = Target {
             base: Some("http://127.0.0.1:9/t/mini/s".into()),
             cwd: "/Users/me/app".into(),
         };
-        let script = "printf 'go\\n'; sleep 0.3; printf 'see /Users/x/no'; sleep 5";
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let script = format!(
+            "printf 'go\\n'; sleep 0.3; printf 'see /Users/x/no'; {}",
+            wait_for(&seen)
+        );
         let ((in_r, in_w), (out_r, out_w)) = (cloexec_pipe().unwrap(), cloexec_pipe().unwrap());
         let (i, o) = (in_r.as_raw_fd(), out_w.as_raw_fd());
         let h = std::thread::spawn(move || {
-            run_pty(&sh(script), None, plain_io(i, o), false, Some(&target))
+            run_pty(&sh(&script), None, plain_io(i, o), false, Some(&target))
         });
-        read_until(out_r.as_raw_fd(), "go");
-        let t = Instant::now();
         let got = read_until(out_r.as_raw_fd(), "/Users/x/no");
         assert!(got.contains("see /Users/x/no"), "{got:?}");
-        let took = t.elapsed();
-        assert!(
-            took < Duration::from_millis(300) + Duration::from_millis(400),
-            "shown after {took:?}"
-        );
+        std::fs::write(&seen, "").unwrap();
         drop(in_w);
         let _ = joined(h);
     }
@@ -4952,13 +4966,9 @@ mod tests {
     fn settling_stops_once_the_input_is_quiet() {
         let p = pipe();
         write_all_fd(p.w.as_raw_fd(), b"\x1b[?62;4c").unwrap();
-        let t = Instant::now();
-        discard_input(p.r.as_raw_fd(), SETTLE_QUIET, Duration::from_secs(2));
-        assert!(
-            t.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            t.elapsed()
-        );
+        let (t, at_most) = (Instant::now(), Duration::from_secs(30));
+        discard_input(p.r.as_raw_fd(), SETTLE_QUIET, at_most);
+        assert!(t.elapsed() < at_most, "{:?}", t.elapsed());
         write_all_fd(p.w.as_raw_fd(), b"k").unwrap();
         let mut buf = [0u8; 8];
         assert_eq!(

@@ -1112,10 +1112,12 @@ fn enter_waits_after_what_is_asked_changed() {
     for (n, (was, give, now)) in cases.into_iter().enumerate() {
         let mut a = paged(home(vec![was, ask(2, "two", "B?")]));
         give(&mut a);
+        // From before the change came: however long the screens take to draw, the Enter below
+        // is within the wait that starts with it.
+        let t = Instant::now();
         reread(&mut a, vec![now, ask(2, "two", "B?")]);
         let title = |a: &App| screen(a, 120, 40).contains("what it asks changed");
         assert!(title(&a), "{n}: {}", screen(&a, 120, 40));
-        let t = Instant::now();
         key_at(&mut a, KeyCode::Enter, t + Duration::from_millis(350));
         assert_eq!(a.assistant.card_id(), Some(1), "{n}");
         assert!(a.assistant_tick(t + Duration::from_secs(60)).is_empty());

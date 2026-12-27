@@ -72,39 +72,67 @@ fn each_sign_in_is_found_where_it_is_configured_or_kept_with_a_reason() {
     let mut soon = cred(
         "plugin:soon:soon",
         "https://soon.example.com/mcp",
-        Some("r"),
+        Some("refresh-token-0"),
     );
     soon.expires_ms = 1_000_000_000_000 + 60_000;
     let creds = vec![
         cred(
             "plugin:chat:chat",
             "https://chat.example.com/mcp",
-            Some("r1"),
+            Some("refresh-token-1"),
         ),
         // The user entry of the same URL: one hand-over, both sign-ins taken out.
-        cred("chat", "https://chat.example.com/mcp", Some("r2")),
-        cred("tracker", "https://tracker.example.com/mcp", Some("r3")),
-        cred("errors", "https://errors.example.com/mcp", Some("r4")),
-        cred("docs", "https://docs.example.com/mcp", Some("r5")),
-        cred("wiki", "https://wiki.example.com/mcp", Some("r6")),
+        cred(
+            "chat",
+            "https://chat.example.com/mcp",
+            Some("refresh-token-2"),
+        ),
+        cred(
+            "tracker",
+            "https://tracker.example.com/mcp",
+            Some("refresh-token-3"),
+        ),
+        cred(
+            "errors",
+            "https://errors.example.com/mcp",
+            Some("refresh-token-4"),
+        ),
+        cred(
+            "docs",
+            "https://docs.example.com/mcp",
+            Some("refresh-token-5"),
+        ),
+        cred(
+            "wiki",
+            "https://wiki.example.com/mcp",
+            Some("refresh-token-6"),
+        ),
         cred("plugin:notes:notes", "https://notes.example.com/mcp", None),
         cred(
             "plugin:kept:kept",
             "https://kept.example.com/mcp",
-            Some("r7"),
+            Some("refresh-token-7"),
         ),
-        cred("plugin:here:here", "http://127.0.0.1:8123/mcp", Some("r8")),
-        cred("gone", "https://gone.example.com/mcp", Some("r9")),
+        cred(
+            "plugin:here:here",
+            "http://127.0.0.1:8123/mcp",
+            Some("refresh-token-8"),
+        ),
+        cred(
+            "gone",
+            "https://gone.example.com/mcp",
+            Some("refresh-token-9"),
+        ),
         cred(
             "claude.ai Mail",
             "https://mail.example.com/mcp",
-            Some("r10"),
+            Some("refresh-token-10"),
         ),
         // A plugin's server whose name a user-scope stdio server already uses.
         cred(
             "plugin:tool:tool",
             "https://tool.example.com/mcp",
-            Some("r11"),
+            Some("refresh-token-11"),
         ),
         soon,
     ];
@@ -156,8 +184,8 @@ fn each_sign_in_is_found_where_it_is_configured_or_kept_with_a_reason() {
     assert!(why("claude.ai Mail").contains("out of scope"));
     assert!(why("soon").contains("next pass"));
     assert!(why("tool").contains("same name is another server"));
-    // Never a token in a note.
-    assert!(!format!("{notes:?}").contains("r1"));
+    // Never a token in a note (they hold random temp paths too, so no short marker).
+    assert!(!format!("{notes:?}").contains("refresh-token-"));
 }
 
 #[test]

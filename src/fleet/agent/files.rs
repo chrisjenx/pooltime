@@ -2835,6 +2835,17 @@ mod tests {
         page
     }
 
+    fn thread_cpu_time() -> std::time::Duration {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a valid place for the time.
+        let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        assert_eq!(r, 0);
+        std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
     #[test]
     fn hostile_pages_are_parsed_in_linear_time() {
         let base = Path::new("/w/site");
@@ -2853,23 +2864,34 @@ mod tests {
         ] {
             // Linear, not quadratic: 8x the page may take about 8x as long (64x would be
             // quadratic). Compared against an eighth-size page so a slow CI runner or debug
-            // build does not matter; the slack absorbs timer noise on tiny inputs.
+            // build does not matter; the slack absorbs timer noise on tiny inputs. In processor
+            // time of this thread: other tests take the processor away, not this.
             let time = |page: &str| {
-                let started = std::time::Instant::now();
+                let started = thread_cpu_time();
                 let mut quoted = Urls::default();
                 quoted_paths_into(&mut quoted, page, base);
                 let mut css = css_urls(page, base);
                 css.extend(quoted.list);
                 let found = (urls_in(page, base), css);
-                (started.elapsed(), found)
+                (thread_cpu_time() - started, found)
             };
-            let (small, _) = time(&hostile_sized(unit, tail, MAX_PAGE as usize / 8));
+            let eighth = hostile_sized(unit, tail, MAX_PAGE as usize / 8);
             let page = hostile(unit, tail);
-            let (took, (urls, css)) = time(&page);
-            assert!(
-                took < small * 20 + std::time::Duration::from_millis(250),
-                "{unit:?}: full page {took:?} vs an eighth {small:?}"
-            );
+            // A processor shared or slowed for a moment only ever adds time, so one of a few
+            // measurements within bounds shows it is linear.
+            let mut tries = Vec::new();
+            let (took, (urls, css)) = loop {
+                let (small, _) = time(&eighth);
+                let (took, found) = time(&page);
+                tries.push((small, took));
+                if took < small * 20 + std::time::Duration::from_millis(250) {
+                    break (took, found);
+                }
+                assert!(
+                    tries.len() < 3,
+                    "{unit:?}: an eighth vs the full page: {tries:?}"
+                );
+            };
             assert!(
                 took < std::time::Duration::from_secs(60),
                 "{unit:?}: {took:?}"

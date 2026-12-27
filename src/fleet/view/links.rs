@@ -1643,9 +1643,7 @@ mod tests {
     async fn a_listener_takes_a_free_port_and_never_a_taken_one() {
         let rt = tokio::runtime::Handle::current();
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let free_port = free.local_addr().unwrap().port();
-        drop(free);
+        let free_port = crate::test_ports::reserve();
         let mut picks = vec![free_port, taken.local_addr().unwrap().port()];
         // A port held on every address. Only on Linux: on macOS a listener on a non-loopback
         // address can raise the firewall's "accept incoming connections?" dialog.

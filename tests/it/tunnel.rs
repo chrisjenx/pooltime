@@ -402,7 +402,8 @@ esac
     }
 
     const CHUNK: usize = 64 << 10;
-    const BIG_CHUNKS: usize = 1024; // 64 MiB
+    /// 160 MiB: several times what the sockets on the way can hold.
+    const BIG_CHUNKS: usize = 2560;
 
     /// Set for [`dev_server_child`] to run.
     const CHILD_ENV: &str = "POOLTIME_IT_TUNNEL_DEV_SERVER";
@@ -548,20 +549,25 @@ esac
                 let permit = permits.clone().acquire_owned();
                 tokio::spawn(async move {
                     let _permit = permit.await.unwrap();
-                    let g: Value = client
-                        .post(format!("{base}/fleet/v1/tunnels"))
-                        .header(
-                            pooltime::fleet::proto::VERSION_HEADER,
-                            pooltime::fleet::proto::PROTOCOL_VERSION.to_string(),
-                        )
-                        .bearer_auth(&view)
-                        .json(&json!({"machine": "laptop", "port": dev_port}))
-                        .send()
-                        .await
-                        .unwrap()
-                        .json()
-                        .await
-                        .unwrap();
+                    // As the app does: the server counts a tunnel until it has seen it close, a
+                    // moment after the phone let go of its place, so one more may be refused.
+                    let g: Value = loop {
+                        let r = client
+                            .post(format!("{base}/fleet/v1/tunnels"))
+                            .header(
+                                pooltime::fleet::proto::VERSION_HEADER,
+                                pooltime::fleet::proto::PROTOCOL_VERSION.to_string(),
+                            )
+                            .bearer_auth(&view)
+                            .json(&json!({"machine": "laptop", "port": dev_port}))
+                            .send()
+                            .await
+                            .unwrap();
+                        if r.status() != 429 {
+                            break r.json().await.unwrap();
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    };
                     let id = g["id"].as_str().expect("a grant").to_owned();
                     let ws = dialer
                         .dial(&format!("/fleet/v1/tunnels/{id}/view"))
@@ -687,12 +693,22 @@ esac
         while read < (1 << 20) {
             read += resp.chunk().await.unwrap().unwrap().len();
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let ahead = r.produced().await - read;
-        // Socket buffers on four hops and a frame or two per side, not the 64 MiB body. Linux
-        // grows each socket's buffers to several MiB on its own (25 MiB ahead was seen on CI),
-        // so the bound is what would still catch unbounded buffering.
-        assert!(ahead < 40 << 20, "the dev server ran {ahead} bytes ahead");
+        // The dev server is held up once the socket buffers on four hops and a frame or two per
+        // side are full. How much that is, the system decides (48 MB were seen on Linux), so what
+        // counts is that it stops short of the end: unbounded buffering would take it all.
+        let mut made = r.produced().await;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = r.produced().await;
+            if now == made {
+                break;
+            }
+            made = now;
+        }
+        assert!(
+            made < CHUNK * BIG_CHUNKS,
+            "all of it was buffered on the way"
+        );
         // Then the rest arrives intact.
         let mut sum = 0u64;
         let mut total = read;

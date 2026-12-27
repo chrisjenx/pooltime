@@ -810,10 +810,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(!second);
         drop(first);
-        // (A child another test forks may hold a copy of the descriptor until it execs.)
-        let again = crate::test_support::once_forked_children_exec(|| {
-            try_lock(dir.path(), fallback.path()).unwrap()
-        });
+        let again = try_lock(dir.path(), fallback.path()).unwrap();
         assert!(again.is_some());
 
         // A directory it can't write: the fallback holds the lock instead.

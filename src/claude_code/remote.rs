@@ -884,9 +884,7 @@ mod tests {
     fn probe_now_writes_the_health_cache_outside_a_runtime() {
         let (_d, paths, user) = home();
         // A port nothing listens on: refused at once, no network.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
+        let url = format!("http://127.0.0.1:{}", crate::test_ports::reserve());
         record(
             &paths,
             RemoteProfile {
