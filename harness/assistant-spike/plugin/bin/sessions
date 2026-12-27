@@ -1,0 +1,84 @@
+#!/usr/bin/env -S python3 -I
+"""sessions next              wait for news of the project's sessions, print it and end
+sessions list              every session of the project, as last seen
+sessions peek NAME         what it said last, its branch, what it hasn't pushed
+sessions safe-to-remove NAME"""
+import os, sys, time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from collect import HOLD, one_line, run_on  # noqa: E402
+from store import Store, now  # noqa: E402
+
+
+def next_news(store, most=2 * 3600, tick=5):
+    began = time.time()
+    while time.time() - began < most:
+        store.write("waiting.json", {"pid": os.getpid(), "beat": now()})
+        done = store.read("read.json", {}).get("lines", 0)
+        fresh = store.lines("events.jsonl")[done:]
+        if fresh and (any(e["urgent"] for e in fresh) or now() - fresh[0]["at"] >= HOLD):
+            for e in fresh[:10]:
+                print(e["text"])
+            store.write("read.json", {"lines": done + len(fresh[:10])})
+            if len(fresh) > 10:
+                print(f"and {len(fresh) - 10} more: run `sessions next` again")
+            return
+        time.sleep(tick)
+    print("Nothing to do. Run `sessions next` in the background again and write nothing.")
+
+
+def find(store, name):
+    for s in store.read("sessions.json", {"sessions": []})["sessions"]:
+        if name in (s["name"], s["id"], s["job"]):
+            return s
+    sys.exit(f"There is no session {name!r}. `sessions list` has their names.")
+
+
+def peek(store, name):
+    s = find(store, name)
+    settings = store.settings()
+    seen = run_on(s["machine"], {"profile": settings["profile"], "project": settings["project"], "name": s["id"]}, 30)
+    if not seen:
+        sys.exit(f"{s['machine']} doesn't answer, or no longer has it.")
+    return s, seen
+
+
+def main():
+    if not os.environ.get("ASKS_DIR"):
+        sys.exit("ASKS_DIR is not set")
+    store, args = Store(os.environ["ASKS_DIR"]), sys.argv[1:]
+    if args[:1] == ["next"]:
+        next_news(store)
+    elif args[:1] == ["list"]:
+        for s in store.read("sessions.json", {"sessions": []})["sessions"]:
+            print(f"{s['name']} · {s['machine']} · {'works' if s['active'] else s['state']} · {one_line(s['needs'] or s['detail'], 100)}"
+                  f"{' · #' + s['prs'][-1].split('/')[-1] if s['prs'] else ''}")
+    elif args[:1] == ["peek"] and len(args) == 2:
+        s, seen = peek(store, args[1])
+        g = seen["git"] or {}
+        print(f"{s['name']} · {seen['state']} · {one_line(seen['detail'])}\nbranch {g.get('branch')} · {len(g.get('changed') or [])} files changed · "
+              f"{len(g.get('unpushed') or [])} commits not pushed · last {g.get('last')}\npull requests: {' '.join(seen['prs']) or 'none'}\n\n{seen['said']}")
+    elif args[:1] == ["safe-to-remove"] and len(args) == 2:
+        s, seen = peek(store, args[1])
+        g, why = seen["git"], []
+        if g is None:
+            why.append("its folder can't be read")
+        elif g["changed"] or g["changed"] is None:
+            why.append(f"{len(g['changed'] or [])} files are not committed")
+        if g and g["unpushed"]:
+            why.append(f"{len(g['unpushed'])} commits are not pushed")
+        if seen["running"] or seen["tempo"] == "active":
+            why.append("something runs in it")
+        if seen["needs"] or seen["dialogs"]:
+            why.append("it asks the owner something")
+        had = [r["id"] for r in store.list()["requests"] if s["name"] in r["who"] and not r["done_at"]]
+        if had:
+            why.append(f"it has open requests: {', '.join(had)}")
+        with store.lock():
+            store.write("safe.json", {**store.read("safe.json", {}), **{k: {"safe": not why, "at": now()} for k in (s["name"], s["id"], s["job"])}})
+        print("yes" if not why else "no: " + "; ".join(why))
+    else:
+        print(__doc__)
+
+
+main()

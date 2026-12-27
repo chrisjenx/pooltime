@@ -1,0 +1,379 @@
+"""The list of what the owner asked for: plain files in one folder, one per project."""
+import concurrent.futures, contextlib, fcntl, hashlib, json, os, re, subprocess, tempfile, time
+
+DONE_FOR = 24 * 3600
+QUIET = 4 * 3600
+UNSORTED_AMBER = 600
+LONG = 200  # characters from which words typed in another session have to be sorted
+TITLE = 30
+
+
+class Refused(Exception):
+    """Said to whoever called, as it is."""
+
+
+def now():
+    return int(time.time())
+
+
+def squash(text):
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+class Store:
+    def __init__(self, folder):
+        self.dir = os.path.abspath(os.path.expanduser(folder))
+        for sub in ("", "checks", "drafts", "images"):
+            os.makedirs(os.path.join(self.dir, sub), exist_ok=True)
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    @contextlib.contextmanager
+    def lock(self):
+        with open(self.path(".lock"), "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            yield
+
+    def read(self, name, default):
+        try:
+            with open(self.path(name), encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return default
+
+    def write(self, name, value):
+        fd, tmp = tempfile.mkstemp(dir=self.dir, prefix="." + name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path(name))
+
+    def lines(self, name):
+        """The whole lines of a file; one cut off by a crash is skipped."""
+        out = []
+        try:
+            with open(self.path(name), encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    with contextlib.suppress(ValueError):
+                        out.append(json.loads(line))
+        except FileNotFoundError:
+            pass
+        return out
+
+    def add_line(self, name, value):
+        path = self.path(name)
+        data = (json.dumps(value, ensure_ascii=False) + "\n").encode()
+        with open(path, "ab") as f:
+            if f.tell():
+                with open(path, "rb") as r:
+                    r.seek(-1, os.SEEK_END)
+                    if r.read(1) != b"\n":  # the line before was cut off
+                        data = b"\n" + data
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+
+    # settings and the list
+
+    def settings(self):
+        return self.read("settings.json", {})
+
+    def list(self):
+        return self.read("list.json", {"stages": [], "requests": [], "setup": None})
+
+    def change(self, what, apply, **about):
+        """Applies a change under the lock. The history has the whole request, so it can rebuild the list."""
+        with self.lock():
+            data = self.list()
+            touched = apply(data)
+            data["updated"] = now()
+            for request in touched if isinstance(touched, list) else [touched]:
+                self.add_line("history.jsonl", {"at": now(), "what": what, **about, "request": request})
+            if not touched:
+                self.add_line("history.jsonl", {"at": now(), "what": what, **about, "stages": data["stages"], "setup": data["setup"]})
+            self.write("list.json", data)
+            return touched
+
+    def rebuild(self):
+        with self.lock():
+            requests, stages, setup = {}, [], None
+            for line in self.lines("history.jsonl"):
+                if line.get("request"):
+                    requests[line["request"]["id"]] = line["request"]
+                if "stages" in line:
+                    stages, setup = line["stages"], line.get("setup")
+            data = {"stages": stages, "requests": list(requests.values()), "setup": setup, "updated": now()}
+            self.write("list.json", data)
+            return data
+
+    @staticmethod
+    def find(data, rid):
+        for request in data["requests"]:
+            if request["id"] == rid.upper():
+                return request
+        raise Refused(f"There is no {rid}.")
+
+    # what the owner writes
+
+    def messages(self):
+        """Each message as it stands: later lines for an id change the earlier ones."""
+        found = {}
+        for line in self.lines("messages.jsonl"):
+            found.setdefault(line["id"], {}).update(line)
+        return list(found.values())
+
+    def hear(self, text, source="owner", key=None, images=(), at=None, note=False):
+        with self.lock():
+            messages = self.messages()
+            for message in messages:
+                if key and message.get("key") == key:
+                    return message["id"], False
+            mid = f"M{len(messages) + 1}"
+            self.add_line("messages.jsonl", {
+                "id": mid, "at": at or now(), "text": text, "images": list(images), "source": source,
+                "key": key, "status": "note" if note else "unsorted", "left_out": []})
+            return mid, True
+
+    def unsorted(self):
+        return [m for m in self.messages() if m["status"] == "unsorted"]
+
+    def sort(self, mid, sorted_as):
+        message = next((m for m in self.messages() if m["id"] == mid.upper()), None)
+        if not message:
+            raise Refused(f"There is no {mid}.")
+        if message["status"] == "sorted":
+            raise Refused(f"{mid} is sorted already. Use `asks set` or `asks add`.")
+        wanted, left = sorted_as.get("requests") or [], sorted_as.get("left_out") or []
+        if not wanted and not left:
+            raise Refused("Say what became of the message: requests, left_out, or both.")
+        whole = squash(message["text"])
+        for quote in [r.get("words", "") for r in wanted] + [q.get("quote", "") for q in left]:
+            if not squash(quote) or squash(quote) not in whole:
+                raise Refused(f"These words are not in {mid}: {quote!r}. Quote the owner exactly.")
+        for q in left:
+            if not q.get("why"):
+                raise Refused("Say why each left out part is no request.")
+
+        def apply(data):
+            return [self.new(data, r, mid.upper(), message) for r in wanted]
+
+        made = self.change("sorted", apply, message=mid.upper()) if wanted else []
+        with self.lock():
+            self.add_line("messages.jsonl", {"id": mid.upper(), "status": "sorted", "left_out": left})
+        return made
+
+    def new(self, data, given, mid=None, message=None):
+        title = (given.get("title") or "").strip()
+        if not title or len(title) > TITLE:
+            raise Refused(f"A title has 1 to {TITLE} characters: {title!r} has {len(title)}.")
+        if given.get("parent"):
+            if self.find(data, given["parent"]).get("parent"):
+                raise Refused("Only one level of parts.")
+        number = max([int(r["id"][1:]) for r in data["requests"]] or [0]) + 1
+        first = data["stages"][0]["name"] if data["stages"] else "asked"
+        request = {
+            "id": f"R{number}", "title": title, "words": given.get("words", ""), "from": mid,
+            "own": bool(given.get("own")) or bool(message and message["source"].startswith("session ")),
+            "stage": first, "state": given.get("state", ""), "kind": given.get("kind"), "who": given.get("who") or [],
+            "links": given.get("links") or [], "parent": (given.get("parent") or "").upper() or None,
+            "images": message.get("images", []) if message else [], "passed": {},
+            "asked_at": message["at"] if message else now(), "last_sign": now(), "done_at": None}
+        data["requests"].append(request)
+        return request
+
+    # stages
+
+    def stages_for(self, data, request):
+        return [s for s in data["stages"] if not s.get("kinds") or not request.get("kind") or request["kind"] in s["kinds"]]
+
+    def open_stages(self, data, request):
+        return [s["name"] for s in self.stages_for(data, request) if s["group"] != "waiting" and s["name"] not in request["passed"]]
+
+    def move_on(self, data, request):
+        """The stage a request stands at: the first that applies and has not passed. Once somebody has it, it no longer waits."""
+        begun = bool(request["who"] or request["passed"])
+        for stage in self.stages_for(data, request):
+            if stage["name"] not in request["passed"] and not (begun and stage["group"] == "waiting"):
+                request["stage"] = stage["name"]
+                return
+
+    def passed(self, rid, stage, by, proof):
+        def apply(data):
+            request = self.find(data, rid)
+            if stage not in [s["name"] for s in data["stages"]]:
+                raise Refused(f"There is no stage {stage!r}.")
+            before = request["passed"].get(stage)
+            if before and before["by"] == by and before["proof"] == proof:
+                return []
+            request["passed"][stage] = {"by": by, "proof": proof[:160], "at": now()}
+            request["last_sign"] = now()
+            self.move_on(data, request)
+            return request
+
+        return self.change("passed", apply, stage=stage, by=by)
+
+    def close(self, rid, note, owner=False):
+        def apply(data):
+            request = self.find(data, rid)
+            left = self.open_stages(data, request)
+            if left and not owner:
+                raise Refused(f"{rid} has not passed: {', '.join(left)}. It is not done.")
+            parts = [r["id"] for r in data["requests"] if r["parent"] == request["id"] and not r["done_at"]]
+            if parts and not owner:
+                raise Refused(f"Parts of {rid} are open: {', '.join(parts)}.")
+            request["done_at"], request["note"] = now(), note
+            return request
+
+        return self.change("closed", apply, note=note, by="owner" if owner else "assistant")
+
+    # checks
+
+    def approved(self, name):
+        try:
+            with open(self.path(f"checks/{name}"), "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest() in self.settings().get("approved", [])
+        except OSError:
+            return False
+
+    def run_check(self, check, request, approved_only=True, limit=30):
+        """(`passed` | `not yet` | `unknown`, proof). Whatever goes wrong is `unknown`."""
+        name = check.split()[0]
+        if name in BUILT_IN:
+            command = None
+        elif not re.fullmatch(r"[\w.-]+", name) or not os.path.exists(self.path(f"checks/{name}")):
+            return "unknown", f"there is no check {name}"
+        elif approved_only and not self.approved(name):
+            return "unknown", f"{name} is not approved"
+        else:
+            command = [self.path(f"checks/{name}"), *check.split()[1:]]
+        try:
+            if command is None:
+                return BUILT_IN[name](request, check.split()[1:], limit)
+            repo = self.settings().get("repo")
+            done = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=limit,
+                                  cwd=repo if repo and os.path.isdir(repo) else self.dir)
+            answer, _, proof = done.stdout.strip().partition("\t")
+            if done.returncode or answer not in ("passed", "not yet", "unknown") or "\n" in proof:
+                return "unknown", f"{name} gave no answer"
+            return answer, proof[:160]
+        except subprocess.TimeoutExpired:
+            return "unknown", f"{name} took over {limit}s"
+        except (OSError, ValueError, KeyError) as why:
+            return "unknown", f"{name}: {why}"[:160]
+
+    def check(self, only=None):
+        data = self.list()
+        jobs = [(r, s) for r in data["requests"] if not r["done_at"] and (not only or r["id"] == only.upper())
+                for s in self.stages_for(data, r) if s.get("check") and s["name"] not in r["passed"] or
+                s.get("check") and r["passed"].get(s["name"], {}).get("by") == "session"]
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            answers = list(pool.map(lambda job: self.run_check(job[1]["check"], job[0]), jobs))
+        news = []
+        for (request, stage), (answer, proof) in zip(jobs, answers):
+            if answer == "passed":
+                self.passed(request["id"], stage["name"], "check", proof)
+                news.append(f"{request['id']} passed {stage['name']}: {proof}")
+        blind = {f"{r['id']} {s['name']}": proof for (r, s), (answer, proof) in zip(jobs, answers) if answer == "unknown"}
+        self.write("blind.json", blind)
+        return news, blind
+
+    def quiet(self):
+        """Open requests without a sign of life, their own or their sessions'."""
+        data, busy = self.list(), {}
+        for s in self.read("sessions.json", {"sessions": []})["sessions"]:
+            busy[s["name"]] = now() if s.get("active") else s.get("last", 0)
+        waiting = {q.get("for") for q in self.read("questions.json", []) if q.get("open")}
+        out = []
+        for r in data["requests"]:
+            sign = max([r["last_sign"], *(busy.get(name, 0) for name in r["who"])])
+            if not r["done_at"] and r["id"] not in waiting and now() - sign > QUIET and not self.yours(data, r) \
+                    and not any(p["parent"] == r["id"] for p in data["requests"]):
+                out.append((r, now() - sign))
+        return out
+
+    @staticmethod
+    def yours(data, request):
+        return any(s["name"] == request["stage"] and s["group"] == "yours" for s in data["stages"])
+
+    # questions to the owner
+
+    def ask(self, text, options=(), pick=None, why="", about=None, who="assistant", key=None, detail=""):
+        with self.lock():
+            asked = self.read("questions.json", [])
+            for q in asked:
+                if q["open"] and (key and q.get("key") == key or squash(q["text"]) == squash(text)):
+                    return q["id"], False
+            qid = f"Q{len(asked) + 1}"
+            asked.append({"id": qid, "text": text, "options": list(options)[:3], "pick": pick, "why": why, "for": about,
+                          "who": who, "key": key, "detail": detail, "open": True, "at": now(), "answer": None})
+            self.write("questions.json", asked)
+            return qid, True
+
+    def answered(self, qid, answer):
+        with self.lock():
+            asked = self.read("questions.json", [])
+            for q in asked:
+                if q["id"] == qid.upper() and q["open"]:
+                    q.update(open=False, answer=answer, answered_at=now())
+                    self.write("questions.json", asked)
+                    return q
+        raise Refused(f"{qid} is not open.")
+
+
+def gh(args, limit):
+    done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=limit)
+    if done.returncode:
+        raise ValueError(done.stderr.strip().splitlines()[-1] if done.stderr.strip() else "gh failed")
+    return json.loads(done.stdout or "null")
+
+
+def linked(request, kind):
+    return [u for u in request["links"] if f"/{kind}/" in u]
+
+
+def pr_merged(request, _args, limit):
+    prs = [gh(["pr", "view", u, "--json", "state,number,mergedAt"], limit) for u in linked(request, "pull")]
+    if not prs:
+        return "not yet", "no pull request"
+    if any(p["state"] == "OPEN" for p in prs) or not any(p["state"] == "MERGED" for p in prs):
+        return "not yet", ", ".join(f"#{p['number']} {p['state'].lower()}" for p in prs)
+    return "passed", ", ".join(f"#{p['number']} merged" for p in prs if p["state"] == "MERGED")
+
+
+def pr_checks(request, _args, limit):
+    for u in linked(request, "pull"):
+        for c in gh(["pr", "view", u, "--json", "statusCheckRollup"], limit)["statusCheckRollup"]:
+            if (c.get("conclusion") or c.get("state") or "PENDING") not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+                return "not yet", f"{c.get('name') or c.get('context')}: {(c.get('conclusion') or c.get('state') or 'running').lower()}"
+    return ("passed", "all checks passed") if linked(request, "pull") else ("not yet", "no pull request")
+
+
+def issue_closed(request, _args, limit):
+    issues = [gh(["issue", "view", u, "--json", "state,number"], limit) for u in linked(request, "issues")]
+    if not issues:
+        return "unknown", "no issue linked"
+    still = [f"#{i['number']}" for i in issues if i["state"] != "CLOSED"]
+    return ("not yet", f"{', '.join(still)} open") if still else ("passed", "issue closed")
+
+
+def in_release(request, _args, limit):
+    """The merge commit of each merged pull request is in the newest release's tag."""
+    found = ""
+    for u in linked(request, "pull"):
+        pr = gh(["pr", "view", u, "--json", "state,mergeCommit,number"], limit)
+        if pr["state"] == "OPEN":
+            return "not yet", f"#{pr['number']} open"
+        if pr["state"] != "MERGED":
+            continue
+        repo = "/".join(u.split("/")[3:5])
+        tag = gh(["release", "view", "-R", repo, "--json", "tagName"], limit)["tagName"]
+        way = gh(["api", f"repos/{repo}/compare/{pr['mergeCommit']['oid']}...{tag}", "--jq", "{status}"], limit)["status"]
+        if way not in ("ahead", "identical"):
+            return "not yet", "next release"
+        found = tag
+    return ("passed", found) if found else ("not yet", "no merged pull request")
+
+
+BUILT_IN = {"pr-merged": pr_merged, "pr-checks": pr_checks, "issue-closed": issue_closed, "in-release": in_release}

@@ -1,0 +1,140 @@
+import json, os, subprocess, sys, tempfile, time, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "plugin", "lib"))
+from store import Refused, Store  # noqa: E402
+
+ASKS = os.path.join(HERE, "..", "plugin", "bin", "asks")
+STAGES = [{"name": "asked", "group": "waiting"}, {"name": "main", "group": "moving", "check": "slow"},
+          {"name": "live", "group": "done"}]
+
+
+class Asks(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.s = Store(self.tmp.name)
+        self.s.change("stages", lambda d: d.update(stages=STAGES) or [])
+
+    def one(self, title="Bigger buttons"):
+        mid, _ = self.s.hear("Please make the  buttons\nbigger. Nice work btw")
+        return self.s.sort(mid, {"requests": [{"title": title, "words": "make the buttons bigger"}],
+                                 "left_out": [{"quote": "nice work", "why": "praise"}]})[0]["id"]
+
+    def check(self, name, text, approve=True):
+        path = self.s.path(f"checks/{name}")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + text)
+        os.chmod(path, 0o700)
+        if approve:
+            import hashlib
+            with open(path, "rb") as f:
+                self.s.write("settings.json", {"approved": [hashlib.sha256(f.read()).hexdigest()]})
+
+    def test_sort_refuses_words_not_in_message(self):
+        mid, _ = self.s.hear("make it blue")
+        with self.assertRaises(Refused):
+            self.s.sort(mid, {"requests": [{"title": "Red", "words": "make it red"}]})
+        with self.assertRaises(Refused):
+            self.s.sort(mid, {})
+        self.assertEqual([m["id"] for m in self.s.unsorted()], [mid])
+
+    def test_sort_keeps_what_was_left_out(self):
+        self.one()
+        m = self.s.messages()[0]
+        self.assertEqual((m["status"], m["left_out"][0]["why"]), ("sorted", "praise"))
+        self.assertIn("buttons\nbigger", m["text"])
+
+    def test_a_bad_title_sorts_nothing(self):
+        mid, _ = self.s.hear("one and two")
+        with self.assertRaises(Refused):
+            self.s.sort(mid, {"requests": [{"title": "One", "words": "one"}, {"title": "x" * 31, "words": "two"}]})
+        self.assertEqual((self.s.list()["requests"], len(self.s.unsorted())), ([], 1))
+
+    def test_hear_same_key_once(self):
+        self.assertEqual(self.s.hear("a", key="u1"), ("M1", True))
+        self.assertEqual(self.s.hear("a", key="u1"), ("M1", False))
+        self.assertEqual(self.s.hear("a")[0], "M2")
+
+    def test_close_refuses_open_stage(self):
+        rid = self.one()
+        with self.assertRaises(Refused):
+            self.s.close(rid, "done")
+        self.s.passed(rid, "main", "session", "said")
+        self.s.passed(rid, "live", "session", "said")
+        self.s.close(rid, "done")
+        self.assertTrue(self.s.list()["requests"][0]["done_at"])
+
+    def test_check_timeout_is_unknown(self):
+        self.check("slow", "sleep 5; printf 'passed\\tx'")
+        self.assertEqual(self.s.run_check("slow", {"links": []}, limit=1)[0], "unknown")
+
+    def test_check_rubbish_is_unknown(self):
+        for text in ("echo passed maybe", "printf 'passed\\tx'; exit 3", "true", "printf 'passed\\tx\\nmore'"):
+            self.check("slow", text)
+            self.assertEqual(self.s.run_check("slow", {"links": []})[0], "unknown", text)
+
+    def test_check_passes_and_moves_on(self):
+        rid = self.one()
+        self.check("slow", "printf 'passed\\tseen on main'")
+        self.assertEqual(len(self.s.check()[0]), 1)
+        r = self.s.list()["requests"][0]
+        self.assertEqual((r["id"], r["passed"]["main"]["by"], r["passed"]["main"]["proof"]), (rid, "check", "seen on main"))
+        self.assertEqual(self.s.check()[0], [])
+
+    def test_unapproved_check_does_not_run(self):
+        self.one()
+        self.check("slow", f"touch {self.s.path('ran')}; printf 'passed\\tx'", approve=False)
+        self.assertEqual(self.s.check()[0], [])
+        self.assertFalse(os.path.exists(self.s.path("ran")))
+        self.assertEqual(self.s.run_check("../bin/x", {"links": []}, approved_only=False)[0], "unknown")
+
+    def test_two_writers_lose_nothing(self):
+        rid = self.one()
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        running = [subprocess.Popen([ASKS, "set", rid, f"state=s{n}"], env=env, stdout=subprocess.DEVNULL) for n in range(20)]
+        self.assertEqual([p.wait() for p in running], [0] * 20)
+        states = [h["request"]["state"] for h in self.s.lines("history.jsonl") if h["what"] == "set"]
+        self.assertEqual(sorted(states), sorted(f"s{n}" for n in range(20)))
+        self.assertEqual(self.s.list()["requests"][0]["state"], states[-1])
+
+    def test_rebuild_equals_list(self):
+        rid = self.one()
+        self.s.passed(rid, "main", "session", "said")
+        self.one("Another")
+        before = self.s.list()
+        os.remove(self.s.path("list.json"))
+        after = self.s.rebuild()
+        self.assertEqual((before["requests"], before["stages"]), (after["requests"], after["stages"]))
+
+    def test_cut_off_history_line_is_skipped(self):
+        self.one()
+        with open(self.s.path("history.jsonl"), "a") as f:
+            f.write('{"at": 1, "what": "se')
+        self.one("Another")
+        self.assertEqual(len(self.s.rebuild()["requests"]), 2)
+
+    def test_quiet_and_not(self):
+        rid = self.one()
+
+        def old(d):
+            d["requests"][0].update(last_sign=int(time.time()) - 5 * 3600, who=["w"])
+            return d["requests"][0]
+        self.s.change("old", old)
+        self.assertEqual([r["id"] for r, _ in self.s.quiet()], [rid])
+        self.s.write("sessions.json", {"sessions": [{"name": "w", "active": True}]})
+        self.assertEqual(self.s.quiet(), [])
+
+    def test_question_once_and_command_line(self):
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        run = lambda *a: subprocess.run([ASKS, *a], env=env, capture_output=True, text=True)  # noqa: E731
+        self.assertIn("Q1", run("question", "Which?", "--options", "A|B", "--pick", "1").stdout)
+        self.assertIn("asked already", run("question", "which? ").stdout)
+        self.assertIn("Q1 for the owner", run("show").stdout)
+        self.assertEqual(run("pass", "R1", "main", "--by", "owner").returncode, 1)
+        self.one()
+        self.assertIn("Bigger buttons", run("show", "--short").stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

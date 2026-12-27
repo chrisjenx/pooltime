@@ -1,0 +1,89 @@
+import os, sys, tempfile, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "plugin", "lib"))
+from pane import screen, width  # noqa: E402
+from store import Store, now  # noqa: E402
+
+LOOSE = [{"name": "asked", "group": "waiting"}, {"name": "main", "group": "moving"}, {"name": "released", "group": "done"}]
+COMPLEX = [{"name": n, "group": g, **({"out": True} if n in ("backend", "android", "ios", "web") else {})} for n, g in (
+    ("idea", "waiting"), ("spec", "yours"), ("ticket", "moving"), ("building", "moving"), ("QA", "moving"), ("review", "moving"),
+    ("land", "yours"), ("backend", "done"), ("android", "done"), ("ios", "done"), ("web", "done"))]
+
+
+def text(lines):
+    return "\n".join("".join(x["t"] for x in row["p"]) for row in lines)
+
+
+class Pane(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.s = Store(self.tmp.name)
+        self.s.write("settings.json", {"title": "shop"})
+        self.s.write("beat.json", {"at": now()})
+        self.s.write("waiting.json", {"beat": now()})
+
+    def fill(self, stages):
+        self.s.change("stages", lambda d: d.update(stages=stages) or [])
+        mid, _ = self.s.hear("search finds nothing in dutch, refunds, bigger buttons, 日本語 text, faster photos")
+        self.s.sort(mid, {"requests": [{"title": "Search finds nothing in Dutch", "words": "search finds nothing in dutch"},
+                                       {"title": "Refund flow", "words": "refunds"}, {"title": "Refund email", "words": "refunds", "parent": "R2"},
+                                       {"title": "日本語 text that is long", "words": "日本語 text"}, {"title": "Faster photos", "words": "faster photos"}]})
+
+        def old(d):
+            d["requests"][0]["last_sign"] = now() - 6 * 3600
+            return d["requests"][0]
+        self.s.change("old", old)
+        self.s.passed("R5", stages[-1]["name"], "check", "out 21:12")
+        self.s.passed("R4", stages[1]["name"], "session", "said")
+        self.s.ask("Empty cart: which line should it show when nobody has put anything in there yet?", ["Short", "Friendly"], 1, "you chose it before", "R2")
+        self.s.ask("OK to merge #12?", who="cart-copy", key="k")
+        self.s.hear("and one more thing")
+
+    def test_every_line_fits(self):
+        for stages in (LOOSE, COMPLEX):
+            self.fill(stages)
+            for columns in (24, 40, 49, 59, 60, 78, 120):
+                for opened in ((), ("R1", "R2", "R4", "Q2", "own")):
+                    lines = screen(self.s, columns, opened)
+                    self.assertNotIn("can't be read", text(lines))
+                    for row in lines:
+                        self.assertLessEqual(width("".join(x["t"] for x in row["p"])), columns, text([row]))
+
+    def test_what_it_says(self):
+        self.fill(LOOSE)
+        seen = text(screen(self.s, 78))
+        self.assertLess(seen.index("Search finds"), seen.index("Refund flow"))
+        for words in ("2 for you", "4 open", "watching", "quiet 6h", "for you", "nobody has it yet", "sorting", "1 Short"):
+            self.assertIn(words, seen)
+        self.assertNotIn("Refund email", seen)
+        self.assertIn("Refund email", text(screen(self.s, 78, ["R2"])))
+
+    def test_down_is_said(self):
+        self.s.write("beat.json", {"at": now() - 400})
+        self.assertIn("not watching", text(screen(self.s, 49)))
+        self.s.write("beat.json", {"at": now()})
+        self.s.write("waiting.json", {"beat": now() - 1000})
+        self.assertIn("assistant down", text(screen(self.s, 49)))
+
+    def test_empty_and_broken(self):
+        self.assertIn("Nothing here yet", text(screen(self.s, 78)))
+        with open(self.s.path("list.json"), "w") as f:
+            f.write("{")
+        self.assertIn("can't be read", text(screen(self.s, 78)))
+
+    def test_setup(self):
+        page = {"stages": COMPLEX, "wrong": ["ios: needs a sign-in"], "sessions": {"take": ["a", "b"], "leave": ["c"]},
+                "found": [{"words": "x " * 60, "who": "a"}] * 10, "looks": ["errors hourly"], "questions": ["Is land yours for all?"], "approved": False}
+        self.s.change("proposed", lambda d: d.update(setup=page) or [])
+        for columns in (24, 49, 78):
+            lines = screen(self.s, columns)
+            self.assertEqual(lines[-1]["press"], {"submit": "approve"})
+            self.assertNotIn("can't be read", text(lines))
+            if columns > 40:
+                self.assertTrue(all(width("".join(x["t"] for x in r["p"])) <= columns for r in lines), text(lines))
+
+
+if __name__ == "__main__":
+    unittest.main()

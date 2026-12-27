@@ -1,0 +1,183 @@
+#!/usr/bin/env -S python3 -I
+"""The list of what the owner asked for. `asks help` says what there is."""
+import json, os, sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from store import BUILT_IN, Refused, Store, UNSORTED_AMBER, now  # noqa: E402
+
+HELP = """asks show [R|--all|--unsorted|--short]    what is open
+asks sort M FILE        {"requests":[{"title","words","own"?,"parent"?,"kind"?}],"left_out":[{"quote","why"}]}
+asks add FILE           a request of your own finding: {"title","words","links"?,"parent"?}
+asks set R key=value .. title state who links kind parent (who and links: comma separated)
+asks note R TEXT        a line in its history
+asks pass R STAGE --by session --proof TEXT
+asks check [R]          runs the approved checks
+asks try CHECK URL ..   runs a check before it is approved; changes nothing
+asks question TEXT [--options "A|B|C"] [--pick 1] [--why TEXT] [--for R]
+asks pick Q N --why TEXT     your pick for a worker's question
+asks settle Q --why TEXT     a question that is no longer one
+asks close R --note TEXT
+asks propose FILE       the set-up page: {"stages":[{"name","group","check"?,"kinds"?}],"wrong":[..],"sessions":{"take":[..],
+                        "leave":[..]},"found":[{"words","who"}],"looks":[..],"questions":[..]}
+FILE is one you wrote in drafts/. Checks go in checks/, and must be executable: `asks ready CHECK`."""
+
+
+def options(args):
+    plain, named = [], {}
+    rest = iter(args)
+    for a in rest:
+        if a.startswith("--"):
+            named[a[2:]] = next(rest, "") if a[2:] not in ("all", "unsorted", "short", "note-only") else True
+        else:
+            plain.append(a)
+    return plain, named
+
+
+def age(at):
+    s = max(0, now() - at)
+    return f"{s // 60}m" if s < 3600 else f"{s // 3600}h" if s < 86400 else f"{s // 86400}d"
+
+
+def line(store, data, r):
+    marks = "".join({"check": "●", "owner": "●", "session": "◐"}.get(r["passed"].get(s["name"], {}).get("by"), "○")
+                    for s in store.stages_for(data, r))
+    return f"{r['id']} {r['title']} · {r['stage']} {marks} · {r['state'] or '-'} · {', '.join(r['who']) or 'nobody'} · {age(r['asked_at'])}"
+
+
+def show(store, plain, named):
+    data = store.list()
+    if plain:
+        r = store.find(data, plain[0])
+        print(json.dumps(r, ensure_ascii=False, indent=1))
+        for h in [h for h in store.lines("history.jsonl") if (h.get("request") or {}).get("id") == r["id"]][-12:]:
+            print(age(h["at"]), h["what"], h.get("note") or h.get("stage") or h.get("text") or "")
+        return
+    waiting = store.unsorted()
+    for m in waiting:
+        print(f"{m['id']} UNSORTED {age(m['at'])} from {m['source']}: {m['text'] if named.get('unsorted') else m['text'][:160]}")
+        for image in m["images"]:
+            print("   picture:", image)
+    if named.get("unsorted"):
+        return
+    asked = [q for q in store.read("questions.json", []) if q["open"]]
+    out = [f"{q['id']} for the owner, from {q['who']}: {q['text'][:200]}" for q in asked]
+    quiet = {r["id"] for r, _ in store.quiet()}
+    rows = [r for r in data["requests"] if named.get("all") or not r["done_at"]]
+    rows.sort(key=lambda r: (r["own"], r["id"] not in quiet, -r["asked_at"]))
+    if named.get("short"):
+        out += [f"{'! ' if r['id'] in quiet else ''}{r['title']}: {r['state'] or r['stage']}" for r in rows if not r["own"] and not r["parent"]]
+        limit = 15
+    else:
+        out += [("QUIET " if r["id"] in quiet else "") + ("own " if r["own"] else "") + line(store, data, r) for r in rows]
+        limit = 400 if named.get("all") else 40
+    print("\n".join(out[:limit]) or "Nothing is open.")
+    if len(out) > limit:
+        print(f"and {len(out) - limit} more")
+
+
+def main():
+    folder = os.environ.get("ASKS_DIR")
+    if not folder:
+        sys.exit("ASKS_DIR is not set")
+    store = Store(folder)
+    command, args = (sys.argv[1:2] or ["help"])[0], sys.argv[2:]
+    plain, named = options(args) if command != "note" else (args, {})
+
+    def file():
+        with open(store.path(plain[-1]) if not os.path.isabs(plain[-1]) else plain[-1], encoding="utf-8") as f:
+            return json.load(f)
+
+    if command == "show":
+        show(store, plain, named)
+    elif command == "sort":
+        for r in store.sort(plain[0], file()):
+            print(r["id"], r["title"])
+    elif command == "add":
+        given = {**file(), "own": True}
+        print(store.change("added", lambda data: store.new(data, given))["id"])
+    elif command == "set":
+        def apply(data):
+            r = store.find(data, plain[0])
+            for pair in plain[1:]:
+                key, _, value = pair.partition("=")
+                if key in ("who", "links"):
+                    r[key] = [v.strip() for v in value.split(",") if v.strip()]
+                elif key in ("title", "state", "kind", "parent"):
+                    r[key] = value or None if key in ("kind", "parent") else value
+                else:
+                    raise Refused(f"{key} can't be set. A stage passes with `asks pass` or a check.")
+            if not r["title"] or len(r["title"]) > 30:
+                raise Refused("A title has 1 to 30 characters.")
+            r["last_sign"] = now()
+            store.move_on(data, r)
+            return r
+        print(line(store, store.list(), store.change("set", apply)))
+    elif command == "note":
+        def apply(data):
+            r = store.find(data, plain[0])
+            r["last_sign"] = now()
+            return r
+        store.change("note", apply, text=" ".join(plain[1:]))
+    elif command == "pass":
+        if named.get("by") != "session":
+            raise Refused("Only `--by session` here. Checks and the owner pass a stage by themselves.")
+        store.passed(plain[0], plain[1], "session", named.get("proof") or "said so")
+    elif command == "check":
+        news, blind = store.check(plain[0] if plain else None)
+        print("\n".join(news + [f"unknown: {k}: {v}" for k, v in blind.items()]) or "nothing new")
+    elif command == "try":
+        links = plain[1:]
+        print("\t".join(store.run_check(plain[0], {"links": links, "title": "", "passed": {}}, approved_only=False)))
+    elif command == "ready":
+        if plain[0] not in os.listdir(store.path("checks")):
+            raise Refused(f"There is no check {plain[0]}.")
+        os.chmod(store.path(f"checks/{plain[0]}"), 0o700)
+    elif command == "question":
+        pick = int(named["pick"]) if named.get("pick") else None
+        qid, new = store.ask(plain[0], [o.strip() for o in named.get("options", "").split("|") if o.strip()], pick,
+                             named.get("why", ""), named.get("for", "").upper() or None)
+        print(qid, "" if new else "is asked already")
+    elif command in ("pick", "settle"):
+        with store.lock():
+            asked = store.read("questions.json", [])
+            q = next((q for q in asked if q["id"] == plain[0].upper() and q["open"]), None)
+            if not q:
+                raise Refused(f"{plain[0]} is not open.")
+            if command == "pick":
+                q.update(pick=int(plain[1]) if len(plain) > 1 and plain[1].isdigit() else None, why=named.get("why", ""))
+            else:
+                q.update(open=False, answer=None, settled=named.get("why") or "settled", answered_at=now())
+            store.write("questions.json", asked)
+    elif command == "close":
+        if not named.get("note"):
+            raise Refused("Say what was done, what was decided and why: --note TEXT")
+        store.close(plain[0], named["note"])
+    elif command == "propose":
+        page = file()
+        for s in page.get("stages", []):
+            if s.get("group") not in ("waiting", "moving", "yours", "done") or not s.get("name"):
+                raise Refused(f"A stage has a name and a group (waiting, moving, yours, done): {s}")
+            check = (s.get("check") or "").split()
+            if check and check[0] not in BUILT_IN and check[0] not in os.listdir(store.path("checks")):
+                raise Refused(f"There is no check {check[0]}. Built in: {', '.join(BUILT_IN)}.")
+
+        def apply(data):
+            data["setup"] = {**page, "at": now(), "approved": False}
+            return []
+        store.change("proposed", apply)
+        print("The owner sees it in the pane. It holds once they approve.")
+    elif command == "pane":
+        from pane import screen
+        print(json.dumps(screen(store, int(plain[0]), plain[1:]), ensure_ascii=False))
+    elif command == "rebuild":
+        print(len(store.rebuild()["requests"]), "requests")
+    else:
+        print(HELP)
+
+
+try:
+    main()
+except Refused as why:
+    sys.exit(str(why))
+except (IndexError, ValueError, OSError) as why:
+    sys.exit(f"{why}\n{HELP}")

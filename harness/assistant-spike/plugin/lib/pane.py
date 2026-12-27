@@ -1,0 +1,263 @@
+"""What the pane shows, as lines of coloured pieces for a given width. All of the layout is here, so it can be tested."""
+import os, time, unicodedata
+
+from store import DONE_FOR, UNSORTED_AMBER, now
+
+AMBER, GREEN, RED = "warning", "success", "error"
+MARK = {"check": "●", "owner": "●", "session": "◐"}
+
+
+def width(text):
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def cut(text, most):
+    text = " ".join(str(text or "").split())
+    if width(text) <= most:
+        return text
+    while text and width(text) > most - 1:
+        text = text[:-1]
+    return text.rstrip() + "…" if most > 0 else ""
+
+
+def pad(text, wide):
+    text = cut(text, wide)
+    return text + " " * (wide - width(text))
+
+
+def age(at):
+    s = max(0, now() - (at or now()))
+    return f"{s // 60}m" if s < 3600 else f"{s // 3600}h" if s < 86400 else f"{s // 86400}d"
+
+
+def p(text, color=None, bold=False, dim=False):
+    return {"t": text, **({"c": color} if color else {}), **({"b": 1} if bold else {}), **({"d": 1} if dim else {})}
+
+
+def line(*pieces, **press):
+    return {"p": [x for x in pieces if x["t"]], **({"press": press} if press else {})}
+
+
+def between(left, right, columns):
+    gap = columns - sum(width(x["t"]) for x in left) - sum(width(x["t"]) for x in right)
+    return [*left, p(" " * max(1, gap)), *right]
+
+
+def wrap(text, columns, most=4):
+    out, row = [], ""
+    for word in str(text or "").split():
+        if row and width(row) + 1 + width(word) > columns:
+            out.append(row)
+            row = ""
+        row = f"{row} {word}".strip()
+    out = [cut(r, columns) for r in out + [row] if r]
+    return out[:most - 1] + [cut(out[most - 1] + " …", columns)] if len(out) > most else out
+
+
+def pressed(stage, request):
+    return MARK.get(request["passed"].get(stage["name"], {}).get("by"))
+
+
+class Pane:
+    def __init__(self, store, columns, opened=()):
+        self.store, self.columns, self.opened = store, max(24, columns), set(opened)
+        self.data, self.settings = store.list(), store.settings()
+        self.wide = self.columns >= 60
+        stages = self.data["stages"]
+        out = [s for s in stages if s.get("out")]
+        checked = [s for s in stages if s["group"] != "waiting"]
+        self.dots = checked if len(checked) <= 3 else out[:4]
+        self.many = len(checked) > 3
+        self.quiet = {r["id"]: s for r, s in store.quiet()}
+        self.asked = [q for q in store.read("questions.json", []) if q["open"]]
+
+    def head(self, waiting, count):
+        right = [p(f"{waiting} for you", AMBER), p(" · ", dim=True)] if waiting else []
+        right.append(p(f"{count} open", dim=True))
+        beat = self.store.read("beat.json", {}).get("at", 0)
+        listening = self.store.read("waiting.json", {}).get("beat", 0)
+        if now() - beat > 300:
+            right += [p(" · ", dim=True), p("not watching", RED)]
+        elif now() - listening > 900:
+            right += [p(" · ", dim=True), p("assistant down", RED)]
+        elif self.wide:
+            right.append(p(" · watching", dim=True))
+        return line(*between([p(cut(self.settings.get("title", ""), 20), bold=True)], right, self.columns))
+
+    def draw(self):
+        setup = self.data.get("setup")
+        if setup and not setup.get("approved"):
+            return self.setup(setup)
+        requests = self.data["requests"]
+        mine = [r for r in requests if not r["own"] and not r["parent"]]
+        still = [r for r in mine if not r["done_at"]]
+        done = [r for r in mine if r["done_at"] and now() - r["done_at"] < DONE_FOR]
+        out = [self.head(len(self.asked), len(still))]
+        for m in self.store.unsorted():
+            late = now() - m["at"] > UNSORTED_AMBER
+            text = f"{'not sorted yet' if late else 'sorting'}: \"{m['text']}"
+            out.append(line(*between([p(cut(text, self.columns - 7) + "\"", AMBER if late else None, dim=not late)],
+                                     [p(age(m["at"]), dim=True)], self.columns)))
+        if self.asked:
+            out += [line(), line(p("For you", dim=True))]
+            top = True
+            for q in self.asked[:6]:
+                out += self.question(q, top or q["id"] in self.opened)
+                top = False
+            if len(self.asked) > 6:
+                out.append(line(p(f"  {len(self.asked) - 6} more", dim=True)))
+        if still:
+            out += [line(), self.titles()]
+            still.sort(key=lambda r: (r["id"] not in self.quiet, -r["asked_at"]))
+            for r in still:
+                out += self.request(r)
+        if done:
+            out += [line(), line(p("Done", dim=True))]
+            for r in sorted(done, key=lambda r: -r["done_at"])[:5]:
+                out += self.request(r)
+        if not requests and not self.asked and not self.store.unsorted():
+            out += [line(), line(p("Nothing here yet. Tell the assistant what you want.", dim=True))]
+        own = [r for r in requests if r["own"] and not r["done_at"]]
+        before = [r for r in mine if r["done_at"] and r not in done]
+        rest = [f"{n} {len(x)}" for n, x in (("Its own", own), ("Sessions", self.store.read("sessions.json", {"sessions": []})["sessions"]),
+                                              ("Done before", before)) if x]
+        if rest:
+            out += [line()]
+            if own:
+                out.append(line(p(("▾ " if "own" in self.opened else "▸ ") + rest[0], dim=True), open="own"))
+                if "own" in self.opened:
+                    for r in own[:12]:
+                        out += self.request(r)
+                rest = rest[1:]
+            out.append(line(p("  " + "   ".join(rest), dim=True)))
+        return out
+
+    def titles(self):
+        if not self.wide or not self.dots:
+            return line(p("Asked by you", dim=True))
+        dots = "".join(pad(s["name"], self.dot_width(s)) for s in self.dots)
+        return line(*between([p("Asked by you", dim=True)], [p(dots + "    ", dim=True)], self.columns))
+
+    @staticmethod
+    def dot_width(stage):
+        return min(8, width(stage["name"])) + 2
+
+    def question(self, q, whole):
+        who = q["who"] if q["who"] != "assistant" else ""
+        room = self.columns - 7 - (min(20, width(who)) + 1 if who and self.wide else 0)
+        right = [p(cut(who, 20) + " " if who and self.wide else "", dim=True), p(age(q["at"]).rjust(4), dim=True)]
+        rows = wrap(q["text"], room, 4) if whole else [cut(q["text"], room)]
+        out = [line(*between([p("  "), p(rows[0] if rows else "", bold=whole)], right, self.columns), open=q["id"])]
+        if not whole:
+            return out
+        out += [line(p("  " + r, bold=True)) for r in rows[1:]]
+        for n, option in enumerate(q["options"], 1):
+            pick = q.get("pick") == n
+            pieces = [p(f"   {n} ", GREEN if pick else None, bold=pick), p(cut(option, self.columns - 9)), p(" ✦" if pick else "", AMBER)]
+            out.append(line(*pieces, answer=f"{q['id']}: {n}") if not who else line(*pieces))
+        if q.get("why"):
+            out += [line(p("   " + r, dim=True)) for r in wrap("✦ " + q["why"], self.columns - 4, 2)]
+        if who:
+            out.append(line(p("   " + cut(f"answer it in {who}", self.columns - 4), dim=True)))
+        return out
+
+    def state(self, r, parts):
+        """What stands beside the title: (mark, words, colour)."""
+        if r["done_at"]:
+            return "", r["state"] or "done", GREEN
+        if r["id"] in self.quiet:
+            return "", f"quiet {self.quiet[r['id']] // 3600}h · {r['state'] or (r['who'] or ['nobody has it'])[0]}", AMBER
+        if any(q.get("for") == r["id"] for q in self.asked) or self.store.yours(self.data, r):
+            return "", f"{r['stage']} · for you" if self.many else "for you", AMBER
+        if parts:
+            return "", f"{sum(bool(x['done_at']) for x in parts)} of {len(parts)}" + (f" · {r['state']}" if r["state"] else ""), None
+        mark = ""
+        if self.many:
+            passed = [s for s in self.store.stages_for(self.data, r) if s["name"] in r["passed"]]
+            mark = pressed(passed[-1], r) if passed else ""
+            words = r["stage"] + (f" · {r['state']}" if r["state"] else "")
+        else:
+            words = r["state"] or (f"with {r['who'][0]}" if r["who"] else "nobody has it yet")
+        return mark, words, None
+
+    def request(self, r, deep=0):
+        parts = [x for x in self.data["requests"] if x["parent"] == r["id"]]
+        mark, words, color = self.state(r, parts)
+        whole = r["id"] in self.opened
+        dots = [p(pad(pressed(s, r) or ("○" if s in self.store.stages_for(self.data, r) else "·"), self.dot_width(s)),
+                  {"●": GREEN}.get(pressed(s, r)), dim=not pressed(s, r)) for s in self.dots] if self.wide and self.dots else []
+        if self.many and dots and not any(pressed(s, r) for s in self.dots) and not r["done_at"]:
+            dots = [p(" " * sum(self.dot_width(s) for s in self.dots))]
+        used = sum(width(d["t"]) for d in dots) + 5
+        lead = "  " * deep + ("▾ " if parts and whole else "▸ " if parts else "  ")
+        title = min(30, (self.columns - used) // 2 + (2 if self.wide else 3)) - 2 * deep
+        room = self.columns - used - width(lead) - title - 1 - (2 if mark else 0)
+        when = r["done_at"] or r["asked_at"]
+        left = [p(lead, dim=True), p(pad(r["title"], title), AMBER if color == AMBER and r["id"] in self.quiet else None), p(" "),
+                p(mark + " " if mark else "", GREEN if mark == "●" else None), p(cut(words, room), color, dim=not color)]
+        out = [line(*between(left, [*dots, p(age(when).rjust(4), dim=True)], self.columns), open=r["id"])]
+        if whole:
+            out += self.details(r, parts, deep)
+        return out
+
+    def details(self, r, parts, deep):
+        out, room, lead = [], self.columns - 4 - 2 * deep, "  " * deep + "    "
+        for x in parts:
+            if not x["done_at"]:
+                out += self.request(x, deep + 1) if deep < 1 else []
+        if parts and any(x["done_at"] for x in parts):
+            out.append(line(p(lead + f"{sum(bool(x['done_at']) for x in parts)} done", dim=True)))
+        if r["words"]:
+            out += [line(p(lead + w)) for w in wrap(f"\"{r['words']}\"", room, 5)]
+        seen = [f"{(pressed(s, r) or '○')} {s['name']}{': ' + r['passed'][s['name']]['proof'] if s['name'] in r['passed'] else ''}"
+                for s in self.store.stages_for(self.data, r) if s["group"] != "waiting"]
+        blind = self.store.read("blind.json", {})
+        for text, s in zip(seen, [s for s in self.store.stages_for(self.data, r) if s["group"] != "waiting"]):
+            why = blind.get(f"{r['id']} {s['name']}")
+            out.append(line(p(lead + cut(text + (f" (can't check: {why})" if why else ""), room), dim=True)))
+        notes = [h for h in self.store.lines("history.jsonl") if (h.get("request") or {}).get("id") == r["id"] and (h.get("text") or h.get("note"))]
+        out += [line(p(lead + cut(f"{age(h['at'])} {h.get('text') or h.get('note')}", room), dim=True)) for h in notes[-3:]]
+        if r["who"]:
+            out.append(line(p(lead + cut("with " + ", ".join(r["who"]), room), dim=True)))
+        out += [line(p(lead + cut(u, room), dim=True)) for u in r["links"][:3]]
+        out.append(line(p(lead + "not this", dim=True), fill=f"Not this ({r['id']}): "))
+        out.append(line(p(lead + "nudge", dim=True), fill=f"Nudge {r['id']}"))
+        return out
+
+    def setup(self, page):
+        c = self.columns
+        out = [line(*between([p(f"Set up {self.settings.get('title', '')}", bold=True)],
+                             [p("nothing starts until you approve" if self.wide else "not approved", dim=True)], c)), line()]
+
+        def part(title, rows, note=""):
+            if rows:
+                out.append(line(p(title, bold=True), p("  " + note if note else "", dim=True)))
+                out.extend(rows)
+                out.append(line())
+        stages = " → ".join(s["name"] + ("*" if s["group"] == "yours" else "") for s in page["stages"])
+        told = [s["name"] for s in page["stages"] if s["group"] not in ("waiting", "yours") and not s.get("check")]
+        rows = [line(p("  " + r)) for r in wrap(stages, c - 2, 5)]
+        if told:
+            rows += [line(p("  " + r, dim=True)) for r in wrap(f"◐ only a session can say: {', '.join(told)}", c - 2, 2)]
+        if "*" in stages:
+            rows.append(line(p("  * yours", AMBER)))
+        part("Stages", rows)
+        part("Came out wrong", [line(p("  " + r, AMBER)) for w in page.get("wrong", [])[:5] for r in wrap(w, c - 2, 2)], page.get("tried", ""))
+        for title, key in (("Take on", "take"), ("Leave alone", "leave")):
+            names = page.get("sessions", {}).get(key, [])
+            part(f"{title} {len(names)}", [line(p("  " + r)) for r in wrap(", ".join(names), c - 2, 4)] if names else [])
+        found = page.get("found", [])
+        rows = [line(p(f"  \"{cut(f.get('words', ''), (c - 24 if self.wide else c - 5))}\""), p(f"  {cut(f.get('who', ''), 18)}" if self.wide else "", dim=True))
+                for f in found[:8]]
+        part(f"Open requests found {len(found)}", rows + ([line(p(f"  {len(found) - 8} more", dim=True))] if len(found) > 8 else []))
+        part("Could look every so often", [line(p("  " + cut(x, c - 2))) for x in page.get("looks", [])[:4]], "off until you say so")
+        part("Questions", [line(p("  " + r)) for n, x in enumerate(page.get("questions", [])[:3], 1) for r in wrap(f"{n}. {x}", c - 2, 3)])
+        out.append(line(p("[ Approve ]", GREEN, bold=True), p("  or type approve, or what to change", dim=True), submit="approve"))
+        return out
+
+
+def screen(store, columns, opened=()):
+    try:
+        return Pane(store, columns, opened).draw()
+    except Exception as why:  # noqa: BLE001 - the pane says so rather than show an old list as new
+        return [line(p("The list can't be read: ", RED), p(f"{type(why).__name__}: {why}"[:200]))]

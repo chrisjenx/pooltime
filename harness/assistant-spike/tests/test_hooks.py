@@ -1,0 +1,167 @@
+import json, os, subprocess, sys, tempfile, time, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOOKS = os.path.join(HERE, "..", "plugin", "hooks")
+sys.path[:0] = [HOOKS, os.path.join(HERE, "..", "plugin", "lib")]
+import guard, hear, stop  # noqa: E402
+from store import Store  # noqa: E402
+
+ALLOWED = """asks show
+asks note R1 'costs $(5) `x`'
+asks sort M1 drafts/m1.json
+sessions next
+sessions peek "shop: cart copy"
+ls
+cat README.md
+grep -rn "a|b" src
+git log --oneline -5
+git fetch origin
+git branch --list
+git worktree list
+gh pr view 1 --json state
+gh pr checks 1
+gh run list
+gh issue create --title 'a; b' --body "x > y & z"
+gh issue comment 3 --body done""".splitlines()
+REFUSED = """asks approve
+asks rebuild
+sessions kill x
+git push
+git -c alias.x=!sh log
+git -C /tmp status
+git branch -D x
+git worktree remove x
+git log --output=/tmp/x
+git checkout main
+git show HEAD; touch x
+gh pr merge 1
+gh pr create
+gh api repos/a/b -X DELETE
+gh release create v1
+gh workflow run deploy
+cat a > b
+cat a | sh
+cat /etc/passwd
+cat ~/.ssh/config
+cat ../../../../../../../etc/hosts
+tail -f log
+asks note R1 "$(id)"
+asks note R1 "`id`"
+echo hi
+touch x
+rm -rf x
+python3 -c 1
+npm test
+cargo build
+bash -c ls
+FOO=1 ls
+claude --bg x
+pooltime ssh m -- ls""".splitlines()
+
+
+class Hooks(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cwd = os.path.join(self.tmp.name, "work")
+        os.makedirs(self.cwd)
+        self.s = Store(os.path.join(self.tmp.name, "asks"))
+
+    def guard(self, tool, **given):
+        return guard.verdict(tool, given, self.s, self.cwd)
+
+    def test_commands(self):
+        for c in ALLOWED:
+            self.assertIsNone(self.guard("Bash", command=c), c)
+        for c in REFUSED + ["ls\ntouch x"]:
+            self.assertTrue(self.guard("Bash", command=c), c)
+
+    def test_tools(self):
+        self.assertIsNone(self.guard("Write", file_path=self.s.path("drafts/a.json")))
+        self.assertIsNone(self.guard("Write", file_path=self.s.path("checks/live")))
+        for path in (self.s.path("list.json"), self.s.path("drafts/../settings.json"), "x.rs", self.s.path("checks") + "x"):
+            self.assertTrue(self.guard("Write", file_path=path), path)
+        self.assertIsNone(self.guard("Agent", subagent_type="Explore"))
+        self.assertTrue(self.guard("Agent", subagent_type="general-purpose"))
+        for tool in ("AskUserQuestion", "Skill", "NotebookEdit", "mcp__f__fleet_move", "mcp__linear__CreateIssue", "Whatever"):
+            self.assertTrue(self.guard(tool), tool)
+        self.assertIsNone(self.guard("mcp__linear__ListIssues"))
+        self.s.write("settings.json", {"tracker_tools": ["mcp__linear__CreateIssue"]})
+        self.assertIsNone(self.guard("mcp__linear__CreateIssue"))
+
+    def test_removal(self):
+        self.s.write("sessions.json", {"sessions": [{"name": "a", "id": "1", "job": "j"}, {"name": "b", "id": "2"}]})
+        self.s.write("started.json", ["a"])
+        remove = lambda name: self.guard("mcp__f__fleet_remove", session=name)  # noqa: E731
+        self.assertIn("didn't start", remove("b"))
+        self.assertIn("safe-to-remove", remove("a"))
+        self.s.write("safe.json", {"a": {"safe": True, "at": time.time()}})
+        self.assertIsNone(remove("a"))
+        self.s.write("safe.json", {"a": {"safe": True, "at": time.time() - 700}})
+        self.assertTrue(remove("a"))
+
+    def test_heard_and_not(self):
+        for t in ('<cross-session-message from="x">hi</cross-session-message>', "<task-notification>x", "/compact", "/crew:x y", " ",
+                  "This session is being continued from a previous conversation"):
+            self.assertIsNone(hear.hear(t, self.s), t)
+        self.assertEqual(self.s.messages(), [])
+        self.assertIn("M1", hear.hear("fix it [Image: source: /tmp/a b.png] and ~/x/y.jpg", self.s))
+        self.assertEqual(self.s.messages()[0]["images"], ["/tmp/a b.png", "~/x/y.jpg"])
+        self.assertIn("M2", hear.hear("/ is slow on the site", self.s))
+        self.assertIn("nothing else", hear.hear("List", self.s))
+
+    def test_number_answers_the_top_question(self):
+        self.s.ask("From a worker?", ["x"], who="cart", key="k")
+        self.s.ask("Which?", ["A", "B"])
+        self.s.ask("Other?", ["C"])
+        self.assertIn("Q2 (Which?): B", hear.hear("2", self.s))
+        self.assertIn("Q3", hear.hear("1", self.s))
+        self.assertIn("Kept as", hear.hear("1", self.s))
+
+    def test_approve(self):
+        self.assertIn("no set-up", hear.hear("approve", self.s))
+        with open(self.s.path("checks/live"), "w") as f:
+            f.write("#!/bin/sh\n")
+        page = {"stages": [{"name": "asked", "group": "waiting"}, {"name": "live", "group": "done", "check": "live"}], "approved": False}
+        self.s.change("proposed", lambda d: d.update(setup=page) or [])
+        self.assertFalse(self.s.approved("live"))
+        self.assertIn("approved", hear.hear("Approve.", self.s))
+        self.assertTrue(self.s.approved("live"))
+        self.assertEqual(len(self.s.list()["stages"]), 2)
+        with open(self.s.path("checks/live"), "a") as f:
+            f.write("rm -rf x\n")
+        self.assertFalse(self.s.approved("live"))
+
+    def test_stop(self):
+        self.assertEqual(stop.reason(self.s, False, None)[0], "watch")
+        self.assertEqual(stop.reason(self.s, True, "watch"), (None, None))
+        self.s.hear("x")
+        self.assertEqual(stop.reason(self.s, True, "watch")[0], ["M1"])
+        self.s.write("waiting.json", {"pid": os.getpid()})
+        self.assertEqual(stop.reason(self.s, True, ["M1"]), (None, None))
+        self.s.sort("M1", {"left_out": [{"quote": "x", "why": "y"}]})
+        self.assertEqual(stop.reason(self.s, False, None), (None, None))
+
+    def test_scripts(self):
+        env = {**os.environ, "ASKS_DIR": self.s.dir}
+
+        def run(name, env=env, **given):
+            done = subprocess.run([sys.executable, "-I", f"{HOOKS}/{name}.py"], input=json.dumps(given), capture_output=True, text=True, env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout
+        me = {"agent_type": "crew:assistant", "cwd": self.cwd}
+        outside = {k: v for k, v in env.items() if k != "ASKS_DIR"}
+        self.assertIn("deny", run("guard", **me, tool_name="Bash", tool_input={"command": "touch x"}))
+        self.assertEqual(run("guard", outside, cwd=self.cwd, tool_name="Bash", tool_input={"command": "touch x"}), "")
+        self.assertEqual(run("hear", outside, prompt="do it"), "")
+        self.assertIn("deny", run("guard", hook_event_name="PreToolUse", agent_id="sub", agent_type="Explore", cwd=self.cwd,
+                                  tool_name="Bash", tool_input={"command": "touch x"}))
+        self.assertEqual(run("hear", hook_event_name="UserPromptSubmit", agent_id="sub", prompt="look"), "")
+        self.assertIn("M1", run("hear", **me, prompt="do it"))
+        self.assertIn("block", run("stop", **me, stop_hook_active=False))
+        run("guard", **me, tool_name="mcp__pooltime-fleet__fleet_start", tool_input={"name": "cart", "prompt": "x"})
+        self.assertEqual(self.s.read("started.json", []), ["cart"])
+
+
+if __name__ == "__main__":
+    unittest.main()

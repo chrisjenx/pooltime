@@ -1,0 +1,155 @@
+import json, os, subprocess, sys, tempfile, time, unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "plugin", "lib"))
+import collect, remote_read, store as st  # noqa: E402
+from store import Store  # noqa: E402
+
+
+def session(name="cart", **more):
+    return {"id": f"id-{name}", "job": f"j-{name}", "name": name, "state": "working", "tempo": "active", "needs": None, "detail": "tests run",
+            "updated": None, "cwd": "/x", "branch": "b", "running": [], "prs": [], "said": "Working on it.", "dialogs": [], "owner": [],
+            "offset": 10, "written": int(time.time()), **more}
+
+
+class Collect(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.s = Store(self.tmp.name)
+        self.s.write("settings.json", {"assistant": "shop assistant", "project": "o/shop", "machines": [".", "m2"], "on": True})
+
+    def took(self, *here, **more):
+        return collect.Collector(self.s).took({".": {"sessions": list(here)}, **more})
+
+    def events(self):
+        return [e["text"] for e in self.s.lines("events.jsonl")]
+
+    def test_first_look_is_quiet_and_events_come_once(self):
+        self.took(session(), session("shop assistant"))
+        self.assertEqual(self.events(), [])
+        for _ in range(3):
+            self.took(session(tempo="idle", said="All\nPR is up."), session("shop assistant", tempo="idle"))
+        self.assertEqual(self.events(), ["idle: cart: PR is up."])
+        self.assertEqual([s["name"] for s in self.s.read("sessions.json", {})["sessions"]], ["cart"])
+
+    def test_machine_that_fails(self):
+        self.took(session(), m2={"sessions": [session("far")]})
+        self.took(session(), m2=None)
+        self.took(session(), m2=None)
+        self.assertEqual(len(self.events()), 1)
+        self.assertIn("can't reach m2", self.events()[0])
+        self.assertEqual([s["name"] for s in self.s.read("sessions.json", {})["sessions"]], ["cart", "far"])
+        self.took(session(), m2={"sessions": []})
+        self.assertEqual(self.events()[1:], ["gone: far"])
+
+    def test_moved_session_is_not_new(self):
+        self.took(session(), m2={"sessions": []})
+        self.took(session(written=1), m2={"sessions": [session()]})
+        self.took(m2={"sessions": [session()]})
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.s.read("sessions.json", {})["sessions"][0]["machine"], "m2")
+
+    def test_owner_words_whole(self):
+        self.took(session())
+        long = "please " * 100
+        said = [{"key": "u1", "at": "2026-01-01T00:00:00Z", "text": long, "first": False}, {"key": "u2", "at": None, "text": "yes", "first": False}]
+        self.took(session(owner=said))
+        self.took(session(owner=said))
+        self.assertEqual([(m["text"], m["status"]) for m in self.s.messages()], [(long, "unsorted"), ("yes", "note")])
+        self.assertEqual(len(self.events()), 2)
+
+    def test_first_prompt_of_others_but_not_its_own(self):
+        self.took(session())
+        self.s.write("started.json", ["mine"])
+        first = [{"key": "k", "at": None, "text": "build a thing", "first": True}]
+        self.took(session(), session("mine", owner=first), session("theirs", owner=[{**first[0], "key": "k2"}]))
+        self.assertEqual([m["source"] for m in self.s.messages()], ["start of theirs"])
+
+    def test_questions_open_and_close(self):
+        self.took(session())
+        dialog = [{"key": "t1", "questions": [{"question": "Which line?", "options": [{"label": "A"}, {"label": "B"}]}]}]
+        self.took(session(state="blocked", needs="input", dialogs=dialog))
+        self.took(session(state="blocked", needs="input", dialogs=dialog))
+        q = self.s.read("questions.json", [])
+        self.assertEqual([(x["text"], x["options"], x["who"], x["open"]) for x in q], [("Which line?", ["A", "B"], "cart", True)])
+        self.took(session(), m2=None)
+        self.assertFalse(self.s.read("questions.json", [])[0]["open"])
+
+    def test_question_stays_while_its_machine_is_away(self):
+        self.took(m2={"sessions": [session("far", needs="OK to merge?")]})
+        self.took(m2=None)
+        self.assertTrue(self.s.read("questions.json", [])[0]["open"])
+
+    def test_still(self):
+        old = int(time.time()) - 5 * 3600
+        self.took(session(tempo="idle", written=old))
+        self.took(session(tempo="idle", written=old))
+        self.took(session(tempo="idle", written=old))
+        self.assertEqual(len([e for e in self.events() if e.startswith("still")]), 1)
+
+    def test_other_assistant_down(self):
+        with tempfile.TemporaryDirectory() as other:
+            o = Store(other)
+            o.write("settings.json", {"assistant": "lab assistant", "on": True})
+            self.s.write("settings.json", {"assistant": "shop assistant", "watch_over": [other]})
+            c = collect.Collector(self.s)
+            o.write("beat.json", {"at": st.now()})
+            o.write("waiting.json", {"beat": st.now()})
+            o.write("collect.json", {"me": {"state": "done", "at": st.now()}})
+            c.others(self.s.read("collect.json", {"said": {}}))
+            self.assertEqual(self.events(), [])
+            o.write("collect.json", {"me": {"state": "failed", "at": st.now()}})
+            c.others({"said": {}})
+            self.assertIn("lab assistant is down: its session is failed", self.events()[0])
+
+    def test_transcript(self):
+        path = os.path.join(self.tmp.name, "t.jsonl")
+        human = {"kind": "human"}
+        rows = [{"type": "user", "uuid": "a", "origin": human, "message": {"content": "start it"}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"},
+                 {"type": "tool_use", "id": "t1", "name": "AskUserQuestion", "input": {"questions": [{"question": "Q?"}]}}]}},
+                {"type": "user", "uuid": "b", "message": {"content": [{"type": "tool_result", "tool_use_id": "zz"}]}},
+                {"type": "user", "uuid": "c", "origin": {"kind": "peer"}, "message": {"content": "from a peer"}},
+                {"type": "user", "uuid": "d", "isCompactSummary": True, "message": {"content": "This session is being continued"}},
+                {"type": "user", "uuid": "e", "origin": human, "message": {"content": [{"type": "text", "text": "and\nthis"}, {"type": "image"}]}},
+                {"type": "user", "uuid": "f", "origin": human, "message": {"content": "[Request interrupted by user]"}}]
+        with open(path, "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows) + '{"type":"user","uuid":"g","orig')
+        out, offset = remote_read.new_from_owner(path, 0, False)
+        self.assertEqual([(w["key"], w["text"], w["first"]) for w in out], [("a", "start it", True), ("e", "and\nthis", False)])
+        with open(path, "a") as f:
+            f.write('in":{"kind":"human"},"message":{"content":"late"}}\n')
+        self.assertEqual([w["text"] for w in remote_read.new_from_owner(path, offset, True)[0]], ["late"])
+        said, dialogs = remote_read.tail_of(path)
+        self.assertEqual((said, dialogs[0]["key"]), ("ok", "t1"))
+
+    def test_only_this_project(self):
+        home = os.path.join(self.tmp.name, "home")
+        for name, url in (("shop", "git@github.com:O/shop.git"), ("other", "https://github.com/o/shop-two")):
+            repo = os.path.join(self.tmp.name, name)
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            subprocess.run(["git", "-C", repo, "remote", "add", "origin", url], check=True)
+            os.makedirs(f"{home}/jobs/{name}")
+            with open(f"{home}/jobs/{name}/state.json", "w") as f:
+                json.dump({"sessionId": name, "name": name, "cwd": repo, "state": "working"}, f)
+        got = remote_read.read({"profile": home, "project": "o/shop", "offsets": {}, "first_look": True})
+        self.assertEqual([s["name"] for s in got["sessions"]], ["shop"])
+        ask = {"profile": home, "project": "o/shop", "name": "shop"}
+        self.assertEqual(collect.run_on(".", ask)["git"]["changed"], [])
+        self.assertIsNone(collect.run_on(".", {**ask, "profile": 3}))
+
+    def test_next_waits_for_what_is_not_urgent(self):
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        tool = os.path.join(HERE, "..", "plugin", "bin", "sessions")
+        self.s.add_line("events.jsonl", {"at": st.now(), "text": "idle: a", "urgent": False})
+        with self.assertRaises(subprocess.TimeoutExpired):
+            subprocess.run([tool, "next"], env=env, capture_output=True, timeout=1.5)
+        self.s.add_line("events.jsonl", {"at": st.now(), "text": "failed: b", "urgent": True})
+        done = subprocess.run([tool, "next"], env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(done.stdout, "idle: a\nfailed: b\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

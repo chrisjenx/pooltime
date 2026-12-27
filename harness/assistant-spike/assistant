@@ -1,0 +1,125 @@
+#!/usr/bin/env -S python3 -I
+"""assistant start PROJECT_FOLDER --title shop [--name "shop assistant"] [--machines a,b] [--backup MACHINE] [--tools mcp__x__Y,..] [--model M]
+assistant replace FOLDER | stop FOLDER | status          FOLDER: ~/pooltime-sessions/assistants/<title>"""
+import json, os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "plugin", "lib"))
+from remote_read import project_of  # noqa: E402
+from store import Store, now  # noqa: E402
+
+ALL = os.path.expanduser("~/pooltime-sessions/assistants")
+SETUP = """Set yourself up for this project. Until the owner approves, take on no session, message nobody and start nothing.
+
+1. Start `sessions next` in the background.
+2. Read how this project works: its CLAUDE.md, README and docs on releasing, its last 20 merged pull requests, its open ones, how it
+   uses its tracker, `sessions list`, and `sessions peek` for each session.
+3. Work out its stages: the few steps the owner would want to see between asking and having it, in the project's own words. A small
+   loose project may need two or three. Groups: waiting, moving, yours (the owner decides), done. Mark where a thing goes out to with
+   `"out": true` when there are several. Built-in checks: pr-merged, pr-checks, issue-closed, in-release. For anything else that
+   can be known, write a small script in checks/: the request as JSON on stdin, one line out, `passed`, `not yet` or `unknown`, a tab
+   and the proof. It must only read. `asks ready NAME`, then `asks try NAME URL`.
+4. Try every check on five finished pieces of work and on one that isn't. Fix what comes out wrong.
+5. Propose it with `asks propose drafts/setup.json`: stages; `tried` ("43 of 45 right"); `wrong`, only what still is or can't be known;
+   sessions to take on and to leave; open requests you found, in the owner's words; looks worth doing every so often; at most three
+   questions, and only what nothing else answers.
+6. Say one line in the chat: the set-up is beside it, nothing starts until they approve. Then `fleet_needs_you` for yourself: "Approve the
+   set-up of TITLE"."""
+FRESH = """You take over from the assistant before you, whose conversation had become long. The list has everything it knew: `asks show`,
+`sessions list`. Its note for you:
+
+NOTE
+
+Start `sessions next` in the background, look at what is open, and carry on. Write nothing in the chat."""
+
+
+def claude(*args, cwd, env=None):
+    done = subprocess.run(["claude", *args], cwd=cwd, capture_output=True, text=True, env=env)
+    if done.returncode:
+        sys.exit(done.stderr or done.stdout)
+    return done.stdout
+
+
+def launch(store, prompt):
+    s = store.settings()
+    flags = ["--bg", "--plugin-dir", os.path.join(HERE, "plugin"), "--agent", "crew:assistant", "--name", s["assistant"], "--add-dir", store.dir,
+             "--settings", json.dumps({"env": {"ASKS_DIR": store.dir}})]
+    if s.get("model"):
+        flags += ["--model", s["model"]]
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": os.path.expanduser(s["profile"])}
+    out = claude(*flags, prompt, cwd=s["repo"], env=env)
+    job = re.search(r"backgrounded · (\w+)", out).group(1)
+    store.write("settings.json", {**s, "on": True, "job": job})
+    print(out.splitlines()[0])
+
+
+def collector(store):
+    beat = store.read("beat.json", {})
+    if now() - beat.get("at", 0) < 150:
+        return
+    log = open(store.path("collect.out"), "a")
+    subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "plugin", "lib", "collect.py"), store.dir], stdout=log, stderr=log,
+                     stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def start(folder, named):
+    folder = os.path.abspath(os.path.expanduser(folder))
+    title = named["title"]
+    store = Store(os.path.join(ALL, title))
+    others = [os.path.join(ALL, o) for o in os.listdir(ALL) if o != title and os.path.exists(os.path.join(ALL, o, "settings.json"))]
+    store.write("settings.json", {
+        **store.settings(), "title": title, "assistant": named.get("name") or f"{title} assistant", "repo": folder, "project": project_of(folder),
+        "profile": named.get("profile") or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude", "machines": [".", *filter(None, named.get("machines", "").split(","))],
+        "backup_on": named.get("backup"), "backup": f"~/pooltime-sessions/assistants-copy/{title}" if named.get("backup") else None,
+        "tracker_tools": [t for t in named.get("tools", "").split(",") if t], "model": named.get("model"), "watch_over": others, "on": True})
+    for o in others:
+        other = Store(o)
+        other.write("settings.json", {**other.settings(), "watch_over": sorted({*other.settings().get("watch_over", []), store.dir})})
+    launch(store, SETUP.replace("TITLE", title) if not store.list()["stages"] else FRESH.replace("NOTE", "(none)"))
+    collector(store)
+
+
+def end(store):
+    s = store.settings()
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": os.path.expanduser(s["profile"])}
+    for command in ("stop", "rm"):
+        subprocess.run(["claude", command, s["job"]], env=env, capture_output=True)
+
+
+def main():
+    args, plain, named = iter(sys.argv[1:]), [], {}
+    for a in args:
+        if a.startswith("--"):
+            named[a[2:]] = next(args, "")
+        else:
+            plain.append(a)
+    command = plain[0] if plain else "help"
+    os.makedirs(ALL, exist_ok=True)
+    if command == "start" and len(plain) == 2 and named.get("title"):
+        start(plain[1], named)
+    elif command == "replace" and len(plain) == 2:
+        store = Store(plain[1])
+        try:
+            with open(store.path("drafts/hand-over.md"), encoding="utf-8") as f:
+                note = " ".join(f.read().split()[:300])
+        except FileNotFoundError:
+            note = "(none)"
+        end(store)
+        launch(store, FRESH.replace("NOTE", note))
+        collector(store)
+    elif command == "stop" and len(plain) == 2:
+        store = Store(plain[1])
+        store.write("settings.json", {**store.settings(), "on": False})
+        end(store)
+    elif command == "status":
+        for title in sorted(os.listdir(ALL)):
+            store = Store(os.path.join(ALL, title))
+            beat = now() - store.read("beat.json", {}).get("at", 0)
+            data = store.list()
+            print(f"{title}: {'on' if store.settings().get('on') else 'off'} · collected {beat}s ago · {sum(not r['done_at'] for r in data['requests'])} open · "
+                  f"{len(store.unsorted())} unsorted · {len(store.lines('collect.log'))} errors")
+    else:
+        print(__doc__)
+
+
+main()
