@@ -177,8 +177,8 @@ pub async fn find_for_signin(paths: &Paths) -> anyhow::Result<Option<Client>> {
 }
 
 /// The pool in the fleet server and that server's URL, when it is certain that this machine's
-/// profiles use that pool (none is on a pool of this machine, every one pointed at a remote pool
-/// goes through the agent's relay, and the agent and the view are on the same server) and the
+/// profiles use that pool (every one connected to a pool, here or elsewhere, points at the
+/// agent's relay now, and the agent and the view are on the same server) and the
 /// view may manage it (it is an admin's, and the server runs inside the pool). Says why when only
 /// that last part fails.
 async fn fleet_pool(paths: &Paths) -> Option<(String, Client)> {
@@ -187,15 +187,16 @@ async fn fleet_pool(paths: &Paths) -> Option<(String, Client)> {
     let view = ViewConfig::load(&dir).ok()?;
     let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
     let relay = agent.inference.relay_url();
-    let used = crate::claude_code::remote::records(paths);
-    // `agent join` records a profile as remote but leaves its entry of a pool here before.
-    let on_own_pool = |id: &str| !used.iter().any(|r| r.id == id);
+    // Where each profile points now: a record, or an entry in `config.toml`, can be left over
+    // from before the profile moved to or from a pool here.
     let own = Config::load(paths).ok()?.profiles;
-    if own.iter().any(|p| on_own_pool(&p.id))
-        || used.is_empty()
-        || !used.iter().all(|r| same(&r.base_url, &relay))
-        || !same(&agent.server, &view.server)
-    {
+    let recorded = crate::claude_code::remote::records(paths);
+    let all_on_relay = own
+        .iter()
+        .map(|p| &p.settings_dir)
+        .chain(recorded.iter().map(|r| &r.settings_dir))
+        .all(|dir| crate::claude_code::remote::pool_url(dir).is_some_and(|u| same(&u, &relay)));
+    if recorded.is_empty() || !all_on_relay || !same(&agent.server, &view.server) {
         return None;
     }
     let c = super::view::pool_client(&view).ok()?;

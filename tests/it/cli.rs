@@ -1309,6 +1309,25 @@ fn home_with_fleet(upstream: &str) -> (Home, String) {
 /// The relay a fleet machine's agent serves, as its profiles name it.
 const RELAY: &str = "http://127.0.0.1:3466";
 
+/// Point the Claude Code profile in `m`'s `name` folder at the pool at `url`.
+fn point_profile(m: &Home, name: &str, url: &str) {
+    let dir = m.dir.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = json!({"env": {"ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "t"}});
+    std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+}
+
+/// List the profile in `m`'s `name` folder as one of the pool on `m`.
+fn own_profile(m: &Home, id: &str, name: &str) {
+    let dir = m.dir.path().join(name);
+    let cfg = m.config()
+        + &format!(
+            "\n[[profiles]]\nid = \"{id}\"\nsettings_dir = \"{}\"\n",
+            dir.display()
+        );
+    std::fs::write(m.pt().join("config.toml"), cfg).unwrap();
+}
+
 /// A fleet machine: its agent is on `agent_server`, its profiles use the agent's relay, and it
 /// has a view of `host`'s fleet server. `pool_port`: where it looks for a pool of its own.
 fn fleet_machine(host: &Home, admin: bool, agent_server: &str, pool_port: u16) -> Home {
@@ -1332,6 +1351,7 @@ fn fleet_machine(host: &Home, admin: bool, agent_server: &str, pool_port: u16) -
     if admin {
         std::fs::write(m.pt().join("run/mgmt.key"), "ab".repeat(32)).unwrap();
     }
+    point_profile(&m, ".claude", RELAY);
     let records = json!({"profiles": [
         {"id": "default", "settings_dir": m.dir.path().join(".claude"), "base_url": RELAY}
     ]});
@@ -1352,13 +1372,7 @@ async fn login_goes_to_the_fleet_servers_pool_with_an_admin_view() {
             let port = if tunnel { host.port } else { free_port() };
             let m = fleet_machine(&host, true, &server, port);
             // `agent join` leaves the entry of a profile that was on a pool here before.
-            let dir = m.dir.path().join(".claude");
-            let cfg = m.config()
-                + &format!(
-                    "\n[[profiles]]\nid = \"default\"\nsettings_dir = \"{}\"\n",
-                    dir.display()
-                );
-            std::fs::write(m.pt().join("config.toml"), cfg).unwrap();
+            own_profile(&m, "default", ".claude");
             let args = ["accounts", "login", "work", "--email", EMAIL];
             let (ok, out, url) = headless_login(&m, &args);
             assert_signed_in(&host, &fake, ok, &out, &url);
@@ -1380,27 +1394,34 @@ async fn login_goes_to_the_fleet_servers_pool_with_an_admin_view() {
     }
 }
 
-/// A machine with a pool of its own too (one profile on it, another on the relay): which pool an
-/// account belongs to isn't certain, so nothing is signed in while its own pool is down.
+/// A machine with a pool of its own too (a profile is on it): which pool an account belongs to
+/// isn't certain, so nothing is signed in while its own pool is down. Where the profiles point
+/// now counts, not the record of the remote ones, which can be out of date.
 #[test]
 fn login_never_picks_the_fleets_pool_on_a_machine_with_its_own() {
     let (host, server) = home_with_fleet(DEAD_UPSTREAM);
     let _d = host.serve();
-    let m = fleet_machine(&host, true, &server, free_port());
-    let dir = m.dir.path().join(".claude-own");
-    let cfg = m.config()
-        + &format!(
-            "\n[[profiles]]\nid = \"claude-own\"\nsettings_dir = \"{}\"\n",
-            dir.display()
-        );
-    std::fs::write(m.pt().join("config.toml"), cfg).unwrap();
-    for args in [
-        &["accounts", "login", "work"][..],
-        &["accounts", "relogin", "--dead"],
+    // Another profile is on the pool here; the recorded one is back on it; or that one is, and
+    // only its settings say so.
+    for (id, name, listed) in [
+        ("claude-own", ".claude-own", true),
+        ("default", ".claude", true),
+        ("default", ".claude", false),
     ] {
-        let (ok, out, err) = cli_with_input(&m, args, "");
-        assert!(!ok, "{out}{err}");
-        assert!(err.contains("no pool runs on this machine"), "{err}");
+        let m = fleet_machine(&host, true, &server, free_port());
+        point_profile(&m, name, "http://127.0.0.1:3460");
+        if listed {
+            own_profile(&m, id, name);
+        }
+        for args in [
+            &["accounts", "login", "work"][..],
+            &["accounts", "relogin", "--dead"],
+        ] {
+            let (ok, out, err) = cli_with_input(&m, args, "");
+            assert!(!ok, "{out}{err}");
+            assert!(err.contains("no pool runs on this machine"), "{err}");
+        }
+        host.cli(&["server", "revoke", "desk"]).success();
     }
     let out = stdout_of(&host.cli(&["accounts", "list"]).success());
     assert!(out.contains("no accounts"), "{out}");
