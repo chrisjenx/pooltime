@@ -93,8 +93,8 @@ It has failed, even if it works, when:
   docs don't say that mods draw in background sessions, which all of these are.
 
 **Picked: A and B together, found out by trying.** B gives the role and the tools, A the memory and the page. How much
-of A must be code is what the experiment is for: each part of the server is built only once the assistant has shown
-that it can't do it well by itself.
+of A must be code is what the experiment is for: beyond the memory and the wake-ups,
+each part of the server is built only once the assistant has shown that it can't do it well by itself.
 
 The first design (2026-12-15) rejected a lone long-running "chief of staff" session because a session ends turns,
 compacts, hits API errors and gets stuck on permissions. That still holds, and is why memory, timers and questions
@@ -106,13 +106,30 @@ One week, one assistant, on the project with the most sessions. Throwaway: nothi
 
 **What is built for it**
 
-- the role as a plugin agent file, with its limits (no edits, read-only shell);
-- a small command, `list`, over one file on the assistant's machine: add a request with the owner's words, change its stage,
-  note, close. Nothing in the fleet server changes;
-- stages and check scripts, written by the assistant itself for this project;
-- a page drawn from that file, for the owner to look at.
+- **The role**, as a plugin agent file with its limits. It may write only in its own folder in its worktree: the list, its
+  stages and its check scripts. The hook refuses any other write and any shell command outside a short list.
+- **The list**: a small command over one file there. Add a request with the owner's words, change its stage, note, close.
+- **Stages and checks**, which the assistant writes and tries itself, with what any session there may run.
+- **A watcher** that wakes it: a script reads the fleet's snapshot each minute and says one line when a session of the
+  project asks something, finishes, fails or has been still for 4 hours. The assistant listens with Claude Code's `Monitor`,
+  and looks for itself every 2 hours in case the watcher died. The snapshot needs a view signed in on that machine, which
+  the owner allows once.
+- **A page** drawn from the list, for the owner to look at.
 
-Workers are started and messaged with the fleet tools there are today. The old Assistant is set to `off` for this project.
+Nothing changes in the fleet server or in what is installed on the machines.
+
+**How it runs**
+
+- **Workers** are started with today's `fleet_start` and not tagged automated, so the owner still sees them in their list
+  for this week. That is the safety net: automated ones can't raise a flag and are removed after 30 minutes.
+- **Questions** reach the owner as today, from the worker. The assistant gets them too, and writes its suggestion and what
+  it would have joined or answered into the list. It answers none. So the week shows what the hold would have been worth.
+- **Merging, deploying, releasing** follow the project's own instructions, as they do now. The assistant gives a worker no
+  permission it doesn't have, and takes none away.
+- **The hub session** there now hands over its open requests, stops sorting, and goes back to watching errors. Its
+  transcript is the baseline: requests lost, words written per request, time until handed out.
+- **Clean-up**: the assistant removes the workers it started, by the rules under "Done, and cleaning up", and proposes the
+  others.
 
 **What it must tell us**
 
@@ -125,6 +142,13 @@ Workers are started and messaged with the fleet tools there are today. The old A
 | Is it there when needed? | how long the owner and workers waited for it | questions bypass it sooner |
 | What does it cost? | words the owner read, share of the pool | fewer wake-ups, shorter turns |
 | Does it survive? | replace it mid-week with a fresh one that has only the list | a better hand-over note |
+
+**Go on** when no request was lost, at least 9 in 10 were at the right stage when looked at by hand, the owner read
+at most half of what they read before, and they would rather keep it than go back. **Change and run on** when one of
+these misses for a reason that is clear. **Stop** when it needed the owner to keep the list right.
+
+What the server certainly has to take over is the list, the owner's messages, the waking and the renewal, since all of
+these must outlive a machine. Everything else in phase 1 is open until the week has shown a need for it.
 
 After it, this document is corrected by what came out, and only then is the plan for the product written. The rest of
 this design is the best guess before the experiment.
@@ -165,8 +189,11 @@ What the assistant starts of its own accord (an error it found, a slow build) is
 is folded on the page and never counts as something the owner asked.
 
 **Nothing the owner writes is lost.** The server stores the message before the assistant sees it. That covers the
-line on the assistant's page and the assistant's own chat (a prompt hook in the plugin reports it). What the owner
-types in a worker they opened goes to the assistant the same way.
+line on the assistant's page and the assistant's own chat (a prompt hook in the plugin reports it, in assistants only).
+
+What the owner types in a **worker** is read from its transcript, from outside. Lines that pooltime or another session
+delivered are left out, by the record the server keeps of them. The assistant gets it as a note, not as a message to
+sort: most of it is "yes, go on". It makes a request of what is one.
 
 1. A new message is **unsorted**. The assistant splits it with a tool that takes, for each request, a quote from the
    message. Code checks that each quote is in it.
@@ -197,9 +224,12 @@ approves them.
    proof and an optional link. Limits: 30 seconds, no output but that answer, and it must only read.
 3. **Told by a session**, where nothing can be checked, or only a session has the sign-in.
 
-The page draws the difference: `●` checked by pooltime, `◐` a session said so, `○` not yet, `·` doesn't apply. `unknown`
-shows as not yet, with why on the row's details. A request is **done** only when every stage that applies to it is `●`,
-or the owner says so. A last stage that can only be told by a session needs a session other than the one that built it.
+The page draws the difference: `●` checked by pooltime, `◐` a session said so, `○` not yet, `·` doesn't apply.
+`unknown` shows as not yet, with why in the row's details.
+
+- A stage in the group `yours` is passed by the owner's own answer to its question, and is then `●`.
+- A stage that only a session can tell counts when a session other than the one that built it says so. It stays `◐`.
+- A request is **done** when every stage that applies is passed in one of these ways, or the owner says so.
 
 Two examples:
 
@@ -218,7 +248,11 @@ Two examples:
   stage name, and one whose stage is gone goes to the nearest earlier one.
 - Stages and scripts are kept on the fleet server, per profile and project, not in the repo: repos may be public or shared.
   Scripts run on a machine that serves the profile, in a checkout of the project, with what a session there has.
-  The server runs only the exact text the owner approved (by its hash); a changed script stops until approved.
+  The server runs only the exact text the owner approved (by its hash); a changed script stops until approved. While it is
+  being written, the assistant tries it in its own session, like any command a session runs. That a script only reads is
+  asked of it and shown to the owner, not enforced.
+- A project is one repository, as in the rest of pooltime. The key is an id of its own, not the repository's name, so
+  that several repositories can become one project later. A request may link to any repository.
 
 ### Who has it, and double work
 
@@ -294,7 +328,7 @@ Workers take the place Automated sessions have today, with three rules changed f
 | remote machines only | the same |
 
 `o` on a request opens its worker. While the owner writes there it is **theirs**: it moves out of Automated, the
-assistant sends it nothing and doesn't remove it, and what they write still goes to the assistant as a message to sort. It goes
+assistant sends it nothing and doesn't remove it, and what they write reaches the assistant as a note. It goes
 back when they press `t`, or after 2 hours without a word from them.
 
 ### Screens
@@ -402,7 +436,7 @@ three lines.
 
 ## What goes
 
-About 50,000 lines are today's Assistant, tests included. In the new design:
+About 90,000 lines are today's Assistant, tests included. In the new design:
 
 | Stays, moved under requests | Goes |
 |---|---|
@@ -450,10 +484,14 @@ is picked for scripts, wording, and how today's code is split up to keep the lef
 Calls made here by the designer, open to correction: the 2-minute hold, 10 minutes unsorted, 4 hours quiet, 2 hours to
 give a worker back, 4 stages shown as dots, renewing after one compaction, scripts kept on the server.
 
-## To check before the experiment
+## Checked already
 
-The design rests on these:
+With a throwaway session (Claude Code 2.1.358, a plugin loaded for that session only):
 
-1. A plugin's agent file with `--agent` and `--bg`: do its tool limits hold, also after a wake-up and a renewal?
-2. The shared hook tells an assistant from other sessions, and stops shell writes.
-3. The prompt hook reports what the owner types in an attached background session, and not what other sessions send.
+- **A plugin's agent file works for a background session.** It kept its role and had no edit tools at the start, after a
+  message from another session, and after being stopped and woken again.
+- **The plugin's shared hook knows an assistant** by the `agent_type` it is given, and stopped each write through the shell.
+- **The prompt hook tells other sessions' messages apart**: they come in a tag of their own.
+
+**Not checked:** that the hook also fires for what the owner types in an attached session, whether the role survives a
+compaction, and how long `Monitor` keeps a session awake. The experiment's first day covers these.
