@@ -23,6 +23,13 @@ const load = async ($: EngineInterface) => {
   }
 }
 
+const told = /^(SendMessage|.*__fleet_(start|stop|remove|answer|move))$/ // what it does to other sessions is shown
+
+const hidden = ($: EngineInterface, e: any) => {
+  const { Box } = $.ui.resolve(e)
+  return <Box />
+}
+
 // Only an assistant's own session has ASKS_DIR; everywhere else this does nothing. The layout is made by `asks pane`.
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -46,6 +53,13 @@ export const register: Register = on => {
     void $.ui.open({ id: PANE, title: 'List', focus: true }) // not waited for: a key that takes 50 ms goes on to the footer
     return {}
   })
+
+  // The chat is for the two of them: the list's own upkeep stays out of it. ctrl+o shows all.
+  on('ui.render', { component: 'AssistantMessage' }, ($, e, next) => (mine && /^[\s.…]*$/.test(e.props.text) ? hidden($, e) : next(e)))
+  on('ui.render', { component: 'ToolUse' }, ($, e, next) => (mine && !e.props.isExpanded && !told.test(e.props.tool) ? hidden($, e) : next(e)))
+  on('ui.render', { component: 'ToolResult' }, ($, e, next) => (mine && !e.props.isExpanded && !told.test(e.props.tool) ? hidden($, e) : next(e)))
+  on('ui.render', { component: 'ToolGroup' }, ($, e, next) => (mine && !e.props.isExpanded ? hidden($, e) : next(e)))
+  on('ui.render', { component: 'UserMessage' }, ($, e, next) => (mine && e.props.task ? hidden($, e) : next(e)))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Link } = $.ui.resolve(e)

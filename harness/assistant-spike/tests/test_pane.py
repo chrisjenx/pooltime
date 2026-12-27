@@ -97,9 +97,13 @@ class Pane(unittest.TestCase):
         self.s.hold("Q2", "There")
         seen = text(screen(self.s, 80))
         self.assertIn("1 question waiting", seen)
-        self.assertIn("1 answered, not with the session yet", seen)
-        self.assertRegex(seen, "✓ There +Where does it run")
-        self.assertIn("Q2: 1", presses())  # and changed
+        self.assertIn("1 answered, kept until pooltime can hand it over", seen)
+        self.assertRegex(seen, "✓ Where does it run\\? +There")
+        self.assertNotIn("Q2: 1", presses())  # closed once answered, also when it was open before
+        again = screen(self.s, 80, ["held:Q2"])
+        self.assertIn("You: There", text(again))
+        self.assertIn("Q2: 1", [x["press"].get("answer") for x in again if x.get("press")])
+        self.assertNotIn("\n\n\n", text(again))
 
     def test_down_is_said(self):
         self.s.write("beat.json", {"at": now() - 400})

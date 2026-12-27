@@ -116,10 +116,9 @@ class Pane:
             if n > most:
                 out.append(line(p(f"  ▸ {n - most} more", dim=True), open="asked"))
         if self.held:
-            out += [line(), line(p(cut(f"{len(self.held)} answered, not with the session yet", self.columns), dim=True))]
+            out += [line(), line(p(cut(f"{len(self.held)} answered, kept until pooltime can hand {'them' if len(self.held) > 1 else 'it'} over", self.columns), GREEN))]
             for q in self.held:
-                out += self.question(q, q["id"] in self.opened) if q["id"] in self.opened else [
-                    line(p("  ✓ ", GREEN), p(cut(q["held"], self.columns // 2)), p("  " + cut(q["text"], self.columns - 7 - width(cut(q["held"], self.columns // 2))), dim=True), open=q["id"])]
+                out += self.answer_held(q)
         if still and self.grouped:
             out += [line(), line(p("What you asked for", bold=True))]
             out += self.groups(still, len(out) + (min(5, len(done)) + 2 if done else 0) + 2)
@@ -214,10 +213,12 @@ class Pane:
         ask, rest = (text[:text.index("?") + 1], text[text.index("?") + 1:].strip()) if "?" in text else (text, "")
         there = f"in {cut(who, 20)} " if who and self.wide and not whole else ""
         rows = wrap(ask, c - 9 - width(there), 6 if whole else 1 if self.wide else 2)
-        out = [line(*between([p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **({} if first else {"open": q["id"]}))]  # the first is always open
+        out = [line(*between([p("  ✓ ", GREEN) if q.get("held") else p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **({} if first else {"open": f"held:{q['id']}" if q.get("held") else q["id"]}))]  # the first is always open
         out += [line(p("    " + r, bold=whole)) for r in rows[1:]]
         if not whole:
             return out
+        if q.get("held"):  # what they said, before what it was about
+            out += [line(p("    " + r, GREEN)) for r in wrap(f"You: {self.plain(q['held'])}", c - 5, 8)]
         out += [line(p("    " + r, dim=True)) for r in wrap(rest, c - 5, 4)]
         if q.get("page"):
             n = q["page"]["pictures"]
@@ -226,7 +227,7 @@ class Pane:
             pick = q.get("pick") == n
             keyed = first and n < 10  # its key is drawn before it; a bare number typed answers the first one too
             number = "" if keyed else f"    {n}: "
-            option = re.sub(r"\s*\(recommended\)", "", option, flags=re.I)
+            option = self.plain(option)
             pieces = [p(number), p(cut(option, c - (width(number) or 7) - 13), GREEN if pick else None, bold=pick), p("  ✦ my pick" if pick else "", GREEN)]
             out.append(line(*pieces, answer=f"{q['id']}: {n}", **({"key": str(n)} if keyed else {})))
         n = len(q["options"]) + 1  # the last choice, as in Claude Code's own questions
@@ -237,8 +238,22 @@ class Pane:
         if who:
             out.append(self.door(who, "    ", "asked by "))
             if not self.store.answerable(q):
-                out += [line(p("    " + r, dim=True)) for r in wrap("Your pick is kept here until pooltime can hand it over. Quicker: answer it there.", c - 5, 3)]
+                out += [line(p("    " + r, dim=True)) for r in wrap("Kept here until pooltime can hand it over; pick again to change it." if q.get("held") else
+                                                                    "Your pick is kept here until pooltime can hand it over. Quicker: answer it there.", c - 5, 3)]
         return out + [line()]
+
+    @staticmethod
+    def plain(option):
+        return re.sub(r"\s*\(recommended\)", "", option, flags=re.I)
+
+    def answer_held(self, q):
+        """The answer given here, closed again once it is given: the question is off their hands."""
+        if f"held:{q['id']}" in self.opened:
+            return self.question(q, True)
+        ask = " ".join(q["text"].split()).partition("?")
+        half = (self.columns - 7) // 2
+        said = cut(self.plain(q["held"]), max(half, self.columns - 7 - width(ask[0] + ask[1])))
+        return [line(p("  ✓ ", GREEN), p(cut(ask[0] + ask[1], self.columns - 7 - width(said)), dim=True), p("  " + said), open=f"held:{q['id']}")]
 
     def door(self, name, lead="", before=""):
         """A session's name that opens it (`pooltime view` follows the link)."""
@@ -268,7 +283,7 @@ class Pane:
     def state(self, r, parts):
         """What stands beside the title: (mark, words, colour)."""
         if r["done_at"]:
-            return "", r["state"] or "done", GREEN
+            return "✓", " ".join((r.get("note") or "done").split()), None  # the last state may still say what it waited for
         if r["id"] in self.quiet:
             return "", f"quiet {self.quiet[r['id']] // 3600}h · {r['state'] or (r['who'] or ['nobody has it'])[0]}", AMBER
         if self.waits(r):
@@ -304,7 +319,7 @@ class Pane:
             words = cut(words, room)[:-1].rsplit(" ", 1)[0].rstrip(" ,;:·") + "…" if " " in cut(words, room) else ""
         when = r["done_at"] or r["asked_at"]
         left = [p(lead, dim=True), p(pad(r["title"], title), AMBER if color == AMBER and (r["id"] in self.quiet or not self.wide) else None), p(" "),
-                p(mark + " " if mark else "", GREEN if mark == "●" else None), p(words, color, dim=not color)]
+                p(mark + " " if mark else "", GREEN if mark in ("●", "✓") else None), p(words, color, dim=not color)]
         out = [line(*between(left, [*dots, p(age(when).rjust(4), dim=True)], self.columns), open=r["id"])]
         if whole:
             out += self.details(r, parts, deep)
@@ -395,6 +410,7 @@ class Pane:
 
 def screen(store, columns, opened=(), rows=0):
     try:
-        return Pane(store, columns, opened, rows).draw()
+        out = Pane(store, columns, opened, rows).draw()
+        return [x for n, x in enumerate(out) if x["p"] or not n or out[n - 1]["p"]]  # never two empty lines
     except Exception as why:  # noqa: BLE001 - the pane says so rather than show an old list as new
         return [line(p("The list can't be read: ", RED), p(f"{type(why).__name__}: {why}"[:200]))]
