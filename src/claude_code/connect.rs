@@ -181,8 +181,8 @@ pub(crate) fn current_context(p: &Profile) -> Option<u32> {
         .flatten()
 }
 
-/// Apply the env block and refresh the Fable rows of one profile. Blocking file
-/// work.
+/// Apply the env block and refresh the Fable rows of one profile; it is no longer a remote
+/// pool's, so its record as one goes ([`super::remote::forget_if_moved`]). Blocking file work.
 ///
 /// With a catalog, max-context is derived from it. Without one (`None`:
 /// unreachable) the context currently in the profile is re-applied as it is
@@ -216,6 +216,7 @@ fn sync_profile(
         max_context,
     };
     let env = apply(p, &block, paths)?;
+    super::remote::forget_if_moved(paths, p);
     let fable = catalog.and_then(newest_fable);
     let mcp = mcp.filter(|_| super::mcp::is_registered(paths, p));
     if fable.is_none() && mcp.is_none() {
@@ -417,8 +418,9 @@ pub async fn connect_with(
 
 /// Release `profiles` (the status line wrapper replaced by the user's original,
 /// then [`clear`]: prior `env` values restored, snapshot deleted) and forget
-/// them in the config. Works without a running pool, so the CLI and
-/// `service uninstall` can call it; the proxy key stays in the config.
+/// them in the config, and their remote records where they no longer hold. Works without a
+/// running pool, so the CLI and `service uninstall` can call it; the proxy key stays in the
+/// config.
 ///
 /// A profile whose settings file kept changing under us (`GaveUp`) stays
 /// connected and recorded so a retry still finds it. If a profile fails, the
@@ -459,6 +461,12 @@ pub fn disconnect(
         }
     }
     deregister(paths, &released)?;
+    for p in profiles
+        .iter()
+        .filter(|p| released.contains(&p.id.as_str()))
+    {
+        super::remote::forget_if_moved(paths, p);
+    }
     match failure {
         Some(e) => Err(e),
         None => Ok(out),

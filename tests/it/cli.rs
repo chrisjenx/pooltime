@@ -1471,3 +1471,44 @@ fn a_refused_login_points_at_the_view_and_never_at_loopback() {
     let out = stdout_of(&host.cli(&["accounts", "list"]).success());
     assert!(out.contains("no accounts"), "{out}");
 }
+
+/// The ids in `h`'s record of profiles pointed at a remote pool.
+fn recorded_ids(h: &Home) -> Vec<String> {
+    let Ok(text) = std::fs::read(h.pt().join("run/remote-profiles.json")) else {
+        return Vec::new();
+    };
+    let v: Value = serde_json::from_slice(&text).unwrap();
+    let ids = v["profiles"].as_array().unwrap().iter();
+    ids.map(|p| p["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// Issue 441: one profile that can't be moved doesn't keep the record of the ones that were.
+#[test]
+fn a_moved_profile_loses_its_remote_record_when_another_one_fails() {
+    let h = Home::new();
+    let _d = h.serve();
+    let ids = ["claude-a", "claude-b"];
+    let mut list = Vec::new();
+    for id in ids {
+        let name = format!(".{id}");
+        point_profile(&h, &name, RELAY);
+        list.push(json!({"id": id, "settings_dir": h.dir.path().join(&name), "base_url": RELAY}));
+    }
+    let records = json!({ "profiles": list }).to_string();
+    std::fs::write(h.pt().join("run/remote-profiles.json"), records).unwrap();
+    let broken = h.dir.path().join(".claude-b/settings.json");
+    std::fs::write(&broken, "{broken").unwrap();
+    h.cli(&["connect", "--local", "claude-a", "claude-b"])
+        .failure()
+        .stderr(predicate::str::contains("claude-b"));
+    let a = settings_of(&h.dir.path().join(".claude-a"));
+    let here = format!("http://127.0.0.1:{}", h.port);
+    assert_eq!(a["env"]["ANTHROPIC_BASE_URL"], here);
+    assert_eq!(recorded_ids(&h), ["claude-b"], "b never moved");
+
+    // Tried again once it can be read.
+    point_profile(&h, ".claude-b", RELAY);
+    h.cli(&["connect", "--local", "claude-a", "claude-b"])
+        .success();
+    assert!(recorded_ids(&h).is_empty());
+}

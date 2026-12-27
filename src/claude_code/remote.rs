@@ -126,6 +126,21 @@ pub fn forget(paths: &Paths, id: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// Forget `p`'s remote record unless its settings still point at that pool: whatever moved it
+/// (a connect, a sync pass, a disconnect) calls this for each profile it wrote. Best effort: a
+/// record that can't be written now is only logged, the profile itself is where it should be.
+pub(crate) fn forget_if_moved(paths: &Paths, p: &Profile) {
+    let Some(r) = record_for(paths, &p.id) else {
+        return;
+    };
+    if pool_url(&p.settings_dir).is_some_and(|u| u == r.base_url) {
+        return;
+    }
+    if let Err(e) = forget(paths, &p.id) {
+        tracing::warn!(profile = %p.id, error = %format!("{e:#}"), "stale remote pool record kept");
+    }
+}
+
 /// `scheme://host[:port]` of a pool URL. Only `http`/`https`, a host, and no user info, path,
 /// query or fragment are accepted (the pool's endpoints are fixed paths under its root).
 pub fn normalize_url(s: &str) -> anyhow::Result<String> {

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use pooltime::claude_code::remote::{self, RemoteProfile};
 use pooltime::claude_code::statusline::{
     cache_path, is_wrapper, spawn_status_cache, wrapper_command,
 };
@@ -861,4 +862,56 @@ async fn a_sync_in_flight_does_not_undo_a_switch_to_a_remote_pool() {
     assert!(synced.is_empty(), "{synced:?}");
     assert_eq!(env_of(&p)["ANTHROPIC_BASE_URL"], "http://pool-host:3460");
     assert_eq!(env_of(&p)["ANTHROPIC_AUTH_TOKEN"], "REMOTE-KEY");
+}
+
+/// Record `ps` as pointed at a pool on another machine.
+fn record_remote(paths: &Paths, ps: &[&Profile]) {
+    for p in ps {
+        let r = RemoteProfile {
+            id: p.id.clone(),
+            settings_dir: p.settings_dir.clone(),
+            base_url: "http://127.0.0.1:3466".into(),
+        };
+        remote::record(paths, r).unwrap();
+    }
+}
+
+fn recorded(paths: &Paths) -> Vec<String> {
+    remote::records(paths).into_iter().map(|r| r.id).collect()
+}
+
+/// A profile still listed as this pool's (`agent join` leaves the entry) that a sync pass points
+/// here again is no longer a remote pool's.
+#[tokio::test]
+async fn a_profile_the_sync_pulls_back_loses_its_remote_record() {
+    let fx = Fix::new().await;
+    let p = fx.profile(".claude-a");
+    connect(fx.app(), std::slice::from_ref(&p)).await.unwrap();
+    let here = env_of(&p)["ANTHROPIC_BASE_URL"].clone();
+    let mut settings = json_of(&p.settings_json);
+    settings["env"]["ANTHROPIC_BASE_URL"] = json!("http://127.0.0.1:3466");
+    fs::write(&p.settings_json, settings.to_string()).unwrap();
+    record_remote(&fx.paths(), &[&p]);
+
+    sync_once(fx.app()).await.unwrap();
+    assert_eq!(env_of(&p)["ANTHROPIC_BASE_URL"], here);
+    assert!(recorded(&fx.paths()).is_empty());
+}
+
+/// A disconnect drops the record of each profile it took off the pool, also when another one
+/// fails; one whose settings still name that remote pool keeps it.
+#[tokio::test]
+async fn a_disconnect_drops_the_records_of_the_profiles_it_released() {
+    let fx = Fix::new().await;
+    let (a, b) = (fx.profile(".claude-a"), fx.profile(".claude-b"));
+    let c = fx.profile(".claude-c");
+    connect(fx.app(), &[a.clone(), b.clone()]).await.unwrap();
+    let on_relay = json!({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:3466"}});
+    fs::write(&c.settings_json, on_relay.to_string()).unwrap();
+    fs::write(&b.settings_json, "{broken").unwrap();
+    let paths = fx.paths();
+    record_remote(&paths, &[&a, &b, &c]);
+
+    disconnect(&paths, &[a.clone(), b.clone(), c.clone()]).unwrap_err();
+    assert_eq!(recorded(&paths), [b.id.clone(), c.id.clone()]);
 }
