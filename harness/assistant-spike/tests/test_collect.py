@@ -150,16 +150,36 @@ class Collect(unittest.TestCase):
         self.assertEqual([(x["text"], x["options"], x["who"], x["open"]) for x in q], [("Which line?", ["A", "B"], "cart", True)])
         self.took(session(), m2=None)
         self.assertFalse(self.s.read("questions.json", [])[0]["open"])
-        self.took(session(needs="again?"))
+        self.took(session(needs="answer another project's questions"))  # a summary is no question: the assistant judges it
+        self.assertFalse(any(q["open"] for q in self.s.read("questions.json", [])))
+        self.assertIn("may wait for the owner, by an automatic summary: answer another", self.events()[-1])
         for _ in range(3):
             self.took(session("other"))
         self.assertFalse(any(q["open"] for q in self.s.read("questions.json", [])))
 
     def test_question_stays_while_its_machine_is_away(self):
-        self.took(m2={"sessions": [session("far", needs="OK to merge?")]})
+        dialog = [{"key": "t1", "questions": [{"question": "OK to merge?"}]}]
+        self.took(m2={"sessions": [session("far", needs="input", dialogs=dialog)]})
         self.took(m2=None)
         self.assertTrue(self.s.read("questions.json", [])[0]["open"])
 
+    def test_one_left_alone_asks_nothing_here(self):
+        self.s.change("proposed", lambda d: d.update(setup={"stages": [], "sessions": {"leave": ["cart"]}}) or [])
+        self.took(session())
+        dialog = [{"key": "t1", "questions": [{"question": "OK to merge?"}]}]
+        self.took(session(needs="input", tempo="idle", dialogs=dialog, owner=[{"key": "u", "at": None, "text": "make it blue", "first": False}]))
+        self.assertEqual(self.s.read("questions.json", []), [])
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.s.messages()[0]["text"], "make it blue")
+
+    def test_a_judged_question_ends_with_its_session(self):
+        self.took(session(needs="Which  way?"))
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), "question", "Way A?", "--from", "cart", "--nothing-to-see", "t"], env=env, check=True)
+        self.took(session(needs="Which  way?"))
+        self.assertEqual([(q["who"], q["open"]) for q in self.s.read("questions.json", [])], [("cart", True)])
+        self.took(session())
+        self.assertFalse(self.s.read("questions.json", [])[0]["open"])
     def test_still(self):
         old = int(time.time()) - 5 * 3600
         self.took(session(tempo="idle", written=old))
@@ -224,6 +244,7 @@ class Collect(unittest.TestCase):
                 says(f"[Old]({repo}/pics dir/old.png)", "2026-01-02T10:01:00Z"),
                 {"type": "user", "uuid": "b", "origin": human, "timestamp": "2026-01-02T10:02:00Z", "message": {"content": "the second is better"}},
                 says(f"Two <ways>: [**Way A**]({repo}/pics dir/a.png) and [Way B]({repo}/pics dir/b.png)", "2026-01-02T10:03:00Z")]
+        rows[-1]["message"]["content"].append({"type": "tool_use", "id": "t1", "name": "AskUserQuestion", "input": {"questions": [{"question": "Which way?"}]}})
         with open(f"{home}/projects/p/s1.jsonl", "w") as f:
             f.write("".join(json.dumps(r) + "\n" for r in rows))
         with open(f"{home}/jobs/j1/state.json", "w") as f:

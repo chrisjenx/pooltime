@@ -52,6 +52,8 @@ class Collector:
         state.setdefault("missed", {})
         state["said"] = {t: at for t, at in state["said"].items() if now() - at < 7 * 86400}
         me, started = self.s.get("assistant"), store.read("started.json", [])
+        page = store.list().get("setup") or {}
+        alone = set((page.get("sessions") or {}).get("leave", []))
         here = []
         for machine, answer in answers.items():
             if answer is None:
@@ -83,8 +85,9 @@ class Collector:
                 self.words(state, s, before, started)
                 if before is None and not first:
                     self.event(state, f"new session: {s['name']}: {one_line(s['detail'] or s['said'])}", key=f"new:{sid}")
-                open_keys |= self.asks(state, s)
-                self.moved(state, s, before, active, last, first)
+                if s["name"] not in alone:  # what the owner types there is still listed
+                    open_keys |= self.asks(state, s)
+                    self.moved(state, s, before, active, last, first)
             state["seen"][sid] = {"look": s["look"] or (before or {}).get("look"), "machine": s["machine"], "name": s["name"], "state": s["state"], "active": active,
                                   "last": last, "gone": False, "missing": 0, "mine": mine, "still": (before or {}).get("still")}
         for sid, seen in state["seen"].items():
@@ -141,9 +144,9 @@ class Collector:
         if needs and not s["dialogs"]:
             key = f"{s['id']}:needs:{one_line(needs, 300)}"
             keys.add(key)
-            qid, new = self.store.ask(one_line(needs, 300), who=s["name"], key=key, detail=s["said"][-600:], more=self.seen(s))
-            if new:
-                self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(needs)}", urgent=True, key=f"asks:{key}:{now()}")
+            # Claude Code's own summary of its last message, not a question anybody asked: the assistant judges it, the owner never sees it raw.
+            self.event(state, f"{s['name']} may wait for the owner, by an automatic summary: {one_line(needs)}. `sessions peek` it. A real decision of theirs in "
+                              f"this project: `asks question … --from \"{s['name']}\"`. Else leave it, or tell the session what they decided before.", urgent=True, key=f"waits:{key}")
         return keys
 
     def settle(self, open_keys, reached):

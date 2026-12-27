@@ -16,7 +16,7 @@ asks try CHECK URL ..   runs a check before it is approved; changes nothing
 asks pass R STAGE --by owner --said WORDS     they said yes already: their exact words
 asks question TEXT --show FILE or --links URL,.. [--options "A|B|C"] [--pick 1] [--why TEXT] [--for R]
                         FILE: [{"session","path","caption","said"?}], from `sessions pictures NAME`: what they need to see to answer.
-                        Nothing to see at all: --nothing-to-see WHY
+                        Nothing to see at all: --nothing-to-see WHY. A session waits for the answer: --from NAME
 asks show-with Q FILE [--links URL,..]        gives a question its pictures afterwards
 asks pick Q N --why TEXT     your pick for a worker's question
 asks settle Q --why TEXT     a question that is no longer one
@@ -159,8 +159,15 @@ def main():
                           "Put those in drafts/ and give --show FILE. If there is a look to judge and no picture, have the session make one first. "
                           "Only for a question with nothing to see: --nothing-to-see WHY.")
         pick = int(named["pick"]) if named.get("pick") else None
+        who, key = "assistant", None
+        if named.get("from"):
+            s = next((s for s in store.read("sessions.json", {"sessions": []})["sessions"] if s["name"] == named["from"]), None)
+            if not s:
+                raise Refused(f"There is no session {named['from']!r}.")
+            who, needs = s["name"], s["needs"] or s["detail"] or ""
+            key = f"{s['id']}:needs:{' '.join(needs.split())[:299] + '…' if len(' '.join(needs.split())) > 300 else ' '.join(needs.split())}"
         qid, new = store.ask(plain[0], [o.strip() for o in named.get("options", "").split("|") if o.strip()], pick,
-                             named.get("why", ""), named.get("for", "").upper() or None)
+                             named.get("why", ""), named.get("for", "").upper() or None, who=who, key=key)
         print(qid, "" if new else "is asked already")
         if new and (items or named.get("links")):
             from look import attach
