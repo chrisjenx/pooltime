@@ -186,6 +186,7 @@ class Hooks(unittest.TestCase):
         self.assertIn('[{"question": "Which colour?", "picked": ["A"]}, {"question": "Which size?", "words": "as big as it gets"}]', told)
         whole = {**part, "answers": [*part["answers"], {"question": "Which size?", "words": "as big as it gets"}]}
         self.assertIsNone(guard.verdict("mcp__x__fleet_answer", whole, self.s, self.s.dir))
+        self.assertTrue(guard.verdict("mcp__x__fleet_answer", {**whole, "skipped": ["Which size?"]}, self.s, self.s.dir))
         self.assertTrue(guard.verdict("mcp__x__fleet_answer", {**whole, "dialog": "toolu_2"}, self.s, self.s.dir))
         self.assertEqual(self.s.held() + self.s.asked(), [])
 

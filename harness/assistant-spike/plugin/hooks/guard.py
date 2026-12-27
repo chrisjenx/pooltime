@@ -179,6 +179,8 @@ def answering(given, store):
     which = str(given.get("session", ""))
     ids = {s["id"] for s in known(store) if which in (s["id"], s["name"], s.get("job"))}
     answers, dialog = given.get("answers"), given.get("dialog")
+    if given.get("skipped") or set(given) - {"session", "dialog", "from", "answers"}:
+        return "Only the session, its dialog, from and the answers: exactly what you were given to send."
     if not ids or not isinstance(answers, list) or not answers:
         return "Name the session by its id, with its answers."
     for a in answers:
