@@ -1,6 +1,6 @@
 # Assistant sessions: one session per project that you talk to, and that runs the others
 
-Status: draft for the owner's approval, 2026-12-27. The experiment comes first. Replaces the supervisor of
+Status: approved by the owner on 2026-12-27, the experiment first. Replaces the supervisor of
 `2026-12-15-assistant-design.md` and the screens of `2026-12-21-assistant-by-project-design.md`, step by step
 (see "What goes").
 
@@ -89,8 +89,8 @@ It has failed, even if it works, when:
   most to build.
 - **B. Equip the existing kind of hub session with a plugin.** Quick to try, and the agent stays in charge. Alone it is
   still a chat to read, and its memory is still its conversation.
-- **C. A chat with a live list beside it, as a Claude Code mod.** Feels native, but the chat takes over again, and the
-  docs don't say that mods draw in background sessions, which all of these are.
+- **C. A chat with a live list beside it, as a Claude Code mod.** Feels native, but the chat may take over again. (Tried
+  since: a mod's pane does draw in an attached background session, see "Checked already". The experiment uses it.)
 
 **Picked: A and B together, found out by trying.** B gives the role and the tools, A the memory and the page. How much
 of A must be code is what the experiment is for: beyond the memory and the wake-ups,
@@ -102,7 +102,8 @@ are kept outside it here.
 
 ## The experiment
 
-One week, one assistant, on the project with the most sessions. Throwaway: nothing of it ships as it is.
+One week, two assistants: one on the project with the most sessions, one on a loose project with few. Throwaway: nothing
+of it ships as it is. The steps are in `docs/superpowers/plans/2026-12-27-assistant-sessions-experiment.md`.
 
 **What is built for it**
 
@@ -110,11 +111,11 @@ One week, one assistant, on the project with the most sessions. Throwaway: nothi
   stages and its check scripts. The hook refuses any other write and any shell command outside a short list.
 - **The list**: a small command over one file there. Add a request with the owner's words, change its stage, note, close.
 - **Stages and checks**, which the assistant writes and tries itself, with what any session there may run.
-- **A watcher** that wakes it: a script reads the fleet's snapshot each minute and says one line when a session of the
-  project asks something, finishes, fails or has been still for 4 hours. The assistant listens with Claude Code's `Monitor`,
-  and looks for itself every 2 hours in case the watcher died. The snapshot needs a view signed in on that machine, which
-  the owner allows once.
-- **A page** drawn from the list, for the owner to look at.
+- **A watcher** that wakes it: a script reads the states of the project's sessions on every machine and says one line when one
+  asks something, finishes, fails, has been still for 4 hours, or the owner wrote in it. It runs in the background until it has
+  something to say, and its end wakes the assistant. A hook doesn't let a turn end without it running.
+- **The page as a pane** beside the assistant's chat, drawn from the list by a mod in the same plugin. The owner opens the
+  assistant from the session list and sees both.
 
 Nothing changes in the fleet server or in what is installed on the machines.
 
@@ -492,6 +493,9 @@ With a throwaway session (Claude Code 2.1.358, a plugin loaded for that session 
   message from another session, and after being stopped and woken again.
 - **The plugin's shared hook knows an assistant** by the `agent_type` it is given, and stopped each write through the shell.
 - **The prompt hook tells other sessions' messages apart**: they come in a tag of their own.
+- **A mod's pane shows beside the chat** of a background session opened with `claude attach`, at 175 and at 120 columns, and
+  follows a file that changes within seconds. It opens by itself only from 144 columns; below that it must be asked for
+  once.
 
 **Not checked:** that the hook also fires for what the owner types in an attached session, whether the role survives a
-compaction, and how long `Monitor` keeps a session awake. The experiment's first day covers these.
+compaction, and how long a session stays awake with only the watcher running. The experiment's first day covers these.
