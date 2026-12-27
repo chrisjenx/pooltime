@@ -1,5 +1,5 @@
 """Keeps what the owner types before the assistant reads it."""
-import os, re, subprocess, sys
+import os, re, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 TAGGED = re.compile(r"^\s*(<(assistant-start|cross-session-message|agent-message|task-notification|system-reminder|local-command|command-)|\[SYSTEM NOTIFICATION|"
@@ -30,6 +30,25 @@ def approve(store):
     return "The owner approved the set-up page. Take on its sessions and requests now." + (f" With it they took your picks: {'; '.join(picks)}." if picks else "")
 
 
+def about_rules(word, store):
+    """`undo D2` and `end L1`: the owner takes back what was decided for them, or the rule."""
+    found = re.fullmatch(r"(undo|end) ([dl]\d+)\b[:,]?\s*(.*)", word, re.S)
+    if not found:
+        return None
+    name, key = ("decided.json", "undone") if found[2][0] == "d" else ("rules.json", "ended")
+    with store.lock():
+        had = store.read(name, [])
+        one = next((x for x in had if x["id"].lower() == found[2]), None)
+        if not one:
+            return None
+        one[key] = {"at": int(time.time()), "said": found[3]}
+        store.write(name, had)
+    if key == "ended":
+        return f"The owner ended the rule {one['id']}: {one['text']}. Ask again from now on. Undo nothing they didn't name."
+    return (f"The owner takes back {one['id']} ({one['text']} → {one['answer']}, by {one['rule']}).{' They say: ' + found[3] if found[3] else ''} Have it undone now, "
+            f"and if the rule was wrong for this, propose better words for it.")
+
+
 def hear(text, store, images=()):
     """What the assistant is told about it, or None when it isn't the owner's."""
     if TAGGED.match(text) or not text.strip() or COMMAND.match(text):
@@ -43,6 +62,10 @@ def hear(text, store, images=()):
         short = subprocess.run([sys.executable, "-I", asks, "show", "--short"], capture_output=True, text=True,
                                env={**os.environ, "ASKS_DIR": store.dir}).stdout
         return f"The owner wants the open list. Answer with exactly this and nothing else:\n{short}"
+    ruled = about_rules(word, store)
+    if ruled:
+        store.hear(text, note=True)
+        return ruled
     number = re.fullmatch(r"(?:(q\d+): )?([1-9])", word)
     if number:
         which, word = number.groups()

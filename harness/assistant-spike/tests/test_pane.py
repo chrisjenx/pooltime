@@ -56,7 +56,7 @@ class Pane(unittest.TestCase):
         self.fill(LOOSE)
         seen = text(screen(self.s, 78))
         self.assertLess(seen.index("Search finds"), seen.index("Refund flow"))
-        for words in ("2 for you", "4 open", "quiet 6h", "for you", "nobody has it yet", "sorting", " Short ✦"):
+        for words in ("2 to answer", "2 questions waiting for your answer", "4 open", "quiet 6h", "for you", "nobody has it yet", "sorting", "Short  ✦ my pick"):
             self.assertIn(words, seen)
         self.assertNotIn("Refund email", seen)
         self.assertIn("Refund email", text(screen(self.s, 78, ["R2"])))
@@ -65,6 +65,7 @@ class Pane(unittest.TestCase):
         self.fill(COMPLEX)
         for q in self.s.read("questions.json", []):
             self.s.answered(q["id"], "ok")
+        self.assertIn("my pick was yours 0 of 1", text(screen(self.s, 78)))
         self.s.ask("Merge it?", ["Yes", "No"], about="R4, R2")
         self.s.ask("And this?", ["Yes", "No"])
         for r in ("R4", "R2", "R5"):
@@ -72,10 +73,18 @@ class Pane(unittest.TestCase):
                 self.s.passed(r, stage, "check", "x")
         wide, thin = text(screen(self.s, 78, ["Q4"])), text(screen(self.s, 40))
         self.assertIn("Q4: 1 Yes", wide)
-        self.assertIn(" Yes", thin)
+        self.assertIn("Yes", thin)
         self.assertIn("waits for you", wide)
         self.assertNotIn("waits for you", thin)
         self.assertIn("QA  2", wide)
+
+    def test_a_session_opens_from_its_name(self):
+        self.fill(LOOSE)
+        self.s.write("sessions.json", {"sessions": [{"id": "s-1", "name": "cart-copy", "active": True, "last": now()}]})
+        links = lambda: [l["press"]["link"] for l in screen(self.s, 78, ["Q2", "sessions"]) if (l.get("press") or {}).get("link")]  # noqa: E731,E741
+        self.assertEqual(links(), [])
+        self.s.write("settings.json", {"title": "shop", "doors": True})
+        self.assertEqual(links(), ["pooltime://session/s-1"] * 2)
 
     def test_down_is_said(self):
         self.s.write("beat.json", {"at": now() - 400})

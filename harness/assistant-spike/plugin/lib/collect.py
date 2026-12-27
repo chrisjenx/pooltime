@@ -103,10 +103,15 @@ class Collector:
                 old = next((o for o in store.read("sessions.json", {"sessions": []})["sessions"] if o["id"] == sid), None)
                 shown += [old] if old else []
         state["met"] = sorted({*met, *(m for m, a in answers.items() if a is not None)})
-        self.settle(open_keys, set(latest) | {sid for sid, seen in state["seen"].items() if seen["gone"]})
+        self.settle(state, latest, open_keys, set(latest) | {sid for sid, seen in state["seen"].items() if seen["gone"]})
         for r, quiet in store.quiet():
             self.event(state, f"quiet: {r['id']} {r['title']}: no sign of life for {quiet // 3600}h, with {', '.join(r['who']) or 'nobody'}",
                        key=f"quiet:{r['id']}:{now() - quiet}")
+        ruled = {r.get("kind") for r in store.rules()} | {q.get("kind") for q in store.read("questions.json", []) if q.get("rule")}
+        for kind, (_, _, row) in store.learned().items():
+            if row >= 3 and kind not in ruled:
+                self.event(state, f"your pick was the owner's answer {row} times in a row for {kind!r}. If one sentence says what they always choose, `asks rule` it; "
+                                  "not for merges to a product, releases, money or what can't be undone, unless they brought it up.", key=f"rule:{kind}")
         state["looks"] += 1
         store.write("sessions.json", {"at": now(), "sessions": sorted(shown, key=lambda s: s["name"])})
         store.write("collect.json", state)
@@ -149,13 +154,19 @@ class Collector:
                               f"this project: `asks question … --from \"{s['name']}\"`. Else leave it, or tell the session what they decided before.", urgent=True, key=f"waits:{key}")
         return keys
 
-    def settle(self, open_keys, reached):
-        """A worker's question that it no longer has is over. One whose machine didn't answer stays."""
+    def settle(self, state, latest, open_keys, reached):
+        """A worker's question that it no longer has is over, with the owner's answer where there is one. One whose machine didn't answer stays."""
+        told = {(s["id"], a["key"], a["question"]): a["answer"] for s in latest.values() for a in s.get("answered") or []}
         with self.store.lock():
             asked, changed = self.store.read("questions.json", []), False
             for q in asked:
                 if q["open"] and q.get("key") and q["key"] not in open_keys and q["key"].split(":")[0] in reached:
                     q.update(open=False, settled="no longer asked there", answered_at=now())
+                    sid, dialog = q["key"].split(":")[:2]
+                    answer = told.get((sid, dialog, q["text"]))
+                    if answer:
+                        q["answer"] = answer
+                        self.event(state, f"the owner answered {q['who']} ({q['id']}): {one_line(q['text'], 90)} → {one_line(answer, 200)}", key=f"answered:{q['key']}")
                     changed = True
             if changed:
                 self.store.write("questions.json", asked)

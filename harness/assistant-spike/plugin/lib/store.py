@@ -30,6 +30,12 @@ def squash(text):
     return re.sub(r"\s+", " ", text).strip().casefold()
 
 
+def same_answer(option, answer):
+    """The option is what they answered: alone, or as one part of a dialog with several questions."""
+    option, answer = (squash(re.sub(r"\(recommended\)", "", x, flags=re.I)).strip(" .") for x in (option, answer))
+    return bool(option) and (option == answer or len(option) > 12 and option in answer)
+
+
 class Store:
     def __init__(self, folder):
         self.dir = os.path.abspath(os.path.expanduser(folder))
@@ -393,6 +399,40 @@ class Store:
             self.write("questions.json", asked)
             return qid, True
 
+    # what is learned from the owner's answers
+
+    def rules(self):
+        return [r for r in self.read("rules.json", []) if not r.get("ended")]
+
+    def learned(self):
+        """How often the pick was the owner's answer, by kind: {kind: [right, all, since the last wrong one]}."""
+        out = {}
+        for q in sorted(self.read("questions.json", []), key=lambda q: q.get("answered_at") or 0):
+            if q.get("answer") and q.get("pick") and q["options"] and not q.get("rule"):
+                right = same_answer(q["options"][q["pick"] - 1], q["answer"])
+                had = out.setdefault(q.get("kind") or "other", [0, 0, 0])
+                had[0] += right
+                had[1] += 1
+                had[2] = had[2] + 1 if right else 0
+        return out
+
+    def rule_answered(self, q, answer):
+        """The owner's yes to a rule makes it one. Nothing else does."""
+        if q.get("rule") and squash(answer) == squash(q["options"][0]):
+            rules = self.read("rules.json", [])
+            rules.append({"id": f"L{len(rules) + 1}", "text": q["rule"], "kind": q.get("kind"), "at": now(), "from": q["id"]})
+            self.write("rules.json", rules)
+
+    def decide(self, text, answer, rule, why):
+        """A question the assistant answered itself, under a rule the owner said yes to."""
+        with self.lock():
+            if not any(r["id"] == rule.upper() for r in self.rules()):
+                raise Refused(f"There is no rule {rule}. `asks learned` has them. Without one the owner decides: `asks question`.")
+            made = self.read("decided.json", [])
+            made.append({"id": f"D{len(made) + 1}", "text": text, "answer": answer, "rule": rule.upper(), "why": why, "at": now()})
+            self.write("decided.json", made)
+            return made[-1]["id"]
+
     def answered(self, qid, answer):
         with self.lock():
             asked = self.read("questions.json", [])
@@ -400,6 +440,7 @@ class Store:
                 if q["id"] == qid.upper() and q["open"]:
                     q.update(open=False, answer=answer, answered_at=now())
                     self.write("questions.json", asked)
+                    self.rule_answered(q, answer)
                     return q
         raise Refused(f"{qid} is not open.")
 

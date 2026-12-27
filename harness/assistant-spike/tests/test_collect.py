@@ -172,10 +172,25 @@ class Collect(unittest.TestCase):
         self.assertEqual(len(self.events()), 1)
         self.assertEqual(self.s.messages()[0]["text"], "make it blue")
 
+    def test_the_owners_answer_is_kept_and_counted(self):
+        answer = lambda n, words: [{"key": f"t{n}", "question": "Merge it?", "options": ["Yes", "No"], "answer": words, "at": None}]  # noqa: E731
+        self.took(session())
+        for n, words in enumerate(("No", "Yes", "yes", "Yes")):
+            ask = {"key": f"t{n}", "questions": [{"question": "Merge it?", "options": [{"label": "Yes"}, {"label": "No"}]}]}
+            self.took(session(needs="input", dialogs=[ask]))
+            asked = self.s.read("questions.json", [])
+            asked[-1].update(pick=1, kind="merge")
+            self.s.write("questions.json", asked)
+            self.assertFalse(any("times in a row" in e for e in self.events()))
+            self.took(session(answered=answer(n, words)))
+        self.assertEqual(self.s.learned(), {"merge": [3, 4, 3]})
+        self.assertIn("the owner answered cart (Q1): Merge it? → No", self.events())
+        self.assertIn("3 times in a row for 'merge'", self.events()[-1])
+
     def test_a_judged_question_ends_with_its_session(self):
         self.took(session(needs="Which  way?"))
         env = {**os.environ, "ASKS_DIR": self.tmp.name}
-        subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), "question", "Way A?", "--from", "cart", "--nothing-to-see", "t"], env=env, check=True)
+        subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), "question", "Way A?", "--from", "cart", "--nothing-to-see", "t", "--kind", "way"], env=env, check=True)
         self.took(session(needs="Which  way?"))
         self.assertEqual([(q["who"], q["open"]) for q in self.s.read("questions.json", [])], [("cart", True)])
         self.took(session())
@@ -228,7 +243,7 @@ class Collect(unittest.TestCase):
         with open(path, "w") as f:  # rewritten, and longer than before
             f.write("".join(json.dumps(r) + "\n" for r in [{"type": "x", "pad": "." * 5000}, *rows]))
         self.assertEqual(len(remote_read.new_from_owner(path, look, since)[0]), 3)
-        said, dialogs, shown = remote_read.tail_of(path)
+        said, dialogs, shown, _ = remote_read.tail_of(path)
         self.assertEqual((said, dialogs[0]["key"], shown), ("ok", "t1", []))
 
     def test_a_question_comes_with_its_pictures(self):

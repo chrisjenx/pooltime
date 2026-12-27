@@ -74,8 +74,17 @@ export const register: Register = on => {
               </Link>
             )
           if (!what) return <Box flexDirection="row">{pieces}</Box>
+          if (what.key)
+            return (
+              <Box key={`row-${what.answer}`} flexDirection="row">
+                <Text>{'    '}</Text>
+                <Button key={what.answer} plain hotkey={what.key} onPress={() => press(what)}>
+                  {pieces}
+                </Button>
+              </Box>
+            )
           return (
-            <Button key={what.open ?? what.answer ?? what.fill ?? what.submit} plain hotkey={what.key} autoFocus={what === first ? true : undefined} onPress={() => press(what)}>
+            <Button key={what.open ?? what.answer ?? what.fill ?? what.submit} plain autoFocus={what === first ? true : undefined} onPress={() => press(what)}>
               {pieces}
             </Button>
           )

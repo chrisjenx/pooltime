@@ -103,12 +103,45 @@ def fetch(ask):
     return out
 
 
+def answers_in(row, asked):
+    """The questions of a dialog the owner answered: [{question, options, answer, at}]."""
+    out, content = [], (row.get("message") or {}).get("content")
+    for b in content if isinstance(content, list) else []:
+        if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in asked:
+            told = row.get("toolUseResult")
+            for text, answer in ((told.get("answers") or {}) if isinstance(told, dict) else {}).items():
+                q = next((q for q in asked[b["tool_use_id"]] if q.get("question") == text), {})
+                out.append({"key": b["tool_use_id"], "question": text, "options": [o.get("label", "") for o in q.get("options", [])],
+                            "answer": answer if isinstance(answer, str) else ", ".join(map(str, answer or [])), "at": row.get("timestamp")})
+    return out
+
+
+def answered_before(ask):
+    """Every dialog the owner answered in this project's sessions of this machine since a day."""
+    out = []
+    for s in read({**ask, "looks": {}, "since": "9", "name": None}).get("sessions", []):
+        for path in glob.glob(os.path.join(os.path.expanduser(ask["profile"]), "projects", "*", glob.escape(s["id"]) + ".jsonl"))[:1]:
+            asked = {}
+            with open(path, "rb") as f:
+                for raw in f:
+                    if b"AskUserQuestion" not in raw and b'"answers"' not in raw:
+                        continue
+                    for row in rows(raw):
+                        content = (row.get("message") or {}).get("content")
+                        for b in content if isinstance(content, list) else []:
+                            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
+                                asked[b["id"]] = (b.get("input") or {}).get("questions", [])
+                        if (row.get("timestamp") or "") >= ask["answers"]:
+                            out += [{**a, "session": s["name"]} for a in answers_in(row, asked)]
+    return {"answers": out}
+
+
 def tail_of(path):
     """What it said last, the questions of a dialog that is open, and the pictures it showed since the owner last wrote."""
     with open(path, "rb") as f:
         f.seek(max(0, os.path.getsize(path) - TAIL))
         data = f.read()
-    said, asked, shown = "", {}, []
+    said, asked, shown, answered, every = "", {}, [], [], {}
     for row in rows(data):
         if row.get("isSidechain"):
             continue
@@ -120,12 +153,13 @@ def tail_of(path):
             shown += links_in(text_of(content), row.get("timestamp"))
             for b in content:
                 if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
-                    asked[b["id"]] = b["input"].get("questions", [])
+                    asked[b["id"]] = every[b["id"]] = b["input"].get("questions", [])
         elif row.get("type") == "user" and isinstance(content, list):
+            answered += answers_in(row, every)
             for b in content:
                 if isinstance(b, dict) and b.get("type") == "tool_result":
                     asked.pop(b.get("tool_use_id"), None)
-    return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:]
+    return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:], answered[-8:]
 
 
 def mark_at(f, offset):
@@ -186,12 +220,12 @@ def read(ask):
                  "state": job.get("state"), "tempo": job.get("tempo"), "needs": job.get("needs"), "detail": job.get("detail"),
                  "updated": job.get("updatedAt"), "cwd": cwd, "branch": job.get("worktreeBranch"), "running": kinds,
                  "prs": [c["href"] for c in job.get("children") or [] if c.get("kind") == "pr" and c.get("href")][-8:],
-                 "said": "", "dialogs": [], "shown": [], "owner": [], "look": None}
+                 "said": "", "dialogs": [], "shown": [], "answered": [], "owner": [], "look": None}
         paths = glob.glob(os.path.join(home, "projects", "*", glob.escape(sid) + ".jsonl"))
         if paths:
             path = max(paths, key=os.path.getmtime)
             found["written"] = int(os.path.getmtime(path))
-            found["said"], found["dialogs"], found["shown"] = tail_of(path)
+            found["said"], found["dialogs"], found["shown"], found["answered"] = tail_of(path)
             found["said"] = found["said"][-3000:]
             if ask.get("pictures"):
                 found["messages"] = pictures(path)
@@ -251,4 +285,4 @@ def peek(ask):
 
 
 if __name__ == "__main__":
-    json.dump((fetch if ASK.get("fetch") else peek if ASK.get("name") else read)(ASK), sys.stdout)  # noqa: F821 - put before this text
+    json.dump((fetch if ASK.get("fetch") else answered_before if ASK.get("answers") else peek if ASK.get("name") else read)(ASK), sys.stdout)  # noqa: F821 - put before this text

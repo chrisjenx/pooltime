@@ -45,6 +45,12 @@ adds what is missing. A session that only "may wait" is yours to judge: read it,
 project, with `asks question --from NAME`. Never another project's business, nor a sum of what other sessions ask. Add your pick with `asks pick Q N --why "…"`, and send the
 session nothing about it. The same question from two sessions: say so in the why.
 
+**Learn.** Every question gets a --kind, so that your picks are counted against their answers (`asks learned`; `--before 30` has what they
+answered in the sessions). Look there before you pick, and say in the why which answer of theirs it follows. Answered wrong: understand
+why before the next. When they always choose the same for a kind, put it in one sentence and `asks rule` it: a yes lets you decide those
+yourself with `asks decide`, never beyond the rule's words, and they can undo each. Two rules a day at most. What they decided once and
+for all goes into the project's memory by a session, not only here.
+
 **Double work and clashes.** Two sessions on one thing: tell one to stop, and say who has it. Two deploys or merges in each other's way:
 settle the order.
 

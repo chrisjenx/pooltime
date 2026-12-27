@@ -193,8 +193,8 @@ class Asks(unittest.TestCase):
         run = lambda *a: subprocess.run([ASKS, *a], env=env, capture_output=True, text=True)  # noqa: E731
         self.assertIn("sessions pictures", run("question", "Which?").stderr)
         self.assertIn("At most 140", run("question", "x" * 141).stderr)
-        self.assertIn("Q1", run("question", "Which?", "--options", "A|B", "--pick", "1", "--nothing-to-see", "a rule").stdout)
-        self.assertIn("asked already", run("question", "which? ", "--nothing-to-see", "a rule").stdout)
+        self.assertIn("Q1", run("question", "Which?", "--options", "A|B", "--pick", "1", "--nothing-to-see", "a rule", "--kind", "x").stdout)
+        self.assertIn("asked already", run("question", "which? ", "--nothing-to-see", "a rule", "--kind", "x").stdout)
         self.assertIn("Q1 for the owner", run("show").stdout)
         self.assertEqual(run("pass", "R1", "main", "--by", "owner").returncode, 1)
         self.one()

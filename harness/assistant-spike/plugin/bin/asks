@@ -3,7 +3,7 @@
 import json, os, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
-from store import BUILT_IN, Refused, Store, UNSORTED_AMBER, now  # noqa: E402
+from store import same_answer, BUILT_IN, Refused, Store, UNSORTED_AMBER, now  # noqa: E402
 
 HELP = """asks show [R|--all|--unsorted|--short]    what is open
 asks sort M FILE        {"requests":[{"title","words","own"?,"parent"?,"kind"?}],"left_out":[{"quote","why"}]}
@@ -18,6 +18,10 @@ asks question TEXT --show FILE or --links URL,.. [--options "A|B|C"] [--pick 1] 
                         FILE: [{"session","path","caption","said"?}], from `sessions pictures NAME`: what they need to see to answer.
                         Nothing to see at all: --nothing-to-see WHY. A session waits for the answer: --from NAME
 asks show-with Q FILE [--links URL,..]        gives a question its pictures afterwards
+   for both: --kind WORD   what sort of decision it is (look, wording, merge, where-to-run …), the same word each time: your picks are counted by it
+asks learned [--before DAYS]    how often your pick was their answer, by kind; the rules; with --before, what they answered in the sessions
+asks rule TEXT --from "Q3,Q8" [--kind WORD] [--why TEXT]     asks the owner for a rule you may decide by. Only their yes makes it one
+asks decide TEXT --answer A --rule L1 --why TEXT             what you decided by a rule instead of asking; they see it and can undo it
 asks pick Q N --why TEXT     your pick for a worker's question
 asks settle Q --why TEXT     a question that is no longer one
 asks close R --note TEXT
@@ -166,8 +170,11 @@ def main():
                 raise Refused(f"There is no session {named['from']!r}.")
             who, needs = s["name"], s["needs"] or s["detail"] or ""
             key = f"{s['id']}:needs:{' '.join(needs.split())[:299] + '…' if len(' '.join(needs.split())) > 300 else ' '.join(needs.split())}"
+        if not named.get("kind"):
+            raise Refused("Say what sort of decision it is: --kind look, wording, merge, where-to-run … The same word for the same sort, so that your picks can be counted. "
+                          f"Used so far: {', '.join(sorted(k for k in store.learned())) or 'none'}.")
         qid, new = store.ask(plain[0], [o.strip() for o in named.get("options", "").split("|") if o.strip()], pick,
-                             named.get("why", ""), named.get("for", "").upper() or None, who=who, key=key)
+                             named.get("why", ""), named.get("for", "").upper() or None, who=who, key=key, more={"kind": named["kind"].lower(), "about_it": None})
         print(qid, "" if new else "is asked already")
         if new and (items or named.get("links")):
             from look import attach
@@ -179,10 +186,39 @@ def main():
             if not q:
                 raise Refused(f"{plain[0]} is not open.")
             if command == "pick":
-                q.update(pick=int(plain[1]) if len(plain) > 1 and plain[1].isdigit() else None, why=named.get("why", ""))
+                q.update(pick=int(plain[1]) if len(plain) > 1 and plain[1].isdigit() else None, why=named.get("why", ""), kind=(named.get("kind") or q.get("kind") or "").lower() or None)
             else:
                 q.update(open=False, answer=None, settled=named.get("why") or "settled", answered_at=now())
             store.write("questions.json", asked)
+    elif command == "learned":
+        for kind, (right, every, row) in sorted(store.learned().items()):
+            print(f"{kind}: your pick was their answer {right} of {every} times, the last {row} in a row")
+        for r in store.rules():
+            print(f"rule {r['id']} ({r.get('kind') or 'any'}): {r['text']}")
+        for d in store.read("decided.json", [])[-8:]:
+            print(f"decided {d['id']} by {d['rule']}: {d['text']} → {d['answer']}{' · UNDONE: ' + d['undone']['said'] if d.get('undone') else ''}")
+        if named.get("before"):
+            import concurrent.futures, time
+            from collect import run_on
+            s = store.settings()
+            since = time.strftime("%Y-%m-%d", time.gmtime(now() - int(named["before"]) * 86400))
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                got = list(pool.map(lambda m: run_on(m, {"profile": s["profile"], "project": s["project"], "answers": since}, 90), s["machines"]))
+            every = sorted((a for g in got if g for a in g["answers"]), key=lambda a: a["at"])
+            for a in every:
+                best = next((o for o in a["options"] if "(recommended)" in o.lower()), None)
+                print(f"{a['at'][:10]} {a['session']}: {' '.join(a['question'].split())[:170]}\n   → {' '.join(a['answer'].split())[:200]}"
+                      f"{'' if best is None else '  [the recommended one]' if same_answer(best, a['answer']) else '  [recommended was: ' + best[:60] + ']'}")
+            had = [(b, a["answer"]) for a in every for b in a["options"] if "(recommended)" in b.lower()]
+            print(f"They took the recommended answer {sum(same_answer(*x) for x in had)} of {len(had)} times.")
+    elif command == "rule":
+        if len(plain[0]) > 140 or not named.get("from"):
+            raise Refused("A rule is one sentence of at most 140 characters, with the answers it comes from: --from \"Q3,Q8\" or their words with the day.")
+        qid, new = store.ask(f"May I decide this myself from now on? {plain[0]}", ["Yes, decide it", "No, keep asking"], 1,
+                             (named.get("why") or f"From your answers: {named['from']}")[:200], more={"rule": plain[0], "kind": (named.get("kind") or "").lower() or None, "about_it": None})
+        print(qid, "" if new else "is asked already")
+    elif command == "decide":
+        print(store.decide(plain[0], named.get("answer") or "", named.get("rule") or "", named.get("why") or ""))
     elif command == "close":
         if not named.get("note"):
             raise Refused("Say what was done, what was decided and why: --note TEXT")

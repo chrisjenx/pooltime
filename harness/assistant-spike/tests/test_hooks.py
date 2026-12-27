@@ -4,7 +4,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HOOKS = os.path.join(HERE, "..", "plugin", "hooks")
 sys.path[:0] = [HOOKS, os.path.join(HERE, "..", "plugin", "lib")]
 import guard, hear, stop  # noqa: E402
-from store import Store  # noqa: E402
+from store import Store, same_answer  # noqa: E402
 
 ALLOWED = """asks show
 asks note R1 'costs $(5) `x`'
@@ -208,6 +208,25 @@ class Hooks(unittest.TestCase):
         self.s.change("proposed", lambda d: d.update(setup={**page, "approved": False}) or [])
         self.assertIn("Not approved", hear.hear("approve", self.s))
         self.assertFalse(self.s.approved("live"))
+
+    def test_only_the_owners_yes_makes_a_rule(self):
+        with self.assertRaises(Exception):
+            self.s.decide("Which grey?", "the darker", "L1", "x")
+        self.s.ask("May I decide this myself from now on? The darker grey wins", ["Yes, decide it", "No, keep asking"], 1, more={"rule": "The darker grey wins", "kind": "look"})
+        self.assertEqual(self.s.rules(), [])
+        self.assertIn("No, keep asking", hear.hear("2", self.s))
+        self.assertEqual(self.s.rules(), [])
+        self.s.ask("May I decide it?", ["Yes, decide it", "No, keep asking"], 1, more={"rule": "The darker grey wins", "kind": "look"})
+        hear.hear("1", self.s)
+        self.assertEqual([r["text"] for r in self.s.rules()], ["The darker grey wins"])
+        self.assertEqual(self.s.decide("Which grey?", "the darker", "l1", "x"), "D1")
+        self.assertIn("They say: too dark here", hear.hear("undo D1: too dark here", self.s))
+        self.assertIn("ended the rule L1", hear.hear("end L1", self.s))
+        self.assertEqual(self.s.rules(), [])
+        self.assertIn("Kept as", hear.hear("undo the last change to the cart", self.s))
+        self.assertEqual(self.s.learned(), {})
+        self.assertTrue(same_answer("Yes, add it (Recommended)", "Yes, add it"))
+        self.assertFalse(same_answer("Yes", "Yes, but bigger"))
 
     def test_stop(self):
         self.assertEqual(stop.reason(self.s, False, None)[0], "watch")
