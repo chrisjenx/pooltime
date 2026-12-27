@@ -69,7 +69,8 @@ class Pane:
         self.dots = checked if len(checked) <= 3 else out[:4]
         self.many = len(checked) > 3
         self.quiet = {r["id"]: s for r, s in store.quiet()}
-        self.asked = [q for q in store.read("questions.json", []) if q["open"]]
+        asked = [q for q in store.read("questions.json", []) if q["open"]]
+        self.asked = sorted(asked, key=lambda q: q["who"] != "assistant")  # those answered here first, so `1` is the top one's
 
     def head(self, waiting, count):
         right = [p(f"{waiting} for you", AMBER), p(" · ", dim=True)] if waiting else []
@@ -86,7 +87,8 @@ class Pane:
 
     def draw(self):
         setup = self.data.get("setup")
-        if setup and not setup.get("approved"):
+        new = bool(setup and not setup.get("approved"))
+        if new and (not self.data["stages"] or "setup" in self.opened):
             return self.setup(setup)
         requests = self.data["requests"]
         mine = [r for r in requests if not r["own"] and not r["parent"]]
@@ -98,6 +100,8 @@ class Pane:
             text = f"{'not sorted yet' if late else 'sorting'}: \"{m['text']}"
             out.append(line(*between([p(cut(text, self.columns - 7) + "\"", AMBER if late else None, dim=not late)],
                                      [p(age(m["at"]), dim=True)], self.columns)))
+        if new:
+            out += [line(), line(p("  A change to the set-up to approve ▸", AMBER), open="setup")]
         if self.asked:
             out += [line(), line(p("For you", dim=True))]
             top = True
@@ -252,6 +256,8 @@ class Pane:
         part(f"Open requests found {len(found)}", rows + ([line(p(f"  {len(found) - 8} more", dim=True))] if len(found) > 8 else []))
         part("Could look every so often", [line(p("  " + cut(x, c - 2))) for x in page.get("looks", [])[:4]], "off until you say so")
         part("Questions", [line(p("  " + r)) for n, x in enumerate(page.get("questions", [])[:3], 1) for r in wrap(f"{n}. {x}", c - 2, 3)])
+        if self.data["stages"]:
+            out.append(line(p("back to the list", dim=True), open="setup"))
         out.append(line(p("[ Approve ]", GREEN, bold=True), p("  or type approve, or what to change", dim=True), submit="approve"))
         return out
 

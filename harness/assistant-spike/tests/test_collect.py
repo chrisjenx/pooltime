@@ -10,7 +10,7 @@ from store import Store  # noqa: E402
 def session(name="cart", **more):
     return {"id": f"id-{name}", "job": f"j-{name}", "name": name, "state": "working", "tempo": "active", "needs": None, "detail": "tests run",
             "updated": None, "cwd": "/x", "branch": "b", "running": [], "prs": [], "said": "Working on it.", "dialogs": [], "owner": [],
-            "offset": 10, "written": int(time.time()), **more}
+            "look": {"offset": 10, "mark": "m"}, "written": int(time.time()), **more}
 
 
 class Collect(unittest.TestCase):
@@ -60,9 +60,29 @@ class Collect(unittest.TestCase):
         self.assertEqual([(m["text"], m["status"]) for m in self.s.messages()], [(long, "unsorted"), ("yes", "note")])
         self.assertEqual(len(self.events()), 2)
 
+    def test_first_look_at_a_machine_is_no_news(self):
+        self.took(session(), m2=None)
+        self.took(session(), m2={"sessions": [session("far")]})
+        self.assertEqual([e for e in self.events() if "far" in e], [])
+
+    def test_each_turn_end_is_news_and_quiet_only_once(self):
+        t = int(time.time())
+        self.took(session())
+        for n in range(3):
+            self.took(session(tempo="idle", written=t + n))
+            self.took(session(written=t + n))
+        self.assertEqual(len([e for e in self.events() if e.startswith("idle")]), 3)
+        mid, _ = self.s.hear("x")
+        self.s.sort(mid, {"requests": [{"title": "X", "words": "x"}]})
+        self.s.change("old", lambda d: d["requests"][0].update(last_sign=t - 5 * 3600) or d["requests"][0])
+        for hours in (0, 1, 2):
+            with mock.patch("store.now", lambda h=hours: t + h * 3600), mock.patch("collect.now", lambda h=hours: t + h * 3600):
+                self.took(session(written=t))
+        self.assertEqual(len([e for e in self.events() if e.startswith("quiet")]), 1)
+
     def test_first_prompt_of_others_but_not_its_own(self):
         self.took(session())
-        self.s.write("started.json", ["mine"])
+        self.s.write("started.json", ["id-mine"])
         first = [{"key": "k", "at": None, "text": "build a thing", "first": True}]
         self.took(session(), session("mine", owner=first), session("theirs", owner=[{**first[0], "key": "k2"}]))
         self.assertEqual([m["source"] for m in self.s.messages()], ["start of theirs"])
@@ -76,6 +96,9 @@ class Collect(unittest.TestCase):
         self.assertEqual([(x["text"], x["options"], x["who"], x["open"]) for x in q], [("Which line?", ["A", "B"], "cart", True)])
         self.took(session(), m2=None)
         self.assertFalse(self.s.read("questions.json", [])[0]["open"])
+        self.took(session(needs="again?"))
+        self.took(session("other"))
+        self.assertFalse(any(q["open"] for q in self.s.read("questions.json", [])))
 
     def test_question_stays_while_its_machine_is_away(self):
         self.took(m2={"sessions": [session("far", needs="OK to merge?")]})
@@ -114,14 +137,22 @@ class Collect(unittest.TestCase):
                 {"type": "user", "uuid": "c", "origin": {"kind": "peer"}, "message": {"content": "from a peer"}},
                 {"type": "user", "uuid": "d", "isCompactSummary": True, "message": {"content": "This session is being continued"}},
                 {"type": "user", "uuid": "e", "origin": human, "message": {"content": [{"type": "text", "text": "and\nthis"}, {"type": "image"}]}},
+                {"type": "attachment", "uuid": "h", "attachment": {"type": "queued_command", "source_uuid": "q", "prompt": "typed mid-turn", "origin": human}},
+                {"type": "attachment", "uuid": "i", "attachment": {"type": "queued_command", "prompt": "no", "origin": {"kind": "peer", "x": "human"}}},
+                {"type": "user", "uuid": "o", "origin": human, "timestamp": "2020-01-01T00:00:00Z", "message": {"content": "old"}},
                 {"type": "user", "uuid": "f", "origin": human, "message": {"content": "[Request interrupted by user]"}}]
         with open(path, "w") as f:
             f.write("".join(json.dumps(r) + "\n" for r in rows) + '{"type":"user","uuid":"g","orig')
-        out, offset = remote_read.new_from_owner(path, 0, False)
-        self.assertEqual([(w["key"], w["text"], w["first"]) for w in out], [("a", "start it", True), ("e", "and\nthis", False)])
+        since = "2026-01-01"
+        out, look = remote_read.new_from_owner(path, None, since)
+        self.assertEqual([(w["key"], w["text"], w["first"]) for w in out],
+                         [("a", "start it", True), ("e", "and\nthis", False), ("q", "typed mid-turn", False)])
         with open(path, "a") as f:
             f.write('in":{"kind":"human"},"message":{"content":"late"}}\n')
-        self.assertEqual([w["text"] for w in remote_read.new_from_owner(path, offset, True)[0]], ["late"])
+        self.assertEqual([w["text"] for w in remote_read.new_from_owner(path, look, since)[0]], ["late"])
+        with open(path, "w") as f:  # rewritten, and longer than before
+            f.write("".join(json.dumps(r) + "\n" for r in [{"type": "x", "pad": "." * 5000}, *rows]))
+        self.assertEqual(len(remote_read.new_from_owner(path, look, since)[0]), 3)
         said, dialogs = remote_read.tail_of(path)
         self.assertEqual((said, dialogs[0]["key"]), ("ok", "t1"))
 
@@ -134,11 +165,44 @@ class Collect(unittest.TestCase):
             os.makedirs(f"{home}/jobs/{name}")
             with open(f"{home}/jobs/{name}/state.json", "w") as f:
                 json.dump({"sessionId": name, "name": name, "cwd": repo, "state": "working"}, f)
-        got = remote_read.read({"profile": home, "project": "o/shop", "offsets": {}, "first_look": True})
+        os.makedirs(f"{home}/projects")
+        got = remote_read.read({"profile": home, "project": "o/shop", "looks": {}, "since": ""})
         self.assertEqual([s["name"] for s in got["sessions"]], ["shop"])
         ask = {"profile": home, "project": "o/shop", "name": "shop"}
         self.assertEqual(collect.run_on(".", ask)["git"]["changed"], [])
         self.assertIsNone(collect.run_on(".", {**ask, "profile": 3}))
+        self.assertIsNone(collect.run_on(".", {**ask, "profile": home + "x", "looks": {}, "since": ""}))
+
+    def test_what_would_be_lost(self):
+        run = lambda cwd, *a: subprocess.run(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", *a], check=True, capture_output=True)  # noqa: E731
+        base, repo = os.path.join(self.tmp.name, "base.git"), os.path.join(self.tmp.name, "repo")
+        subprocess.run(["git", "init", "-q", "--bare", base], check=True)
+        subprocess.run(["git", "clone", "-q", base, repo], check=True, capture_output=True)
+        with open(f"{repo}/.gitignore", "w") as f:
+            f.write(".scratch/\ntarget/\nnotes.txt\n.claude/worktrees/\n")
+        run(repo, "add", ".")
+        run(repo, "commit", "-qm", "one")
+        run(repo, "push", "-q", "origin", "HEAD")
+        lost = lambda: remote_read.folder_state(repo)["lost"]  # noqa: E731
+        self.assertEqual(lost(), [])
+        for d in (".scratch", "target"):
+            os.makedirs(f"{repo}/{d}")
+            open(f"{repo}/{d}/x", "w").close()
+        state = remote_read.folder_state(repo)
+        self.assertEqual((state["lost"], state["gone_with"]), ([], [".scratch/"]))
+        open(f"{repo}/notes.txt", "w").close()
+        self.assertEqual(lost(), ["notes.txt is not in git"])
+        os.remove(f"{repo}/notes.txt")
+        run(repo, "worktree", "add", "-q", "-b", "inner", f"{repo}/.claude/worktrees/inner")
+        open(f"{repo}/.claude/worktrees/inner/new", "w").close()
+        self.assertIn("not committed", " ".join(lost()))
+        run(repo, "worktree", "remove", "--force", f"{repo}/.claude/worktrees/inner")
+        with open(f"{repo}/.gitignore", "a") as f:
+            f.write("more\n")
+        run(repo, "stash")
+        self.assertEqual(lost(), ["a stash of its branch"])
+        with mock.patch.object(remote_read, "git", return_value=None):
+            self.assertIn("git gave no answer", lost())
 
     def test_next_waits_for_what_is_not_urgent(self):
         env = {**os.environ, "ASKS_DIR": self.tmp.name}

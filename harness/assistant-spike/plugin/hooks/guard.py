@@ -1,5 +1,5 @@
 """Keeps the assistant to delegating. Against drift, not against malice: a check script can do what a shell can."""
-import json, os, re, shlex, sys
+import os, re, shlex, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
@@ -8,10 +8,10 @@ READS = {"ls", "cat", "head", "tail", "wc", "grep"}
 GIT = {"log", "show", "diff", "status", "fetch"}
 GH = {"pr": {"view", "list", "diff", "checks", "status"}, "run": {"view", "list"}, "release": {"view", "list"},
       "issue": {"view", "list", "status", "create", "comment", "edit", "close"}}
-TOOLS = {"Read", "Grep", "Glob", "LSP", "SendMessage", "ListAgents", "ToolSearch", "TaskOutput", "TaskStop", "BashOutput",
+TOOLS = {"SubagentHandback", "LSP", "ListAgents", "ToolSearch", "TaskOutput", "TaskStop", "BashOutput",
          "KillShell", "WebFetch", "WebSearch", "CronList", "CronDelete", "PushNotification"}
 FLEET = {"fleet_machines", "fleet_start", "fleet_tag", "fleet_needs_you", "fleet_stop", "fleet_remove"}
-READING = re.compile(r"^(get|list|search|read|query|view|retrieve|describe|resolve|find|fetch|pool_|usage_|recent_|explain_)", re.I)
+READING = re.compile(r"^(get|list|search|read|query|view|retrieve|describe|resolve[-_]library|find|fetch|pool_|usage_|recent_|explain_)", re.I)
 
 
 def split(command):
@@ -20,8 +20,8 @@ def split(command):
     parts, begin, quote, i = [], 0, None, 0
     while i < len(command):
         c = command[i]
-        if quote != "'" and (c == "`" or command.startswith("$(", i) or command.startswith("${", i)):
-            return None, "no command inside a command"
+        if quote != "'" and c in "`$":
+            return None, "no variables and no command inside a command; put text with $ or ` in single quotes"
         if c == "\\" and quote != "'":
             i += 2
             continue
@@ -29,7 +29,7 @@ def split(command):
             quote = None if c == quote else quote
         elif c in "'\"":
             quote = c
-        elif c in "<>()":
+        elif c in "<>(){}":
             return None, "nothing is read from or written to files this way"
         elif c in ";|&\n":
             wide = 2 if command[i:i + 2] in ("&&", "||") else 1
@@ -45,6 +45,22 @@ def split(command):
         return [w for w in map(shlex.split, parts) if w], None
     except ValueError as why:
         return None, str(why)
+
+
+SECRET = re.compile(r"(^|/)(\.env[^/]*|\.netrc|\.npmrc|\.pypirc|\.git-credentials|id_[a-z0-9]+|[^/]*\.(pem|key|p12|jks|keystore)|[^/]*credentials?[^/]*|"
+                    r"secrets?(\.[^/]*)?|local\.properties|hosts\.yml)(/|$)", re.I)
+
+
+def may_read(path, store, cwd):
+    """Why a file may not be read, or None."""
+    settings = store.settings()
+    profile = os.path.expanduser(settings.get("profile") or "~/.claude")
+    memory = os.path.join(profile, "projects", re.sub(r"[^A-Za-z0-9]", "-", settings.get("repo_root") or settings.get("repo") or cwd), "memory")
+    roots = [cwd, store.dir, settings.get("repo") or cwd, memory, "/tmp/claude-501", os.path.join(os.environ.get("TMPDIR", "/nowhere"), "pooltime-images")]
+    if SECRET.search(os.path.realpath(os.path.join(cwd, os.path.expanduser(path)))) or SECRET.search(path):
+        return "That may hold a secret."
+    if not inside(path, roots, cwd):
+        return f"Outside the project and the list: {path}. `sessions peek NAME` reads a session."
 
 
 def inside(path, roots, cwd):
@@ -71,22 +87,29 @@ def one(words, store, cwd, piped=False):
         if args[:1] == ["next"]:
             return "run `sessions next` alone" if piped else None
         return None if not args or args[0] in ("peek", "safe-to-remove", "list") else ONLY
-    if name in ("pwd", "true", "echo", "sort", "uniq", "date"):
-        return ONLY if any(a.startswith(("-o", "--output")) for a in args) else None
+    if name in ("pwd", "true", "echo", "date"):
+        return None
+    if name in ("sort", "uniq"):
+        files = [a for a in args if not a.startswith("-")]
+        return ONLY if files or any(a.startswith(("-o", "--o", "-T")) for a in args) else None
     if name in READS:
-        roots = [cwd, store.dir, store.settings().get("repo") or cwd]
+        if name == "grep" and any(re.match(r"-\w*f|--file", a) for a in args):
+            return "no patterns from files"
         if name == "tail" and any(re.match(r"-\w*f|--follow", a, re.I) for a in args):
             return "`tail -f` never ends. `sessions next` waits for news."
         paths = [a for a in args if not a.startswith("-")][1 if name == "grep" else 0:]
-        out = [p for p in paths if not inside(p, roots, cwd) and not p.isdigit()]
-        return f"Outside the project and the list: {out[0]}. `sessions peek NAME` reads a session." if out else None
+        return next(filter(None, (may_read(p, store, cwd) for p in paths if not p.isdigit())), None)
     if name == "git":
-        if any(a.startswith(("--output", "--ext-diff", "-c", "--exec", "--upload-pack", "-C")) for a in args):
+        if any(a.startswith(("--output", "--ext-diff", "--no-index", "-c", "--exec", "--upload-pack", "-C")) for a in args):
             return ONLY
         if args[:1] and args[0] in GIT or args[:2] in (["branch", "--list"], ["worktree", "list"], ["remote", "-v"]):
             return None
         return ONLY
     if name == "gh":
+        files = [args[n + 1] for n, a in enumerate(args[:-1]) if a in ("-F", "--body-file")]
+        files += [a.split("=", 1)[1] for a in args if a.startswith("--body-file=")] + [a[2:] for a in args if re.match(r"-F.", a)]
+        if any(not inside(f, [store.path("drafts")], cwd) for f in files):
+            return f"A text from a file comes from {store.path('drafts')}."
         return github(args, (store.settings().get("project") or "").lower())
     return ONLY
 
@@ -104,16 +127,38 @@ def github(args, project):
     return None if args[:2] == ["repo", "view"] and len(args) < 3 or len(args) > 1 and args[1] in GH.get(args[0], ()) and "--web" not in args else ONLY
 
 
+def known(store):
+    return store.read("sessions.json", {"sessions": []})["sessions"]
+
+
 def removing(given, store):
-    """A session it started, seen to be safe in the last ten minutes."""
-    import time
+    """A session it started, named by its id, seen to be safe in the last ten minutes."""
     which = str(given.get("session", ""))
-    seen = store.read("safe.json", {}).get(which)
-    known = next((s for s in store.read("sessions.json", {"sessions": []})["sessions"] if which in (s["name"], s["id"], s.get("job"))), None)
-    if not known or known["name"] not in store.read("started.json", []):
+    session = next((s for s in known(store) if which in (s["id"], s.get("job"))), None)
+    if not session:
+        named = [s for s in known(store) if s["name"] == which]
+        return f"Name it by its id: {', '.join(s['id'] for s in named)}" if named else "No session of this project has that id."
+    if session["id"] not in store.read("started.json", []):
         return "You didn't start this session. Ask the owner with `asks question`."
+    seen = store.read("safe.json", {}).get(session["id"])
     if not seen or not seen["safe"] or time.time() - seen["at"] > 600:
-        return f"Run `sessions safe-to-remove \"{known['name']}\"` first."
+        return f"Run `sessions safe-to-remove \"{session['name']}\"` first."
+
+
+def starting(given, store):
+    project = (store.settings().get("project") or "").lower()
+    wanted = str(given.get("project", "")).lower()
+    if wanted not in (project, project.split("/")[-1]):
+        return f"Only in this project: {project}."
+    if any(s["name"] == given.get("name") for s in known(store)):
+        return "A session has that name already. Give it work, or take another name."
+
+
+def writing(given, store):
+    to = re.sub(r" \[[0-9a-f]+\]$", "", str(given.get("to", "")))
+    if to.startswith("uds:") or any(to in (s["name"], s["id"]) or to == f"{s['name']} ({s['machine']})" for s in known(store)):
+        return None
+    return "Only this project's sessions: `sessions list` has their names."
 
 
 def verdict(tool, given, store, cwd):
@@ -121,6 +166,10 @@ def verdict(tool, given, store, cwd):
         return "Not in this try-out. Go on without it."
     if tool == "Bash":
         return bash(given.get("command", ""), store, cwd)
+    if tool in ("Read", "Grep", "Glob"):
+        return may_read(given.get("file_path") or given.get("path") or cwd, store, cwd)
+    if tool == "SendMessage":
+        return writing(given, store)
     if tool in ("Write", "Edit"):
         ok = inside(given.get("file_path", ""), [store.path("checks"), store.path("drafts")], cwd)
         return None if ok else ONLY + f" You write only in {store.path('drafts')} and {store.path('checks')}."
@@ -134,6 +183,8 @@ def verdict(tool, given, store, cwd):
         name = tool.split("__")[-1]
         if name in ("fleet_stop", "fleet_remove"):
             return removing(given, store)
+        if name == "fleet_start":
+            return starting(given, store)
         if name in FLEET or READING.match(name) or tool in store.settings().get("tracker_tools", []):
             return None
     return ONLY
@@ -148,7 +199,3 @@ if __name__ == "__main__":
         no = f"The guard failed: {why}"
     if no:
         say("PreToolUse", permissionDecision="deny", permissionDecisionReason=no)
-    if given["tool_name"].endswith("fleet_start") and given["tool_input"].get("name"):
-        with store.lock():
-            names = store.read("started.json", [])
-            store.write("started.json", sorted({*names, given["tool_input"]["name"]}))

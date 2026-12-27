@@ -1,5 +1,7 @@
 """Reads the sessions of one project on this machine. Runs there with `python3 -I -`; ASK is put before it. Only reads."""
-import glob, json, os, re, subprocess, sys
+import glob, hashlib, json, os, re, subprocess, sys
+
+os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # a look must not take a lock a session needs
 
 TAIL = 300_000
 
@@ -21,8 +23,15 @@ def rows(data):
 
 
 def from_owner(row):
-    return (row.get("type") == "user" and (row.get("origin") or {}).get("kind") == "human" and not row.get("isMeta")
-            and not row.get("isSidechain") and not row.get("isCompactSummary"))
+    """(key, words) of what a person typed, also while the session was in a turn; or None."""
+    if row.get("isSidechain") or row.get("isMeta") or row.get("isCompactSummary"):
+        return None
+    if row.get("type") == "user" and (row.get("origin") or {}).get("kind") == "human":
+        return row.get("uuid"), text_of((row.get("message") or {}).get("content"))
+    queued = row.get("attachment") or {}
+    if row.get("type") == "attachment" and queued.get("type") == "queued_command" and (queued.get("origin") or {}).get("kind") == "human":
+        return queued.get("source_uuid") or row.get("uuid"), text_of(queued.get("prompt"))
+    return None
 
 
 def git(cwd, *args):
@@ -61,31 +70,49 @@ def tail_of(path):
     return said, [{"key": key, "questions": q} for key, q in asked.items()]
 
 
-def new_from_owner(path, offset, first_known):
-    size, out = os.path.getsize(path), []
-    if offset > size:  # rewritten
-        offset = 0
+def mark_at(f, offset):
+    """The bytes before an offset: when they change, the file was rewritten."""
+    f.seek(max(0, offset - 200))
+    return hashlib.sha256(f.read(min(200, offset))).hexdigest()[:16]
+
+
+def new_from_owner(path, before, since):
+    """What the owner typed after `since` and past the last look, whole. Lines that can't be theirs aren't parsed."""
+    out, begun = [], False
     with open(path, "rb") as f:
+        offset = (before or {}).get("offset") or 0
+        if offset > os.path.getsize(path) or offset and mark_at(f, offset) != before.get("mark"):
+            offset = 0
+        begun = offset > 0
         f.seek(offset)
-        data = f.read(40_000_000)
-    whole = data.rfind(b"\n") + 1
-    for row in rows(data[:whole]):
-        if from_owner(row):
-            words = text_of(row["message"].get("content"))
-            if words.strip() and not words.startswith("[Request interrupted"):
-                out.append({"key": row.get("uuid"), "at": row.get("timestamp"), "text": words, "first": not first_known})
-        if row.get("type") == "user":
-            first_known = True
-    return out, offset + whole
+        for line in f:
+            if not line.endswith(b"\n"):
+                break
+            offset += len(line)
+            if b'"human"' not in line and (begun or b'"user"' not in line):
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            said = from_owner(row)
+            first, begun = not begun, begun or row.get("type") == "user"
+            if said and said[1].strip() and not said[1].startswith("[Request interrupted") and (row.get("timestamp") or "9") > since:
+                out.append({"key": said[0], "at": row.get("timestamp"), "text": said[1], "first": first})
+        return out, {"offset": offset, "mark": mark_at(f, offset)}
 
 
 def read(ask):
     home, out, known = os.path.expanduser(ask["profile"]), [], {}
+    if not os.path.isdir(os.path.join(home, "projects")):
+        return {"error": f"no profile at {ask['profile']}"}
     for state in glob.glob(os.path.join(home, "jobs/*/state.json")):
         try:
             with open(state, encoding="utf-8") as f:
                 job = json.load(f)
         except (OSError, ValueError):
+            continue
+        if ask.get("name") and ask["name"] not in (job.get("name"), job.get("sessionId"), os.path.basename(os.path.dirname(state))):
             continue
         cwd = job.get("worktreePath") or job.get("cwd") or ""
         where = cwd if os.path.isdir(cwd) else job.get("cwd") or ""
@@ -98,31 +125,62 @@ def read(ask):
                  "state": job.get("state"), "tempo": job.get("tempo"), "needs": job.get("needs"), "detail": job.get("detail"),
                  "updated": job.get("updatedAt"), "cwd": cwd, "branch": job.get("worktreeBranch"), "running": kinds,
                  "prs": [c["href"] for c in job.get("children") or [] if c.get("kind") == "pr" and c.get("href")][-8:],
-                 "said": "", "dialogs": [], "owner": [], "offset": 0}
+                 "said": "", "dialogs": [], "owner": [], "look": None}
         paths = glob.glob(os.path.join(home, "projects", "*", glob.escape(sid) + ".jsonl"))
         if paths:
             path = max(paths, key=os.path.getmtime)
             found["written"] = int(os.path.getmtime(path))
             found["said"], found["dialogs"] = tail_of(path)
             found["said"] = found["said"][-1500:]
-            before = ask["offsets"].get(sid)
-            if before is None and ask["first_look"]:
-                found["offset"] = os.path.getsize(path)
-            else:
-                found["owner"], found["offset"] = new_from_owner(path, before or 0, bool(before))
+            if not ask.get("name"):
+                found["owner"], found["look"] = new_from_owner(path, ask["looks"].get(sid), ask["since"])
         out.append(found)
     return {"sessions": out}
 
 
+MADE = {"target", "node_modules", "build", "dist", ".gradle", ".kotlin", "__pycache__", ".venv", "venv", ".next", ".turbo", ".cache", ".pytest_cache", ".DS_Store",
+        ".worktrees", "coverage"}
+
+
+def folder_state(cwd):
+    """What would be lost with this folder. A question git doesn't answer is a reason to keep it."""
+    lost, gone_with = [], []
+    status = git(cwd, "status", "--porcelain", "--ignored", "--untracked-files=normal")
+    unpushed = git(cwd, "log", "--oneline", "HEAD", "--not", "--remotes")
+    trees = git(cwd, "worktree", "list", "--porcelain")
+    stashes = git(cwd, "stash", "list")
+    branch = git(cwd, "branch", "--show-current")
+    if None in (status, unpushed, trees, stashes, branch):
+        lost.append("git gave no answer")
+    changed = [x for x in (status or "").splitlines() if not x.startswith("!!")]
+    ignored = [x[3:].strip('"') for x in (status or "").splitlines() if x.startswith("!!")]
+    if changed:
+        lost.append(f"{len(changed)} files are not committed")
+    if unpushed:
+        lost.append(f"{len(unpushed.splitlines())} commits are not pushed")
+    if branch and any(f"on {branch}:" in x.lower() or f"on {branch.lower()}:" in x.lower() for x in (stashes or "").splitlines()):
+        lost.append("a stash of its branch")
+    real = os.path.realpath(cwd)
+    for line in (trees or "").splitlines():
+        inner = line[9:] if line.startswith("worktree ") else ""
+        if inner and os.path.realpath(inner).startswith(real + os.sep):
+            below = folder_state(inner)
+            lost += [f"{os.path.relpath(inner, cwd)}: {x}" for x in below["lost"]]
+    for path in ignored:
+        parts = path.rstrip("/").split("/")
+        if parts[0] in (".scratch", ".superpowers"):
+            gone_with.append(path)
+        elif not MADE & set(parts) and not path.endswith((".pyc", ".log")) and parts[0] != ".claude":
+            lost.append(f"{path} is not in git")
+    return {"branch": branch, "changed": changed, "unpushed": (unpushed or "").splitlines(), "lost": lost[:8], "gone_with": gone_with[:8],
+            "last": git(cwd, "log", "-1", "--format=%h %s (%cr)")}
+
+
 def peek(ask):
-    for s in read({**ask, "offsets": {}, "first_look": True})["sessions"]:
+    for s in read(ask).get("sessions", []):
         if ask["name"] in (s["name"], s["id"], s["job"]):
-            cwd = s["cwd"]
-            here = os.path.isdir(cwd) and git(cwd, "rev-parse", "--is-inside-work-tree") == "true"
-            changed = git(cwd, "status", "--porcelain") if here else None
-            s["git"] = {"branch": git(cwd, "branch", "--show-current"), "changed": changed.splitlines() if changed is not None else None,
-                        "unpushed": (git(cwd, "log", "--oneline", "HEAD", "--not", "--remotes") or "").splitlines(),
-                        "last": git(cwd, "log", "-1", "--format=%h %s (%cr)")} if here else None
+            s["git"] = folder_state(s["cwd"]) if os.path.isdir(s["cwd"]) and git(s["cwd"], "rev-parse", "--is-inside-work-tree") == "true" else None
+            s["main"] = os.path.isdir(os.path.join(s["cwd"], ".git"))
             return s
     return None
 

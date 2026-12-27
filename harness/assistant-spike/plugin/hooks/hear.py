@@ -1,9 +1,10 @@
 """Keeps what the owner types before the assistant reads it."""
-import hashlib, os, re, subprocess, sys
+import os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-TAGGED = re.compile(r"^\s*(<(assistant-start|cross-session-message|agent-message|task-notification|system-reminder|local-command|command-)|\[SYSTEM|"
+TAGGED = re.compile(r"^\s*(<(assistant-start|cross-session-message|agent-message|task-notification|system-reminder|local-command|command-)|\[SYSTEM NOTIFICATION|"
                     r"\[Cross-session|This session is being continued)")
+COMMAND = re.compile(r"^\s*/([a-z][\w:-]*\s*$|(compact|model|effort|pane|rename|crew:\S+|loop|context|clear|btw)\s)")
 PICTURE = re.compile(r"\[Image[^\]]*?source: ([^\]]+)\]|(?<![\w/])((?:~|/)[^\s'\"\]]+\.(?:png|jpe?g|gif|webp))", re.I)
 
 
@@ -12,14 +13,10 @@ def approve(store):
     page = store.list().get("setup")
     if not page or page.get("approved"):
         return "There is no set-up page to approve."
-    hashes = []
-    for name in {s["check"].split()[0] for s in page["stages"] if s.get("check")}:
-        path = store.path(f"checks/{name}")
-        if os.path.exists(path):
-            with open(path, "rb") as f:
-                hashes.append(hashlib.sha256(f.read()).hexdigest())
+    if store.hashes(page["stages"]) != page.get("hashes"):
+        return "Not approved: a check was changed after the owner saw the page. Propose it again and say so in one line."
     with store.lock():
-        store.write("settings.json", {**store.settings(), "approved": hashes})
+        store.write("settings.json", {**store.settings(), "approved": list(page["hashes"].values())})
 
     def apply(data):
         data["stages"] = [{k: s[k] for k in ("name", "group", "check", "kinds", "out") if s.get(k)} for s in page["stages"]]
@@ -33,7 +30,7 @@ def approve(store):
 
 def hear(text, store, images=()):
     """What the assistant is told about it, or None when it isn't the owner's."""
-    if TAGGED.match(text) or not text.strip() or re.match(r"^\s*/[a-z][\w:-]*(\s|$)", text):
+    if TAGGED.match(text) or not text.strip() or COMMAND.match(text):
         return None
     word = text.strip().lower().rstrip(".!")
     if word == "approve":
@@ -47,7 +44,9 @@ def hear(text, store, images=()):
     if number:
         which, word = number.groups()
         for q in store.read("questions.json", []):
-            if q["open"] and q["who"] == "assistant" and (not which or q["id"].lower() == which) and len(q["options"]) >= int(word):
+            if q["open"] and q["who"] == "assistant" and (not which or q["id"].lower() == which):
+                if len(q["options"]) < int(word):
+                    break
                 chosen = q["options"][int(word) - 1]
                 store.answered(q["id"], chosen)
                 return f"The owner answered {q['id']} ({q['text']}): {chosen}. Act on it. It is no new request."

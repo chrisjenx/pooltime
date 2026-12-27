@@ -16,6 +16,11 @@ def now():
     return int(time.time())
 
 
+def clean(text):
+    """Half a character (a cut emoji) can't be written to a file."""
+    return text.encode("utf-8", "replace").decode() if isinstance(text, str) else text
+
+
 def squash(text):
     return re.sub(r"\s+", " ", text).strip().casefold()
 
@@ -44,7 +49,7 @@ class Store:
 
     def write(self, name, value):
         fd, tmp = tempfile.mkstemp(dir=self.dir, prefix="." + name)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
             json.dump(value, f, ensure_ascii=False, indent=1)
             f.flush()
             os.fsync(f.fileno())
@@ -64,7 +69,7 @@ class Store:
 
     def add_line(self, name, value):
         path = self.path(name)
-        data = (json.dumps(value, ensure_ascii=False) + "\n").encode()
+        data = (json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8", "replace")
         with open(path, "ab") as f:
             if f.tell():
                 with open(path, "rb") as r:
@@ -125,11 +130,14 @@ class Store:
         return list(found.values())
 
     def hear(self, text, source="owner", key=None, images=(), at=None, note=False):
+        text = clean(text)
         with self.lock():
             messages = self.messages()
             for message in messages:
                 if key and message.get("key") == key:
                     return message["id"], False
+                if key and message["source"] == source and message["text"] == text and abs(message["at"] - (at or now())) < 600:
+                    return message["id"], False  # queued, then shown again as a message of its own
             mid = f"M{len(messages) + 1}"
             self.add_line("messages.jsonl", {
                 "id": mid, "at": at or now(), "text": text, "images": list(images), "source": source,
@@ -149,15 +157,22 @@ class Store:
         if not wanted and not left:
             raise Refused("Say what became of the message: requests, left_out, or both.")
         whole = squash(message["text"])
-        for quote in [r.get("words", "") for r in wanted] + [q.get("quote", "") for q in left]:
-            if not squash(quote) or squash(quote) not in whole:
+        quotes = [squash(clean(r.get("words", ""))) for r in wanted] + [squash(clean(q.get("quote", ""))) for q in left]
+        if quotes == ["*"]:  # all of it is no request
+            quotes = [whole]
+        for quote in quotes:
+            if not quote or quote not in whole:
                 raise Refused(f"These words are not in {mid}: {quote!r}. Quote the owner exactly.")
+        missed = uncovered(whole, quotes)
+        if missed:
+            raise Refused("Nothing says what became of these parts. Add them to a request's words, or to left_out with why:\n" + "\n".join(missed))
         for q in left:
             if not q.get("why"):
                 raise Refused("Say why each left out part is no request.")
 
-        def apply(data):
-            return [self.new(data, r, mid.upper(), message) for r in wanted]
+        def apply(data):  # a sort that was cut off half way has made some of them already
+            had = {(r["from"], r["title"]): r for r in data["requests"]}
+            return [had.get((mid.upper(), (r.get("title") or "").strip())) or self.new(data, r, mid.upper(), message) for r in wanted]
 
         made = self.change("sorted", apply, message=mid.upper()) if wanted else []
         with self.lock():
@@ -168,9 +183,8 @@ class Store:
         title = (given.get("title") or "").strip()
         if not title or len(title) > TITLE:
             raise Refused(f"A title has 1 to {TITLE} characters: {title!r} has {len(title)}.")
-        if given.get("parent"):
-            if self.find(data, given["parent"]).get("parent"):
-                raise Refused("Only one level of parts.")
+        self.can_be_part(data, None, given.get("parent"))
+        self.known_kind(data, given.get("kind"))
         number = max([int(r["id"][1:]) for r in data["requests"]] or [0]) + 1
         first = data["stages"][0]["name"] if data["stages"] else "asked"
         request = {
@@ -182,6 +196,18 @@ class Store:
             "asked_at": message["at"] if message else now(), "last_sign": now(), "done_at": None}
         data["requests"].append(request)
         return request
+
+    def can_be_part(self, data, rid, parent):
+        if not parent:
+            return
+        if self.find(data, parent)["parent"] or parent.upper() == rid or any(r["parent"] == rid for r in data["requests"] if rid):
+            raise Refused("Only one level of parts.")
+
+    @staticmethod
+    def known_kind(data, kind):
+        kinds = {k for s in data["stages"] for k in s.get("kinds") or []}
+        if kind and kind not in kinds:
+            raise Refused(f"There is no kind {kind!r}. The stages have: {', '.join(sorted(kinds)) or 'none'}.")
 
     # stages
 
@@ -199,6 +225,27 @@ class Store:
                 request["stage"] = stage["name"]
                 return
 
+    def said(self, rid, stage, proof):
+        """A stage told by a session: only where pooltime can't see for itself."""
+        data = self.list()
+        request, known = self.find(data, rid), next((s for s in data["stages"] if s["name"] == stage), None)
+        if known and known["group"] == "yours":
+            raise Refused(f"{stage} is the owner's: `asks question`.")
+        if known and known.get("check"):
+            answer, why = self.run_check(known["check"], request)
+            if answer != "unknown":
+                raise Refused(f"{stage} has a check, and it says {answer}: {why}")
+        return self.passed(rid, stage, "session", proof)
+
+    def undone(self, rid, stage, why):
+        def apply(data):
+            request = self.find(data, rid)
+            request["passed"].pop(stage, None)
+            self.move_on(data, request)
+            return request
+
+        return self.change("no longer passed", apply, stage=stage, text=why)
+
     def passed(self, rid, stage, by, proof):
         def apply(data):
             request = self.find(data, rid)
@@ -215,6 +262,9 @@ class Store:
         return self.change("passed", apply, stage=stage, by=by)
 
     def close(self, rid, note, owner=False):
+        if not owner:
+            self.check(rid)
+
         def apply(data):
             request = self.find(data, rid)
             left = self.open_stages(data, request)
@@ -229,6 +279,14 @@ class Store:
         return self.change("closed", apply, note=note, by="owner" if owner else "assistant")
 
     # checks
+
+    def hashes(self, stages):
+        """What the check scripts of these stages are now."""
+        out = {}
+        for name in {s["check"].split()[0] for s in stages if s.get("check")}:
+            with contextlib.suppress(OSError), open(self.path(f"checks/{name}"), "rb") as f:
+                out[name] = hashlib.sha256(f.read()).hexdigest()
+        return out
 
     def approved(self, name):
         try:
@@ -266,17 +324,21 @@ class Store:
     def check(self, only=None):
         data = self.list()
         jobs = [(r, s) for r in data["requests"] if not r["done_at"] and (not only or r["id"] == only.upper())
-                for s in self.stages_for(data, r) if s.get("check") and s["name"] not in r["passed"] or
-                s.get("check") and r["passed"].get(s["name"], {}).get("by") == "session"]
+                for s in self.stages_for(data, r) if s.get("check") and r["passed"].get(s["name"], {}).get("by") != "owner"]
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             answers = list(pool.map(lambda job: self.run_check(job[1]["check"], job[0]), jobs))
         news = []
         for (request, stage), (answer, proof) in zip(jobs, answers):
-            if answer == "passed":
+            before = request["passed"].get(stage["name"])
+            if answer == "passed" and not (before and before["by"] == "check"):
                 self.passed(request["id"], stage["name"], "check", proof)
                 news.append(f"{request['id']} passed {stage['name']}: {proof}")
+            elif answer == "not yet" and before:
+                self.undone(request["id"], stage["name"], proof)
+                news.append(f"{request['id']} is no longer past {stage['name']}: {proof}")
         blind = {f"{r['id']} {s['name']}": proof for (r, s), (answer, proof) in zip(jobs, answers) if answer == "unknown"}
-        self.write("blind.json", blind)
+        if not only:
+            self.write("blind.json", blind)
         return news, blind
 
     def quiet(self):
@@ -322,6 +384,18 @@ class Store:
         raise Refused(f"{qid} is not open.")
 
 
+def uncovered(whole, quotes):
+    """The parts of a message that no quote covers and that are long enough to ask for something."""
+    covered = [False] * len(whole)
+    for quote in quotes:
+        at = whole.find(quote)
+        while at >= 0:
+            covered[at:at + len(quote)] = [True] * len(quote)
+            at = whole.find(quote, at + 1)
+    left = "".join("\0" if c else x for x, c in zip(whole, covered)).split("\0")
+    return [part.strip(" .,;:!?-") for part in left if len(re.findall(r"\w+", part)) >= 4]
+
+
 def gh(args, limit):
     done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=limit)
     if done.returncode:
@@ -344,7 +418,10 @@ def pr_merged(request, _args, limit):
 
 def pr_checks(request, _args, limit):
     for u in linked(request, "pull"):
-        for c in gh(["pr", "view", u, "--json", "statusCheckRollup"], limit)["statusCheckRollup"]:
+        checks = gh(["pr", "view", u, "--json", "statusCheckRollup"], limit)["statusCheckRollup"]
+        if not checks:
+            return "not yet", "no checks have run"
+        for c in checks:
             if (c.get("conclusion") or c.get("state") or "PENDING") not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
                 return "not yet", f"{c.get('name') or c.get('context')}: {(c.get('conclusion') or c.get('state') or 'running').lower()}"
     return ("passed", "all checks passed") if linked(request, "pull") else ("not yet", "no pull request")

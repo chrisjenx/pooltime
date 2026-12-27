@@ -1,10 +1,10 @@
 """Looks at the project's sessions on every machine and writes down what is new. One process per project."""
-import calendar, concurrent.futures, json, os, re, signal, subprocess, sys, time
+import calendar, concurrent.futures, fcntl, json, os, re, signal, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from store import LONG, Store, now  # noqa: E402
 
-EVERY, HOLD, CHECKS, STILL = 60, 180, 600, 4 * 3600
+EVERY, HOLD, IDLE, CHECKS, STILL = 60, 180, 1200, 600, 4 * 3600
 HERE = os.path.dirname(os.path.realpath(__file__))
 
 
@@ -27,7 +27,8 @@ def run_on(machine, ask, limit=20):
     command = [sys.executable, "-I", "-"] if machine == "." else ["pooltime", "ssh", machine, "--", "python3 -I -"]
     try:
         done = subprocess.run(command, input=script, capture_output=True, text=True, timeout=limit)
-        return json.loads(done.stdout) if done.returncode == 0 else None
+        answer = json.loads(done.stdout) if done.returncode == 0 else None
+        return None if isinstance(answer, dict) and answer.get("error") else answer
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
@@ -39,34 +40,36 @@ class Collector:
         self.store = store
         self.s = store.settings()
 
-    def event(self, state, text, urgent=False):
-        if text not in state["said"]:
-            state["said"][text] = now()
-            self.store.add_line("events.jsonl", {"at": now(), "text": text, "urgent": urgent})
+    def event(self, state, text, urgent=False, key=None, idle=None):
+        """Said once for a key: what happened to whom, and when."""
+        key = key or text
+        if key not in state["said"]:
+            state["said"][key] = now()
+            self.store.add_line("events.jsonl", {"at": now(), "text": text, "urgent": urgent, **({"idle": idle} if idle else {})})
 
     def took(self, answers):
         store, state = self.store, self.store.read("collect.json", {"seen": {}, "said": {}, "down": [], "looks": 0})
-        state["said"] = {t: at for t, at in state["said"].items() if now() - at < 86400}
-        first = not state["looks"]
+        state["said"] = {t: at for t, at in state["said"].items() if now() - at < 7 * 86400}
         me, started = self.s.get("assistant"), store.read("started.json", [])
         here = []
         for machine, answer in answers.items():
             if answer is None:
                 if machine not in state["down"]:
                     state["down"].append(machine)
-                    self.event(state, f"can't reach {machine}: its sessions show as they were")
+                    self.event(state, f"can't reach {machine}: its sessions show as they were", key=f"away:{machine}")
                 continue
             if machine in state["down"]:
                 state["down"].remove(machine)
-                state["said"].pop(f"can't reach {machine}: its sessions show as they were", None)
+                state["said"].pop(f"away:{machine}", None)
             here += [{**s, "machine": machine} for s in answer["sessions"]]
         # A session that is moving is on two machines: the one written last counts.
         latest = {}
         for s in sorted(here, key=lambda s: s.get("written") or 0):
             latest[s["id"]] = s
+        met = state.setdefault("met", [])  # machines looked at before: what they have at the first look is no news
         shown, open_keys = [], set()
         for sid, s in latest.items():
-            before = state["seen"].get(sid)
+            before, first = state["seen"].get(sid), s["machine"] not in met
             mine = s["name"] == me
             active = s["state"] == "working" and (s["tempo"] == "active" or bool(s["running"]))
             last = max(s.get("written") or 0, seconds(s["updated"]))
@@ -79,22 +82,24 @@ class Collector:
             if not mine:
                 self.words(state, s, before, started)
                 if before is None and not first:
-                    self.event(state, f"new session: {s['name']}: {one_line(s['detail'] or s['said'])}")
+                    self.event(state, f"new session: {s['name']}: {one_line(s['detail'] or s['said'])}", key=f"new:{sid}")
                 open_keys |= self.asks(state, s)
                 self.moved(state, s, before, active, last, first)
-            state["seen"][sid] = {"offset": s["offset"], "machine": s["machine"], "name": s["name"], "state": s["state"], "active": active,
+            state["seen"][sid] = {"look": s["look"] or (before or {}).get("look"), "machine": s["machine"], "name": s["name"], "state": s["state"], "active": active,
                                   "last": last, "gone": False, "still": (before or {}).get("still")}
         for sid, seen in state["seen"].items():
             if sid not in latest and not seen["gone"] and answers.get(seen["machine"]) is not None:
                 seen["gone"] = True
                 if seen["name"] != me:
-                    self.event(state, f"gone: {seen['name']}")
+                    self.event(state, f"gone: {seen['name']}", key=f"gone:{sid}:{seen['last']}")
             elif sid not in latest and not seen["gone"] and seen["name"] != me:
                 old = next((o for o in store.read("sessions.json", {"sessions": []})["sessions"] if o["id"] == sid), None)
                 shown += [old] if old else []
-        self.settle(open_keys, {s["name"] for s in here})
+        state["met"] = sorted({*met, *(m for m, a in answers.items() if a is not None)})
+        self.settle(open_keys, set(latest) | {sid for sid, seen in state["seen"].items() if seen["gone"]})
         for r, quiet in store.quiet():
-            self.event(state, f"quiet: {r['id']} {r['title']}: no sign of life for {quiet // 3600}h, with {', '.join(r['who']) or 'nobody'}")
+            self.event(state, f"quiet: {r['id']} {r['title']}: no sign of life for {quiet // 3600}h, with {', '.join(r['who']) or 'nobody'}",
+                       key=f"quiet:{r['id']}:{now() - quiet}")
         state["looks"] += 1
         store.write("sessions.json", {"at": now(), "sessions": sorted(shown, key=lambda s: s["name"])})
         store.write("collect.json", state)
@@ -102,7 +107,7 @@ class Collector:
 
     def words(self, state, s, before, started):
         for w in s["owner"]:
-            by_me = w["first"] and s["name"] in started
+            by_me = w["first"] and s["id"] in started
             if by_me:
                 continue
             source = f"start of {s['name']}" if w["first"] else f"worker {s['name']}"
@@ -110,7 +115,7 @@ class Collector:
             mid, new = self.store.hear(w["text"], source=source, key=w["key"], at=seconds(w["at"]) or None, note=note)
             if new:
                 what = "began with, from the owner or another session" if w["first"] else "the owner wrote there"
-                self.event(state, f"{s['name']}: {what}: {mid}{'' if note else ' (to sort)'}: \"{one_line(w['text'])}\"", urgent=not note)
+                self.event(state, f"{s['name']}: {what}: {mid}{'' if note else ' (to sort)'}: \"{one_line(w['text'])}\"", urgent=not note, key=f"wrote:{mid}")
 
     def asks(self, state, s):
         """The questions a session has for the owner now, by their keys."""
@@ -121,14 +126,14 @@ class Collector:
                 keys.add(key)
                 qid, new = self.store.ask(q.get("question", ""), [o.get("label", "") for o in q.get("options", [])], who=s["name"], key=key)
                 if new:
-                    self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(q.get('question'))}", urgent=True)
+                    self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(q.get('question'))}", urgent=True, key=f"asks:{key}")
         needs = s["needs"] or (s["detail"] if s["state"] == "blocked" and s["tempo"] != "active" else None)
         if needs and not s["dialogs"]:
             key = f"{s['id']}:needs:{one_line(needs, 300)}"
             keys.add(key)
             qid, new = self.store.ask(one_line(needs, 300), who=s["name"], key=key, detail=s["said"][-600:])
             if new:
-                self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(needs)}", urgent=True)
+                self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(needs)}", urgent=True, key=f"asks:{key}:{now()}")
         return keys
 
     def settle(self, open_keys, reached):
@@ -136,24 +141,25 @@ class Collector:
         with self.store.lock():
             asked, changed = self.store.read("questions.json", []), False
             for q in asked:
-                if q["open"] and q.get("key") and q["key"] not in open_keys and q["who"] in reached:
+                if q["open"] and q.get("key") and q["key"] not in open_keys and q["key"].split(":")[0] in reached:
                     q.update(open=False, settled="no longer asked there", answered_at=now())
                     changed = True
             if changed:
                 self.store.write("questions.json", asked)
 
     def moved(self, state, s, before, active, last, first):
-        name = s["name"]
+        name, sid = s["name"], s["id"]
         if first or not before:
             return
         if s["state"] == "failed" and before["state"] != "failed":
-            self.event(state, f"failed: {name}: {one_line(s['detail'])}", urgent=True)
+            self.event(state, f"failed: {name}: {one_line(s['detail'])}", urgent=True, key=f"failed:{sid}:{last}")
         elif s["state"] == "stopped" and before["state"] != "stopped":
-            self.event(state, f"stopped: {name}: {one_line(s['detail'])}")
+            self.event(state, f"stopped: {name}: {one_line(s['detail'])}", key=f"stopped:{sid}:{last}")
         elif before["active"] and not active and not s["needs"]:
-            self.event(state, f"idle: {name}: {one_line(s['said'].splitlines()[-1] if s['said'] else s['detail'])}")
+            self.event(state, f"idle: {name}: {one_line(s['said'].splitlines()[-1] if s['said'] else s['detail'])}",
+                       key=f"idle:{sid}:{last}", idle=sid)
         if s["state"] == "working" and not active and now() - last > STILL and before.get("still") != last:
-            self.event(state, f"still for {(now() - last) // 3600}h though it says it works: {name}: {one_line(s['detail'])}")
+            self.event(state, f"still for {(now() - last) // 3600}h though it says it works: {name}: {one_line(s['detail'])}", key=f"still:{sid}:{last}")
             before["still"] = last
 
     def others(self, state):
@@ -163,7 +169,9 @@ class Collector:
             seen, name = other.read("collect.json", {}), other.settings().get("assistant", folder)
             why = self.down(other, seen)
             if why:
-                self.event(state, f"the {name} is down: {why}. Tell the owner with fleet_needs_you.", urgent=True)
+                self.event(state, f"the {name} is down: {why}. Tell the owner with fleet_needs_you.", urgent=True, key=f"down:{folder}")
+            else:
+                state["said"].pop(f"down:{folder}", None)
 
     @staticmethod
     def down(store, seen):
@@ -182,8 +190,8 @@ class Collector:
 
     def look(self):
         seen = self.store.read("collect.json", {"seen": {}, "looks": 0})
-        ask = {"profile": self.s["profile"], "project": self.s["project"], "first_look": not seen["looks"],
-               "offsets": {sid: s["offset"] for sid, s in seen["seen"].items()}}
+        ask = {"profile": self.s["profile"], "project": self.s["project"], "since": self.s["since"],
+               "looks": {sid: s["look"] for sid, s in seen["seen"].items() if s.get("look")}}
         machines = self.s["machines"]
         with concurrent.futures.ThreadPoolExecutor(len(machines)) as pool:
             return dict(zip(machines, pool.map(lambda m: run_on(m, ask), machines)))
@@ -194,14 +202,21 @@ def back_up(store):
     if where:
         source = subprocess.Popen(["tar", "-C", store.dir, "-cf", "-", "."], stdout=subprocess.PIPE)
         target = f"mkdir -p {where} && tar -C {where} -xf -"
-        subprocess.run(["pooltime", "ssh", store.settings()["backup_on"], "--", target], stdin=source.stdout, timeout=60, capture_output=True)
+        done = subprocess.run(["pooltime", "ssh", store.settings()["backup_on"], "--", target], stdin=source.stdout, timeout=60, capture_output=True, text=True)
         source.wait()
+        if done.returncode or source.returncode:
+            raise OSError(f"the copy to {store.settings()['backup_on']} failed: {done.stderr.strip()[-120:]}")
 
 
 def main(folder):
     store = Store(folder)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    checked = 0
+    held = open(store.path(".collector"), "a")
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("one collects for this project already")
+    checked = copied = 0
     while store.settings().get("on"):
         began = time.time()
         try:
@@ -216,7 +231,15 @@ def main(folder):
                 for n in news:
                     c.event(state, n)
                 store.write("collect.json", state)
-                back_up(store)
+                try:
+                    back_up(store)
+                    copied = time.time()
+                    state["said"].pop("copy", None)
+                except (OSError, subprocess.TimeoutExpired) as why:
+                    store.add_line("collect.log", {"at": now(), "error": str(why)})
+                    if time.time() - copied > 6 * 3600:
+                        c.event(state, f"The list has no fresh copy on {store.settings()['backup_on']}. Tell the owner.", key="copy")
+                store.write("collect.json", state)
         except Exception as why:  # noqa: BLE001 - one bad look must not end it
             store.add_line("collect.log", {"at": now(), "error": f"{type(why).__name__}: {why}"})
         time.sleep(max(5, EVERY - (time.time() - began)))

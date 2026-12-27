@@ -8,6 +8,8 @@ from store import Store  # noqa: E402
 
 ALLOWED = """asks show
 asks note R1 'costs $(5) `x`'
+gh pr list --json number --jq '.[] | {n: .number}'
+git log --oneline | sort | uniq -c
 asks sort M1 drafts/m1.json
 sessions next
 sessions
@@ -48,6 +50,16 @@ gh release create v1
 gh workflow run deploy
 cat a > b
 cat a | sh
+cat $HOME/.aws/credentials
+cat .env
+sort ~/.netrc
+uniq a b
+echo $SOME_TOKEN
+git diff --no-index /dev/null README.md
+gh issue create --title x --body-file ~/.netrc
+gh issue create --title x -F README.md
+cat {a,b}
+grep -f pats x
 cat a 2> b
 ls & sleep 1
 sessions next | head
@@ -107,14 +119,37 @@ class Hooks(unittest.TestCase):
 
     def test_removal(self):
         self.s.write("sessions.json", {"sessions": [{"name": "a", "id": "1", "job": "j"}, {"name": "b", "id": "2"}]})
-        self.s.write("started.json", ["a"])
+        self.s.write("started.json", ["1"])
         remove = lambda name: self.guard("mcp__f__fleet_remove", session=name)  # noqa: E731
-        self.assertIn("didn't start", remove("b"))
-        self.assertIn("safe-to-remove", remove("a"))
-        self.s.write("safe.json", {"a": {"safe": True, "at": time.time()}})
-        self.assertIsNone(remove("a"))
-        self.s.write("safe.json", {"a": {"safe": True, "at": time.time() - 700}})
+        self.assertIn("didn't start", remove("2"))
+        self.assertIn("its id: 1", remove("a"))
+        self.assertIn("safe-to-remove", remove("1"))
+        self.s.write("safe.json", {"1": {"safe": True, "at": time.time()}})
+        self.assertIsNone(remove("1"))
         self.assertTrue(remove("a"))
+        self.s.write("safe.json", {"1": {"safe": True, "at": time.time() - 700}})
+        self.assertTrue(remove("1"))
+
+    def test_only_this_project(self):
+        self.s.write("sessions.json", {"sessions": [{"name": "a", "id": "1", "job": "j", "machine": "m2"}]})
+        send, begin = (lambda to: self.guard("SendMessage", to=to)), (lambda **g: self.guard("mcp__f__fleet_start", **g))
+        for to in ("a", "a (m2)", "a [3fa9c1]", "uds:/tmp/x"):
+            self.assertIsNone(send(to), to)
+        self.assertTrue(send("someone else"))
+        self.assertIsNone(begin(project="O/Shop", name="new"))
+        self.assertIsNone(begin(project="shop", name="new"))
+        for given in ({"project": "o/other", "name": "n"}, {"folder": True, "name": "n"}, {"project": "shop", "name": "a"}):
+            self.assertTrue(begin(**given), given)
+
+    def test_reading(self):
+        for path in ("README.md", self.s.path("list.json"), "src/keys.rs", "docs/secret-santa.md"):
+            self.assertIsNone(self.guard("Read", file_path=path), path)
+        for path in ("~/.netrc", "/etc/hosts", ".env", "config/.env.local", "certs/a.pem", "~/.aws/credentials", "../../x"):
+            self.assertTrue(self.guard("Read", file_path=path), path)
+            self.assertTrue(self.guard("Bash", command=f"cat {path}"), path)
+        self.assertTrue(self.guard("Grep", pattern="x", path="~"))
+        self.assertIsNone(self.guard("Grep", pattern="x"))
+        self.assertIsNone(self.guard("SubagentHandback"))
 
     def test_heard_and_not(self):
         for t in ('<cross-session-message from="x">hi</cross-session-message>', "<task-notification>x", "/compact", "/crew:x y", " ",
@@ -124,14 +159,19 @@ class Hooks(unittest.TestCase):
         self.assertIn("M1", hear.hear("fix it [Image: source: /tmp/a b.png] and ~/x/y.jpg", self.s))
         self.assertEqual(self.s.messages()[0]["images"], ["/tmp/a b.png", "~/x/y.jpg"])
         self.assertIn("M2", hear.hear("/ is slow on the site", self.s))
+        self.assertIn("M3", hear.hear("/settings is broken, fix it", self.s))
+        self.assertIn("M4", hear.hear("[SYSTEM tray icon is missing \ud83d", self.s))
+        for t in ("/compact keep the list", "/crew:x", "/pane"):
+            self.assertIsNone(hear.hear(t, self.s), t)
         self.assertIn("nothing else", hear.hear("List", self.s))
 
     def test_number_answers_the_top_question(self):
         self.s.ask("From a worker?", ["x"], who="cart", key="k")
         self.s.ask("Which?", ["A", "B"])
-        self.s.ask("Other?", ["C"])
+        self.s.ask("Other?", ["C", "D", "Delete it"])
+        self.assertIn("Kept as", hear.hear("3", self.s))
+        self.assertIn("Q3 (Other?): D", hear.hear("q3: 2", self.s))
         self.assertIn("Q2 (Which?): B", hear.hear("2", self.s))
-        self.assertIn("Q3", hear.hear("1", self.s))
         self.assertIn("Kept as", hear.hear("1", self.s))
 
     def test_approve(self):
@@ -139,6 +179,7 @@ class Hooks(unittest.TestCase):
         with open(self.s.path("checks/live"), "w") as f:
             f.write("#!/bin/sh\n")
         page = {"stages": [{"name": "asked", "group": "waiting"}, {"name": "live", "group": "done", "check": "live"}], "approved": False}
+        page["hashes"] = self.s.hashes(page["stages"])
         self.s.change("proposed", lambda d: d.update(setup=page) or [])
         self.assertFalse(self.s.approved("live"))
         self.assertIn("approved", hear.hear("Approve.", self.s))
@@ -147,13 +188,18 @@ class Hooks(unittest.TestCase):
         with open(self.s.path("checks/live"), "a") as f:
             f.write("rm -rf x\n")
         self.assertFalse(self.s.approved("live"))
+        self.s.change("proposed", lambda d: d.update(setup={**page, "approved": False}) or [])
+        self.assertIn("Not approved", hear.hear("approve", self.s))
+        self.assertFalse(self.s.approved("live"))
 
     def test_stop(self):
         self.assertEqual(stop.reason(self.s, False, None)[0], "watch")
         self.assertEqual(stop.reason(self.s, True, "watch"), (None, None))
         self.s.hear("x")
         self.assertEqual(stop.reason(self.s, True, "watch")[0], ["M1"])
-        self.s.write("waiting.json", {"pid": os.getpid()})
+        self.s.write("waiting.json", {"pid": os.getpid(), "beat": time.time() - 300})
+        self.assertEqual(stop.reason(self.s, False, ["M1"])[0], "watch")
+        self.s.write("waiting.json", {"pid": os.getpid(), "beat": time.time()})
         self.assertEqual(stop.reason(self.s, True, ["M1"]), (None, None))
         self.s.sort("M1", {"left_out": [{"quote": "x", "why": "y"}]})
         self.assertEqual(stop.reason(self.s, False, None), (None, None))
@@ -175,8 +221,10 @@ class Hooks(unittest.TestCase):
         self.assertEqual(run("hear", hook_event_name="UserPromptSubmit", agent_id="sub", prompt="look"), "")
         self.assertIn("M1", run("hear", **me, prompt="do it"))
         self.assertIn("block", run("stop", **me, stop_hook_active=False))
-        run("guard", **me, tool_name="mcp__pooltime-fleet__fleet_start", tool_input={"name": "cart", "prompt": "x"})
-        self.assertEqual(self.s.read("started.json", []), ["cart"])
+        sid = "0a1b2c3d-0000-4000-8000-00000000000a"
+        run("started", **me, tool_name="mcp__pooltime-fleet__fleet_start", tool_response=[{"type": "text", "text": f"Started cart ({sid})"}])
+        self.assertEqual(self.s.read("started.json", []), [sid])
+        self.assertIn("deny", run("guard", outside, agent_type="crew:assistant", hook_event_name="PreToolUse", tool_name="Read", tool_input={}))
 
 
 if __name__ == "__main__":

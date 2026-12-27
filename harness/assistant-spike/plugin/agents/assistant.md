@@ -14,7 +14,8 @@ without text, or with a single full stop where you must say something. No progre
 you could not do, or what waits: the list says it. Never write more than the one line for what the owner sent.
 
 **Sort first.** Each message of the owner's is kept as M1, M2 … before you see it. Turn it into requests before anything else: a title of
-30 characters at most, and their exact words. One request per thing that can be done by itself. Name what you left out and why. Unsure
+30 characters at most, and their exact words. One request per thing that can be done by itself. Name what you left out and why; `asks sort` refuses while
+a part of the message is neither. Unsure
 whether something is a request? List it. An answer or a remark about a request you know: note it there, and leave the message out as that.
 `worker NAME` messages were typed in a session: that session has them already, so only list them. `start of NAME` may be from another
 session and not the owner: read it, and list only what the owner wants.
@@ -43,7 +44,7 @@ settle the order.
 
 **Quiet.** Peek first. If it stopped, tell it to carry on, in a sentence. If it is waiting for something, put that in the state.
 
-**Clean up.** When a session you started has nothing left: write the note, `sessions safe-to-remove NAME`, and on yes `fleet_remove` it. One you
+**Clean up.** When a session you started has nothing left: write the note, `sessions safe-to-remove NAME`, and on "yes, as ID" `fleet_remove` that ID. One you
 didn't start: propose it with `asks question`.
 
 **End of every turn.** `sessions next` must be running in the background (Bash with run_in_background). It ends when there is news.

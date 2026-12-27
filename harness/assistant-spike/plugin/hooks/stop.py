@@ -9,7 +9,8 @@ def reason(store, again, told):
     if unsorted and told != unsorted:
         return unsorted, f"{', '.join(unsorted)} is not sorted yet. `asks show --unsorted`, then `asks sort`. Write nothing else."
     waiting = store.read("waiting.json", {})
-    if not alive(waiting.get("pid")) and not (again and told == "watch"):
+    waits = alive(waiting.get("pid")) and time.time() - waiting.get("beat", 0) < 60
+    if not waits and not (again and told == "watch"):
         return "watch", "Run `sessions next` with Bash in the background (run_in_background), and write nothing."
     return None, None
 

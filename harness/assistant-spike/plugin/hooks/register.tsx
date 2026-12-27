@@ -17,8 +17,10 @@ export const register: Register = on => {
       const lines: Line[] = ran.exitCode === 0 ? JSON.parse(ran.stdout) : [{ p: [{ t: `No list: ${ran.stderr.slice(0, 200)}`, c: 'error' }] }]
       await update($, shown, was => (JSON.stringify(was.lines) === JSON.stringify(lines) ? was : { ...was, lines }))
     }
-    await load().catch(() => {})
-    $.clock.every(2000, () => load().catch(() => {}))
+    const careful = () =>
+      load().catch(why => update($, shown, was => ({ ...was, lines: [{ p: [{ t: `The list can't be shown: ${String(why).slice(0, 160)}`, c: 'error' }] }] })))
+    await careful()
+    $.clock.every(2000, careful)
     await $.command.register({ name: 'pane', description: 'Show the list beside the chat' })
     void $.ui.open({ id: PANE, title: 'List' })
     return next(e)

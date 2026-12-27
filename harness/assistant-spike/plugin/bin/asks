@@ -102,8 +102,14 @@ def main():
                 key, _, value = pair.partition("=")
                 if key in ("who", "links"):
                     r[key] = [v.strip() for v in value.split(",") if v.strip()]
-                elif key in ("title", "state", "kind", "parent"):
-                    r[key] = value or None if key in ("kind", "parent") else value
+                elif key == "parent":
+                    store.can_be_part(data, r["id"], value)
+                    r[key] = value.upper() or None
+                elif key == "kind":
+                    store.known_kind(data, value)
+                    r[key] = value or None
+                elif key in ("title", "state"):
+                    r[key] = value
                 else:
                     raise Refused(f"{key} can't be set. A stage passes with `asks pass` or a check.")
             if not r["title"] or len(r["title"]) > 30:
@@ -121,7 +127,7 @@ def main():
     elif command == "pass":
         if named.get("by") != "session":
             raise Refused("Only `--by session` here. Checks and the owner pass a stage by themselves.")
-        store.passed(plain[0], plain[1], "session", named.get("proof") or "said so")
+        store.said(plain[0], plain[1], named.get("proof") or "said so")
     elif command == "check":
         news, blind = store.check(plain[0] if plain else None)
         print("\n".join(news + [f"unknown: {k}: {v}" for k, v in blind.items()]) or "nothing new")
@@ -154,6 +160,8 @@ def main():
         store.close(plain[0], named["note"])
     elif command == "propose":
         page = file()
+        if not isinstance(page, dict) or not page.get("stages"):
+            raise Refused("A set-up page has stages. Give the whole page, also for a small change.")
         long = [s["name"] for s in page.get("stages", []) if len(s.get("name", "")) > 14]
         long += [w for key, most in (("wrong", 90), ("looks", 60), ("questions", 140)) for w in page.get(key, []) if len(w) > most]
         if len(page.get("tried", "")) > 40:
@@ -170,7 +178,7 @@ def main():
                 raise Refused(f"There is no check {check[0]}. Built in: {', '.join(BUILT_IN)}.")
 
         def apply(data):
-            data["setup"] = {**page, "at": now(), "approved": False}
+            data["setup"] = {**page, "at": now(), "approved": False, "hashes": store.hashes(page["stages"])}
             return []
         store.change("proposed", apply)
         print("The owner sees it in the pane. It holds once they approve.")

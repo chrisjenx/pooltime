@@ -19,7 +19,7 @@ class Asks(unittest.TestCase):
     def one(self, title="Bigger buttons"):
         mid, _ = self.s.hear("Please make the  buttons\nbigger. Nice work btw")
         return self.s.sort(mid, {"requests": [{"title": title, "words": "make the buttons bigger"}],
-                                 "left_out": [{"quote": "nice work", "why": "praise"}]})[0]["id"]
+                                 "left_out": [{"quote": "nice work btw", "why": "praise"}]})[0]["id"]
 
     def check(self, name, text, approve=True):
         path = self.s.path(f"checks/{name}")
@@ -44,6 +44,54 @@ class Asks(unittest.TestCase):
         m = self.s.messages()[0]
         self.assertEqual((m["status"], m["left_out"][0]["why"]), ("sorted", "praise"))
         self.assertIn("buttons\nbigger", m["text"])
+
+    def test_sort_names_what_nothing_covers(self):
+        mid, _ = self.s.hear("make the button bigger. also fix the crash on the map. and thanks")
+        one = {"requests": [{"title": "Bigger button", "words": "make the button bigger"}]}
+        with self.assertRaisesRegex(Refused, "also fix the crash on the map"):
+            self.s.sort(mid, one)
+        one["requests"].append({"title": "Map crash", "words": "fix the crash on the map"})
+        self.assertEqual(len(self.s.sort(mid, one)), 2)
+        mid, _ = self.s.hear("a long first prompt that another session wrote")
+        self.s.sort(mid, {"left_out": [{"quote": "*", "why": "from another session"}]})
+
+    def test_a_sort_cut_off_half_way(self):
+        mid, _ = self.s.hear("make it blue")
+        with open(self.s.path("messages.jsonl")) as f:
+            before = f.read()
+        self.s.sort(mid, {"requests": [{"title": "Blue", "words": "make it blue"}]})
+        with open(self.s.path("messages.jsonl"), "w") as f:
+            f.write(before)
+        self.s.sort(mid, {"requests": [{"title": "Blue", "words": "make it blue"}]})
+        self.assertEqual(len(self.s.list()["requests"]), 1)
+
+    def test_parts_and_kinds(self):
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        a, b, c = self.one("A"), self.one("B"), self.one("C")
+        put = lambda *x: subprocess.run([ASKS, "set", *x], env=env, capture_output=True).returncode  # noqa: E731
+        self.assertEqual([put(a, "parent=R99"), put(a, f"parent={a}"), put(a, "kind=app")], [1, 1, 1])
+        self.assertEqual(put(a, f"parent={b.lower()}"), 0)
+        self.assertEqual(self.s.list()["requests"][0]["parent"], b)
+        self.assertEqual([put(b, f"parent={c}"), put(c, f"parent={a}")], [1, 1])
+
+    def test_a_check_beats_what_a_session_says(self):
+        rid = self.one()
+        self.check("slow", "printf 'not yet\\topen'")
+        with self.assertRaisesRegex(Refused, "says not yet"):
+            self.s.said(rid, "main", "merged, trust me")
+        self.check("slow", "printf 'passed\\tmerged'")
+        self.s.said(rid, "live", "seen")
+        self.s.check()
+        self.check("slow", "printf 'not yet\\ta second one is open'")
+        with self.assertRaisesRegex(Refused, "main"):
+            self.s.close(rid, "done")
+        self.assertNotIn("main", self.s.list()["requests"][0]["passed"])
+
+    def test_half_a_character(self):
+        mid, _ = self.s.hear("fix \ud83d it", key="k")
+        self.assertEqual(self.s.hear("fix \ud83d it", key="k"), (mid, False))
+        self.s.ask("why \ud83d?", key="q")
+        self.assertEqual(len(self.s.messages()), 1)
 
     def test_a_bad_title_sorts_nothing(self):
         mid, _ = self.s.hear("one and two")
