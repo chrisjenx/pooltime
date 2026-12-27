@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.74.0](https://github.com/chrisjenx/pooltime/compare/v1.73.0...v1.74.0) (2026-12-27)
+
+
+### Features
+
+* **assistant:** ticket ids open at the tracker you set, and a rule a session asks for waits for your yes ([#448](https://github.com/chrisjenx/pooltime/issues/448)) ([3d6691a](https://github.com/chrisjenx/pooltime/commit/3d6691ad96e4b0f882f9c537381447efa8611468))
+* **fleet:** answer another session's question ([#445](https://github.com/chrisjenx/pooltime/issues/445)) ([923aa7b](https://github.com/chrisjenx/pooltime/commit/923aa7bfc0cb5e952cef1244f116dcc2edd0c4f6))
+
 ## [1.73.0](https://github.com/chrisjenx/pooltime/compare/v1.72.0...v1.73.0) (2026-12-27)
 
 
