@@ -18,7 +18,9 @@ use serde_json::Value;
 use super::ClaudeCli;
 use crate::fleet::ask::{is_ask, is_pooltimes};
 use crate::fleet::looks::from_home;
-use crate::fleet::server::assistant::stall::{asks_apart, owner_questions, prompts, reads_as};
+use crate::fleet::server::assistant::stall::{
+    asked_by, asked_of_dialog, owner_questions, prompts, reads_as,
+};
 
 /// How much of the transcript's end is read.
 const TAIL_BYTES: u64 = 2_000_000;
@@ -29,6 +31,8 @@ pub(crate) const MAX_SAID: usize = 20;
 pub(crate) const MAX_TEXT: usize = 20_000;
 /// The most kept of what the owner said, in bytes.
 const MAX_OWNER: usize = 400;
+/// How many of the messages typed before the last one are told of.
+const MAX_BEFORE: usize = 5;
 /// The most of an option's preview that is kept.
 const MAX_PREVIEW: usize = 2_000;
 const MAX_IMAGES: usize = 8;
@@ -74,6 +78,12 @@ impl ClaudeCli {
                         live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
                     });
                     // Unsalted they stay here.
+                    match &salt {
+                        Some(salt) => p.typed_before.iter_mut().for_each(|w| {
+                            w.lines = crate::fleet::grounds::salted(&w.lines, salt);
+                        }),
+                        None => p.typed_before.clear(),
+                    }
                     if let Some(said) = &mut p.owner_said {
                         said.lines = match &salt {
                             Some(salt) => crate::fleet::grounds::salted(&said.lines, salt),
@@ -584,6 +594,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut tools: Vec<(String, ToolCall)> = Vec::new();
     let mut said: Vec<String> = Vec::new();
     let mut said_ats: Vec<Option<u64>> = Vec::new();
+    let mut said_in: Vec<Option<String>> = Vec::new();
     let mut asks: Option<AskingMessage> = None;
     // The folder it was in for that, for each open dialog and for its last text.
     let mut asks_in: Option<String> = None;
@@ -596,10 +607,14 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut owner_said: Option<OwnerWords> = None;
     let owner = |text: &str, row: &Value| {
         let at = written_at(row).filter(|_| !is_pooltimes(text) && !text.trim().is_empty())?;
+        // The pictures of an answer from here are no words of it: it is known by what was sent.
+        let words = super::transcript::split_reply_images(text);
+        let text = words.as_ref().map_or(text, |(words, _)| words);
         let lines = crate::fleet::grounds::line_keys(text);
         let text = cut(&redact(text.trim()), MAX_OWNER);
         Some(OwnerWords { text, at, lines })
     };
+    let mut typed: Vec<OwnerWords> = Vec::new();
     // How many of `said` came before that answer.
     let mut settled = 0;
     // The message just written, with nothing after it yet, and those that led into a dialog
@@ -623,7 +638,13 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
             && row.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
         {
             // The assistant asking for something is not the owner typing.
-            owner_said = owner(first_text(&row), &row).or(owner_said);
+            if let Some(words) = owner(first_text(&row), &row) {
+                typed.push(OwnerWords {
+                    text: String::new(),
+                    ..words.clone()
+                });
+                owner_said = Some(words);
+            }
             let last = if is_ask(first_text(&row)) {
                 &mut asked_at
             } else {
@@ -669,6 +690,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                         lead = at.map(|at| (at, t.clone()));
                         said.push(t);
                         said_ats.push(at);
+                        said_in.push(folder());
                     }
                 }
                 Some("tool_use") if assistant => {
@@ -706,11 +728,40 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                             owner_said = owner(&words.join(", "), &row).or(owner_said);
                         }
                         // Unless the text still asks something that was not answered there.
-                        if !given.is_empty() && !asks_apart(&said[settled..], asks.as_ref(), &given)
-                        {
-                            answered_at = answered_at.max(written_at(&row));
-                            settled = said.len();
-                            asks = None;
+                        if !given.is_empty() {
+                            let mut open = asked_of_dialog(&said[settled..], &given);
+                            // But for what an earlier dialog asked.
+                            let at = |i: usize| said_ats[settled + i];
+                            open.retain(|(i, _)| {
+                                at(*i).is_none_or(|at| !asked_in_dialog.contains(&at))
+                            });
+                            let newest = match (open.last(), &asks) {
+                                (Some((_, its)), _) => *its,
+                                (None, Some(m)) => asked_by(&m.text, &given),
+                                (None, None) => true,
+                            };
+                            let its: Vec<u64> = (open.iter())
+                                .filter(|(_, its)| *its)
+                                .filter_map(|(i, _)| at(*i))
+                                .collect();
+                            let older = open.iter().rfind(|(_, its)| !its).map(|(i, _)| *i);
+                            match older.filter(|_| newest && !its.is_empty()) {
+                                // An older question waits on: only what was answered is over.
+                                Some(i) => {
+                                    asks = Some(AskingMessage {
+                                        text: said[settled + i].clone(),
+                                        at: at(i),
+                                    });
+                                    asks_in = said_in[settled + i].clone();
+                                    asked_in_dialog.extend(its);
+                                }
+                                None if newest => {
+                                    answered_at = answered_at.max(written_at(&row));
+                                    settled = said.len();
+                                    asks = None;
+                                }
+                                None => {}
+                            }
                         }
                         if !given.is_empty() && given.len() == d.questions.len() {
                             asked_in_dialog.extend(d.lead);
@@ -749,6 +800,8 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let said_ats: Vec<Option<u64>> = said_ats.into_iter().skip(skip_said).collect();
     let kept = asks.as_ref().and_then(|a| a.at);
     asked_in_dialog.retain(|at| kept == Some(*at) || said_ats.contains(&Some(*at)));
+    // An answered one that led into its dialog is there twice.
+    asked_in_dialog.dedup();
     let mut images = Vec::new();
     for t in &said {
         local_images(t, &mut images);
@@ -766,6 +819,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         asked_at,
         answered_at,
         owner_said,
+        typed_before: typed.into_iter().rev().skip(1).take(MAX_BEFORE).collect(),
         asked_in_dialog,
         folder,
         ..Peek::default()
@@ -1057,6 +1111,51 @@ mod tests {
         assert_eq!(folder(&[none.to_string()]), None);
     }
 
+    /// An answered dialog is over with the text that asked the same; an older question is not.
+    #[test]
+    fn a_dialogs_answer_leaves_an_older_question_open() {
+        let says = |t: &str, at: &str| {
+            let content = json!([{"type": "text", "text": t}]);
+            line(json!({"type": "assistant", "timestamp": at, "message": {"content": content}}))
+        };
+        let table = says(
+            "Should I delete the old orders table?",
+            "2026-12-01T10:00:00Z",
+        );
+        let layout = says(
+            "Two are drawn. Which layout do you want?",
+            "2026-12-01T10:01:00Z",
+        );
+        let ask = |id: &str, q: &str| {
+            tool(
+                id,
+                "AskUserQuestion",
+                json!({"questions": [{"question": q, "options": []}]}),
+            )
+        };
+        let done = |id: &str| {
+            let r = json!([{"type": "tool_result", "tool_use_id": id, "content": "The user answered: A"}]);
+            line(
+                json!({"type": "user", "timestamp": "2026-12-01T10:02:00Z", "message": {"content": r}}),
+            )
+        };
+        let q = "Which layout do you want?";
+        let p = |rows: &[String]| parse(&rows.join("\n"), 5);
+        let one = p(&[layout.clone(), ask("a", q), done("a")]);
+        assert!(one.answered_at.is_some() && one.asks.is_none());
+        let mut rows = vec![table, layout, ask("a", q), done("a")];
+        let both = p(&rows);
+        assert_eq!(both.answered_at, None);
+        assert_eq!(both.asked_in_dialog, [1_796_119_260_000]);
+        let left = both.asks.unwrap();
+        assert_eq!(left.text, "Should I delete the old orders table?");
+        // Until a dialog asks that too.
+        rows.push(ask("b", "Should I delete the old orders table?"));
+        rows.push(done("b"));
+        let none = p(&rows);
+        assert!(none.answered_at.is_some() && none.asks.is_none());
+    }
+
     #[test]
     fn only_an_answer_the_owner_gave_answers_a_dialog() {
         let picked = json!({"Ship it?": "No"});
@@ -1319,6 +1418,15 @@ mod tests {
         let asks = crate::fleet::ask::message(&[crate::fleet::ask::Missing::Steps]).unwrap();
         let p = of(&[typed("go"), ask, ends(&asks)]);
         assert_eq!(p.owner_said.unwrap().text, "go");
+        // The pictures of an answer from here are no words of it, and a path they typed is.
+        for (path, words) in [
+            ("/tmp/pooltime-images/ab-1.jpg", "Like this."),
+            ("/tmp/ab-1.jpg", "Like this. [Image: source: /tmp/ab-1.jpg]"),
+        ] {
+            let said = of(&[typed(&format!("Like this. [Image: source: {path}]"))]);
+            let said = said.owner_said.unwrap();
+            assert_eq!(said.lines, crate::fleet::grounds::line_keys(words));
+        }
         assert_eq!((p.answered_at, p.question), (None, None));
         assert!(p.asked_at.is_some());
         let p = of(&[

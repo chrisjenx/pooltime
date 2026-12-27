@@ -2593,7 +2593,7 @@ and a push of its own. What ends one:
 
 | What happens | When its item closes |
 |---|---|
-| you write in the session, from anywhere | at the next look (from a view: at once) |
+| you write in the session, from anywhere | at the next look (from a view: at once), also when an answer from a view to another question went there right after |
 | you answer a dialog that asks the same | when the dialog goes. Turned down, cancelled or left until it timed out, that is no answer: the question in the text is listed again, without a second push |
 | the session puts a newer question to you in its text | at the next look, which lists that one |
 | it stops on other words (finished, or asleep until a wake-up) | after one more read, which is told the question, and only when the judge says that it is settled. When nobody can say (that read fails twice, the judge doesn't say, or the machine's pooltime is too old to be asked) it stays, marked `unread`. At `watch` nothing is read and it stays |
@@ -2610,13 +2610,16 @@ the dialog asks that one question and nothing else: in the same words but for ca
 punctuation and markdown, or with the whole of the shorter question in the longer one, where that has
 at least four telling words. In doubt they are two items. A dialog goes as soon as it is over, and
 answering one does not hold back what the session asks next. Only the questions of a dialog that got an
-answer count as answered: one you skipped stays open where the text asks it too.
+answer count as answered: one you skipped stays open where the text asks it too, and so does an older
+question in the text that the dialog didn't ask (where the machine's agent says when each message was written).
 
 A message that leads straight into a dialog, with nothing between, is taken for that dialog's
 question when each question in it is the same by the rule above, or asks only which, what, who, where,
 when or how without a word of what it is about ("Which one do you prefer?", "What do you think?"), and
 the message says nothing else, or the sentence right before it shares a telling word with the dialog's
 question ("Two layouts are drawn. Which one do you prefer?" before "Which layout should I use?").
+The same goes for a request with no word of what it is about ("I need your input on two points."),
+and for one to pick just what the dialog asks about ("Please pick a layout.").
 While the dialog is open, and once all of it was answered, such a message is not listed by
 itself; an item that is listed already stays. Any other question in the text is an item of its own,
 while the dialog is open and after it: only its own answer, your writing in the session or a look at
@@ -3384,7 +3387,9 @@ An answer is never dropped quietly:
   `enter` acts on the open decision only. The project's line on the first screen
   counts them (`1 not sent`). When the session has
   moved on or could not be checked, `enter` there asks `Send anyway? y send · n cancel`; only `y`
-  sends it. Sent that way the words answer whatever is open there, so the line above says what that is: `y`
+  sends it. Sent that way the words answer whatever is open there when you press it. If the session asks something
+  else while they are held, they come back (`the session asks something else now`); if another dialog opens there on
+  their way, its machine refuses them. So the line above says what they answer: `y`
   `answers "Drop the old table?" with "Merge it"`, with the act that question names (`its question mentions a drop`), or
   `sends "Merge it" to whatever it asks now` where the view doesn't know it. Only where the same question is
   still open does it say what the answer does (`merges #12`), and `It asks now: "Merge #12 now?"` under it.
@@ -3504,7 +3509,8 @@ to do. **Anything else the keyword screen names** (a message out, a post, a tag,
 price, going public): the suggestion stays. For both, [the line under the answers](#what-sending-does) says what sending
 does. Its words are the view's own, never the judge's. An act is named as done only when it is sure: for a plain yes
 to a question that asks to do it, or an answer that says only that ("Merge it", "Yes, merge #12", not "Merge later").
-Everything else that names one only `mentions a merge`, or `its question mentions a merge`. An answer `sends a message` when it
+Everything else that names one only `mentions a merge`, or `its question mentions a merge`. A price that the question only
+places or styles ("Which side is the price on?") is no money. An answer `sends a message` when it
 is to email, notify, tell or reply to people, or to send or post a message (a mail, a newsletter, an invite, an
 announcement) to them, and it `goes to a client` when those are customers or clients; "Publish the post" only
 `mentions a message`. What the line says is settled when `tab` ticks

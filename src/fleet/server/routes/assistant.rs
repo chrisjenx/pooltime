@@ -889,7 +889,11 @@ async fn answer(
         // Where that can't be told, the question goes along.
         let look = peek_session(&state, &item.session_id);
         let now = tokio::time::timeout(OWNER_PEEK_WAIT, look).await;
-        last = now.ok().flatten().is_some_and(|(s, p)| is_last(&s, &p));
+        if let Some((s, p)) = now.ok().flatten() {
+            last = is_last(&s, &p);
+            // Whatever is open now takes it, and nothing that opens after this.
+            dialog = stall::expects(&s, &p);
+        }
     } else {
         match peek_session(&state, &item.session_id).await {
             Some((s, p)) if stands_at(&s, &p, &item) => {
@@ -6159,9 +6163,8 @@ mod tests {
                 Command::Reply { dialog, .. } => Some(dialog),
                 _ => None,
             });
-            // Forced, it goes to whatever is open.
-            let want = (!force).then(|| "t1".to_owned());
-            assert_eq!(named, Some(want));
+            // Forced, it goes to whatever was open when it was sent.
+            assert_eq!(named, Some(Some("t1".to_owned())));
         }
     }
 

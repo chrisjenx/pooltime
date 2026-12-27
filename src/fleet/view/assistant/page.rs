@@ -2042,6 +2042,7 @@ impl App {
             return;
         };
         words.anyway = anyway;
+        words.past = past.map(|c| self.open_question(c));
         if id < 0 {
             // The session's row says it, and the cursor stays there.
             self.assistant_give(item, words, force, now);

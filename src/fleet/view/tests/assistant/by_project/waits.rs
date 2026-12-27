@@ -285,6 +285,37 @@ fn y_sends_only_what_it_said() {
     assert_eq!(went(&mut a), 1, "{}", status(&a));
 }
 
+/// Nor does it answer what the session asks only after that: the words come back while they are held.
+#[test]
+fn what_went_past_a_refusal_answers_no_later_question() {
+    let asks = |a: &mut App, q: &str| {
+        for s in &mut a.snap.sessions {
+            if s.info.name == "coupon-rules" {
+                s.info.needs = Some(format!("answer: {q}"));
+                s.info.state = crate::fleet::proto::SessionState::Blocked;
+            }
+        }
+    };
+    for changes in [false, true] {
+        let mut a = super::gate::confirming();
+        asks(&mut a, "Which kettle leads?");
+        draw(&a, WIDE);
+        keys(&mut a, WIDE, &[KeyCode::Char('y')]);
+        if changes {
+            asks(&mut a, "Delete the live shop?");
+        }
+        assert_eq!(went(&mut a), usize::from(!changes), "{}", status(&a));
+        let s = draw(&a, WIDE);
+        assert_eq!(s.contains("asks something else now"), changes, "{s}");
+        // They can go to that one too, once the owner has seen it.
+        if changes {
+            keys(&mut a, WIDE, &[KeyCode::Tab, KeyCode::Enter]);
+            assert!(a.assistant.confirming(), "{}", draw(&a, WIDE));
+            assert!(draw(&a, WIDE).contains("Delete the live shop?"));
+        }
+    }
+}
+
 /// The answer to one question deletes something, and another asks about a second delete: both are said, before
 /// it goes and while it is held.
 #[test]

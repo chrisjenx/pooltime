@@ -2865,8 +2865,8 @@ impl App {
         };
         let open = st.here() == Some(id) && self.dialog_here().is_some();
         let why = match open {
-            true => "it changed: letters wait until you pause",
-            false => "that question closed: letters wait until you pause",
+            true => "it changed: keys wait until you pause",
+            false => "that question closed: keys wait until you pause",
         };
         st.hush.set(Some((now + DISPLACED_FOR, why)));
     }
