@@ -186,11 +186,12 @@ class Hooks(unittest.TestCase):
         self.assertIn("no set-up", hear.hear("approve", self.s))
         with open(self.s.path("checks/live"), "w") as f:
             f.write("#!/bin/sh\n")
-        page = {"stages": [{"name": "asked", "group": "waiting"}, {"name": "live", "group": "done", "check": "live"}], "approved": False}
+        page = {"stages": [{"name": "asked", "group": "waiting"}, {"name": "live", "group": "done", "check": "live"}], "approved": False,
+                "questions": [{"text": "Who releases?", "options": ["You", "The assistant"], "pick": 2}, {"text": "Else?"}]}
         page["hashes"] = self.s.hashes(page["stages"])
         self.s.change("proposed", lambda d: d.update(setup=page) or [])
         self.assertFalse(self.s.approved("live"))
-        self.assertIn("approved", hear.hear("Approve.", self.s))
+        self.assertRegex(hear.hear("Approve.", self.s), "approved.*picks: Who releases\\? The assistant\\.$")
         self.assertTrue(self.s.approved("live"))
         self.assertEqual(len(self.s.list()["stages"]), 2)
         with open(self.s.path("checks/live"), "a") as f:

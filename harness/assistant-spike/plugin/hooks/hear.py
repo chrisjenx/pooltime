@@ -25,7 +25,8 @@ def approve(store):
             store.move_on(data, r)
         return []
     store.change("approved", apply)
-    return "The owner approved the set-up page. Take on its sessions and requests now."
+    picks = [f"{q['text']} {q['options'][q['pick'] - 1]}" for q in page.get("questions", []) if q.get("pick")]
+    return "The owner approved the set-up page. Take on its sessions and requests now." + (f" With it they took your picks: {'; '.join(picks)}." if picks else "")
 
 
 def hear(text, store, images=()):

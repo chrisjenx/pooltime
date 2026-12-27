@@ -18,7 +18,7 @@ asks pick Q N --why TEXT     your pick for a worker's question
 asks settle Q --why TEXT     a question that is no longer one
 asks close R --note TEXT
 asks propose FILE       the set-up page: {"stages":[{"name","group","check"?,"kinds"?}],"wrong":[..],"sessions":{"take":[..],
-                        "leave":[..]},"found":[{"words","who"}],"looks":[..],"questions":[..]}
+                        "leave":[..]},"found":[{"words","who"}],"looks":[..],"questions":[{"text","options"?,"pick"?,"why"?}]}
 FILE is one you wrote in drafts/. Checks go in checks/, and must be executable: `asks ready CHECK`."""
 
 
@@ -163,11 +163,15 @@ def main():
         if not isinstance(page, dict) or not page.get("stages"):
             raise Refused("A set-up page has stages. Give the whole page, also for a small change.")
         long = [s["name"] for s in page.get("stages", []) if len(s.get("name", "")) > 14]
-        long += [w for key, most in (("wrong", 90), ("looks", 60), ("questions", 140)) for w in page.get(key, []) if len(w) > most]
+        long += [w for key, most in (("wrong", 90), ("looks", 60)) for w in page.get(key, []) if len(w) > most]
+        for q in page.get("questions", []):
+            if not isinstance(q, dict) or not q.get("text") or q.get("pick") and not 0 < q["pick"] <= len(q.get("options", [])):
+                raise Refused('A question is {"text", "options"?: up to 3, "pick"?: the number of yours, "why"?}.')
+            long += [w for w, most in ((q["text"], 140), (q.get("why", ""), 130), *((o, 50) for o in q.get("options", []))) if len(w) > most]
         if len(page.get("tried", "")) > 40:
             long.append(page["tried"])
         if long:
-            raise Refused("Too long for the page. Stage names 14 characters, tried 40, looks 60, wrong 90, questions 140:\n" + "\n".join(long))
+            raise Refused("Too long for the page. Stage names 14 characters, tried 40, looks 60, wrong 90, questions 140, options 50, why 130:\n" + "\n".join(long))
         if len(page.get("wrong", [])) > 4 or len(page.get("questions", [])) > 3 or len(page.get("looks", [])) > 4:
             raise Refused("At most 4 wrong, 4 looks and 3 questions: only what changes what the owner decides.")
         for s in page.get("stages", []):

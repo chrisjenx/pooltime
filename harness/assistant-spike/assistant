@@ -11,7 +11,7 @@ from store import Store, now  # noqa: E402
 ALL = os.path.expanduser("~/pooltime-sessions/assistants")
 SETUP = """Set yourself up for this project. Until the owner approves, take on no session, message nobody and start nothing.
 
-1. Start `sessions next` in the background.
+1. Start `sessions next` in the background. Then sort what the owner wrote before you came: `asks show --unsorted`.
 2. Read how this project works: its CLAUDE.md, README and docs on releasing, its last 20 merged pull requests, its open ones, how it
    uses its tracker, `sessions list`, and `sessions peek` for each session.
 3. Work out its stages: the few steps the owner would want to see between asking and having it, in the project's own words. A small
@@ -21,8 +21,8 @@ SETUP = """Set yourself up for this project. Until the owner approves, take on n
    and the proof. It must only read. `asks ready NAME`, then `asks try NAME URL`.
 4. Try every check on five finished pieces of work and on one that isn't. Fix what comes out wrong.
 5. Propose it with `asks propose drafts/setup.json`: stages; `tried` ("43 of 45 right"); `wrong`, only what still is or can't be known;
-   sessions to take on and to leave; open requests you found, in the owner's words; looks worth doing every so often; at most three
-   questions, and only what nothing else answers.
+   sessions to take on and to leave; open requests you found that aren't on the list, in the owner's words; looks worth doing every so often; at most three
+   questions, only what nothing else answers, each with options and your pick: approving takes the picks.
 6. Say one line in the chat: the set-up is beside it, nothing starts until they approve. Then `fleet_needs_you` for yourself: "Approve the
    set-up of TITLE"."""
 FRESH = """You take over from the assistant before you, whose conversation had become long. The list has everything it knew: `asks show`,

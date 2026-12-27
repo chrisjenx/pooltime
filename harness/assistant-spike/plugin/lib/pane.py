@@ -240,7 +240,15 @@ class Pane:
                 out.append(line())
         stages = " → ".join(s["name"] + ("*" if s["group"] == "yours" else "") for s in page["stages"])
         told = [s["name"] for s in page["stages"] if s["group"] not in ("waiting", "yours") and not s.get("check")]
-        rows = [line(p("  " + r)) for r in wrap(stages, c - 2, 5)]
+        kinds = list(dict.fromkeys(k for s in page["stages"] for k in s.get("kinds", [])))
+        if kinds:  # each kind goes its own way
+            wide, rows = max(map(width, kinds)) + 2, []
+            for k in kinds[:6]:
+                way = " → ".join(s["name"] + ("*" if s["group"] == "yours" else "") for s in page["stages"]
+                                 if s["group"] != "waiting" and (not s.get("kinds") or k in s["kinds"]))
+                rows += [line(p("  " + (k + " " * (wide - width(k)) if not n else " " * wide), dim=True), p(r)) for n, r in enumerate(wrap(way, c - wide - 2, 3))]
+        else:
+            rows = [line(p("  " + r)) for r in wrap(stages, c - 2, 5)]
         if told:
             rows += [line(p("  " + r, dim=True)) for r in wrap(f"◐ only a session can say: {', '.join(told)}", c - 2, 2)]
         if "*" in stages:
@@ -250,12 +258,23 @@ class Pane:
         for title, key in (("Take on", "take"), ("Leave alone", "leave")):
             names = page.get("sessions", {}).get(key, [])
             part(f"{title} {len(names)}", [line(p("  " + r)) for r in wrap(", ".join(names), c - 2, 4)] if names else [])
+        have = [r["title"] for r in self.data["requests"] if not r["done_at"] and not r["own"]]
+        part(f"On your list already {len(have)}", [line(p("  " + r)) for r in wrap(", ".join(have), c - 2, 4)] if have else [])
         found = page.get("found", [])
         rows = [line(p(f"  \"{cut(f.get('words', ''), (c - 24 if self.wide else c - 5))}\""), p(f"  {cut(f.get('who', ''), 18)}" if self.wide else "", dim=True))
                 for f in found[:8]]
         part(f"Open requests found {len(found)}", rows + ([line(p(f"  {len(found) - 8} more", dim=True))] if len(found) > 8 else []))
         part("Could look every so often", [line(p("  " + cut(x, c - 2))) for x in page.get("looks", [])[:4]], "off until you say so")
-        part("Questions", [line(p("  " + r)) for n, x in enumerate(page.get("questions", [])[:3], 1) for r in wrap(f"{n}. {x}", c - 2, 3)])
+        rows, picks = [], False
+        for n, q in enumerate(page.get("questions", [])[:3], 1):
+            q = q if isinstance(q, dict) else {"text": q}
+            rows += [line(p("  " + r)) for r in wrap(f"{n}. {q['text']}", c - 2, 3)]
+            for m, o in enumerate(q.get("options", []), 1):
+                picks |= q.get("pick") == m
+                mark = "     ✦ " if q.get("pick") == m else "       "
+                rows.append(line(p(mark + cut(o, c - 7), GREEN if q.get("pick") == m else None)))
+            rows += [line(p("       " + r, dim=True)) for r in wrap(q.get("why", ""), c - 7, 2)] if q.get("why") else []
+        part("Questions", rows, "approving takes the ✦ answers" if picks else "")
         if self.data["stages"]:
             out.append(line(p("back to the list", dim=True), open="setup"))
         out.append(line(p("[ Approve ]", GREEN, bold=True), p("  or type approve, or what to change", dim=True), submit="approve"))

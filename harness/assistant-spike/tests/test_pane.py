@@ -76,7 +76,7 @@ class Pane(unittest.TestCase):
 
     def test_setup(self):
         page = {"stages": COMPLEX, "wrong": ["ios: needs a sign-in"], "sessions": {"take": ["a", "b"], "leave": ["c"]},
-                "found": [{"words": "x " * 60, "who": "a"}] * 10, "looks": ["errors hourly"], "questions": ["Is land yours for all?"], "approved": False}
+                "found": [{"words": "x " * 60, "who": "a"}] * 10, "looks": ["errors hourly"], "questions": ["Is land yours for all?", {"text": "Who releases?", "options": ["You", "The assistant"], "pick": 2, "why": "you said so"}], "approved": False}
         self.s.change("proposed", lambda d: d.update(setup=page) or [])
         for columns in (24, 49, 78):
             lines = screen(self.s, columns)
@@ -84,6 +84,12 @@ class Pane(unittest.TestCase):
             self.assertNotIn("can't be read", text(lines))
             if columns > 40:
                 self.assertTrue(all(width("".join(x["t"] for x in r["p"])) <= columns for r in lines), text(lines))
+        self.assertIn("✦ The assistant", text(lines))
+        self.assertIn("approving takes the ✦ answers", text(lines))
+        self.s.change("proposed", lambda d: d.update(setup={**page, "stages": [
+            {"name": "Asked", "group": "waiting"}, {"name": "Merged", "group": "done", "kinds": ["docs"]},
+            {"name": "You look", "group": "yours", "kinds": ["app"]}, {"name": "Out", "group": "done", "kinds": ["app"]}]}) or [])
+        self.assertIn("  docs  Merged\n  app   You look* → Out\n", text(screen(self.s, 78)))
 
 
 if __name__ == "__main__":
