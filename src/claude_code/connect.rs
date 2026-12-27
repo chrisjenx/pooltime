@@ -216,7 +216,7 @@ fn sync_profile(
         max_context,
     };
     let env = apply(p, &block, paths)?;
-    super::remote::forget_if_moved(paths, p);
+    super::remote::forget_if_moved(paths, p, Some(base_url));
     let fable = catalog.and_then(newest_fable);
     let mcp = mcp.filter(|_| super::mcp::is_registered(paths, p));
     if fable.is_none() && mcp.is_none() {
@@ -465,7 +465,7 @@ pub fn disconnect(
         .iter()
         .filter(|p| released.contains(&p.id.as_str()))
     {
-        super::remote::forget_if_moved(paths, p);
+        super::remote::forget_if_moved(paths, p, None);
     }
     match failure {
         Some(e) => Err(e),

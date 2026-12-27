@@ -31,7 +31,7 @@ use serde_json::Value;
 
 use super::connect::{current_context, deregister, unregister_mcp};
 use super::pins::max_context;
-use super::safe_write::read_top_key;
+use super::safe_write::{read_top_key, read_top_key_checked};
 use super::settings_env::{apply, EnvBlock};
 use super::{disconnect, patch_json, Profile};
 use crate::config::Paths;
@@ -126,17 +126,27 @@ pub fn forget(paths: &Paths, id: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Forget `p`'s remote record unless its settings still point at that pool: whatever moved it
-/// (a connect, a sync pass, a disconnect) calls this for each profile it wrote. Best effort: a
-/// record that can't be written now is only logged, the profile itself is where it should be.
-pub(crate) fn forget_if_moved(paths: &Paths, p: &Profile) {
-    let Some(r) = record_for(paths, &p.id) else {
+/// Forget `p`'s remote record unless its settings still point at that pool (or can't be read):
+/// whatever moved it (a connect, a sync pass, a disconnect) calls this for each profile it wrote.
+/// `here`: the URL of this machine's own pool, when that is where it was moved; a record with the
+/// same URL (a tunnel that was there before) doesn't hold either. Best effort: a record that can't
+/// be written now is only logged, the profile itself is where it should be.
+pub(crate) fn forget_if_moved(paths: &Paths, p: &Profile, here: Option<&str>) {
+    let _one = crate::config::config_write_lock();
+    let mut list = records(paths);
+    let Some(i) = list.iter().position(|r| r.id == p.id) else {
         return;
     };
-    if pool_url(&p.settings_dir).is_some_and(|u| u == r.base_url) {
+    let Ok(env) = read_top_key_checked(&p.settings_json, "env") else {
+        return;
+    };
+    let now = env.and_then(|env| normalize_url(env.get(BASE_URL_KEY)?.as_str()?).ok());
+    let recorded = normalize_url(&list[i].base_url).ok();
+    if now.is_some() && now == recorded && now.as_deref() != here {
         return;
     }
-    if let Err(e) = forget(paths, &p.id) {
+    list.remove(i);
+    if let Err(e) = save_records(paths, list) {
         tracing::warn!(profile = %p.id, error = %format!("{e:#}"), "stale remote pool record kept");
     }
 }
