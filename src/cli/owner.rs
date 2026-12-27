@@ -15,19 +15,37 @@ const SESSION_VARS: &[&str] = &[
 
 /// Whether this process was started by hand: at a terminal, and by no session. In doubt, no.
 pub fn at_own_terminal() -> bool {
-    let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    let told = SESSION_VARS.iter().any(|v| std::env::var_os(v).is_some());
-    tty && !told && processes().is_some_and(|ps| !under_a_session(std::process::id(), &ps))
+    not_the_owner().is_none()
+}
+
+/// Why this may not be the owner.
+fn not_the_owner() -> Option<String> {
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Some("this is no terminal".into());
+    }
+    if let Some(v) = SESSION_VARS.iter().find(|v| std::env::var_os(v).is_some()) {
+        return Some(format!(
+            "{v} is set, as in a Claude Code session or a terminal that was opened from one"
+        ));
+    }
+    match processes() {
+        None => Some("the processes above this one could not be read".into()),
+        Some(ps) if under_a_session(std::process::id(), &ps) => {
+            Some("a Claude Code session or a fleet agent runs it".into())
+        }
+        Some(_) => None,
+    }
 }
 
 /// An error that says how the owner does `what`, unless this is them.
 pub fn only_at_own_terminal(what: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        at_own_terminal(),
-        "only the owner can {what}, at a terminal of their own: not from inside a session, nor \
-         through `pooltime ssh`"
-    );
-    Ok(())
+    match not_the_owner() {
+        None => Ok(()),
+        Some(why) => anyhow::bail!(
+            "only the owner can {what}, at a terminal of their own ({why}): not from inside a \
+             session, nor through `pooltime ssh`"
+        ),
+    }
 }
 
 /// Every process of this machine, as `ps` prints it: its id, its parent's, and its command line.
@@ -76,11 +94,14 @@ fn under_a_session(pid: u32, ps: &str) -> bool {
 fn runs_sessions(command: &str) -> bool {
     let mut words = command.split_whitespace();
     let program = words.next().unwrap_or_default();
+    let next = words.next().unwrap_or_default();
     let base = program.rsplit('/').next().unwrap_or(program);
+    // A path that only is an argument says nothing: an editor may have that folder open.
+    let runs = |p: &str| p.contains("/claude/versions/") || p.contains("/claude-code/");
     base == "claude"
-        || program.contains("/claude/versions/")
-        || command.contains("/claude-code/")
-        || (base == "pooltime" && words.next() == Some("agent"))
+        || runs(program)
+        || (matches!(base, "node" | "bun" | "deno") && runs(next))
+        || (base == "pooltime" && next == "agent")
 }
 
 #[cfg(test)]
@@ -97,6 +118,8 @@ mod tests {
             ("tmux new -s claude", false),
             ("vim notes/claude.md", false),
             ("pooltime view", false),
+            ("code /home/user/git/claude-code/", false),
+            ("tmux new -c /home/user/git/claude-code/x", false),
             ("claude --bg", true),
             ("/home/user/.local/bin/claude attach 12", true),
             (

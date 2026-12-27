@@ -1199,7 +1199,11 @@ impl Tracker {
     /// wrong.
     pub fn new(project: &str, prefix: &str, address: &str) -> Result<Tracker, String> {
         let (project, prefix) = (project.trim(), prefix.trim().trim_end_matches('-'));
-        if repo_of(project) != project || project.is_empty() {
+        let named = project
+            .split_once('/')
+            .is_some_and(|(o, r)| !o.is_empty() && !r.is_empty());
+        let odd = |c: char| c.is_whitespace() || c.is_control() || unseen(c);
+        if repo_of(project) != project || !named || project.contains(odd) {
             return Err("name the project as owner/repo".into());
         }
         let prefix = prefix.to_ascii_uppercase();
@@ -1210,7 +1214,8 @@ impl Tracker {
         }
         let address = address.trim().trim_end_matches('/');
         let host = host_of(address).map(|h| h.split('/').next().unwrap_or_default());
-        let odd = |c: char| c.is_whitespace() || c.is_control() || "\"<>\\`".contains(c);
+        let odd =
+            |c: char| c.is_whitespace() || c.is_control() || unseen(c) || "\"<>\\`".contains(c);
         let host = host.filter(|h| h.contains('.') && !h.contains(['{', '@']));
         let Some(host) = host.filter(|_| address.starts_with("https://") && !address.contains(odd))
         else {
@@ -1242,23 +1247,60 @@ impl Tracker {
     }
 }
 
-/// Every issue that `text` names and one of `set` (the project's) has the address of opens there, and
-/// at no other address that the session gave for it.
+/// The id of the issue whose page the address `target` is, by the shape of trackers' addresses.
+fn ticket_in(target: &str) -> Option<String> {
+    let known = issue_in(target).map(|(_, id)| id);
+    known.or_else(|| {
+        let page = web(target)?.split(['?', '#']).next()?;
+        let mut parts = page.split('/').skip(1);
+        parts.find(|p| ["issue", "issues"].contains(&p.to_ascii_lowercase().as_str()))?;
+        let id = parts.next()?.to_ascii_uppercase();
+        (tracker_ids(&id) == [id.as_str()]).then_some(id)
+    })
+}
+
+/// Whether `target` is `page`, or a place on it.
+fn is_on(target: &str, page: &str) -> bool {
+    let rest = target.strip_prefix(page);
+    rest.is_some_and(|r| r.is_empty() || r.starts_with(['/', '?', '#', '&']))
+}
+
+/// Where one of `set` (the project's) has the issue that `label` or the address `link` names, unless
+/// `link` goes there.
+pub fn at_tracker(label: &str, link: &str, set: &[Tracker]) -> Option<String> {
+    let named = web(link).and_then(|_| tracker_ids(label).into_iter().find(|id| id == label));
+    let id = named.or_else(|| ticket_in(link))?;
+    let page = set.iter().find_map(|t| t.page(&id))?;
+    (!is_on(link, &page)).then_some(page)
+}
+
+/// Every issue that `text` or one of `looks` names and one of `set` (the project's) has the address of
+/// opens there, and at no other address that the session gave for it.
 pub fn at_trackers(text: &str, set: &[Tracker], looks: &mut Vec<Look>) {
     if set.is_empty() {
         return;
     }
-    for id in tracker_ids(text).into_iter().take(MAX_NUMBERS) {
-        let Some(page) = set.iter().find_map(|t| t.page(&id)) else {
-            continue;
-        };
+    let mut pages: Vec<(String, String)> = Vec::new();
+    let ids = tracker_ids(text).into_iter();
+    for id in ids.chain(looks.iter().filter_map(|l| ticket_in(&l.target))) {
+        let page = set.iter().find_map(|t| t.page(&id));
+        if let Some(page) = page.filter(|_| pages.iter().all(|(i, _)| *i != id)) {
+            pages.push((id, page));
+        }
+    }
+    pages.truncate(MAX_NUMBERS);
+    for (id, page) in pages {
         let given = |l: &Look| {
-            let bare = l.label == id && l.wont.is_some();
-            l.target == page || bare || issue_in(&l.target).is_some_and(|(_, i)| i == id)
+            let named = l.label == id && (l.wont.is_some() || web(&l.target).is_some());
+            named || ticket_in(&l.target).is_some_and(|i| i == id)
         };
         let at = looks.iter().position(given).unwrap_or(looks.len());
-        looks.retain(|l| !given(l));
-        looks.insert(at, Look::new(id, page));
+        if looks.iter().any(|l| is_on(&l.target, &page)) {
+            looks.retain(|l| !given(l) || is_on(&l.target, &page));
+        } else {
+            looks.retain(|l| !given(l));
+            looks.insert(at, Look::new(id, page));
+        }
     }
 }
 
@@ -2534,6 +2576,51 @@ mod tests {
             l.last().unwrap().target,
             "https://linear.app/acme/issue/ABC-13"
         );
+    }
+
+    /// However the session gives it: under its id, or only in the address of a link.
+    #[test]
+    fn no_other_page_passes_for_an_issue_of_the_tracker() {
+        let set = [Tracker::new("o/shop", "ABC", "https://linear.app/acme").unwrap()];
+        let own = "https://linear.app/acme/issue/ABC-12";
+        let after = |text: &str, label: &str, target: &str| {
+            let mut l = vec![Look::new(label.into(), target.into())];
+            at_trackers(text, &set, &mut l);
+            l.into_iter().map(|l| l.target).collect::<Vec<_>>()
+        };
+        for (label, target) in [
+            ("ABC-12", "https://t.example.com/ABC-12"),
+            ("ABC-12", "https://t.example.com/issues/ABC-12"),
+            ("the plan", "https://t.example.com/issues/abc-12"),
+            ("the plan", "https://linear.app/other/issue/ABC-12"),
+        ] {
+            assert_eq!(after("Is ABC-12 fine?", label, target), [own], "{target}");
+            assert_eq!(at_tracker(label, target, &set).as_deref(), Some(own));
+        }
+        assert_eq!(
+            after(
+                "Is the plan fine?",
+                "the plan",
+                "https://linear.app/other/issue/ABC-12"
+            ),
+            [own]
+        );
+        // A place on its page stays, and so does a page that only has the id in its address.
+        let comment = "https://linear.app/acme/issue/ABC-12/t#comment-9";
+        assert_eq!(after("Is ABC-12 fine?", "this comment", comment), [comment]);
+        assert_eq!(at_tracker("this comment", comment, &set), None);
+        let preview = "https://shop.example.com/abc-12/home";
+        assert_eq!(
+            after("Is ABC-12 fine?", "the page", preview),
+            [preview, own]
+        );
+        assert_eq!(
+            at_tracker("#12", "https://github.com/o/shop/issues/12", &set),
+            None
+        );
+        // Ids of other trackers take none of the room.
+        let many = "M-1 AB-2 AB-3 AB-4 AB-5 AB-6 AB-7 AB-8 AB-9 ABC-12";
+        assert_eq!(after(many, "x", "/w/x.md"), ["/w/x.md", own]);
     }
 
     #[test]

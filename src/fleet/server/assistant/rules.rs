@@ -414,8 +414,14 @@ fn checked(rule: &str, always_ask: bool) -> Result<String, String> {
     if !rule.chars().any(char::is_alphanumeric) {
         return Err("the rule is empty".into());
     }
-    if rule.chars().any(char::is_control) {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if rule.contains(breaks) {
         return Err("a rule is one line".into());
+    }
+    if rule.contains(crate::fleet::looks::unseen) {
+        return Err(
+            "a rule can't have characters that show nothing or turn the text around".into(),
+        );
     }
     if rule.chars().count() > RULE_MAX {
         return Err(format!("a rule is at most {RULE_MAX} characters"));
@@ -544,6 +550,14 @@ impl Rules {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the file has `rule` for that place already.
+    pub fn has(&self, rule: &str, project: Option<&str>, always_ask: bool) -> bool {
+        self.list().iter().any(|r| {
+            let asks = r.section.eq_ignore_ascii_case(ALWAYS_ASK);
+            r.is(rule) && r.of(project) && asks == always_ask
+        })
     }
 
     /// Whether the [`RETIRED`] rule still stands in the file: written there again by hand.

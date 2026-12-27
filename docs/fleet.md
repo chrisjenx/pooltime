@@ -2655,7 +2655,7 @@ there before anything was read:
   session's messages or dialogs gave, or that you typed (not what you quote). Where two of those are of different workspaces
   (`https://linear.app/<workspace>/issue/`, `https://<host>/browse/`) both are there as far as there is room, the session's first, each a `maybe`, and
   the row says whose each is (`ABC-1710 (linear.app/acme)`). Where you [set the address of the project's tracker](#the-item-card),
-  the issue opens there, and no other address of it is listed. No address is ever guessed: without one an issue is only named,
+  the issue opens there, and no other tracker page of it is listed. No address is ever guessed: without one an issue is only named,
   with `wont: "no address"`, where the judge names it. A label that looks like a file on
   a link to a web page says where that is (`notes.md (example.com)`). A relative path is from the folder the session worked in when it wrote it, its
   worktree for one that has its own; where the file isn't there but is in the checkout of that worktree, it is that one. It is one
@@ -3808,18 +3808,21 @@ pooltime view assistant tracker remove o/shop-app ABC
 `rules` and `tracker` are of one profile: `--profile ID`, else the one `CLAUDE_CONFIG_DIR` names, else `default`.
 They need an admin view (`pooltime server promote NAME`; any view may list the trackers), and an older server says so instead.
 
-**Only you widen what the assistant may do.** `rules add` from inside a session, or anywhere that is no
-terminal of your own, only proposes the rule: `rules` lists it under `Proposed by sessions`, the activity feed
-says so, and nothing follows it until you run `rules accept`. Up to 20 wait at a time; a profile that keeps no
-text takes none. `rules accept`, removing a rule on what to always ask, and `tracker set` work at your own
-terminal alone: one with a keyboard, where no Claude Code session and no fleet agent (`pooltime ssh`) is above
-the command. A session may still decline a proposal, and remove a rule that let the assistant answer, since both only make it
-ask more. This stops a session that was talked into something by what it read. It is no wall: a program that runs
-as you, with your admin view's token, can still ask the server directly.
+**Only you decide its rules.** `rules add` from inside a session, or anywhere that is no terminal of your own,
+only proposes the rule: `rules` lists it under `Proposed by sessions`, with where it is for before its words, the
+activity feed says so, and nothing follows it until you run `rules accept`. That shows the rule once more and asks
+`y/N`. Up to 20 wait at a time; a profile that keeps no text takes none. A session may decline a proposal, and
+remove a rule that lets the assistant answer; any other rule, and a tracker's address, only you change. For that the
+command wants a terminal with a keyboard, with no Claude Code session and no fleet agent (`pooltime ssh`) above it,
+and says why when it doesn't take yours for one (such as a terminal that was opened from a session). This stops a
+session that was talked into something by what it read. It is no wall: what runs as you, with your admin view's token,
+can type into a terminal of yours (`tmux`), use an older pooltime, or ask the server directly. Levels and the pause
+are not covered: `level` and `resume` work from a session too, so look at the feed.
 
 `tracker set` says where the tickets of a project open, for the ids that start with `ABC-`: a Linear workspace
 (`https://linear.app/acme`), a Jira site (`https://acme.atlassian.net`), or any `https://` address with `{id}`
-where the id goes. Questions listed from then on link there.
+where the id goes. Questions listed from then on link there, whatever other tracker page a session gives for the
+id, or puts under it as a link; a link to a place on the ticket's own page (a comment) stays.
 
 `level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after

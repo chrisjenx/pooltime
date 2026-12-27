@@ -188,7 +188,7 @@ pub enum TrackerSub {
         /// {id} where the id goes.
         address: String,
     },
-    /// Forget it.
+    /// Forget it. Only at your own terminal.
     Remove {
         #[arg(value_name = "OWNER/REPO")]
         project: String,
@@ -509,15 +509,13 @@ async fn run_rules(
                 serde_json::from_value(client.assistant_rules(profile).await?)?;
             let r = assistant::pick_rule(&rule, project.as_deref(), &now.rules)
                 .map_err(|why| anyhow::anyhow!(why))?;
-            // Less is asked without it.
-            let words = |t: &str| t.trim().to_lowercase();
-            let asks = now.rules.iter().any(|o| {
-                words(&o.text) == words(&r.text) && o.section.eq_ignore_ascii_case("always ask")
-            });
-            if asks {
-                super::owner::only_at_own_terminal("remove a rule on what to always ask")?;
+            // From a session the server takes away only a rule that lets the assistant answer.
+            let by_session = !super::owner::at_own_terminal();
+            if by_session {
+                has_owners(client).await?;
             }
-            let gone = client.assistant_rule_remove(profile, &r.text, r.project.as_deref());
+            let of = r.project.as_deref();
+            let gone = client.assistant_rule_remove(profile, &r.text, of, by_session);
             (gone.await?, "removed")
         }
     };
@@ -525,7 +523,7 @@ async fn run_rules(
     if let Some(rule) = r.changed {
         eprintln!("{did}: {}", rule.text);
         let asks = rule.section.eq_ignore_ascii_case("always ask");
-        if did == "added" && !rule.standing && !asks {
+        if did != "removed" && !rule.standing && !asks {
             eprintln!(
                 "it backs no answer: say in a few words which decision it settles, and keep \
                  other sentences out of its section of the file"
@@ -547,9 +545,17 @@ async fn settle(
         serde_json::from_value(client.assistant_rules(profile).await?)?;
     let p = assistant::pick_proposal(rule, project.as_deref(), &now.proposed)
         .map_err(|why| anyhow::anyhow!(why))?;
-    client
-        .assistant_rule_settle(profile, &p.rule, p.project.as_deref(), accept)
-        .await
+    if accept {
+        // Its number may be another's by now, and the words are what is agreed to.
+        eprint!("{}\nFollow this from now on? [y/N] ", p.says());
+        let said = crate::cli::client::read_line().await?.unwrap_or_default();
+        anyhow::ensure!(
+            matches!(said.to_lowercase().as_str(), "y" | "yes"),
+            "not accepted: it still waits"
+        );
+    }
+    let of = (p.rule.as_str(), p.project.as_deref(), p.always_ask);
+    client.assistant_rule_settle(profile, of, accept).await
 }
 
 /// `pooltime view assistant tracker …`: the addresses as they are after it.
@@ -570,6 +576,7 @@ async fn run_tracker(
             set.await
         }
         TrackerSub::Remove { project, prefix } => {
+            super::owner::only_at_own_terminal("remove a tracker's address")?;
             let set = client.assistant_tracker_set(profile, &project, &prefix, None);
             set.await
         }

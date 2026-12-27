@@ -5035,6 +5035,19 @@ pub struct AProposal {
     pub always_ask: bool,
 }
 
+impl AProposal {
+    /// Where it is for comes first: nothing in the words of a rule can pass for that.
+    pub fn says(&self) -> String {
+        let kind = if self.always_ask {
+            "always ask"
+        } else {
+            "never ask"
+        };
+        let of = self.project.as_deref().unwrap_or("every project");
+        format!("{kind}, {of}: {}", self.rule)
+    }
+}
+
 /// Where a project's tracker is.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ATracker {
@@ -5125,10 +5138,7 @@ pub fn rules_report(r: &RulesAnswer) -> String {
     if !r.proposed.is_empty() {
         out.push_str("\nProposed by sessions, followed only once you accept them\n");
         for (n, p) in r.proposed.iter().enumerate() {
-            let at = p.project.as_deref().map(|p| format!("  ({p})"));
-            let asks = if p.always_ask { "  (always ask)" } else { "" };
-            let at = at.unwrap_or_default();
-            out.push_str(&format!("  p{}  {}{at}{asks}\n", n + 1, p.rule));
+            out.push_str(&format!("  p{}  {}\n", n + 1, p.says()));
         }
         out.push_str(
             "\nAt your own terminal: pooltime view assistant rules accept p1, or decline p1\n",
@@ -5631,8 +5641,9 @@ mod tests {
         .unwrap();
         let said = rules_report(&r);
         let want = "\nProposed by sessions, followed only once you accept them\n  \
-                    p1  Paint it blue.  (o/shop)\n  p2  Paint it blue.\n  \
-                    p3  A new font.  (always ask)\n";
+                    p1  never ask, o/shop: Paint it blue.\n  \
+                    p2  never ask, every project: Paint it blue.\n  \
+                    p3  always ask, every project: A new font.\n";
         assert!(said.contains(want), "{said}");
         let pick = |arg: &str, of: Option<&str>| pick_proposal(arg, of, &r.proposed);
         assert_eq!(pick("p2", None).unwrap(), r.proposed[1]);

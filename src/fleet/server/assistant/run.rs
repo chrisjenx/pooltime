@@ -4195,7 +4195,10 @@ impl Recorder<'_> {
         let profile = self.job.policy.profile.clone();
         let project = super::repo_project(&self.job.session.info.project);
         let set = db(self.a, move |st| st.trackers_of(&profile, &project)).await;
-        set.unwrap_or_default()
+        set.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "assistant: trackers unreadable");
+            Vec::new()
+        })
     }
 
     /// [`Recorder::record`]; `settles` marks the stall seen. The item, once it is stored.
@@ -4208,13 +4211,23 @@ impl Recorder<'_> {
             && self.stall == StallKind::LooseEnds
             && d.question.as_deref().is_none_or(|q| q.trim().is_empty())
             && d.brief.as_ref().is_none_or(|b| b.parts.is_empty());
+        let trackers = self.trackers().await;
+        if let Some(b) = &mut d.brief {
+            let steps = b.todo.iter_mut().map(|s| (&s.from, &mut s.link));
+            let passages = b.passages.iter_mut().map(|p| (&p.from, &mut p.link));
+            let also = b.also.iter_mut().map(|a| (&a.label, &mut a.link));
+            for (label, link) in steps.chain(passages).chain(also) {
+                let page = link.as_deref();
+                let page = page.and_then(|l| looks::at_tracker(label, l, &trackers));
+                *link = page.or_else(|| link.take());
+            }
+        }
         let first = d.brief.as_ref().and_then(|b| b.look_first.as_deref());
         let first = first.filter(|l| !l.trim().is_empty());
         let mut looks = match (self.peek, first) {
             (Some(p), Some(_)) => looks_of(&self.job.session, p, self.stall, first).0,
             _ => self.looks.clone(),
         };
-        let trackers = self.trackers().await;
         looks::at_trackers(first.unwrap_or_default(), &trackers, &mut looks);
         // Told to look, with nothing to open: the session is to say where it is.
         let blind = first.is_some()

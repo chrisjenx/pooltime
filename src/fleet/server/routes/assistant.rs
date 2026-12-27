@@ -2450,9 +2450,26 @@ struct RuleRequest {
     /// Added to what is always asked, not to what never is.
     #[serde(default)]
     always_ask: bool,
-    /// A session asks for it, not the owner: it waits for their yes.
+    /// A session asks for it, not the owner. To add: it waits for their yes. To remove: only a rule
+    /// that lets the assistant answer.
     #[serde(default)]
     proposed: bool,
+}
+
+/// Refused: a profile that no machine serves and that has no rules.
+fn has_profile(a: &Assistant, snap: &Snapshot, profile: &str) -> Result<(), ApiError> {
+    let served = snap.machines.iter().any(|m| {
+        // An older agent names no profiles: all it has is the default one.
+        m.profiles.iter().any(|p| p.id == profile)
+            || (m.profiles.is_empty() && profile == "default")
+    });
+    if !served && !a.has_rules(&profile) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no machine serves that profile and it has no rules",
+        ));
+    }
+    Ok(())
 }
 
 /// Work a change out on the rules of `profile` (`default` when not given), if `f` is one, make it
@@ -2467,17 +2484,7 @@ async fn with_rules(
 ) -> Result<Json<RulesView>, ApiError> {
     let profile = filter_of(profile).unwrap_or_else(|| "default".into());
     let snap = state.snapshot();
-    let served = snap.machines.iter().any(|m| {
-        // An older agent names no profiles: all it has is the default one.
-        m.profiles.iter().any(|p| p.id == profile)
-            || (m.profiles.is_empty() && profile == "default")
-    });
-    if !served && !a.has_rules(&profile) {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "no machine serves that profile and it has no rules",
-        ));
-    }
+    has_profile(a, &snap, &profile)?;
     let policy = profile_policy(a, &snap, &profile);
     let a2 = a.clone();
     let done = tokio::task::spawn_blocking(move || {
@@ -2564,7 +2571,15 @@ async fn rules_remove(
     let req: RuleRequest = json_body(&body, RULE_SHAPE)?;
     let project = filter_of(req.project);
     with_rules(&state, &a, req.profile, "removed", move |r| {
-        r.remove(&req.rule, project.as_deref()).map(Some)
+        let change = r.remove(&req.rule, project.as_deref())?;
+        if req.proposed && !change.rule.standing {
+            return Err(format!(
+                "only the owner can remove a rule that doesn't let the assistant answer, at a \
+                 terminal of their own: {}",
+                change.rule.text
+            ));
+        }
+        Ok(Some(change))
     })
     .await
 }
@@ -2601,24 +2616,31 @@ async fn rules_propose(
     })
     .await?;
     if let Some(p) = kept.0.proposed.last() {
-        let entry = ActivityEntry {
-            at: p.at,
-            profile,
-            session_id: None,
-            project: p.project.clone(),
-            kind: "rules".into(),
-            text: format!(
-                "A session proposed a rule, which waits for your yes: {}",
-                p.rule
-            ),
-            item_id: None,
-            by_owner: false,
-            text_stored: true,
-        };
-        db(a, move |st| st.log(&entry)).await?;
+        let text = "A session proposed a rule, which waits for your yes";
+        log_proposal(a, profile, p.project.clone(), format!("{text}: {}", p.rule)).await?;
     }
     changed(state, a);
     Ok(kept)
+}
+
+async fn log_proposal(
+    a: &Arc<Assistant>,
+    profile: String,
+    project: Option<String>,
+    text: String,
+) -> Result<(), ApiError> {
+    let entry = ActivityEntry {
+        at: now_ms(),
+        profile,
+        session_id: None,
+        project,
+        kind: "rules".into(),
+        text,
+        item_id: None,
+        by_owner: false,
+        text_stored: true,
+    };
+    db(a, move |st| st.log(&entry)).await
 }
 
 /// The owner accepts a proposed rule: from now on it is one of theirs.
@@ -2632,6 +2654,10 @@ async fn rules_accept(
     let (profile, p) = proposed(&a, &req).await?;
     let (rule, project) = (p.rule.clone(), p.project.clone());
     let done = with_rules(&state, &a, Some(profile.clone()), "accepted", move |r| {
+        // Added meanwhile: then it only is no proposal any more.
+        if r.has(&rule, project.as_deref(), p.always_ask) {
+            return Ok(None);
+        }
         r.add(&rule, project.as_deref(), p.always_ask).map(Some)
     })
     .await?;
@@ -2646,9 +2672,13 @@ async fn rules_decline(
 ) -> Result<Json<RulesView>, ApiError> {
     let a = admin(&state, &headers)?;
     let req: RuleRequest = json_body(&body, RULE_SHAPE)?;
-    let (profile, _) = proposed(&a, &req).await?;
+    let (profile, p) = proposed(&a, &req).await?;
     let now = with_rules(&state, &a, Some(profile.clone()), "", |_| Ok(None)).await?;
-    settle_proposal(&a, profile, &req, now).await
+    let done = settle_proposal(&a, profile.clone(), &req, now).await?;
+    let text = format!("A proposed rule was declined: {}", p.rule);
+    log_proposal(&a, profile, p.project, text).await?;
+    changed(&state, &a);
+    Ok(done)
 }
 
 /// The proposal `req` names, and its profile.
@@ -2666,6 +2696,13 @@ async fn proposed(a: &Arc<Assistant>, req: &RuleRequest) -> Result<(String, Prop
             "no proposed rule says that, word for word",
         )
     })?;
+    // The same words may have come back to say the opposite.
+    if found.always_ask != req.always_ask {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that proposal changed meanwhile: look at it again",
+        ));
+    }
     Ok((profile, found))
 }
 
@@ -2719,12 +2756,14 @@ async fn tracker_set(
     let shape = r#"{"project": "o/repo", "prefix": "ABC", "address": "https://linear.app/acme"}"#;
     let req: TrackerRequest = json_body(&body, shape)?;
     let profile = filter_of(req.profile).unwrap_or_else(|| "default".into());
+    has_profile(&a, &state.snapshot(), &profile)?;
     let set = req.address.as_deref();
     let set = set.map(|to| Tracker::new(&req.project, &req.prefix, to));
     let set = set.transpose();
     let set = set.map_err(|why| ApiError::new(StatusCode::BAD_REQUEST, why))?;
     let forgets = set.is_none();
-    let (project, prefix) = (req.project, req.prefix.trim_end_matches('-').to_owned());
+    let project = req.project.trim().to_owned();
+    let prefix = req.prefix.trim().trim_end_matches('-').to_owned();
     let (all, did) = db(&a, move |st| {
         let did = st.set_tracker(&profile, (&project, &prefix), set)?;
         Ok((st.trackers(&profile)?, did))
@@ -4693,6 +4732,8 @@ mod tests {
         for bad in [
             ask.clone(),
             json!({"rule": " ", "proposed": true}),
+            json!({"rule": "Paint \u{202e}it blue.", "proposed": true}),
+            json!({"rule": "Paint it\u{2028}blue.", "proposed": true}),
             json!({"rule": rule, "proposed": true, "profile": "claude-work"}),
         ] {
             let (status, v) = post("add", bad).await;
@@ -4711,16 +4752,60 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
 
         post("add", ask.clone()).await;
+        // The words that were looked at, for what they were then.
+        let mut other = ask.clone();
+        other["always_ask"] = json!(true);
+        for what in ["accept", "decline"] {
+            let (status, _) = post(what, other.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{what}");
+        }
         let (status, v) = post("accept", ask.clone()).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["changed"]["text"], rule);
         assert_eq!(v["proposed"], Value::Null);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains(&format!("### o/shop\n- {rule}\n")), "{text}");
-        let (status, _) = post("accept", ask).await;
+        let (status, _) = post("accept", ask.clone()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (_, v) = send(state, "GET", RULES, admin, None).await;
         assert_eq!(v["proposed"], Value::Null);
+
+        // One that the owner added themselves meanwhile is settled by a yes.
+        let own = json!({"rule": rule, "project": "o/shop"});
+        assert_eq!(post("remove", own.clone()).await.0, StatusCode::OK);
+        assert_eq!(post("add", ask.clone()).await.0, StatusCode::OK);
+        assert_eq!(post("add", own.clone()).await.0, StatusCode::OK);
+        let (status, v) = post("accept", ask).await;
+        assert_eq!((status, &v["proposed"]), (StatusCode::OK, &Value::Null));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    /// Whatever words name it: what restrains the assistant is the owner's to remove.
+    #[tokio::test]
+    async fn a_session_removes_only_a_rule_that_lets_the_assistant_answer() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![]);
+        let admin = token(&state, Role::Admin, "laptop");
+        const RULES: &str = "/fleet/v1/assistant/rules";
+        let path = format!("{RULES}/remove");
+        let (_, v) = send(&state, "GET", RULES, &admin, None).await;
+        let rules = v["rules"].as_array().unwrap();
+        let strict: Vec<&str> = (rules.iter())
+            .filter(|r| r["standing"] == false)
+            .map(|r| r["text"].as_str().unwrap())
+            .collect();
+        assert!(!strict.is_empty());
+        for rule in strict {
+            for rule in [rule, rule.trim_end_matches('.'), &format!("**{rule}**")] {
+                let body = json!({"rule": rule, "proposed": true});
+                let (status, v) = send(&state, "POST", &path, &admin, Some(body)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{rule}: {v}");
+            }
+        }
+        let body = json!({"rule": "Fix flaky or pre-existing failures.", "proposed": true});
+        let (status, v) = send(&state, "POST", &path, &admin, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
     }
 
     #[tokio::test]
@@ -4750,8 +4835,13 @@ mod tests {
         let mut body = json!({"project": "o/shop", "prefix": "abc", "address": "nowhere"});
         let (status, _) = send(&state, "POST", PATH, &admin, Some(body.clone())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let unknown = json!({"profile": "typo", "project": "o/shop", "prefix": "ABC",
+            "address": "https://linear.app/acme"});
+        let (status, _) = send(&state, "POST", PATH, &admin, Some(unknown)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         for address in ["https://linear.app/old", "https://linear.app/acme"] {
             body["address"] = json!(address);
+            body["project"] = json!(" o/shop ");
             let (status, v) = send(&state, "POST", PATH, &admin, Some(body.clone())).await;
             assert_eq!(status, StatusCode::OK, "{v}");
             assert_eq!(v.as_array().unwrap().len(), 1, "set anew: {v}");

@@ -1061,15 +1061,17 @@ impl Client {
     pub async fn assistant_rule_settle(
         &self,
         profile: Option<&str>,
-        rule: &str,
-        project: Option<&str>,
+        (rule, project, always_ask): (&str, Option<&str>, bool),
         accept: bool,
     ) -> anyhow::Result<Value> {
         let what = if accept { "accept" } else { "decline" };
         self.assistant_write(
             reqwest::Method::POST,
             &format!("/assistant/rules/{what}"),
-            Some(json!({ "profile": profile, "rule": rule, "project": project })),
+            Some(
+                json!({ "profile": profile, "rule": rule, "project": project,
+                "always_ask": always_ask }),
+            ),
         )
         .await
     }
@@ -1105,11 +1107,15 @@ impl Client {
         profile: Option<&str>,
         rule: &str,
         project: Option<&str>,
+        by_session: bool,
     ) -> anyhow::Result<Value> {
         self.assistant_write(
             reqwest::Method::POST,
             "/assistant/rules/remove",
-            Some(json!({ "profile": profile, "rule": rule, "project": project })),
+            Some(
+                json!({ "profile": profile, "rule": rule, "project": project,
+                "proposed": by_session }),
+            ),
         )
         .await
     }
