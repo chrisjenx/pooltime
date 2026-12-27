@@ -384,6 +384,7 @@ pub(super) fn of_question(question: &str, reply: &str, prs: &[(u64, bool)]) -> V
 fn joins(u: &Unit) -> bool {
     const JOINS: &[&str] = &[
         "and", "or", "let", "also", "plus", "then", "with", "too", "but", "both", "while",
+        "before", "after", "once", "when", "until", "unless",
     ];
     // More after the end of a sentence.
     let sentences = |t: &str| {
@@ -523,6 +524,34 @@ fn sends_to(text: &str, whom: &[&str]) -> bool {
     })
 }
 
+/// Whether `text` asks to email something or someone ("Email the report?", "Email Kim?"): not where
+/// "email" says what a thing is ("Email login: add it?"), or it goes to no one ("Email the template to
+/// the repo?").
+fn emails(text: &str) -> bool {
+    const WHAT: &[&str] = &[
+        "the", "a", "an", "all", "our", "my", "your", "this", "that", "these", "those", "every",
+        "each", "it", "them", "him", "her",
+    ];
+    const WHOM: &[&str] = &[
+        "them", "him", "her", "me", "us", "team", "testers", "press", "list", "someone", "anyone",
+    ];
+    let words = words_at(text);
+    let is = |n: usize, of: &[&str]| words.get(n).is_some_and(|(_, w)| of.contains(&w.as_str()));
+    let goes = |n: usize| {
+        let Some(to) = (n..words.len()).find(|k| is(*k, &["to"])) else {
+            return true;
+        };
+        let whom = (to + 1..words.len()).find(|k| !is(*k, WHAT) || is(*k, WHOM));
+        whom.is_some_and(|k| {
+            let name = text[words[k].0.clone()].starts_with(char::is_uppercase);
+            name || is(k, WHOM) || is(k, PEOPLE)
+        })
+    };
+    let asked = (0..words.len())
+        .any(|n| is(n, &["email"]) && (is(n + 1, WHAT) || is(n + 1, PEOPLE)) && goes(n + 1));
+    asked || guess::names_someone(text)
+}
+
 /// `text` without the nouns that hold the word of an act: "the buyers", "the post".
 fn no_nouns(text: &str) -> String {
     const THE: &[&str] = &[
@@ -599,7 +628,10 @@ fn find_acts(text: &str) -> Vec<&'static str> {
         out.push(SIGNS);
     }
     let soft = KEYWORD_SCREEN.iter().filter(|w| !CANT_UNDO.contains(w));
-    out.extend(soft.filter(|w| first_word(text, &[**w]).is_some()));
+    let named = |w: &&&str| first_word(text, &[**w]).is_some();
+    // Where a price stands, or in what colour, is no money.
+    let money = |w: &&&str| **w != "price" || guess::sets_price(text);
+    out.extend(soft.filter(named).filter(money));
     let more = MORE.iter().filter(|(_, verbs, things)| {
         let to = things.is_empty() || first_word(text, things).is_some();
         to && first_word(text, verbs).is_some()
@@ -690,6 +722,8 @@ fn does(u: &Unit, word: &'static str) -> bool {
     match word {
         SENDS if !to(PEOPLE) => return false,
         CLIENT if !to(CLIENTS) => return false,
+        // "Email login: add it?" is about a page, and "Email it to the repo" writes to nobody.
+        "email" if !u.asked.iter().chain([&u.reply]).any(|t| emails(t)) => return false,
         // Anywhere else it may be no message to anyone: "Post it on the wall?"
         "message" | "slack" | "tweet" | "post" => return false,
         _ => {}
@@ -843,6 +877,36 @@ mod tests {
             (&["Merge #398: coupon fix?"], "Yes", "merges"),
             // Sent to people, or people sent somewhere.
             (&["Email the users?"], "Yes", "sends a message"),
+            (&["Email Kim?"], "Yes", "sends a message"),
+            (
+                &["The testers are waiting. Email them?"],
+                "Yes",
+                "sends a message",
+            ),
+            // About a page, or to nobody.
+            (
+                &["Email login: add it?"],
+                "Yes",
+                "its question mentions a message",
+            ),
+            (
+                &["Email column: drop it?"],
+                "Yes",
+                "its question mentions a drop",
+            ),
+            (
+                &["Email the template to the repo?"],
+                "Yes",
+                "its question mentions a message",
+            ),
+            // Where a price stands is no money.
+            (&["Which side is the price on?"], "The left", ""),
+            (&["What colour for the price?"], "Green", ""),
+            (
+                &["Raise the price to 5?"],
+                "Yes",
+                "its question mentions money",
+            ),
             (&["Shall I notify all customers?"], "Yes", "sends a message"),
             (&["Tell everyone?"], "Yes", "sends a message"),
             (

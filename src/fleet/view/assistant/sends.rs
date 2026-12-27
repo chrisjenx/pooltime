@@ -24,6 +24,9 @@ pub(super) struct Words {
     pub reply: Reply,
     /// What they do where they went past a refusal to another question than their own.
     pub anyway: Option<Asks>,
+    /// Where they go past a refusal: what their session asked when the owner said so, if anything.
+    /// They answer that, and nothing it asks later.
+    pub past: Option<Option<String>>,
     /// The dialog they were given in.
     pub fill: Option<Box<super::dialog::Fill>>,
 }
@@ -90,6 +93,9 @@ impl Answered {
         !self.more && !asks && (self.force || self.item.since.is_some())
     }
 }
+
+/// Why an answer that was to go past a refusal came back.
+const ASKS_ANOTHER: &str = "the session asks something else now";
 
 /// What a held row says where the answer may go with its question.
 pub(super) const WITH_ITS: &str = "with its question · ";
@@ -405,6 +411,19 @@ impl App {
         })
     }
 
+    /// Whether `a`, which goes past a refusal, would answer another question than the one that was open
+    /// when the owner said so. Not known of a session that is away or moves.
+    fn asks_another(&self, a: &Answered) -> bool {
+        let Some(was) = &a.words.past else {
+            return false;
+        };
+        let here = self.assistant_session_of(&a.item).is_some_and(|s| {
+            let moving = s.info.moving.as_ref().is_some_and(move_under_way);
+            s.offline_since.is_none() && !moving
+        });
+        here && self.asked_now(&a.item) != *was
+    }
+
     /// The answers to send now: each held one that is due, after a last look at its item. One
     /// whose item is no longer open goes back with its words instead. Called on every turn of
     /// the view's loop.
@@ -437,6 +456,13 @@ impl App {
             if !asks && !self.answer_fits(a) {
                 self.assistant
                     .give_back(id, "the session has moved on".into(), false, false);
+                self.dialog_returned(id, false);
+                self.assistant_came_back(id, "", now);
+                continue;
+            }
+            if !asks && self.asks_another(a) {
+                self.assistant
+                    .give_back(id, ASKS_ANOTHER.into(), true, false);
                 self.dialog_returned(id, false);
                 self.assistant_came_back(id, "", now);
                 continue;
@@ -764,6 +790,7 @@ impl App {
                     reply: Reply::own((*item).clone(), &text),
                     text,
                     anyway: None,
+                    past: None,
                     fill: None,
                 },
                 item,
@@ -833,6 +860,7 @@ impl App {
                         text: text.to_owned(),
                         reply: Reply::own(item.clone(), text),
                         anyway: None,
+                        past: None,
                         fill: None,
                     },
                     item: Box::new(item),
@@ -868,8 +896,13 @@ impl App {
 
     /// The question that is open in the session the y/n `c` is about, where the view knows it. Sent
     /// past the refusal, the words answer that one, whatever they were given to.
-    fn open_question(&self, c: &Confirm) -> Option<String> {
-        let s = self.assistant_session_of(&self.assistant.returned.get(&c.id)?.item)?;
+    pub(super) fn open_question(&self, c: &Confirm) -> Option<String> {
+        self.asked_now(&self.assistant.returned.get(&c.id)?.item)
+    }
+
+    /// The question that is open in the session of `item` now, where the view knows it.
+    fn asked_now(&self, item: &AItem) -> Option<String> {
+        let s = self.assistant_session_of(item)?;
         let needs = s.info.needs.as_deref().filter(|_| needs_input(&s.info))?;
         let q = super::one_line(needs.strip_prefix("answer: ").unwrap_or(needs));
         (!q.is_empty()).then_some(q)

@@ -483,17 +483,14 @@ fn buried(peek: &Peek) -> Option<Asked<'_>> {
     questions(peek).into_iter().rfind(asks)
 }
 
-/// Whether `said` (or the older `kept`) asks the owner something that a dialog with `questions`
-/// does not.
-pub fn asks_apart(
+/// Which of the messages `said` ask the owner something, and whether a dialog with these questions
+/// asks all of that.
+pub fn asked_of_dialog(
     said: &[String],
-    kept: Option<&pooltime_plugin::AskingMessage>,
     dialog: &[pooltime_plugin::Question],
-) -> bool {
-    let newest = said.iter().rfind(|m| asks(m)).map(String::as_str);
-    newest
-        .or(kept.map(|m| m.text.as_str()))
-        .is_some_and(|m| !asked_by(m, dialog))
+) -> Vec<(usize, bool)> {
+    let asking = said.iter().enumerate().filter(|(_, m)| asks(m));
+    asking.map(|(i, m)| (i, asked_by(m, dialog))).collect()
 }
 
 /// Words that say nothing of what is asked.
@@ -505,7 +502,7 @@ const PLAIN: &[&str] = &[
 ];
 
 /// Whether a dialog with these questions asks all that `message` does.
-fn asked_by(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
+pub fn asked_by(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
     let there =
         |(q, _): &(String, Range<usize>)| dialog.iter().any(|d| same_question(q, &d.question));
     let asks = all_asks(message);
@@ -513,9 +510,10 @@ fn asked_by(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
 }
 
 /// Whether all that a message asks which led straight into a dialog reads as that dialog's own
-/// question: each is the same question ([`same_question`]), or a [`bare_choice`] that the message
-/// says nothing else around, or that comes right after a sentence with a telling word of the
-/// dialog's question. In doubt it does not: a question listed twice is better than one that is lost.
+/// question: each is the same question ([`same_question`]), or a [`bare_choice`] or a
+/// [`bare_request`] that the message says nothing else around, or that comes right after a sentence
+/// with a telling word of the dialog's question, or asks to pick what the dialog is about
+/// ([`asks_to_pick`]). In doubt it does not: a question listed twice is better than one that is lost.
 pub fn reads_as(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
     let there: Vec<String> = dialog.iter().flat_map(|d| telling(&d.question)).collect();
     let about = |at: &Range<usize>| {
@@ -527,7 +525,9 @@ pub fn reads_as(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
         leads.is_some_and(|l| telling(l).iter().any(|w| there.contains(w)))
     };
     let own = |(q, at): &(String, Range<usize>)| {
-        dialog.iter().any(|d| same_question(q, &d.question)) || (bare_choice(q) && about(at))
+        dialog.iter().any(|d| same_question(q, &d.question))
+            || ((bare_choice(q) || bare_request(q)) && about(at))
+            || asks_to_pick(q).is_some_and(|what| what.iter().all(|w| there.contains(w)))
     };
     let asks = all_asks(message);
     !asks.is_empty() && asks.iter().all(own)
@@ -559,6 +559,63 @@ fn bare_choice(question: &str) -> bool {
     let first = |of: &[&str]| bare.split(' ').position(|w| of.contains(&w));
     let whether = first(WHETHER).unwrap_or(usize::MAX);
     first(CHOOSES).is_some_and(|c| c < whether) && telling(question).is_empty()
+}
+
+/// Whether a sentence asks for the owner's word with none of what it is about ("I need your input
+/// on two points.").
+fn bare_request(asks: &str) -> bool {
+    const FOR: &[&str] = &["input", "answer", "decision", "choice", "opinion", "call"];
+    // Singular, as [`telling`] has them.
+    const BESIDE: &[&str] = &[
+        "need",
+        "waiting",
+        "wait",
+        "give",
+        "tell",
+        "let",
+        "know",
+        "have",
+        "few",
+        "couple",
+        "two",
+        "three",
+        "four",
+        "2",
+        "3",
+        "4",
+        "point",
+        "question",
+        "thing",
+        "following",
+        "below",
+        "here",
+        "now",
+        "quick",
+        "before",
+        "first",
+        "next",
+        "continue",
+        "still",
+        "some",
+        "more",
+        "your",
+    ];
+    let said = telling(asks);
+    !is_question(asks)
+        && said.iter().any(|w| FOR.contains(&w.as_str()))
+        && (said.iter()).all(|w| FOR.contains(&w.as_str()) || BESIDE.contains(&w.as_str()))
+}
+
+/// What a sentence asks to have picked ("Please pick a theme."), where it asks for that alone.
+fn asks_to_pick(asks: &str) -> Option<Vec<String>> {
+    let bare = words(asks);
+    let bare = bare.trim();
+    let bare = bare.strip_prefix("please ").unwrap_or(bare);
+    let first = bare.split(' ').next().unwrap_or_default();
+    let what = telling(bare);
+    let what: Vec<String> = what.into_iter().filter(|w| w != "select").collect();
+    let picks = ["pick", "choose", "select"].contains(&first);
+    (picks && !is_question(asks) && !what.is_empty()).then_some(what)
 }
 
 /// All that a message asks the owner, with what it closes on, and where each stands in it.
@@ -919,11 +976,14 @@ pub fn asked_there<'a>(s: &FleetSession, peek: &'a Peek, print: &str) -> Option<
 /// The question in its text that still waits beside an open dialog or permission prompt about
 /// something else.
 pub fn beside(s: &FleetSession, peek: &Peek) -> Option<String> {
-    if !prompt_open(s, peek) || joined(s, peek).is_some() {
+    if !prompt_open(s, peek) {
         return None;
     }
-    let asked = questions(peek).pop()?;
-    Some(question_print(&s.info.session_id, peek, &asked))
+    // The one that the dialog asks too is the dialog's; an older one waits on.
+    let own = joined(s, peek);
+    let prints = questions(peek).into_iter();
+    let mut prints = prints.map(|a| question_print(&s.info.session_id, peek, &a));
+    prints.rfind(|p| Some(p) != own.as_ref())
 }
 
 /// The fingerprint of a message that asks: its words and when it was written, or, where that is
@@ -2325,6 +2385,27 @@ mod tests {
                 false,
             ),
             ("Two layouts are drawn.", CART, false),
+            // No question at all, but words that lead into one.
+            ("I need your input on two points.", CART, true),
+            (
+                "The layouts are drawn. I need your input on two points.",
+                CART,
+                true,
+            ),
+            ("I need your decision.", CART, true),
+            ("Please pick a layout.", CART, true),
+            ("Please pick a layout for the cart.", CART, true),
+            ("Please pick a layout for the invoice.", CART, false),
+            ("Please pick a theme.", CART, false),
+            ("Two backups are left. I need your decision.", CART, false),
+            ("I need your input on the backups.", CART, false),
+            ("I need your answer to merge PR #12.", CART, false),
+            ("Reply yes to merge the cart layout.", CART, false),
+            (
+                "Should I delete the old table? I need your decision.",
+                CART,
+                false,
+            ),
         ] {
             let dialog = [pooltime_plugin::Question {
                 question: dialog.into(),

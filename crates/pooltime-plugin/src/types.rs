@@ -330,6 +330,11 @@ pub struct Peek {
     /// pooltime wrote.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_said: Option<OwnerWords>,
+    /// The messages typed there before the last one, newest first, by their time and lines alone:
+    /// which of them pooltime delivered, the server can tell. A few, and none from an older agent or
+    /// where nobody asked for the lines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub typed_before: Vec<OwnerWords>,
     /// When its messages were written that went straight into a dialog, with nothing between, which
     /// is open or had every question answered, and whose question reads as that dialog's own (Unix
     /// milliseconds).
@@ -862,6 +867,11 @@ mod tests {
                 at: 1,
                 lines: vec!["0a1b2c3d4e5f6071".into()],
             }),
+            typed_before: vec![OwnerWords {
+                text: String::new(),
+                at: 0,
+                lines: vec!["1a1b2c3d4e5f6071".into()],
+            }],
             asked_in_dialog: Vec::new(),
             folder: Some("~/shop".into()),
             asked_at: None,

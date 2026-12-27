@@ -18,11 +18,10 @@ pub mod summary;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use self::budget::Budgets;
 use self::claims::{Claim, Claims, Fate};
@@ -130,15 +129,33 @@ pub struct Assistant {
     /// What the loop has the lines of the owner's messages hashed with: made at each start, kept
     /// nowhere.
     pub(crate) salt: String,
-    /// A delivery could not be recorded ([`Assistant::recovered`]). [`LOST`] in the folder says so
-    /// across a restart.
-    deliveries_lost: AtomicBool,
+    /// The deliveries that could not be recorded ([`Assistant::recovered`]); `None` when all were.
+    /// [`LOST`] in the folder has them across a restart.
+    deliveries_lost: Mutex<Option<Vec<LostDelivery>>>,
     /// Wakes the loop ([`Assistant::bump`]).
     wake: tokio::sync::Notify,
 }
 
-/// The file that says a delivery was not recorded.
+/// The file with the deliveries that were not recorded.
 const LOST: &str = "deliveries-lost";
+
+/// A delivery the store could not take: what it would have kept of it, never the words.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct LostDelivery {
+    session_id: String,
+    at: u64,
+    lines: Vec<String>,
+}
+
+/// The deliveries in the file at `path`: `None` without one. One that doesn't read (an older
+/// version's is empty) still says that some were lost.
+fn lost_deliveries(path: &Path) -> Option<Vec<LostDelivery>> {
+    match std::fs::read(path) {
+        Ok(b) => Some(serde_json::from_slice(&b).unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Vec::new()),
+    }
+}
 
 /// Why a project gets no summary now.
 pub(crate) enum NoSummary {
@@ -302,7 +319,7 @@ impl Assistant {
                 standings,
                 ..Shared::default()
             }),
-            deliveries_lost: AtomicBool::new(dir.join(LOST).exists()),
+            deliveries_lost: Mutex::new(lost_deliveries(&dir.join(LOST))),
             wake: tokio::sync::Notify::new(),
         })
     }
@@ -1006,29 +1023,61 @@ impl Assistant {
     }
 
     /// Whether every delivery is on record from the time the store says. After one that was not,
-    /// that starts anew, as soon as the store can say so; until then nothing is known. Blocking.
+    /// that starts anew, as soon as the store has those too; until then nothing is known. Blocking.
     fn recovered(&self) -> bool {
-        if !self.deliveries_lost.swap(false, Ordering::SeqCst) {
+        // Held throughout: nobody reads the store as whole before it is.
+        let mut lost = self.lost();
+        let Some(all) = lost.as_ref() else {
             return true;
-        }
-        if let Err(e) = self.store.deliveries_missed(now_ms()) {
+        };
+        let taken = || -> anyhow::Result<()> {
+            // First, so that a failure half way leaves nothing taken for whole.
+            self.store.deliveries_missed(now_ms())?;
+            // One that waits at a busy session may show much later: it is known by its lines.
+            for d in all {
+                (self.store).note_delivered_lines(&d.session_id, &d.lines, d.at)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = taken() {
             tracing::warn!(error = %e, "assistant: deliveries still not recorded");
-            self.deliveries_lost.store(true, Ordering::SeqCst);
             return false;
         }
         let _ = std::fs::remove_file(self.dir.join(LOST));
+        *lost = None;
         true
+    }
+
+    fn lost(&self) -> MutexGuard<'_, Option<Vec<LostDelivery>>> {
+        self.deliveries_lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// `text` is about to go to the session, whoever wrote it: a message pooltime delivers looks
     /// typed there, and is never the owner's word. One that can't be recorded makes nothing count
     /// as theirs until [`Assistant::recovered`]. Blocking.
     pub(crate) fn note_delivery(&self, session_id: &str, text: &str) {
-        if let Err(e) = self.store.note_delivery(session_id, text, now_ms()) {
+        let at = now_ms();
+        if let Err(e) = self.store.note_delivery(session_id, text, at) {
             tracing::warn!(error = %e, "assistant: delivery not recorded");
-            self.deliveries_lost.store(true, Ordering::SeqCst);
-            if let Err(e) = crate::fsutil::atomic_write(&self.dir.join(LOST), b"", 0o600) {
-                tracing::warn!(error = %e, "assistant: a restart will not know of it");
+            let mut lost = self.lost();
+            let all = lost.get_or_insert_with(Vec::new);
+            all.push(LostDelivery {
+                session_id: session_id.to_owned(),
+                at,
+                lines: store::delivered_lines(text),
+            });
+            let kept = serde_json::to_vec(all).map_err(anyhow::Error::from);
+            let kept = kept.and_then(|b| {
+                Ok(crate::fsutil::atomic_write(
+                    &self.dir.join(LOST),
+                    &b,
+                    0o600,
+                )?)
+            });
+            if let Err(e) = kept {
+                tracing::warn!(error = %format!("{e:#}"), "assistant: a restart will not know of it");
             }
         }
     }

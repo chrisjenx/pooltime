@@ -84,7 +84,18 @@ const TOGETHER: &[(&str, &[&str], &[&str])] = &[
     (
         "submit",
         &["submit", "upload"],
-        &["store", "testflight", "play console", "marketplace"],
+        &[
+            "store",
+            "testflight",
+            "play console",
+            "marketplace",
+            "test track",
+            "internal track",
+            "production track",
+            "internal testing",
+            "closed testing",
+            "open testing",
+        ],
     ),
     ("roll out", &["roll"], &["out"]),
     (
@@ -610,11 +621,19 @@ fn lasting_but(text: &str, skip: &[&str]) -> Option<&'static str> {
         .or(someone)
 }
 
+/// What is done to a price.
+const CHANGES: &[&str] = &[
+    "change", "raise", "lower", "increase", "reduce", "cut", "double",
+];
+
+/// Whether `text` asks what a price is to be, and not only where or how it shows.
+pub(crate) fn sets_price(text: &str) -> bool {
+    const SETS: &[&str] = &["set", "charge", "what price", "which price", "price be"];
+    first_word(text, CHANGES).is_some() || first_word(text, SETS).is_some()
+}
+
 /// Whether `text` changes a price for all.
 fn reprices(text: &str) -> bool {
-    const CHANGES: &[&str] = &[
-        "change", "raise", "lower", "increase", "reduce", "cut", "double",
-    ];
     const ALL: &[&str] = &[
         "everyone",
         "every customer",
@@ -639,7 +658,7 @@ fn tags_version(text: &str) -> bool {
 }
 
 /// Whether `text` writes to someone by name ("Emails Kim"), in the capitals it was written in.
-fn names_someone(text: &str) -> bool {
+pub(crate) fn names_someone(text: &str) -> bool {
     let words = words_at(text);
     (1..words.len()).any(|n| {
         let name = &text[words[n].0.clone()];
@@ -1535,6 +1554,7 @@ mod tests {
             "Changes the price for everyone",
             "Raises the monthly price for all customers",
             "Tags version 2.4",
+            "Uploads the build to the internal test track",
             "Tags v2.4",
             "It is public from now on",
         ] {

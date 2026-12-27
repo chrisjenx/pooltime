@@ -1533,6 +1533,7 @@ impl App {
             text: f.text(),
             reply,
             anyway,
+            past: past.map(|c| self.open_question(c)),
             fill: Some(Box::new(f)),
         };
         self.assistant.fills.remove(&item.id);
