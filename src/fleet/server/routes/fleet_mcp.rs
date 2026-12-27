@@ -3,8 +3,9 @@
 //! `fleet_machines` (which machines serve the profile), `fleet_stop` / `fleet_remove` (end a
 //! session in the profile, such as one it started, or itself, once its work is done),
 //! `fleet_move` (move a session to another machine), `fleet_tag` (mark a session automated:
-//! listed apart from the owner's and removed once finished), and `fleet_needs_you` (tell the
-//! owner a session needs them while it keeps working). Claude Code has no native tool that
+//! listed apart from the owner's and removed once finished), `fleet_needs_you` (tell the
+//! owner a session needs them while it keeps working), and `fleet_answer` (hand the owner's answer
+//! to another session's open question dialog). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
 //!
@@ -13,6 +14,7 @@
 //! tokens only. A tool's refusal is a tool result with `isError: true` and a sentence the
 //! session can act on.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use axum::extract::{Path, State};
@@ -21,10 +23,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use bytes::Bytes;
+use pooltime_plugin::Question;
 use serde_json::{json, Value};
 
 use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
-use crate::fleet::proto::{capability, effective_location, placement_rule, Automated, Command};
+use crate::fleet::ask::Refusal;
+use crate::fleet::dialog::{self, DialogAnswer};
+use crate::fleet::proto::{
+    capability, effective_location, placement_rule, Automated, Command, StallKind,
+};
+use crate::fleet::server::assistant::stall;
 use crate::fleet::server::peers;
 use crate::fleet::server::FleetState;
 
@@ -90,6 +98,7 @@ async fn handle(
                 Some("fleet_move") => fleet_move(&state, &caller, &profile, &args).await,
                 Some("fleet_tag") => fleet_tag(&state, &caller, &profile, &args).await,
                 Some("fleet_needs_you") => fleet_needs_you(&state, &caller, &profile, &args).await,
+                Some("fleet_answer") => fleet_answer(&state, &caller, &profile, &args).await,
                 Some(name @ ("fleet_fetch" | "fleet_show_app" | "fleet_action_status")) => {
                     tool_error(removed_tool(name))
                 }
@@ -143,7 +152,9 @@ fn initialize(params: &Value) -> Value {
             uncommitted work and schedules; the move happens when the turn ends. If you run on a \
             schedule or a loop and start sessions nobody asked for by hand, tag yourself and \
             each of them automated with fleet_tag. When you need something only the user can do, \
-            call fleet_needs_you before you wait for it.",
+            call fleet_needs_you before you wait for it. When the user told you their answer to a \
+            question that another session's AskUserQuestion dialog has open, fleet_answer puts it \
+            in that dialog; a SendMessage only waits behind it.",
     })
 }
 
@@ -223,6 +234,37 @@ fn tools() -> Value {
                     "settled": { "type": "boolean", "description": "true once it is done or no longer needed: takes back what you asked for" },
                 },
                 "required": ["session"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "fleet_answer",
+            "description": "Put the user's own answer into the question dialog (AskUserQuestion) that another Claude Code session in this profile has open, on any fleet machine. Only for passing on what the user chose for exactly this question, in their words: never your own judgement, a guess, a default, or what they said about something else; when in doubt, ask them. That dialog must be open with these questions and options, or nothing is sent; an answer never goes there as a message. The dialog closes with it, so each of its questions has to be in this one call: answered, or in `skipped` when the user skipped it. It answers whether the session took it: tell the user when it did not.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "The session whose dialog it is: its id, its 8-character job id, or its exact name. Not your own" },
+                    "answers": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "One entry for each question the user answered",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string", "description": "The question's text, word for word as the dialog has it" },
+                                "picked": { "type": "array", "items": { "type": "string" }, "description": "The labels of the options the user picked, word for word: one, or several where the question takes several" },
+                                "words": { "type": "string", "description": "The user's own words, where they picked no option (or beside the picks where the question takes several)" },
+                                "note": { "type": "string", "description": "What the user added to their answer, in their words" },
+                            },
+                            "required": ["question"],
+                            "additionalProperties": false,
+                        },
+                    },
+                    "dialog": { "type": "string", "description": "Which dialog the user answered: the tool_use id (toolu_…) of the AskUserQuestion call in that session's transcript. Refused when another one is open by now, also one in the same words" },
+                    "skipped": { "type": "array", "items": { "type": "string" }, "description": "The texts of the questions the user chose not to answer, word for word" },
+                    "from": { "type": "string", "description": "Your own session id ($CLAUDE_CODE_SESSION_ID): refused when the dialog is your own" },
+                },
+                "required": ["session", "dialog", "answers"],
                 "additionalProperties": false,
             },
         },
@@ -821,6 +863,208 @@ async fn fleet_needs_you(state: &FleetState, caller: &str, profile: &str, args: 
     }
 }
 
+/// What a [`fleet_answer`] call says, but for the session. What doesn't read is refused, never left
+/// out: it may be part of what the owner said. The refusal repeats none of it.
+struct Passed {
+    answers: Vec<DialogAnswer>,
+    /// The questions the owner skipped.
+    skipped: Vec<String>,
+    dialog: String,
+    /// The caller's own session.
+    from: Option<String>,
+}
+
+impl Passed {
+    fn read(args: &Value) -> Result<Passed, String> {
+        const KEYS: [&str; 5] = ["session", "answers", "skipped", "dialog", "from"];
+        const FIELDS: [&str; 4] = ["question", "picked", "words", "note"];
+        let only = |v: &Value, known: &[&str]| {
+            v.as_object()
+                .is_some_and(|o| o.keys().all(|k| known.contains(&k.as_str())))
+        };
+        if !only(args, &KEYS) {
+            return Err(format!(
+                "it takes only {}; a note goes inside its answer",
+                KEYS.map(|k| format!("`{k}`")).join(", ")
+            ));
+        }
+        let one = |v: &Value| {
+            let known = Some(v).filter(|v| only(v, &FIELDS));
+            known.and_then(|v| serde_json::from_value(v.clone()).ok())
+        };
+        let answers = (args.get("answers").and_then(Value::as_array))
+            .and_then(|l| l.iter().map(one).collect::<Option<Vec<DialogAnswer>>>())
+            .filter(|l| !l.is_empty())
+            .ok_or("`answers` must be a list of {question, picked: [labels] or words, note}")?;
+        let skipped = match args.get("skipped") {
+            None => Vec::new(),
+            Some(l) => serde_json::from_value(l.clone())
+                .map_err(|_| "`skipped` must be a list of the questions' texts")?,
+        };
+        // Blank, it would be as if it were not there.
+        let from = args.get("from").map(|_| arg(args, "from"));
+        if from == Some(None) {
+            return Err("`from` must be your own session id, or left out".into());
+        }
+        Ok(Passed {
+            answers,
+            skipped,
+            dialog: arg(args, "dialog")
+                .ok_or(
+                    "it needs `dialog`: the tool_use id of the AskUserQuestion call in that \
+                     session's transcript",
+                )?
+                .to_owned(),
+            from: from.flatten().map(str::to_owned),
+        })
+    }
+
+    /// Whether this answers what the dialog asks, each question of it answered or skipped: else what
+    /// is wrong.
+    fn fits(&self, asked: &[Question]) -> Result<(), String> {
+        dialog::places(asked, &self.answers)?;
+        for name in &self.skipped {
+            if !asked.iter().any(|q| q.question == *name) {
+                return Err("a skipped question is not one of that dialog's".into());
+            }
+            if self.answers.iter().any(|a| a.question == *name) {
+                return Err("a question is both answered and skipped".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `fleet_answer`: hand the owner's answer to the question dialog a session in `profile` has open,
+/// through the hook that waits beside it, or nowhere. The assistant's item for that dialog is
+/// answered as from a view. The answer's words are never logged.
+async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
+    let refuse = |why: String| tool_error(format!("{why}. Nothing was sent."));
+    if !caller_serves(state, caller, profile) {
+        return not_served(profile);
+    }
+    let Some(name) = arg(args, "session") else {
+        return refuse(
+            "fleet_answer needs `session`: the id, job id or exact name of the session whose \
+             dialog it is"
+                .into(),
+        );
+    };
+    let mut passed = match Passed::read(args) {
+        Ok(p) => p,
+        Err(e) => return refuse(format!("fleet_answer: {e}")),
+    };
+    let row = match find_session(state, profile, name) {
+        Ok(r) => r,
+        Err(e) => return refuse(e.into()),
+    };
+    let id = row.info.session_id.as_str();
+    let shown = if row.info.name.is_empty() {
+        id.to_owned()
+    } else {
+        format!("\"{}\"", row.info.name)
+    };
+    let own = passed.from.as_deref();
+    if own.is_some_and(|own| row.info.is(own) || row.info.job_id == own) {
+        return refuse(
+            "that is your own session: its questions are the user's to answer there".into(),
+        );
+    }
+    let Some((s, peek)) = super::assistant::peek_session(state, id).await else {
+        return refuse(format!(
+            "couldn't look at {shown} on {} to see whether its dialog is still open",
+            row.machine
+        ));
+    };
+    let Some(open) = stall::open_dialog(&peek) else {
+        return refuse(format!(
+            "{shown} has no question dialog open now, as far as can be seen: it was answered, or \
+             the session went on or waits for something else"
+        ));
+    };
+    if passed.dialog != open.tool_use_id {
+        return refuse(format!(
+            "another dialog is open in {shown} now than the one this answer is for: the user has \
+             to see the new question first"
+        ));
+    }
+    let asked = &open.questions;
+    let answered = passed.answers.iter_mut().map(|a| &mut a.question);
+    let names = answered.chain(&mut passed.skipped);
+    super::assistant::own_names((&s, &peek), StallKind::Question, asked, names);
+    let there = format!("open {shown} on {} and answer it there", s.machine);
+    let how = match dialog::hides(asked) {
+        true => format!("Part of what it asks is hidden here: {there}"),
+        false => "Its questions and labels go in word for word".to_owned(),
+    };
+    if let Err(e) = passed.fits(asked) {
+        return refuse(format!(
+            "that doesn't fit the dialog open in {shown}: {e}. {how}"
+        ));
+    }
+    let of = asked.len();
+    let left = of - passed.answers.len();
+    let skipped = passed.skipped.iter().collect::<HashSet<_>>().len();
+    if left > skipped {
+        return refuse(format!(
+            "{} of the {of} questions in that dialog have no answer here, and it closes with this \
+             one: ask the user, and name in `skipped` those they skip",
+            left - skipped
+        ));
+    }
+    let sent =
+        super::assistant::answer_dialog(state, caller, &s, &passed.dialog, asked, passed.answers);
+    let (outcome, said) = match sent.await {
+        Ok(()) => {
+            let skipped = match left {
+                0 => String::new(),
+                _ => format!(" The dialog is closed, with {left} of its {of} questions skipped."),
+            };
+            let taken = format!(
+                "{shown} on {} (session {id}) took the answer into its dialog.{skipped}",
+                s.machine
+            );
+            ("taken", text(taken, false))
+        }
+        Err(e) if e.code() == Some(super::assistant::HOOKLESS) => (
+            "no_hook",
+            refuse(format!(
+                "nothing on {} can hand an answer to that dialog: {there}",
+                s.machine
+            )),
+        ),
+        Err(e) if e.code() == Some(super::assistant::FIRST) => (
+            "answered_first",
+            tool_error(format!(
+                "The dialog in {shown} was answered already, there or from another view: this \
+                 answer was not used."
+            )),
+        ),
+        Err(e) if e.code() == Some(Refusal::MovedOn.as_str()) => (
+            "moved_on",
+            refuse(format!(
+                "{shown} moved on: the dialog this answer is for is not open there any more"
+            )),
+        ),
+        Err(e) if e.0 == StatusCode::BAD_REQUEST => {
+            ("refused", refuse(format!("{}. {how}", e.message())))
+        }
+        Err(e) if e.0 == StatusCode::CONFLICT => ("refused", refuse(e.message().to_owned())),
+        // Also an agent that stopped midway, or a store that failed once it was there: only a
+        // refusal that is known says that nothing went.
+        Err(_) => (
+            "unsure",
+            tool_error(format!(
+                "Not sure whether {shown} took the answer: nothing confirmed it. Look at the \
+                 session on {} before you send it again.",
+                s.machine
+            )),
+        ),
+    };
+    tracing::info!(session = %id, from = %caller, outcome, "fleet_answer: the owner's answer to a dialog");
+    said
+}
+
 /// `fleet_stop` / `fleet_remove`: end a session in `profile`, on whichever machine holds it.
 async fn fleet_end(
     state: &FleetState,
@@ -983,6 +1227,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::Request;
+    use pooltime_plugin::{OpenQuestion, Peek};
     use tower::ServiceExt;
 
     use super::*;
@@ -1792,8 +2037,15 @@ mod tests {
                 "fleet_move",
                 "fleet_tag",
                 "fleet_needs_you",
+                "fleet_answer",
             ]
         );
+        assert_eq!(
+            tools[7]["inputSchema"]["required"],
+            json!(["session", "dialog", "answers"])
+        );
+        let what = tools[7]["description"].as_str().unwrap();
+        assert!(what.contains("in their words: never your own judgement"));
         assert_eq!(tools[6]["inputSchema"]["required"], json!(["session"]));
         for k in ["session", "what", "blocked", "settled"] {
             assert!(
@@ -2152,6 +2404,337 @@ mod tests {
             0,
             "a dropped request gives its slot back"
         );
+    }
+
+    /// Two questions, open as the dialog `t1`.
+    fn a_dialog() -> Peek {
+        let q = |question: &str, several: bool, labels: [&str; 2]| Question {
+            question: question.into(),
+            multi_select: several,
+            options: labels
+                .map(|l| pooltime_plugin::QuestionOption {
+                    label: l.into(),
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Question::default()
+        };
+        Peek {
+            transcript: true,
+            question: Some(OpenQuestion {
+                tool_use_id: "t1".into(),
+                questions: vec![
+                    q("Which color?", false, ["Red", "Blue"]),
+                    q("Which fruits?", true, ["Apple", "Plum"]),
+                ],
+                at: None,
+            }),
+            ..Peek::default()
+        }
+    }
+
+    /// [`with_sessions`], `s-1111` showing `peek` (`None`: it can't be looked at) and its machine
+    /// answering an answer with `result`; what it was sent beside peeks.
+    fn at_a_dialog(
+        state: &Arc<FleetState>,
+        caps: &[&str],
+        peek: Option<Peek>,
+        result: CommandResult,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<Command>>>,
+    ) {
+        let laptop = with_sessions(state);
+        let mut m = state.registry().report_of("mini-1").unwrap().clone();
+        m.capabilities.extend(caps.iter().map(|c| (*c).into()));
+        m.sessions[0].other_ids = vec!["s-0000".into()];
+        state.registry().report("mini-1", m, Instant::now());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (state, seen2) = (state.clone(), seen.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let cmds = state.registry().take_commands("mini-1");
+                for q in cmds {
+                    let r = match &q.command {
+                        Command::Peek { .. } => CommandResult {
+                            ok: peek.is_some(),
+                            peek: peek.clone(),
+                            ..CommandResult::default()
+                        },
+                        c => {
+                            seen2.lock().unwrap().push(c.clone());
+                            result.clone()
+                        }
+                    };
+                    state.complete("mini-1", &q.id, r);
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        (laptop, task, seen)
+    }
+
+    const ANSWERS: &[&str] = &[
+        capability::PEEK,
+        capability::REPLY,
+        capability::DIALOG_ANSWERS,
+    ];
+
+    fn taken() -> CommandResult {
+        CommandResult {
+            ok: true,
+            ..CommandResult::default()
+        }
+    }
+
+    /// With the server's assistant off, as in all of these.
+    #[tokio::test]
+    async fn fleet_answer_puts_the_owners_answer_into_the_open_dialog() {
+        let color =
+            json!({"question": "Which color?", "picked": ["Red"], "note": "not too bright"});
+        let fruits =
+            json!({"question": "Which fruits?", "picked": ["Apple"], "words": "mango, ripe"});
+        for (session, answers, skipped) in [
+            ("s-1111", json!([color, fruits]), None),
+            ("11111111", json!([color]), Some("Which fruits?")),
+            ("watch slack", json!([fruits]), Some("Which color?")),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            assert!(state.assistant.is_none());
+            let (laptop, task, seen) = at_a_dialog(&state, ANSWERS, Some(a_dialog()), taken());
+            let mut args = json!({"session": session, "dialog": "t1", "answers": answers,
+                                  "from": "s-2222"});
+            if let Some(q) = skipped {
+                args["skipped"] = json!([q, q]);
+            }
+            let r = call_tool(&state, &laptop, "fleet_answer", args).await;
+            task.abort();
+            assert_eq!(r["isError"], false, "{r}");
+            let t = result_text(&r);
+            assert!(
+                t.starts_with("\"watch slack\" on mini-1 (session s-1111) took"),
+                "{t}"
+            );
+            let left = t.contains("1 of its 2 questions skipped");
+            assert_eq!(left, skipped.is_some(), "{t}");
+            let want = Command::Answer {
+                session_id: "s-1111".into(),
+                dialog: "t1".into(),
+                answers: serde_json::from_value(answers).unwrap(),
+                images: Vec::new(),
+            };
+            assert_eq!(*seen.lock().unwrap(), [want]);
+        }
+    }
+
+    /// Nothing goes out unless the dialog open there is the one the answer fits, and all of what the
+    /// owner said is read.
+    #[tokio::test]
+    async fn fleet_answer_sends_nothing_that_does_not_fit_the_open_dialog() {
+        // A key given as null is left out.
+        let with = |more: Value| {
+            let mut args = json!({"session": "s-1111", "dialog": "t1", "skipped": ["Which fruits?"],
+                                  "answers": [{"question": "Which color?", "picked": ["Red"]}]});
+            for (k, v) in more.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            args.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            args
+        };
+        let answers = |a: Value| with(json!({"answers": a}));
+        let open = || Some(a_dialog());
+        let none = Some(Peek {
+            transcript: true,
+            ..Peek::default()
+        });
+        // The owner wrote in the session after it was asked.
+        let mut past = a_dialog();
+        past.last_user_at = Some(9);
+        past.question.as_mut().unwrap().at = Some(5);
+        // The same questions, asked again.
+        let mut again = a_dialog();
+        again.question.as_mut().unwrap().tool_use_id = "t2".into();
+        let another_profile = with(json!({"session": "s-4444"}));
+        for (args, peek, why) in [
+            (with(json!({})), none, "no question dialog open now"),
+            (with(json!({})), Some(past), "no question dialog open now"),
+            (with(json!({})), None, "couldn't look at"),
+            (with(json!({})), Some(again), "another dialog is open"),
+            (with(json!({"dialog": null})), open(), "needs `dialog`"),
+            (with(json!({"dialog": " "})), open(), "needs `dialog`"),
+            (with(json!({"dialog": 7})), open(), "needs `dialog`"),
+            (with(json!({"from": "s-1111"})), open(), "your own session"),
+            (with(json!({"from": "s-0000"})), open(), "your own session"),
+            (with(json!({"from": " "})), open(), "`from` must be"),
+            (with(json!({"from": 7})), open(), "`from` must be"),
+            (another_profile, open(), "no running fleet session"),
+            (
+                with(json!({"session": "twin"})),
+                open(),
+                "2 sessions are named",
+            ),
+            (with(json!({"session": ""})), open(), "needs `session`"),
+            // Part of what the owner said, under a name nobody reads.
+            (with(json!({"note": "secret"})), open(), "it takes only"),
+            (with(json!({"dialog_id": "t1"})), open(), "it takes only"),
+            (
+                answers(
+                    json!([{"question": "Which color?", "picked": ["Red"], "notes": "secret"}]),
+                ),
+                open(),
+                "must be a list",
+            ),
+            (
+                answers(json!([{"question": "Which colour?", "picked": ["Red"]}])),
+                open(),
+                "names no question",
+            ),
+            (
+                answers(json!([{"question": "Which color?", "picked": ["secret"]}])),
+                open(),
+                "not one of its",
+            ),
+            (
+                answers(json!([{"question": "Which color?", "picked": ["Red", "Blue"]}])),
+                open(),
+                "takes one answer",
+            ),
+            (
+                answers(json!([{"question": "Which color?"}])),
+                open(),
+                "a pick or words",
+            ),
+            (
+                answers(json!([{"question": "Which color?", "words": "\u{200b} \u{2060}"}])),
+                open(),
+                "a pick or words",
+            ),
+            (answers(json!([])), open(), "must be a list"),
+            (answers(json!("secret")), open(), "must be a list"),
+            (
+                answers(json!([{"question": "Which color?", "picked": "secret"}])),
+                open(),
+                "must be a list",
+            ),
+            // Every question of it is answered, or skipped by name.
+            (
+                with(json!({"skipped": null})),
+                open(),
+                "1 of the 2 questions",
+            ),
+            (with(json!({"skipped": []})), open(), "1 of the 2 questions"),
+            (
+                with(json!({"skipped": "Which fruits?"})),
+                open(),
+                "`skipped` must be",
+            ),
+            (
+                with(json!({"skipped": ["secret"]})),
+                open(),
+                "a skipped question is not one",
+            ),
+            (
+                with(json!({"skipped": ["Which fruits?", "Which color?"]})),
+                open(),
+                "both answered and skipped",
+            ),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            let (laptop, task, seen) = at_a_dialog(&state, ANSWERS, peek, taken());
+            let r = call_tool(&state, &laptop, "fleet_answer", args.clone()).await;
+            task.abort();
+            assert_eq!(r["isError"], true, "{args}: {r}");
+            let t = result_text(&r);
+            assert!(
+                t.contains(why) && t.ends_with("Nothing was sent."),
+                "{args}: {t}"
+            );
+            assert!(!t.contains("secret"), "{t}");
+            assert!(!t.contains("Which fruits?"), "how many, not which: {t}");
+            assert!(seen.lock().unwrap().is_empty(), "{args}");
+        }
+    }
+
+    /// The caller can't name what it isn't shown: only the session has it.
+    #[tokio::test]
+    async fn fleet_answer_says_when_part_of_the_question_is_hidden() {
+        for (in_label, hidden) in [(true, true), (false, true), (false, false)] {
+            let mut p = a_dialog();
+            let q = &mut p.question.as_mut().unwrap().questions[0];
+            match (hidden, in_label) {
+                (true, true) => q.options[1].label = "Use •••".into(),
+                (true, false) => q.question = "Is ••• the key?".into(),
+                _ => {}
+            }
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            let (laptop, task, seen) = at_a_dialog(&state, ANSWERS, Some(p), taken());
+            let args = json!({"session": "s-1111", "dialog": "t1",
+                "answers": [{"question": "Is FAKE the key?", "picked": ["Use FAKE"]}]});
+            let r = call_tool(&state, &laptop, "fleet_answer", args).await;
+            task.abort();
+            let t = result_text(&r);
+            let says = "hidden here: open \"watch slack\" on mini-1 and answer it there";
+            assert_eq!(t.contains(says), hidden, "{t}");
+            assert_eq!(t.contains("word for word"), !hidden, "{t}");
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
+    /// What the machine says is what the caller hears, and the answer never becomes a message.
+    #[tokio::test]
+    async fn fleet_answer_says_what_became_of_the_answer() {
+        use crate::fleet::proto::{
+            ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON, NO_HOOK, STOPPED_FOR_MOVE,
+        };
+        let bad = format!("{BAD_ANSWER}: secret");
+        let old = &ANSWERS[..2];
+        let there = "open \"watch slack\" on mini-1 and answer it there";
+        for (caps, error, says, nothing_sent) in [
+            (ANSWERS, NO_HOOK, there, true),
+            (old, "", there, true),
+            (ANSWERS, MOVED_ON, "is not open there any more", true),
+            (ANSWERS, &bad, "could not fit the answers", true),
+            (
+                ANSWERS,
+                STOPPED_FOR_MOVE,
+                "while it moves to another machine",
+                true,
+            ),
+            (ANSWERS, ANSWERED_FIRST, "was answered already", false),
+            (ANSWERS, ANSWER_UNSURE, "Not sure whether", false),
+            // Such as an agent that stopped midway, or an older one during a move.
+            (ANSWERS, "secret", "Not sure whether", false),
+            (
+                ANSWERS,
+                "the session is stopped while it moves to secret; reply once it runs there",
+                "Not sure whether",
+                false,
+            ),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            let result = CommandResult::err(error);
+            let (laptop, task, seen) = at_a_dialog(&state, caps, Some(a_dialog()), result);
+            let args = json!({"session": "s-1111", "dialog": "t1", "skipped": ["Which fruits?"],
+                              "answers": [{"question": "Which color?", "picked": ["Red"]}]});
+            let r = call_tool(&state, &laptop, "fleet_answer", args).await;
+            task.abort();
+            assert_eq!(r["isError"], true, "{error}: {r}");
+            let t = result_text(&r);
+            assert!(t.contains(says) && !t.contains("secret"), "{error}: {t}");
+            assert_eq!(
+                t.ends_with("Nothing was sent."),
+                nothing_sent,
+                "{error}: {t}"
+            );
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), usize::from(caps.len() == ANSWERS.len()), "once");
+            assert!(seen.iter().all(|c| matches!(c, Command::Answer { .. })));
+        }
     }
 
     #[tokio::test]

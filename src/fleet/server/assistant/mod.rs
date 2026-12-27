@@ -136,6 +136,14 @@ pub struct Assistant {
     wake: tokio::sync::Notify,
 }
 
+/// When the owner had last replied to a session, and to one item of it, before an answer was noted
+/// ([`Assistant::owner_answered`]).
+#[derive(Clone, Copy, Debug)]
+pub struct RepliedBefore {
+    session: Option<u64>,
+    item: Option<u64>,
+}
+
 /// The file with the deliveries that were not recorded.
 const LOST: &str = "deliveries-lost";
 
@@ -495,12 +503,14 @@ impl Assistant {
         sh.owner_wrote.insert(session_id.to_string(), at_ms);
     }
 
-    /// [`Assistant::owner_replied`], as the answer to the item with the fingerprint `item`.
-    pub fn owner_answered(&self, session_id: &str, at_ms: u64, item: &str) {
+    /// [`Assistant::owner_replied`], as the answer to the item with the fingerprint `item`. Says what
+    /// was noted before, for [`Assistant::take_back_reply`].
+    pub fn owner_answered(&self, session_id: &str, at_ms: u64, item: &str) -> RepliedBefore {
         let mut sh = self.shared();
-        sh.owner_replied.insert(session_id.to_string(), at_ms);
+        let session = sh.owner_replied.insert(session_id.to_string(), at_ms);
         let answers = sh.owner_answered.entry(session_id.to_string());
-        answers.or_default().insert(item.to_string(), at_ms);
+        let item = answers.or_default().insert(item.to_string(), at_ms);
+        RepliedBefore { session, item }
     }
 
     /// When the owner last replied to the session, but for an answer to another item than the
@@ -535,19 +545,28 @@ impl Assistant {
             .collect()
     }
 
-    /// The reply noted at `at_ms` was refused before it went anywhere: as it was `before`.
-    pub(crate) fn take_back_reply(&self, session_id: &str, at_ms: u64, before: Option<u64>) {
+    /// The answer to `item` noted at `at_ms` was refused before it went anywhere: as it was
+    /// `before`. An answer to it from before that may have arrived.
+    pub(crate) fn take_back_reply(
+        &self,
+        session_id: &str,
+        item: &str,
+        at_ms: u64,
+        before: RepliedBefore,
+    ) {
+        let back = |all: &mut HashMap<String, u64>, key: &str, before: Option<u64>| {
+            if all.get(key) == Some(&at_ms) {
+                match before {
+                    Some(b) => all.insert(key.to_owned(), b),
+                    None => all.remove(key),
+                };
+            }
+        };
         let mut sh = self.shared();
         if let Some(answers) = sh.owner_answered.get_mut(session_id) {
-            answers.retain(|_, at| *at != at_ms);
+            back(answers, item, before.item);
         }
-        if sh.owner_replied.get(session_id) != Some(&at_ms) {
-            return;
-        }
-        match before {
-            Some(b) => sh.owner_replied.insert(session_id.to_string(), b),
-            None => sh.owner_replied.remove(session_id),
-        };
+        back(&mut sh.owner_replied, session_id, before.session);
     }
 
     pub(crate) fn owner_replied_at(&self, session_id: &str) -> Option<u64> {

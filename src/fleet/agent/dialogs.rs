@@ -33,7 +33,7 @@ use crate::fleet::claude::peek::{self, DialogRows};
 use crate::fleet::dialog::{self, DialogAnswer, Given};
 use crate::fleet::proto::{
     CommandResult, PastedImage, SessionInfo, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON,
-    NO_HOOK,
+    NO_HOOK, STOPPED_FOR_MOVE,
 };
 
 /// The most a hook's line may be, either way (Claude Code's own limit on the questions is far
@@ -128,8 +128,8 @@ impl Dialogs {
         images: &[PastedImage],
         image_dir: &Path,
     ) -> CommandResult {
-        if let Err(e) = crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]) {
-            return CommandResult::err(e.to_string());
+        if crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]).is_err() {
+            return CommandResult::err(STOPPED_FOR_MOVE);
         }
         let rows = read(transcript).await;
         let Some(rows) = rows else {
@@ -809,8 +809,7 @@ mod tests {
         let answer = d.answer(sid, &rig.transcript, "t1", &red, &[], &rig.images);
         let r = answer.await;
         lock::clear_moving(sid);
-        assert!(!r.ok);
-        assert!(r.error.unwrap().contains("while it moves to mini-1"));
+        assert_eq!((r.ok, r.error.as_deref()), (false, Some(STOPPED_FOR_MOVE)));
         assert_eq!(
             rig.marked().as_deref(),
             Some("t1"),

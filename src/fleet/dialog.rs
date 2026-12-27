@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::claude::peek::HIDDEN;
+use super::looks::unseen;
 
 /// The tool whose dialog this is, and the hook that answers it beside the open dialog.
 pub const TOOL: &str = "AskUserQuestion";
@@ -33,8 +34,10 @@ pub struct DialogAnswer {
     pub note: Option<String>,
 }
 
+/// Not one that only holds what shows as nothing, such as a zero-width space.
 fn said(text: &Option<String>) -> Option<&str> {
-    text.as_deref().map(str::trim).filter(|t| !t.is_empty())
+    let shows = |c: char| !c.is_whitespace() && !c.is_control() && !unseen(c);
+    (text.as_deref().map(str::trim)).filter(|t| t.chars().any(shows))
 }
 
 impl DialogAnswer {
@@ -88,6 +91,12 @@ pub fn options_apart(raw: &Value, shown: &[Question]) -> bool {
 /// in, so it is no answer in a message.
 pub fn picks_hidden(answers: &[DialogAnswer]) -> bool {
     (answers.iter().flat_map(|a| &a.picked)).any(|l| l.contains(HIDDEN))
+}
+
+/// Whether something of what the dialog asks is hidden from a view.
+pub fn hides(questions: &[Question]) -> bool {
+    let hidden = |t: &str| t.contains(HIDDEN);
+    (questions.iter()).any(|q| hidden(&q.question) || q.options.iter().any(|o| hidden(&o.label)))
 }
 
 /// Which question each of `answers` is for and which options it picks, by their places. Says what
@@ -311,6 +320,18 @@ mod tests {
         let updated = &out["hookSpecificOutput"]["decision"]["updatedInput"];
         assert_eq!(updated["answers"], json!({"Which size?": "M"}));
         assert!(updated.get("annotations").is_none());
+    }
+
+    #[test]
+    fn words_that_show_nothing_are_no_answer() {
+        let nothing = Some("\u{200b} \u{feff}\u{2060}");
+        let e = places(&dialog(), &[a("Which color?", &[], nothing, None)]).unwrap_err();
+        assert!(e.contains("a pick or words"), "{e}");
+        let picked = a("Which color?", &["Red"], nothing, nothing);
+        assert_eq!((picked.words(), picked.note()), (None, None));
+        // Beside something that shows they stay.
+        let joined = a("Which color?", &[], Some("👩\u{200d}💻"), None);
+        assert_eq!(joined.words(), Some("👩\u{200d}💻"));
     }
 
     #[test]
