@@ -268,6 +268,9 @@ class Collect(unittest.TestCase):
         self.s.add_line("events.jsonl", {"at": st.now(), "text": "idle: a", "urgent": False})
         with self.assertRaises(subprocess.TimeoutExpired):
             subprocess.run([tool, "next"], env=env, capture_output=True, timeout=1.5)
+        self.s.write("waiting.json", {"pid": os.getpid(), "beat": st.now()})
+        self.assertIn("One waits already", subprocess.run([tool, "next"], env=env, capture_output=True, text=True, timeout=5).stdout)
+        self.s.write("waiting.json", {"pid": os.getpid(), "beat": st.now() - 60})
         self.s.add_line("events.jsonl", {"at": st.now(), "text": "failed: b", "urgent": True})
         done = subprocess.run([tool, "next"], env=env, capture_output=True, text=True, timeout=5)
         self.assertEqual(done.stdout, "idle: a\nfailed: b\n")

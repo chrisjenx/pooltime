@@ -10,6 +10,14 @@ from collect import HOLD, IDLE, one_line, run_on  # noqa: E402
 from store import Store, now  # noqa: E402
 
 
+def lives(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def watched(store):
     """Something still looks at the sessions. If not, it is started again; if that doesn't help, the assistant is told, once."""
     beat, tried = store.read("beat.json", {}).get("at", 0), store.read("revived.json", {})
@@ -26,7 +34,10 @@ def watched(store):
 
 
 def next_news(store, most=2 * 3600, tick=5):
-    began = time.time()
+    began, other = time.time(), store.read("waiting.json", {})
+    if other.get("pid") not in (None, os.getpid()) and now() - other["beat"] < 20 and lives(other["pid"]):
+        print("One waits already. Write nothing.")
+        return
     while time.time() - began < most:
         store.write("waiting.json", {"pid": os.getpid(), "beat": now()})
         blind = watched(store)

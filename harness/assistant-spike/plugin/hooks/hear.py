@@ -34,7 +34,7 @@ def hear(text, store, images=()):
     if TAGGED.match(text) or not text.strip() or COMMAND.match(text):
         return None
     word = text.strip().lower().rstrip(".!")
-    if word == "approve":
+    if re.fullmatch(r"(yes,? )?approved?( it| (the |this )?set-?up( page)?)?", word):
         return approve(store)
     if word == "list":
         asks = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "bin", "asks")
