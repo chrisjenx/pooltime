@@ -8,8 +8,11 @@
 //! below that range (Linux from 32768, macOS from 49152), and each is held with a file lock until
 //! the test's process ends, so no two tests on the machine get the same one.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -17,34 +20,56 @@ const FIRST: u16 = 20_000;
 /// Up to 27999: the phone app's tests (`TunnelSessionTest.kt`) take theirs from there on.
 const COUNT: u16 = 8_000;
 
-/// The locks of the ports this process was given, held until it ends.
-static HELD: Mutex<Vec<File>> = Mutex::new(Vec::new());
+/// The file whose byte `n` is locked by the process that was given port `n`, and the ports this
+/// process was given. Never closed: that would let go of the locks.
+static GIVEN: Mutex<Option<(File, HashSet<u16>)>> = Mutex::new(None);
 
 /// A port nothing listens on, on either loopback, that no other test is given meanwhile.
 pub fn reserve() -> u16 {
-    // One folder for all runs of this user, whatever their `TMPDIR`, and none shared with another
-    // user, who couldn't write to it.
-    let uid = unsafe { libc::getuid() };
-    let dir = std::path::PathBuf::from(format!("/tmp/pooltime-test-ports-{uid}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (file, mine) = given.get_or_insert_with(|| (lock_file(), HashSet::new()));
     // Tests running side by side have neighbouring pids: start each somewhere else.
     let start = std::process::id().wrapping_mul(7919) % u32::from(COUNT);
     for i in 0..COUNT {
         let port = FIRST + ((start + u32::from(i)) % u32::from(COUNT)) as u16;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(port.to_string()))
-            .unwrap();
-        // A lock this process holds counts too: each open file has its own.
-        if lock.try_lock().is_ok() && closed(port) {
-            held.push(lock);
+        // A process's own locks never refuse it, hence `mine`.
+        if !mine.contains(&port) && lock(file, port) && closed(port) {
+            mine.insert(port);
             return port;
         }
     }
     panic!("no free port from {FIRST} on");
+}
+
+/// One file for all runs of this user, whatever their `TMPDIR` (which serves where `/tmp` can't
+/// be written to), and none shared with another user, who couldn't open it.
+fn lock_file() -> File {
+    // SAFETY: getuid has no preconditions and never fails.
+    let name = format!("pooltime-test-ports-{}.lock", unsafe { libc::getuid() });
+    let open = |dir: &Path| {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(&name))
+    };
+    open(Path::new("/tmp"))
+        .or_else(|_| open(&std::env::temp_dir()))
+        .unwrap()
+}
+
+/// Locks byte `port` of `file` until this process ends. A record lock: one open file serves all
+/// ports, and children don't inherit it.
+fn lock(file: &File, port: u16) -> bool {
+    // SAFETY: a zeroed flock is valid, and it outlives the call; the descriptor is open.
+    unsafe {
+        let mut l: libc::flock = std::mem::zeroed();
+        l.l_type = libc::F_WRLCK as _;
+        l.l_whence = libc::SEEK_SET as _;
+        l.l_start = port.into();
+        l.l_len = 1;
+        libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &l) == 0
+    }
 }
 
 /// Whether a connection to `port` is refused. Asked by connecting, never by binding: a listener,

@@ -4804,13 +4804,16 @@ mod tests {
     }
 
     /// `case` for each of `cases`, many at a time: each has a fleet of its own, and most of its
-    /// time goes in waiting. Not all at once: each fleet holds files open, and a Mac's shell
-    /// allows a process 256.
+    /// time goes in waiting. Not all at once, counted over all tests of this process: each fleet
+    /// holds files open, and a Mac's shell allows a process 256.
     async fn at_once<T>(cases: impl IntoIterator<Item = T>, case: impl AsyncFn(T)) {
-        use futures_util::StreamExt;
-        futures_util::stream::iter(cases)
-            .for_each_concurrent(16, |c| case(c))
-            .await;
+        static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        let case = &case;
+        futures_util::future::join_all(cases.into_iter().map(|c| async move {
+            let _place = PLACES.acquire().await.unwrap();
+            case(c).await;
+        }))
+        .await;
     }
 
     async fn run(sup: &mut Supervisor, state: &Arc<FleetState>) {
