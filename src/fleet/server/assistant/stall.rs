@@ -1004,8 +1004,8 @@ pub fn beside(s: &FleetSession, peek: &Peek) -> Option<String> {
     }
     // The one that the dialog asks too is the dialog's; an older one waits on.
     let own = joined(s, peek).is_some();
-    let all = questions(peek).into_iter();
-    let left = all.filter(|a| !(own && in_dialog(peek, a))).next_back()?;
+    let mut all = questions(peek).into_iter();
+    let left = all.rfind(|a| !(own && in_dialog(peek, a)))?;
     Some(question_print(&s.info.session_id, peek, &left))
 }
 
