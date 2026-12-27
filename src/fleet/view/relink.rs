@@ -319,7 +319,8 @@ impl Relink {
     }
 
     /// What the cell at `row`, `col` links to, as a web address: our link, the session's own, or
-    /// an address in plain text. None where the model isn't sure of the screen.
+    /// an address in plain text; or the session's own link with pooltime's scheme
+    /// ([`super::clicks::is_own`]). None where the model isn't sure of the screen.
     pub fn url_at(&self, row: u16, col: u16) -> Option<String> {
         let (rows, cols) = self.mirror.size();
         if row >= rows.get() || col >= cols.get() || !self.mirror.steady() {
@@ -336,7 +337,7 @@ impl Relink {
             Some(Link::Theirs(seq)) => String::from_utf8(osc8_uri(seq)?.to_vec()).ok()?,
             _ => self.row(row, cols.get()).web_url_at(col)?.to_owned(),
         };
-        super::ui::safe_url(&url).then_some(url)
+        (super::ui::safe_url(&url) || super::clicks::is_own(&url)).then_some(url)
     }
 
     /// The link all the cells `at` (row, from, to) carry.
@@ -520,6 +521,13 @@ mod tests {
         assert_eq!(r.url_at(3, 40), None, "it may go on in the next row");
         assert_eq!(r.url_at(4, 2), None);
         assert_eq!(r.url_at(9, 99), None);
+        let to = "pooltime://session/0a1b-2c";
+        let link = osc8(to, "fix the login");
+        let out = r.apply(format!("\x1b[6;1H{link} {to}").as_bytes());
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(&link), "kept as it is");
+        assert_eq!(r.url_at(5, 3).as_deref(), Some(to));
+        assert_eq!(r.url_at(5, 20), None, "only a link, never plain text");
     }
 
     #[test]

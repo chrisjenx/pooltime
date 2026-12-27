@@ -993,6 +993,7 @@ impl App {
             text,
             reply,
             anyway: None,
+            past: None,
             fill: None,
         })
     }

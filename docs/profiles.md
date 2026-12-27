@@ -104,9 +104,11 @@ when it is not set up yet.
 
 `--local` is a plain `connect` (it needs the pool here). It does not bring the MCP entry back
 unless you add `--mcp` (it says so). A plain `connect` or `disconnect` of a remote-pointed profile
-also forgets its remote record (`disconnect` restores the profile's own settings, like
-`--direct`), so the status line never reports a pool the profile no longer uses: it shows the
-remote segment only while the profile still points at the recorded URL.
+also forgets its remote record once the profile no longer points at that pool (`disconnect`
+restores the profile's own settings, like `--direct`), also when another profile of the same command
+fails; so does the pool's regular sync when it points a connected profile back at itself. The status
+line never reports a pool the profile no longer uses: it shows the remote segment only while the
+profile still points at the recorded URL.
 
 `--all` with `--local`, `--remote` or `--direct` skips `~/.claude-work` (a profile with its own
 owner); name it to include it.

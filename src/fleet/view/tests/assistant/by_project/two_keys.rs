@@ -775,6 +775,8 @@ fn a_mark_goes_only_for_the_one_act_that_is_asked() {
         ("Delete the old labels — photos as well?", true),
         ("Delete the old labels (photos as well)?", true),
         ("Delete the old labels?\nPhotos as well", true),
+        ("Delete the old labels before the photos go?", true),
+        ("Delete the old labels once the photos are gone?", true),
     ] {
         let v = marked("destructive", "Old labels", question, ["Yes", "No"]);
         let mut a = paged(home(vec![v, plain(2)]));

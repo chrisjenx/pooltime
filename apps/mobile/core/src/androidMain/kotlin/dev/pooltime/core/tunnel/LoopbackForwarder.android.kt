@@ -104,6 +104,8 @@ internal class AndroidLocalSocket(private val socket: Socket) : LocalSocket {
         output.flush()
     }
 
+    override suspend fun finish() = withContext(Dispatchers.IO) { socket.shutdownOutput() }
+
     override fun close() {
         runCatching { socket.close() }
     }

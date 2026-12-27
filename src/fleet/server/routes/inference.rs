@@ -681,9 +681,7 @@ mod tests {
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         // The pool gone: a 502 the relay turns into Claude Code's retryable error.
         task.abort();
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_url = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
+        let closed_url = format!("http://127.0.0.1:{}", crate::test_ports::reserve());
         let (_d2, gone) = {
             let dir = tempfile::tempdir().unwrap();
             let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();

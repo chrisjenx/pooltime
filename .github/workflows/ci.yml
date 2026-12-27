@@ -32,13 +32,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # Saved from main only, whose caches every pull request can read: one of its own (1.7 GB for
+      # all jobs) pushed the repository over GitHub's 10 GB, and others' caches out with it.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: fmt
         run: cargo fmt --check
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - uses: taiki-e/install-action@nextest
-      # Each test in its own process; one over 60 s is killed and named (`.config/nextest.toml`).
+      # The library takes 5 GB to compile, and its unit tests more: side by side they made the 7 GB
+      # macOS runners swap for up to 17 minutes. This builds the library and what uses it; the unit
+      # tests are left for the test step.
+      - name: build the library first
+        if: runner.os == 'macOS'
+        run: cargo test --no-run --test it
+      # Each test in its own process; a hung one is killed and named (`.config/nextest.toml`).
       - name: test
         run: cargo nextest run --profile ci
       - name: doc tests
@@ -71,6 +81,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build
         run: cargo build --bin pooltime
       - name: service install / restart / uninstall

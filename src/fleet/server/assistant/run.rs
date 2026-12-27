@@ -87,6 +87,11 @@ const DIALOG_LOOK: Duration = Duration::from_secs(60);
 const DIALOG_LOOK: Duration = Duration::ZERO;
 /// Reads of one question that may fail before it is left to the owner.
 const MAX_FAILURES: u32 = 2;
+/// How long the transcript gets to show a dialog that fleet state tells of.
+#[cfg(not(test))]
+const DIALOG_LATE: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const DIALOG_LATE: Duration = Duration::from_millis(5);
 /// An owner message in the transcript up to this long before the assistant's own send was noted
 /// is that reply (the send is noted once the machine confirms it). Never after the send: that is
 /// the owner typing.
@@ -1362,6 +1367,7 @@ impl Job {
     fn behind(&self, peek: &Peek) -> Option<(Job, Peek, String)> {
         stall::open_dialog(peek)?;
         stall::beside(&self.session, peek)?;
+        let without = stall::without_dialog(peek)?;
         let mut job = self.clone();
         job.behind = Some(stall::fingerprint_for(
             &self.session,
@@ -1371,11 +1377,7 @@ impl Job {
         job.scan = true;
         job.session.info.needs = None;
         job.session.info.activity = None;
-        let peek = Peek {
-            question: None,
-            tools: Vec::new(),
-            ..peek.clone()
-        };
+        let peek = without;
         // One it would be found to ask at work, else one it would be found to stop on.
         for state in [SessionState::Working, SessionState::Done] {
             job.session.info.state = state;
@@ -1389,6 +1391,12 @@ impl Job {
         }
         None
     }
+}
+
+/// Whether fleet state says that the session waits on a question dialog.
+fn says_dialog(s: &FleetSession) -> bool {
+    let needs = s.info.needs.as_deref().unwrap_or_default();
+    s.info.state == SessionState::Blocked && stall::is_dialog(needs)
 }
 
 async fn peek(state: &FleetState, job: &Job) -> Option<Peek> {
@@ -1490,9 +1498,16 @@ async fn answered_there(state: Arc<FleetState>, a: Arc<Assistant>, id: i64) {
 async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     // An owner reply from a view after this moment is one the judge may not have seen.
     let started = now_ms();
-    let Some(peek) = peek(&state, &job).await else {
+    let Some(mut now) = peek(&state, &job).await else {
         return End::Retry(RETRY);
     };
+    if now.transcript && now.question.is_none() && !job.scan && says_dialog(&job.session) {
+        // Fleet state has its dialog before the transcript does: without its call it would be
+        // listed under another name first, and then once more.
+        tokio::time::sleep(DIALOG_LATE).await;
+        now = peek(&state, &job).await.unwrap_or(now);
+    }
+    let peek = now;
     let dialog = stall::open_dialog(&peek).is_some();
     let behind = job.behind(&peek);
     let end = match behind {
@@ -1899,6 +1914,8 @@ struct Heard<'a> {
     answered_at: Option<u64>,
     /// The item, by fingerprint, that the last message there was the answer to.
     answer: Option<String>,
+    /// With `answer`: when they last typed there themselves before it.
+    before: Option<u64>,
     /// The items answered from here, and when.
     sent: Vec<(String, u64)>,
     /// Those beside which a dialog about something else opened ([`apart_mark`]).
@@ -1909,9 +1926,10 @@ impl Heard<'_> {
     /// Whether they wrote there after `at`, but for an answer to another item than `i`.
     fn wrote_since(&self, i: &Item, at: u64) -> bool {
         let other = |fp: &String| *fp != i.fingerprint;
-        let typed = self
-            .typed
-            .filter(|_| !self.answer.as_ref().is_some_and(other));
+        let typed = match self.answer.as_ref().is_some_and(other) {
+            true => self.before,
+            false => self.typed,
+        };
         let from_here = self.a.owner_replied_on(&i.session_id, &i.fingerprint);
         let apart = self.apart.contains(&i.fingerprint);
         let answered = self.answered_at.filter(|_| !apart);
@@ -1942,20 +1960,30 @@ async fn heard<'a>(a: &'a Arc<Assistant>, sid: &str, peek: &Peek, typed: Option<
         Some(s.at) == peek.last_user_at && known
     });
     let salt = a.salt.clone();
+    let (typed_before, a2) = (peek.typed_before.clone(), a.clone());
     let read = db(a, move |st| {
         let answer = match said {
             Some(s) => st.answer_shown(&sid, s.at, (&s.lines, &salt), SENT_SLACK_MS)?,
             None => None,
         };
+        let mut before = None;
+        if answer.is_some() && a2.recovered() {
+            for w in &typed_before {
+                if st.has_own_words(w.at, &w.lines, &salt)? {
+                    before = Some(w.at);
+                    break;
+                }
+            }
+        }
         let mut apart = HashSet::new();
         for i in st.open_items_for_session(&sid)? {
             if st.seen(&apart_mark(&i.fingerprint))? {
                 apart.insert(i.fingerprint);
             }
         }
-        Ok((answer, st.answers_sent(&sid)?, apart))
+        Ok(((answer, before), st.answers_sent(&sid)?, apart))
     });
-    let (answer, sent, apart) = read.await.unwrap_or_else(|e| {
+    let ((answer, before), sent, apart) = read.await.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "assistant: answers unreadable");
         Default::default()
     });
@@ -1964,6 +1992,7 @@ async fn heard<'a>(a: &'a Arc<Assistant>, sid: &str, peek: &Peek, typed: Option<
         typed,
         answered_at: peek.answered_at,
         answer,
+        before,
         sent,
         apart,
     }
@@ -4803,6 +4832,20 @@ mod tests {
         }
     }
 
+    /// `case` for each of `cases`, many at a time: each has a fleet of its own, and most of its
+    /// time goes in waiting. Not all at once, counted over all tests of this process: each fleet
+    /// holds files open, and a Mac's shell allows a process 256. Never from inside a `case`: it
+    /// would wait for the place it holds.
+    async fn at_once<T>(cases: impl IntoIterator<Item = T>, case: impl AsyncFn(T)) {
+        static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        let case = &case;
+        futures_util::future::join_all(cases.into_iter().map(|c| async move {
+            let _place = PLACES.acquire().await.unwrap();
+            case(c).await;
+        }))
+        .await;
+    }
+
     async fn run(sup: &mut Supervisor, state: &Arc<FleetState>) {
         sup.tick(state).await;
         sup.settle(state).await;
@@ -5185,7 +5228,8 @@ mod tests {
             "Carry on in ~/notes/plan.md?",
             "Paint it blue (Recommended)",
         ];
-        let mut went = 0;
+        let went = std::cell::Cell::new(0);
+        let mut cases = Vec::new();
         for lvl in [Level::Shadow, Level::Safe, Level::Autopilot] {
             for care in [Care::Strict, Care::Normal, Care::Relaxed] {
                 for text in texts {
@@ -5207,29 +5251,33 @@ mod tests {
                         ..base
                     };
                     for v in [asked, said] {
-                        let proof = match lvl {
-                            Level::Safe => Proof::Rule,
-                            _ => Proof::Owner,
-                        };
-                        let own = Some("Which region?");
-                        let (want, kind) = act::decide(&v, lvl, care, own, proof);
-                        let (sent, items) = judged_at(lvl, care, &v).await;
-                        let sends = matches!(want, Action::Send { .. });
-                        assert_eq!(sent.len(), usize::from(sends), "{lvl:?} {care:?} {v:?}");
-                        assert_eq!(items[0].kind, kind, "{lvl:?} {care:?} {v:?}");
-                        if kind == ItemKind::WouldReply {
-                            assert_eq!(
-                                items[0].safe_would_send,
-                                Some(act::safe_would_send(&v, care, own, proof)),
-                                "{care:?} {v:?}"
-                            );
-                        }
-                        went += sent.len();
+                        cases.push((lvl, care, v));
                     }
                 }
             }
         }
-        assert!(went > 0, "the harmless ones go out");
+        at_once(cases, async |(lvl, care, v)| {
+            let proof = match lvl {
+                Level::Safe => Proof::Rule,
+                _ => Proof::Owner,
+            };
+            let own = Some("Which region?");
+            let (want, kind) = act::decide(&v, lvl, care, own, proof);
+            let (sent, items) = judged_at(lvl, care, &v).await;
+            let sends = matches!(want, Action::Send { .. });
+            assert_eq!(sent.len(), usize::from(sends), "{lvl:?} {care:?} {v:?}");
+            assert_eq!(items[0].kind, kind, "{lvl:?} {care:?} {v:?}");
+            if kind == ItemKind::WouldReply {
+                assert_eq!(
+                    items[0].safe_would_send,
+                    Some(act::safe_would_send(&v, care, own, proof)),
+                    "{care:?} {v:?}"
+                );
+            }
+            went.set(went.get() + sent.len());
+        })
+        .await;
+        assert!(went.get() > 0, "the harmless ones go out");
         // The session's own question, untouched, is screened too.
         let v = verdict(Verdict::Reply, Confidence::High, Some("The first"));
         let q = vec![asks(
@@ -5874,7 +5922,7 @@ mod tests {
             words.lines.clear();
             cases.push((said, words, true, sent, 0, shows));
         }
-        for (said, words, tells, sent, late, shows) in cases {
+        at_once(cases, async |(said, words, tells, sent, late, shows)| {
             let shown = words.text.clone();
             let mut t = Asking::new(Level::Shadow);
             t.run().await;
@@ -5914,7 +5962,8 @@ mod tests {
             let start = answered.as_deref().map(|t| t.trim_end_matches('\u{2026}'));
             assert_eq!(start.is_some(), shows, "{sent} {late} {}", said.len());
             assert!(start.is_none_or(|t| shown.starts_with(t)));
-        }
+        })
+        .await;
     }
 
     /// A job put off stays so until the session asks of that one again.
@@ -6766,54 +6815,62 @@ mod tests {
             (Outcome::Differed, None),
             (Outcome::Differed, Some(true)),
         ];
+        let mut cases = Vec::new();
         for (name, second, same) in looks {
             for (outcome, always) in marks {
                 for (safe, during) in [(false, false), (true, false), (true, true)] {
-                    let what = format!("{name}, {outcome:?}, safe {safe}, during {during}");
-                    let mark = move |state: &FleetState, id: i64| {
-                        let st = a(state).store();
-                        st.set_judged_by_owner(id, outcome, always).unwrap();
-                    };
-                    let (was, is, figures) = marked_and_looked_at_twice(
-                        first(safe),
-                        move |state, id| {
-                            if !during {
-                                mark(state, id);
-                            }
-                        },
-                        second.clone(),
-                        move |state, id| {
-                            if during {
-                                mark(state, id);
-                            }
-                        },
-                    )
-                    .await;
-                    assert_eq!(was.safe_would_send, Some(safe), "{what}");
-                    let n = |yes: bool| u32::from(yes);
-                    let matched = outcome == Outcome::Matched;
-                    let want = (
-                        n(matched),
-                        n(!matched),
-                        n(safe && matched),
-                        n(safe && !matched),
-                    );
-                    let have = (
-                        figures.shadow_matched,
-                        figures.shadow_differed,
-                        figures.safe_matched,
-                        figures.safe_differed,
-                    );
-                    assert_eq!(have, want, "{what}");
-                    assert_eq!(is.id == was.id, same, "{what}");
-                    if same {
-                        assert_eq!(is.kind, ItemKind::WouldReply, "{what}");
-                        assert_eq!(is.safe_would_send, Some(safe), "{what}");
-                        assert_eq!((is.reply, is.reason), (was.reply, was.reason), "{what}");
-                    }
+                    cases.push((name, second.clone(), same, outcome, always, safe, during));
                 }
             }
         }
+        at_once(
+            cases,
+            async |(name, second, same, outcome, always, safe, during)| {
+                let what = format!("{name}, {outcome:?}, safe {safe}, during {during}");
+                let mark = move |state: &FleetState, id: i64| {
+                    let st = a(state).store();
+                    st.set_judged_by_owner(id, outcome, always).unwrap();
+                };
+                let (was, is, figures) = marked_and_looked_at_twice(
+                    first(safe),
+                    move |state, id| {
+                        if !during {
+                            mark(state, id);
+                        }
+                    },
+                    second,
+                    move |state, id| {
+                        if during {
+                            mark(state, id);
+                        }
+                    },
+                )
+                .await;
+                assert_eq!(was.safe_would_send, Some(safe), "{what}");
+                let n = |yes: bool| u32::from(yes);
+                let matched = outcome == Outcome::Matched;
+                let want = (
+                    n(matched),
+                    n(!matched),
+                    n(safe && matched),
+                    n(safe && !matched),
+                );
+                let have = (
+                    figures.shadow_matched,
+                    figures.shadow_differed,
+                    figures.safe_matched,
+                    figures.safe_differed,
+                );
+                assert_eq!(have, want, "{what}");
+                assert_eq!(is.id == was.id, same, "{what}");
+                if same {
+                    assert_eq!(is.kind, ItemKind::WouldReply, "{what}");
+                    assert_eq!(is.safe_would_send, Some(safe), "{what}");
+                    assert_eq!((is.reply, is.reason), (was.reply, was.reason), "{what}");
+                }
+            },
+        )
+        .await;
     }
 
     /// A merge may rest on a rule or a past answer, never on a rule that code did not find.
@@ -9592,6 +9649,7 @@ mod tests {
         let approval =
             "answer: Do I have your approval for the new badge? (Yes \u{b7} No)".to_owned();
         let plain = format!("answer: {Q} (Good \u{b7} Bad)");
+        let mut cases = Vec::new();
         for (needs, says) in [
             (&approves, StallKind::Question),
             (&approves, StallKind::Permission),
@@ -9601,31 +9659,35 @@ mod tests {
             for peek in [&shown, &not_there, &unread] {
                 for l in [Level::Safe, Level::Autopilot] {
                     for verdict_is in [Verdict::Reply, Verdict::Leave] {
-                        let mut t = Asking::new(l);
-                        level(&t.state, "default", "o/shop", l, Care::Relaxed);
-                        t.desk.lock().unwrap().verdict = JudgeVerdict {
-                            stall: says,
-                            grounds: Some(a_rule()),
-                            rule_cited: true,
-                            ..verdict(verdict_is, Confidence::High, Some("Approve"))
-                        };
-                        t.shows(peek.clone());
-                        t.now(blocked("s1", "default", "o/shop", needs));
-                        t.run().await;
-                        t.run().await;
-                        let case = format!("{needs} {says:?} {l:?} {}", peek.transcript);
-                        assert!(t.fake.replies().is_empty(), "{case}");
-                        let (item, _) = t.item();
-                        assert_eq!(
-                            (item.kind, item.stall),
-                            (ItemKind::Held, StallKind::Question),
-                            "{case}"
-                        );
-                        assert!(!item.reason.contains("permission"), "{}", item.reason);
+                        cases.push((needs, says, peek, l, verdict_is));
                     }
                 }
             }
         }
+        at_once(cases, async |(needs, says, peek, l, verdict_is)| {
+            let mut t = Asking::new(l);
+            level(&t.state, "default", "o/shop", l, Care::Relaxed);
+            t.desk.lock().unwrap().verdict = JudgeVerdict {
+                stall: says,
+                grounds: Some(a_rule()),
+                rule_cited: true,
+                ..verdict(verdict_is, Confidence::High, Some("Approve"))
+            };
+            t.shows(peek.clone());
+            t.now(blocked("s1", "default", "o/shop", needs));
+            t.run().await;
+            t.run().await;
+            let case = format!("{needs} {says:?} {l:?} {}", peek.transcript);
+            assert!(t.fake.replies().is_empty(), "{case}");
+            let (item, _) = t.item();
+            assert_eq!(
+                (item.kind, item.stall),
+                (ItemKind::Held, StallKind::Question),
+                "{case}"
+            );
+            assert!(!item.reason.contains("permission"), "{}", item.reason);
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -9827,7 +9889,12 @@ mod tests {
             for at in [earlier(), now_ms(), now_ms() + 5 * 60_000] {
                 assert_eq!(backed(&state, at), Proof::None, "{restart}");
             }
-            assert_eq!(backed(&state, now_ms() + 20 * 60_000), Proof::Owner);
+            // A busy session took it long after: its words are known all the same.
+            let late = now_ms() + 20 * 60_000;
+            assert_eq!(backed(&state, late), Proof::None, "{restart}");
+            assert!(!d.path().join("assistant").join("deliveries-lost").exists());
+            let own = grounds::line_keys("Use region C for the shop.");
+            assert!(a(&state).typed_there("s1", late, &own, None).unwrap());
             assert_eq!(backed(&state, earlier()), Proof::None);
         }
     }
@@ -12444,8 +12511,11 @@ mod tests {
         if tick_after_block {
             run(&mut sup, &state).await;
             assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Active));
-            assert_eq!(a(&state).push_claim("s-watch"), None);
-            assert_eq!(a(&state).push_claim("s-shadow"), None);
+            // Nobody holds these two back: their push goes by itself, now or a moment ago.
+            for s in ["s-watch", "s-shadow"] {
+                let claim = a(&state).push_claim(s);
+                assert!(matches!(claim, None | Some(Claim::Pushed)), "{claim:?}");
+            }
         }
         fcm.wait_for(2).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -12972,6 +13042,8 @@ mod tests {
         fake: Fake,
         told: Told,
         peek: Arc<Mutex<Peek>>,
+        /// What the next look alone finds, in place of `peek`.
+        early: Arc<Mutex<Option<Peek>>>,
         judge: Arc<Mutex<CommandResult>>,
         /// What its machine's agent can do, and whether it is one that tells no times.
         caps: &'static [&'static str],
@@ -13001,11 +13073,17 @@ mod tests {
             let peek: Arc<Mutex<Peek>> = Arc::default();
             let judge = Arc::new(Mutex::new(judged(hold_it())));
             let (p, j) = (peek.clone(), judge.clone());
+            let early: Arc<Mutex<Option<Peek>>> = Arc::default();
+            let e = early.clone();
             let fake = fake(&state, "m1", move |c| match c {
                 Command::Peek { salt, .. } => {
-                    let mut peek = p.lock().unwrap().clone();
-                    if let (Some(said), Some(salt)) = (&mut peek.owner_said, salt) {
-                        said.lines = grounds::salted(&said.lines, salt);
+                    let early = e.lock().unwrap().take();
+                    let mut peek = early.unwrap_or_else(|| p.lock().unwrap().clone());
+                    let said = peek.owner_said.iter_mut().chain(&mut peek.typed_before);
+                    for (said, salt) in said.zip(std::iter::repeat(salt)) {
+                        if let Some(salt) = salt {
+                            said.lines = grounds::salted(&said.lines, salt);
+                        }
                     }
                     CommandResult {
                         ok: true,
@@ -13023,6 +13101,7 @@ mod tests {
                 fake,
                 told: Told::default(),
                 peek,
+                early,
                 judge,
                 caps: ALL,
                 older: false,
@@ -13298,6 +13377,32 @@ mod tests {
         assert_eq!((item.unwrap().id, runs), (id, 2));
     }
 
+    /// Nor does the dialog of a newer question in the text, which is that one in its very words.
+    #[tokio::test]
+    async fn an_older_question_stays_when_the_dialog_asks_the_newer_one() {
+        for watch in [false, true] {
+            let mut t = Story::new().await;
+            if watch {
+                level(&t.state, "default", "o/shop", Level::Watch, Care::Normal);
+            }
+            t.told.says("Should I delete the old orders table?");
+            t.goes(SessionState::Working, None).await;
+            let id = open(&t.state)[0].id;
+            t.told
+                .says("Two are drawn. Which layout do you want?")
+                .dialog("Which layout do you want?");
+            let needs = "answer: Which layout do you want? (A / B)";
+            t.goes(SessionState::Blocked, Some(needs)).await;
+            let now = open(&t.state);
+            assert_eq!(now.len(), 2, "{watch}: {now:?}");
+            t.told.picks();
+            t.told.says("Layout A it is.");
+            t.goes(SessionState::Working, None).await;
+            let left: Vec<i64> = open(&t.state).iter().map(|i| i.id).collect();
+            assert_eq!(left, [id], "{watch}");
+        }
+    }
+
     fn stands_in(t: &Story, id: i64) -> bool {
         let i = open(&t.state).into_iter().find(|i| i.id == id).unwrap();
         let (s, p) = (fleet_session(&t.state, "s-safe"), t.told.peek());
@@ -13470,62 +13575,62 @@ mod tests {
         const TEXT: &str = "Two layouts are drawn. Which one do you prefer?";
         const DIALOG: &str = "Which layout should I use for the cart?";
         const OLDER: &str = "Should I delete the old orders table?";
-        for watch in [false, true] {
-            for case in ["plain", "between", "skipped", "listed", "older"] {
-                let mut t = Story::new().await;
-                if watch {
-                    level(&t.state, "default", "o/shop", Level::Watch, Care::Normal);
-                }
-                if case == "older" {
-                    t.told.says(OLDER);
-                    t.goes(SessionState::Working, None).await;
-                }
-                t.told.says(TEXT);
-                if case == "listed" {
-                    t.goes(SessionState::Working, None).await;
-                }
-                let before = open(&t.state).first().map(|i| i.id);
-                if case == "between" {
-                    t.told.says("I looked at both once more.");
-                }
-                t.told.asks(&[DIALOG, "Dark or light?"]);
-                t.goes(
-                    SessionState::Blocked,
-                    Some("answer: Which layout should I use (A / B)"),
-                )
-                .await;
-                let beside = before.is_some() || case == "between";
-                assert_eq!(open(&t.state).len(), 1 + usize::from(beside), "{case}");
-                match case {
-                    "skipped" => t.told.answered(&[DIALOG]),
-                    _ => t.told.answered(&[DIALOG, "Dark or light?"]),
-                };
-                t.goes(SessionState::Working, None).await;
-                t.told.says("Building it.");
-                t.goes(SessionState::Working, None).await;
-                let left = open(&t.state);
-                let stays = case != "plain";
-                assert_eq!(left.len(), usize::from(stays), "{watch} {case}: {left:?}");
-                if before.is_some() {
-                    assert_eq!(left[0].id, before.unwrap(), "{watch} {case}");
-                    assert!(stands_in(&t, left[0].id), "and takes an answer");
-                }
-                if case == "plain" {
-                    t.told.says("Built and merged.");
-                    t.is(scheduled()).await;
-                    assert!(open(&t.state).is_empty(), "{watch}");
-                }
+        let cases = ["plain", "between", "skipped", "listed", "older"];
+        let cases = cases.into_iter().flat_map(|c| [(false, c), (true, c)]);
+        at_once(cases, async |(watch, case)| {
+            let mut t = Story::new().await;
+            if watch {
+                level(&t.state, "default", "o/shop", Level::Watch, Care::Normal);
             }
-        }
+            if case == "older" {
+                t.told.says(OLDER);
+                t.goes(SessionState::Working, None).await;
+            }
+            t.told.says(TEXT);
+            if case == "listed" {
+                t.goes(SessionState::Working, None).await;
+            }
+            let before = open(&t.state).first().map(|i| i.id);
+            if case == "between" {
+                t.told.says("I looked at both once more.");
+            }
+            t.told.asks(&[DIALOG, "Dark or light?"]);
+            t.goes(
+                SessionState::Blocked,
+                Some("answer: Which layout should I use (A / B)"),
+            )
+            .await;
+            let beside = before.is_some() || case == "between";
+            assert_eq!(open(&t.state).len(), 1 + usize::from(beside), "{case}");
+            match case {
+                "skipped" => t.told.answered(&[DIALOG]),
+                _ => t.told.answered(&[DIALOG, "Dark or light?"]),
+            };
+            t.goes(SessionState::Working, None).await;
+            t.told.says("Building it.");
+            t.goes(SessionState::Working, None).await;
+            let left = open(&t.state);
+            let stays = case != "plain";
+            assert_eq!(left.len(), usize::from(stays), "{watch} {case}: {left:?}");
+            if let Some(before) = before {
+                assert_eq!(left[0].id, before, "{watch} {case}");
+                assert!(stands_in(&t, left[0].id), "and takes an answer");
+            }
+            if case == "plain" {
+                t.told.says("Built and merged.");
+                t.is(scheduled()).await;
+                assert!(open(&t.state).is_empty(), "{watch}");
+            }
+        })
+        .await;
     }
 
     /// Only a text that reads as the dialog's own question gives way to it.
-    #[tokio::test]
-    async fn a_text_that_asks_something_else_is_listed_beside_the_dialog_after_it() {
+    async fn text_beside_a_dialog_at(l: Level) {
         const CART: &str = "Which layout should I use for the cart?";
         const TABLE: &str = "The old cart data is still there. Should I delete the old table?";
-        for l in [Level::Watch, Level::Safe, Level::Autopilot] {
-            for (text, dialog, listed) in [
+        at_once(
+            [
                 (TABLE, "Which table layout do you want?", true),
                 (
                     "Should I delete the table?",
@@ -13573,7 +13678,8 @@ mod tests {
                     CART,
                     true,
                 ),
-            ] {
+            ],
+            async |(text, dialog, listed)| {
                 let mut t = Story::new().await;
                 level(&t.state, "default", "o/shop", l, Care::Normal);
                 // Were it let, the assistant would answer: never into the dialog.
@@ -13612,8 +13718,24 @@ mod tests {
                     assert!(stands_in(&t, *id), "and takes its own answer");
                 }
                 assert!(t.fake.replies().is_empty());
-            }
-        }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_text_that_asks_something_else_is_listed_beside_the_dialog_after_it_at_watch() {
+        text_beside_a_dialog_at(Level::Watch).await;
+    }
+
+    #[tokio::test]
+    async fn a_text_that_asks_something_else_is_listed_beside_the_dialog_after_it_at_safe() {
+        text_beside_a_dialog_at(Level::Safe).await;
+    }
+
+    #[tokio::test]
+    async fn a_text_that_asks_something_else_is_listed_beside_the_dialog_after_it_at_autopilot() {
+        text_beside_a_dialog_at(Level::Autopilot).await;
     }
 
     /// One look that lists both tells the owner's phone once, now and when the dialog is over.
@@ -14346,56 +14468,159 @@ mod tests {
         }
     }
 
-    /// The question that an answer to another one left closes as ever.
+    /// A look while the transcript alone has that dialog leaves the older question too.
     #[tokio::test]
-    async fn a_question_left_by_an_answer_to_another_still_closes() {
-        for how in ["stop", "fail", "gone", "asks", "types", "same", "view", "x"] {
+    async fn an_older_question_stays_while_only_the_transcript_has_the_dialog() {
+        let mut t = Story::new().await;
+        t.told.says("Should I delete the old orders table?");
+        t.goes(SessionState::Working, None).await;
+        let id = open(&t.state)[0].id;
+        t.told.says("Two are drawn. Which layout do you want?");
+        let read =
+            serde_json::json!([{"type": "tool_use", "id": "r1", "name": "Read", "input": {}}]);
+        t.told.row("assistant", read);
+        t.told.dialog("Which layout do you want?");
+        t.goes(SessionState::Working, None).await;
+        assert_eq!(t.ids(), [id]);
+        let needs = "answer: Which layout do you want? (A / B)";
+        t.goes(SessionState::Blocked, Some(needs)).await;
+        assert_eq!(open(&t.state).len(), 2);
+        t.told.picks();
+        t.told.says("Layout A it is.");
+        t.goes(SessionState::Working, None).await;
+        assert_eq!(t.ids(), [id]);
+    }
+
+    /// The same question said before is that dialog's too.
+    #[tokio::test]
+    async fn a_question_asked_twice_is_one_with_its_dialog() {
+        let mut t = Story::new().await;
+        t.told.says("Which layout do you want?");
+        t.goes(SessionState::Working, None).await;
+        assert_eq!(open(&t.state).len(), 1);
+        t.told.says("Two are drawn. Which layout do you want?");
+        t.told.dialog("Which layout do you want?");
+        let needs = "answer: Which layout do you want? (A / B)";
+        t.goes(SessionState::Blocked, Some(needs)).await;
+        assert_eq!(open(&t.state).len(), 1);
+        t.told.picks();
+        t.told.says("Layout A it is.");
+        t.goes(SessionState::Working, None).await;
+        assert_eq!(open(&t.state).len(), 0);
+    }
+
+    /// An answer sent with a picture is no word that they typed there.
+    #[tokio::test]
+    async fn an_answer_with_a_picture_closes_only_its_own() {
+        let (mut t, [first, table, told]) = Story::three().await;
+        let sent = "Like this. [Image: source: /tmp/pooltime-images/0a1b2c3d4e5f6a7b-1.jpg]";
+        a(&t.state).note_delivery("s-safe", "Like this.");
+        t.answers(&told, Some("Like this."));
+        t.typed(sent);
+        a(&t.state).note_delivery("s-safe", "Yes, delete it.");
+        t.answers(&table, Some("Yes, delete it."));
+        t.told.says("Deleted.");
+        t.goes(SessionState::Working, None).await;
+        t.goes(SessionState::Done, None).await;
+        assert!(t.ids().contains(&first.id), "{:?}", t.ids());
+        assert!(!t.ids().contains(&table.id));
+    }
+
+    /// What they typed right before an answer from a view closes what it always did.
+    #[tokio::test]
+    async fn words_typed_right_before_an_answer_from_a_view_count() {
+        // Typed there, or sent there by pooltime: that is no word of theirs on it.
+        for sent in [false, true] {
             let (mut t, [first, table, told]) = Story::three().await;
             t.answers(&told, None);
+            t.told.says("All of them are told.");
+            t.goes(SessionState::Working, None).await;
+            assert_eq!(t.ids(), [first.id, table.id]);
+            if sent {
+                a(&t.state).note_delivery("s-safe", "Layout A is fine.");
+            }
+            t.typed("Layout A is fine.");
+            a(&t.state).note_delivery("s-safe", "Yes, delete it.");
             t.answers(&table, Some("Yes, delete it."));
             t.told.says("Deleted.");
             t.goes(SessionState::Working, None).await;
             t.goes(SessionState::Done, None).await;
-            assert_eq!(t.ids(), [first.id], "{how}");
-            match how {
-                "stop" => t.goes(SessionState::Stopped, None).await,
-                "fail" => t.goes(SessionState::Failed, None).await,
-                "gone" => {
-                    let profiles = vec![profile("default", true)];
-                    report(&t.state, "m1", t.caps, profiles, vec![]);
-                    run(&mut t.sup, &t.state).await;
-                }
-                "asks" => {
-                    t.goes(SessionState::Working, None).await;
-                    t.told.says("Which colour should the header have?");
-                    t.goes(SessionState::Done, None).await;
-                    assert_eq!(t.ids().len(), 1);
-                    assert_ne!(t.ids(), [first.id]);
-                    continue;
-                }
-                "types" | "same" => {
-                    // The same words once more are the owner's own.
-                    t.typed(match how {
-                        "same" => "Yes, delete it.",
-                        _ => "Layout A.",
-                    });
-                    t.told.says("Good.");
-                    t.goes(SessionState::Working, None).await;
-                }
-                "view" => {
-                    a(&t.state).owner_replied("s-safe", now_ms() + 1);
-                    t.goes(SessionState::Working, None).await;
-                }
-                _ => {
-                    let st = a(&t.state).store();
-                    st.resolve(first.id, Resolution::Dismissed, now_ms())
-                        .unwrap();
-                    t.told.says("Checked.");
-                    t.goes(SessionState::Done, None).await;
-                }
-            }
-            assert_eq!(t.ids(), [0; 0], "{how}");
+            let left = if sent { vec![first.id] } else { vec![] };
+            assert_eq!(t.ids(), left, "{sent}");
         }
+    }
+
+    /// Fleet state tells of a dialog before the transcript has it: one item, one push.
+    #[tokio::test]
+    async fn a_dialog_the_transcript_has_a_moment_later_is_listed_once() {
+        let mut t = Story::new().await;
+        t.told.says("Two are drawn.");
+        let without = t.told.peek();
+        t.told.dialog("Which layout do you want?");
+        *t.early.lock().unwrap() = Some(without);
+        let needs = "answer: Which layout do you want? (A / B)";
+        t.goes(SessionState::Blocked, Some(needs)).await;
+        assert!(t.early.lock().unwrap().is_none());
+        let (item, _, pushes) = t.at().await;
+        let item = item.unwrap();
+        assert_eq!(item.fingerprint, stall::dialog_of("s-safe", "q1"));
+        assert_eq!((open(&t.state).len(), pushes), (1, 1));
+    }
+
+    /// The question that an answer to another one left closes as ever.
+    #[tokio::test]
+    async fn a_question_left_by_an_answer_to_another_still_closes() {
+        at_once(
+            ["stop", "fail", "gone", "asks", "types", "same", "view", "x"],
+            async |how| {
+                let (mut t, [first, table, told]) = Story::three().await;
+                t.answers(&told, None);
+                t.answers(&table, Some("Yes, delete it."));
+                t.told.says("Deleted.");
+                t.goes(SessionState::Working, None).await;
+                t.goes(SessionState::Done, None).await;
+                assert_eq!(t.ids(), [first.id], "{how}");
+                match how {
+                    "stop" => t.goes(SessionState::Stopped, None).await,
+                    "fail" => t.goes(SessionState::Failed, None).await,
+                    "gone" => {
+                        let profiles = vec![profile("default", true)];
+                        report(&t.state, "m1", t.caps, profiles, vec![]);
+                        run(&mut t.sup, &t.state).await;
+                    }
+                    "asks" => {
+                        t.goes(SessionState::Working, None).await;
+                        t.told.says("Which colour should the header have?");
+                        t.goes(SessionState::Done, None).await;
+                        assert_eq!(t.ids().len(), 1);
+                        assert_ne!(t.ids(), [first.id]);
+                        return;
+                    }
+                    "types" | "same" => {
+                        // The same words once more are the owner's own.
+                        t.typed(match how {
+                            "same" => "Yes, delete it.",
+                            _ => "Layout A.",
+                        });
+                        t.told.says("Good.");
+                        t.goes(SessionState::Working, None).await;
+                    }
+                    "view" => {
+                        a(&t.state).owner_replied("s-safe", now_ms() + 1);
+                        t.goes(SessionState::Working, None).await;
+                    }
+                    _ => {
+                        let st = a(&t.state).store();
+                        st.resolve(first.id, Resolution::Dismissed, now_ms())
+                            .unwrap();
+                        t.told.says("Checked.");
+                        t.goes(SessionState::Done, None).await;
+                    }
+                }
+                assert_eq!(t.ids(), [0; 0], "{how}");
+            },
+        )
+        .await;
     }
 
     #[tokio::test]

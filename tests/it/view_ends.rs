@@ -98,7 +98,7 @@ impl View {
             .env("HTTPS_PROXY", "http://127.0.0.1:1")
             .env_remove("CLAUDE_CONFIG_DIR")
             .arg("view");
-        let child = crate::support::procs::gated(|| pty::spawn_in_pty(&mut cmd, slave)).unwrap();
+        let child = pty::spawn_in_pty(&mut cmd, slave).unwrap();
         drop(cmd);
         // SAFETY: plain fcntl on a descriptor this test owns.
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };

@@ -590,10 +590,7 @@ mod tests {
     /// of taking it for the machine's refusal.
     #[tokio::test]
     async fn a_failed_dial_back_is_not_a_refusal() {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = crate::test_ports::reserve();
         let dialer = Dialer::new(
             &format!("https://127.0.0.1:{port}"),
             crate::fleet::tls::Trust::System,

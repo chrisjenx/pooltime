@@ -444,8 +444,8 @@ fn a_change_while_writing_costs_no_letter() {
     assert!(s.contains("1 kept, not sent: \"one\""), "{s}");
 }
 
-const CHANGED: &str = "it changed: letters wait until you pause";
-const CLOSED: &str = "that question closed: letters wait until you pause";
+const CHANGED: &str = "it changed: keys wait until you pause";
+const CLOSED: &str = "that question closed: keys wait until you pause";
 
 /// The pointer was on the text field of a question that `closes`, or else has options now, right before `t`.
 fn field_gone(closes: bool) -> (App, Instant) {

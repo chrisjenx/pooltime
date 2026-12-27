@@ -618,6 +618,16 @@ struct Like<'a> {
     since: u64,
 }
 
+/// What is kept of a delivered `text`: its lines' hashes.
+pub(super) fn delivered_lines(text: &str) -> Vec<String> {
+    let keys = grounds::line_keys(text);
+    match keys.is_empty() {
+        // That something went is worth knowing by itself.
+        true => vec![String::new()],
+        false => keys,
+    }
+}
+
 /// The enum as its snake_case string.
 fn enc<T: Serialize>(v: &T) -> anyhow::Result<String> {
     match serde_json::to_value(v)? {
@@ -2213,14 +2223,14 @@ impl AssistantStore {
     /// `text` is about to go to session `sid` from here, whoever wrote it. Known by its lines'
     /// hashes, so its words are not kept.
     pub fn note_delivery(&self, sid: &str, text: &str, at: u64) -> anyhow::Result<()> {
+        self.note_delivered_lines(sid, &delivered_lines(text), at)
+    }
+
+    /// [`Self::note_delivery`], by its lines ([`delivered_lines`]).
+    pub fn note_delivered_lines(&self, sid: &str, lines: &[String], at: u64) -> anyhow::Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let mut keys = grounds::line_keys(text);
-        if keys.is_empty() {
-            // That something went is worth knowing by itself.
-            keys.push(String::new());
-        }
-        for key in keys {
+        for key in lines {
             tx.execute(
                 "INSERT INTO assistant_delivered (session_id, at, line) VALUES (?1, ?2, ?3)",
                 params![sid, at as i64, key],
@@ -2354,8 +2364,7 @@ impl AssistantStore {
         if lines.is_empty() || from.is_none_or(|from| at < from) {
             return Ok(false);
         }
-        let conn = self.conn();
-        let near: bool = conn.query_row(
+        let near: bool = self.conn().query_row(
             "SELECT EXISTS (SELECT 1 FROM assistant_delivered \
              WHERE session_id = ?1 AND at BETWEEN ?2 AND ?3)",
             params![
@@ -2365,9 +2374,20 @@ impl AssistantStore {
             ],
             |r| r.get(0),
         )?;
-        if near {
-            return Ok(false);
-        }
+        Ok(!near && self.none_delivered(lines, salt)?)
+    }
+
+    /// [`Self::was_typed`] by its words alone, whatever else went there around `at`: enough to say
+    /// that the owner was there, not that every word is theirs.
+    pub fn has_own_words(&self, at: u64, lines: &[String], salt: &str) -> anyhow::Result<bool> {
+        let from = self.note(DELIVERIES)?.and_then(|t| t.parse::<u64>().ok());
+        let known = !lines.is_empty() && from.is_some_and(|from| at >= from);
+        Ok(known && self.none_delivered(lines, Some(salt))?)
+    }
+
+    /// Whether none of `lines` was in anything delivered, to any session.
+    fn none_delivered(&self, lines: &[String], salt: Option<&str>) -> anyhow::Result<bool> {
+        let conn = self.conn();
         if let Some(salt) = salt {
             let mut all = conn.prepare("SELECT DISTINCT line FROM assistant_delivered")?;
             let all = all.query_map([], |r| r.get::<_, String>(0))?;

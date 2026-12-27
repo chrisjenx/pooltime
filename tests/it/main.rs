@@ -2,9 +2,9 @@
 //! one binary per file: far less link time and disk. Each former `tests/<name>.rs` is the module
 //! `<name>`; filter with `cargo test --test it <name>::`.
 //!
-//! The modules share one process, so tests that spawn children or need a free port go through
-//! [`support::procs`] (one spawn/port gate for the whole binary), and nothing here mutates the
-//! process environment: child commands get their environment via `Command::env`.
+//! Under `cargo test` the modules share one process, so nothing here mutates the process
+//! environment: child commands get their environment via `Command::env`. A test that needs a port
+//! nothing listens on takes it from [`support::procs::free_port`].
 
 #[path = "../support/mod.rs"]
 mod support;

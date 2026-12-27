@@ -31,7 +31,7 @@ use serde_json::Value;
 
 use super::connect::{current_context, deregister, unregister_mcp};
 use super::pins::max_context;
-use super::safe_write::read_top_key;
+use super::safe_write::{read_top_key, read_top_key_checked};
 use super::settings_env::{apply, EnvBlock};
 use super::{disconnect, patch_json, Profile};
 use crate::config::Paths;
@@ -124,6 +124,31 @@ pub fn forget(paths: &Paths, id: &str) -> anyhow::Result<bool> {
     }
     save_records(paths, list)?;
     Ok(true)
+}
+
+/// Forget `p`'s remote record unless its settings still point at that pool (or can't be read):
+/// whatever moved it (a connect, a sync pass, a disconnect) calls this for each profile it wrote.
+/// `here`: the URL of this machine's own pool, when that is where it was moved; a record with the
+/// same URL (a tunnel that was there before) doesn't hold either. Best effort: a record that can't
+/// be written now is only logged, the profile itself is where it should be.
+pub(crate) fn forget_if_moved(paths: &Paths, p: &Profile, here: Option<&str>) {
+    let _one = crate::config::config_write_lock();
+    let mut list = records(paths);
+    let Some(i) = list.iter().position(|r| r.id == p.id) else {
+        return;
+    };
+    let Ok(env) = read_top_key_checked(&p.settings_json, "env") else {
+        return;
+    };
+    let now = env.and_then(|env| normalize_url(env.get(BASE_URL_KEY)?.as_str()?).ok());
+    let recorded = normalize_url(&list[i].base_url).ok();
+    if now.is_some() && now == recorded && now.as_deref() != here {
+        return;
+    }
+    list.remove(i);
+    if let Err(e) = save_records(paths, list) {
+        tracing::warn!(profile = %p.id, error = %format!("{e:#}"), "stale remote pool record kept");
+    }
 }
 
 /// `scheme://host[:port]` of a pool URL. Only `http`/`https`, a host, and no user info, path,
@@ -884,9 +909,7 @@ mod tests {
     fn probe_now_writes_the_health_cache_outside_a_runtime() {
         let (_d, paths, user) = home();
         // A port nothing listens on: refused at once, no network.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
+        let url = format!("http://127.0.0.1:{}", crate::test_ports::reserve());
         record(
             &paths,
             RemoteProfile {
@@ -1013,11 +1036,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_pool_is_reported_as_such() {
-        // Bind then drop: nothing listens on this port any more.
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        // Nothing listens on it.
+        let port = crate::test_ports::reserve();
         let url = format!("http://127.0.0.1:{port}");
         let http = http_client().unwrap();
         assert!(matches!(

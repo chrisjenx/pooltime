@@ -262,14 +262,15 @@ pub async fn run(paths: &Paths, cmd: AccountsCmd) -> anyhow::Result<i32> {
                 .name
                 .as_deref()
                 .context("an account name is required")?;
-            let c = client::find_managed(paths).await?;
+            let c = client::find_for_signin(paths).await?;
             if c.is_none() {
                 // Signing in here would make an account in a pool nothing here uses.
                 if let Some(url) = client::remote_pool_in_use(paths) {
                     bail!(
                         "not signing in here: no pool runs on this machine, and your Claude \
-                         Code profiles use the pool at {url}. {}",
-                        client::setup_remote_hint(&url)
+                         Code profiles use {}. {}",
+                        client::pool_words(&url),
+                        client::setup_remote_hint(paths, &url)
                     );
                 }
             }
@@ -581,7 +582,7 @@ pub async fn login(
     flags: &SignInFlags,
 ) -> anyhow::Result<bool> {
     let account: AccountId = name.parse()?;
-    let mode = mode_of(flags, client.is_some_and(Client::is_remote))?;
+    let mode = mode_of(flags, client.is_some_and(Client::is_elsewhere))?;
     match client {
         Some(c) => {
             let mut body = json!({
@@ -840,7 +841,9 @@ async fn relogin(
     flags: &SignInFlags,
 ) -> anyhow::Result<i32> {
     check_relogin_flags(flags)?;
-    let c = client::require(paths).await?;
+    let c = client::find_for_signin(paths)
+        .await?
+        .ok_or_else(|| anyhow!(client::not_running_hint(paths)))?;
     let status = c.get("/api/v1/status").await?;
     let ids = select_relogin(&status, expiring, dead, all);
     if ids.is_empty() {

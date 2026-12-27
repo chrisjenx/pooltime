@@ -399,16 +399,13 @@ mod tests {
     }
     use axum::response::IntoResponse;
 
-    async fn closed_url() -> String {
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
-        url
+    fn closed_url() -> String {
+        format!("http://127.0.0.1:{}", crate::test_ports::reserve())
     }
 
     #[tokio::test]
     async fn once_a_pooltime_answered_the_relay_stays_announced() {
-        assert!(!LocalPool::new(&closed_url().await).unwrap().check().await);
+        assert!(!LocalPool::new(&closed_url()).unwrap().check().await);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pool = LocalPool::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         assert!(!pool.answered());

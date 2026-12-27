@@ -9133,8 +9133,11 @@ mod assistant {
                 let fine = send("Is the blue one fine?", &["Yes", "No"], '1', card);
                 assert_eq!(fine, "");
                 // A word of the keyword screen in the question is enough.
-                let says = send("Which side is the price on?", &["Right", "Left"], '1', card);
+                let says = send("What should the price be?", &["5", "9"], '1', card);
                 assert_eq!(says, "its question mentions money");
+                // But not where it only asks how a price shows.
+                let says = send("Which side is the price on?", &["Right", "Left"], '1', card);
+                assert_eq!(says, "");
             }
         }
 
@@ -13618,4 +13621,44 @@ fn the_ctrl_o_choice_is_kept_between_runs() {
         let back = super::ViewState::load(d.path());
         assert_eq!((back.place, back.assistant_seen), (place, Some(7)));
     }
+}
+
+/// A second click, or a key meant for the session just left, must not act on the list that shows
+/// for a moment before a linked session opens.
+#[test]
+fn nothing_typed_acts_on_the_list_while_a_linked_session_opens() {
+    use super::app::Action;
+    use super::relay::End;
+    use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+    let size = ratatui::layout::Rect::new(0, 0, 120, 30);
+    let (mut a, now) = (app(), Instant::now());
+    let mut hit = super::ui::hit(&a, size, now, NOW);
+    let (_, row) = find(&rendered(&a, 120, 30), "api refactor");
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 10,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+    let key = |c| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
+    let from = a.snap.sessions[1].clone();
+    let to = a.snap.sessions[2].info.session_id.clone();
+    a.follow(&from, &End::Open(to.clone()), Vec::new());
+    let selected = a.selected.clone();
+    for ev in [
+        click.clone(),
+        key(KeyCode::Enter),
+        key(KeyCode::Char('x')),
+        key(KeyCode::Esc),
+        Event::Paste("hello".into()),
+    ] {
+        let done = super::act_on(&mut a, ev.clone(), &mut hit, size, &mut false, now);
+        assert_eq!(done, Action::None, "{ev:?}");
+    }
+    assert_eq!(a.selected, selected);
+    assert!(a.input.is_empty());
+    assert!(matches!(a.open_linked(now), Action::Attach(s) if s.info.session_id == to));
+    // From then on the same click opens its row, as ever.
+    let done = super::act_on(&mut a, click, &mut hit, size, &mut false, now);
+    assert!(matches!(done, Action::Attach(s) if s.info.name == "api refactor"));
 }
