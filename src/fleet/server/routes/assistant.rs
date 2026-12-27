@@ -2463,7 +2463,7 @@ fn has_profile(a: &Assistant, snap: &Snapshot, profile: &str) -> Result<(), ApiE
         m.profiles.iter().any(|p| p.id == profile)
             || (m.profiles.is_empty() && profile == "default")
     });
-    if !served && !a.has_rules(&profile) {
+    if !served && !a.has_rules(profile) {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "no machine serves that profile and it has no rules",
