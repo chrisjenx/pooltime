@@ -6,6 +6,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..
 from store import same_answer, BUILT_IN, Refused, Store, UNSORTED_AMBER, now  # noqa: E402
 
 HELP = """asks show [R|--all|--unsorted|--short]    what is open
+asks cards              the open questions as dialogs, one by one: for the owner on the phone
 asks sort M FILE        {"requests":[{"title","words","own"?,"parent"?,"kind"?}],"left_out":[{"quote","why"}]}
 asks add FILE           a request of your own finding: {"title","words","links"?,"parent"?}
 asks set R key=value .. title state who links kind parent (who and links: comma separated)
@@ -72,15 +73,27 @@ def show(store, plain, named):
     quiet = {r["id"] for r, _ in store.quiet()}
     rows = [r for r in data["requests"] if named.get("all") or not r["done_at"]]
     rows.sort(key=lambda r: (r["own"], r["id"] not in quiet, -r["asked_at"]))
-    if named.get("short"):
-        out += [f"{'! ' if r['id'] in quiet else ''}{r['title']}: {r['state'] or r['stage']}" for r in rows if not r["own"] and not r["parent"]]
-        limit = 15
-    else:
-        out += [("QUIET " if r["id"] in quiet else "") + ("own " if r["own"] else "") + line(store, data, r) for r in rows]
-        limit = 400 if named.get("all") else 40
+    if named.get("short"):  # read on the phone, as Markdown
+        print(brief(store, data, asked, [r for r in rows if not r["own"] and not r["parent"]]))
+        return
+    out += [("QUIET " if r["id"] in quiet else "") + ("own " if r["own"] else "") + line(store, data, r) for r in rows]
+    limit = 400 if named.get("all") else 40
     print("\n".join(out[:limit]) or "Nothing is open.")
     if len(out) > limit:
         print(f"and {len(out) - limit} more")
+
+
+def brief(store, data, asked, rows):
+    out = [f"**{len(asked)} question{'s' * (len(asked) != 1)} for you.** Say `ask me` to answer them one by one."] if asked else ["**Nothing waits for your answer.**"]
+    out += [f"- {q['id']} {q['text'][:160]}" for q in asked]
+    for r in rows:
+        store.move_on(data, r)
+    for s in data["stages"]:
+        here = sorted((r for r in rows if r["stage"] == s["name"]), key=lambda r: -r["last_sign"])
+        if here:
+            out += ["", f"**{s['name']}** ({len(here)})", *(f"- {r['title']}" + (f": {r['state'][:70]}" if r["state"] else "") for r in here[:6])]
+            out += [f"- and {len(here) - 6} more"] if len(here) > 6 else []
+    return "\n".join(out)
 
 
 def main():
@@ -251,6 +264,9 @@ def main():
             return []
         store.change("proposed", apply)
         print("The owner sees it in the pane. It holds once they approve.")
+    elif command == "cards":
+        from cards import ask_next
+        print(ask_next(store, fresh=True) or "Nothing waits for their answer.")
     elif command == "pane":
         from pane import screen
         print(json.dumps(screen(store, int(plain[0].split("x")[0]), plain[1:], int((plain[0].split("x") + ["0"])[1])), ensure_ascii=False))

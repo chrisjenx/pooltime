@@ -181,6 +181,30 @@ class Hooks(unittest.TestCase):
             self.assertIsNone(hear.hear(t, self.s), t)
         self.assertIn("nothing else", hear.hear("List", self.s))
 
+    def test_questions_one_by_one_for_the_phone(self):
+        import cards
+        call = lambda told: json.loads(told[told.index("{"):told.rindex("}") + 1])  # noqa: E731
+        self.assertIn("nothing waits", hear.hear("Ask me", self.s))
+        self.assertTrue(self.guard("AskUserQuestion", questions=[]))
+        self.s.ask("Which card?", ["Compact", "Graph (Recommended)"], 2, "less to read")
+        self.s.ask("Which size?", ["S", "M"], who="board", key="b2:needs:x")
+        self.s.ask("What name?")
+        first = call(hear.hear("ask me", self.s))
+        self.assertEqual([o["label"] for o in first["questions"][0]["options"]], ["Compact", "Graph (Recommended)", "Not now"])
+        self.assertEqual(first["questions"][0]["header"], "1 of 3")
+        self.assertIsNone(self.guard("AskUserQuestion", **first))
+        self.assertTrue(self.guard("AskUserQuestion", questions=[{**first["questions"][0], "question": "Merge it?"}]))
+        told = cards.took(self.s, "Graph (Recommended)", hear.hear)
+        self.assertIn("Q1 (Which card?): Graph", told)
+        self.assertEqual(call(told[told.index("AskUserQuestion"):])["questions"][0]["header"], "2 of 3")
+        told = cards.took(self.s, "Not now", hear.hear)
+        self.assertNotIn("answered", told)
+        told = cards.took(self.s, "Homelab, short", hear.hear)
+        self.assertIn("own words", told)
+        self.assertIn("the last one", told)
+        self.assertEqual([(q["id"], q["answer"]) for q in self.s.read("questions.json", [])], [("Q1", "Graph (Recommended)"), ("Q2", None), ("Q3", "Homelab, short")])
+        self.assertEqual(json.loads(json.dumps(self.s.asked()))[0]["id"], "Q2")
+
     def test_a_dialog_of_two_questions_goes_as_one(self):
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
         self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": "."}]})

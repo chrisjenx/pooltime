@@ -3,7 +3,8 @@
   "hooks": {
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/hear.py\"", "timeout": 20}]}],
     "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\"", "timeout": 20}]}],
-    "PostToolUse": [{"matcher": "mcp__.*fleet_start", "hooks": [{"type": "command", "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/started.py\"", "timeout": 20}]}],
+    "PostToolUse": [{"matcher": "mcp__.*fleet_start", "hooks": [{"type": "command", "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/started.py\"", "timeout": 20}]},
+                    {"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/answered.py\"", "timeout": 20}]}],
     "Stop": [{"hooks": [{"type": "command", "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/stop.py\"", "timeout": 20}]}]
   }
 }

@@ -221,7 +221,8 @@ def verdict(tool, given, store, cwd):
     if tool == "Agent":
         return None if given.get("subagent_type") == "Explore" else "Only Explore. " + ONLY
     if tool == "AskUserQuestion":
-        return "An open dialog would stop you from hearing anything. Use `asks question`."
+        from cards import allowed
+        return None if allowed(store, given) else "An open dialog stops you from hearing anything. Use `asks question`; only when the owner says `ask me`, exactly what you are given to ask."
     if tool in TOOLS:
         return None
     if tool.startswith("mcp__"):

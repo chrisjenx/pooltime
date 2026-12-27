@@ -23,7 +23,7 @@ const load = async ($: EngineInterface) => {
   }
 }
 
-const told = /^(SendMessage|.*__fleet_(start|stop|remove|answer|move))$/ // what it does to other sessions is shown
+const told = /^(SendMessage|AskUserQuestion|.*__fleet_(start|stop|remove|answer|move))$/ // what it does to other sessions and asks the owner is shown
 
 const hidden = ($: EngineInterface, e: any) => {
   const { Box } = $.ui.resolve(e)

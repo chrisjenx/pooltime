@@ -72,6 +72,9 @@ def hear(text, store, images=()):
     said = re.findall(r"[a-z']+", word.replace("set-up", "setup").replace("set up", "setup"))
     if said and {"approve", "approved"} & set(said) and set(said) <= APPROVAL:
         return approve(store)
+    if word in ("ask me", "ask", "questions", "what do you need from me", "what do you need from me?"):
+        from cards import ask_next
+        return ask_next(store, fresh=True) or "Say in one line that nothing waits for their answer."
     if word == "list":
         asks = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "bin", "asks")
         short = subprocess.run([sys.executable, "-I", asks, "show", "--short"], capture_output=True, text=True,
@@ -81,7 +84,7 @@ def hear(text, store, images=()):
     if ruled:
         store.hear(text, note=True)
         return ruled
-    number = re.fullmatch(r"(?:(q\d+): )?([1-9])", word)
+    number = re.fullmatch(r"(?:(q\d+)(?:\s*[:.,-]\s*|\s+))?([1-9])", word)
     if number:
         which, word = number.groups()
         for q in store.asked() + (store.held() if which else []):
