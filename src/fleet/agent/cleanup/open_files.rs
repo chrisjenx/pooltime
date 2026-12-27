@@ -31,6 +31,14 @@ pub fn sample() -> anyhow::Result<OpenFiles> {
     timed(&STUCK, LIMIT, platform::sample)
 }
 
+/// What the processes `pids` hold open, and no others: for tests about what a cleanup does with
+/// a listing. [`sample`] lists the whole machine, where it rightly gives up when processes come
+/// and go too fast, and where an indexer may just have a test's file open.
+#[cfg(test)]
+pub fn of(pids: &[u32]) -> anyhow::Result<OpenFiles> {
+    platform::of(pids)
+}
+
 /// Run `f` on a thread of its own for at most `limit`. One that takes longer is left behind and
 /// counted in `stuck`; until it ends no other is started, so they can't pile up.
 pub(super) fn timed<T: Send + 'static>(
@@ -115,7 +123,7 @@ mod platform {
     fn sample_once() -> anyhow::Result<OpenFiles> {
         let uid = crate::fsutil::uid();
         let before = processes(uid)?;
-        let (listed, open) = parse(&lsof(uid)?)?;
+        let (listed, open) = parse(&lsof(["-u", &uid.to_string()])?)?;
         let after = processes(uid)?;
         if let Some(pid) = missing(&before, &listed, &after) {
             bail!("lsof doesn't list process {pid}");
@@ -157,10 +165,19 @@ mod platform {
         Ok(pids)
     }
 
-    fn lsof(uid: u32) -> anyhow::Result<Vec<u8>> {
+    #[cfg(test)]
+    pub fn of(pids: &[u32]) -> anyhow::Result<OpenFiles> {
+        let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+        Ok(parse(&lsof(["-p", &list.join(",")])?)?.1)
+    }
+
+    /// `lsof` of the processes `which` selects.
+    fn lsof(which: [&str; 2]) -> anyhow::Result<Vec<u8>> {
         // -n and -P: no host or port lookups.
         let mut child = Command::new("lsof")
-            .args(["-w", "-n", "-P", "-u", &uid.to_string(), "-FpfDin"])
+            .args(["-w", "-n", "-P"])
+            .args(which)
+            .arg("-FpfDin")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -300,6 +317,15 @@ mod platform {
         Ok(open)
     }
 
+    #[cfg(test)]
+    pub fn of(pids: &[u32]) -> anyhow::Result<OpenFiles> {
+        let mut open = OpenFiles::default();
+        for pid in pids {
+            read_process(&Path::new("/proc").join(pid.to_string()), &mut open)?;
+        }
+        Ok(open)
+    }
+
     /// What `/proc/<pid>/status` says.
     #[derive(Debug, PartialEq)]
     pub(super) struct Status {
@@ -426,11 +452,21 @@ mod tests {
         std::fs::write(&path, "x").unwrap();
         let m = std::fs::metadata(&path).unwrap();
         let held = std::fs::File::open(&path).unwrap();
-        let open = sample().unwrap();
+        // A look while processes come and go too fast fails, as it should: look again.
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let sample = || loop {
+            match sample() {
+                Ok(open) => break open,
+                Err(e) if std::time::Instant::now() > until => panic!("{e:#}"),
+                Err(e) => eprintln!("listing open files again: {e:#}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let open = sample();
         assert!(open.ids.contains(&(m.dev(), m.ino())));
         assert!(open.paths.contains(&path));
         drop(held);
-        assert!(!sample().unwrap().ids.contains(&(m.dev(), m.ino())));
+        assert!(!sample().ids.contains(&(m.dev(), m.ino())));
     }
 
     #[test]

@@ -390,8 +390,10 @@ fn machine_in(
     std::fs::create_dir_all(&fake).unwrap();
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::write(fake.join("claude.sh"), SCRIPT).unwrap();
+    // Not `sh`: one Mac (macOS 26.7) kills `/bin/sh <file>` when its arguments pass 1 KB, as the
+    // move's note to the session does. `bash`, and `claude` itself, are left alone there.
     let mut cli = ClaudeCli::new(vec![
-        "sh".into(),
+        "bash".into(),
         fake.join("claude.sh").display().to_string(),
     ]);
     cli.config_dir = Some(cfg.clone());

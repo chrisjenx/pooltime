@@ -516,9 +516,11 @@ impl std::fmt::Display for Copy {
 impl std::error::Error for Copy {}
 
 impl Copy {
-    /// A failure trying again may get past: the connection (socket, stream, timeout, ssh).
+    /// A failure trying again may get past: the connection (socket, stream, timeout, ssh). macOS's
+    /// rsync also says 20 when it writes to an ssh that is just gone (SIGPIPE), and 16 when ssh
+    /// was killed.
     fn passing(&self) -> bool {
-        matches!(self.code, Some(10 | 12 | 30 | 35 | 255) | None)
+        matches!(self.code, Some(10 | 12 | 16 | 20 | 30 | 35 | 255) | None)
     }
 }
 
@@ -588,6 +590,8 @@ fn failure(what: &str, code: Option<i32>, stderr: &[u8], machine: &str) -> Strin
         Some(5) => "it could not start (a startup file that prints something breaks it)",
         Some(10) => "the connection broke",
         Some(12) => "the connection broke, or the other side is not rsync",
+        Some(16) => "ssh was stopped",
+        Some(20) => "the connection broke, or it was stopped",
         Some(23) => "some files could not be copied",
         Some(24) => "some files vanished while they were copied",
         Some(30) => "nothing moved for 5 minutes",
@@ -712,16 +716,14 @@ mod tests {
             scrub_home("/home/user.old/x", "/home/user"),
             "/home/user.old/x"
         );
-        assert!(Copy {
-            code: Some(12),
-            why: String::new()
+        let passing = |code| {
+            let why = String::new();
+            Copy { code, why }.passing()
+        };
+        for cut in [Some(12), Some(16), Some(20), Some(255), None] {
+            assert!(passing(cut), "{cut:?}");
         }
-        .passing());
-        assert!(!Copy {
-            code: Some(23),
-            why: String::new()
-        }
-        .passing());
+        assert!(!passing(Some(23)));
     }
 
     #[test]

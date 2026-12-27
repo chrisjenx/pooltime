@@ -6718,9 +6718,7 @@ esac
             assert!(last_relay_error(&dir.path().join("peers-error.json"))
                 .is_some_and(|e| e.contains("timed out")));
 
-            let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = closed.local_addr().unwrap().port();
-            drop(closed);
+            let port = crate::test_ports::reserve();
             let gone = HttpRelay::new(
                 link_to(format!("http://127.0.0.1:{port}")),
                 dir.path().join("peers-error.json"),
