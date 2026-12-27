@@ -771,8 +771,8 @@ another flag shows by then, or none, nothing changes and the answer is still 200
 |---|---|
 | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` | move (in a prompt or quick reply of more than one row, `↑`/`↓` move the cursor between rows first, see below) |
 | `Enter`, `→` | open the session (on a group header, `Enter` folds or unfolds it) |
-| `←` on an empty prompt, inside a session | back to the list |
-| `Ctrl+]` | leave a session at once, from anywhere |
+| `←` on an empty prompt, inside a session | back to the list, or to the session whose [link](#links-to-other-sessions) you clicked |
+| `Ctrl+]` | leave a session at once, from anywhere, to the same place |
 | `Opt+1`…`Opt+9` | open the nth session |
 | `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups |
 | `Shift+↑`/`↓` | reorder: swap with the neighbour in the same group |
@@ -916,7 +916,7 @@ Opening and leaving are meant to feel like `claude agents`:
   Nothing half-drawn shows in between. A session that is not ready within 0.1 s gets an opening
   screen meanwhile: its name, machine and folder, state, last summary and PRs, and whether
   the view is still connecting, attaching or fitting the session to your window (with the
-  time taken after a second). `Esc` there goes back to the list, and an `Esc` just after the
+  time taken after a second). `Esc` there goes back as `←` does, and an `Esc` just after the
   session replaced it (0.3 s) still does, instead of reaching the session. Other keys typed at
   the opening screen are dropped, so nothing acts on a screen you can't see. The session's
   terminal queries that do not depend on the screen (colours, device attributes, keyboard
@@ -1309,6 +1309,17 @@ every other rule holds: credentials are still refused, and a named file in a hid
 it (`~/.mytool/.cache/…`, `~/.mytool/.git/config`) still is. A named file refused because it is in
 a hidden folder that could be shared says how, ending ``…; to open files in ~/.mytool, run
 `pooltime agent set --share-hidden ~/.mytool` on MACHINE``. A running agent picks the list up when it restarts.
+
+### Links to other sessions
+
+A session's own link (OSC 8) to `pooltime://session/<session id>` opens that session in the view
+instead of your browser: a plain click leaves the one you are in, which keeps running, and leaving
+the other (`←`, `Ctrl+]`, or `Esc` on its opening screen) brings you back to it, through up to 10
+such clicks. The id may be any that session goes by. It opens only a session in the view's list, in
+the profiles shown; otherwise you are in the list, which says why, as it does when the session's
+machine is offline or it is moving. A link to the session you are in, and any other `pooltime:`
+link, does nothing. In a session on the view's own machine clicks are Claude Code's, these links'
+too.
 
 ## Uploads from the phone app
 
