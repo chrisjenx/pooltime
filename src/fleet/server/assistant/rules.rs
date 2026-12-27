@@ -418,7 +418,7 @@ fn checked(rule: &str, always_ask: bool) -> Result<String, String> {
     if rule.contains(breaks) {
         return Err("a rule is one line".into());
     }
-    if rule.contains(crate::fleet::looks::unseen) {
+    if rule.contains(crate::fleet::proto::hides) {
         return Err(
             "a rule can't have characters that show nothing or turn the text around".into(),
         );
@@ -621,7 +621,9 @@ impl Rules {
             return Err("a project's rules are never-ask rules".into());
         }
         if project.is_some_and(|p| {
-            !is_project(p) || p.chars().any(char::is_control) || p.starts_with('#')
+            !is_project(p)
+                || p.contains(|c: char| c.is_control() || crate::fleet::proto::hides(c))
+                || p.starts_with('#')
         }) {
             return Err("name the project as owner/repo".into());
         }

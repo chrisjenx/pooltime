@@ -2615,30 +2615,36 @@ async fn rules_propose(
         }
     })
     .await?;
-    if let Some(p) = kept.0.proposed.last() {
-        let text = "A session proposed a rule, which waits for your yes";
-        log_proposal(a, profile, p.project.clone(), format!("{text}: {}", p.rule)).await?;
+    if let Some(p) = kept.0.proposed.last().cloned() {
+        let what = "A session proposed a rule, which waits for your yes";
+        log_proposal(state, a, profile, p, what).await?;
     }
     changed(state, a);
     Ok(kept)
 }
 
 async fn log_proposal(
+    state: &Shared,
     a: &Arc<Assistant>,
     profile: String,
-    project: Option<String>,
-    text: String,
+    p: Proposal,
+    what: &str,
 ) -> Result<(), ApiError> {
+    let keeps = profile_policy(a, &state.snapshot(), &profile).store_text;
+    let text = match keeps {
+        true => format!("{what}: {}", p.rule),
+        false => what.to_owned(),
+    };
     let entry = ActivityEntry {
         at: now_ms(),
         profile,
         session_id: None,
-        project,
+        project: p.project,
         kind: "rules".into(),
         text,
         item_id: None,
         by_owner: false,
-        text_stored: true,
+        text_stored: keeps,
     };
     db(a, move |st| st.log(&entry)).await
 }
@@ -2675,8 +2681,7 @@ async fn rules_decline(
     let (profile, p) = proposed(&a, &req).await?;
     let now = with_rules(&state, &a, Some(profile.clone()), "", |_| Ok(None)).await?;
     let done = settle_proposal(&a, profile.clone(), &req, now).await?;
-    let text = format!("A proposed rule was declined: {}", p.rule);
-    log_proposal(&a, profile, p.project, text).await?;
+    log_proposal(&state, &a, profile, p, "A proposed rule was declined").await?;
     changed(&state, &a);
     Ok(done)
 }
@@ -4734,6 +4739,8 @@ mod tests {
             json!({"rule": " ", "proposed": true}),
             json!({"rule": "Paint \u{202e}it blue.", "proposed": true}),
             json!({"rule": "Paint it\u{2028}blue.", "proposed": true}),
+            json!({"rule": "Paint it blue.\u{e0061}\u{e0062}", "proposed": true}),
+            json!({"rule": "Paint it blue.", "project": "o/sh\u{202e}op", "proposed": true}),
             json!({"rule": rule, "proposed": true, "profile": "claude-work"}),
         ] {
             let (status, v) = post("add", bad).await;

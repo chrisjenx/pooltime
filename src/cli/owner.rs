@@ -13,13 +13,9 @@ const SESSION_VARS: &[&str] = &[
     "CLAUDE_CODE_ENTRYPOINT",
 ];
 
-/// Whether this process was started by hand: at a terminal, and by no session. In doubt, no.
-pub fn at_own_terminal() -> bool {
-    not_the_owner().is_none()
-}
-
-/// Why this may not be the owner.
-fn not_the_owner() -> Option<String> {
+/// Why this process may not have been started by the owner's own hand, at a terminal and by no
+/// session: also where that is not known.
+pub fn not_the_owner() -> Option<String> {
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
         return Some("this is no terminal".into());
     }

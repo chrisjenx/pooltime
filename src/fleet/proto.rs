@@ -3465,14 +3465,15 @@ fn no_links(text: &str) -> String {
 /// `text` without the characters that show nothing but change how what is around them shows
 /// (text that turns direction, joins or hides).
 fn shown_only(text: &str) -> String {
-    text.chars()
-        .filter(|c| {
-            !matches!(*c,
-                '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
-                | '\u{E0000}'..='\u{E007F}')
-        })
-        .collect()
+    text.chars().filter(|c| !hides(*c)).collect()
+}
+
+/// Whether `c` shows nothing itself, as [`shown_only`] takes out.
+pub(crate) fn hides(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        | '\u{E0000}'..='\u{E007F}')
 }
 
 /// A session's text as it goes into a [`SummaryInput`]: one line of at most `max` characters,

@@ -3812,7 +3812,8 @@ They need an admin view (`pooltime server promote NAME`; any view may list the t
 only proposes the rule: `rules` lists it under `Proposed by sessions`, with where it is for before its words, the
 activity feed says so, and nothing follows it until you run `rules accept`. That shows the rule once more and asks
 `y/N`. Up to 20 wait at a time; a profile that keeps no text takes none. A session may decline a proposal, and
-remove a rule that lets the assistant answer; any other rule, and a tracker's address, only you change. For that the
+remove a rule that lets the assistant answer (in the file: a rule under `## Never ask` or a project's heading that is
+not marked "(backs no answer)"; so put what must not go under `## Always ask`); any other rule, and a tracker's address, only you change. For that the
 command wants a terminal with a keyboard, with no Claude Code session and no fleet agent (`pooltime ssh`) above it,
 and says why when it doesn't take yours for one (such as a terminal that was opened from a session). This stops a
 session that was talked into something by what it read. It is no wall: what runs as you, with your admin view's token,
@@ -3822,7 +3823,8 @@ are not covered: `level` and `resume` work from a session too, so look at the fe
 `tracker set` says where the tickets of a project open, for the ids that start with `ABC-`: a Linear workspace
 (`https://linear.app/acme`), a Jira site (`https://acme.atlassian.net`), or any `https://` address with `{id}`
 where the id goes. Questions listed from then on link there, whatever other tracker page a session gives for the
-id, or puts under it as a link; a link to a place on the ticket's own page (a comment) stays.
+id. A link to a place on the ticket's own page (a comment) stays, and so does what is no tracker page: a pull request
+or a drawing put under the id is listed beside it, by its own name.
 
 `level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after

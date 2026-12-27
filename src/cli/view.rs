@@ -478,19 +478,18 @@ async fn run_rules(
             always_ask,
         } => {
             let of = project.as_deref();
-            if super::owner::at_own_terminal() {
-                let add = client.assistant_rule_add(profile, &rule, of, always_ask);
-                (add.await?, "added")
-            } else {
+            if let Some(why) = super::owner::not_the_owner() {
                 has_owners(client).await?;
                 let add = client.assistant_rule_propose(profile, &rule, of, always_ask);
                 let answer = add.await?;
                 eprintln!(
-                    "proposed: it is followed only once the owner accepts it at their own terminal \
-                     (pooltime view assistant rules accept)"
+                    "proposed ({why}): it is followed only once the owner accepts it at their own \
+                     terminal (pooltime view assistant rules accept)"
                 );
                 return Ok(answer);
             }
+            let add = client.assistant_rule_add(profile, &rule, of, always_ask);
+            (add.await?, "added")
         }
         RulesSub::Accept { rule, project } => {
             super::owner::only_at_own_terminal("accept a rule")?;
@@ -510,12 +509,23 @@ async fn run_rules(
             let r = assistant::pick_rule(&rule, project.as_deref(), &now.rules)
                 .map_err(|why| anyhow::anyhow!(why))?;
             // From a session the server takes away only a rule that lets the assistant answer.
-            let by_session = !super::owner::at_own_terminal();
-            if by_session {
+            let session = super::owner::not_the_owner();
+            if session.is_some() {
                 has_owners(client).await?;
             }
             let of = r.project.as_deref();
-            let gone = client.assistant_rule_remove(profile, &r.text, of, by_session);
+            let gone = client.assistant_rule_remove(profile, &r.text, of, session.is_some());
+            let gone = async {
+                gone.await.map_err(|e| {
+                    let refused = e.downcast_ref::<crate::fleet::retry::Refused>();
+                    let refused =
+                        refused.is_some_and(|r| r.status == reqwest::StatusCode::BAD_REQUEST);
+                    match &session {
+                        Some(why) if refused => anyhow::anyhow!("{e:#} ({why})"),
+                        _ => e,
+                    }
+                })
+            };
             (gone.await?, "removed")
         }
     };
