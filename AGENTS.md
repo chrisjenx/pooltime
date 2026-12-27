@@ -12,6 +12,7 @@ one local Anthropic-compatible endpoint for Claude Code. It replaces the pool in
 ```sh
 cargo build                                   # debug binary at target/debug/pooltime
 cargo test                                    # unit + integration tests (also the harness crate's unit tests)
+cargo nextest run                             # the same as CI runs them: a process per test, so none disturbs another
 cargo test --test it proxy_anthropic::        # one integration-test module (tests/it/proxy_anthropic.rs)
 cargo build --profile debugging               # full debug info for a debugger (dev builds keep line tables only)
 cargo run -q -p pooltime --bin pooltime -- --help
@@ -156,9 +157,16 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 - Import is read-only on bro's files and Keychain items.
 - Tests: `cargo test`; **no network** (fake upstreams on `127.0.0.1:0`, wiremock); tempdirs only,
   never the real `$HOME`, `~/.claude*`, `~/.bro` or `~/.claude-max-pool`.
-- Integration tests share one process: add a file as a `mod` in `tests/it/main.rs`; never mutate
-  the process environment (`std::env::set_var`), pass env to child `Command`s instead; spawn
-  children and pick free ports only through `tests/support/procs.rs`.
+- Integration tests share one process under `cargo test`: add a file as a `mod` in
+  `tests/it/main.rs`; never mutate the process environment (`std::env::set_var`), pass env to child
+  `Command`s instead.
+- Tests that don't fail now and then on a busy machine:
+  - A port nothing listens on comes from `procs::free_port()` (`crate::test_ports::reserve()` in
+    unit tests), never from a `bind("127.0.0.1:0")` that is closed: another test gets that one.
+  - Wait for what happens, not for a time: a child that waits for a file the test writes, a poll
+    until the state is there. Never assert that something took less than so many seconds.
+  - No short marker (`xyz`, `r1`) in "does not contain" checks on text with random names or ids.
+  - Many cases that mostly wait run at once (`at_once` in `src/fleet/server/assistant/run.rs`).
 - Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`,
   `~/.claude-*`) or bro's state while developing or testing; set `HOME`/`POOLTIME_HOME` to a temp
   dir for any manual run of `connect`, `setup` or `import`.
