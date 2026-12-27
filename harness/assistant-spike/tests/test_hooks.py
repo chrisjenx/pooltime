@@ -140,10 +140,18 @@ class Hooks(unittest.TestCase):
             self.assertIsNone(send(to), to)
         for to in ("someone else", "a [3fa9c1]", "uds:/tmp/x"):
             self.assertTrue(send(to), to)
-        self.assertIsNone(begin(project="O/Shop", name="new"))
-        self.assertIsNone(begin(project="shop", name="new"))
+        self.assertIsNone(begin(project="O/Shop", name="new", automated=True))
+        self.assertIsNone(begin(project="shop", name="new", automated=False))
+        self.assertIn("automated", begin(project="shop", name="new"))  # it has to decide each time
         for given in ({"project": "o/other", "name": "n"}, {"folder": True, "name": "n"}, {"project": "shop", "name": "a"}):
             self.assertTrue(begin(**given), given)
+
+    def test_tags_only_what_it_started(self):
+        self.s.write("sessions.json", {"sessions": [{"name": "mine", "id": "1", "job": "j"}, {"name": "theirs", "id": "2", "job": "k"}]})
+        self.s.write("started.json", ["1"])
+        tag = lambda which: self.guard("mcp__f__fleet_tag", session=which)  # noqa: E731
+        self.assertEqual([tag(x) for x in ("1", "j", "mine")], [None] * 3)
+        self.assertTrue(tag("theirs") and tag("nobody") and tag(""))
 
     def test_reading(self):
         for path in ("README.md", self.s.path("list.json"), "src/keys.rs", "docs/secret-santa.md"):

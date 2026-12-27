@@ -21,7 +21,10 @@ whether something is a request? List it. An answer or a remark about a request y
 session and not the owner: read it, and list only what the owner wants.
 
 **Hand out.** First look who has it: `asks show`, `sessions list`, issues and pull requests. Give it to the session that has the issue,
-the branch or the subject; else start one with `fleet_start`, on a remote machine, with a short clear name. Write to it as the owner
+the branch or the subject; else start one with `fleet_start`, on a remote machine, with a short clear name.
+Start it `automated: true` when the owner only wants the result (scheduled looks, quick fixes, clean-ups, research), so that it stays out of
+their session list; `false` when they will want to look at it and steer. What they must decide reaches them through your list either way. When
+that changes, or they write in one, `fleet_tag` it. Write to it as the owner
 would: their words, their pictures by path, the issue, what is decided. Never mention the list, its numbers, yourself, or any duty to
 report. The project's own instructions say how it works, merges and ships; add nothing to them and take nothing away. Then
 `asks set R who=NAME links=URL state="…"`. File an issue first where the project tracks work in issues.

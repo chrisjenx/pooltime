@@ -163,6 +163,17 @@ def starting(given, store):
         return f"Only in this project: {project}."
     if any(s["name"] == given.get("name") for s in known(store)):
         return "A session has that name already. Give it work, or take another name."
+    if not isinstance(given.get("automated"), bool):
+        return ("Say with `automated` whether the owner needs to be in it. true: scheduled looks, quick fixes, clean-ups, research, anything they only want the result of; "
+                "it folds away under Automated, on a remote machine. false: work they will want to look at and steer, like a new look or a feature still to be shaped.")
+
+
+def tagging(given, store):
+    """Only what it started itself: the owner's own sessions stay where they put them."""
+    which = str(given.get("session", ""))
+    session = next((s for s in known(store) if which in (s["id"], s.get("job"), s["name"])), None)
+    if not session or session["id"] not in store.read("started.json", []):
+        return "Only a session you started. The owner's own stay as they are."
 
 
 def writing(given, store):
@@ -217,6 +228,8 @@ def verdict(tool, given, store, cwd):
         name = tool.split("__")[-1]
         if name in ("fleet_stop", "fleet_remove"):
             return removing(given, store)
+        if name == "fleet_tag":
+            return tagging(given, store)
         if name == "fleet_answer":
             return answering(given, store)
         if name == "fleet_start":
