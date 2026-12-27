@@ -3377,8 +3377,8 @@ An answer is never dropped quietly:
   counts them (`1 not sent`). When the session has
   moved on or could not be checked, `enter` there asks `Send anyway? y send · n cancel`; only `y`
   sends it. Sent that way the words answer whatever is open there when you press it. If the session asks something
-  else while they are held, they come back (`the session asks something else now`); if that happens on their way, its
-  machine refuses them. So the line above says what they answer: `y`
+  else while they are held, they come back (`the session asks something else now`); if another dialog opens there on
+  their way, its machine refuses them. So the line above says what they answer: `y`
   `answers "Drop the old table?" with "Merge it"`, with the act that question names (`its question mentions a drop`), or
   `sends "Merge it" to whatever it asks now` where the view doesn't know it. Only where the same question is
   still open does it say what the answer does (`merges #12`), and `It asks now: "Merge #12 now?"` under it.
@@ -3498,7 +3498,8 @@ to do. **Anything else the keyword screen names** (a message out, a post, a tag,
 price, going public): the suggestion stays. For both, [the line under the answers](#what-sending-does) says what sending
 does. Its words are the view's own, never the judge's. An act is named as done only when it is sure: for a plain yes
 to a question that asks to do it, or an answer that says only that ("Merge it", "Yes, merge #12", not "Merge later").
-Everything else that names one only `mentions a merge`, or `its question mentions a merge`. An answer `sends a message` when it
+Everything else that names one only `mentions a merge`, or `its question mentions a merge`. A price that the question only
+places or styles ("Which side is the price on?") is no money. An answer `sends a message` when it
 is to email, notify, tell or reply to people, or to send or post a message (a mail, a newsletter, an invite, an
 announcement) to them, and it `goes to a client` when those are customers or clients; "Publish the post" only
 `mentions a message`. What the line says is settled when `tab` ticks

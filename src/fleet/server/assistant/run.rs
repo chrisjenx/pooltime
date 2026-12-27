@@ -1367,6 +1367,7 @@ impl Job {
     fn behind(&self, peek: &Peek) -> Option<(Job, Peek, String)> {
         stall::open_dialog(peek)?;
         stall::beside(&self.session, peek)?;
+        let without = stall::without_dialog(peek)?;
         let mut job = self.clone();
         job.behind = Some(stall::fingerprint_for(
             &self.session,
@@ -1376,11 +1377,7 @@ impl Job {
         job.scan = true;
         job.session.info.needs = None;
         job.session.info.activity = None;
-        let peek = Peek {
-            question: None,
-            tools: Vec::new(),
-            ..peek.clone()
-        };
+        let peek = without;
         // One it would be found to ask at work, else one it would be found to stop on.
         for state in [SessionState::Working, SessionState::Done] {
             job.session.info.state = state;
@@ -14348,6 +14345,46 @@ mod tests {
             let shown = st.answer_shown("s1", now_ms(), (&lines, "x"), 0).unwrap();
             assert_eq!(shown, sent.first().map(|(item, _)| item.clone()));
         }
+    }
+
+    /// A look while the transcript alone has that dialog leaves the older question too.
+    #[tokio::test]
+    async fn an_older_question_stays_while_only_the_transcript_has_the_dialog() {
+        let mut t = Story::new().await;
+        t.told.says("Should I delete the old orders table?");
+        t.goes(SessionState::Working, None).await;
+        let id = open(&t.state)[0].id;
+        t.told.says("Two are drawn. Which layout do you want?");
+        let read =
+            serde_json::json!([{"type": "tool_use", "id": "r1", "name": "Read", "input": {}}]);
+        t.told.row("assistant", read);
+        t.told.dialog("Which layout do you want?");
+        t.goes(SessionState::Working, None).await;
+        assert_eq!(t.ids(), [id]);
+        let needs = "answer: Which layout do you want? (A / B)";
+        t.goes(SessionState::Blocked, Some(needs)).await;
+        assert_eq!(open(&t.state).len(), 2);
+        t.told.picks();
+        t.told.says("Layout A it is.");
+        t.goes(SessionState::Working, None).await;
+        assert_eq!(t.ids(), [id]);
+    }
+
+    /// An answer sent with a picture is no word that they typed there.
+    #[tokio::test]
+    async fn an_answer_with_a_picture_closes_only_its_own() {
+        let (mut t, [first, table, told]) = Story::three().await;
+        let sent = "Like this. [Image: source: /tmp/pooltime-images/0a1b2c3d4e5f6a7b-1.jpg]";
+        a(&t.state).note_delivery("s-safe", "Like this.");
+        t.answers(&told, Some("Like this."));
+        t.typed(sent);
+        a(&t.state).note_delivery("s-safe", "Yes, delete it.");
+        t.answers(&table, Some("Yes, delete it."));
+        t.told.says("Deleted.");
+        t.goes(SessionState::Working, None).await;
+        t.goes(SessionState::Done, None).await;
+        assert!(t.ids().contains(&first.id), "{:?}", t.ids());
+        assert!(!t.ids().contains(&table.id));
     }
 
     /// What they typed right before an answer from a view closes what it always did.

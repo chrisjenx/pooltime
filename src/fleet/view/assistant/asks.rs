@@ -530,11 +530,29 @@ fn sends_to(text: &str, whom: &[&str]) -> bool {
 fn emails(text: &str) -> bool {
     const WHAT: &[&str] = &[
         "the", "a", "an", "all", "our", "my", "your", "this", "that", "these", "those", "every",
-        "each", "it", "them", "him", "her",
+        "each", "it", "them", "him", "her", "both",
     ];
     const WHOM: &[&str] = &[
-        "them", "him", "her", "me", "us", "team", "testers", "press", "list", "someone", "anyone",
+        "them",
+        "him",
+        "her",
+        "me",
+        "us",
+        "team",
+        "testers",
+        "press",
+        "list",
+        "someone",
+        "anyone",
+        "finance",
+        "support",
+        "sales",
+        "legal",
+        "supplier",
+        "suppliers",
     ];
+    // Right after the word they are no part of a page, as in "email list".
+    const TOLD: &[&str] = &["me", "us", "testers", "someone", "anyone", "suppliers"];
     let words = words_at(text);
     let is = |n: usize, of: &[&str]| words.get(n).is_some_and(|(_, w)| of.contains(&w.as_str()));
     let goes = |n: usize| {
@@ -544,20 +562,31 @@ fn emails(text: &str) -> bool {
         let whom = (to + 1..words.len()).find(|k| !is(*k, WHAT) || is(*k, WHOM));
         whom.is_some_and(|k| {
             let name = text[words[k].0.clone()].starts_with(char::is_uppercase);
-            name || is(k, WHOM) || is(k, PEOPLE)
+            let rest = text[words[k].0.start..].split_whitespace().next();
+            let address = rest.is_some_and(|r| r.contains('@'));
+            name || address || is(k, WHOM) || is(k, PEOPLE)
         })
     };
-    let asked = (0..words.len())
-        .any(|n| is(n, &["email"]) && (is(n + 1, WHAT) || is(n + 1, PEOPLE)) && goes(n + 1));
+    let told = |n: usize| is(n, PEOPLE) || is(n, TOLD);
+    // "Email 200 users?"
+    let many = |n: usize| {
+        let number = words.get(n).is_some_and(|(_, w)| w.parse::<u64>().is_ok());
+        number && told(n + 1)
+    };
+    let asked = (0..words.len()).any(|n| {
+        is(n, &["email"]) && (is(n + 1, WHAT) || told(n + 1) || many(n + 1)) && goes(n + 1)
+    });
     asked || guess::names_someone(text)
 }
 
-/// `text` without the nouns that hold the word of an act: "the buyers", "the post".
+/// `text` without the nouns that hold the word of an act: "the buyers", "the post", and a price that
+/// it only shows.
 fn no_nouns(text: &str) -> String {
     const THE: &[&str] = &[
         "the", "a", "an", "this", "that", "these", "those", "our", "my", "your", "each", "every",
         "blog", "new", "next", "last", "old", "draft",
     ];
+    let shown = guess::shows_price(text);
     let mut out = text.to_owned();
     let mut last = String::new();
     for (at, w) in words_at(text) {
@@ -568,6 +597,7 @@ fn no_nouns(text: &str) -> String {
             w,
             "buyer" | "buyers" | "payer" | "payers" | "poster" | "posters"
         ) || post
+            || (shown && matches!(w, "price" | "prices"))
         {
             let blank = " ".repeat(at.len());
             out.replace_range(at, &blank);
@@ -628,9 +658,7 @@ fn find_acts(text: &str) -> Vec<&'static str> {
         out.push(SIGNS);
     }
     let soft = KEYWORD_SCREEN.iter().filter(|w| !CANT_UNDO.contains(w));
-    // Where a price stands, or in what colour, is no money.
-    let money = |w: &str| w != "price" || guess::sets_price(text);
-    out.extend(soft.filter(|w| first_word(text, &[**w]).is_some() && money(w)));
+    out.extend(soft.filter(|w| first_word(text, &[**w]).is_some()));
     let more = MORE.iter().filter(|(_, verbs, things)| {
         let to = things.is_empty() || first_word(text, things).is_some();
         to && first_word(text, verbs).is_some()
@@ -820,6 +848,54 @@ mod tests {
             .map(|(t, _)| t)
             .collect();
         all.join(" · ")
+    }
+
+    /// On screen, where a word that no act has is said to come up.
+    #[test]
+    fn a_price_that_is_only_shown_is_no_money_and_an_email_to_someone_is_sent() {
+        let says = |q: &str, reply: &str| {
+            let unit = Unit {
+                label: "",
+                asked: vec![q],
+                reply,
+                prs: &[],
+            };
+            let all = asks(&[unit], Vec::new(), None, false, (None, false));
+            let acts = all.into_iter().flat_map(|a| a.acts);
+            acts.map(|a| a.text).collect::<Vec<_>>().join(", ")
+        };
+        for q in [
+            "Which side is the price on?",
+            "What colour for the price?",
+            "Where do the prices go?",
+        ] {
+            assert_eq!(says(q, "Left"), "", "{q}");
+        }
+        for q in [
+            "Update the price to $5 and tag it?",
+            "Update the price on the left to $5?",
+            "What price should the left column show?",
+            "Price it at 9?",
+        ] {
+            assert!(says(q, "Yes").contains("money"), "{q}: {}", says(q, "Yes"));
+        }
+        for q in [
+            "Email testers about the build?",
+            "Email 200 users?",
+            "Email me the report?",
+            "Email the report to finance?",
+            "Email the report to support@example.com?",
+            "Email both of them?",
+        ] {
+            assert_eq!(says(q, "Yes"), "sends a message", "{q}");
+        }
+        for q in [
+            "Email 2 columns?",
+            "Email list: drop it?",
+            "Email templates?",
+        ] {
+            assert_ne!(says(q, "Yes"), "sends a message", "{q}");
+        }
     }
 
     /// A yes to a long question is to the sentence that asks: what is only told on the way to it is not done by it.

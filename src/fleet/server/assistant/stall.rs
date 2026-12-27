@@ -720,14 +720,30 @@ pub fn dialog_of(sid: &str, id: &str) -> String {
 
 /// The question in the session's text that its open dialog asks too, and nothing else.
 pub fn joined(s: &FleetSession, peek: &Peek) -> Option<String> {
-    let dialog = &open_dialog(peek)?.questions;
     let peek = &Peek {
         asked_in_dialog: Vec::new(),
         ..peek.clone()
     };
+    let asked = joins(peek)?;
+    Some(question_print(&s.info.session_id, peek, &asked))
+}
+
+fn joins(peek: &Peek) -> Option<Asked<'_>> {
+    let dialog = &open_dialog(peek)?.questions;
     let asked = questions(peek).pop()?;
-    let same = dialog.len() == 1 && asked_by(asked.text, dialog);
-    same.then(|| question_print(&s.info.session_id, peek, &asked))
+    (dialog.len() == 1 && asked_by(asked.text, dialog)).then_some(asked)
+}
+
+/// What is read of a session as it would be without its open dialog, and without the question in
+/// its text that the dialog asks too. `None` where an older agent doesn't say which message that is.
+pub fn without_dialog(peek: &Peek) -> Option<Peek> {
+    let mut rest = peek.clone();
+    if let Some(its) = joins(peek) {
+        rest.asked_in_dialog.push(its.known?);
+    }
+    rest.question = None;
+    rest.tools.clear();
+    Some(rest)
 }
 
 /// The fingerprints that the questions in the session's text had while its agent did not say when

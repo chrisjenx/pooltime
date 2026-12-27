@@ -96,6 +96,7 @@ impl Answered {
 
 /// Why an answer that was to go past a refusal came back.
 const ASKS_ANOTHER: &str = "the session asks something else now";
+const ASKS_NOTHING: &str = "the session no longer asks that";
 
 /// What a held row says where the answer may go with its question.
 pub(super) const WITH_ITS: &str = "with its question · ";
@@ -461,8 +462,11 @@ impl App {
                 continue;
             }
             if !asks && self.asks_another(a) {
-                self.assistant
-                    .give_back(id, ASKS_ANOTHER.into(), true, false);
+                let why = match self.asked_now(&a.item) {
+                    Some(_) => ASKS_ANOTHER,
+                    None => ASKS_NOTHING,
+                };
+                self.assistant.give_back(id, why.into(), true, false);
                 self.dialog_returned(id, false);
                 self.assistant_came_back(id, "", now);
                 continue;

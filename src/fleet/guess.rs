@@ -626,10 +626,15 @@ const CHANGES: &[&str] = &[
     "change", "raise", "lower", "increase", "reduce", "cut", "double",
 ];
 
-/// Whether `text` asks what a price is to be, and not only where or how it shows.
-pub(crate) fn sets_price(text: &str) -> bool {
+/// Whether `text` asks only where or how a price shows, and not what it is to be.
+pub(crate) fn shows_price(text: &str) -> bool {
     const SETS: &[&str] = &["set", "charge", "what price", "which price", "price be"];
-    first_word(text, CHANGES).is_some() || first_word(text, SETS).is_some()
+    const SHOWS: &[&str] = &[
+        "where", "side", "left", "right", "colour", "color", "font", "bold", "align", "column",
+        "layout",
+    ];
+    let is = |words: &[&'static str]| first_word(text, words).is_some();
+    is(SHOWS) && !is(CHANGES) && !is(SETS) && !text.contains(['$', '€', '£', '%'])
 }
 
 /// Whether `text` changes a price for all.

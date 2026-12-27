@@ -180,7 +180,9 @@ impl Drop for Group {
     fn drop(&mut self) {
         let id = self.0.and_then(|p| libc::pid_t::try_from(p).ok());
         if let Some(id) = id.filter(|id| *id > 1) {
-            // SAFETY: a signal to a group made for this run, whose leader is not reaped yet.
+            // SAFETY: only sends a signal, to the group made for this run. Its number is not used
+            // again while its leader is not reaped or anything of it still runs. (Nothing is left
+            // of it only where the leader ended and what holds its output made a group of its own.)
             unsafe { libc::killpg(id, libc::SIGKILL) };
         }
     }

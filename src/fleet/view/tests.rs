@@ -9133,8 +9133,11 @@ mod assistant {
                 let fine = send("Is the blue one fine?", &["Yes", "No"], '1', card);
                 assert_eq!(fine, "");
                 // A word of the keyword screen in the question is enough.
-                let says = send("Which side is the price on?", &["Right", "Left"], '1', card);
+                let says = send("What should the price be?", &["5", "9"], '1', card);
                 assert_eq!(says, "its question mentions money");
+                // But not where it only asks how a price shows.
+                let says = send("Which side is the price on?", &["Right", "Left"], '1', card);
+                assert_eq!(says, "");
             }
         }
 

@@ -594,6 +594,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut tools: Vec<(String, ToolCall)> = Vec::new();
     let mut said: Vec<String> = Vec::new();
     let mut said_ats: Vec<Option<u64>> = Vec::new();
+    let mut said_in: Vec<Option<String>> = Vec::new();
     let mut asks: Option<AskingMessage> = None;
     // The folder it was in for that, for each open dialog and for its last text.
     let mut asks_in: Option<String> = None;
@@ -606,6 +607,9 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut owner_said: Option<OwnerWords> = None;
     let owner = |text: &str, row: &Value| {
         let at = written_at(row).filter(|_| !is_pooltimes(text) && !text.trim().is_empty())?;
+        // The pictures of an answer from here are no words of it: it is known by what was sent.
+        let words = super::transcript::split_reply_images(text);
+        let text = words.as_ref().map_or(text, |(words, _)| words);
         let lines = crate::fleet::grounds::line_keys(text);
         let text = cut(&redact(text.trim()), MAX_OWNER);
         Some(OwnerWords { text, at, lines })
@@ -686,6 +690,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                         lead = at.map(|at| (at, t.clone()));
                         said.push(t);
                         said_ats.push(at);
+                        said_in.push(folder());
                     }
                 }
                 Some("tool_use") if assistant => {
@@ -747,6 +752,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                                         text: said[settled + i].clone(),
                                         at: at(i),
                                     });
+                                    asks_in = said_in[settled + i].clone();
                                     asked_in_dialog.extend(its);
                                 }
                                 None if newest => {
@@ -1412,6 +1418,15 @@ mod tests {
         let asks = crate::fleet::ask::message(&[crate::fleet::ask::Missing::Steps]).unwrap();
         let p = of(&[typed("go"), ask, ends(&asks)]);
         assert_eq!(p.owner_said.unwrap().text, "go");
+        // The pictures of an answer from here are no words of it, and a path they typed is.
+        for (path, words) in [
+            ("/tmp/pooltime-images/ab-1.jpg", "Like this."),
+            ("/tmp/ab-1.jpg", "Like this. [Image: source: /tmp/ab-1.jpg]"),
+        ] {
+            let said = of(&[typed(&format!("Like this. [Image: source: {path}]"))]);
+            let said = said.owner_said.unwrap();
+            assert_eq!(said.lines, crate::fleet::grounds::line_keys(words));
+        }
         assert_eq!((p.answered_at, p.question), (None, None));
         assert!(p.asked_at.is_some());
         let p = of(&[

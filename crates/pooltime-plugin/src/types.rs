@@ -336,7 +336,8 @@ pub struct Peek {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub typed_before: Vec<OwnerWords>,
     /// When its messages were written that went straight into a dialog, with nothing between, which
-    /// is open or had every question answered, and whose question reads as that dialog's own (Unix
+    /// is open or had every question answered, and whose question reads as that dialog's own; and of
+    /// those whose question a later dialog had answered while an older one waits on (Unix
     /// milliseconds).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked_in_dialog: Vec<u64>,
