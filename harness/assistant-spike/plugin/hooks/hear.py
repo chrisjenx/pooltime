@@ -4,6 +4,7 @@ import os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 TAGGED = re.compile(r"^\s*(<(assistant-start|cross-session-message|agent-message|task-notification|system-reminder|local-command|command-)|\[SYSTEM NOTIFICATION|"
                     r"\[Cross-session|This session is being continued)")
+APPROVAL = set("approve approved approving yes yep ok okay i i've it this that the setup page again now please all both looks good to me".split())
 COMMAND = re.compile(r"^\s*/([a-z][\w:-]*\s*$|(compact|model|effort|pane|rename|crew:\S+|loop|context|clear|btw)\s)")
 PICTURE = re.compile(r"\[Image[^\]]*?source: ([^\]]+)\]|(?<![\w/])((?:~|/)[^\s'\"\]]+\.(?:png|jpe?g|gif|webp))", re.I)
 
@@ -34,7 +35,8 @@ def hear(text, store, images=()):
     if TAGGED.match(text) or not text.strip() or COMMAND.match(text):
         return None
     word = text.strip().lower().rstrip(".!")
-    if re.fullmatch(r"(yes,? )?approved?( it| (the |this )?set-?up( page)?)?", word):
+    said = re.findall(r"[a-z']+", word.replace("set-up", "setup").replace("set up", "setup"))
+    if said and {"approve", "approved"} & set(said) and set(said) <= APPROVAL:
         return approve(store)
     if word == "list":
         asks = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "bin", "asks")

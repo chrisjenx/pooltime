@@ -8,6 +8,9 @@ def reason(store, again, told):
     unsorted = [m["id"] for m in store.unsorted()]
     if unsorted and told != unsorted:
         return unsorted, f"{', '.join(unsorted)} is not sorted yet. `asks show --unsorted`, then `asks sort`. Write nothing else."
+    page = store.list().get("setup")
+    if page and not page.get("approved") and page.get("hashes") and store.hashes(page["stages"]) != page["hashes"] and told != "page":
+        return "page", "A check changed after you proposed the set-up, so the owner can't approve it. Run `asks propose` again now. Write nothing."
     waiting = store.read("waiting.json", {})
     waits = alive(waiting.get("pid")) and time.time() - waiting.get("beat", 0) < 60
     if not waits and not (again and told == "watch"):

@@ -277,6 +277,9 @@ class Pane:
         part("Questions", rows, "approving takes the ✦ answers" if picks else "")
         if self.data["stages"]:
             out.append(line(p("back to the list", dim=True), open="setup"))
+        if page.get("hashes") and self.store.hashes(page["stages"]) != page["hashes"]:
+            out.append(line(p("a check is being corrected: wait a minute to approve", AMBER)))
+            return out
         out.append(line(p("[ Approve ]", GREEN, bold=True), p("  or type approve, or what to change", dim=True), submit="approve"))
         return out
 

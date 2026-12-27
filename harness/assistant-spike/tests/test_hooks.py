@@ -192,7 +192,14 @@ class Hooks(unittest.TestCase):
         self.s.change("proposed", lambda d: d.update(setup=page) or [])
         self.assertFalse(self.s.approved("live"))
         self.assertIn("Kept as", hear.hear("approve the look of the cart", self.s))
-        self.assertRegex(hear.hear("approve the set-up", self.s), "approved.*picks: Who releases\\? The assistant\\.$")
+        with open(self.s.path("checks/live"), "a") as f:
+            f.write("# corrected\n")
+        self.assertEqual(stop.reason(self.s, False, None)[0], ["M1"])
+        self.s.sort("M1", {"left_out": [{"quote": "*", "why": "test"}]})
+        self.assertEqual(stop.reason(self.s, False, None)[0], "page")
+        page["hashes"] = self.s.hashes(page["stages"])
+        self.s.change("proposed", lambda d: d.update(setup=page) or [])
+        self.assertRegex(hear.hear("ok, approve the set-up again please", self.s), "approved.*picks: Who releases\\? The assistant\\.$")
         self.assertTrue(self.s.approved("live"))
         self.assertEqual(len(self.s.list()["stages"]), 2)
         with open(self.s.path("checks/live"), "a") as f:
