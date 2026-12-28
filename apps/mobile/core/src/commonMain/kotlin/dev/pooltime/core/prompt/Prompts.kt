@@ -471,7 +471,8 @@ class Prompts(
     fun saw(session: String, id: String, digest: String, parts: Collection<Long>, all: Collection<Long>) {
         val p = places[session] ?: return
         val key = "$id $digest"
-        if (p.items.any { x -> key(x) == key && !x.bare && !x.readAll && parts.any { !x.saw(it) } }) change(p, key) { it.see(parts, all) }
+        // Another screen may have had more to see than this one: here nothing is new then, and yet it is all.
+        if (p.items.any { x -> key(x) == key && !x.bare && !x.readAll && (parts.any { !x.saw(it) } || all.all(x::saw)) }) change(p, key) { it.see(parts, all) }
     }
 
     /** Allow it, this once; false when that can't go: nothing was sent then, nor will be. */

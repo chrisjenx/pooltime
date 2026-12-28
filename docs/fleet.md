@@ -840,8 +840,8 @@ answers = true
 
 It is off until you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
 once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far
-this is the agent's and the server's part: `pooltime view` and the phone app don't have the two buttons yet, and only name
-the session as one that needs input, as always.
+this is the agent's and the server's part: `pooltime view` doesn't have the two buttons yet, and only names
+the session as one that needs input, as always. The phone app [has them](mobile.md#allow-and-deny).
 
 As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
 prompt. (An older pooltime's is let go at once: it couldn't say whether it used an answer.) A session has

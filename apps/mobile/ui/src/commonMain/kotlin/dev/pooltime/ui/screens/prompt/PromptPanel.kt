@@ -77,6 +77,7 @@ import dev.pooltime.core.prompt.SessionPrompts
 import dev.pooltime.core.prompt.allowLabel
 import dev.pooltime.core.prompt.codePoints
 import dev.pooltime.core.prompt.deleteLines
+import dev.pooltime.core.prompt.folderLine
 import dev.pooltime.core.prompt.gapLine
 import dev.pooltime.core.prompt.outcomeOf
 import dev.pooltime.core.prompt.linesOf
@@ -111,7 +112,7 @@ class PromptDesk(
     val session: FleetSession,
     val ui: SessionPrompts,
     /** The folder that the screen's bar names. */
-    val folder: String,
+    private val folder: String,
     val haptics: Haptics,
     /** To the session itself; null where that is on screen. */
     val onOpenSession: (() -> Unit)?,
@@ -131,6 +132,9 @@ class PromptDesk(
     fun close(x: PromptItem?) = store.close(id, x?.id)
     fun retry() = store.retry(id)
     fun toChat(x: PromptItem?, words: String): (() -> Unit)? = putInChat?.let { put -> { put(words); close(x) } }
+
+    /** What is said of where [x] is made; null when that goes without saying. */
+    fun where(x: PromptItem): String? = folderLine(x.prompt, session, folder)
 
     /** What there is to say of [x]; its row counts only while it is current. */
     fun outcome(x: PromptItem): String? = outcomeOf(x, session.machine, session.takeIf { !ui.offline })
@@ -167,7 +171,7 @@ fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: Mutable
                     )
                     IconButton(onClick = { fold.value = true }) { Icon(Icons.Default.KeyboardArrowDown, "Hide", tint = accent) }
                 }
-                PromptText(x.prompt, title = false, desk.folder, now, { parts, all -> desk.saw(x, parts, all) }, Modifier.weight(1f, fill = false).padding(horizontal = 14.dp))
+                PromptText(x.prompt, title = false, desk.where(x), now, { parts, all -> desk.saw(x, parts, all) }, Modifier.weight(1f, fill = false).padding(horizontal = 14.dp))
                 PromptAnswers(desk, x, focus)
             }
         }
@@ -187,7 +191,7 @@ fun PromptBody(desk: PromptDesk, now: Long, modifier: Modifier = Modifier) {
     }
     key(x.id, x.digest) {
         PromptText(
-            x.prompt, title = true, desk.folder, now, { parts, all -> desk.saw(x, parts, all) }, modifier,
+            x.prompt, title = true, desk.where(x), now, { parts, all -> desk.saw(x, parts, all) }, modifier,
             padding = androidx.compose.foundation.layout.PaddingValues(start = Spacing.edge, end = Spacing.edge, top = Spacing.xs, bottom = Spacing.l),
         )
     }
@@ -291,6 +295,7 @@ private fun Choices(desk: PromptDesk, x: PromptItem, onEarly: (Boolean) -> Unit)
     val p = x.prompt
     val on = x.ready && desk.ui.here && !desk.ui.offline
     val lines = remember(p) { p.input.map(::linesOf) }
+    val where = desk.where(x)
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         PlainButton("Deny", on, Modifier.weight(3f).fillMaxHeight()) { desk.deny(x, "") }
         if (p.allowable) {
@@ -300,7 +305,7 @@ private fun Choices(desk: PromptDesk, x: PromptItem, onEarly: (Boolean) -> Unit)
                     !x.readAll -> readLabel(p, lines, x::saw)
                     else -> allowLabel(p)
                 },
-                spoken = remember(p) { spoken(p) },
+                spoken = remember(p, where) { spoken(p, where) },
                 enabled = on && x.readAll,
                 danger = deleteLines(p).isNotEmpty(),
                 onHeld = { onEarly(false); desk.allow(x) },

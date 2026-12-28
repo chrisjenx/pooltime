@@ -4,11 +4,14 @@ import dev.pooltime.core.prompt.Mark
 import dev.pooltime.core.prompt.allowLabel
 import dev.pooltime.core.prompt.beforeLine
 import dev.pooltime.core.prompt.deletesLine
+import dev.pooltime.core.prompt.folderLine
 import dev.pooltime.core.prompt.gapLine
 import dev.pooltime.core.prompt.hintLine
 import dev.pooltime.core.prompt.lineId
+import dev.pooltime.core.prompt.linesLine
 import dev.pooltime.core.prompt.linesOf
 import dev.pooltime.core.prompt.mainField
+import dev.pooltime.core.prompt.othersLine
 import dev.pooltime.core.prompt.plainly
 import dev.pooltime.core.prompt.readLabel
 import dev.pooltime.core.prompt.spoken
@@ -16,6 +19,7 @@ import dev.pooltime.core.prompt.straight
 import dev.pooltime.core.prompt.typeNote
 import dev.pooltime.core.prompt.wants
 import dev.pooltime.core.proto.AskedBefore
+import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.OddChar
 import dev.pooltime.core.proto.PermissionPrompt
 import dev.pooltime.core.proto.PromptField
@@ -118,9 +122,49 @@ class PromptTextTest {
 
     @Test
     fun whatAllowLetsThroughCanBeHeard() {
-        assertEquals("Bash. 1 line deletes: 2. ls ⏎ rm -rf x", spoken(call("command" to "ls\nrm -rf x", deletes = listOf(2))))
-        assertEquals("Bash. " + "a".repeat(120) + "…", spoken(call("command" to "a".repeat(500))))
-        assertTrue("long blanks" in spoken(PermissionPrompt("p", "d", "Bash", listOf(PromptField("command", "string", "ls")), hints = listOf("blank_run"))))
+        assertEquals("Bash. 1 line deletes: 2. ls ⏎ rm -rf x", spoken(call("command" to "ls\nrm -rf x", deletes = listOf(2)), null))
+        assertEquals("Bash. " + "a".repeat(120) + "…", spoken(call("command" to "a".repeat(500)), null))
+        assertTrue("long blanks" in spoken(PermissionPrompt("p", "d", "Bash", listOf(PromptField("command", "string", "ls")), hints = listOf("blank_run")), null))
+        val p = PermissionPrompt("p", "d", "Bash", listOf(PromptField("command", "string", "ls")), agent = "general-purpose")
+        assertEquals("Bash. ls. Asked by its subagent general-purpose. In ~/git/other", spoken(p, "In ~/git/other"))
+    }
+
+    @Test
+    fun theFolderGoesWithoutSayingOnlyInTheUsualCase() {
+        val shop = "/home/user/git/shop"
+        val tree = "$shop/.claude/worktrees/art"
+        fun of(cwd: String, runsIn: String, bar: String = shop, odd: List<String> = emptyList()) =
+            folderLine(PermissionPrompt("p", "d", "Bash", cwd = cwd, oddIn = odd), FleetSession("mini-2", "s1", "j1", cwd = runsIn, projectDir = shop), bar)
+        assertNull(of(shop, shop))
+        assertNull(of("", shop))
+        assertEquals("In ~/git/shop", of(shop, tree), "back in the main checkout, out of its worktree")
+        assertEquals("In ~/git/shop/.claude/worktrees/art", of(tree, tree), "the bar names the other one")
+        assertEquals("In ~/git/shop", of(shop, shop, bar = "/home/user/git/cart"))
+        assertEquals("In ~/git/shop", of(shop, shop, odd = listOf("cwd")))
+        assertEquals("In /home/other/git/shop", of("/home/other/git/shop", shop), "not the session's own home")
+    }
+
+    @Test
+    fun ofOneThatIsntShownWholeItSaysWhatIsMissing() {
+        fun of(n: Int, gap: String = "hidden", vararg more: PromptField) =
+            prompt(input = listOf(PromptField("command", "string", (1..n).joinToString("\n") { "echo $it" })) + more, allowable = false, gap = gap)
+        fun lines(p: PermissionPrompt) = linesOf(p.input[0]).let { linesLine(p, it.take(8), it) }
+        assertEquals("Lines 1–8 of 60", lines(of(60)))
+        assertNull(lines(of(8)))
+        assertEquals("Lines 1–8 of at least 60", lines(of(60, "cut")), "only so many came")
+        assertEquals("Lines 1–8 of at least 60", lines(of(60, "hidden", PromptField("content", "string", "x".repeat(32_000)))), "it may be cut, too")
+        val gap = prompt(input = listOf(PromptField("command", "string", "a\n\n\n\n\nb\nc\nd")), allowable = false)
+        assertEquals("Lines 1–6 of 8", linesOf(gap.input[0]).let { linesLine(gap, it.take(3), it) }, "empty lines count")
+
+        fun others(vararg names: String) = of(1, "hidden", *names.map { PromptField(it, "string", "x") }.toTypedArray()).let { othersLine(it, it.input[0]) }
+        assertNull(others())
+        assertEquals("Also: timeout", others("timeout"))
+        assertEquals("Also: a, b, c, d", others("a", "b", "c", "d"))
+        assertEquals("Also: a, b, c, d and 2 more", others("a", "b", "c", "d", "e", "f"))
+        assertEquals("Also: a and 1 more", others("a", ""), "one that had no room")
+        assertEquals("Also: 1 more", others(""))
+        assertEquals("Also: ${"n".repeat(30)}…", others("n".repeat(31)))
+        assertEquals("Also: ti<U+200B>me", others("ti\u200Bme"))
     }
 
     @Test
@@ -186,8 +230,9 @@ class PromptTextTest {
         assertNull(beforeLine(prompt(), 0))
         assertNull(of(0, null))
         assertNull(of(1, null))
-        assertEquals("Same as you allowed 4m ago", of(2, 4 * 60_000))
-        assertEquals("Same as you allowed just now", of(10, 5_000))
+        assertEquals("Same as you allowed 4m ago", of(1, 4 * 60_000))
+        assertEquals("Same as you allowed just now", of(1, 5_000))
+        assertNull(of(2, 8 * 60_000), "it may have been denied after that")
     }
 
     @Test

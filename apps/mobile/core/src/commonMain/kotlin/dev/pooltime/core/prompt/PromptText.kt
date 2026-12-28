@@ -1,7 +1,10 @@
 package dev.pooltime.core.prompt
 
+import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.PermissionPrompt
 import dev.pooltime.core.proto.PromptField
+import dev.pooltime.core.sessions.homeOf
+import dev.pooltime.core.sessions.tilde
 
 /** What a piece of a call's text is, for the eye. */
 enum class Mark {
@@ -218,9 +221,50 @@ fun startOf(p: PermissionPrompt, most: Int = 120): String {
     return plainly(points.take(most).joinToString("", transform = ::string)) + if (points.size > most) "…" else ""
 }
 
-/** What Allow lets through, for one who hears it: the tool, what deletes, what is easily overlooked, and the start of the call. */
-fun spoken(p: PermissionPrompt): String =
-    listOfNotNull(plainly(p.tool), deletesLine(p), hintLine(p)?.removeSuffix("."), startOf(p)).filter { it.isNotBlank() }.joinToString(". ")
+/**
+ * What Allow lets through, for one who hears it: the tool, what deletes, what is easily overlooked,
+ * the start of the call, and who asks and where when that is said ([folder]: [folderLine]).
+ */
+fun spoken(p: PermissionPrompt, folder: String?): String =
+    listOfNotNull(plainly(p.tool), deletesLine(p), hintLine(p)?.removeSuffix("."), startOf(p), agentLine(p), folder).filter { it.isNotBlank() }.joinToString(". ")
+
+/** `Asked by its subagent general-purpose`; null when the session itself asks. */
+fun agentLine(p: PermissionPrompt): String? = p.agent?.let { "Asked by its subagent ${plainly(it)}" }
+
+/**
+ * `In ~/git/shop`: where the call of [p] is made. Null only in the usual case: in the folder that
+ * the screen's [bar] names, and that its session [s] is in now.
+ */
+fun folderLine(p: PermissionPrompt, s: FleetSession, bar: String): String? = when {
+    p.cwd.isBlank() -> null
+    p.cwd == bar && p.cwd == s.cwd && "cwd" !in p.oddIn -> null
+    else -> "In ${plainly(tilde(p.cwd, homeOf(s)))}"
+}
+
+/** Which lines [shown] are of [all] that a field of [p] has: `Lines 1–8 of 60`; null when that is all of them. */
+fun linesLine(p: PermissionPrompt, shown: List<PromptLine>, all: List<PromptLine>): String? {
+    if (shown.isEmpty() || shown.size >= all.size) return null
+    // Of a text that was cut off only so many came; of one with something hidden in it, too, that isn't said.
+    val cut = p.gap == "cut" || p.input.sumOf { it.text.encodeToByteArray().size } > CUT_FROM
+    return "Lines ${shown.first().number}–${shown.last().last} of ${if (cut) "at least " else ""}${all.last().last}"
+}
+
+/** The server cuts a call at 32 KB, names and all. */
+private const val CUT_FROM = 30_000
+
+/** `Also: content, timeout and 3 more`: the fields of [p] besides [f]; null when there are none. */
+fun othersLine(p: PermissionPrompt, f: PromptField?): String? {
+    val others = p.input.filter { it !== f }
+    if (others.isEmpty()) return null
+    // One that found no room has no name either.
+    val named = others.filter { it.name.isNotBlank() }.take(4)
+    val names = named.map { o ->
+        val points = codePoints(o.name)
+        plainly(points.take(30).joinToString("", transform = ::string)) + if (points.size > 30) "…" else ""
+    }
+    val more = others.size - named.size
+    return "Also: " + if (more == 0) names.joinToString(", ") else (if (names.isEmpty()) "" else names.joinToString(", ") + " and ") + "$more more"
+}
 
 /** A name for line [line] of the field at [field] in a call, among all that is shown of it. */
 fun lineId(field: Int, line: Int): Long = ((field + 1L) shl 32) or line.toLong()
@@ -273,9 +317,12 @@ fun gapLine(p: PermissionPrompt): String? = if (p.allowable) null else when (p.g
     else -> "Not all of it can be shown"
 } + ": allow it at a terminal."
 
-/** `Same as you allowed 4m ago`; null when it wasn't allowed lately. */
+/**
+ * `Same as you allowed 4m ago`; null when it wasn't allowed lately. Asked for more often than once,
+ * it may have been denied since: the server doesn't say, so nothing is said here.
+ */
 fun beforeLine(p: PermissionPrompt, now: Long): String? {
-    val at = p.askedBefore?.takeIf { it.times > 0 }?.allowedAt ?: return null
+    val at = p.askedBefore?.takeIf { it.times == 1 }?.allowedAt ?: return null
     val min = ((now - at) / 60_000).coerceAtLeast(0)
     return "Same as you allowed " + if (min < 1) "just now" else "${min}m ago"
 }

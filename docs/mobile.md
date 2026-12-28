@@ -452,7 +452,9 @@ view](fleet.md#allow-and-deny-from-a-view)), you can answer on the phone. The pa
 place in the session, under "Stands still 12m":
 
 - It shows the call whole: every field, with its lines numbered, and what the session says it is for. Its folder
-  shows only where it isn't the one in the bar, and "Same as you allowed 4m ago" where that is so.
+  is left out only where it is the one in the bar and the session is still in it; `~` stands for the session's own
+  home alone. "Same as you allowed 4m ago" shows where that is so. Asked for more often than once in the last 10
+  minutes, it may have been denied since. The server doesn't say, so the app says nothing.
 - What is easily overlooked is marked: characters that may be look-alikes, long blanks and many empty lines (said
   in words, such as `⟨212 spaces⟩`), and characters that show as nothing or melt into the one before them
   (`<U+0338>`). The server names the first 200 odd characters of a text; past that it says "and more, not marked".
@@ -460,12 +462,13 @@ place in the session, under "Stands still 12m":
   That is a help for the eye: a line that isn't red may delete too, and the app never calls a command safe.
 - **Hold to allow once** is held for half a second, while a bar fills it. A tap does nothing. It is there only
   once all of it was on screen.
-- Of a call that can't be shown whole (too long, say) only the first lines show, with why. It can be denied, or
-  allowed at a terminal.
+- Of a call that can't be shown whole (too long, say) only the first lines show, with why, and what else there is:
+  "Lines 1–8 of 60" ("at least 60" where the server cut it), which lines seem to delete something, the names of the
+  other fields, the subagent and the folder. It can be denied, or allowed at a terminal.
 - **Deny** is a tap. **Deny with a few words…** opens a field for up to 2000 characters, and while that is
   open there is no Allow. The words are kept until the session has them.
-- With a screen reader Allow takes two steps: the first says what it lets through (the tool, what deletes, and
-  the start of the call), and a second one within 20 seconds allows it.
+- With a screen reader Allow takes two steps: the first says what it lets through (the tool, what deletes, the
+  start of the call, and the subagent and the folder where they are on screen), and a second one within 20 seconds allows it.
 - Both are off for half a second after a prompt appears or changes, and while the phone or the machine is
   offline. An answer goes at once or not at all: none is kept for later.
 - An answer is for exactly the prompt on screen, and goes once. "Allowed, it runs" means that the session took it

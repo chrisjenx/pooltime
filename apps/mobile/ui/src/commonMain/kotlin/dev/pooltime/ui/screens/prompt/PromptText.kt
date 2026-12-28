@@ -41,12 +41,15 @@ import androidx.compose.ui.unit.dp
 import dev.pooltime.core.prompt.Mark
 import dev.pooltime.core.prompt.Piece
 import dev.pooltime.core.prompt.PromptLine
+import dev.pooltime.core.prompt.agentLine
 import dev.pooltime.core.prompt.beforeLine
 import dev.pooltime.core.prompt.deletesLine
 import dev.pooltime.core.prompt.hintLine
 import dev.pooltime.core.prompt.lineId
+import dev.pooltime.core.prompt.linesLine
 import dev.pooltime.core.prompt.linesOf
 import dev.pooltime.core.prompt.mainField
+import dev.pooltime.core.prompt.othersLine
 import dev.pooltime.core.prompt.plainly
 import dev.pooltime.core.prompt.saysField
 import dev.pooltime.core.prompt.startOf
@@ -54,7 +57,6 @@ import dev.pooltime.core.prompt.straight
 import dev.pooltime.core.prompt.typeNote
 import dev.pooltime.core.prompt.wants
 import dev.pooltime.core.proto.PermissionPrompt
-import dev.pooltime.core.sessions.tilde
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
 import dev.pooltime.ui.theme.Spacing
@@ -76,6 +78,8 @@ private sealed class Part(val id: Long) {
     /** One line of a field. [digits]: of the longest line number, 0 to show none. */
     class Code(field: Int, val line: PromptLine, val digits: Int, val first: Boolean, val last: Boolean) : Part(lineId(field, line.number))
     class Says(val lines: List<PromptLine>) : Part(-3)
+
+    /** [id]: -4 the subagent, -5 the folder, -6 the same before, -8 which lines these are, -9 the other fields. */
     class Dim(id: Long, val text: String, val odd: Boolean) : Part(id)
 }
 
@@ -88,15 +92,25 @@ private const val LONG = 12
 /** So much is shown of a call that can't be allowed from here. */
 private const val FIRST_LINES = 8
 
-/** [folder] is the one that the screen names already. */
-private fun partsOf(p: PermissionPrompt, title: Boolean, folder: String, now: Long): List<Part> = buildList {
+/** [folder]: what is said of where it is made ([folderLine]). */
+private fun partsOf(p: PermissionPrompt, title: Boolean, folder: String?, now: Long): List<Part> = buildList {
     if (title) add(Part.Title("Wants to ${wants(p)}", "tool" in p.oddIn))
+    fun whoAndWhere() {
+        agentLine(p)?.let { add(Part.Dim(-4, it, "agent" in p.oddIn)) }
+        folder?.let { add(Part.Dim(-5, it, "cwd" in p.oddIn)) }
+    }
     if (!p.allowable) {
-        val f = mainField(p) ?: p.input.maxByOrNull { it.text.length } ?: return@buildList
-        val all = linesOf(f)
+        // The start of what it is about, and what there is besides: never as if that were all.
+        val f = mainField(p) ?: p.input.maxByOrNull { it.text.length }
+        val all = f?.let(::linesOf).orEmpty()
         val lines = all.take(FIRST_LINES)
+        if (lines.size < all.size || p.input.any { it !== f && it.deletes.isNotEmpty() }) deletesLine(p)?.let { add(Part.Deletes(it)) }
+        if (f != null && (f.name !in Plain || f.oddName)) add(Part.Name(0, plainly(f.name), f.oddName, typeNote(f)))
         val digits = if (all.size > 1) lines.last().number.toString().length else 0
         lines.forEachIndexed { i, l -> add(Part.Code(0, l, digits, i == 0, i == lines.lastIndex)) }
+        linesLine(p, lines, all)?.let { add(Part.Dim(-8, it, false)) }
+        othersLine(p, f)?.let { add(Part.Dim(-9, it, p.input.any { o -> o !== f && o.oddName })) }
+        whoAndWhere()
         return@buildList
     }
     hintLine(p)?.let { add(Part.Hint(it)) }
@@ -113,18 +127,17 @@ private fun partsOf(p: PermissionPrompt, title: Boolean, folder: String, now: Lo
         lines.forEachIndexed { i, l -> add(Part.Code(field, l, digits, i == 0, i == lines.lastIndex)) }
     }
     if (says != null) add(Part.Says(linesOf(says)))
-    p.agent?.let { add(Part.Dim(-4, "Asked by its subagent ${plainly(it)}", "agent" in p.oddIn)) }
-    if (p.cwd.isNotBlank() && (p.cwd != folder || "cwd" in p.oddIn)) add(Part.Dim(-5, "In ${plainly(tilde(p.cwd))}", "cwd" in p.oddIn))
+    whoAndWhere()
     beforeLine(p, now)?.let { add(Part.Dim(-6, it, false)) }
 }
 
 /**
  * All that [p] asks, with everything in it that is easily overlooked marked. It scrolls; [onSeen]
  * says which parts of it were on screen to their end, and which there are. Of one that can't
- * be allowed only the first lines show.
+ * be allowed only the first lines show, and what there is besides.
  */
 @Composable
-internal fun PromptText(p: PermissionPrompt, title: Boolean, folder: String, now: Long, onSeen: (parts: List<Long>, all: List<Long>) -> Unit, modifier: Modifier = Modifier, padding: PaddingValues = PaddingValues()) {
+internal fun PromptText(p: PermissionPrompt, title: Boolean, folder: String?, now: Long, onSeen: (parts: List<Long>, all: List<Long>) -> Unit, modifier: Modifier = Modifier, padding: PaddingValues = PaddingValues()) {
     // The age in it counts minutes.
     val parts = remember(p, title, folder, now / 60_000) { partsOf(p, title, folder, now) }
     val list = rememberLazyListState()

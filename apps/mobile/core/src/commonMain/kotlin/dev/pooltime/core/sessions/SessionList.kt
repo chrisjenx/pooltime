@@ -356,6 +356,17 @@ fun tilde(path: String): String {
     }
 }
 
+/** The home directory that [s] runs in, as far as its folders tell; null where they don't, or name two. */
+fun homeOf(s: FleetSession): String? =
+    listOf(startDir(s), s.cwd).filter { it.isNotEmpty() }.map { path ->
+        val parts = path.split('/')
+        if (parts.size >= 3 && parts[0] == "" && (parts[1] == "Users" || parts[1] == "home") && parts[2].isNotEmpty()) "/${parts[1]}/${parts[2]}" else null
+    }.distinct().singleOrNull()
+
+/** [path] with `~` for [home] alone: somebody else's home is said in full. */
+fun tilde(path: String, home: String?): String =
+    if (home != null && (path == home || path.startsWith("$home/"))) "~" + path.removePrefix(home) else path
+
 /** The folder a session was started in (older agents report only where it runs). */
 fun startDir(s: FleetSession): String = s.projectDir.ifEmpty { s.cwd }
 

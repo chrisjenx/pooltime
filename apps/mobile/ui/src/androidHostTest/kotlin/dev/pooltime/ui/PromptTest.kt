@@ -34,6 +34,7 @@ import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.board.BoardInfo
 import dev.pooltime.core.notify.AppForeground
 import dev.pooltime.core.prompt.Prompts
+import dev.pooltime.core.prompt.lineId
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.FleetSession
@@ -100,6 +101,10 @@ class PromptTest {
     private var serverCaps = listOf(ServerCapability.PROMPT_ANSWERS)
     private var online = true
 
+    /** Where session `cards` runs now, and where it was started. */
+    private var runsIn = folder
+    private var startedIn = folder
+
     /** There is another session that `shop` looks after, and it stands still too. */
     private var third = false
     private fun snapshot(): Snapshot {
@@ -108,7 +113,7 @@ class PromptTest {
             state = SessionState.Working, status = SessionStatus.Busy, createdAt = now - 3_600_000, order = 9,
             board = BoardInfo("shop", 1, "1", "$folder/board.json", live = true),
         )
-        val cards = shop.copy(sessionId = "cards", jobId = "cards", name = "Shop: cards", board = null, order = 5).let {
+        val cards = shop.copy(sessionId = "cards", jobId = "cards", name = "Shop: cards", board = null, order = 5, cwd = runsIn, projectDir = startedIn).let {
             if (hooks.isEmpty()) it else it.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = hooks)
         }
         val stock = shop.copy(sessionId = "stock", jobId = "stock", name = "Shop: stock", board = null, order = 1, state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = listOf("p9"))
@@ -130,7 +135,7 @@ class PromptTest {
             prompts["cards"] = standing
         }
     }
-    private var standing = prompt("p1", tests, fields = "," + field("description", "Run the card tests"), more = ""","asked_before":{"times":2,"allowed_at":${now - 4 * 60_000}}""")
+    private var standing = prompt("p1", tests, fields = "," + field("description", "Run the card tests"), more = ""","asked_before":{"times":1,"allowed_at":${now - 4 * 60_000}}""")
 
     private lateinit var koin: KoinApplication
 
@@ -320,6 +325,8 @@ class PromptTest {
         standing = prompt("p1", long, inCommand = ""","deletes":[23]""")
         show()
         offers("Read to the end to allow")
+        // Deny is on: what keeps Allow off is that not all was on screen.
+        denyReady()
         allowButton.assertIsNotEnabled()
         rule.onNodeWithText("1 line deletes: 23").assertIsDisplayed()
         allowButton.performTouchInput { down(center); up() }
@@ -422,6 +429,76 @@ class PromptTest {
         shot("assistant-not-whole")
         rule.onNodeWithText("Open the session").performClick()
         tagged(PROMPT_PANEL)
+    }
+
+    /** Nothing about it looks as if this were all. */
+    @Test
+    fun ofWhatCantBeAllowedItSaysWhatElseThereIs() {
+        standing = prompt(
+            "p1", (1..60).joinToString("\n") { if (it == 23) "rm -rf dist" else "echo step $it" }, more = ""","gap":"hidden","agent":"general-purpose"""", allowable = false,
+            inCommand = ""","deletes":[23]""", fields = "," + field("timeout", "600", "number") + "," + field("description", "Build it"), cwd = "$folder/.claude/worktrees/art",
+        )
+        show()
+        shown("echo step 8")
+        denyReady()
+        for (line in listOf("1 line deletes: 23", "Lines 1–8 of 60", "Also: timeout, description", "Asked by its subagent general-purpose", "In ~/git/shop/.claude/worktrees/art")) rule.onNodeWithText(line).assertIsDisplayed()
+        noAllow()
+        // All of it fits, on the narrow screen too.
+        assertEquals(0f, rule.onNodeWithTag(PROMPT_TEXT).fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].maxValue())
+        shot("not-whole-more")
+    }
+
+    @Test
+    fun aFieldThatIsntTheMainOneIsNamedAboveItsStart() {
+        standing = prompt("p1", "", more = ""","gap":"hidden"""", allowable = false).replace(field("command", ""), field("items", "[1,2]", "array") + "," + field("n", "1", "number"))
+        show()
+        shown("[1,2]")
+        rule.onNodeWithText("items · array").assertIsDisplayed()
+        rule.onNodeWithText("Also: n").assertIsDisplayed()
+        rule.onNodeWithText("Lines 1", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun backInTheMainCheckoutTheFolderIsSaid() {
+        runsIn = "$folder/.claude/worktrees/art"
+        show()
+        ready()
+        rule.onNodeWithText("In ~/git/shop").assertIsDisplayed()
+        assertEquals("Allow once, Bash. $tests. In ~/git/shop", heard())
+        // It is in that folder now, too: as ever.
+        runsIn = folder
+        server.push(snapshot())
+        gone("In ~/git/shop")
+        assertEquals("Allow once, Bash. $tests", heard())
+    }
+
+    /** For you names the folder under the call, which the session's own screen leaves out. */
+    @Test
+    fun readOnForYouButItsFolderTheSessionsScreenIsEnough() {
+        val n = 40
+        startedIn = "/home/user/git/cart"
+        runsIn = startedIn
+        standing = prompt("p1", (1..n).joinToString("\n") { "echo step $it" }, cwd = startedIn)
+        show("shop")
+        shown("echo step 1")
+        val prompts = koin.koin.get<Prompts>()
+        fun item() = prompts.of("cards").value.first!!
+        val text = rule.onNodeWithTag(PROMPT_TEXT)
+        // A little at a time, until the last line was on screen, and no further.
+        var steps = 0
+        text.performTouchInput { down(center) }
+        while (!item().saw(lineId(0, n)) && steps++ < 400) {
+            text.performTouchInput { moveBy(Offset(0f, -10f)) }
+            rule.waitForIdle()
+        }
+        text.performTouchInput { up() }
+        rule.waitForIdle()
+        assertTrue((1..n).all { item().saw(lineId(0, it)) })
+        assertFalse("the folder wasn't on screen", item().readAll)
+        rule.onNodeWithText("Shop: cards").performClick()
+        tagged(PROMPT_PANEL)
+        ready()
+        rule.onNodeWithText("In ~/git/cart").assertDoesNotExist()
     }
 
     @Test

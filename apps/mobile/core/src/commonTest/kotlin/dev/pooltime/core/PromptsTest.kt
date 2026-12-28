@@ -581,6 +581,20 @@ class PromptsTest {
         assertTrue(f.allow())
     }
 
+    /** On one screen all was read but a line that the other one doesn't have: there nothing is new, and it is all. */
+    @Test
+    fun whatWasReadOnAnotherScreenCountsWhereThatIsAll() = runTest {
+        val f = Fleet(this).open()
+        f.store.shown("s1", "p1", "d-p1", screen)
+        advanceTimeBy(1_000)
+        f.store.saw("s1", "p1", "d-p1", listOf(1, 2, 3), listOf(1, 2, 3, 9))
+        assertFalse(f.first.readAll || f.allow())
+        f.store.saw("s1", "p1", "d-p1", listOf(1), listOf(1, 2, 3, 4))
+        assertFalse(f.first.readAll || f.allow(), "nothing new, and not all")
+        f.store.saw("s1", "p1", "d-p1", listOf(1), listOf(1, 2, 3))
+        assertTrue(f.first.readAll && f.allow())
+    }
+
     @Test
     fun aScreenLeftWhileItIsSentKeepsNothingOfTheCall() = runTest {
         fun texts(f: Fleet) = f.ui.items.sumOf { it.prompt.input.size }
