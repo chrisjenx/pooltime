@@ -137,6 +137,22 @@ impl View {
         panic!("no {needle:?} on:\n{}", self.screen.screen().contents());
     }
 
+    /// Wait until the view writes `query`, which the screen doesn't show.
+    async fn asks(&mut self, query: &str) {
+        let mut got = Vec::new();
+        for _ in 0..750 {
+            let mut buf = [0u8; 8192];
+            if let Ok(n) = self.terminal.as_mut().unwrap().read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            if got.windows(query.len()).any(|w| w == query.as_bytes()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no {query:?} in {got:?}");
+    }
+
     pub(crate) fn keys(&mut self, bytes: &[u8]) {
         self.terminal.as_mut().unwrap().write_all(bytes).unwrap();
     }
@@ -198,4 +214,19 @@ async fn a_sigterm_sends_what_is_held() {
     unsafe { libc::kill(v.child.id() as libc::pid_t, libc::SIGTERM) };
     assert!(v.ends().await);
     assert_eq!(*answers.lock().unwrap(), [(1, "West".to_owned())]);
+}
+
+/// While it starts, the view asks its terminal about its keyboard and waits for the reply, in a
+/// read that takes a closed terminal for "try again" (#460).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_terminal_in_the_middle_of_a_read_ends_the_view() {
+    let (server, _) = fake_server().await;
+    let mut v = View::start(&server);
+    // This terminal never replies.
+    v.asks("\x1b[c").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(v.terminal.take());
+    let closed = std::time::Instant::now();
+    assert!(v.ends().await, "as when it is quit");
+    assert!(closed.elapsed() < Duration::from_secs(5), "{closed:?}");
 }
