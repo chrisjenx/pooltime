@@ -1632,6 +1632,9 @@ Agents and servers with the `session_model` capability serve:
 - `effort` on `POST /fleet/v1/dispatch` (`claude --bg --effort=`), placed only on agents that list
   `session_model`.
 
+A model of `"default"` is written out as the profile's `model` setting, else as `--model default`,
+which `claude respawn` resolves: without a `--model`, a session starts on the model of its last answer.
+
 It does not send `/model` through the reply path: with a warm prompt cache that opens Claude Code's
 "Switch model?" dialog, which nothing outside a terminal can answer, and it saves the profile's
 default. A restart costs the session's MCP connections and monitors, like a rewind's.
@@ -1651,6 +1654,10 @@ job's folder
 - Its subagents and background commands go on as they are. A subagent started later without a
   model of its own gets the session's own model, not the tuned one.
 - It holds after a respawn, a wake-up, `/clear` and a move, and never changes the profile's defaults.
+  A move to a machine whose agent lacks the `tune` capability ends it: `fleet_move` and the move's
+  check say so.
+- A session that has no `--model` stays on the tuned model if the plugin is off when it wakes up:
+  Claude Code takes the model of its last answer.
 - What you pick later wins, in the session (`/model`, `/effort`) and in the app; a choice made in the
   app that still waits for the turn's end can't be tuned over. The next `fleet_tune` says what you had
   picked.
@@ -1671,6 +1678,11 @@ It is refused, with the reason:
   one whose window has less than a fifth to spare for the conversation, and an effort the model
   doesn't have, where the pool lists its levels (`supported_efforts`);
 - for a session on `opusplan`, which changes models by itself.
+
+Loading a hooks module costs each Claude Code process of the profile some 15 MB to 40 MB of memory,
+and in fleet sessions Claude Code spends about 0.1 ms of CPU on each streamed piece of an answer to
+hand it through the hook, tuned or not
+([measured](spikes.md#changing-a-running-sessions-model-and-effort-claude-code-21358-2026-12-27)).
 
 `model_info.tuned` says what was set (`model`, `effort`), what the session ran on before (`from`), who
 set it (`by`: a session's name, or its machine), when (`at`), and since when it is off because it went

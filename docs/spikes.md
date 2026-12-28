@@ -459,10 +459,25 @@ transcripts. The hook is `plugins/pooltime/hooks/tune.js`; it reads a file in th
     Claude Code takes the model of the transcript's last answer: `$.session.model()` at
     `session.start` is then the tuned one, from the second wake after the tune, and calling `next(e)`
     again goes to the same dead model. Seen with an endpoint of our own and an API key; not in six
-    wakes through the pool. So the hook writes down what the session had before, ahead of the first
-    tuned request, and learns it anew only from a pick, a switch by Claude Code or a changed flag.
+    wakes through the pool. So the hook writes down what the session had before, and the models it was
+    set to, ahead of the first tuned request: a session that wakes up on one of those, with no flag
+    that names it, goes on with what it had before.
     Checked: tuned asleep, two wakes, then the model dead for two wakes: each time the session's own
     model answered, the tune ended after the second, and the next wake was on its own model again.
-    With `model` in the profile's settings, Claude Code puts `--model` into the flags by itself.
+    With `model` in the profile's settings, Claude Code puts `--model` into the flags by itself; a
+    session that had none still runs on its last answer's model at that wake, on the flag's at the next.
 15. `claude --bg --resume <id>` starts the job in a folder that is there already and leaves the files
     in it, so a move can bring the tune's files before the process starts.
+16. **`default` is no model for the hook**: `next({ ...e, model: "default" })` sends the word as it is.
+    As a flag it works: a start or `claude respawn` with `--model default` turns it into
+    `--launch-model-request default --model <id>`, Claude Code's default, passing over the profile's
+    `model` setting. Taking the flag out does not give the default: the session wakes up on its last
+    answer's model. After `/model default` in the session, `$.session.model()` is the resolved one, and
+    the flag is gone.
+17. **What the hook costs.** Loading any hooks module, an empty one too: 15 MB more memory in `claude -p`,
+    35 MB in a background session. A `turn.step` hook: about 0.1 ms of CPU for each streamed piece
+    (3000 pieces: 250 ms, against 70 ms without), also when it only passes the stream on, throws or
+    returns at once. It must be an async generator (a function that returns `next(e)` isn't loaded),
+    and `on` works only in `register` and during `session.start`. So the hook asks for `turn.step` at
+    `session.start`, and only in a process that is a job's own: other processes pay nothing per piece.
+    A job pays it always, else a running session couldn't be tuned.
