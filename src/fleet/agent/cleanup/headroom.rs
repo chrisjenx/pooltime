@@ -483,12 +483,12 @@ fn old_builds(
             continue;
         }
         // Again for each: the one before may have taken minutes.
-        if cx
-            .live
-            .snapshot()
-            .why_live(&wt.path, None, cx.now)
-            .is_some()
-        {
+        let snap = if dry_run {
+            cx.live.snapshot()
+        } else {
+            cx.live.last_look()
+        };
+        if snap.why_live(&wt.path, None, cx.now).is_some() {
             break;
         }
         let Some(open) = cx.live.open() else { break };
