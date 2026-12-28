@@ -18,6 +18,9 @@ slow-timeout = { period = "60s", terminate-after = 5, grace-period = "5s" }
 slow-timeout = { period = "30s", terminate-after = 4, grace-period = "5s" }
 # Report every failure, not just the first.
 fail-fast = false
+# More than the runners have cores (3 on macOS, 4 on Linux): many tests mostly wait. At 9, tests
+# with a time limit began to fail.
+test-threads = 6
 # Name the slow tests again at the end of the run.
 final-status-level = "slow"
 
@@ -25,5 +28,27 @@ final-status-level = "slow"
 filter = 'test(docs_commands_run_and_name_real_subcommands)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "5s" }
 
+# Measures its own computing time, so nothing runs beside it.
+[[profile.ci.overrides]]
+filter = 'test(/^fleet::claude::passage::tests::odd_texts_are_read_in_time$/)'
+threads-required = 'num-test-threads'
+
 [profile.ci.junit]
+path = "junit.xml"
+
+# Pull requests on macOS (`.github/workflows/ci.yml`): all but the tests of parts that are the same
+# on every system, which Linux runs. On main macOS runs everything. A new part runs on macOS until it
+# is listed here; `scripts/check-macos-skips.py` fails when a listed one has code for macOS.
+[profile.ci-macos]
+inherits = "ci"
+default-filter = '''
+not (
+  package(pooltime) and (
+    (kind(lib) and test(/^(fleet::view::(tests|assistant|app|model)|fleet::server::(assistant|push|routes|mcp|registry)|fleet::proto|providers|analytics|routing|models)::/))
+    or (kind(test) and test(/^(accounts_transfer|analytics|codex_discovery|codex_translate_req|codex_translate_stream|compression|count_tokens|docs|import_bro|mcp|mgmt_api|mobile_fixtures|models_route|proxy_anthropic|proxy_openai|routing|routing_preview)::/))
+  )
+)
+'''
+
+[profile.ci-macos.junit]
 path = "junit.xml"
