@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.77.0](https://github.com/chrisjenx/pooltime/compare/v1.76.0...v1.77.0) (2026-12-28)
+
+
+### Features
+
+* **app:** answer an assistant's questions one by one ([#464](https://github.com/chrisjenx/pooltime/issues/464)) ([afe2d22](https://github.com/chrisjenx/pooltime/commit/afe2d225621e6027872738e248aa09c0786fd498))
+* **fleet:** a question an assistant has on its list doesn't show a second time ([#473](https://github.com/chrisjenx/pooltime/issues/473)) ([21f47ea](https://github.com/chrisjenx/pooltime/commit/21f47ea8bbe9ef2c1de5f6fe85ea4c0836a2c66c))
+* **fleet:** a running session's model and effort can be changed ([#475](https://github.com/chrisjenx/pooltime/issues/475)) ([6987891](https://github.com/chrisjenx/pooltime/commit/6987891a193b482c3974183aa2b62230f2451c9b))
+* **fleet:** old builds and caches go until half of the disk is free ([#485](https://github.com/chrisjenx/pooltime/issues/485)) ([d4e730c](https://github.com/chrisjenx/pooltime/commit/d4e730cb47ddb5cb6df691d5d24bdb4edb82c92b))
+* **fleet:** the agent and server can pass on an Allow or Deny for a permission prompt (off by default, no view has the buttons yet) ([b68b1b3](https://github.com/chrisjenx/pooltime/commit/b68b1b348ce111ca8482430147069b61b50c48ed))
+* **fleet:** the old Assistant and its ctrl+n screen are gone ([#483](https://github.com/chrisjenx/pooltime/issues/483)) ([58d5952](https://github.com/chrisjenx/pooltime/commit/58d595224e0f55343b3c94e549f5872e78995c80))
+
+
+### Bug Fixes
+
+* **deps:** security updates for serde_json, url, age and Guava ([#498](https://github.com/chrisjenx/pooltime/issues/498)) ([8974ea5](https://github.com/chrisjenx/pooltime/commit/8974ea5ed8e684a936d87b0b6454c3d976aca606))
+* **fleet:** a process that is just ending no longer stops the cleanup of temporary folders ([#490](https://github.com/chrisjenx/pooltime/issues/490)) ([cc2ea8d](https://github.com/chrisjenx/pooltime/commit/cc2ea8de0464d752e6141930fb736269eae7b9b3))
+
+
+### Performance
+
+* **fleet:** the fleet's lists reach views compressed ([#484](https://github.com/chrisjenx/pooltime/issues/484)) ([3597e95](https://github.com/chrisjenx/pooltime/commit/3597e9594046c240f0707eb5a7fdef523dfbed8b))
+
 ## [1.76.0](https://github.com/chrisjenx/pooltime/compare/v1.75.0...v1.76.0) (2026-12-28)
 
 

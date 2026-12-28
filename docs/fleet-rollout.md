@@ -7,9 +7,8 @@ work, by hand and with the Ansible playbooks in [`deploy/ansible/`](../deploy/an
 `mini-1`, `fleet.example.lan`, `me` and `/Users/me` are placeholders.
 
 > **Fleet mode needs pooltime 1.5.0 or later** (the first release with it). Check with
-> `pooltime agent --help` after installing. Until that release is out, build from source
-> (`pooltime_install_method: cargo` in Ansible, or `cargo install`, see [Install](install.md));
-> source builds never update themselves.
+> `pooltime agent --help` after installing. A source build (`pooltime_install_method: cargo` in
+> Ansible, or `cargo install`, see [Install](install.md)) never updates itself.
 
 ## One command
 
