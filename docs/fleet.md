@@ -4780,6 +4780,8 @@ saves what is worth keeping and removes the rest; unsaved work it never throws a
   something in it changed. Only while it runs and neither works nor waits for you: a notice never wakes
   or restarts a session. The notice is marked as pooltime's, never as yours, and being told of a worktree
   doesn't make it the assistant's. What was told is kept in `fleet.db`.
+- Nobody hears of a machine's worktrees while cleanup is off there: which sessions have them isn't looked
+  up then. Nor does an assistant in a profile whose `crossSessionInbound` isn't `accept`.
 - A process that works in one (an editor, a dev server) doesn't count as somebody using it here; the
   notice asks the assistant to check for that before it removes one.
 

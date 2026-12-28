@@ -196,6 +196,10 @@ async fn nobody_is_told_without_exactly_one_assistant_that_is_free() {
         needs: Some("answer: Which one? (A / B)".into()),
         ..asks.clone()
     };
+    let asleep = SessionInfo {
+        status: None,
+        ..lead()
+    };
     // Any session may keep a board of its own questions.
     let own_board = with_board(session("lead", "a", "acme/app"), &[]);
     let elsewhere = with_board(session("x", "a", "acme/other"), &["worker-x"]);
@@ -206,6 +210,7 @@ async fn nobody_is_told_without_exactly_one_assistant_that_is_free() {
         ("at work", vec![busy, worker()]),
         ("waits for its user", vec![asks, worker()]),
         ("waits at a dialog", vec![at_dialog, worker()]),
+        ("asleep", vec![asleep, worker()]),
         ("its user stopped it", vec![stopped, worker()]),
         ("looks after nobody", vec![own_board, worker()]),
         ("its board is old", vec![stale, worker()]),
@@ -227,6 +232,38 @@ async fn nobody_is_told_without_exactly_one_assistant_that_is_free() {
     };
     report(&st, vec![lead(), worker()], vec![fine]);
     assert!(look(&st, NOW + 30 * HOUR, ok()).await.is_empty());
+}
+
+#[tokio::test]
+async fn one_left_as_it_is_for_months_is_not_told_again() {
+    let d = tempfile::tempdir().unwrap();
+    let st = state(d.path());
+    report(&st, vec![lead(), worker()], vec![wt("one", NOW - HOUR)]);
+    assert_eq!(look(&st, NOW, ok()).await.len(), 1);
+    // Each look opens the database anew, as a restart does.
+    for days in [60, 120, 180] {
+        assert!(look(&st, NOW + days * 24 * HOUR, ok()).await.is_empty());
+    }
+}
+
+/// `git worktree remove` without --force deletes each of these, and `git status` may show nothing.
+#[test]
+fn the_notice_names_what_git_would_delete_without_a_word() {
+    use crate::fleet::agent::worktrees;
+    let left = Left {
+        machine: "m1".into(),
+        wt: wt("one", NOW),
+    };
+    let text = about_worktrees("acme/app", &[left], NOW);
+    for (reason, said) in [
+        (worktrees::LOCAL_FILES, "ignored files such as a `.env`"),
+        (worktrees::OVERLOOKED, "`git ls-files -v` marks"),
+        (worktrees::HALFWAY, "a paused rebase, merge or bisect"),
+        ("detached", "commits on a detached HEAD"),
+    ] {
+        assert!(text.contains(said), "{reason}: {text}");
+    }
+    assert!(text.contains("ask your user"));
 }
 
 #[test]

@@ -22,9 +22,9 @@ use crate::fleet::proto::{
 const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A project's assistant hears of its worktrees at most this often.
 const DAY: Duration = Duration::from_secs(24 * 3600);
-/// How long what was told is kept.
+/// How long what was told is kept once its worktree is gone.
 const KEEP: Duration = Duration::from_secs(90 * 24 * 3600);
-/// How long the session's machine may take: it may have to wake it.
+/// How long the session's machine may take: other messages may go first.
 const WAIT: Duration = Duration::from_secs(90);
 /// Worktrees named in one notice.
 const MAX_NAMED: usize = 10;
@@ -187,7 +187,8 @@ fn idle(s: &FleetSession) -> bool {
         && i.needs_you.is_none()
         && !covers::asks(i)
         && !matches!(i.state, SessionState::Failed | SessionState::Stopped)
-        && !matches!(i.status, Some(SessionStatus::Busy | SessionStatus::Waiting))
+        // Without a status it sleeps: older agents would wake it for this.
+        && matches!(i.status, Some(SessionStatus::Idle | SessionStatus::Unknown))
         && !i
             .activity
             .as_ref()
@@ -238,10 +239,13 @@ fn about_worktrees(repo: &str, left: &[Left], now_ms: u64) -> String {
          diff HEAD`; `pooltime ssh <machine> --` reaches the others) and clean up what you can. Work \
          worth keeping: save it on a pushed branch or in a draft pull request, after reading it for \
          anything private. Remove a worktree (`git worktree remove`, without --force) only once all \
-         of it is on the remote and nothing runs in it. Git itself doesn't stop you from losing \
-         ignored files such as a `.env`, or commits on a detached HEAD: it deletes them without a \
-         word. Never throw away unsaved work or such a file by yourself: ask your user. You hear of \
-         each worktree once, unless it changes. No reply needed.",
+         of it is on the remote, nothing runs in it and no other session took it over. A clean `git \
+         status` is not enough, as git deletes these without a word: ignored files such as a `.env`; \
+         commits on a detached HEAD; edits it was told to overlook (`git ls-files -v` marks those \
+         files `S` or in lower case); and a paused rebase, merge or bisect with the changes it set \
+         aside. Never throw away unsaved work or such a file by yourself, nor a worktree where you \
+         can't explain what is said of it above: ask your user. You hear of each worktree once, \
+         unless it changes. No reply needed.",
     );
     text
 }
@@ -264,12 +268,20 @@ impl Teller {
             if self.told.get(&scope)?.is_some_and(|(_, at)| lately(at)) {
                 continue;
             }
-            let mut new = Vec::new();
+            let (mut new, mut still) = (Vec::new(), Vec::new());
             for l in left {
-                let known = self.told.get(&l.about())?;
-                if known.is_none_or(|(version, _)| version != l.version()) {
-                    new.push(l);
+                match self.told.get(&l.about())? {
+                    Some((version, at)) if version == l.version() => {
+                        if !lately(at) {
+                            still.push((l.about(), version));
+                        }
+                    }
+                    _ => new.push(l),
                 }
+            }
+            // Kept for as long as it is there.
+            if !still.is_empty() {
+                self.told.put(&still, now_ms)?;
             }
             if new.is_empty() {
                 continue;
