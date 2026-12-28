@@ -1076,7 +1076,7 @@ fn release_stash(
             return now.saturating_duration_since(since) < watch::FORGET_AFTER;
         };
         // Also when another session has it: the detector tells of it afresh if it comes back.
-        if !watch::needs_input(session) {
+        if !watch::waits(session) {
             return false;
         }
         if s.absent_since.take().is_some() {
@@ -1956,7 +1956,7 @@ impl<'a> Needs<'a> {
                 continue;
             }
             needs.owner.insert(&s.info.session_id);
-            if watch::needs_input(s) {
+            if watch::waits(s) {
                 needs.input.insert(&s.info.session_id);
             }
         }
@@ -4688,6 +4688,68 @@ mod tests {
         store.insert_item(&in_text).unwrap();
         held(&state, "s0", "fix-login").await;
         assert_eq!(fake.messages().len(), 1);
+    }
+
+    /// `s0` works, with this many questions open on its board.
+    fn board_of(state: &FleetState, waiting: u32) {
+        let board = crate::fleet::proto::SessionBoard {
+            live: true,
+            waiting,
+            ..Default::default()
+        };
+        let s = SessionInfo {
+            board: Some(board),
+            ..info("s0", SessionState::Working, "claude-work", "Work")
+        };
+        report(state, vec![s]);
+    }
+
+    #[tokio::test]
+    async fn a_boards_push_waits_for_the_owner_to_leave_and_goes_once_it_is_empty() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet_every(d.path(), &fake, false, Duration::ZERO).await;
+        typing(&state);
+        board_of(&state, 1);
+        a_tick().await;
+        assert!(bodies(&fake).is_empty(), "the owner is at a view");
+        told(&fake, 1).await;
+        board_of(&state, 2);
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs your input"]);
+        board_of(&state, 0);
+        told(&fake, 2).await;
+        assert_eq!(bodies(&fake), ["Needs your input", "clear"]);
+        board_of(&state, 1);
+        told(&fake, 3).await;
+        assert_eq!(bodies(&fake)[2], "Needs your input");
+        // Answered while the owner is at a view: nothing goes.
+        board_of(&state, 0);
+        told(&fake, 4).await;
+        typing(&state);
+        board_of(&state, 1);
+        a_tick().await;
+        board_of(&state, 0);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(bodies(&fake).len(), 4, "{:?}", bodies(&fake));
+    }
+
+    #[tokio::test]
+    async fn a_flag_raised_while_its_board_waits_is_told_of_by_that_push() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet_every(d.path(), &fake, false, Duration::ZERO).await;
+        board_of(&state, 1);
+        told(&fake, 1).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        a_tick().await;
+        // The other way round.
+        board_of(&state, 0);
+        a_tick().await;
+        board_of(&state, 1);
+        a_tick().await;
+        let all = bodies(&fake);
+        assert_eq!(all.iter().filter(|b| *b != "clear").count(), 1, "{all:?}");
     }
 
     #[tokio::test]

@@ -1449,10 +1449,17 @@ session is listed.
 `blocked` too when it only reads a question into its last message, and then it stays so until its
 next turn. With a live board such a guess doesn't count: the session is under Needs input for open
 questions on its board, for a dialog or a permission prompt of its own, and for a
-[flag](#sessions-that-need-you-while-they-work). Otherwise it goes by what it does (its `activity`)
-and pushes nothing; with a question on the board, the end of its turn still pushes. The server says so
-with `"guessed": true` on the session, whose `state` stays `blocked`. Without a live board, or once it
-is stale, the guess counts.
+[flag](#sessions-that-need-you-while-they-work). Otherwise it goes by what it does (its `activity`).
+The server says so with `"guessed": true` on the session, whose `state` stays `blocked`. Without a
+live board, or once it is stale, the guess counts.
+
+**The board pushes once.** When its open questions go from none to some, that is one needs-input
+push for the session, whatever it does: held while you are at a view, reminded of as set, and taken
+off the phone when no question is open any more. Questions that join a board that already waits
+don't push, nor does the end of a turn meanwhile, finished or not. A board that goes stale and comes
+back is no news and gets no reminders in between, and what is there when the server starts counts as
+known. A dialog or permission prompt of the session itself still pushes. With a flag of the
+session's agent, there is one push for both: whichever comes first tells.
 
 **Questions of other sessions.** A session that looks after others may put their questions on its own
 board. It names them there, so that they don't ask for you a second time:

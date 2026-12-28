@@ -44,8 +44,12 @@ fn stands(s: &SessionInfo) -> bool {
 /// what it asks its owner is there, so the reading doesn't count. Never with a dialog or a permission
 /// prompt, or what can't be told from one.
 pub fn guessed(s: &SessionInfo) -> bool {
-    s.board.as_ref().is_some_and(|b| b.live)
-        && !(s.dialogs || s.dialog.is_some() || s.dialog_hook.is_some())
+    s.board.as_ref().is_some_and(|b| b.live) && read_in_text(s)
+}
+
+/// Whether nothing but Claude Code's reading of its text says that the session waits.
+pub fn read_in_text(s: &SessionInfo) -> bool {
+    !(s.dialogs || s.dialog.is_some() || s.dialog_hook.is_some())
         && matches!(kind(s), Some(Wait::Text(_)))
 }
 
