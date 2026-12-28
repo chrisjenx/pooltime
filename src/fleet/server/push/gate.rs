@@ -3,11 +3,13 @@
 //! input (never dropped, only delayed), and each finish or move nobody saw at a view since.
 //! A flag's push goes through here even when they are away, so that one past a device's limit
 //! is sent later: a session that works on gets no reminder to make up for it. News a session's
-//! agent has for its owner waits here for either reason.
+//! agent has for its owner waits here for either reason, and always goes in the end: input at a
+//! view doesn't say that it was seen there.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use super::news_store::NewsStore;
 use super::watch::{Transition, FORGET_AFTER};
 use super::Notice;
 use crate::config::PushEvent;
@@ -59,22 +61,59 @@ pub struct News {
     pub profile_label: Option<String>,
     /// One line.
     pub message: String,
-    /// When it was told: a view's input after this means the owner saw it.
-    pub at: Instant,
-    /// The devices done with it: it reached them, or failed to.
+    /// Unix microseconds: when it was told, which orders it.
+    pub at: u64,
+    /// The devices done with it: it reached them, or they are gone.
     pub done: HashSet<String>,
+    /// It goes no earlier.
+    pub not_before: Option<Instant>,
+    /// While its session waits on the owner, whom a push told of that, it goes no earlier.
+    pub behind_wait: Option<Instant>,
+}
+
+/// The longest text of several news in one push, in characters.
+const NEWS_JOINED_MAX: usize = 600;
+
+/// How long news lets the push of a wait of its session stand on the phone before it takes its
+/// place. Less when the wait ends.
+const BEHIND_WAIT: Duration = Duration::from_secs(600);
+
+impl News {
+    /// What [`News::at`] is now.
+    pub fn now() -> u64 {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.map_or(0, |d| d.as_micros() as u64)
+    }
+
+    /// This and the `older` news nobody was told of yet as one, the newest first.
+    fn after(mut self, older: News) -> News {
+        let said = |all: &str, one: &str| all.split(" · ").any(|m| m == one);
+        if said(&older.message, &self.message) {
+            // Told again: once is enough.
+            self.message = older.message;
+        } else if !said(&self.message, &older.message) {
+            let joined = format!("{} · {}", self.message, older.message);
+            self.message = crate::fleet::proto::cut(joined, NEWS_JOINED_MAX);
+        }
+        self.at = older.at;
+        self.not_before = older.not_before;
+        self.behind_wait = older.behind_wait;
+        self
+    }
 }
 
 /// The pushes held back while the owner is active, at most one per session and kind (a newer one
 /// replaces it, as it would replace it on the phone): a session's held wait and its held move
 /// are kept apart, so a move never drops a needs-input that still waits. So is its news, which
-/// goes unless a wait does ([`Held::release_news`]).
+/// goes after a wait's ([`Held::release_news`]), and which a newer one joins.
 #[derive(Default)]
 pub struct Held {
     items: HashMap<String, Item>,
     moves: HashMap<String, Move>,
     /// At most one per session, which bounds it: it takes no room from the others.
     news: HashMap<String, News>,
+    /// Where the news is kept over a restart.
+    store: Option<NewsStore>,
 }
 
 /// Whether a push of `event` tells of a wait (kept until the session stops waiting), rather than
@@ -146,14 +185,48 @@ impl Held {
         None
     }
 
-    /// Hold `n` in place of its session's older news.
+    /// Keep the news in `store` from now on, and hold what it has.
+    pub fn keep_news_in(&mut self, store: NewsStore) -> anyhow::Result<()> {
+        for n in store.load()? {
+            self.news.insert(n.session_id.clone(), n);
+        }
+        self.store = Some(store);
+        Ok(())
+    }
+
+    /// Hold `n`, with its session's older news.
     pub fn hold_news(&mut self, n: News) {
+        let n = match self.news.remove(&n.session_id) {
+            Some(older) => n.after(older),
+            None => n,
+        };
+        self.stored(|s| s.put(&n));
         self.news.insert(n.session_id.clone(), n);
     }
 
-    /// Forget session `session`'s held news: something newer goes in its place.
-    pub fn drop_news(&mut self, session: &str) {
-        self.news.remove(session);
+    /// Take the held news of `session`, to send it now: it is kept until [`Held::news_sent`].
+    pub fn take_news(&mut self, session: &str) -> Option<News> {
+        self.news.remove(session)
+    }
+
+    /// The news of `session` that was taken needs no other try.
+    pub fn news_sent(&mut self, session: &str) {
+        if !self.news.contains_key(session) {
+            self.stored(|s| s.delete(session));
+        }
+    }
+
+    /// The owner is told of a wait of `session` at `now`: its older news doesn't cover that.
+    pub fn news_behind_wait(&mut self, session: &str, now: Instant) {
+        if let Some(n) = self.news.get_mut(session) {
+            n.behind_wait = Some(now + BEHIND_WAIT);
+        }
+    }
+
+    fn stored(&self, f: impl FnOnce(&NewsStore) -> anyhow::Result<()>) {
+        if let Some(Err(e)) = self.store.as_ref().map(f) {
+            tracing::warn!("news won't outlast a restart: {e:#}");
+        }
     }
 
     pub fn has_news(&self, session: &str) -> bool {
@@ -222,24 +295,34 @@ impl Held {
         out.into_iter().map(|m| m.notice).collect()
     }
 
-    /// The held news to send now (and forgotten here), in the order it was told: not that of a
-    /// session whose wait is held (after [`Held::release`]: that goes instead, unless nobody knows
-    /// whether it still waits), nor what a view
-    /// saw input after, nor that of a session which may tell none (any more, `may_tell`).
+    /// The held news to send now, in the order it was told; the caller holds again what still has
+    /// to go, and says so of the rest ([`Held::news_sent`]). That of a session whose wait is held
+    /// stays (after [`Held::release`]: that goes first, unless nobody knows whether it still waits),
+    /// and for [`BEHIND_WAIT`] after that went, while the session `still_waits`. That of a session
+    /// which may tell none (any more, `may_tell`) is forgotten.
     pub fn release_news(
         &mut self,
+        now: Instant,
         may_tell: impl Fn(&str) -> bool,
-        seen_after: impl Fn(Instant) -> bool,
+        still_waits: impl Fn(&str) -> bool,
     ) -> Vec<News> {
-        let items = &self.items;
-        let goes = |i: &Item| waits(i.transition.event) && i.unknown_since.is_none();
-        let wait_held = |id: &str| items.get(id).is_some_and(goes);
-        let mut out: Vec<News> = self
-            .news
-            .drain()
-            .map(|(_, n)| n)
-            .filter(|n| may_tell(&n.session_id) && !seen_after(n.at) && !wait_held(&n.session_id))
-            .collect();
+        let mut out = Vec::new();
+        for (id, mut n) in std::mem::take(&mut self.news) {
+            if !may_tell(&id) {
+                self.stored(|s| s.delete(&id));
+                continue;
+            }
+            let goes = |i: &Item| waits(i.transition.event) && i.unknown_since.is_none();
+            if self.items.get(&id).is_some_and(goes) {
+                n.behind_wait = Some(now + BEHIND_WAIT);
+            }
+            let early = |t: Option<Instant>| t.is_some_and(|t| now < t);
+            if early(n.not_before) || (early(n.behind_wait) && still_waits(&id)) {
+                self.news.insert(id, n);
+            } else {
+                out.push(n);
+            }
+        }
         out.sort_by_key(|n| n.at);
         out
     }
@@ -524,14 +607,69 @@ mod tests {
                 name: "fix-login".into(),
                 profile_label: None,
                 message: "The build is on the test phone".into(),
-                at: t0,
+                at: 1,
                 done: HashSet::new(),
+                not_before: None,
+                behind_wait: None,
             });
             h.release(t0, |_| still, |_| false, |_| false);
-            let news = h.release_news(|_| true, |_| false);
+            let news = h.release_news(t0, |_| true, |_| true);
             assert_eq!(news.len(), goes, "{still:?}");
             assert_eq!(h.len(), 1, "the wait is kept");
         }
+    }
+
+    #[test]
+    fn news_stands_behind_a_wait_for_a_while_only() {
+        let t0 = Instant::now();
+        let n = |message: &str| News {
+            session_id: "s1".into(),
+            name: "fix-login".into(),
+            profile_label: None,
+            message: message.into(),
+            at: 1,
+            done: HashSet::new(),
+            not_before: None,
+            behind_wait: None,
+        };
+        let mut h = Held::default();
+        h.hold_news(n("one"));
+        h.news_behind_wait("s1", t0);
+        // A newer one doesn't bring it forward.
+        h.hold_news(n("two"));
+        assert!(h.release_news(t0, |_| true, |_| true).is_empty());
+        let due = h.release_news(t0 + BEHIND_WAIT, |_| true, |_| true);
+        assert_eq!(due[0].message, "two · one");
+        assert!(h.is_empty());
+        // Answered: at once.
+        h.hold_news(n("one"));
+        h.news_behind_wait("s1", t0);
+        assert_eq!(h.release_news(t0, |_| true, |_| false).len(), 1);
+    }
+
+    #[test]
+    fn news_joins_the_older_of_its_session_and_says_nothing_twice() {
+        let said = |all: &[&str]| {
+            let mut h = Held::default();
+            for m in all {
+                h.hold_news(News {
+                    session_id: "s1".into(),
+                    name: "fix-login".into(),
+                    profile_label: None,
+                    message: (*m).into(),
+                    at: 1,
+                    done: HashSet::new(),
+                    not_before: None,
+                    behind_wait: None,
+                });
+            }
+            h.take_news("s1").unwrap().message
+        };
+        assert_eq!(said(&["one", "two", "three"]), "three · two · one");
+        assert_eq!(said(&["one", "two", "one"]), "two · one");
+        let both = said(&["old ".repeat(100).trim(), "new ".repeat(100).trim()]);
+        assert!((590..=NEWS_JOINED_MAX).contains(&both.chars().count()));
+        assert!(both.starts_with(&"new ".repeat(100)), "the newest is whole");
     }
 
     #[test]

@@ -88,8 +88,8 @@ Kept by the server per session id in `fleet.db`, like the automated tag, and lis
 - `PushNotification` calls go out as one push with the call's message, and raise no flag. A plugin
   `PostToolUse` hook catches them, only in sessions the fleet lists (not `claude -p` or a terminal's).
 - News takes the place of the session's notification, and a finish within 10 minutes is left out
-  where the phone still shows it. News held while the owner is at a view is dropped once they use a
-  view after it came.
+  where the phone still shows it. News held while the owner is at a view goes when they leave
+  (it was dropped once they used a view after it came, until #411).
 - Lock screen text: `what` and the message show only with `include_names`; otherwise the generic
   "A session needs you" and "A session has news for you".
 

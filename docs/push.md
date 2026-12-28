@@ -179,13 +179,19 @@ needs you"). The session's agent raises it, or a script of its that waits for yo
 **News** is what an agent tells you with Claude Code's `PushNotification` tool: "The build is on the test
 phone" (without `include_names`: "A session has news for you"). It raises no flag and gets no reminders. The
 pooltime plugin hands it over with a hook, and the agent is told that pooltime delivers it, as Claude
-Code's own answer says "Mobile push not sent" unless Remote Control is on. Only sessions the fleet lists can
+Code's own answer says "Mobile push not sent" unless Remote Control is on, or "Not sent" when it takes you for
+active in the session's terminal, which an open `pooltime view` is to it. Only sessions the fleet lists can
 send it.
 
 - It takes the place of the session's notification on the phone. At most 200 characters are kept.
-- While you are at a view it waits, and it is dropped once you use a view after it came: read it in the
-  session then. A question asked meanwhile drops it too. `min_interval` and the limits only delay it. If the
-  send fails for any other reason it is not tried again.
+- It is never dropped, only delayed. While you are at a view it waits, and goes once you have been away
+  `idle_after`, whatever you did at the view: that you typed there doesn't say you saw it. `min_interval` and
+  the limits delay it too. A send that fails is tried again for a day, at longer and longer intervals.
+- Several of one session that wait go as one, the newest first.
+- When the session asks a question or raises a flag meanwhile, that goes first, and the news once it is over, or
+  10 minutes later in its place.
+- It outlasts a restart of the fleet server, and goes (and stays on the phone) also when its session has been
+  removed. Tagging the session automated drops it.
 - A finish within 10 minutes after it is left out on a phone that still shows the news: it would replace what you
   should read. A phone where the news was replaced or removed, or never came, gets the finish.
 
@@ -208,7 +214,7 @@ out on it too.
   server catches up: one push for each session that still needs input or has a flag up (never dropped, only
   delayed; one past a device's limit goes on a later tick; one whose machine is offline waits
   for it to come back, for up to an hour), and each finish or "Moved to" you did
-  not see at a view (no input there since), and news in the same way. A session you answered meanwhile gets nothing. Only
+  not see at a view (no input there since), and all [news](#flags-and-news). A session you answered meanwhile gets nothing. Only
   the first push of a catch-up sounds. A wait's reminders count from the catch-up.
 - **An update that failed** on a machine of the fleet ([one machine at a
   time](fleet.md#one-machine-first)) waits in the same way, then goes once for each machine and
@@ -225,7 +231,7 @@ Every push for a session replaces the one before it (needs input, flag, news, re
 entry), and the shade groups them in one stack (one per profile when the title names sessions).
 When a session no longer needs input (answered anywhere, or [on another session's
 board](fleet.md#a-sessions-board)) and has no flag up, or is gone, the server sends the phone a
-silent message that removes its notification; when you come to a view it removes the "finished" ones, which
+silent message that removes its notification (never news); when you come to a view it removes the "finished" ones, which
 the view shows. A removal held back by an FCM backoff or a failure is tried again on a later tick. A server
 restart forgets what the phones show: what was up before it goes when you open the app or tap it. The Android app from this change draws these notifications itself
 (it registers `draws` and `clears`): grouped with a summary, the profile under the title. On
@@ -244,7 +250,7 @@ profile ([fleet.md](fleet.md#profiles)), each notification shows the session's p
 iOS subtitle, the Android app's sub-text; older Android apps show "Work · fix-login needs your
 input") and the profile is the group; generic wording never names it, and the group is then
 `pooltime`. **With `include_names` your lock screen can show words an agent wrote**: what a flag asks for (up to
-120 characters) and the message of a `PushNotification` (up to 200). For a script's flag they
+120 characters) and the message of a `PushNotification` (up to 200, or 600 for several that waited). For a script's flag they
 are the shell check's. Without it, never. Question, transcript and file text is never in a push.
 
 What else talks to Firebase: only messaging. The Android app turns off Firebase Analytics, FCM
