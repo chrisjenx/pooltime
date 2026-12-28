@@ -3638,8 +3638,8 @@ impl App {
     /// The server stored the `level` or `care` sent for `scope` (`answer`: the setting as
     /// stored and the level in effect): say what it did and what it covers of what is listed,
     /// in the footer until the next key while in the mode, else in the status line. A level
-    /// raised to one that judges looks again at what was listed below it (the server does);
-    /// anything else applies to what comes next.
+    /// raised to one that judges looks again at what was listed below it, and `off` takes what
+    /// is listed off the list (the server does both); anything else applies to what comes next.
     pub fn assistant_setting_said(
         &mut self,
         scope: &Scope,
@@ -3731,7 +3731,16 @@ impl App {
                 .count(),
             _ => 0,
         };
+        let removed = match level {
+            Some(Level::Off) => {
+                let theirs = listed.iter().filter(|i| own_level(&i.session_id));
+                listed.len() - theirs.count()
+            }
+            _ => 0,
+        };
         let rest = match (again, listed.len()) {
+            _ if removed == 1 => "The one already listed will be removed.".to_owned(),
+            _ if removed > 1 => format!("The {removed} already listed will be removed."),
             (1, _) => {
                 "I'll look again at the one already listed, unless it is busy or yours.".to_owned()
             }

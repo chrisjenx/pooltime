@@ -6322,25 +6322,48 @@ mod assistant {
         // A newer status line takes its place.
         a.set_status("could not open the session", true, Instant::now());
         assert!(a.assistant_said().is_none());
-        // Lowered: what comes next only.
-        let mut a = listed();
-        ch(&mut a, 'l');
-        press(&mut a, KeyCode::Left);
-        press(&mut a, KeyCode::Enter);
-        a.assistant_setting_said(
-            &homelab(),
-            Some(Level::Off),
-            None,
-            &answer("off"),
-            Instant::now(),
-        );
-        assert_eq!(
-            a.assistant_said(),
-            Some(
-                "homelab is now at off (was watch). It applies to what comes next; the 2 already \
-                 listed stay as they are."
-            )
-        );
+        // Off: what is listed goes, but for a session with a level of its own.
+        let own = |a: &mut App, sid: &str| {
+            let level = crate::fleet::view::assistant::SessionLevels {
+                level: Level::Watch,
+                stored: Some(Level::Watch),
+                max_level: None,
+                care: None,
+            };
+            let ov = a.assistant.overview.as_mut().unwrap();
+            ov.sessions.insert(sid.into(), level);
+        };
+        for (with_own, rest) in [
+            (0, "The 2 already listed will be removed."),
+            (1, "The one already listed will be removed."),
+            (
+                2,
+                "It applies to what comes next; the 2 already listed stay as they are.",
+            ),
+        ] {
+            let mut a = listed();
+            let ov = a.assistant.overview.as_ref().unwrap();
+            let items = ov.needs_you.iter().chain(&ov.to_check);
+            let sids: Vec<String> = items
+                .filter(|i| i.project == "homelab")
+                .map(|i| i.session_id.clone())
+                .collect();
+            for sid in &sids[..with_own] {
+                own(&mut a, sid);
+            }
+            ch(&mut a, 'l');
+            press(&mut a, KeyCode::Left);
+            press(&mut a, KeyCode::Enter);
+            a.assistant_setting_said(
+                &homelab(),
+                Some(Level::Off),
+                None,
+                &answer("off"),
+                Instant::now(),
+            );
+            let want = format!("homelab is now at off (was watch). {rest}");
+            assert_eq!(a.assistant_said(), Some(want.as_str()));
+        }
         // Outside the mode it is the status line.
         let mut a = listed();
         ch(&mut a, 'l');

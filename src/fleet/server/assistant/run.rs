@@ -3239,7 +3239,8 @@ impl Recorder<'_> {
             return Decided::Done(End::Settled);
         };
         if level == Level::Off {
-            return Decided::Done(End::Settled);
+            // Not settled: a profile's cap may say so for one report ([`Lookup::switched_off`]).
+            return Decided::Done(End::Retry(RETRY));
         }
         if !level.judges() {
             self.listed(level, care).await;
@@ -7683,6 +7684,50 @@ mod tests {
             assert_eq!(open(&state), held, "pooled: {pooled}");
         }
         assert_eq!(f.judges().len(), 1, "not judged again");
+    }
+
+    #[tokio::test]
+    async fn a_question_judged_during_such_a_report_is_listed_after_it() {
+        for at in [Level::Watch, Level::Shadow, Level::Safe] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", at, Care::Normal);
+            let reports = |state: &FleetState, pooled: bool| {
+                let asks = blocked("s1", "default", "o/shop", "Which region?");
+                report(
+                    state,
+                    "m1",
+                    ALL,
+                    vec![profile("default", pooled)],
+                    vec![asks],
+                );
+            };
+            reports(&state, true);
+            let st = state.clone();
+            let first = fake(&state, "m1", move |c| {
+                let last = match at.judges() {
+                    true => matches!(c, Command::Judge { .. }),
+                    false => matches!(c, Command::Peek { .. }),
+                };
+                if last {
+                    reports(&st, false);
+                }
+                answers(REGION, judged(hold_it()))(c)
+            });
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            assert_eq!(open_for(&state, "s1"), 0, "{at:?}");
+            // It is looked at again a while later.
+            let done = sup.done.get_mut("s1").unwrap();
+            assert!(done.retry_at.is_some(), "{at:?}");
+            done.retry_at = Some(Instant::now());
+            drop(first);
+            let _f = fake(&state, "m1", answers(REGION, judged(hold_it())));
+            let asks = blocked("s1", "default", "o/shop", "Which region?");
+            report_default(&state, vec![asks]);
+            run(&mut sup, &state).await;
+            assert_eq!(open_for(&state, "s1"), 1, "{at:?}");
+        }
     }
 
     #[tokio::test]
