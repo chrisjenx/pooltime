@@ -32,6 +32,17 @@ class Board(unittest.TestCase):
         self.s.answered("Q1", "B")
         self.assertEqual(self.file()["questions"], [])
 
+    def test_a_list_nobody_looks_after_goes_stale(self):
+        self.s.ask("Which one?", ["A", "B"])
+        path, me, t = self.job + "/tmp/board.json", {"id": "me", "job": "abcd1234"}, time.time()
+        for state, beat, fresh in ((dict(state="working", at=t), t - 900, True), (dict(state="blocked", at=t), t - 10, True), (dict(state="working", at=t), t - 2000, False),
+                                   (dict(state="blocked", at=t), t - 400, False), (dict(state="failed", at=t), t, False), (dict(state="working", at=t - 400), t, False)):
+            self.s.write("collect.json", {"me": {**me, **state}})
+            self.s.write("waiting.json", {"beat": beat})
+            os.utime(path, (1, 1))
+            board.publish(self.s)
+            self.assertEqual(os.path.getmtime(path) > 1, fresh, (state, beat - t))
+
     def test_it_covers_exactly_the_waits_on_the_list(self):
         self.s.ask("Colour?", ["Red"], who="Shop: cards", key="one:toolu_1:0")
         self.s.ask("Size?", ["S"], who="Shop: cards", key="one:toolu_1:1")

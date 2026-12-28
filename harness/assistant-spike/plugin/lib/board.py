@@ -72,10 +72,18 @@ def place(store):
     return os.path.join(folder, "tmp", "board.json") if os.path.isdir(folder) else None
 
 
+def kept(store):
+    """Whether the assistant itself is there to look after the list. A script that goes on without it must not keep the list alive."""
+    me, beat = store.read("collect.json", {}).get("me") or {}, store.read("waiting.json", {}).get("beat")
+    if me.get("state") in ("failed", "stopped") or me.get("at") and time.time() - me["at"] > 300:
+        return False
+    return beat is None or time.time() - beat < (1800 if me.get("state") == "working" else 300)
+
+
 def publish(store):
     """Writes the file when it says something new, and else only its time: while that is fresh, the list is looked after."""
     path = place(store)
-    if not path:
+    if not path or not kept(store):
         return None
     made = board(store)
     try:
