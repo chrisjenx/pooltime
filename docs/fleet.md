@@ -283,7 +283,7 @@ other hard links is refused. The folder it is in is resolved once, when the file
 the agent goes by that folder from then on, so a link on the way that is repointed later changes
 nothing.
 
-`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
+`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts, except `--own-worktrees` and `--prompt-answers` (see [Entering a worktree without asking](#entering-a-worktree-without-asking) and [Allow and Deny from a view](#allow-and-deny-from-a-view)).
 
 `pooltime secrets setup` is optional on a fleet Mac: once the fleet server has the Bitwarden
 login for [deploy keys](secrets.md) (`pooltime server secrets-login set`, or
@@ -306,6 +306,8 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
 | `--project-color PROJECT=COLOR` | the colour new sessions in a repo (its folder, or its remote like `github.com/acme/app`) or in any other folder get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by project](#default-colours-by-project) |
+| `--own-worktrees off\|all\|OWNER/REPO[,...]` | answer yes when a session enters a worktree of its own project: `off`, `all` (every project on the machine) or a list of GitHub projects (replaces the list). Counts from the next prompt on, with no restart. See [Entering a worktree without asking](#entering-a-worktree-without-asking) |
+| `--prompt-answers on\|off` | let a view allow or deny a permission prompt. Off counts from the next prompt on; on counts at once if the agent was started with it on, otherwise after a restart. See [Allow and Deny from a view](#allow-and-deny-from-a-view) |
 
 A session refuses to start in a folder whose Claude Code trust prompt nobody accepted.
 `pooltime agent trust NAME ...` (or `--all` for every `--repo`) accepts it for each repo in every
@@ -502,7 +504,9 @@ mode = "on"                       # on | report (plan and log only, delete nothi
 off = []                          # cleaners turned off here: worktrees, build-output, caches,
                                   # session-folders, temp-folders, processes
 report_only = []                  # cleaners that only plan and log here
-worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
+every_repo = true                 # worktrees of every project here, not only the --repo ones
+unclaimed_hours = 3               # how long a worktree that no session has sits untouched before removal
+worktree_idle_hours = 24          # ... a merged one that a session still has
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
 local_days = 30                   # ... one with commits only on its local branch (backup ref first)
 subagent_days = 2                 # ... a subagent's never-pushed worktree (backup ref first)
@@ -540,7 +544,9 @@ answers = true                    # false: an answer from a view goes as one tex
 [prompts]                         # see "Entering a worktree without asking"
 own_worktrees = false             # true: entering a worktree of the same project needs no yes, in
                                   # any project; ["owner/repo"]: in these GitHub projects
+                                  # (`pooltime agent set --own-worktrees off|all|OWNER/REPO,...`)
 answers = false                   # true: a view can allow or deny a prompt, see "Allow and Deny from a view"
+                                  # (`pooltime agent set --prompt-answers on|off`)
 
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
@@ -796,6 +802,9 @@ A project is the one that `origin` of its main checkout names. A session can cha
 list is a convenience and no guard against a session that does. A repository whose name starts with a dot, such as
 `.github`, can't be listed. It is off until you set it, and a change counts from the
 next prompt on, without a restart. `pooltime agent doctor` says what it covers, and names what is no project.
+`pooltime agent set --own-worktrees off|all|OWNER/REPO[,OWNER/REPO...]` sets it (a list replaces the one there; it
+refuses what is no project). With no other setting beside it, the rest of the file stays as it is, its comments too,
+but for two things: a comment inside a multi-line list, and CRLF line ends, which become LF.
 
 **What you give up.** Entering a worktree gives the session write access there and loads that folder's `CLAUDE.md`,
 settings and hooks. A stranger's pull request that somebody checked out is a worktree of your project, too: with this
@@ -836,7 +845,10 @@ machine, and the agent restarted, the owner's views can answer without opening t
 answers = true
 ```
 
-It is off until you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
+`pooltime agent set --prompt-answers on|off` sets it (the same way as `--own-worktrees` above), and
+`pooltime agent doctor` says where it stands. It is off until you turn it on, and the agent has to run with it on:
+turned on in the file, it counts once the agent restarts, but at once if the agent was started with it on (and
+turned off since). Turned off again, it counts at once, without a restart: the hook looks here first, and
 once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far
 this is the agent's and the server's part: `pooltime view` and the phone app don't have the two buttons yet, and only name
 the session as one that needs input, as always.
@@ -4677,8 +4689,28 @@ nothing else from a process's environment. macOS hides the environment of its ow
 
 ### Safe worktree auto-clean
 
-The agent removes linked git worktrees of its `--repo` repos (never `--repo-root` repos, never a
-repo's main checkout) by removal tiers. Each worktree falls under the first tier that fits:
+The agent removes linked git worktrees, never a repo's main checkout, of every project on the machine:
+
+- its `--repo` repos: all their worktrees, wherever they are;
+- any other checkout up to four folders below a `--repo-root` or the clone folder (`~/git`), or that
+  a session of the machine works in: only those in a `.claude/worktrees/`, where Claude Code makes
+  them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
+  worktrees alone.
+
+How long one must sit untouched first depends on whether a session still has it.
+
+**No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
+not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
+terminal) and it, or a subagent of it, works in it or named it in a tool call; being in the output of a
+command, as in `git worktree list`, doesn't count, and a subagent's use counts for 2 days after it last
+worked. So does a background session of a Claude Code profile
+the agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7
+days. When any of that, or what programs have open, can't be read, no worktree goes early. A terminal
+session that was closed is not listed any more, and its worktree goes. A subagent's never-pushed
+worktree keeps its limit below, as its session may still take the work over; commits on a detached
+HEAD that nothing else has never go.
+
+**A session has it, or it was made by hand:** by removal tiers. The worktree falls under the first that fits:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
@@ -4691,11 +4723,13 @@ repo's main checkout) by removal tiers. Each worktree falls under the first tier
 
 For every tier but merged and upstream gone the agent first writes a backup ref (a branch "on a
 remote" may only be on a stale remote-tracking ref, which the next `git fetch --prune` drops),
-`refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken; never moved),
+`refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken, with `-` for `/` if need be; never moved),
 in the repo, and reads it back; if it can't, the worktree stays. These refs are outside
 `refs/heads/`, so branch listings and `[gone]`-branch cleaners don't see or drop them:
 `git log refs/pooltime/kept/<branch>` shows the commits, `git branch <name> refs/pooltime/kept/<branch>`
-brings one back, `git update-ref -d` drops one.
+brings one back, `git update-ref -d` drops one. Commits
+that only the worktree's own history has (made on a detached HEAD, say) get one too, whatever the tier:
+`refs/pooltime/kept/<branch>-stray`.
 
 Whatever the tier, a worktree is removed only when all of these hold:
 
@@ -4709,6 +4743,9 @@ Whatever the tier, a worktree is removed only when all of these hold:
   folders too big to search, over a million entries, keep the worktree); other ignored files,
   such as build output, go with it. `git status` failing counts as changes, and so does git
   failing to say whether the branch was ever pushed;
+- it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
+  then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
+- it holds no checked-out submodule (git doesn't remove such a worktree);
 - it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
@@ -4717,24 +4754,27 @@ Whatever the tier, a worktree is removed only when all of these hold:
   listed session (of any served profile) works in it, and no transcript under a served profile's
   `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
   session that started in the main checkout and moved into the worktree; a transcript that only
-  mentions the path in text doesn't count; a transcript that can't be read, or whose end is one
+  mentions the path in text doesn't count; subagents' transcripts do; a transcript that can't be read, or whose end is one
   line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
-  hashed folder name by its first 200 characters);
-- it has been untouched for its tier's limit.
+  hashed folder name by its first 200 characters), and no process of this user has a file in it open
+  (an editor that has read a file and closed it again can't be seen: a clean worktree shown in one can go);
+- it has been untouched for its limit (above).
 
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before
 removal. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
 it), then `git branch -d` for its branch unless that is the default branch (git refuses it for
-unmerged work, so that branch stays too).
+unmerged work, so that branch stays too, and so does one whose log names commits nothing else has,
+amended or dropped by a reset, as the log goes with the branch).
 
 **When a session is done with it.** The agent also removes a session's worktree at once, without
 the idle wait, when its work is merged (the first two tiers): when the session's pull request has
 merged and the session has been finished (done, failed or stopped) and quiet for
 `merged_settle_minutes` (30); when the session is stopped; and when it is removed. The session's
 own row counts as using the worktree only while it is working, waiting for input or pinned, or its
-transcript was written within the settle time; every other rule above still applies. A pinned
+transcript was written within the settle time; every other rule above still applies, and one that another session has too waits for its
+limit. A pinned
 session keeps its worktree. The session stays listed, and its row says
-`worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their tier's limit.
+`worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their limit.
 
 **No-project folders** (`@home`): only direct children of `sessions_root` that carry a
 `.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a
@@ -7081,7 +7121,8 @@ An agent sends the server, and the server passes to every view:
 - for each session: name, folder, project, state, the row summary and the question it asks, what it
   [needs you for](#sessions-that-need-you-while-they-work), the title and number of open questions of
   its [board](#a-sessions-board) and that file's path, PR numbers, links and check status, colour, branch and times;
-- the message of a session's `PushNotification` call, for your phone.
+- the message of a session's `PushNotification` call, for your phone; the server keeps it in `fleet.db` until
+  it has gone there.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names
   of the files left out of the pack (never their contents).
 
