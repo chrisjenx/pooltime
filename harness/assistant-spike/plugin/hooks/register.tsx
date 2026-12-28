@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 
 import type { Line, Press, Shown } from '../types'
 
@@ -81,8 +81,13 @@ export const register: Register = on => {
 
     const presses = now.lines.flatMap(l => (l.press && !l.press.link ? [l.press] : []))
     const first = presses.find(x => x.answer ?? x.submit) ?? presses[0] // the ring starts on the first answer
-    const press = async (what: Press) => {
-      if (what.open) {
+    const press = async (what: Press, surface?: RenderSurface) => {
+      if (what.copy) {
+        const { isCopied } = await $.ui.copy({ text: what.copy, surface })
+        $.ui.toast(isCopied ? "Copied. Nothing new to paste? Select the command's lines." : "Can't copy from here: select the command's lines.")
+        if (isCopied && what.of) await $.process.run([`${$.plugin.root}/bin/asks`, 'copied', what.of])
+        await load($)
+      } else if (what.open) {
         const id = what.open
         await update($, shown, was => ({
           ...was,
@@ -122,13 +127,13 @@ export const register: Register = on => {
             return (
               <Box key={`row-${what.key}`} flexDirection="row">
                 <Text>{'    '}</Text>
-                <Button key={what.answer ?? what.fill} plain hotkey={what.key} autoFocus={what === first ? true : undefined} onPress={() => press(what)}>
+                <Button key={what.copy ?? what.answer ?? what.fill} plain hotkey={what.key} autoFocus={what === first ? true : undefined} onPress={at => press(what, at.surface)}>
                   {pieces}
                 </Button>
               </Box>
             )
           return (
-            <Button key={what.open ?? what.answer ?? what.fill ?? what.submit} plain autoFocus={what === first ? true : undefined} onPress={() => press(what)}>
+            <Button key={what.open ?? what.copy ?? what.answer ?? what.fill ?? what.submit} plain autoFocus={what === first ? true : undefined} onPress={at => press(what, at.surface)}>
               {pieces}
             </Button>
           )

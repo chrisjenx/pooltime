@@ -12,12 +12,16 @@ def option(q, n, label):
     return {"label": label, "send": f"{q['id']}: {n}", "pick": q.get("pick") == n, "description": told or ""}
 
 
+def to_run(q):
+    return f"In Terminal, on {q['command']['on']}:\n\n```\n{q['command']['text']}\n```\n\n" if q.get("command") else ""
+
+
 def question(q, answer):
     page = q.get("page") or {}
     pictures = [{k: v for k, v in p.items() if k in ("path", "caption", "said") and v} for p in page.get("shown") or []]
     sid = (q.get("key") or "").split(":")[0]
     wrote = (q.get("about_it") or {}).get("wrote") or ""
-    return {"id": q["id"], "text": q["text"], "detail": q.get("detail") or wrote, "why": q.get("why") or "", "at": q["at"],
+    return {"id": q["id"], "text": q["text"], "detail": to_run(q) + (q.get("detail") or wrote), "why": q.get("why") or "", "at": q["at"],
             "from": {"name": q["who"], "session": sid} if q["who"] != "assistant" else None,
             "prepared": q["who"] == "assistant" or bool(q.get("pick")), "state": "kept" if answer else "open", "answer": answer,
             "options": [option(q, n, o) for n, o in enumerate(q["options"], 1)], "own_words": f"{q['id']}: ",

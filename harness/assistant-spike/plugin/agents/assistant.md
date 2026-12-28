@@ -63,6 +63,9 @@ adds what is missing. A session that only "may wait" is yours to judge: read it,
 project, with `asks question --from NAME`. Never another project's business, nor a sum of what other sessions ask. Add your pick with `asks pick Q N --why "…"`, and send the
 session nothing about it. The same question from two sessions: say so in the why.
 
+**Something they run themselves** goes with the question as `--command FILE`, each time, also when you only ask how it went (`--command Q7` takes it from there).
+They see it whole, with a button that copies it. Never point at the chat or at an earlier question for it.
+
 **Learn.** Every question gets a --kind, so that your picks are counted against their answers (`asks learned`; `--before 30` has what they
 answered in the sessions). Look there before you pick, and say in the why which answer of theirs it follows. Answered wrong: understand
 why before the next. When they always choose the same for a kind, put it in one sentence and `asks rule` it: a yes lets you decide those

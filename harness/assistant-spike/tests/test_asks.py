@@ -56,6 +56,29 @@ class Asks(unittest.TestCase):
         self.assertEqual(settle().returncode, 0)
         self.assertFalse(self.s.read("questions.json", [])[0]["open"])
 
+    def test_what_the_owner_is_to_run_comes_with_the_question(self):
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        def ask(text, *more):
+            done = subprocess.run([ASKS, "question", text, "--nothing-to-see", "t", "--kind", "laptop", *more], env=env, capture_output=True, text=True)
+            return done.returncode, done.stdout + done.stderr
+        def file(words):
+            with open(self.s.path("drafts/run"), "w") as f:
+                f.write(words)
+            return self.s.path("drafts/run")
+        for bare in ("The line for the check machines: did you run it?", "Run one line on your laptop?", "Will you paste it in Terminal?"):
+            code, said = ask(bare)
+            self.assertTrue(code, bare)
+            self.assertIn("--command", said)
+        for bad in ("", "echo a\u202eb", "x" * 901, "echo\x1b[2Ja"):
+            self.assertTrue(ask("Did it work?", "--command", file(bad))[0], repr(bad))
+        self.assertEqual(ask("Run one line on your laptop?", "--command", file("make fix\n"))[0], 0)
+        self.assertEqual(ask("Did you run the line?", "--command", "Q1", "--on", "the mini")[0], 0)
+        self.assertEqual([q["command"] for q in self.s.read("questions.json", [])], [{"text": "make fix", "on": "your laptop"}, {"text": "make fix", "on": "the mini", "since": self.s.read("questions.json", [])[0]["at"]}])
+        subprocess.run([ASKS, "copied", "Q2"], env=env, check=True)
+        self.assertTrue(self.s.read("questions.json", [])[1]["command"]["copied"])
+        for fine in ("Should the train line be blue?", "Merge the running total?", "Which command centre?"):
+            self.assertEqual(ask(fine)[0], 0, fine)
+
     def test_sort_refuses_words_not_in_message(self):
         mid, _ = self.s.hear("make it blue")
         with self.assertRaises(Refused):

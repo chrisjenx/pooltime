@@ -54,6 +54,8 @@ def page(store, q, items, wrote="", links=()):
         more = {o["label"]: o for o in q.get("told", [])}
         out.append("<ol>" + "".join(f"<li{' class=pick' if q.get('pick') == n else ''}>{e(o)}{' ✦' if q.get('pick') == n else ''}"
                                     f"<div class=dim>{e(more.get(o, {}).get('description') or '')}</div></li>" for n, o in enumerate(q["options"], 1)) + "</ol>")
+    if q.get("command"):
+        out.append(f"<p>In Terminal, on {e(q['command']['on'])}:</p><pre>{e(q['command']['text'])}</pre>")
     if q.get("why"):
         out.append(f"<p>✦ {e(q['why'])}</p>")
     out.append(f"<p class=dim>{day(q['at'])}{e(who)}</p>")

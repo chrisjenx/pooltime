@@ -1,6 +1,6 @@
 #!/usr/bin/env -S python3 -I
 """The list of what the owner asked for. `asks help` says what there is."""
-import json, os, sys
+import json, os, re, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 from store import same_answer, BUILT_IN, Refused, Store, UNSORTED_AMBER, in_dialog, now  # noqa: E402
@@ -22,6 +22,8 @@ asks question TEXT --show FILE or --links URL,.. [--options "A|B|C"] [--pick 1] 
                         Nothing to see at all: --nothing-to-see WHY. A session only wants to know: --from NAME; needs it their own yes, it asks itself
 asks show-with Q FILE [--links URL,..]        gives a question its pictures afterwards
    for both: --kind WORD   what sort of decision it is (look, wording, merge, where-to-run …), the same word each time: your picks are counted by it
+   Something to run themselves: --command FILE (or the Q that had it) [--on "your laptop"]: shown whole, with a button that copies it.
+   An option that ends in … ("It gave an error…") waits for their words after it. No --pick on "did it work?".
 asks learned [--before DAYS]    how often your pick was their answer, by kind; the rules; with --before, what they answered in the sessions
 asks rule TEXT --from "Q3,Q8" [--kind WORD] [--why TEXT]     asks the owner for a rule you may decide by. Only their yes makes it one
 asks decide TEXT --answer A --rule L1 --why TEXT             what you decided by a rule instead of asking; they see it and can undo it
@@ -32,6 +34,28 @@ asks close R --note TEXT
 asks propose FILE       the set-up page: {"stages":[{"name","group","check"?,"kinds"?}],"wrong":[..],"sessions":{"take":[..],
                         "leave":[..]},"found":[{"words","who"}],"looks":[..],"questions":[{"text","options"?,"pick"?,"why"?}]}
 FILE is one you wrote in drafts/. Checks go in checks/, and must be executable: `asks ready CHECK`."""
+
+
+TO_RUN = re.compile(r"\b(run|ran|paste|type)\b[^.?]{0,40}\b(line|command|script|terminal)\b|\b(the|this|one) (line|command|script)\b[^.?]{0,60}\b(run|ran|paste)\b|\bpaste (it|this)? ?in", re.I)
+
+
+def to_run(store, named):
+    """What the owner is to run, as they will see and copy it: nothing hidden in it, and short enough to read."""
+    given = named.get("command")
+    if not given:
+        return None
+    had = next((q for q in store.read("questions.json", []) if q["id"] == given.upper()), None)
+    if had:
+        if not had.get("command"):
+            raise Refused(f"{had['id']} had no command. Write it to a file in drafts/ and give --command FILE.")
+        return {"since": had["at"], **had["command"], **({"on": named["on"]} if named.get("on") else {})}
+    with open(given, encoding="utf-8") as f:
+        text = f.read().strip()
+    if not text or re.search(r"[^\x20-\x7e\n]", text):
+        raise Refused("Plain characters only, and at least one: what they copy must be what they see.")
+    if len(text) > 900 or text.count("\n") > 9:
+        raise Refused("Too long to read before running it. Have a session put it in a script in the repository, and give the line that runs that.")
+    return {"text": text, "on": named.get("on") or "your laptop"}
 
 
 def options(args):
@@ -187,6 +211,10 @@ def main():
                           "Put those in drafts/ and give --show FILE. If there is a look to judge and no picture, have the session make one first. "
                           "Only for a question with nothing to see: --nothing-to-see WHY.")
         pick = int(named["pick"]) if named.get("pick") else None
+        command = to_run(store, named)
+        if not command and TO_RUN.search(f"{plain[0]} {named.get('why', '')}"):
+            raise Refused("If the owner is to run something: give it with --command FILE (or --command Q7, the question that had it), each time, also when you ask how it went. "
+                          "They can't see what stood in the chat or in another question. If they have nothing to run, say it without \"run\", \"line\" and \"command\".")
         who, key = "assistant", None
         if named.get("from"):
             s = next((s for s in store.read("sessions.json", {"sessions": []})["sessions"] if s["name"] == named["from"]), None)
@@ -201,7 +229,7 @@ def main():
             raise Refused("Say what sort of decision it is: --kind look, wording, merge, where-to-run … The same word for the same sort, so that your picks can be counted. "
                           f"Used so far: {', '.join(sorted(k for k in store.learned())) or 'none'}.")
         qid, new = store.ask(plain[0], [o.strip() for o in named.get("options", "").split("|") if o.strip()], pick,
-                             named.get("why", ""), named.get("for", "").upper() or None, who=who, key=key, more={"kind": named["kind"].lower(), "about_it": None})
+                             named.get("why", ""), named.get("for", "").upper() or None, who=who, key=key, more={"kind": named["kind"].lower(), "about_it": None, **({"command": command} if command else {})})
         print(qid, "" if new else "is asked already")
         if new and (items or named.get("links")):
             from look import attach
@@ -293,6 +321,13 @@ def main():
         print("The owner sees it in the pane. It holds once they approve.")
     elif command == "press":
         store.press(plain[0])
+    elif command == "copied":
+        with store.lock():
+            asked = store.read("questions.json", [])
+            for q in asked:
+                if q["id"] == plain[0] and q.get("command"):
+                    q["command"]["copied"] = now()
+            store.write("questions.json", asked)
     elif command == "cards":
         from cards import ask_next
         print(ask_next(store, fresh=True) or "Nothing waits for their answer.")

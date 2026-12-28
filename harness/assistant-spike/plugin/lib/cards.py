@@ -17,7 +17,7 @@ def call_for(q, at, of):
               [{"label": YOURS, "description": "Or type your answer"}]
     if len(options) < 4:
         options.append({"label": LATER, "description": "It stays in the list"})
-    text = q["text"] + (f"\n\n{q['why']}" if q.get("why") else "") + (f"\n\nAsked by {q['who']}" if q["who"] != "assistant" else "") + \
+    text = q["text"] + (f"\n\n{q['why']}" if q.get("why") else "") + (f"\n\nIn Terminal, on {q['command']['on']}:\n{q['command']['text']}" if q.get("command") else "") + (f"\n\nAsked by {q['who']}" if q["who"] != "assistant" else "") + \
         (f"\n\n{'Pictures' if q['page']['pictures'] else 'What was said'}: {q['page']['path']}" if q.get("page") else "")
     return {"questions": [{"question": text, "header": f"{at} of {of}", "multiSelect": False, "options": options}]}
 

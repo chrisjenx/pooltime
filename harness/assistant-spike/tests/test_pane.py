@@ -1,8 +1,8 @@
-import json, os, sys, tempfile, unittest
+import json, os, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "plugin", "lib"))
-from pane import screen, width  # noqa: E402
+from pane import screen, shell, width  # noqa: E402
 from store import Store, now  # noqa: E402
 
 LOOSE = [{"name": "asked", "group": "waiting"}, {"name": "main", "group": "moving"}, {"name": "released", "group": "done"}]
@@ -23,6 +23,25 @@ class Pane(unittest.TestCase):
         self.s.write("settings.json", {"title": "shop"})
         self.s.write("beat.json", {"at": now()})
         self.s.write("waiting.json", {"beat": now()})
+
+    def test_a_command_stands_there_whole_and_can_be_copied(self):
+        one = """printf '%s|' first "two  words" 'it is  "quoted" here' $(echo a) && printf '%s|' last"""
+        ran = lambda text: subprocess.run(["bash", "-c", text], capture_output=True, text=True).stdout  # noqa: E731
+        for wide in (20, 34, 60, 200):
+            rows = shell(one, wide)
+            self.assertTrue(all(width(r) <= wide for r in rows), rows)
+            if wide > 20:  # narrower than one of its words, a row can't be selected
+                self.assertEqual(ran("\n".join(rows)), ran(one), rows)
+        deploy = 'd=$(mktemp -d) && gh repo clone owner/infra "$d" && cd "$d" && pooltime secrets run Deploy --only A_KEY -- ansible-playbook deploy.yml'
+        self.assertEqual(shell(deploy, 40)[:2], ["d=$(mktemp -d) && \\", '  gh repo clone owner/infra "$d" && \\'])
+        self.assertFalse(any(r.endswith("--only \\") for w in range(30, 90) for r in shell(deploy, w)))
+        long = "x" * 50 + " --flag"
+        self.assertEqual("".join(shell(long, 20)).replace(" ", "").replace("\\", ""), long.replace(" ", ""))
+        self.s.ask("Did the fix go in on your laptop?", ["Yes", "Not yet"], more={"command": {"text": one, "on": "your laptop"}})
+        rows = screen(self.s, 50, opened=[])
+        self.assertIn("run it in Terminal on", " ".join(text(rows).split()))
+        self.assertIn("1-3 c", text(screen(self.s, 100)))
+        self.assertEqual([r["press"]["copy"] for r in rows if "copy" in r.get("press", {})], [one])
 
     def fill(self, stages):
         self.s.change("stages", lambda d: d.update(stages=stages) or [])

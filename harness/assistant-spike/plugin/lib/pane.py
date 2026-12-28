@@ -55,6 +55,34 @@ def wrap(text, columns, most=4):
     return out[:most - 1] + [cut(out[most - 1] + " …", columns)] if len(out) > most else out
 
 
+def shell(command, columns):
+    """A command over several rows, in full. Each break is one the shell takes too, so that rows selected with the mouse still run as the whole."""
+    out = []
+    for one in command.split("\n"):
+        began = ""  # inside a quote since a row before
+        while width(one) > columns:
+            quoted, best = began, {}  # the last place of each sort: after a step, between two words, between an option and its value
+            for n, c in enumerate(one[:columns - 2]):
+                if quoted:
+                    quoted = "" if c == quoted else quoted
+                elif c in "'\"":
+                    quoted = c
+                elif c == " " and one[:n].strip() and one[n - 1] != "\\":
+                    word = one[:n].split()[-1]
+                    best["step" if word in ("&&", "||", "|") or word[-1] == ";" else "option" if re.match(r"--?\w[\w-]*$", word) else "word"] = n
+            at = best["step"] if best.get("step", 0) >= columns // 3 else best.get("word") or best.get("option")
+            if at:
+                out.append(one[:at] + " \\")
+                one, began = "  " + one[at + 1:], ""
+            else:  # one long word: cut as it is
+                for c in one[columns - 2:columns]:
+                    quoted = "" if c == quoted else c if not quoted and c in "'\"" else quoted
+                out.append(one[:columns])
+                one, began = one[columns:], quoted
+        out.append(one)
+    return out
+
+
 def pressed(stage, request):
     return MARK.get(request["passed"].get(stage["name"], {}).get("by"))
 
@@ -165,7 +193,7 @@ class Pane:
             out.append(line(p(f"{'▾' if whole else '▸'} Sessions {len(sessions)}", dim=True), open="sessions"))
             out += [self.door(s["name"], "    " + ("● " if s["active"] else "○ ")) for s in sessions] if whole else []
         out += self.learning() if self.data["stages"] else []
-        out += [line(), line(p("  " + cut("↓ on an empty line: into this list · ↑ ↓ enter" + (" 1-3" if self.asked else "") + " · esc: back", self.columns - 2), dim=True))]
+        out += [line(), line(p("  " + cut("↓ on an empty line: into this list · ↑ ↓ enter" + (f" 1-{min(9, len(self.asked[0]['options']) + 1)}" if self.asked and not self.asked[0].get("stuck") else "") + (" c" if self.asked and self.asked[0].get("command") else "") + " · esc: back", self.columns - 2), dim=True))]
         return out
 
     def groups(self, still, used):
@@ -235,6 +263,13 @@ class Pane:
         if q.get("page"):
             n = q["page"]["pictures"]
             out.append(line(p("    ▣ " + (f"See {n} picture{'s' * (n > 1)}, and what was said" if n else "Read what was said")), link="file://" + quote(q["page"]["path"])))
+        if q.get("command"):
+            run, on = q["command"], q["command"]["on"]
+            said = f" (copied {time.strftime('%H:%M' if now() - run['copied'] < 43200 else '%b %d, %H:%M', time.localtime(run['copied']))})" if run.get("copied") else ""
+            again = f"the same command as {age(run['since'])} ago" if run.get("since") else "this"
+            for n, words in enumerate(wrap(f"⧉ Copy {again}, and run it in Terminal on {on}{said}:", c - 8)):
+                out.append(line(p("" if first and not n else "    "), p(words), **({"copy": run["text"], "of": q["id"], **({"key": "c"} if first else {})} if not n else {})))
+            out += [line(p("      " + r)) for r in shell(run["text"], c - 8)]
         if q.get("stuck"):  # nothing to press here: it would get nowhere
             for n, option in enumerate(q["options"], 1):
                 out.append(line(p("    " + cut(f"{n}. {self.plain(option)}", c - 17), dim=True), p("  ✦ my pick" if q.get("pick") == n else "", GREEN)))
@@ -248,7 +283,8 @@ class Pane:
             number = "" if keyed else f"    {n}: "
             option = self.plain(option)
             pieces = [p(number), p(cut(option, c - (width(number) or 7) - 13), GREEN if pick else None, bold=pick), p("  ✦ my pick" if pick else "", GREEN)]
-            out.append(line(*pieces, answer=f"{q['id']}: {n}", **({"key": str(n)} if keyed else {})))
+            more = option.endswith("…")  # it asks for words of theirs after it: typed, not sent
+            out.append(line(*pieces, **({"fill": f"{q['id']}: {option[:-1]}: "} if more else {"answer": f"{q['id']}: {n}"}), **({"key": str(n)} if keyed else {})))
         n = len(q["options"]) + 1  # the last choice, as in Claude Code's own questions
         keyed = first and n < 10
         out.append(line(p("" if keyed else f"    {n}: "), p(cut("✎ In my own words" if q["options"] else "✎ Answer in my own words", c - 8)), fill=f"{q['id']}: ", **({"key": str(n)} if keyed else {})))
