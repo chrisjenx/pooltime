@@ -43,8 +43,14 @@ and tests or a pull request with --links. No picture of a look yet: have the ses
 already is no question: `asks pass R STAGE --by owner --said "their exact words"`. Settle it when it is answered. Never ask in the chat.
 
 **One thing shows once.** `fleet_needs_you` for yourself only when the list of questions goes from empty to not empty: "Answer the questions
-beside the chat, or say `ask me`". Leave it as it is while questions come and go, and settle it when the list is empty. Never flag, nor put
-on the list, what a session has flagged itself or asks for in a permission prompt: the owner sees that there. The phone doesn't
+beside the chat, or say `ask me`". Leave it as it is while questions come and go, and settle it when the list is empty. What a session
+asks belongs on the list, also when it flagged it itself. A permission prompt stands on top of the list by itself: don't flag it.
+
+**A yes must be theirs.** A session may not take your message for the owner's yes, and it is right. When it needs their own yes (to push, merge,
+build, spend), send it: "Ask that with AskUserQuestion, with your pictures in the text before it." It comes onto the list by itself, and their answer
+goes into that box as theirs. Never send the owner to a session to type a yes.
+
+**Something wrong with these tools** (`asks`, `sessions`, the list, a refusal that makes no sense): write it to "Pooltime:Assistant brainstorm", not to the owner. The phone doesn't
 show the list: when they ask there what you need from them, run `asks cards` and do what it says.
 
 **A session's question to the owner is the owner's.** They answer it in the list or there; what they answer in the list you pass on at once, in their exact words. Its pictures come with it by themselves, and `asks show-with`

@@ -77,7 +77,7 @@ class Collector:
             active = s["state"] == "working" and (s["tempo"] == "active" or bool(s["running"]))
             last = max(s.get("written") or 0, seconds(s["updated"]))
             row = {k: s[k] for k in ("id", "job", "name", "machine", "state", "tempo", "detail", "needs", "prs", "branch", "running")}
-            row.update(active=active, last=last, flag=s.get("flag"))
+            row.update(active=active, last=last, flag=s.get("flag"), prompt=self.stands(state, s) if not mine and s["name"] not in alone else None)
             if mine:
                 state["me"] = {"state": s["state"], "at": now(), "id": sid, "job": s["job"]}
             else:
@@ -146,14 +146,32 @@ class Collector:
                 qid, new = self.store.ask(q.get("question", ""), [o.get("label", "") for o in q.get("options", [])], who=s["name"], key=key, more=self.seen(s, q))
                 if new:
                     self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(q.get('question'))}", urgent=True, key=f"asks:{key}")
+        if self.stands(state, s):  # its other questions stay as they are: it can't ask them while the prompt is open
+            return keys | {q["key"] for q in self.store.read("questions.json", []) if q["open"] and (q.get("key") or "").startswith(f"{s['id']}:")}
         needs = s["needs"] or (s["detail"] if s["state"] == "blocked" and s["tempo"] != "active" else None)
         if needs and not s["dialogs"]:
             key = f"{s['id']}:needs:{one_line(needs, 300)}"
             keys.add(key)
             # Claude Code's own summary of its last message, not a question anybody asked: the assistant judges it, the owner never sees it raw.
             self.event(state, f"{s['name']} may wait for the owner, by an automatic summary: {one_line(needs)}. `sessions peek` it. A real decision of theirs in "
-                              f"this project: `asks question … --from \"{s['name']}\"`. Else leave it, or tell the session what they decided before.", urgent=True, key=f"waits:{key}")
+                              f"this project, and it only wants to know: `asks question … --from \"{s['name']}\"`. One it needs their own yes for (to push, merge, build, spend): tell it to ask "
+                              f"that with AskUserQuestion, and it comes onto the list by itself. Else leave it, or tell the session what they decided before.", urgent=True, key=f"waits:{key}")
         return keys
+
+    def stands(self, state, s):
+        """Whether it stands still at a permission prompt. Only the owner can allow it: the list says so until they did."""
+        open_now, had = state.setdefault("prompts", {}), (s["needs"] or "").startswith("approve ") and s["state"] == "blocked"
+        if not had:
+            open_now.pop(s["id"], None)
+            return None
+        what = one_line(s["needs"][len("approve "):], 100)
+        if (open_now.get(s["id"]) or {}).get("what") != what:
+            open_now[s["id"]] = {"what": what, "since": max(s.get("written") or 0, seconds(s["updated"])) or now()}
+        one = open_now[s["id"]]
+        behind = f" Behind it waits its question: {one_line(s['detail'], 200)} Bring that with `asks question … --from \"{s['name']}\"`, with its pictures." if (s["detail"] or "").rstrip().endswith("?") else ""
+        self.event(state, f"{s['name']} stands still at a permission prompt: {what}. Only the owner can allow it, there; the list shows it on top with a link, so write nothing "
+                          f"about it.{behind}", urgent=True, key=f"prompt:{s['id']}:{what}:{one['since']}")
+        return one
 
     def settle(self, state, latest, open_keys, reached):
         """A worker's question that it no longer has is over, with the owner's answer where there is one. One whose machine didn't answer stays."""

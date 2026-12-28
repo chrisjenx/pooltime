@@ -113,6 +113,7 @@ def main():
             why += g["lost"]
         if seen["main"]:
             why = [w for w in why if not w.endswith("is not in git")]  # the project's own checkout stays, and so do the worktrees in it
+            g["gone_with"] = []
         if seen["running"] or seen["tempo"] == "active":
             why.append("something runs in it")
         if seen["needs"] or seen["dialogs"]:
@@ -125,7 +126,7 @@ def main():
             why.append(f"the owner wrote there at {time.strftime('%H:%M', time.localtime(wrote))}: give it four hours, or ask them")
         with store.lock():
             store.write("safe.json", {**store.read("safe.json", {}), s["id"]: {"safe": not why, "at": now()}})
-        print(f"yes, as {s['id']}" + (f"; this goes with it: {', '.join(g['gone_with'])}" if g and g["gone_with"] else "") if not why else "no: " + "; ".join(why))
+        print(f"yes, as {s['id']}" + (f"; this goes with it: {', '.join(g['gone_with'])}" if g and g["gone_with"] else "") + ("; only the session goes: it ran in the project's own folder, which stays with everything in it" if seen["main"] else "") if not why else "no: " + "; ".join(why))
     else:
         print(__doc__)
 

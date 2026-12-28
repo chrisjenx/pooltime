@@ -178,6 +178,8 @@ def tagging(given, store):
 
 def writing(given, store):
     to = str(given.get("to", ""))
+    if to and to == store.settings().get("maker"):
+        return None  # who mends these tools
     if any(to in (s["name"], s["id"]) or to == f"{s['name']} ({s['machine']})" for s in known(store)):
         return None
     if len(to) > 5 and any(squash(to) in squash(m["text"]) for m in store.messages()[-8:] if m["source"] == "owner" and time.time() - m["at"] < 1800):

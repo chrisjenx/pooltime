@@ -232,6 +232,24 @@ class Collect(unittest.TestCase):
             c.others({"said": {}})
             self.assertIn("lab assistant is down: its session is failed", self.events()[0])
 
+    def test_a_permission_prompt_is_said_and_shown_until_it_is_gone(self):
+        self.took(session())
+        self.took(session(state="blocked", tempo="blocked", needs="Build it?", detail="x"))
+        self.s.ask("Build it?", ["Yes"], who="cart", key="id-cart:needs:Build it?")
+        stuck = dict(state="blocked", tempo="blocked", needs="approve Entering worktree", detail="Should I build A and B?", written=1000)
+        for _ in range(3):
+            self.took(session(**stuck))
+        said = [e for e in self.events() if "permission prompt" in e]
+        self.assertEqual(len(said), 1)
+        self.assertIn("Entering worktree", said[0])
+        self.assertIn("Behind it waits its question: Should I build A and B?", said[0])
+        self.assertEqual(self.s.read("sessions.json", {})["sessions"][0]["prompt"], {"what": "Entering worktree", "since": 1000})
+        self.assertTrue(self.s.read("questions.json", [])[0]["open"])  # hidden by the prompt, not over
+        self.took(session())
+        self.assertIsNone(self.s.read("sessions.json", {})["sessions"][0]["prompt"])
+        self.took(session(**{**stuck, "written": 2000}))  # the same again later is news
+        self.assertEqual(len([e for e in self.events() if "permission prompt" in e]), 2)
+
     def test_the_flag_a_session_raised(self):
         path = os.path.join(self.tmp.name, "f.jsonl")
         raised = lambda **what: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "f", "name": "mcp__pooltime-fleet__fleet_needs_you", "input": what}]}}

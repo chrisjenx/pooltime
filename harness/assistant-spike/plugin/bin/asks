@@ -86,6 +86,9 @@ def show(store, plain, named):
 def brief(store, data, asked, rows):
     out = [f"**{len(asked)} question{'s' * (len(asked) != 1)} for you.** Say `ask me` to answer them one by one."] if asked else ["**Nothing waits for your answer.**"]
     out += [f"- {q['id']} {q['text'][:160]}" for q in asked]
+    stuck = [s for s in store.read("sessions.json", {"sessions": []})["sessions"] if s.get("prompt")]
+    if stuck:
+        out += ["", "**Stand still until you allow something there**", *(f"- {s['name']}: {s['prompt']['what']}" for s in stuck)]
     for r in rows:
         store.move_on(data, r)
     for s in data["stages"]:

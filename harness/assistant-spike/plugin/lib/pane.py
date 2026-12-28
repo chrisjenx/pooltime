@@ -108,6 +108,12 @@ class Pane:
                                      [p(age(m["at"]), dim=True)], self.columns)))
         if new:
             out += [line(), line(p("  A change to the set-up to approve ▸", AMBER), open="setup")]
+        stuck = [s for s in self.store.read("sessions.json", {"sessions": []})["sessions"] if s.get("prompt")]
+        if stuck:
+            out += [line(), line(p(cut(f"{len(stuck)} session{'s stand' if len(stuck) > 1 else ' stands'} still until you allow something there", self.columns), RED, bold=True))]
+            for s in stuck:
+                out.append(self.door(s["name"], "  "))
+                out.append(line(*between([p("    " + cut(s["prompt"]["what"], self.columns - 11), dim=True)], [p(age(s["prompt"]["since"]), dim=True)], self.columns)))
         if self.asked:
             n, most = len(self.asked), len(self.asked) if "asked" in self.opened else 8
             out += [line(), line(p(cut(f"{n} question{'s' * (n > 1)} waiting for your answer", self.columns), AMBER, bold=True)), line()]

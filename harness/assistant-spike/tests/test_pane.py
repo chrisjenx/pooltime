@@ -1,4 +1,4 @@
-import os, sys, tempfile, unittest
+import json, os, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "plugin", "lib"))
@@ -104,6 +104,17 @@ class Pane(unittest.TestCase):
         self.assertIn("You: There", text(again))
         self.assertIn("Q2: 1", [x["press"].get("answer") for x in again if x.get("press")])
         self.assertNotIn("\n\n\n", text(again))
+
+    def test_a_session_at_a_prompt_stands_on_top(self):
+        self.s.write("settings.json", {**self.s.settings(), "doors": True})
+        self.s.write("sessions.json", {"sessions": [{"id": "x1", "name": "Shop: cards", "active": False, "prompt": {"what": "Entering worktree", "since": now() - 7200}}]})
+        self.s.ask("Which one?", ["A"])
+        for columns in (30, 78):
+            seen = screen(self.s, columns)
+            self.assertLess(text(seen).index("Entering worktree"), text(seen).index("Which one?"))
+            self.assertTrue(all(width("".join(x["t"] for x in r["p"])) <= columns for r in seen), text(seen))
+        self.assertIn("1 session stands still until you allow something there", text(seen))
+        self.assertIn("pooltime://session/x1", json.dumps(seen))
 
     def test_down_is_said(self):
         self.s.write("beat.json", {"at": now() - 400})
