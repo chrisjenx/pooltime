@@ -20,7 +20,7 @@ def day(stamp):
 
 
 def bring(store, items):
-    """The files of the items, from the machines their sessions run on: {(machine, path): bytes or why not}."""
+    """The files of the items, from the machines their sessions run on: {(machine, path): bytes or why not}, and what a page among them can't show."""
     settings, found = store.settings(), {}
     sessions = {s["name"]: s for s in store.read("sessions.json", {"sessions": []})["sessions"]}
     for item in items:
@@ -29,19 +29,20 @@ def bring(store, items):
             raise Refused(f"There is no session {item.get('session')!r}. `sessions list` has their names.")
         item["machine"] = machine
         found.setdefault(machine, []).append(item["path"])
-    out = {}
+    out, lacking = {}, {}
     for machine, paths in found.items():
         got = run_on(machine, {"profile": settings["profile"], "project": settings["project"], "fetch": paths}, 60)
         for path in paths:
             data = (got or {}).get(path) or {"why": f"{machine} doesn't answer"}
             out[machine, path] = base64.b64decode(data["data"]) if "data" in data else data["why"]
-    return out
+            lacking[machine, path] = data.get("lacking") or []
+    return out, lacking
 
 
 def page(store, q, items, wrote="", links=()):
     """Makes the page of a question and returns its path. A picture that can't be had is said on it."""
     items = [dict(i) for i in items][:MOST]
-    files = bring(store, items)
+    files, lacking = bring(store, items)
     folder = os.path.join(os.path.expanduser(store.settings()["repo"]), ".scratch", "show", q["id"])
     new = folder + ".new"
     shutil.rmtree(new, ignore_errors=True)
@@ -67,8 +68,11 @@ def page(store, q, items, wrote="", links=()):
             with open(os.path.join(new, name), "wb") as f:
                 f.write(got)
             shown_as.append({"path": os.path.join(folder, name), "caption": item.get("caption") or "", "said": item.get("said") or ""})
-            shown = f"<video controls src={name}></video>" if name.endswith(".mp4") else f"<img src={name}>" if not name.endswith((".pdf", ".html")) else e(name)
+            shown = f"<video controls src={name}></video>" if name.endswith(".mp4") else f"<img src={name}>" if not name.endswith((".pdf", ".html")) else "Open the page" if name.endswith(".html") else "Open the document"
             out.append(f"<a href={name}>{shown}</a>")
+            for gone in lacking[item["machine"], item["path"]]:
+                missing.append(f"{item['path']}: the owner can't see {gone} in it. Give the pictures themselves with --show.")
+                out.append(f"<p class=dim>Not in the page: {e(gone)}</p>")
         if item.get("session"):
             out.append(f"<div class=dim>{e(item['session'])}{', ' + day(item['at']) if item.get('at') else ''}</div>")
         if item.get("said"):
@@ -81,7 +85,7 @@ def page(store, q, items, wrote="", links=()):
         f.write(f"<!doctype html><meta charset=utf8><meta name=viewport content='width=device-width'><title>{e(q['id'])}</title><style>{CSS}</style><main>{''.join(out)}</main>")
     shutil.rmtree(folder, ignore_errors=True)
     os.replace(new, folder)
-    return {"path": os.path.join(folder, "index.html"), "pictures": len(items) - len(missing), "shown": shown_as, "at": now()}, missing
+    return {"path": os.path.join(folder, "index.html"), "pictures": len(shown_as), "shown": shown_as, "at": now()}, missing
 
 
 def plain(text):

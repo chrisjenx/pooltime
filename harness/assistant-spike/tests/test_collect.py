@@ -1,4 +1,4 @@
-import json, os, subprocess, sys, tempfile, time, unittest
+import base64, json, os, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -375,6 +375,42 @@ class Collect(unittest.TestCase):
         self.assertIn("the owner then: 'the second is better'", out)
         got = remote_read.fetch({"project": "o/shop", "fetch": [f"{repo}/pics dir/id.txt", "/etc/hosts.png", f"{repo}/none.png"]})
         self.assertTrue(all("why" in x for x in got.values()), got)
+
+    def test_a_page_goes_to_the_owner_with_what_it_loads(self):
+        repo = os.path.join(self.tmp.name, "repo")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "remote", "add", "origin", "git@github.com:o/shop.git"], check=True)
+        os.makedirs(f"{repo}/pics/more shots")
+        files = {"menu.png": b"MENU", "more shots/b.png": b"BB", "back.jpg": b"BACK", "s.css": b"h1{color:red}", "secret.txt": b"no", "big.png": b"x" * 5_000_001}
+        for name, data in files.items():
+            with open(f"{repo}/pics/{name}", "wb") as f:
+                f.write(data)
+        with open(f"{self.tmp.name}/outside.png", "wb") as f:
+            f.write(b"OUTSIDE")
+        os.symlink(f"{self.tmp.name}/outside.png", f"{repo}/pics/link.png")
+        with open(f"{repo}/pics/index.html", "w") as f:
+            f.write("""<link rel=stylesheet href=s.css><style>body{background:url('back.jpg')}</style><h1>caf\u00e9 menu.png</h1>
+<a href="menu.png"><img alt="the menu" src="menu.png" srcset="menu.png 2x"></a><IMG SRC='more%20shots/b.png?v=2'><a href="https://example.com/x">x</a>
+<img src=gone.png><img src="secret.txt"><img src=link.png><img src=big.png><img src="https://example.com/w.png"><img src="data:image/png;base64,QQ==">""")
+        path = f"{repo}/pics/index.html"
+        got = remote_read.fetch({"project": "o/shop", "fetch": [path]})[path]
+        page = base64.b64decode(got["data"]).decode()
+        coded = lambda data: base64.b64encode(data).decode()  # noqa: E731
+        for part in (f'<a><img alt="the menu" src="data:image/png;base64,{coded(b"MENU")}">', f'SRC="data:image/png;base64,{coded(b"BB")}"', "caf\u00e9 menu.png",
+                     f'url(data:image/jpeg;base64,{coded(b"BACK")})', f'href="data:text/css;base64,{coded(files["s.css"])}"', '<a href="https://example.com/x">', "base64,QQ=="):
+            self.assertIn(part, page)
+        self.assertNotIn(coded(b"OUTSIDE"), page)
+        self.assertEqual([x.split(" (")[0] for x in got["lacking"]], ["gone.png", "secret.txt", "link.png", "big.png", "https://example.com/w.png"])
+        self.s.write("settings.json", {"assistant": "x", "project": "o/shop", "machines": ["."], "profile": self.tmp.name, "repo": repo, "on": True})
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        with open(f"{self.tmp.name}/show.json", "w") as f:
+            json.dump([{"machine": ".", "path": path, "caption": "The menu"}], f)
+        said = subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), "question", "Which menu?", "--options", "A|B", "--kind", "look", "--show", "show.json"], env=env, capture_output=True, text=True)
+        self.assertIn("the owner can't see gone.png", said.stdout, said.stderr)
+        made = self.s.read("questions.json", [])[0]["page"]
+        self.assertEqual(made["pictures"], 1)
+        with open(made["shown"][0]["path"]) as f:
+            self.assertEqual(f.read(), page)
 
     def test_only_this_project(self):
         home = os.path.join(self.tmp.name, "home")

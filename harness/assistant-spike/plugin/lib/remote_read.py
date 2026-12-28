@@ -1,5 +1,5 @@
 """Reads the sessions of one project on this machine. Runs there with `python3 -I -`; ASK is put before it. Only reads."""
-import base64, glob, hashlib, json, os, re, subprocess, sys
+import base64, glob, hashlib, html, json, os, re, subprocess, sys, urllib.parse
 
 os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # a look must not take a lock a session needs
 
@@ -95,23 +95,83 @@ def pictures(path):
     return out[:-41:-1]
 
 
+KINDS = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "svg": "image/svg+xml",
+         "pdf": "application/pdf", "html": "text/html", "mp4": "video/mp4"}
+LOADS = re.compile(r"<(img|video|audio|source|image|input|link|a)\b[^>]*>", re.I)
+ATTRIBUTE = re.compile(r"""(\s)(src|poster|srcset|(?:xlink:)?href)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)""", re.I)
+STYLED = re.compile(r"""url\(\s*(&quot;|["']?)([^"')]+?)\1\s*\)""", re.I)
+
+
+def take(path, project, kinds=KINDS):
+    """A file of a kind a page shows, out of a work tree of this project, 5 MB at most: its bytes, or why not."""
+    real = os.path.realpath(os.path.expanduser(path))
+    try:
+        if real.rpartition(".")[2].lower() not in kinds:
+            return "not a picture, page or video"
+        if project_of(os.path.dirname(real)) != project.lower():
+            return "not in a folder of this project, or gone"
+        if os.path.getsize(real) > 5_000_000:
+            return "larger than 5 MB"
+        with open(real, "rb") as f:
+            return f.read()
+    except (OSError, subprocess.TimeoutExpired) as why:
+        return type(why).__name__
+
+
+def whole(path, data, project):
+    """A page with the files it loads put into it, as only the page itself goes to the owner: (page, what it can't show)."""
+    folder, had, lacking, room = os.path.dirname(os.path.realpath(os.path.expanduser(path))), {}, [], [12_000_000]
+
+    def inside(ref, kinds):
+        ref = html.unescape(ref).strip()
+        if not ref or re.match(r"(data:|blob:|about:|#)", ref, re.I):
+            return None
+        if ref not in had:
+            if re.match(r"([a-z][a-z0-9+.-]*:)?//", ref, re.I) and not ref.lower().startswith("file:"):
+                got = "it is on the web, which the owner's view doesn't load"
+            else:
+                file = urllib.parse.unquote(re.sub(r"^file://", "", re.split(r"[?#]", ref)[0], flags=re.I))
+                got = take(os.path.join(folder, file), project, kinds)
+                if isinstance(got, bytes) and len(got) > room[0]:
+                    got = "the page's pictures are larger than 12 MB together"
+            if isinstance(got, bytes):
+                room[0] -= len(got)
+                had[ref] = f"data:{kinds[file.rpartition('.')[2].lower()]};base64,{base64.b64encode(got).decode()}"
+            else:
+                had[ref] = None
+                lacking.append(f"{ref[:120]} ({got})")
+        return had[ref]
+
+    def tag(found):
+        kind = found.group(1).lower()
+
+        def attribute(a):
+            name, ref = a.group(2).lower(), a.group(3).strip("\"'")
+            if name == "srcset":
+                return ""  # the plain src is what goes along
+            if kind == "a":  # a file beside the page isn't there to open
+                return a.group(0) if re.match(r"(https?:|mailto:|#)", ref, re.I) else ""
+            if kind == "link" and not re.search(r"\.css($|[?#])", ref, re.I):
+                return a.group(0)
+            new = inside(ref, {"css": "text/css"} if kind == "link" else KINDS)
+            return f'{a.group(1)}{a.group(2)}="{new}"' if new else a.group(0)
+        return ATTRIBUTE.sub(attribute, found.group(0))
+
+    def styled(found):
+        new = inside(found.group(2), KINDS) if re.search(r"\.(png|jpe?g|gif|webp|svg)($|[?#])", found.group(2), re.I) else None
+        return f"url({new})" if new else found.group(0)
+    text = STYLED.sub(styled, data.decode("utf-8", "surrogateescape"))
+    return LOADS.sub(tag, text).encode("utf-8", "surrogateescape"), lacking
+
+
 def fetch(ask):
-    """Files for the owner to look at: of the kinds a page shows, out of a work tree of this project, 5 MB at most."""
+    """Files for the owner to look at."""
     out = {}
     for path in ask["fetch"][:20]:
-        real = os.path.realpath(os.path.expanduser(path))
-        try:
-            if not re.search(r"\.(png|jpe?g|gif|webp|svg|pdf|html|mp4)$", real, re.I):
-                out[path] = {"why": "not a picture, page or video"}
-            elif project_of(os.path.dirname(real)) != ask["project"].lower():
-                out[path] = {"why": "not in a folder of this project, or gone"}
-            elif os.path.getsize(real) > 5_000_000:
-                out[path] = {"why": "larger than 5 MB"}
-            else:
-                with open(real, "rb") as f:
-                    out[path] = {"data": base64.b64encode(f.read()).decode()}
-        except (OSError, subprocess.TimeoutExpired) as why:
-            out[path] = {"why": type(why).__name__}
+        got, lacking = take(path, ask["project"]), []
+        if isinstance(got, bytes) and path.lower().endswith(".html"):
+            got, lacking = whole(path, got, ask["project"])
+        out[path] = {"why": got} if isinstance(got, str) else {"data": base64.b64encode(got).decode(), **({"lacking": lacking} if lacking else {})}
     return out
 
 
