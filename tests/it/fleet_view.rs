@@ -9,7 +9,7 @@ use pooltime::fleet::proto::{
 };
 use pooltime::fleet::server::auth::{CodeTrust, Role};
 use pooltime::fleet::server::Settings;
-use pooltime::fleet::view::client::Client;
+use pooltime::fleet::view::client::{Client, ViewConfig};
 
 use super::fleet_server::{machine, start};
 use crate::support::procs;
@@ -154,6 +154,84 @@ async fn the_client_pins_through_the_server_to_the_machine() {
     let (machine_name, result) = pin.await.unwrap().unwrap();
     assert_eq!(machine_name, "mini");
     assert!(result.ok);
+}
+
+/// The view follows the lists of this server, which come compressed, and of an older one, which
+/// knows nothing of that and sends them plain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_client_follows_compressed_lists_and_an_older_servers_plain_ones() {
+    use axum::body::Body;
+    use axum::extract::{Path, RawQuery};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let home = joined_view(&f);
+    let cfg = ViewConfig::load(&home.path().join("fleet")).unwrap();
+
+    // Passes the stream on, as asked (`new`) or as an older server would send it (`old`), and
+    // notes what it was: its encoding, by which kind.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let http =
+        pooltime::fleet::tls::pinned_client(&std::fs::read_to_string(&cfg.cert).unwrap()).unwrap();
+    let pass = {
+        let (seen, base, token) = (seen.clone(), f.base.clone(), cfg.token.clone());
+        async move |Path(kind): Path<String>, RawQuery(q): RawQuery| {
+            let q = q.filter(|_| kind == "new").unwrap_or_default();
+            let got = http
+                .get(format!("{base}/fleet/v1/events?{q}"))
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            let encoding = got.headers().get("content-encoding").cloned();
+            seen.lock().unwrap().push((kind, encoding.clone()));
+            let mut resp = axum::response::Response::new(Body::from_stream(got.bytes_stream()));
+            if let Some(e) = encoding {
+                resp.headers_mut().insert("content-encoding", e);
+            }
+            resp
+        }
+    };
+    let app = axum::Router::new().route("/{kind}/fleet/v1/events", axum::routing::get(pass));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for kind in ["new", "old"] {
+        let client = Client::new(&ViewConfig {
+            server: format!("http://{at}/{kind}"),
+            ..cfg.clone()
+        })
+        .unwrap();
+        let (tx, mut lists) = tokio::sync::mpsc::unbounded_channel();
+        let follower = tokio::spawn(async move { client.follow(|s| drop(tx.send(s))).await });
+        for n in 1..4 {
+            f.report(&m, &machine("mini", &["app"], n)).await;
+            let listed = async {
+                while lists
+                    .recv()
+                    .await
+                    .unwrap()
+                    .expect("the stream is up")
+                    .sessions
+                    .len()
+                    != n
+                {}
+            };
+            let listed = tokio::time::timeout(Duration::from_secs(10), listed).await;
+            listed.unwrap_or_else(|_| panic!("{kind}: no list with {n} sessions"));
+        }
+        follower.abort();
+    }
+    server.abort();
+    let seen = seen.lock().unwrap();
+    let kinds: Vec<_> = seen
+        .iter()
+        .map(|(k, e)| (k.as_str(), e.as_ref().map(|e| e.as_bytes())))
+        .collect();
+    assert_eq!(kinds, [("new", Some(&b"zstd"[..])), ("old", None)]);
 }
 
 /// Join a view into `f` with the CLI; returns its `POOLTIME_HOME`.

@@ -1295,11 +1295,27 @@ impl Client {
         on_event: &mut impl FnMut(Option<Snapshot>),
         wait: &mut Duration,
     ) -> anyhow::Result<()> {
-        let resp = self.request(reqwest::Method::GET, "/events").send().await?;
-        let mut stream = Self::check(resp).await?.bytes_stream();
+        // Lists are large and mostly the same as the one before. An older server sends them plain.
+        let resp = self
+            .request(reqwest::Method::GET, "/events?encoding=zstd")
+            .header("accept-encoding", "zstd")
+            .send()
+            .await?;
+        let resp = Self::check(resp).await?;
+        let mut zstd = match resp.headers().get("content-encoding").map(|v| v.as_bytes()) {
+            None | Some(b"identity") => None,
+            Some(b"zstd") => Some(crate::compress::StreamDecoder::new()?),
+            Some(_) => anyhow::bail!("the event stream has an unknown encoding"),
+        };
+        let mut stream = resp.bytes_stream();
         let mut parser = SseParser::new(crate::sse::DEFAULT_MAX_LINE);
         while let Some(chunk) = stream.next().await {
-            for ev in parser.push(&chunk?)? {
+            let chunk = chunk?;
+            let events = match &mut zstd {
+                Some(z) => parser.push(&z.push(&chunk)?)?,
+                None => parser.push(&chunk)?,
+            };
+            for ev in events {
                 if ev.event.as_deref() == Some("snapshot") {
                     if let Ok(snap) = serde_json::from_str(&ev.data) {
                         *wait = Duration::from_secs(1);

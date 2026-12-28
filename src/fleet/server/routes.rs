@@ -784,8 +784,27 @@ async fn sessions(
     Ok(Json(state.snapshot()))
 }
 
-async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+#[derive(Deserialize)]
+struct EventsQuery {
+    /// `zstd`: the stream comes compressed, so a list costs little more than what changed since
+    /// the one before. Asked for here, not only by `Accept-Encoding`: phones and proxies set that
+    /// on their own, and an app that didn't ask gets the plain stream it always got.
+    #[serde(default)]
+    encoding: Option<String>,
+}
+
+async fn events(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    // Any other encoding is one this server doesn't know: plain, as from an older server.
+    let mut zstd = match q.encoding.as_deref() {
+        Some("zstd") => crate::compress::StreamEncoder::new().ok(),
+        _ => None,
+    };
+    let compressed = zstd.is_some();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(8);
     let mut changed = state.changed.subscribe();
     tokio::spawn(async move {
@@ -803,6 +822,17 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
                 None
             };
             if let Some(frame) = frame {
+                let frame = match &mut zstd {
+                    None => frame,
+                    Some(z) => match z.push(&frame) {
+                        Ok(f) => f,
+                        // Half a message can't be taken back: the client connects again.
+                        Err(e) => {
+                            tracing::warn!("compressing an event stream: {e}");
+                            return;
+                        }
+                    },
+                };
                 if tx.send(Ok(frame)).await.is_err() {
                     return;
                 }
@@ -829,6 +859,10 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
     );
     resp.headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-cache"));
+    if compressed {
+        resp.headers_mut()
+            .insert("content-encoding", HeaderValue::from_static("zstd"));
+    }
     Ok(resp)
 }
 
