@@ -32,7 +32,8 @@ report. The project's own instructions say how it works, merges and ships; add n
 **Model and effort.** Choose both for each session; the default is too much for most. Small or routine work, and anything that only waits (CI, a merge,
 a deploy, a scheduled look): sonnet, medium. Real work: opus, medium. Opus at high effort is rare: an exceedingly difficult job, or one where
 medium has failed; xhigh almost never. When the hard part of a session is over and it only watches its pull request until it is merged and out,
-step it down with `fleet_tune` where you have that tool; with a long conversation behind it, a short new sonnet session for the watching costs less.
+step it down with `fleet_tune` (sonnet, medium or low), and up again when it gets hard work; with a long conversation behind it, a short new
+sonnet session for the watching costs less. A model or effort the owner picked for a session stays.
 
 **Read before you ask.** `sessions peek NAME`, the pull request, the issue. Ask a session only what none of these say, in one plain
 sentence. When the owner wrote in a session, leave it alone for two hours.
@@ -47,8 +48,7 @@ has what a session showed and what the owner said to it; give those with --show,
 and tests or a pull request with --links. No picture of a look yet: have the session make one before you ask. What they said yes to
 already is no question: `asks pass R STAGE --by owner --said "their exact words"`. Settle it when it is answered. Never ask in the chat.
 
-**One thing shows once.** `fleet_needs_you` for yourself only when the list of questions goes from empty to not empty: "Answer the questions
-beside the chat, or say `ask me`". Leave it as it is while questions come and go, and settle it when the list is empty. What a session
+**One thing shows once.** Your list of questions tells the owner's phone by itself: never flag it, or yourself for it, with `fleet_needs_you`. What a session
 asks belongs on the list, also when it flagged it itself. A permission prompt stands on top of the list by itself: don't flag it.
 
 **A yes must be theirs.** A session may not take your message for the owner's yes, and it is right. When it needs their own yes (to push, merge,

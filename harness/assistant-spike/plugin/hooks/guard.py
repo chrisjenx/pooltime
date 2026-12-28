@@ -174,6 +174,18 @@ def starting(given, store):
                 "it folds away under Automated, on a remote machine. false: work they will want to look at and steer, like a new look or a feature still to be shaped.")
 
 
+def tuning(given, store):
+    """Model and effort of a session of this project, for the work it has left. What the owner picked, the tool itself leaves alone."""
+    if not any(given.get("session") in (s["id"], s.get("job"), s["name"]) for s in known(store)):
+        return "Only this project's sessions: `sessions list` has them."
+    if not given.get("model") and not given.get("effort"):
+        return "Say the `model`, the `effort`, or both."
+    if given.get("model") and str(given["model"]).lower() not in ("haiku", "sonnet", "opus"):
+        return "sonnet for watching and small clear work, opus for real work, haiku only for copying and counting."
+    if given.get("effort") and given["effort"] not in ("low", "medium", "high", "xhigh"):
+        return "low, medium, high or xhigh."
+
+
 def tagging(given, store):
     """Only what it started itself: the owner's own sessions stay where they put them."""
     which = str(given.get("session", ""))
@@ -243,6 +255,8 @@ def verdict(tool, given, store, cwd):
             return answering(given, store)
         if name == "fleet_start":
             return starting(given, store)
+        if name == "fleet_tune":
+            return tuning(given, store)
         if name in FLEET or READING.match(name) or tool in store.settings().get("tracker_tools", []):
             return None
     return ONLY

@@ -152,6 +152,11 @@ class Hooks(unittest.TestCase):
         self.s.write("settings.json", {**self.s.settings(), "effort": True})
         self.assertIn("`effort`", begin(project="shop", name="new", automated=True, model="opus"))
         self.assertIsNone(begin(project="shop", name="new", automated=True, model="opus", effort="medium"))
+        tune = lambda **g: self.guard("mcp__f__fleet_tune", **g)  # noqa: E731
+        for given in ({"session": "a", "model": "sonnet"}, {"session": "1", "effort": "low", "from": "me"}, {"session": "j", "model": "opus", "effort": "high"}):
+            self.assertIsNone(tune(**given), given)
+        for given in ({"session": "b", "model": "sonnet"}, {"model": "sonnet"}, {"session": "a"}, {"session": "a", "model": "fable"}, {"session": "a", "effort": "max"}):
+            self.assertTrue(tune(**given), given)
         for given in ({"project": "o/other", "name": "n"}, {"folder": True, "name": "n"}, {"project": "shop", "name": "a"}):
             self.assertTrue(begin(**given), given)
 
