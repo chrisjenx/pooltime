@@ -147,8 +147,9 @@ pub mod capability {
     pub const DIALOG_ANSWERS: &str = "dialog_answers";
     /// Takes Allow or Deny for a permission prompt ([`super::Command::AnswerPrompt`]) where Claude
     /// Code's hook waits beside it ([`super::SessionInfo::prompt_hooks`]), and says what it asks
-    /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks.
-    pub const PROMPT_ANSWERS: &str = "prompt_answers";
+    /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks. (1.77's
+    /// `prompt_answers` had no words for a no, among others, and no view ever used it.)
+    pub const PROMPT_ANSWERS: &str = "prompt_answers_2";
     /// Delivers a reply once however often it is sent ([`super::Command::Reply`]'s `send_id`),
     /// also over a restart of the agent and a move of the session.
     pub const REPLY_ONCE: &str = "reply_once";
@@ -1677,7 +1678,7 @@ pub mod server_capability {
     pub const ASSISTANT_DIALOG: &str = "assistant_dialog";
     /// Shows a session's permission prompts to the owner's views and takes Allow or Deny for one
     /// (`/fleet/v1/sessions/{id}/prompt`), on machines with [`super::capability::PROMPT_ANSWERS`].
-    pub const PROMPT_ANSWERS: &str = "prompt_answers";
+    pub const PROMPT_ANSWERS: &str = "prompt_answers_2";
     /// Pages a transcript from a given time (`GET …/transcript_page?at=`), on machines with
     /// [`super::capability::TRANSCRIPT_AT`].
     pub const TRANSCRIPT_AT: &str = "transcript_at";
@@ -4437,6 +4438,9 @@ pub enum Command {
         prompt: String,
         digest: String,
         allow: bool,
+        /// What the owner has to say to a no.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        words: Option<String>,
     },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
@@ -4987,6 +4991,23 @@ pub struct PermissionPrompt {
     /// [`HINT_ODD`], or one that a newer agent knows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<String>,
+    /// Which of `tool`, `cwd` and `agent` have a character that [`HINT_ODD`] is about.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub odd_in: Vec<String>,
+    /// The very same call, not long ago.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_before: Option<AskedBefore>,
+}
+
+/// That a session asked for the same call in the last 10 minutes, as far as the agent knows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskedBefore {
+    /// How often, without this one.
+    pub times: u32,
+    /// When it was last allowed from a view (unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_at: Option<u64>,
 }
 
 /// Three blank lines or 40 columns of blanks in a row: what comes after may be out of sight.
@@ -5022,6 +5043,16 @@ pub struct PromptField {
     /// The characters in `text` that [`HINT_ODD`] is about, 200 at most.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub odd: Vec<OddChar>,
+    /// There are more: after those, or in what is masked or cut off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub odd_more: bool,
+    /// `name` has such a character.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub odd_name: bool,
+    /// Of a shell's command: the numbers of the lines, from 1, that seem to delete something for
+    /// good. A help for the eye: a line that isn't named may still do it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deletes: Vec<usize>,
 }
 
 /// One that isn't ASCII among some that are.

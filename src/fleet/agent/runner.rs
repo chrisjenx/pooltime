@@ -4349,9 +4349,16 @@ async fn handle(
             prompt,
             digest,
             allow,
+            words,
         } => {
             let hooks = profiles.prompts();
-            let r = hooks.answer(session_id, prompt, digest, *allow).await;
+            let (digest, words) = (digest.clone(), words.clone());
+            let verdict = crate::fleet::prompt::Verdict {
+                allow: *allow,
+                digest,
+                words,
+            };
+            let r = hooks.answer(session_id, prompt, verdict).await;
             // Never what it asked.
             tracing::info!(
                 session = %session_id,
@@ -6982,6 +6989,7 @@ esac
                 prompt: "p1".into(),
                 digest: "d".into(),
                 allow: true,
+                words: None,
             };
             run_one(&f, &set, &server, ("cmd-1", answer())).await;
             // It would come to something else now.
