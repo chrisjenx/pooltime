@@ -40,7 +40,7 @@ use crate::fleet::looks::{self, Look, Tracker};
 use crate::fleet::proto::{
     capability, ActivityKind, AskType, BriefOf, BriefPart, Command, CommandResult, Confidence,
     FleetSession, ItemBrief, JudgeVerdict, SaidAt, SessionState, SinceAsked, StallKind, Verdict,
-    MOVED_ON,
+    INTERRUPTED, MOVED_ON,
 };
 use crate::fleet::server::push::{self, watch::display_name};
 use crate::fleet::server::registry::EnqueueError;
@@ -2708,9 +2708,17 @@ pub(crate) fn moved_on(r: &CommandResult) -> bool {
     !r.ok && r.error.as_deref().is_some_and(|e| e.contains(MOVED_ON))
 }
 
-/// The agent has the reply and could not wake its session: it goes when that next starts.
+/// The agent has the reply and could not wake its session: it goes when that next starts. (`ok`
+/// all the same for a reply with an id.)
 pub(crate) fn is_queued(r: &CommandResult) -> bool {
-    !r.ok && r.error.as_deref().is_some_and(|e| e.contains(REPLY_QUEUED))
+    r.error.as_deref().is_some_and(|e| e.contains(REPLY_QUEUED))
+}
+
+/// Nobody knows whether the session has the reply.
+pub(crate) fn unsure(r: &CommandResult) -> bool {
+    use crate::fleet::claude::reply::REPLY_UNSURE;
+    !r.ok
+        && (r.error.as_deref()).is_some_and(|e| e.contains(REPLY_UNSURE) || e.contains(INTERRUPTED))
 }
 
 /// Files a job's outcome as items and activity, in the session's own profile.
@@ -3625,11 +3633,12 @@ impl Recorder<'_> {
         let failed = match &sent {
             Ok(r) if r.ok => None,
             Ok(r) if is_queued(r) => Some("the reply waits there until the session starts"),
+            Ok(r) if unsure(r) => Some("the reply may not have been delivered"),
             Err(CallError::Timeout) => Some("the reply may not have been delivered"),
             _ => Some("couldn't send the reply"),
         };
         if failed.is_some()
-            && !matches!(&sent, Ok(r) if is_queued(r))
+            && !matches!(&sent, Ok(r) if is_queued(r) || unsure(r))
             && !matches!(&sent, Err(CallError::Timeout))
         {
             let (of, fp) = (sid.to_string(), self.fp.clone());

@@ -4106,6 +4106,9 @@ pub fn valid_move_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// How an agent's answer begins to a command it was running when it stopped: it may have run.
+pub const INTERRUPTED: &str = "it was interrupted";
+
 /// An agent's refusal of a [`Command::Reply`] whose dialog is not the one that is open: nothing was
 /// sent.
 pub const MOVED_ON: &str = "the session has moved on: that dialog is not the one open there";
@@ -4194,7 +4197,7 @@ pub enum Command {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PastedImage>,
-        /// The dialog it answers: the id of its call, or an empty text for words that must not
+        /// The dialog it answers (a question or a plan): the id of its call, or an empty text for words that must not
         /// reach a dialog. The agent refuses with [`MOVED_ON`] when another one (or one at all) is
         /// open right before it sends. `None`, or an older agent: sent whatever is open.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4219,6 +4222,9 @@ pub enum Command {
         /// Named by `[Image #id]` in an answer's words or note.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PastedImage>,
+        /// As a [`Command::Reply`]'s. [`NO_HOOK`] when it went as one of those already.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_id: Option<String>,
     },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn

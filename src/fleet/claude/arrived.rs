@@ -4,56 +4,81 @@
 //! A message sent to a session is an `enqueue` row at once, whether or not a turn runs, and later
 //! the user's message or a `queued_command`. One that answered a dialog is in that call's result
 //! alone, and one for a session that did not run waits in its job's `state.json`.
+//!
+//! The same words may have been sent more than once, on purpose. So each row is given to the reply
+//! known to have been delivered then ([`Other`]), and only one that is left over is the reply
+//! looked for.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde_json::Value;
 
+use super::reply::REPLY_UNSURE;
 use super::state::parse_iso_ms;
 use super::ClaudeCli;
 
 /// Read first of a transcript's end; more when that doesn't reach back far enough.
 const FIRST_READ: u64 = 2_000_000;
-/// A row this close to when another reply had arrived is that one's.
-const OTHERS: u64 = 1_500;
-/// The calls whose result can be the owner's words.
-const DIALOGS: [&str; 2] = [crate::fleet::dialog::TOOL, "ExitPlanMode"];
+/// How long after its row was written a reply may be noted as delivered.
+const NOTED: u64 = 2_000;
+/// Other replies older than this have long been taken by a turn.
+const OTHERS_FOR: u64 = 24 * 60 * 60 * 1000;
+/// Claude Code's plan prompt.
+pub(crate) const PLAN: &str = "ExitPlanMode";
+/// How the result of an approved plan begins, and what comes before the owner's own words in that
+/// of a refused call (Claude Code 2.1.358).
+const APPROVED: &str = "User has approved";
+const REFUSED: &str = "the user said:";
+
+/// Another reply the session has.
+#[derive(Clone, Debug, Default)]
+pub struct Other {
+    /// When it was first tried, and when it was known to be there (Unix ms).
+    pub at: u64,
+    pub sent: u64,
+    /// Whether it says the same, and the same but for what isn't a letter or digit.
+    pub same_words: bool,
+    pub same_letters: bool,
+    /// The dialog it answered.
+    pub dialog: Option<String>,
+}
+
+/// The reply that is looked for.
+pub struct Sought<'a> {
+    pub text: &'a str,
+    /// The dialog it names.
+    pub dialog: Option<&'a str>,
+    /// Since when (Unix ms).
+    pub since: u64,
+    pub others: Vec<Other>,
+}
 
 impl ClaudeCli {
-    /// When `text` got to the session, at `since` (Unix ms) or later; now when it is queued for
-    /// it. `others`: when other replies did, which it is not.
-    pub async fn arrived(
-        &self,
-        session_id: &str,
-        text: &str,
-        since: u64,
-        others: Vec<u64>,
-    ) -> Result<Option<u64>> {
-        let (dir, sid, text) = (
-            self.resolved_config_dir(),
-            session_id.to_owned(),
-            text.to_owned(),
-        );
+    /// When the reply got to the session; now when it is queued for it. Fails where that can't be
+    /// told ([`REPLY_UNSURE`]).
+    pub async fn arrived(&self, session_id: &str, sought: Sought<'_>) -> Result<Option<u64>> {
+        let (dir, sid) = (self.resolved_config_dir(), session_id.to_owned());
+        let (text, dialog) = (sought.text.to_owned(), sought.dialog.map(str::to_owned));
+        let (since, others) = (sought.since, sought.others);
         tokio::task::spawn_blocking(move || {
+            let sought = Sought {
+                text: &text,
+                dialog: dialog.as_deref(),
+                since,
+                others,
+            };
             let job = super::peek::job_for_session(&dir, &sid);
             let state = job.and_then(|j| super::peek::read_state(&dir, &j));
             let queued = state.as_ref().and_then(|s| s.get("queuedPrompt")?.as_str());
-            if queued.is_some_and(|q| Words::of(&text).within(q)) {
-                return Ok(Some(crate::util::now_ms()));
-            }
-            match super::peek::transcript_path(&dir, &sid, state.as_ref()) {
-                Some(path) => Ok(in_transcript(
-                    &end_from(&path, since)?,
-                    &text,
-                    since,
-                    &others,
-                )),
+            let rows = match super::peek::transcript_path(&dir, &sid, state.as_ref()) {
+                Some(path) => end_from(&path, sought.from())?,
                 // A session that never ran has none.
-                None => Ok(None),
-            }
+                None => String::new(),
+            };
+            sought.find(&rows, queued)
         })
         .await?
     }
@@ -82,73 +107,171 @@ fn written(line: &str) -> Option<u64> {
     parse_iso_ms(row.get("timestamp")?.as_str()?)
 }
 
-fn in_transcript(rows: &str, text: &str, since: u64, others: &[u64]) -> Option<u64> {
-    let want = Words::of(text);
-    let mut dialogs: HashSet<String> = HashSet::new();
-    // Those queued, and those that a turn took: the same ones again, or some that never queued.
-    let mut queued = false;
-    let (mut mine, mut taken): (Option<u64>, Option<u64>) = (None, None);
-    for line in rows.lines() {
-        let may_be = [
-            "\"enqueue\"",
-            "\"queued_command\"",
-            "\"user\"",
-            DIALOGS[0],
-            DIALOGS[1],
-        ];
-        if !may_be.iter().any(|w| line.contains(w)) {
-            continue;
-        }
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let of = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or_default();
-        let content = row.pointer("/message/content");
-        let parts = || content.and_then(Value::as_array).into_iter().flatten();
-        if of("type") == "assistant" {
-            for c in parts() {
-                let is = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
-                if is("type") == "tool_use" && DIALOGS.contains(&is("name")) {
-                    dialogs.insert(is("id").to_owned());
-                }
-            }
-            continue;
-        }
-        let Some(at) = parse_iso_ms(of("timestamp")).filter(|at| *at >= since) else {
-            continue;
-        };
-        let another = others.iter().any(|o| o.abs_diff(at) <= OTHERS);
-        let flag = |k: &str| row.get(k).and_then(Value::as_bool) == Some(true);
-        match of("type") {
-            "queue-operation" if of("operation") == "enqueue" && want.are(of("content")) => {
-                queued = true;
-                mine = mine.or((!another).then_some(at));
-            }
-            "attachment" => {
-                let att = &row["attachment"];
-                if att["type"] == "queued_command" && theirs(&att["origin"]) {
-                    let is = !another && want.are(&said(&att["prompt"]));
-                    taken = taken.or(is.then_some(at));
-                }
-            }
-            "user" if !flag("isMeta") && !flag("isSidechain") => {
-                let result = parts().find(|c| c["type"] == "tool_result");
-                if let Some(r) = result {
-                    let id = r["tool_use_id"].as_str().unwrap_or_default();
-                    if dialogs.contains(id) && !another && want.answered(&row, r) {
-                        return Some(at);
-                    }
-                } else if theirs(&row["origin"]) {
-                    // Those queued for a session that did not run are one message.
-                    let said = content.map(said).unwrap_or_default();
-                    let is = !another && (want.within(&said) || want.ran(&said));
-                    taken = taken.or(is.then_some(at));
-                }
-            }
-            _ => {}
-        }
+/// When rows with the words sought were written.
+#[derive(Default)]
+struct Rows {
+    /// Put in the session's queue.
+    queued: Vec<u64>,
+    /// Taken by a turn: those from the queue again, and some that were never in it.
+    taken: Vec<u64>,
+    /// In the result of a dialog, with its id.
+    dialogs: Vec<(u64, String)>,
+}
+
+impl Sought<'_> {
+    /// From when on the transcript is read: the rows of the others with the same words tell which
+    /// are not this one's.
+    fn from(&self) -> u64 {
+        let same = |o: &&Other| o.same_words || o.same_letters;
+        let recent = |o: &&Other| o.sent + OTHERS_FOR > self.since;
+        let others = self.others.iter().filter(same).filter(recent);
+        others.map(|o| o.at).fold(self.since, u64::min)
     }
-    mine.or(taken.filter(|_| !queued))
+
+    fn find(&self, rows: &str, queued: Option<&str>) -> Result<Option<u64>> {
+        let mut found = self.rows(rows)?;
+        let from = self.from();
+        let mut others: Vec<&Other> = (self.others.iter())
+            .filter(|o| o.at >= from && o.dialog.is_none())
+            .collect();
+        let during = |o: &Other, at: u64| (o.at..=o.sent + NOTED).contains(&at);
+
+        for (at, id) in &found.dialogs {
+            if self.dialog == Some(id) && *at >= self.since {
+                return Ok(Some(*at));
+            }
+            if (self.others.iter()).any(|o| o.dialog.as_ref() == Some(id)) {
+                continue;
+            }
+            // One that Claude Code's background service gave the dialog.
+            let its = |o: &&Other| o.same_letters && during(o, *at);
+            match others.iter().position(its) {
+                Some(i) => drop(others.remove(i)),
+                None if *at >= self.since => return Ok(Some(*at)),
+                None => {}
+            }
+        }
+        others.retain(|o| o.same_words);
+
+        // Each row that was queued is taken by a turn later: the same message.
+        let take_after = |taken: &mut Vec<u64>, at: u64| {
+            let i = taken.iter().position(|t| *t >= at);
+            i.map(|i| taken.remove(i)).is_some()
+        };
+        for at in &found.queued {
+            take_after(&mut found.taken, *at);
+        }
+        others.retain(|o| {
+            let its = found.queued.iter().enumerate();
+            let its = its.filter(|(_, at)| during(o, **at));
+            match its.min_by_key(|(_, at)| o.sent.abs_diff(**at)) {
+                Some((i, _)) => {
+                    found.queued.remove(i);
+                    false
+                }
+                None => true,
+            }
+        });
+        others.retain(|o| !take_after(&mut found.taken, o.at));
+        let left = found.queued.iter().chain(&found.taken);
+        if let Some(at) = left.filter(|at| **at >= self.since).min() {
+            return Ok(Some(*at));
+        }
+        // What waits for a session that does not run may be one of the others too.
+        let waits = queued.is_some_and(|q| Words::of(self.text).within(q));
+        Ok((waits && others.is_empty()).then(crate::util::now_ms))
+    }
+
+    fn rows(&self, rows: &str) -> Result<Rows> {
+        let want = Words::of(self.text);
+        let from = self.from();
+        let mut out = Rows::default();
+        // The dialogs so far, and whether each is a plan.
+        let mut asked: HashMap<String, bool> = HashMap::new();
+        for line in rows.lines() {
+            let may_be = [
+                "\"enqueue\"",
+                "\"queued_command\"",
+                "\"user\"",
+                crate::fleet::dialog::TOOL,
+                PLAN,
+            ];
+            if !may_be.iter().any(|w| line.contains(w)) {
+                continue;
+            }
+            let Ok(row) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let of = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or_default();
+            let content = row.pointer("/message/content");
+            let parts = || content.and_then(Value::as_array).into_iter().flatten();
+            if of("type") == "assistant" {
+                for c in parts().filter(|c| c["type"] == "tool_use") {
+                    let is = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
+                    let plan = is("name") == PLAN;
+                    if plan || is("name") == crate::fleet::dialog::TOOL {
+                        asked.insert(is("id").to_owned(), plan);
+                    }
+                }
+                continue;
+            }
+            let Some(at) = parse_iso_ms(of("timestamp")).filter(|at| *at >= from) else {
+                continue;
+            };
+            let flag = |k: &str| row.get(k).and_then(Value::as_bool) == Some(true);
+            match of("type") {
+                "queue-operation" if of("operation") == "enqueue" && want.are(of("content")) => {
+                    out.queued.push(at);
+                }
+                "attachment" => {
+                    let att = &row["attachment"];
+                    if att["type"] == "queued_command"
+                        && theirs(&att["origin"])
+                        && want.are(&said(&att["prompt"]))
+                    {
+                        out.taken.push(at);
+                    }
+                }
+                "user" if !flag("isMeta") && !flag("isSidechain") => {
+                    if let Some(r) = parts().find(|c| c["type"] == "tool_result") {
+                        let id = r["tool_use_id"].as_str().unwrap_or_default();
+                        let Some(plan) = asked.get(id) else {
+                            continue;
+                        };
+                        let named = self.dialog == Some(id);
+                        if want.answered(&row, r, *plan, named)? {
+                            out.dialogs.push((at, id.to_owned()));
+                        }
+                    } else if theirs(&row["origin"]) {
+                        // Those queued for a session that did not run are one message.
+                        let said = content.map(said).unwrap_or_default();
+                        if want.within(&said) || want.ran(&said) {
+                            out.taken.push(at);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// `text` as two replies are compared: the same however it is spaced and wherever its images are
+/// kept.
+pub(crate) fn even(text: &str) -> String {
+    Words::of(text).lines.join("\n")
+}
+
+/// [`even`], its letters and digits alone: an answer to a question that takes several is written
+/// with its parts in quotes.
+pub(crate) fn letters(text: &str) -> String {
+    let all = even(text);
+    let bare: String = all.chars().filter(|c| c.is_alphanumeric()).collect();
+    match bare.is_empty() {
+        true => all,
+        false => bare,
+    }
 }
 
 /// Whether a message is a person's: Claude Code says so, or says nothing.
@@ -222,24 +345,39 @@ impl Words {
         self.are(format!("{name} {args}").trim())
     }
 
-    /// Whether they are what the dialog with this `result` was answered.
-    fn answered(&self, row: &Value, result: &Value) -> bool {
-        // An answer to a question that takes several is written with its parts in quotes.
-        let bare = |t: &str| -> String {
-            let lines = Words::of(t).lines.concat();
-            lines.chars().filter(|c| c.is_alphanumeric()).collect()
-        };
-        let mine = bare(&self.lines.join("\n"));
-        if mine.is_empty() {
-            return false;
+    /// Whether they are what the dialog with this `result` was answered: a `plan`, or a question.
+    /// `named`: they are for that very dialog.
+    fn answered(&self, row: &Value, result: &Value, plan: bool, named: bool) -> Result<bool> {
+        let text = said(&result["content"]);
+        if let Some((_, theirs)) = text.split_once(REFUSED) {
+            return Ok(self.within(theirs));
         }
-        match row
-            .pointer("/toolUseResult/answers")
-            .and_then(Value::as_object)
-        {
-            Some(a) => (a.values().filter_map(Value::as_str)).any(|a| bare(a) == mine),
-            None => bare(&said(&result["content"])).contains(&mine),
+        if plan {
+            if !text.trim_start().starts_with(APPROVED) {
+                return Ok(false);
+            }
+            let first = self.lines.first().map(String::as_str).unwrap_or_default();
+            let word = first
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or_default()
+                .to_lowercase();
+            let is = |words: &[&str]| words.contains(&word.as_str());
+            if is(&[
+                "yes", "y", "ok", "okay", "approve", "approved", "go", "sure", "lgtm",
+            ]) {
+                return Ok(true);
+            }
+            if named && !is(&["no", "n", "not", "don", "stop", "wait", "keep"]) {
+                bail!("the plan was approved, perhaps by this reply; {REPLY_UNSURE}");
+            }
+            return Ok(false);
         }
+        let mine = letters(&self.lines.join("\n"));
+        let answers = row.pointer("/toolUseResult/answers");
+        let given = answers.and_then(Value::as_object).into_iter().flatten();
+        let mut given = given.filter_map(|(_, v)| v.as_str());
+        Ok(!mine.is_empty() && given.any(|v| letters(v) == mine))
     }
 }
 
@@ -265,9 +403,34 @@ mod tests {
                "message": {"role": "user", "content": text}})
     }
 
-    fn found(rows: &[Value], text: &str, others: &[u64]) -> bool {
+    fn seek(rows: &[Value], sought: Sought<'_>) -> Result<Option<u64>> {
         let rows: String = rows.iter().map(|r| format!("{r}\n")).collect();
-        in_transcript(&rows, text, T0, others).is_some()
+        let at = sought.find(&rows, None)?;
+        Ok(at.map(|at| at - T0))
+    }
+
+    fn sought<'a>(text: &'a str, others: &[Other]) -> Sought<'a> {
+        Sought {
+            text,
+            dialog: None,
+            since: T0,
+            others: others.to_vec(),
+        }
+    }
+
+    fn found(rows: &[Value], text: &str) -> bool {
+        seek(rows, sought(text, &[])).unwrap().is_some()
+    }
+
+    /// Another reply with the same words, tried and there at these times.
+    fn other(at: i64, sent: u64) -> Other {
+        Other {
+            at: T0.saturating_add_signed(at),
+            sent: T0 + sent,
+            same_words: true,
+            same_letters: true,
+            dialog: None,
+        }
     }
 
     #[test]
@@ -282,11 +445,8 @@ mod tests {
             taken,
             blocks,
         ] {
-            assert!(
-                found(std::slice::from_ref(&row), "Paint it blue", &[]),
-                "{row}"
-            );
-            assert!(!found(&[row], "Paint it red", &[]));
+            assert!(found(std::slice::from_ref(&row), "Paint it blue"), "{row}");
+            assert!(!found(&[row], "Paint it red"));
         }
         // Not before it was sent, nor what others said.
         let peer = json!({"type": "user", "timestamp": at(5), "origin": {"kind": "peer"},
@@ -298,10 +458,7 @@ mod tests {
         let mut before = typed(0, "Paint it blue");
         before["timestamp"] = json!("2026-11-30T00:00:00.000Z");
         for row in [peer, meta, output, before] {
-            assert!(
-                !found(std::slice::from_ref(&row), "Paint it blue", &[]),
-                "{row}"
-            );
+            assert!(!found(std::slice::from_ref(&row), "Paint it blue"), "{row}");
         }
     }
 
@@ -309,22 +466,21 @@ mod tests {
     fn images_commands_and_joined_messages_are_told() {
         let sent = "[Image #1] like this? [Image: source: /t/aa-1.png]";
         let there = "[Image #1] like this? [Image: source: /t/bb-1.png]";
-        assert!(found(&[queued(5, there)], sent, &[]));
+        assert!(found(&[queued(5, there)], sent));
         // An image alone.
         assert!(found(
             &[queued(5, "[Image: source: /t/b.png]")],
-            "[Image: source: /t/a.png]",
-            &[]
+            "[Image: source: /t/a.png]"
         ));
-        assert!(!found(&[queued(5, "")], "[Image: source: /t/a.png]", &[]));
+        assert!(!found(&[queued(5, "")], "[Image: source: /t/a.png]"));
         let ran =
             "<command-name>/compact</command-name>\n<command-args>keep the plan</command-args>";
-        assert!(found(&[typed(5, ran)], "/compact keep the plan", &[]));
-        assert!(!found(&[typed(5, ran)], "/compact", &[]));
+        assert!(found(&[typed(5, ran)], "/compact keep the plan"));
+        assert!(!found(&[typed(5, ran)], "/compact"));
         // Two that waited for a session that did not run.
         let both = "First this.\nThen\nthat.";
-        assert!(found(&[typed(5, both)], "Then\nthat.", &[]));
-        assert!(!found(&[typed(5, both)], "that", &[]));
+        assert!(found(&[typed(5, both)], "Then\nthat."));
+        assert!(!found(&[typed(5, both)], "that"));
     }
 
     #[test]
@@ -336,28 +492,109 @@ mod tests {
                 {"type": "tool_result", "tool_use_id": "t1", "content": "Answered."}]},
                 "toolUseResult": {"answers": {"Which fruits?": answer}}})
         };
-        assert!(found(&[ask.clone(), end("Plum")], "Plum", &[]));
+        assert!(found(&[ask.clone(), end("Plum")], "Plum"));
         assert!(found(
             &[ask.clone(), end("Plum, \"mango, ripe\"")],
-            "Plum, mango, ripe",
-            &[]
+            "Plum, mango, ripe"
         ));
-        assert!(!found(&[ask.clone(), end("Apple")], "Plum", &[]));
-        let plan = json!({"type": "assistant", "message": {"content": [
-            {"type": "tool_use", "id": "p1", "name": "ExitPlanMode", "input": {}}]}});
-        let no = json!({"type": "user", "timestamp": at(9), "message": {"content": [
-            {"type": "tool_result", "tool_use_id": "p1", "content": "Rejected: smaller steps"}]}});
-        assert!(found(&[plan, no], "smaller steps", &[]));
+        assert!(!found(&[ask.clone(), end("Apple")], "Plum"));
     }
 
-    /// The same words under another id are another message, also once a turn takes them.
+    /// Each row is one reply's, whatever other replies said right then.
     #[test]
-    fn the_same_words_of_another_reply_do_not_count() {
-        let rows = [queued(5_000, "yes"), typed(60_000, "yes")];
-        assert!(found(&rows, "yes", &[]));
-        assert!(!found(&rows, "yes", &[T0 + 5_100]));
-        let both = [queued(5_000, "yes"), queued(9_000, "yes")];
-        assert!(found(&both, "yes", &[T0 + 5_100]));
+    fn each_of_the_same_words_is_found_once() {
+        let at = |rows: &[Value], others: &[Other]| seek(rows, sought("yes", others)).unwrap();
+        let one = [queued(5_000, "yes"), typed(60_000, "yes")];
+        assert_eq!(at(&one, &[]), Some(5_000));
+        assert_eq!(at(&one, &[other(4_900, 5_100)]), None, "the other's, twice");
+        // Not the row of one that says something else, sent right before.
+        let mut else_ = other(4_900, 5_100);
+        (else_.same_words, else_.same_letters) = (false, false);
+        assert_eq!(at(&one, &[else_]), Some(5_000));
+        let both = [
+            queued(5_000, "yes"),
+            queued(5_200, "yes"),
+            typed(9_000, "yes"),
+        ];
+        assert_eq!(at(&both, &[other(4_900, 5_100)]), Some(5_200));
+        assert_eq!(at(&both, &[other(4_900, 5_100), other(5_150, 5_300)]), None);
+        // Queued long before this one was sent, and taken by a turn since.
+        let long_ago = [queued(0, "yes"), typed(60_000, "yes")];
+        let since = |others: Vec<Other>| Sought {
+            since: T0 + 30_000,
+            ..sought("yes", &others)
+        };
+        let rows = long_ago.clone();
+        assert_eq!(seek(&rows, since(vec![other(0, 100)])).unwrap(), None);
+        // One that waited for its session to start was never queued there.
+        assert_eq!(at(&[typed(60_000, "yes")], &[other(4_900, 5_100)]), None);
+    }
+
+    #[test]
+    fn what_waits_for_a_session_to_start_may_be_anothers() {
+        let look = |others: &[Other]| sought("yes", others).find("", Some("First.\nyes")).unwrap();
+        assert!(look(&[]).is_some());
+        assert!(look(&[other(100, 200)]).is_none());
+    }
+
+    #[test]
+    fn a_dialogs_answer_is_the_reply_it_was_given() {
+        let ask = json!({"type": "assistant", "timestamp": at(0), "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "AskUserQuestion", "input": {}}]}});
+        let end = json!({"type": "user", "timestamp": at(9_000), "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "Answered."}]},
+                "toolUseResult": {"answers": {"Which color?": "Blue"}}});
+        let rows = [ask, end];
+        let into = Other {
+            dialog: Some("t1".into()),
+            ..other(8_000, 9_500)
+        };
+        let blue = |others: &[Other]| seek(&rows, sought("Blue", others)).unwrap();
+        assert_eq!(blue(&[]), Some(9_000));
+        assert_eq!(blue(std::slice::from_ref(&into)), None);
+        assert_eq!(
+            blue(&[other(8_000, 9_500)]),
+            None,
+            "by the background service"
+        );
+        // It names that dialog, which has this very answer.
+        let named = Sought {
+            dialog: Some("t1"),
+            ..sought("Blue", &[into])
+        };
+        assert_eq!(seek(&rows, named).unwrap(), Some(9_000));
+    }
+
+    #[test]
+    fn a_plans_result_has_the_owners_words_or_an_approval() {
+        let plan = json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "p1", "name": "ExitPlanMode", "input": {}}]}});
+        let end = |text: &str| {
+            let end = json!({"type": "user", "timestamp": at(9), "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "p1", "content": text}]}});
+            [plan.clone(), end]
+        };
+        let no =
+            "The user doesn't want to proceed with this tool use. To tell you how to proceed, \
+                  the user said:\nNo, keep planning: smaller steps";
+        let yes = "User has approved your plan. You can now start coding.";
+        for (result, text, is) in [
+            (no, "No, keep planning: smaller steps", true),
+            (no, "smaller steps", false),
+            (no, "no", false),
+            (yes, "no", false),
+            (yes, "now", false),
+            (yes, "Yes, go ahead with the plan.", true),
+        ] {
+            assert_eq!(found(&end(result), text), is, "{text}");
+        }
+        let named = |text| Sought {
+            dialog: Some("p1"),
+            ..sought(text, &[])
+        };
+        assert_eq!(seek(&end(yes), named("No, wait.")).unwrap(), None);
+        let e = seek(&end(yes), named("Looks right to me.")).unwrap_err();
+        assert!(e.to_string().contains(REPLY_UNSURE), "{e}");
     }
 
     #[test]
@@ -372,10 +609,11 @@ mod tests {
         }
         std::fs::write(&path, all).unwrap();
         let end = end_from(&path, T0 + 1_000).unwrap();
-        assert_eq!(
-            in_transcript(&end, "yes", T0 + 1_000, &[]),
-            Some(T0 + 5_000)
-        );
+        let sought = Sought {
+            since: T0 + 1_000,
+            ..sought("yes", &[])
+        };
+        assert_eq!(sought.find(&end, None).unwrap(), Some(T0 + 5_000));
         let end = end_from(&path, T0 + 10_000).unwrap();
         assert!(end.len() < 3_000_000, "no more than needed");
     }

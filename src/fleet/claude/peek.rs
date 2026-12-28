@@ -117,7 +117,7 @@ impl ClaudeCli {
 }
 
 /// Whether `want` is the id of the dialog that job `job_id` of `session_id` has open now, or it is
-/// empty and none is: read from the files, for right before words go there. In doubt, no.
+/// empty and none is; or that of its open plan. Read from the files, for right before words go there. In doubt, no.
 pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want: &str) -> bool {
     let state = read_state(config_dir, job_id);
     let path = transcript_path(config_dir, session_id, state.as_ref());
@@ -128,6 +128,9 @@ pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want:
     let peek = parse_live(&text, 1, |uuid| {
         live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
     });
+    if !want.is_empty() && plan_is(&path, want) {
+        return true;
+    }
     match peek.question {
         Some(q) => q.tool_use_id == want,
         None => {
@@ -140,6 +143,13 @@ pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want:
                 && !(running && of("state") == Some("blocked"))
         }
     }
+}
+
+/// Whether the plan prompt with the id `want` is the one that is open: the last, with no result yet
+/// and no word of the owner's since.
+fn plan_is(path: &Path, want: &str) -> bool {
+    let plans = dialogs_of(path, super::arrived::PLAN);
+    plans.is_some_and(|p| p.open.last().is_some_and(|(id, _)| id == want))
 }
 
 /// The question dialogs in a transcript's end.
@@ -201,13 +211,16 @@ impl DialogDone {
 /// The question dialogs of the live conversation in the transcript at `path`. A dialog the owner
 /// wrote after (the session was stopped at it, and goes on without it) is not open.
 pub fn dialogs(path: &Path) -> Option<DialogRows> {
+    dialogs_of(path, crate::fleet::dialog::TOOL)
+}
+
+/// [`dialogs`], of the calls of `tool`.
+fn dialogs_of(path: &Path, tool: &str) -> Option<DialogRows> {
     let text = read_tail(path)?;
     let live = super::chain::open(path).ok();
     let mut out = DialogRows::default();
     for line in text.lines() {
-        if !line.contains(crate::fleet::dialog::TOOL)
-            && !line.contains("\"tool_result\"")
-            && !line.contains("\"human\"")
+        if !line.contains(tool) && !line.contains("\"tool_result\"") && !line.contains("\"human\"")
         {
             continue;
         }
@@ -227,7 +240,7 @@ pub fn dialogs(path: &Path) -> Option<DialogRows> {
         for c in content.into_iter().flatten() {
             let of = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
             match of("type") {
-                "tool_use" if of("name") == crate::fleet::dialog::TOOL => {
+                "tool_use" if of("name") == tool => {
                     let questions = c.pointer("/input/questions").cloned();
                     out.open
                         .push((of("id").to_owned(), questions.unwrap_or_default()));

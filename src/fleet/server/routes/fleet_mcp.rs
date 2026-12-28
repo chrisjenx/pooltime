@@ -2524,6 +2524,7 @@ mod tests {
                 dialog: "t1".into(),
                 answers: serde_json::from_value(answers).unwrap(),
                 images: Vec::new(),
+                send_id: None,
             };
             assert_eq!(*seen.lock().unwrap(), [want]);
         }

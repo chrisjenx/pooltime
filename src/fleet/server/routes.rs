@@ -1459,8 +1459,22 @@ async fn session_action(
     let machine = {
         let reg = state.registry();
         let now = Instant::now();
-        reg.holder(&session_id, now)
-            .ok_or_else(|| no_holder(&reg, &session_id, now))?
+        reg.holder(&session_id, now).ok_or_else(|| {
+            let e = no_holder(&reg, &session_id, now);
+            let away = action == "reply" && reg.offline_holder(&session_id, now).is_some();
+            let again = matches!(
+                command,
+                Command::Reply {
+                    tried_ms_ago: Some(_),
+                    ..
+                }
+            );
+            match (away, again) {
+                (true, true) => unsure(e.message()),
+                (true, false) => e.coded(assistant::TRY_AGAIN),
+                (false, _) => e,
+            }
+        })?
     };
     // Stopping, restoring, cutting and restarting a long session takes a while: wait for the
     // whole of the agent's budget for it, so the view gets the answer (and its prompt) rather
@@ -1491,38 +1505,11 @@ async fn session_action(
             .await
             .map(|p| (a.clone(), p, text.clone()));
     }
-    let out = match &command {
-        Command::Reply {
-            dialog: Some(dialog),
-            images,
-            ..
-        } => {
-            let given = if answers.is_empty() {
-                Ok(false)
-            } else {
-                let answers = (&answers[..], &images[..]);
-                assistant::give_answers(&state, &machine, &session_id, answers, dialog).await
-            };
-            match given {
-                Ok(true) => Ok(Json(CommandOutcome {
-                    machine,
-                    result: CommandResult {
-                        ok: true,
-                        session_id: Some(session_id.clone()),
-                        ..CommandResult::default()
-                    },
-                    placement: None,
-                })),
-                Ok(false) => match run_command_for(&state, machine, command.clone(), wait).await {
-                    Ok(Json(o)) if crate::fleet::server::assistant::run::moved_on(&o.result) => {
-                        Err(assistant::dialog_over())
-                    }
-                    out => out,
-                },
-                Err(e) => Err(e),
-            }
+    let out = match command {
+        command @ Command::Reply { .. } => {
+            view_reply(&state, machine, &session_id, command, &answers, wait).await
         }
-        _ => run_command_for(&state, machine, command, wait).await,
+        command => run_command_for(&state, machine, command, wait).await,
     };
     if repinned && out.as_ref().is_ok_and(|o| o.result.ok) {
         if let Err(e) = state.forget_pin_place(&session_id) {
@@ -1536,6 +1523,116 @@ async fn session_action(
         }
     }
     out
+}
+
+/// A view's reply: `answers` to the dialog it names, each to its question, or else the text.
+/// Refused with a code where a view that keeps the reply can tell what to do with it: the dialog
+/// is over, or [`assistant::TRY_AGAIN`]. `504`: nobody knows whether the session has it.
+async fn view_reply(
+    state: &Shared,
+    machine: String,
+    session_id: &str,
+    command: Command,
+    answers: &[crate::fleet::dialog::DialogAnswer],
+    wait: Duration,
+) -> Result<Json<CommandOutcome>, ApiError> {
+    use crate::fleet::server::assistant::run;
+    let Command::Reply {
+        images,
+        dialog,
+        send_id,
+        tried_ms_ago,
+        ..
+    } = &command
+    else {
+        unreachable!("only called for a reply");
+    };
+    let (once, again) = (send_id.is_some(), tried_ms_ago.is_some());
+    let mut over = None;
+    if let (Some(dialog), false) = (
+        dialog.as_deref().filter(|d| !d.is_empty()),
+        answers.is_empty(),
+    ) {
+        let to = (dialog, send_id.as_deref());
+        match assistant::give_answers(state, &machine, session_id, (answers, images), to).await {
+            Ok(true) => {
+                return Ok(Json(CommandOutcome {
+                    machine,
+                    result: CommandResult {
+                        ok: true,
+                        session_id: Some(session_id.to_owned()),
+                        ..CommandResult::default()
+                    },
+                    placement: None,
+                }))
+            }
+            Ok(false) => {}
+            // Unless it was their text that answered it: the machine knows.
+            Err(e) if again && assistant::is_over(&e) => over = Some(e),
+            Err(e) if again => return Err(unsure(e.message())),
+            Err(e) => return Err(e),
+        }
+    }
+    let for_dialog = dialog.is_some();
+    let passing =
+        |why: String| ApiError::new(StatusCode::CONFLICT, why).coded(assistant::TRY_AGAIN);
+    let result = match state.call(&machine, command, wait).await {
+        Ok(r) => r,
+        Err(CallError::Enqueue(e @ super::registry::EnqueueError::Offline(_))) => {
+            return Err(match again {
+                true => unsure(&e.to_string()),
+                false => passing(e.to_string()),
+            })
+        }
+        Err(CallError::Enqueue(e)) if again => return Err(unsure(&e.to_string())),
+        Err(CallError::Enqueue(e)) => return Err(e.into()),
+        Err(CallError::Timeout) => {
+            return Err(ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("machine {machine} did not answer in time"),
+            ))
+        }
+    };
+    if for_dialog && run::moved_on(&result) {
+        return Err(over.unwrap_or_else(assistant::dialog_over));
+    }
+    match result.error.as_deref() {
+        Some(_) if once && run::unsure(&result) => Err(unsure("it did not say")),
+        // Also for one sent before: its machine looked for it first.
+        Some(why) if once && !result.ok && passes(why) => Err(passing(why.to_owned())),
+        _ => Ok(Json(CommandOutcome {
+            machine,
+            result,
+            placement: None,
+        })),
+    }
+}
+
+/// Nobody knows whether the session has a reply: also when one that was sent before can't be asked
+/// about now, as it may have arrived then.
+fn unsure(why: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        format!("the session may have the reply already, and nobody can tell now: {why}"),
+    )
+}
+
+/// Whether what kept a machine from delivering a reply is over by itself after a while.
+fn passes(why: &str) -> bool {
+    [
+        // `claude::lock`: a move, a rewind, a restart.
+        "while it moves to",
+        "is being moved to",
+        "try again when",
+        // `claude::reply` and `claude::actions`: a session that was not up in time.
+        "gave up waiting for the session",
+        "no time left to send",
+        "took too long",
+        // `agent::replies`: a full disk, say.
+        "keep replies.json",
+    ]
+    .iter()
+    .any(|w| why.contains(w))
 }
 
 /// Calls an admin may make on the pool this server runs in: its status and usage, signing

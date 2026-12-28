@@ -1,12 +1,12 @@
-//! What became of the replies sent here under an id of their sender's
-//! ([`Command::Reply`](crate::fleet::proto::Command)'s `send_id`), so that one sent again is not
-//! delivered again: `replies.json` in the fleet folder. It has ids and times, never words.
+//! What became of the replies sent here ([`Command::Reply`](crate::fleet::proto::Command)), so that
+//! one sent again under the same `send_id` is not delivered again: `replies.json` in the fleet
+//! folder. It has ids, times and a fingerprint of the words, never the words.
 //!
-//! A reply is marked as tried before it goes and as sent once the session has it. One that was
-//! only tried (the agent stopped meanwhile, the background service never answered) may have
-//! arrived: the session's transcript tells ([`crate::fleet::claude::arrived`]). So does it for one
-//! that this file knows nothing of and that was sent before, as its session was on another machine
-//! then. Losing the file is therefore no harm.
+//! A reply is noted as tried before it goes and as sent once the session has it. One that was only
+//! tried (the agent stopped meanwhile, the background service never answered) may have arrived:
+//! the session's transcript tells ([`crate::fleet::claude::arrived`]). So it does for one that this
+//! file knows nothing of and that was sent before, as its session was on another machine then.
+//! Where the same words were sent more than once, the other notes say which row is whose.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -15,16 +15,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::OwnedMutexGuard;
 
 use super::dialogs::Dialogs;
 use crate::fleet::claude::actions::{REPLY_DEADLINE, REPLY_QUEUED};
+use crate::fleet::claude::arrived::{even, letters, Other, Sought};
 use crate::fleet::claude::reply::REPLY_UNSURE;
 use crate::fleet::claude::ClaudeCli;
-use crate::fleet::dialog;
-use crate::fleet::proto::{PastedImage, ANSWER_UNSURE};
+use crate::fleet::dialog::{self, DialogAnswer};
+use crate::fleet::proto::{CommandResult, PastedImage, ANSWER_UNSURE, NO_HOOK};
 use crate::fsutil::{atomic_write, FileLock};
-use crate::util::now_ms;
+use crate::util::{now_ms, random_hex};
 
 const FILE: &str = "replies.json";
 /// Longer than a view keeps trying.
@@ -37,9 +39,45 @@ pub struct Tried {
     session: String,
     /// When it was first tried, in Unix ms.
     pub at: u64,
+    /// When the last try began, and when it ended without the session having it for sure. None:
+    /// it runs, or its agent stopped.
+    last: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<u64>,
     /// When the session had it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<u64>,
+    /// It went as a text, not only as answers to a dialog's questions.
+    #[serde(default)]
+    text: bool,
+    /// The dialog that has it as its answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dialog: Option<String>,
+    /// [`mark`]s of its words, and of their letters and digits alone.
+    words: String,
+    letters: String,
+}
+
+/// A fingerprint of `words` that only tells whether other words are the same: made with the
+/// reply's own `id`, so two replies' can't be compared by themselves.
+fn mark(id: &str, words: &str) -> String {
+    hex::encode(&Sha256::digest(format!("{id}\n{words}").as_bytes())[..12])
+}
+
+impl Tried {
+    fn new(id: &str, session: &str, text: &str, at: u64) -> Tried {
+        Tried {
+            session: session.to_owned(),
+            at,
+            last: at,
+            ended: None,
+            sent: None,
+            text: false,
+            dialog: None,
+            words: mark(id, &even(text)),
+            letters: mark(id, &letters(text)),
+        }
+    }
 }
 
 /// The replies of the agent whose folder is `dir`.
@@ -81,43 +119,50 @@ impl Replies {
         self.read().remove(id)
     }
 
-    /// When the session had its other replies: a row of its transcript from right then is not of
-    /// the one with this `id`. Blocking.
-    pub fn others(&self, id: &str, session: &str) -> Vec<u64> {
+    /// The other replies its session has, beside the one with this `id` and `text`. Blocking.
+    fn others(&self, id: &str, session: &str, text: &str) -> Vec<Other> {
+        let (words, bare) = (even(text), letters(text));
         let all = self.read().into_iter();
         all.filter(|(i, t)| i != id && t.session == session)
-            .filter_map(|(_, t)| t.sent)
+            .filter_map(|(i, t)| {
+                Some(Other {
+                    at: t.at,
+                    sent: t.sent?,
+                    same_words: t.words == mark(&i, &words),
+                    same_letters: t.letters == mark(&i, &bare),
+                    dialog: t.dialog,
+                })
+            })
             .collect()
     }
 
-    /// Mark it as about to go, unless it was before. Blocking.
-    pub fn trying(&self, id: &str, session: &str, at: u64) -> anyhow::Result<()> {
-        self.change(at, |all| {
-            all.entry(id.to_owned()).or_insert_with(|| Tried {
-                session: session.to_owned(),
-                at,
-                sent: None,
-            });
-        })
+    /// Blocking.
+    fn put(&self, id: &str, t: Tried) -> anyhow::Result<()> {
+        let now = t.at.max(t.last);
+        let kept = || -> anyhow::Result<()> {
+            // Another agent process may run here for a moment, while one takes over.
+            let _lock = FileLock::acquire(&self.dir.join("replies.lock"))?;
+            let mut all = self.read();
+            all.insert(id.to_owned(), t);
+            all.retain(|_, t| now.saturating_sub(t.last) < KEEP_MS);
+            if all.len() > MAX_KEPT {
+                let mut ages: Vec<u64> = all.values().map(|t| t.last).collect();
+                ages.sort_unstable();
+                let oldest = ages[ages.len() - MAX_KEPT];
+                all.retain(|_, t| t.last >= oldest);
+            }
+            atomic_write(&self.dir.join(FILE), &serde_json::to_vec(&all)?, 0o600)?;
+            Ok(())
+        };
+        kept().with_context(|| format!("keep {FILE}"))
     }
 
-    /// The session has it. Blocking.
-    pub fn sent(&self, id: &str, session: &str, now: u64) -> anyhow::Result<()> {
-        self.change(now, |all| {
-            let t = all.entry(id.to_owned()).or_insert_with(|| Tried {
-                session: session.to_owned(),
-                at: now,
-                sent: None,
-            });
-            t.sent = Some(now);
-        })
-    }
-
-    /// Nothing of it was delivered. Blocking.
-    pub fn forget(&self, id: &str, now: u64) -> anyhow::Result<()> {
-        self.change(now, |all| {
-            all.remove(id);
-        })
+    /// [`Self::put`], for a reply that is on its way already. Without the note it still counts as
+    /// tried, and is looked for when it is sent again.
+    fn note(&self, id: &str, t: Tried) {
+        if let Err(e) = self.put(id, t) {
+            tracing::warn!("{e:#}");
+        }
     }
 
     fn read(&self) -> BTreeMap<String, Tried> {
@@ -130,39 +175,17 @@ impl Replies {
             BTreeMap::new()
         })
     }
-
-    fn change(
-        &self,
-        now: u64,
-        edit: impl FnOnce(&mut BTreeMap<String, Tried>),
-    ) -> anyhow::Result<()> {
-        let kept = || -> anyhow::Result<()> {
-            // Another agent process may run here for a moment, while one takes over.
-            let _lock = FileLock::acquire(&self.dir.join("replies.lock"))?;
-            let was = self.read();
-            let mut all = was.clone();
-            edit(&mut all);
-            all.retain(|_, t| now.saturating_sub(t.at) < KEEP_MS);
-            if all.len() > MAX_KEPT {
-                let mut ages: Vec<u64> = all.values().map(|t| t.at).collect();
-                ages.sort_unstable();
-                let oldest = ages[ages.len() - MAX_KEPT];
-                all.retain(|_, t| t.at >= oldest);
-            }
-            if all != was {
-                atomic_write(&self.dir.join(FILE), &serde_json::to_vec(&all)?, 0o600)?;
-            }
-            Ok(())
-        };
-        kept().with_context(|| format!("keep {FILE}"))
-    }
 }
 
-/// How far apart two machines' clocks may be, and how long a view's request may take to get here:
-/// a reply first sent to a machine its session has left may show this much earlier.
-const SKEW_MS: u64 = 10_000;
-/// How long a reply that was tried may take to show in its session.
-const SETTLE_MS: u64 = if cfg!(test) { 300 } else { 5_000 };
+/// How much earlier than a view says a reply may have been sent first: its request to do it again
+/// can take that long to get here (a slow phone, a machine that was away), and two machines'
+/// clocks differ.
+const MARGIN_MS: u64 = 120_000;
+/// How long after a try ended the reply may still show in its session: clearly longer than the
+/// background service is waited for ([`crate::fleet::claude::reply`]), which may still have taken it.
+const SETTLE_MS: u64 = if cfg!(test) { 300 } else { 15_000 };
+/// The most that is waited for that here. Past it nobody can tell yet.
+const SETTLE_WAIT: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 20_000 });
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
 
 /// A reply for a session on this machine.
@@ -179,39 +202,35 @@ pub struct Outgoing<'a> {
 }
 
 impl Outgoing<'_> {
-    /// Deliver it within `budget`: to the hook that waits beside the session's open question, or
-    /// else through Claude Code's background service.
-    pub async fn deliver(&self, budget: Duration) -> anyhow::Result<()> {
-        self.deliver_by(Instant::now() + budget, false).await
-    }
-
-    /// `again`: it was tried before, and has not shown in the session.
-    async fn deliver_by(&self, until: Instant, again: bool) -> anyhow::Result<()> {
-        if self.to_hook(again).await? {
+    /// Deliver it: to the hook that waits beside the session's open question, or else through
+    /// Claude Code's background service. Answers the dialog that has it, for a hook.
+    async fn to_session(&self, by: &str, until: Instant) -> anyhow::Result<Option<String>> {
+        if let Some(dialog) = self.to_hook(by).await? {
             crate::fleet::claude::model::note_reply(self.session);
-            return Ok(());
+            return Ok(Some(dialog));
         }
         let text = super::images::attach(&self.image_dir, self.text, self.images)?;
         let left = until.saturating_duration_since(Instant::now());
         self.cli
             .reply_with(self.session, &text, self.dialog, left)
-            .await
+            .await?;
+        Ok(None)
     }
 
-    /// Whether a hook took it as the answer to the session's only question. The background
+    /// The dialog whose hook took it as the answer to the session's only question. The background
     /// service would answer that too, but not while something else is open in front of it (a
     /// subagent's permission prompt, say): then Claude Code queues the words behind the question,
     /// which goes on waiting for an answer.
-    async fn to_hook(&self, again: bool) -> anyhow::Result<bool> {
+    async fn to_hook(&self, by: &str) -> anyhow::Result<Option<String>> {
         if self.text.trim().is_empty() || slash_command(self.text) {
-            return Ok(false);
+            return Ok(None);
         }
-        let asked = self.dialogs.only_question(self.session, self.dialog, again);
+        let asked = self.dialogs.only_question(self.session, self.dialog, by);
         let Some((id, question)) = asked else {
-            return Ok(false);
+            return Ok(None);
         };
         let Ok(transcript) = self.cli.transcript_file(self.session, None).await else {
-            return Ok(false);
+            return Ok(None);
         };
         let answers = [dialog::from_text(&question, self.text)];
         let r = self
@@ -222,7 +241,7 @@ impl Outgoing<'_> {
                 &id,
                 &answers,
                 self.images,
-                &self.image_dir,
+                (&self.image_dir, Some(by)),
             )
             .await;
         let why = r.error.as_deref().unwrap_or_default();
@@ -234,78 +253,205 @@ impl Outgoing<'_> {
         if why == ANSWER_UNSURE {
             bail!("the session did not confirm the answer; {REPLY_UNSURE}");
         }
-        // Otherwise nothing of it was used: it goes as any other.
-        Ok(r.ok)
+        // Otherwise nothing of it was used: it goes as any other. So does one that only says the
+        // same as an answer that was faster, unless it is for that very dialog.
+        let its = self.dialog.is_some() || self.dialogs.was_given(&id, by);
+        Ok((r.ok && its).then_some(id))
     }
 
-    /// [`Self::deliver`], once for each `id` however often it is asked for. `tried_ago`: it was
-    /// sent before, first that many ms ago. Answers what is worth a note, if anything.
-    pub async fn deliver_once(
+    /// Deliver it, once for each `id` however often it is asked for. `tried_ago`: it was sent
+    /// before, first that many ms ago. Answers what is worth a note, if anything.
+    pub async fn deliver(
         &self,
         fleet_dir: &Path,
-        id: &str,
+        id: Option<&str>,
         tried_ago: Option<u64>,
     ) -> anyhow::Result<Option<String>> {
         let until = Instant::now() + REPLY_DEADLINE;
         let book = Replies::new(fleet_dir);
-        let Ok(_turn) = tokio::time::timeout(REPLY_DEADLINE, book.turn(id)).await else {
-            bail!("the reply is still being sent");
+        let Some(id) = id else {
+            // Nobody asks for it again, but its row in the transcript is no other reply's.
+            let id = format!(":reply-{}", random_hex(8));
+            let tried = Tried::new(&id, self.session, self.text, now_ms());
+            let dialog = self.to_session(&id, until).await?;
+            book.note(
+                &id,
+                Tried {
+                    sent: Some(now_ms()),
+                    text: true,
+                    dialog,
+                    ..tried
+                },
+            );
+            return Ok(None);
         };
-        let now = now_ms();
+        let Ok(_turn) = tokio::time::timeout(REPLY_DEADLINE, book.turn(id)).await else {
+            bail!("the reply is still being sent; {REPLY_UNSURE}");
+        };
         let known = book.get(id);
         if known.as_ref().is_some_and(|t| t.sent.is_some()) {
             tracing::info!(session = %self.session, "a reply sent again was delivered before");
             return Ok(None);
         }
-        // From when it may show, and when it was first sent.
-        let tried = match (known, tried_ago) {
-            (Some(t), _) => Some((t.at, t.at)),
+        let now = now_ms();
+        let first = |at| Tried::new(id, self.session, self.text, at);
+        // What is known of it, and until when the last try may still show; none for a first one.
+        let (mut tried, settled) = match (known, tried_ago) {
+            // The words are these: a dialog's answers may have been tried under its id before.
+            (Some(t), _) => {
+                let end = t
+                    .ended
+                    .unwrap_or(t.last + REPLY_DEADLINE.as_millis() as u64);
+                let words = first(t.at);
+                let t = Tried {
+                    words: words.words,
+                    letters: words.letters,
+                    ..t
+                };
+                (t, Some(end + SETTLE_MS))
+            }
+            // Never tried here: what another machine did with it came along with the transcript.
             (None, Some(ago)) => {
-                let first = now.saturating_sub(ago);
-                Some((first.saturating_sub(SKEW_MS), first))
+                let since = now.saturating_sub(ago).saturating_sub(MARGIN_MS);
+                (first(since), Some(now))
             }
-            (None, None) => None,
+            (None, None) => (first(now), None),
         };
-        if let Some((since, first)) = tried {
-            loop {
-                let others = book.others(id, self.session);
-                let arrived = self.cli.arrived(self.session, self.text, since, others);
-                if let Some(at) = arrived.await? {
-                    tracing::info!(session = %self.session, "a reply sent again had arrived");
-                    self.keep(book.sent(id, self.session, at));
-                    return Ok(None);
-                }
-                if now_ms() >= first + SETTLE_MS {
-                    break;
-                }
-                tokio::time::sleep(LOOK).await;
-            }
-        }
-        book.trying(id, self.session, tried.map_or(now, |(since, _)| since))?;
-        let e = match self.deliver_by(until, tried.is_some()).await {
-            Ok(()) => {
-                self.keep(book.sent(id, self.session, now_ms()));
+        if let Some(settled) = settled {
+            let arrived = self.settled(&book, id, tried.at, settled).await;
+            // Whatever kept it from looking, nobody knows.
+            if let Some(at) = arrived.context(REPLY_UNSURE)? {
+                tracing::info!(session = %self.session, "a reply sent again had arrived");
+                tried.sent = Some(at);
+                tried.text = true;
+                book.note(id, tried);
                 return Ok(None);
             }
-            Err(e) => e,
-        };
-        let said = format!("{e:#}");
-        if said.contains(REPLY_QUEUED) {
-            // Its machine has it, and gives it to the session when that next starts.
-            self.keep(book.sent(id, self.session, now_ms()));
-            return Ok(Some(said));
         }
-        if !said.contains(REPLY_UNSURE) {
-            self.keep(book.forget(id, now_ms()));
+        let before = tried.ended;
+        (tried.last, tried.ended, tried.text) = (now_ms(), None, true);
+        book.put(id, tried.clone())?;
+        let done = self.to_session(id, until).await;
+        let now = now_ms();
+        let said = done.as_ref().err().map(|e| format!("{e:#}"));
+        let said = said.unwrap_or_default();
+        // Queued, its machine gives it to the session when that next starts.
+        let queued = said.contains(REPLY_QUEUED);
+        if done.is_ok() || queued {
+            tried.sent = Some(now);
+            tried.dialog = done.ok().flatten();
+            book.note(id, tried);
+            return Ok(queued.then_some(said));
         }
-        Err(e)
+        tried.ended = Some(match said.contains(REPLY_UNSURE) {
+            true => now,
+            // Nothing of it was delivered, so there is nothing to wait for.
+            false => before.unwrap_or(now.saturating_sub(SETTLE_MS)),
+        });
+        book.note(id, tried);
+        done.map(|_| None)
     }
 
-    /// Without it the reply still counts as tried, and is looked for when it is sent again.
-    fn keep(&self, kept: anyhow::Result<()>) {
-        if let Err(e) = kept {
-            tracing::warn!(session = %self.session, "{e:#}");
+    /// When a reply tried before got to the session, once nothing of it can come any more
+    /// (`settled`). Fails while that can't be told.
+    async fn settled(
+        &self,
+        book: &Replies,
+        id: &str,
+        since: u64,
+        settled: u64,
+    ) -> anyhow::Result<Option<u64>> {
+        let until = Instant::now() + SETTLE_WAIT;
+        loop {
+            // Asked before it looks, or what shows in between would be missed.
+            let over = now_ms() >= settled;
+            let sought = Sought {
+                text: self.text,
+                dialog: self.dialog.filter(|d| !d.is_empty()),
+                since,
+                others: book.others(id, self.session, self.text),
+            };
+            if let Some(at) = self.cli.arrived(self.session, sought).await? {
+                return Ok(Some(at));
+            }
+            if over {
+                return Ok(None);
+            }
+            if Instant::now() >= until {
+                bail!("the reply may still be on its way");
+            }
+            tokio::time::sleep(LOOK).await;
         }
+    }
+}
+
+/// Answers to a dialog's questions, for a session on this machine.
+pub struct Answers<'a> {
+    pub dialogs: &'a Dialogs,
+    pub session: &'a str,
+    pub transcript: &'a Path,
+    pub dialog: &'a str,
+    pub answers: &'a [DialogAnswer],
+    pub images: &'a [PastedImage],
+    pub image_dir: PathBuf,
+}
+
+impl Answers<'_> {
+    /// Hand them to the hook that waits beside the dialog, once for each `id`.
+    pub async fn deliver(&self, fleet_dir: &Path, id: Option<&str>) -> CommandResult {
+        let book = Replies::new(fleet_dir);
+        // By the dialog: another answer to it can't get in.
+        let own = format!(":answer-{}", self.dialog);
+        let key = id.unwrap_or(&own);
+        let Ok(_turn) = tokio::time::timeout(REPLY_DEADLINE, book.turn(key)).await else {
+            return CommandResult::err(ANSWER_UNSURE);
+        };
+        let known = id.and_then(|id| book.get(id));
+        match &known {
+            Some(t) if t.sent.is_some() => {
+                return CommandResult {
+                    ok: true,
+                    ..CommandResult::default()
+                }
+            }
+            // Its text went, or may have: that is what is looked for.
+            Some(t) if t.text => return CommandResult::err(NO_HOOK),
+            _ => {}
+        }
+        let now = now_ms();
+        let mut tried = known.unwrap_or_else(|| Tried::new(key, self.session, "", now));
+        (tried.last, tried.ended) = (now, None);
+        if id.is_some() {
+            if let Err(e) = book.put(key, tried.clone()) {
+                return CommandResult::err(format!("{e:#}"));
+            }
+        }
+        let r = self
+            .dialogs
+            .answer(
+                self.session,
+                self.transcript,
+                self.dialog,
+                self.answers,
+                self.images,
+                (&self.image_dir, Some(key)),
+            )
+            .await;
+        let now = now_ms();
+        let unsure = r.error.as_deref() == Some(ANSWER_UNSURE);
+        if r.ok {
+            (tried.sent, tried.dialog) = (Some(now), Some(self.dialog.to_owned()));
+        } else {
+            tried.ended = Some(if unsure {
+                now
+            } else {
+                now.saturating_sub(SETTLE_MS)
+            });
+        }
+        if r.ok || id.is_some() {
+            book.note(key, tried);
+        }
+        r
     }
 }
 
@@ -324,50 +470,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reply_is_tried_then_sent_and_outlives_the_agent() {
+    fn a_reply_is_noted_without_its_words_and_outlives_the_agent() {
         let d = tempfile::tempdir().unwrap();
         let r = Replies::new(d.path());
         assert_eq!(r.get("a"), None);
-        r.trying("a", "s1", 1_000).unwrap();
-        // The first try counts.
-        r.trying("a", "s1", 2_000).unwrap();
-        let t = Replies::new(d.path()).get("a").unwrap();
-        assert_eq!((t.at, t.sent), (1_000, None));
-        r.sent("a", "s1", 3_000).unwrap();
-        r.sent("b", "s1", 4_000).unwrap();
-        r.sent("c", "s2", 5_000).unwrap();
-        let t = Replies::new(d.path()).get("a").unwrap();
-        assert_eq!((t.at, t.sent), (1_000, Some(3_000)));
-        assert_eq!(r.others("b", "s1"), [3_000]);
-        r.forget("a", 6_000).unwrap();
-        assert_eq!(r.get("a"), None);
+        let tried = Tried::new("a", "s1", "Paint it blue", 1_000);
+        r.put("a", tried.clone()).unwrap();
+        let known = Replies::new(d.path()).get("a").unwrap();
+        assert_eq!((known.at, known.sent), (1_000, None));
+        assert!(r.others("b", "s1", "Paint it blue").is_empty(), "not sent");
+        let sent = Some(3_000);
+        r.put("a", Tried { sent, ..tried }).unwrap();
+        for (text, same) in [
+            ("Paint  it blue", (true, true)),
+            ("Paint it: blue!", (false, true)),
+            ("Paint it red", (false, false)),
+        ] {
+            let o = r.others("b", "s1", text).remove(0);
+            assert_eq!((o.same_words, o.same_letters), same, "{text}");
+        }
+        assert!(r.others("a", "s1", "Paint it blue").is_empty(), "itself");
+        assert!(r.others("b", "s2", "Paint it blue").is_empty());
+        let file = std::fs::read_to_string(d.path().join(FILE)).unwrap();
+        assert!(!file.to_lowercase().contains("blue"), "{file}");
     }
 
     #[test]
     fn old_ones_go_and_a_broken_file_starts_anew() {
         let d = tempfile::tempdir().unwrap();
         let r = Replies::new(d.path());
-        r.sent("old", "s1", 1_000).unwrap();
-        r.sent("new", "s1", KEEP_MS + 2_000).unwrap();
+        let put = |id: &str, at| r.put(id, Tried::new(id, "s1", "x", at)).unwrap();
+        put("old", 1_000);
+        put("new", KEEP_MS + 2_000);
         assert_eq!((r.get("old"), r.get("new").is_some()), (None, true));
         let many: BTreeMap<String, Tried> = (0..MAX_KEPT as u64 + 5)
             .map(|i| {
-                let t = Tried {
-                    session: "s1".into(),
-                    at: KEEP_MS + i,
-                    sent: None,
-                };
-                (format!("m{i}"), t)
+                let id = format!("m{i}");
+                let t = Tried::new(&id, "s1", "x", KEEP_MS + i);
+                (id, t)
             })
             .collect();
         let file = d.path().join(FILE);
         std::fs::write(&file, serde_json::to_vec(&many).unwrap()).unwrap();
-        r.trying("last", "s1", KEEP_MS + 1_000_000).unwrap();
+        put("last", KEEP_MS + 1_000_000);
         assert_eq!(r.read().len(), MAX_KEPT);
         assert!(r.get("m0").is_none() && r.get("last").is_some());
         std::fs::write(&file, "{ not json").unwrap();
         assert_eq!(r.get("last"), None);
-        r.trying("x", "s1", 5).unwrap();
+        put("x", 5);
         assert!(r.get("x").is_some());
     }
 
@@ -399,6 +549,9 @@ mod tests {
 
     const OK: &str = "{\"ok\":true}\n";
 
+    /// It takes the request and never says anything.
+    const HANGS: &str = "hangs";
+
     impl Session {
         async fn new() -> Session {
             let rig = Rig::new(true).await;
@@ -409,6 +562,7 @@ mod tests {
             let says = Arc::new(Mutex::new(OK));
             let (log, answer) = (seen.clone(), says.clone());
             tokio::spawn(async move {
+                let mut hung = Vec::new();
                 while let Ok((stream, _)) = listener.accept().await {
                     let (read, mut write) = stream.into_split();
                     let mut line = String::new();
@@ -417,6 +571,10 @@ mod tests {
                         .unwrap()
                         .push(serde_json::from_str(&line).unwrap());
                     let says = *answer.lock().unwrap();
+                    if says == HANGS {
+                        hung.push(write);
+                        continue;
+                    }
                     let _ = write.write_all(says.as_bytes()).await;
                 }
             });
@@ -444,7 +602,8 @@ mod tests {
         }
 
         async fn deliver(&self, text: &str, dialog: Option<&str>) -> anyhow::Result<()> {
-            self.out(text, dialog).deliver(REPLY_DEADLINE).await
+            let out = self.out(text, dialog);
+            out.deliver(self.fleet.path(), None, None).await.map(drop)
         }
 
         async fn once(
@@ -454,7 +613,28 @@ mod tests {
             ago: Option<u64>,
         ) -> anyhow::Result<Option<String>> {
             let out = self.out(text, None);
-            out.deliver_once(self.fleet.path(), id, ago).await
+            out.deliver(self.fleet.path(), Some(id), ago).await
+        }
+
+        /// Answers the dialog `t1` by question.
+        async fn answers(&self, id: Option<&str>, picked: &[(&str, &str)]) -> CommandResult {
+            let answers: Vec<DialogAnswer> = (picked.iter())
+                .map(|(q, label)| DialogAnswer {
+                    question: (*q).into(),
+                    picked: vec![(*label).into()],
+                    ..DialogAnswer::default()
+                })
+                .collect();
+            let all = Answers {
+                dialogs: self.rig.profiles.dialogs(),
+                session: SID,
+                transcript: &self.rig.transcript,
+                dialog: "t1",
+                answers: &answers,
+                images: &[],
+                image_dir: self.fleet.path().join("img"),
+            };
+            all.deliver(self.fleet.path(), id).await
         }
 
         /// The texts the background service was given.
@@ -471,11 +651,25 @@ mod tests {
 
         /// The session shows that it has `text`.
         fn shows(&self, text: &str) {
+            self.showed(text, Duration::ZERO);
+        }
+
+        /// The same, that long ago.
+        fn showed(&self, text: &str, ago: Duration) {
             let fmt = &time::format_description::well_known::Rfc3339;
-            let at = time::OffsetDateTime::now_utc().format(fmt).unwrap();
+            let at = (time::OffsetDateTime::now_utc() - ago).format(fmt).unwrap();
             self.rig
                 .row(json!({"type": "queue-operation", "operation": "enqueue",
                 "timestamp": at, "content": text}));
+        }
+
+        /// The dialog `t1` has these answers, as the session shows it.
+        fn answered(&self, answers: Value) {
+            self.rig.row(
+                json!({"type": "user", "timestamp": now(), "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "Answered."}]},
+                "toolUseResult": {"answers": answers}}),
+            );
         }
 
         /// Opens a dialog `t1` of `questions`, with a hook beside it.
@@ -487,6 +681,11 @@ mod tests {
             until(|| self.rig.marked().as_deref() == Some("t1")).await;
             c
         }
+    }
+
+    fn now() -> String {
+        let fmt = &time::format_description::well_known::Rfc3339;
+        time::OffsetDateTime::now_utc().format(fmt).unwrap()
     }
 
     fn color() -> Value {
@@ -503,7 +702,7 @@ mod tests {
             let session = async {
                 let got: Value = serde_json::from_str(&heard(c).await).unwrap();
                 assert_eq!(got["answers"], json!({"Which color?": text}));
-                s.rig.answered("t1", got["answers"].clone());
+                s.answered(got["answers"].clone());
             };
             let (r, ()) = tokio::join!(s.deliver(text, dialog), session);
             r.unwrap();
@@ -521,7 +720,7 @@ mod tests {
             until(|| s.rig.marked().is_none()).await;
             // The session has not shown the first one yet, and then has.
             s.once("b", "Blue", None).await.unwrap();
-            s.rig.answered("t1", json!({"Which color?": "Blue"}));
+            s.answered(json!({"Which color?": "Blue"}));
             s.once("c", "Blue", None).await.unwrap();
         };
         let (r, ()) = tokio::join!(s.once("a", "Blue", None), session);
@@ -599,7 +798,7 @@ mod tests {
             let s = Session::new().await;
             *s.says.lock().unwrap() = "";
             let e = s.once("a", "Go on.", None).await.unwrap_err();
-            assert!(e.to_string().contains(REPLY_UNSURE), "{e}");
+            assert!(format!("{e:#}").contains(REPLY_UNSURE), "{e:#}");
             assert_eq!(s.known("a"), Some(false));
             *s.says.lock().unwrap() = OK;
             if arrives {
@@ -630,7 +829,7 @@ mod tests {
         let s = Session::new().await;
         *s.says.lock().unwrap() = "{\"ok\":false,\"code\":\"EOTHER\",\"error\":\"no\"}\n";
         assert!(s.once("a", "Go on.", None).await.is_err());
-        assert_eq!(s.known("a"), None);
+        assert_eq!(s.known("a"), Some(false));
         *s.says.lock().unwrap() = OK;
         s.once("a", "Go on.", None).await.unwrap();
         assert_eq!((s.sent().len(), s.known("a")), (2, Some(true)));
@@ -657,5 +856,175 @@ mod tests {
         let before = s.sent().len();
         s.once("a", "Go on.", Some(5)).await.unwrap();
         assert_eq!(s.sent().len(), before);
+    }
+
+    /// Claude Code took longer over it than is waited for: the reply shows once it was given up.
+    #[tokio::test]
+    async fn one_that_shows_after_its_try_ended_is_waited_for() {
+        let s = Session::new().await;
+        *s.says.lock().unwrap() = HANGS;
+        let e = s.once("a", "Go on.", None).await.unwrap_err();
+        assert!(format!("{e:#}").contains(REPLY_UNSURE), "{e:#}");
+        *s.says.lock().unwrap() = OK;
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(SETTLE_MS / 3)).await;
+            s.shows("Go on.");
+        };
+        let (r, ()) = tokio::join!(s.once("a", "Go on.", Some(5_000)), late);
+        r.unwrap();
+        assert_eq!(s.sent(), ["Go on."]);
+    }
+
+    /// Its agent stopped, or another one sends it right now: that try may go on for a while.
+    #[tokio::test]
+    async fn one_whose_try_never_ended_is_not_sent_meanwhile() {
+        let s = Session::new().await;
+        let book = Replies::new(s.fleet.path());
+        let tried = Tried::new("a", SID, "Go on.", now_ms());
+        book.put("a", tried.clone()).unwrap();
+        let e = s.once("a", "Go on.", Some(5)).await.unwrap_err();
+        assert!(format!("{e:#}").contains(REPLY_UNSURE), "{e:#}");
+        assert!(s.sent().is_empty());
+        let last = now_ms() - REPLY_DEADLINE.as_millis() as u64 - SETTLE_MS;
+        book.put("a", Tried { last, ..tried }).unwrap();
+        s.once("a", "Go on.", Some(5)).await.unwrap();
+        assert_eq!(s.sent(), ["Go on."]);
+    }
+
+    /// Two replies back to back: the row of the second is its own, however close to the first.
+    #[tokio::test]
+    async fn other_words_right_before_it_do_not_hide_a_reply() {
+        let s = Session::new().await;
+        s.once("a", "First.", None).await.unwrap();
+        s.shows("First.");
+        *s.says.lock().unwrap() = "";
+        s.once("b", "Second.", None).await.unwrap_err();
+        s.shows("Second.");
+        *s.says.lock().unwrap() = OK;
+        s.once("b", "Second.", Some(50)).await.unwrap();
+        assert_eq!(s.sent(), ["First.", "Second."]);
+    }
+
+    /// A reply with the words of an answer the session just had, whose own first try is unsure or
+    /// never got here: it is another message.
+    #[tokio::test]
+    async fn an_answer_with_the_same_words_is_not_the_reply() {
+        for by_question in [false, true] {
+            let s = Session::new().await;
+            let c = s.asks(json!([color()])).await;
+            let session = async {
+                heard(c).await;
+                s.answered(json!({"Which color?": "Blue"}));
+            };
+            let answer = async {
+                match by_question {
+                    true => assert!(s.answers(None, &[("Which color?", "Blue")]).await.ok),
+                    false => drop(s.once("a", "Blue", None).await.unwrap()),
+                }
+            };
+            tokio::join!(answer, session);
+            s.once("never got here", "Blue", Some(3_000)).await.unwrap();
+            assert_eq!(s.sent(), ["Blue"], "{by_question}");
+            *s.says.lock().unwrap() = "";
+            s.once("unsure", "Blue", None).await.unwrap_err();
+            *s.says.lock().unwrap() = OK;
+            s.once("unsure", "Blue", Some(50)).await.unwrap();
+            assert_eq!(s.sent().len(), 3, "{by_question}");
+        }
+    }
+
+    /// The hook has it, and the session is slow to show it: neither lost nor sent beside it.
+    #[tokio::test]
+    async fn an_answer_that_was_not_confirmed_is_asked_for_again() {
+        let s = Session::new().await;
+        let c = s.asks(json!([color()])).await;
+        let (first, _) = tokio::join!(s.once("a", "Blue", None), heard(c));
+        assert!(format!("{:#}", first.unwrap_err()).contains(REPLY_UNSURE));
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(SETTLE_MS * 2)).await;
+            s.answered(json!({"Which color?": "Blue"}));
+        };
+        let (again, ()) = tokio::join!(s.once("a", "Blue", Some(11_000)), late);
+        again.unwrap();
+        assert!(s.sent().is_empty());
+    }
+
+    /// Answers that went as one text, where no hook waited.
+    #[tokio::test]
+    async fn answers_that_went_as_text_are_not_too_late_the_next_time() {
+        let s = Session::new().await;
+        s.rig.asks("t1", json!([color()]));
+        let picked = [("Which color?", "Red")];
+        let r = s.answers(Some("a"), &picked).await;
+        assert_eq!(r.error.as_deref(), Some(NO_HOOK));
+        s.once("a", "Color: Red", None).await.unwrap();
+        s.answered(json!({"Which color?": "Color: Red"}));
+        assert!(s.answers(Some("a"), &picked).await.ok);
+        assert_eq!(s.sent(), ["Color: Red"]);
+        // One whose text nobody knows the end of: the text is asked for, not the dialog.
+        let s = Session::new().await;
+        s.rig.asks("t1", json!([color()]));
+        s.answers(Some("b"), &picked).await;
+        *s.says.lock().unwrap() = "";
+        s.once("b", "Color: Red", None).await.unwrap_err();
+        s.answered(json!({"Which color?": "Color: Red"}));
+        let r = s.answers(Some("b"), &picked).await;
+        assert_eq!(r.error.as_deref(), Some(NO_HOOK));
+        s.once("b", "Color: Red", Some(50)).await.unwrap();
+        assert_eq!(s.sent(), ["Color: Red"]);
+    }
+
+    /// The request to send it again took its time to get here.
+    #[tokio::test]
+    async fn one_that_came_long_before_the_view_says_is_found() {
+        let s = Session::new().await;
+        s.showed("Go on.", Duration::from_secs(60));
+        s.once("a", "Go on.", Some(2_000)).await.unwrap();
+        assert!(s.sent().is_empty());
+        // Not one of this machine's own, with the same words.
+        s.once("b", "Go on.", Some(2_000)).await.unwrap();
+        assert_eq!(s.sent(), ["Go on."]);
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_a_plan_goes_while_that_plan_is_open() {
+        let s = Session::new().await;
+        let plan = |id: &str| {
+            s.rig
+                .row(json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": "ExitPlanMode", "input": {"plan": "1."}}]}}));
+        };
+        plan("p1");
+        s.deliver("Yes, go ahead.", Some("p1")).await.unwrap();
+        s.rig.row(
+            json!({"type": "user", "timestamp": now(), "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "p1", "content": "User has approved your plan."}]}}),
+        );
+        plan("p2");
+        let e = s.deliver("No, wait.", Some("p1")).await.unwrap_err();
+        assert_eq!(e.to_string(), crate::fleet::proto::MOVED_ON);
+        s.deliver("No, wait.", Some("p2")).await.unwrap();
+        assert_eq!(s.sent(), ["Yes, go ahead.", "No, wait."]);
+    }
+
+    /// Another view's answer to the dialog is on its way: a reply to that dialog is too late, and no
+    /// message of its own.
+    #[tokio::test]
+    async fn a_reply_to_a_dialog_that_was_just_answered_is_refused() {
+        let s = Session::new().await;
+        let c = s.asks(json!([color()])).await;
+        let session = async {
+            heard(c).await;
+            until(|| s.rig.marked().is_none()).await;
+            let late = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                s.answered(json!({"Which color?": "Red"}));
+            };
+            let (e, ()) = tokio::join!(s.deliver("Blue", Some("t1")), late);
+            assert_eq!(e.unwrap_err().to_string(), crate::fleet::proto::MOVED_ON);
+        };
+        let (r, ()) = tokio::join!(s.answers(None, &[("Which color?", "Red")]), session);
+        assert!(r.ok, "{r:?}");
+        assert!(s.sent().is_empty());
     }
 }

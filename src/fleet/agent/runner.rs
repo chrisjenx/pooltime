@@ -24,7 +24,7 @@ use crate::fleet::claude::list::Listed;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, QueuedCommand, SessionInfo, ACKS_HEADER,
-    PROTOCOL_VERSION, VERSION_HEADER,
+    INTERRUPTED, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -3410,10 +3410,10 @@ async fn execute(
         // Running it again could start a second session: say so instead.
         Claim::Interrupted => {
             tracing::warn!(command = %queued.id, "command was interrupted: not running it again");
-            CommandResult::err(
-                "it was interrupted (the agent stopped while running it): check the list \
-                 before trying again",
-            )
+            CommandResult::err(format!(
+                "{INTERRUPTED} (the agent stopped while running it): check the list before \
+                     trying again"
+            ))
         }
     };
     if once {
@@ -4198,18 +4198,9 @@ async fn handle(
                 dialog: dialog.as_deref(),
                 image_dir: super::images::dir(),
             };
-            let note = match send_id {
-                Some(id) => {
-                    reply
-                        .deliver_once(&state_dir(cfg), id, *tried_ms_ago)
-                        .await?
-                }
-                None => {
-                    let budget = crate::fleet::claude::actions::REPLY_DEADLINE;
-                    reply.deliver(budget).await?;
-                    None
-                }
-            };
+            let note = reply
+                .deliver(&state_dir(cfg), send_id.as_deref(), *tried_ms_ago)
+                .await?;
             Ok(CommandResult {
                 error: note,
                 ..done(session_id)
@@ -4220,12 +4211,19 @@ async fn handle(
             dialog,
             answers,
             images,
+            send_id,
         } => {
             let path = cli.transcript_file(session_id, None).await?;
-            let dir = super::images::dir();
-            let hooks = profiles.dialogs();
-            let answer = hooks.answer(session_id, &path, dialog, answers, images, &dir);
-            let r = answer.await;
+            let answers = super::replies::Answers {
+                dialogs: profiles.dialogs(),
+                session: session_id,
+                transcript: &path,
+                dialog,
+                answers,
+                images,
+                image_dir: super::images::dir(),
+            };
+            let r = answers.deliver(&state_dir(cfg), send_id.as_deref()).await;
             tracing::info!(
                 session = %session_id,
                 outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },

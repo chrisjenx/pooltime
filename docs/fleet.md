@@ -1331,8 +1331,9 @@ open in front of it, such as a subagent's permission prompt: Claude Code then qu
 behind the question, which goes on waiting. Slash commands, replies to a dialog of several questions
 and those with no hook to take them go through the background service, as before.
 
-- `dialog` is the id of the dialog the reply is for. When another one is open by now, or none,
-  nothing is sent: `409`, `code: "moved_on"`.
+- `dialog` is the id of the dialog the reply is for: a question's, or a plan's that waits to be
+  approved. When another one is open by now, or none, nothing is sent: `409`, `code: "moved_on"`. No hook
+  waits beside a plan, so a reply to one goes through the background service.
 - `answers` has [an answer to each question](#each-question-of-a-dialog-its-own-answer) of that
   dialog. `text` says the same and goes in their place where no hook waits, the machine is too old
   for them, or they don't fit the dialog as the machine has it. `409`, `code: "answered_first"`: the
@@ -1344,11 +1345,19 @@ each time it is sent. `tried_ms_ago` says that it was sent before, and how long 
 Where both the server (`server_capabilities`) and the session's machine (`capabilities`) list
 `reply_once`, sending it again is always safe, whatever became of the last try:
 
-- The machine keeps what became of each id for two weeks in `~/.pooltime/fleet/replies.json` (ids and
-  times, never the words). One that the session has is answered `ok` and not sent again.
-- For one that may have arrived (the agent stopped while it sent it, Claude Code never answered, the
-  session has moved here since), it looks in the session's transcript and its queued prompt for the
-  same words from that time on, and sends it only when they aren't there.
+- The machine keeps what became of each reply for two weeks in `~/.pooltime/fleet/replies.json`: ids,
+  times and a fingerprint of the words, never the words. One that the session has is answered `ok` and
+  not sent again. Where that file can't be written, no reply with a `send_id` goes.
+- One that may have arrived (the agent stopped while it sent it, Claude Code never answered, the
+  session has moved here since) is looked for in the session's transcript and its queued prompt, by the
+  same words from then on. It is sent when it isn't there, 15 s after the last try ended: until then it
+  could still show. When the same words were sent more than once, each reply has a row of its own.
+
+| Answer | What it means for a reply with a `send_id` |
+|---|---|
+| `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a move, a rewind, a machine that is away |
+| `409`, any other | not delivered, and it won't be |
+| `504` | nobody knows yet whether the session has it: send it again with the same id. Also in place of `try_again` for one with `tried_ms_ago` that its machine can't look for now |
 
 With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
 that as a note in the result's `error`: it goes when the session next starts.
@@ -2921,7 +2930,7 @@ the session. The first answer counts. In place of `text`, the route above takes 
 | `400` | the answers don't fit the dialog: another question or label, two answers to one question, nothing in one | stays open |
 | `409`, `code: "moved_on"` | that dialog is not the one open now | stays open |
 | `409`, `code: "hidden_label"` | no hook waits, and a picked label has a hidden part (`•••`, as for a token): a message with it would not say which option. Pick it in the session, or answer in your own words | stays open |
-| `409` | the session is stopped for a move: see what it asks once it runs on the other machine (`502` from an older agent) | stays open |
+| `409`, `code: "try_again"` | the session is stopped for a move: see what it asks once it runs on the other machine (`502` from an older agent) | stays open |
 | `409`, `code: "answered_first"` | you answered in the session first; what you sent was not used | closes at the next look |
 | `504` | the answer was handed over, and the session did not show within 10 s that it took it: look there before you send again | stays open |
 

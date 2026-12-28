@@ -78,12 +78,15 @@ struct Held {
     /// The dialog's questions as the tool was called with, and as a view is shown them.
     raw: Value,
     shown: Vec<Question>,
+    /// Whose answer it was given.
+    by: Option<String>,
     /// Gone once an answer was taken: the first one counts.
     give: Option<oneshot::Sender<Taken>>,
 }
 
 /// A dialog whose hook went off with an answer lately.
 struct Handed {
+    by: Option<String>,
     session: String,
     raw: Value,
     shown: Vec<Question>,
@@ -130,36 +133,50 @@ impl Dialogs {
     }
 
     /// The dialog of `session` that takes one text as its answer, by its id and its only question:
-    /// the one a hook waits beside. For a reply that is sent `again` also one that was given an
-    /// answer which the session has not shown yet, as it may be this very one; any other reply is
-    /// a message of its own by then. `None` when there is another number of dialogs or questions,
-    /// or when it is not the one `only` names.
+    /// the one a hook waits beside. Also one that has an answer which the session has not shown
+    /// yet, where that is the reply `by`, sent again, or where `named` says that it is for that
+    /// very dialog. Any other reply is a message of its own by then. `None` when there is another
+    /// number of dialogs or questions, or when it is not the one that is `named`.
     pub fn only_question(
         &self,
         session: &str,
-        only: Option<&str>,
-        again: bool,
+        named: Option<&str>,
+        by: &str,
     ) -> Option<(String, Question)> {
+        let meant =
+            |id: &str, theirs: &Option<String>| named == Some(id) || theirs.as_deref() == Some(by);
         let mut at: Vec<(String, Vec<Question>)> = {
             let held = self.held();
             let its = held.iter().filter(|(_, h)| h.session == session);
-            its.filter(|(_, h)| again || h.give.is_some())
+            its.filter(|(id, h)| h.give.is_some() || meant(id, &h.by))
                 .map(|(id, h)| (id.clone(), h.shown.clone()))
                 .collect()
         };
-        if at.is_empty() && again {
+        if at.is_empty() {
             let handed = self.handed();
             let its = handed.iter().filter(|(_, h)| h.session == session);
-            at.extend(its.map(|(id, h)| (id.clone(), h.shown.clone())));
+            at.extend(
+                its.filter(|(id, h)| meant(id, &h.by))
+                    .map(|(id, h)| (id.clone(), h.shown.clone())),
+            );
         }
         match (at.pop(), at.pop()) {
             (Some((id, mut questions)), None)
-                if questions.len() == 1 && only.is_none_or(|o| o == id) =>
+                if questions.len() == 1 && named.is_none_or(|n| n == id) =>
             {
                 Some((id, questions.remove(0)))
             }
             _ => None,
         }
+    }
+
+    /// Whether the dialog `id` was given the answer of the reply `by`.
+    pub fn was_given(&self, id: &str, by: &str) -> bool {
+        if let Some(h) = self.held().get(id) {
+            return h.by.as_deref() == Some(by);
+        }
+        let handed = self.handed();
+        handed.get(id).is_some_and(|h| h.by.as_deref() == Some(by))
     }
 
     /// Whether hooks can reach this agent.
@@ -179,7 +196,7 @@ impl Dialogs {
 
     /// Answer the dialog `id` of `session`, which has its transcript at `transcript`: to the hook that
     /// waits beside it, once it is made sure that this dialog is the open one. Says so when it was
-    /// answered in the session first, also while the answer was on its way.
+    /// answered in the session first, also while the answer was on its way. `by`: whose it is.
     pub async fn answer(
         &self,
         session: &str,
@@ -187,7 +204,7 @@ impl Dialogs {
         id: &str,
         answers: &[DialogAnswer],
         images: &[PastedImage],
-        image_dir: &Path,
+        (image_dir, by): (&Path, Option<&str>),
     ) -> CommandResult {
         if crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]).is_err() {
             return CommandResult::err(STOPPED_FOR_MOVE);
@@ -230,7 +247,10 @@ impl Dialogs {
             let given = with_images(answers, images, image_dir)
                 .and_then(|answers| dialog::given(&h.raw, &h.shown, &answers));
             match given {
-                Ok(g) => (g, h.give.take()),
+                Ok(g) => {
+                    h.by = by.map(str::to_owned);
+                    (g, h.give.take())
+                }
                 Err(why) => return bad(why),
             }
         };
@@ -402,6 +422,7 @@ async fn serve(conn: UnixStream, profiles: &ProfileSet, changed: &Notify) {
             session: session.clone(),
             raw,
             shown,
+            by: None,
             give: Some(give),
         },
     );
@@ -420,6 +441,7 @@ async fn serve(conn: UnixStream, profiles: &ProfileSet, changed: &Notify) {
                 // Before it has it: from here on another answer would be one too many.
                 if let Some(h) = dialogs.held().get(&id).filter(|h| h.hook == hook) {
                     let handed = Handed {
+                        by: h.by.clone(),
                         session: h.session.clone(),
                         raw: h.raw.clone(),
                         shown: h.shown.clone(),
@@ -698,8 +720,15 @@ pub(super) mod tests {
 
         async fn answer(&self, id: &str, answers: &[DialogAnswer]) -> CommandResult {
             let d = self.profiles.dialogs();
-            d.answer(SID, &self.transcript, id, answers, &[], &self.images)
-                .await
+            d.answer(
+                SID,
+                &self.transcript,
+                id,
+                answers,
+                &[],
+                (&self.images, None),
+            )
+            .await
         }
     }
 
@@ -922,7 +951,7 @@ pub(super) mod tests {
         lock::set_moving(sid, "mini-1");
         lock::set_move_stopped(sid);
         let d = rig.profiles.dialogs();
-        let answer = d.answer(sid, &rig.transcript, "t1", &red, &[], &rig.images);
+        let answer = d.answer(sid, &rig.transcript, "t1", &red, &[], (&rig.images, None));
         let r = answer.await;
         lock::clear_moving(sid);
         assert_eq!((r.ok, r.error.as_deref()), (false, Some(STOPPED_FOR_MOVE)));
