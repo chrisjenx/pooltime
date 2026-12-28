@@ -725,6 +725,12 @@ pub(super) fn stdin_id(pid: u32) -> Option<String> {
     platform::stdin_id(pid)
 }
 
+/// Whether what a process writes goes to another one, which may end or act when it stops: its
+/// output is a pipe or a socket.
+pub(super) fn feeds_another(pid: u32) -> bool {
+    platform::feeds_another(pid)
+}
+
 impl Watch {
     /// Starts sampling; it ends once every clone of the watch is gone.
     /// Who uses which simulator is kept in `state_dir`.
@@ -989,28 +995,31 @@ mod platform {
         (u128::from(ticks) * u128::from(numer) / u128::from(denom)) as u64
     }
 
-    /// Asked rarely (a filter that has waited long), so `lsof` may answer it.
     pub fn stdin_id(pid: u32) -> Option<String> {
+        let (kind, id) = descriptor(pid, "0")?;
+        id.filter(|_| kind == "unix")
+    }
+
+    pub fn feeds_another(pid: u32) -> bool {
+        let kind = descriptor(pid, "1").map(|(kind, _)| kind);
+        kind.is_some_and(|k| matches!(k.as_str(), "PIPE" | "FIFO" | "unix"))
+    }
+
+    /// What descriptor `n` is, and which one. Asked rarely (of a process that has waited long), so
+    /// `lsof` may answer it.
+    fn descriptor(pid: u32, n: &str) -> Option<(String, Option<String>)> {
         let out = std::process::Command::new("/usr/sbin/lsof")
-            .args([
-                "-w",
-                "-n",
-                "-P",
-                "-a",
-                "-d",
-                "0",
-                "-Ftd",
-                "-p",
-                &pid.to_string(),
-            ])
+            .args(["-w", "-n", "-P", "-a", "-d", n, "-Ftd", "-p"])
+            .arg(pid.to_string())
             .stdin(std::process::Stdio::null())
             .output()
             .ok()?;
         let out = String::from_utf8_lossy(&out.stdout).into_owned();
-        let field = |f: char| out.lines().find_map(|l| l.strip_prefix(f));
-        (field('t') == Some("unix"))
-            .then(|| field('d').map(str::to_owned))
-            .flatten()
+        let field = |f: char| {
+            let mut lines = out.lines();
+            lines.find_map(|l| l.strip_prefix(f)).map(str::to_owned)
+        };
+        Some((field('t')?, field('d')))
     }
 
     /// The raw `KERN_PROCARGS2` block of a process of this user.
@@ -1181,6 +1190,12 @@ mod platform {
         let link = std::fs::read_link(format!("/proc/{pid}/fd/0")).ok()?;
         let link = link.to_string_lossy();
         link.starts_with("socket:").then(|| link.into_owned())
+    }
+
+    pub fn feeds_another(pid: u32) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        let kind = std::fs::metadata(format!("/proc/{pid}/fd/1")).map(|m| m.file_type());
+        kind.is_ok_and(|k| k.is_fifo() || k.is_socket())
     }
 
     fn what(dir: &Path, name: &str) -> What {

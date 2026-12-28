@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::log::{Action, Decision};
 use crate::fleet::agent::usage::simulators::Users;
-use crate::fleet::agent::usage::{attached, Proc, DISPOSABLE, SIMULATOR};
+use crate::fleet::agent::usage::{attached, feeds_another, Proc, DISPOSABLE, SIMULATOR};
 
 pub const ID: &str = "processes";
 
@@ -271,7 +271,10 @@ impl Reaper {
         seen.last = now;
         seen.under = under;
         seen.pauses += u32::from(pausing);
-        now.duration_since(seen.since) >= LOST_FOR && seen.pauses >= LOST_LOOKS
+        // Asked last, as it takes a moment: what reads its output would find that at an end.
+        now.duration_since(seen.since) >= LOST_FOR
+            && seen.pauses >= LOST_LOOKS
+            && !feeds_another(p.pid)
     }
 
     /// Notes that `stop` was carried out (or, in report mode, logged).

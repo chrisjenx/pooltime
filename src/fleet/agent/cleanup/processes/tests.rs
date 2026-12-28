@@ -515,9 +515,22 @@ fn a_waiting_shell_stays_when_its_file_may_come_or_it_does_more() {
     assert!(over_looks(5 * MINUTE, |n| lost_shell(&gone, n)).is_empty());
 }
 
-/// A real one, as the kernel shows it.
-#[test]
-fn a_real_shell_left_waiting_is_found() {
+/// A shell of [`left_waiting`]'s, stopped when dropped, before its folder goes.
+struct Left {
+    pid: u32,
+    _temp: tempfile::TempDir,
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        // SAFETY: a plain kill of the shell this test started, which ends only by it.
+        unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+/// A real shell with nobody over it that waits for a file in a folder that isn't there, and
+/// writes to `output`.
+fn left_waiting(output: &str) -> Left {
     use std::process::{Command, Stdio};
     let temp = tempfile::Builder::new()
         .prefix("look-")
@@ -527,48 +540,69 @@ fn a_real_shell_left_waiting_is_found() {
     std::fs::create_dir_all(&cwd).unwrap();
     let file = temp.path().join(".tmpAbC123/go");
     let wait = format!("while [ ! -e {} ]; do sleep 0.01; done", file.display());
+    let own = "echo $$ > pid.new; mv pid.new pid; exec /bin/sh -c \"$1\"";
+    let start = format!("/bin/sh -c '{own}' sh \"$1\" 2>/dev/null {output} &");
     // The shell between ends, and leaves it to nobody.
-    let out = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "/bin/sh -c \"$1\" >/dev/null 2>&1 & echo $!",
-            "sh",
-            &wait,
-        ])
+    let ok = Command::new("/bin/sh")
+        .args(["-c", &start, "sh", &wait])
         .current_dir(&cwd)
         .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let pid: u32 = String::from_utf8(out.stdout)
+        .stdout(Stdio::null())
+        .status()
         .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+        .success();
+    assert!(ok);
+    let since = Instant::now();
+    let pid = loop {
+        match std::fs::read_to_string(cwd.join("pid")) {
+            Ok(pid) => break pid,
+            Err(e) if since.elapsed() > Duration::from_secs(20) => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    Left {
+        pid: pid.trim().parse().unwrap(),
+        _temp: temp,
+    }
+}
 
+/// Whether [`Reaper::plan`] stops `left` in looks a minute apart, which pass quickly here.
+fn is_stopped(left: &Left) -> bool {
     let mut eyes = crate::fleet::agent::usage::Eyes::default();
     let mut reaper = Reaper::default();
     let start = Instant::now();
-    let mut found = None;
-    // A busy machine may let few of them see a pause.
-    for n in 0..200 {
+    let mut n = 0;
+    // Time enough for a busy machine, where the same pause may be seen twice.
+    while start.elapsed() < Duration::from_secs(30) {
         let mut procs = eyes.look();
-        procs.retain(|p| p.pid == pid || p.ppid == pid);
+        procs.retain(|p| p.pid == left.pid || p.ppid == left.pid);
         // The user's systemd takes it in on Linux; it isn't among these.
-        procs
-            .iter_mut()
-            .filter(|p| p.pid == pid)
-            .for_each(|p| p.ppid = 1);
+        let shell = procs.iter_mut().find(|p| p.pid == left.pid);
+        shell.expect("it runs").ppid = 1;
         let plan = reaper.plan(&procs, &sessions(), |_| None, start + MINUTE * n, NOW);
-        found = plan.stops.first().map(|s| (n, s.id.0));
-        if found.is_some() {
-            break;
+        if let Some(stop) = plan.stops.first() {
+            assert_eq!(stop.id.0, left.pid);
+            assert!(n >= 30, "after {n} minutes");
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(15));
+        let seen = reaper.lost.values().next();
+        if seen.is_some_and(|l| l.last - l.since >= LOST_FOR && l.pauses >= LOST_LOOKS) {
+            // Everything holds but what it writes to.
+            return false;
+        }
+        n += 1;
+        std::thread::sleep(Duration::from_millis(40));
     }
-    // It ends once its file is there.
-    std::fs::create_dir(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "").unwrap();
-    let (looks, stopped) = found.expect("found");
-    assert_eq!(stopped, pid);
-    assert!(looks >= 30, "after {looks} minutes");
+    panic!("not found waiting in {n} looks");
+}
+
+#[test]
+fn a_real_shell_left_waiting_is_stopped() {
+    assert!(is_stopped(&left_waiting("> /dev/null")));
+}
+
+/// `(wait) | ./serve`: the server reads from it, and may end when it does.
+#[test]
+fn a_real_shell_that_feeds_another_program_stays() {
+    assert!(!is_stopped(&left_waiting("| cat")));
 }

@@ -4372,7 +4372,9 @@ running, on every machine it runs on.
   or by a working folder in a `.claude/worktrees/`), whose script ends in a loop that only sleeps
   until a file is there, in a randomly named temporary folder (`.tmpXXXXXX`, `tmp.XXXXXX`) that no
   longer exists: that file never comes. It must have looked so for 30 minutes, at one look a
-  minute, with nothing but the loop's own short pauses seen under it.
+  minute, with nothing but the loop's own short pauses seen under it, and write to no other
+  program. About one in ten such folders has a name that could be a word; a shell waiting in one
+  stays.
 
 Everything else stays, whoever started it: build daemons (they end by themselves when idle), `adb`,
 databases, `tmux`, servers, emulators with a window, and anything still running under
