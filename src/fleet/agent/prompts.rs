@@ -60,7 +60,8 @@ const ASK: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(3)
 };
-/// How long an allowed call of a subagent is watched for the prompt coming up after all.
+/// How long an allowed call is watched for what says otherwise: a No in the session at the same
+/// moment, which its transcript has only a little later, or a subagent's prompt coming up after all.
 const SETTLE: Duration = if cfg!(test) {
     Duration::from_millis(200)
 } else {
@@ -401,6 +402,7 @@ impl Watch {
     async fn confirmed(&self, allow: bool, within: Duration) -> CommandResult {
         let start = Instant::now();
         let until = start + within;
+        let mut goes_on: Option<Instant> = None;
         let ok = || CommandResult {
             ok: true,
             ..CommandResult::default()
@@ -418,10 +420,12 @@ impl Watch {
                     CommandResult::err(ANSWERED_FIRST)
                 };
             }
-            // It went on; what runs now has no result yet. Nobody else could answer one that the
-            // session didn't show, unless that shows it now.
-            let settled = !self.unseen || start.elapsed() >= SETTLE;
-            if allow && settled && self.waits().await == Some(false) {
+            // What runs now has no result yet. A session that went on may have been told so, or no, by
+            // the owner there; a No would be in the transcript soon, and leave most sessions idle. One
+            // that the session didn't show nobody else could answer, unless that shows it now.
+            let on = (self.process().await).is_some_and(|p| !p.waits && (p.busy || self.unseen));
+            goes_on = on.then(|| goes_on.unwrap_or_else(Instant::now));
+            if allow && goes_on.is_some_and(|at| at.elapsed() >= SETTLE) {
                 return ok();
             }
             tokio::time::sleep(LOOK.min(Duration::from_millis(200))).await;
@@ -435,6 +439,8 @@ impl Watch {
 struct Process {
     /// It waits at a permission prompt.
     waits: bool,
+    /// It works.
+    busy: bool,
     /// Nobody has it open. (It says nothing once somebody has.)
     unwatched: bool,
 }
@@ -455,10 +461,12 @@ fn process(sessions: &Path, runs: &str) -> Option<Process> {
         if text("sessionId") == Some(runs) {
             let p = Process {
                 waits: text("status") == Some("waiting") && text("waitingFor") == Some(AT_A_PROMPT),
+                busy: text("status") == Some("busy"),
                 unwatched: v.get("unwatched") == Some(&Value::Bool(true)),
             };
             seen = Some(seen.map_or(p, |q| Process {
                 waits: p.waits || q.waits,
+                busy: p.busy || q.busy,
                 unwatched: p.unwatched && q.unwatched,
             }));
         }
@@ -782,7 +790,7 @@ mod tests {
 
         async fn hook(&self, input: &Value) -> UnixStream {
             let mut c = UnixStream::connect(socket(&self.fleet)).await.unwrap();
-            let line = format!("{}\n", json!({"hook": input}));
+            let line = format!("{}\n", json!({"hook": input, "says": true}));
             c.write_all(line.as_bytes()).await.unwrap();
             c
         }
@@ -887,13 +895,98 @@ mod tests {
                 assert_eq!(error(&r), want, "unseen: {unseen}, {word:?}");
             }
         }
-        // One that hangs says neither.
+        // One that hangs says neither, and the session going on doesn't tell why it does.
+        for goes_on in [false, true] {
+            let rig = Rig::new().await;
+            rig.status("waiting", true);
+            let (c, p) = rig.waiting(false).await;
+            let session = async {
+                let c = handed(c).await;
+                if goes_on {
+                    rig.status("busy", true);
+                }
+                c
+            };
+            let (r, _c) = tokio::join!(rig.answer(&p, true), session);
+            assert_eq!(error(&r), ANSWER_UNSURE);
+            until(|| rig.list().is_empty()).await;
+        }
+    }
+
+    /// An older pooltime's: whether it used an answer couldn't be told.
+    #[tokio::test]
+    async fn a_hook_that_wont_say_whether_it_prints_is_let_go_at_once() {
         let rig = Rig::new().await;
-        rig.status("waiting", true);
-        let (c, p) = rig.waiting(false).await;
-        let (r, _c) = tokio::join!(rig.answer(&p, true), handed(c));
-        assert_eq!(error(&r), ANSWER_UNSURE);
-        until(|| rig.list().is_empty()).await;
+        for subagent in [false, true] {
+            rig.status(if subagent { "busy" } else { "waiting" }, true);
+            for more in [json!({}), json!({"says": false})] {
+                let mut line = json!({"hook": rig.input("git push", subagent)});
+                line.as_object_mut()
+                    .unwrap()
+                    .extend(more.as_object().unwrap().clone());
+                let mut c = UnixStream::connect(socket(&rig.fleet)).await.unwrap();
+                c.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                let mut word = [0; 1];
+                let read = tokio::time::timeout(Duration::from_secs(20), c.read(&mut word)).await;
+                assert_eq!(read.expect("let go").unwrap(), 0);
+            }
+        }
+        assert!(rig.list().is_empty());
+    }
+
+    /// The owner says no at the terminal in the same moment. Claude Code takes the first of the two.
+    #[tokio::test]
+    async fn a_no_in_the_session_right_then_is_never_said_to_be_an_allow() {
+        let no = "The user doesn't want to proceed with this tool use.";
+        for (status, row, want) in [
+            // Its row comes a little after the session went on, or it only stops.
+            ("busy", Some((true, no)), ANSWERED_FIRST),
+            ("idle", Some((true, no)), ANSWERED_FIRST),
+            ("idle", None, ANSWER_UNSURE),
+            ("shell", None, ANSWER_UNSURE),
+            ("busy", Some((false, "ok")), "none"),
+            ("busy", None, "none"),
+        ] {
+            let rig = Rig::new().await;
+            rig.status("waiting", true);
+            let (_c, _) = rig.waiting(false).await;
+            let watch = {
+                let held = rig.profiles.prompts().held();
+                held.values().next().unwrap().watch.clone()
+            };
+            let session = async {
+                rig.status(status, true);
+                if let Some(result) = row {
+                    tokio::time::sleep(SETTLE / 2).await;
+                    rig.ran("git push", "t1", false, Some(result));
+                }
+            };
+            let (r, ()) = tokio::join!(watch.confirmed(true, SETTLE * 8), session);
+            assert_eq!(error(&r), want, "{status} {row:?}");
+        }
+    }
+
+    /// Its prompt comes up in the session only a moment after the hook is done.
+    #[tokio::test]
+    async fn a_subagents_allow_is_taken_only_once_its_prompt_stays_away() {
+        for (status, want) in [
+            ("waiting", ANSWER_UNSURE),
+            ("busy", "none"),
+            ("idle", "none"),
+        ] {
+            let rig = Rig::new().await;
+            let (_c, _) = rig.waiting(true).await;
+            let watch = {
+                let held = rig.profiles.prompts().held();
+                held.values().next().unwrap().watch.clone()
+            };
+            let session = async {
+                tokio::time::sleep(SETTLE / 2).await;
+                rig.status(status, true);
+            };
+            let (r, ()) = tokio::join!(watch.confirmed(true, SETTLE * 8), session);
+            assert_eq!(error(&r), want, "{status}");
+        }
     }
 
     #[tokio::test]
@@ -1226,7 +1319,7 @@ mod tests {
         let twice = input.replace("{\"command\":", "{\"command\":\"ls\",\"command\":");
         assert_ne!(input, twice);
         let mut c = UnixStream::connect(socket(&rig.fleet)).await.unwrap();
-        let line = format!("{{\"hook\":{twice}}}\n");
+        let line = format!("{{\"says\":true,\"hook\":{twice}}}\n");
         c.write_all(line.as_bytes()).await.unwrap();
         let mut word = [0; 1];
         let read = tokio::time::timeout(Duration::from_secs(20), c.read(&mut word)).await;

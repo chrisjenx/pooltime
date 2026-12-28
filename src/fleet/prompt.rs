@@ -3,10 +3,11 @@
 
 use std::collections::HashSet;
 
-use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory};
+use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory, GraphemeClusterBreak};
 use icu_properties::{CodePointMapData, CodePointSetData};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use unicode_width::UnicodeWidthChar;
 
 use super::claude::peek::redact;
 use super::dialog::{self, EVENT};
@@ -131,8 +132,8 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
     let mut gap = None;
     let mut hints = Vec::new();
     let mut left = MAX_SHOWN;
-    // What is shown of a text, and how many odd characters all of it has.
-    let mut show = |text: &str, json: bool| {
+    // What is shown of a text, or of a `name`, and how many odd characters all of it has.
+    let mut show = |text: &str, json: bool, name: bool| {
         // Of what is masked or cut off, too.
         let count = odd(text, json).len();
         for (hint, has) in [(HINT_BLANK_RUN, blank_run(text)), (HINT_ODD, count > 0)] {
@@ -142,7 +143,9 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
         }
         let (text, why) = whole(text, left);
         left = left.saturating_sub(text.len());
-        gap = gap.or(why);
+        gap = gap
+            .or(why)
+            .or((name && !one_line(&text)).then_some(PromptGap::Unseen));
         (text, count)
     };
     let mut odd_in = Vec::new();
@@ -153,23 +156,23 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
         text
     };
     let (tool, cwd) = (
-        part("tool", show(tool, false)),
-        part("cwd", show(cwd, false)),
+        part("tool", show(tool, false, true)),
+        part("cwd", show(cwd, false, true)),
     );
     let agent = (hook.get("agent_id").filter(|a| !a.is_null())).map(|_| {
         let named = hook.get("agent_type").and_then(Value::as_str);
-        part("agent", show(named.unwrap_or("subagent"), false))
+        part("agent", show(named.unwrap_or("subagent"), false, true))
     });
     let fields = input.as_object()?;
     let mut all = Vec::new();
     for (key, value) in fields.iter().take(MAX_FIELDS) {
         // The name first: a long text leaves no room for it.
-        let (name, odd_name) = show(key, false);
+        let (name, odd_name) = show(key, false, true);
         let (json, all_of_it) = match value {
             Value::String(s) => (false, s.clone()),
             v => (true, v.to_string()),
         };
-        let (text, count) = show(&all_of_it, json);
+        let (text, count) = show(&all_of_it, json, false);
         let mut odd = odd(&text, json);
         if text != all_of_it {
             // The mask's own dots.
@@ -278,6 +281,12 @@ pub fn seen(c: char) -> bool {
     !hidden && !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
 }
 
+/// Whether a name is what it looks like within a line: a line end or a tab in it, or a blank at its
+/// edge, is easily taken for the end of it.
+fn one_line(name: &str) -> bool {
+    !name.contains(['\n', '\t']) && name.trim() == name
+}
+
 /// Whether there is a run of blanks in `text` that may push what follows out of sight.
 fn blank_run(text: &str) -> bool {
     let (mut columns, mut lines) = (0, 0);
@@ -292,13 +301,31 @@ fn blank_run(text: &str) -> bool {
     })
 }
 
+/// Whether a character has no place of its own in a line: it has no width, or is drawn with the one
+/// before it, as an accent is.
+pub fn joins(c: char) -> bool {
+    use GeneralCategory as Is;
+    use GraphemeClusterBreak as Break;
+    let mark = matches!(
+        CodePointMapData::<Is>::new().get(c),
+        Is::NonspacingMark | Is::SpacingMark | Is::EnclosingMark
+    );
+    let joined = matches!(
+        CodePointMapData::<Break>::new().get(c),
+        Break::Extend | Break::SpacingMark | Break::ZWJ | Break::V | Break::T
+    );
+    mark || joined || (!c.is_control() && c.width() == Some(0))
+}
+
 /// The characters in `text` that aren't ASCII and stand in a word, path or option with some that
-/// are. In a `json` text the strings count, each by itself, and an escape is what it stands for: the
+/// are, and those that join what is ASCII, a blank or nothing ([`joins`]). In a `json` text the strings count, each by itself, and an escape is what it stands for: the
 /// `n` of a line end is no letter.
 fn odd(text: &str, json: bool) -> Vec<OddChar> {
     let mut all = Vec::new();
     // Those of the word so far, whether it has ASCII ones, and whether it has begun.
     let (mut word, mut ascii, mut begun) = (Vec::new(), false, false);
+    // Those that join, and whether one that comes now would be one.
+    let (mut joined, mut bare) = (Vec::new(), true);
     let mut chars = text.chars().enumerate();
     while let Some((at, c)) = chars.next() {
         let (char, ends) = match c {
@@ -306,6 +333,10 @@ fn odd(text: &str, json: bool) -> Vec<OddChar> {
             '\\' if json => (unescaped(&mut chars.by_ref().map(|(_, c)| c)), false),
             c => (c, false),
         };
+        bare = char.is_ascii() || char.is_whitespace() || (bare && joins(char));
+        if bare && joins(char) {
+            joined.push(OddChar { at, char });
+        }
         if ends || char.is_whitespace() {
             if ascii {
                 all.append(&mut word);
@@ -327,6 +358,9 @@ fn odd(text: &str, json: bool) -> Vec<OddChar> {
     if ascii {
         all.append(&mut word);
     }
+    all.append(&mut joined);
+    all.sort_by_key(|o| o.at);
+    all.dedup_by_key(|o| o.at);
     all
 }
 
@@ -596,6 +630,36 @@ mod tests {
         assert_eq!(needs(&p).chars().count(), MAX_NEEDS);
     }
 
+    /// A line end is as good as none in a view's line of its own.
+    #[test]
+    fn a_name_that_isnt_one_line_cant_be_allowed() {
+        for name in [
+            "shop\n/evil",
+            "\nshop",
+            "shop\t",
+            "sh\top",
+            "shop ",
+            " shop",
+        ] {
+            let mut folder = bash("ls");
+            folder["cwd"] = json!(name);
+            let mut agent = bash("ls");
+            (agent["agent_id"], agent["agent_type"]) = (json!("a1"), json!(name));
+            let field = hook("T", json!({name: 1}));
+            for h in [folder, agent, field, hook(name, json!({}))] {
+                let p = shown(&h, "p", 0).unwrap();
+                assert_eq!(
+                    (p.allowable, p.gap),
+                    (false, Some(PromptGap::Unseen)),
+                    "{h}"
+                );
+            }
+        }
+        let mut h = bash("ls\n\tx ");
+        h["cwd"] = json!("/w/my shop");
+        assert!(shown(&h, "p", 0).unwrap().allowable, "a text shows them");
+    }
+
     #[test]
     fn a_character_that_doesnt_show_is_never_taken_as_shown() {
         for range in [
@@ -649,6 +713,43 @@ mod tests {
         }
         let p = shown(&bash("rm a\u{206a}b"), "p", 0).unwrap();
         assert_eq!((p.allowable, p.gap), (false, Some(PromptGap::Unseen)));
+    }
+
+    /// It is drawn on what is before it, or not at all.
+    #[test]
+    fn a_character_that_joins_something_plain_is_named() {
+        let of = |text: &str, json: bool| -> Vec<(usize, char)> {
+            odd(text, json)
+                .into_iter()
+                .map(|o| (o.at, o.char))
+                .collect()
+        };
+        for c in [
+            '\u{301}', '\u{338}', '\u{1161}', '\u{11a8}', '\u{903}', '\u{20dd}', '\u{ff9e}',
+        ] {
+            assert!(joins(c), "{c:?}");
+            for (text, at) in [
+                (format!("ls {c} x"), 3),
+                (format!("{c}ls"), 0),
+                (format!("ls\n{c}"), 3),
+                (format!("ls\t{c} x"), 3),
+                (format!("a{c}b"), 1),
+                (format!("ls ({c}) 好"), 4),
+            ] {
+                assert_eq!(of(&text, false), [(at, c)], "{text:?}");
+                let p = shown(&bash(&text), "p", 0).unwrap();
+                assert!(p.allowable && p.hints == [HINT_ODD], "{text:?}");
+            }
+            // One on another, and in a text within JSON.
+            assert_eq!(of(&format!("- {c}{c}"), false), [(2, c), (3, c)]);
+            assert_eq!(of(&format!("[\"{c}\"]"), true), [(2, c)]);
+            assert_eq!(of(&format!("[\"\\n{c}\"]"), true), [(4, c)]);
+        }
+        // What a word of its language is written with.
+        for word in ["हिन्दी", "각", "が", "👍🏽", "你好", "für"] {
+            let joined = of(word, false).iter().any(|(_, c)| joins(*c));
+            assert!(!joined, "{word}");
+        }
     }
 
     /// What serde_json makes of its own keys is not what the tool gets.

@@ -6,7 +6,7 @@ default-members = [".", "harness", "crates/pooltime-plugin", "crates/pooltime-pl
 
 [package]
 name = "pooltime"
-version = "1.76.0"
+version = "1.77.0"
 edition = "2021"
 description = "Pool Claude Max and ChatGPT/Codex accounts behind one local Anthropic-compatible endpoint"
 license = "MIT"
@@ -35,7 +35,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 rustix = { version = "1.1.6", features = ["fs"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
 sha2 = "0.11.1"
 subtle = "2"
 tempfile = "3.27.0"
@@ -47,7 +47,7 @@ tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "json", "env-filter"] }
-age = { version = "0.12", default-features = false }
+age = { version = "0.13", default-features = false }
 rpassword = "7"
 flate2 = "1.1.11"
 zstd = "0.14.5"
@@ -68,7 +68,7 @@ aws-lc-rs = "1.19.0"
 ratatui = "0.30.2"
 # Already in the tree under ratatui; the Assistant card measures text the way ratatui draws it.
 unicode-width = "0.2"
-url = "2"
+url = "2.5.9"
 # Already in the tree under url; says which characters show, so that a permission prompt is only
 # allowed when all of it does.
 icu_properties = { version = "2.2", default-features = false, features = ["compiled_data"] }

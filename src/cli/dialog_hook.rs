@@ -151,7 +151,7 @@ fn for_agent(hook: &serde_json::Value, fleet_dir: &Path, project: Option<OsStrin
 fn answer(hook: &serde_json::Value, socket: &Path, limit: &Limit) -> Option<String> {
     // No agent, or one that doesn't listen.
     let mut conn = UnixStream::connect(socket).ok()?;
-    hand_over(&mut conn, hook)?;
+    hand_over(&mut conn, hook, false)?;
     limit.set(None);
     let mut said = Vec::new();
     conn.take(MAX_LINE).read_to_end(&mut said).ok()?;
@@ -173,7 +173,7 @@ fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<Out> {
         return None;
     }
     let mut conn = UnixStream::connect(own_socket(fleet_dir)?).ok()?;
-    hand_over(&mut conn, &hook)?;
+    hand_over(&mut conn, &hook, true)?;
     let agent = conn.try_clone().ok()?;
     let mut said = BufReader::new(conn.take(MAX_LINE));
     loop {
@@ -196,8 +196,10 @@ fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<Out> {
     }
 }
 
-fn hand_over(conn: &mut UnixStream, hook: &serde_json::Value) -> Option<()> {
-    let mut line = serde_json::to_vec(&Hello { hook: hook.clone() }).ok()?;
+/// `says`: this will say [`PRINTS`].
+fn hand_over(conn: &mut UnixStream, hook: &serde_json::Value, says: bool) -> Option<()> {
+    let hook = hook.clone();
+    let mut line = serde_json::to_vec(&Hello { hook, says }).ok()?;
     line.push(b'\n');
     conn.write_all(&line).ok()
 }

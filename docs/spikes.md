@@ -521,3 +521,6 @@ and may change in a release.
 14. Of two hooks beside one prompt the first yes counts, at once: with one that allows an `EnterWorktree` and another
     that sleeps 40 s, the worktree was entered within 2 s, for the session's own call and for a subagent's. The second
     hook isn't stopped. It runs to its end, and nobody waits for it.
+15. After a No at the terminal the session is `idle` within 0.1 s, or `busy` when words go with it, as after a Yes. The
+    refused row ("The user doesn't want to proceed with this tool use. …") is in the transcript 0.1 s later still. After a Yes there
+    is no row until the call is done.
