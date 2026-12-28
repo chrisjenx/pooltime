@@ -512,8 +512,40 @@ fn what_takes_the_space_is_listed_largest_first() {
     put(&home, ".gradle/caches/a", 0);
     put(&home, ".gradle/daemon/b", 0);
     put(&home, "git/app/.claude/worktrees/w/c", 0);
-    let uses = measure(&home, &[home.join("git/app")], &[home.join(".claude")]);
+    let go = |policy: &CleanupConfig| {
+        measure(
+            &home,
+            &[home.join("git/app")],
+            &[home.join(".claude")],
+            policy,
+        )
+    };
+    let uses = go(&CleanupConfig::default());
     let names: Vec<&str> = uses.iter().map(|u| u.name.as_str()).collect();
     assert_eq!(names, ["Gradle", "Worktrees"]);
-    assert!(uses[0].bytes >= 128 * KIB && uses[0].trimmed);
+    assert!(uses[0].bytes >= 128 * KIB && uses[0].trimmed && uses[1].trimmed);
+    // What a machine doesn't clean isn't said to go by itself.
+    let off = CleanupConfig {
+        off: vec!["caches".into()],
+        ..CleanupConfig::default()
+    };
+    let uses = go(&off);
+    assert!(!uses[0].trimmed && uses[1].trimmed);
+    let off = CleanupConfig {
+        enabled: false,
+        ..CleanupConfig::default()
+    };
+    assert!(go(&off).iter().all(|u| !u.trimmed));
+    // Without the built-in caches only a configured one goes.
+    let own = |caches: Vec<CacheConfig>| CleanupConfig {
+        builtin_caches: false,
+        caches,
+        ..CleanupConfig::default()
+    };
+    assert!(!go(&own(Vec::new()))[0].trimmed);
+    let cap = CacheConfig {
+        path: "~/.gradle/caches/build-cache-1".into(),
+        max_gb: 5.0,
+    };
+    assert!(go(&own(vec![cap]))[0].trimmed);
 }
