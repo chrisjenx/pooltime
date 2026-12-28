@@ -3,8 +3,9 @@
 //! "Process reaping").
 //!
 //! Only what is known to come from a Claude Code session is considered: by its session id, or by
-//! running in the shell of a session's command. Of that, only kinds that serve nobody else
-//! ([`DISPOSABLE`]), and shells waiting for what can't come; a build daemon, a server, a database or `tmux` stays, whoever started it.
+//! running in the shell of a session's command, or for a shell by the worktree it is in. Of that,
+//! only kinds that serve nobody else ([`DISPOSABLE`]), and shells waiting for what can't come; a
+//! build daemon, a server, a database or `tmux` stays, whoever started it.
 //! Any doubt spares. A stop is SIGTERM to the process and what runs under it, the deepest first,
 //! after a fresh look shows the same process; one that ignores it is left.
 
@@ -26,8 +27,12 @@ pub const GONE_FOR: Duration = Duration::from_secs(30 * 60);
 const DONE_FOR_MS: u64 = 60 * 60 * 1000;
 /// How long a filter must have waited without using the processor at all.
 const BLOCKED_FOR: Duration = Duration::from_secs(30 * 60);
-/// How long a shell must have waited for a file that can't come any more.
+/// How long a shell must have waited for a file that can't come any more, and in how many looks
+/// it must have been seen to pause.
 const LOST_FOR: Duration = Duration::from_secs(30 * 60);
+const LOST_LOOKS: u32 = 15;
+/// Looks further apart than this don't follow each other.
+const LOOK_GAP: Duration = Duration::from_secs(3 * 60);
 /// When a simulator that didn't shut down is tried again.
 const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 type Id = (u32, u64);
@@ -97,13 +102,23 @@ enum Verdict {
     Other,
 }
 
+/// A shell waiting for a file that can't come, as the looks so far found it.
+struct Lost {
+    since: Instant,
+    last: Instant,
+    /// Looks that found it in one of its pauses.
+    pauses: u32,
+    /// What ran under it at the last look.
+    under: Vec<Id>,
+}
+
 /// Finds what to stop. Kept between passes: whether a process made progress takes two looks.
 #[derive(Default)]
 pub struct Reaper {
     /// Processor time each waiting filter had used, and since when that hasn't changed.
     still: HashMap<Id, (u64, Instant)>,
-    /// Since when each shell has waited for a file that can't come, and what ran under it last.
-    lost: HashMap<Id, (Instant, Vec<Id>)>,
+    /// The shells waiting for a file that can't come.
+    lost: HashMap<Id, Lost>,
     /// Told to stop before: not again, and not logged again.
     asked: HashSet<Id>,
     /// Simulators that didn't shut down, and when.
@@ -211,7 +226,7 @@ impl Reaper {
 
     /// A shell a session's program left behind, looping until a file is there whose folder is gone
     /// ([`What::waits_in`]): what would have made the file is gone with it. Seen so for
-    /// [`LOST_FOR`], with nothing under it but the loop's own pauses, a new one at each look.
+    /// [`LOST_FOR`] without a break, with nothing staying under it from one look to the next.
     ///
     /// [`What::waits_in`]: crate::fleet::agent::usage::What::waits_in
     fn lost(
@@ -226,21 +241,37 @@ impl Reaper {
         };
         let parent = by_pid.get(&p.ppid);
         let orphan = p.ppid == 1 || parent.is_some_and(|q| q.what.kind == "systemd");
+        // macOS doesn't show what is in the environment of its own shells: the folder tells then.
+        let in_worktree = |c: &Path| c.to_string_lossy().contains("/.claude/worktrees/");
+        let known = p.what.session.is_some() || p.cwd.as_deref().is_some_and(in_worktree);
         let under: Vec<&Proc> = procs.iter().filter(|q| q.ppid == p.pid).collect();
-        let pauses = under.iter().all(|q| q.what.kind == "sleep");
-        let known = p.what.session.is_some() && !p.what.wrapper;
-        if !orphan || !known || !pauses || !gone(folder) {
+        // A look may find the next pause before it is `sleep`, still the shell's copy, or one that
+        // is just ending.
+        let brief = |q: &&Proc| {
+            let kind = q.what.kind.as_str();
+            matches!(kind, "sleep" | "sh" | "bash" | "zsh" | "dash" | "unnamed")
+        };
+        if !orphan || !known || p.what.wrapper || !under.iter().all(brief) || !gone(p.pid, folder) {
             self.lost.remove(&id(p));
             return false;
         }
+        let pausing = under.iter().any(|q| q.what.kind == "sleep");
         let under: Vec<Id> = under.into_iter().map(id).collect();
-        let (since, before) = self.lost.entry(id(p)).or_insert((now, Vec::new()));
-        if under.iter().any(|i| before.contains(i)) {
-            // One long sleep, not the loop.
-            *since = now;
+        let new = || Lost {
+            since: now,
+            last: now,
+            pauses: 0,
+            under: Vec::new(),
+        };
+        let seen = self.lost.entry(id(p)).or_insert_with(new);
+        let stayed = under.iter().any(|i| seen.under.contains(i));
+        if stayed || now.duration_since(seen.last) > LOOK_GAP {
+            *seen = new();
         }
-        *before = under;
-        now.duration_since(*since) >= LOST_FOR
+        seen.last = now;
+        seen.under = under;
+        seen.pauses += u32::from(pausing);
+        now.duration_since(seen.since) >= LOST_FOR && seen.pauses >= LOST_LOOKS
     }
 
     /// Notes that `stop` was carried out (or, in report mode, logged).
@@ -254,8 +285,15 @@ impl Reaper {
     }
 }
 
-/// Whether `folder` was removed. Its own folder must be there: a volume that is away proves nothing.
-fn gone(folder: &Path) -> bool {
+/// Whether `folder`, as process `pid` sees it, was removed. The one it was in must be there: a
+/// volume that is away proves nothing.
+fn gone(pid: u32, folder: &Path) -> bool {
+    // On Linux a process may have a `/tmp` of its own.
+    let root = Path::new("/proc").join(pid.to_string()).join("root");
+    let folder = match folder.strip_prefix("/") {
+        Ok(f) if cfg!(target_os = "linux") && root.symlink_metadata().is_ok() => root.join(f),
+        _ => folder.to_owned(),
+    };
     let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     folder.symlink_metadata().is_err_and(missing) && folder.parent().is_some_and(Path::is_dir)
 }

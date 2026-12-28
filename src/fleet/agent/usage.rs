@@ -100,19 +100,23 @@ fn waits_for_input(base: &str, argv: &[&str]) -> bool {
     }
 }
 
-/// The folder of the file that `sh -c script` waits for, when the script's only loop does nothing
-/// but sleep until that file is there, and the folder is a temporary one with a random name
+/// The folder of the file that `sh -c script` waits for, when the script ends in its only loop,
+/// which just sleeps until that file is there, and the folder is a temporary one with a random name
 /// (`.tmpXXXXXX`, `tmp.XXXXXX`): once gone, no other gets that name, and the file never comes.
 fn waits_in(argv: &[&str]) -> Option<PathBuf> {
     let [_, "-c", script, ..] = argv else {
         return None;
     };
-    let words = script.split(|c: char| !c.is_ascii_alphanumeric());
-    if words
-        .filter(|w| matches!(*w, "while" | "until" | "for"))
-        .count()
-        != 1
-    {
+    // Something else may be what runs now: another loop, or another script in this one's place.
+    let mut loops = 0;
+    for word in script.split(|c: char| c.is_whitespace() || ";&|(){}`".contains(c)) {
+        match word {
+            "while" | "until" | "for" | "select" => loops += 1,
+            "." | "source" | "exec" | "eval" | "trap" => return None,
+            _ => {}
+        }
+    }
+    if loops != 1 {
         return None;
     }
     let test = ["while [ ! -", "until [ -"]
@@ -122,24 +126,38 @@ fn waits_in(argv: &[&str]) -> Option<PathBuf> {
         .strip_prefix(['e', 'f', 's'])?
         .strip_prefix(' ')?
         .split_once(" ]; do sleep ")?;
-    let (pause, _) = rest.split_once("; done")?;
+    let pause = rest.trim_end().strip_suffix("; done")?;
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
-    let number = |c: char| c.is_ascii_digit() || c == '.';
-    if !file.starts_with('/') || !file.chars().all(plain) || !pause.chars().all(number) {
+    if !file.chars().all(plain) || pause.parse::<f64>().is_err() {
         return None;
     }
-    let random = |name: &str| {
-        let rest = name
-            .strip_prefix(".tmp")
-            .or_else(|| name.strip_prefix("tmp."));
-        rest.is_some_and(|r| r.len() >= 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()))
-    };
+    let temp = ["/tmp/", "/var/tmp/", "/var/folders/"];
+    let at = file.strip_prefix("/private").unwrap_or(file);
+    if !temp.iter().any(|t| at.starts_with(t)) {
+        return None;
+    }
     // The file itself is no folder.
     let folders = Path::new(file).parent()?.ancestors();
     folders
-        .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(random))
+        .filter(|f| {
+            let name = f.file_name().and_then(|n| n.to_str());
+            name.is_some_and(random_name)
+        })
         .last()
         .map(Path::to_owned)
+}
+
+/// Whether `name` is one a program drew for a temporary folder: as long as those are, and with
+/// small and capital letters mixed as no word has them. A few drawn ones fail that; they stay.
+fn random_name(name: &str) -> bool {
+    let drawn = match (name.strip_prefix(".tmp"), name.strip_prefix("tmp.")) {
+        (Some(d), _) if d.len() == 6 => d,
+        (_, Some(d)) if matches!(d.len(), 6 | 8 | 10) => d,
+        _ => return false,
+    };
+    drawn.bytes().all(|b| b.is_ascii_alphanumeric())
+        && drawn.bytes().any(|b| b.is_ascii_lowercase())
+        && drawn.bytes().skip(1).any(|b| b.is_ascii_uppercase())
 }
 
 /// A program's name as it may be reported: short, and nothing that could be an argument.

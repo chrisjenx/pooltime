@@ -663,7 +663,7 @@ fn usage_now() {
 }
 
 #[test]
-fn a_shell_waits_in_a_folder_only_when_its_one_loop_does() {
+fn a_shell_waits_in_a_folder_only_when_it_ends_in_that_loop() {
     let of = |exe: &str, script: &str| {
         let what = classify(exe, &["sh", "-c", script], std::iter::empty());
         what.waits_in.map(|p| p.display().to_string())
@@ -672,28 +672,48 @@ fn a_shell_waits_in_a_folder_only_when_its_one_loop_does() {
     let folder = Some("/var/folders/a/T/.tmpAbC123".to_owned());
     let wait = "while [ ! -e /var/folders/a/T/.tmpAbC123/go ]; do sleep 0.01; done";
     assert_eq!(sh(wait), folder);
-    assert_eq!(
-        sh(&format!("stty raw; echo READY; {wait}; echo on")),
-        folder
-    );
+    assert_eq!(sh(&format!("stty raw; echo READY; {wait} ")), folder);
     let deep = "until [ -f /var/folders/a/T/.tmpAbC123/x/go ]; do sleep 1; done";
     assert_eq!(sh(deep), folder);
     let mktemp = "while [ ! -s /tmp/tmp.k3J9xQ/go ]; do sleep 5; done";
     assert_eq!(sh(mktemp), Some("/tmp/tmp.k3J9xQ".to_owned()));
     assert_eq!(of("/usr/bin/node", wait), None);
+    // It may be past the loop, or not at it yet and in another.
     for other in [
-        // A name something else may make again.
-        "while [ ! -e /tmp/build/done ]; do sleep 1; done",
-        "while [ ! -e /tmp/.tmpAbC123 ]; do sleep 1; done",
-        // Not known from the command line.
-        "while [ ! -e $D/.tmpAbC123/go ]; do sleep 1; done",
-        "while [ ! -e \"/tmp/.tmpAbC123/go\" ]; do sleep 1; done",
-        // It ends by itself, does more, or has another loop.
-        "while [ -d /tmp/.tmpAbC123 ] && [ ! -e /tmp/.tmpAbC123/go ]; do sleep 1; done",
-        "while [ ! -e /tmp/.tmpAbC123/go ]; do sleep 1; ./poll.sh; done",
-        "while [ ! -e /tmp/.tmpAbC123/go ]; do ./poll.sh; done",
-        "for i in 1 2; do ./work $i; done; while [ ! -e /tmp/.tmpAbC123/go ]; do sleep 1; done",
+        "WAIT; ./deploy.sh",
+        "WAIT; read x < fifo",
+        ". ./watch.sh; WAIT",
+        "exec sh ./watch.sh; WAIT",
+        "trap ./save.sh EXIT; WAIT",
+        "for i in 1 2; do ./work $i; done; WAIT",
+        "(WAIT) & ./serve",
     ] {
-        assert_eq!(sh(other), None, "{other}");
+        assert_eq!(sh(&other.replace("WAIT", wait)), None, "{other}");
     }
+    for test in [
+        // Names something else may give again.
+        "! -e /tmp/build/done",
+        "! -e /tmp/tmp.staging/ready",
+        "! -e /tmp/.tmpuploads/ready",
+        "! -e /tmp/tmp.build1/ready",
+        "! -e /tmp/tmp.Upload/ready",
+        "! -e /tmp/tmp.202612/ready",
+        // Not a temporary place.
+        "! -e /srv/.tmpAbC123/go",
+        // The random name is the file's.
+        "! -e /tmp/.tmpAbC123",
+        // Not known from the command line.
+        "! -e $D/.tmpAbC123/go",
+        "! -e \"/tmp/.tmpAbC123/go\"",
+        // It ends by itself.
+        "-d /tmp/.tmpAbC123 ] && [ ! -e /tmp/.tmpAbC123/go",
+    ] {
+        assert_eq!(
+            sh(&format!("while [ {test} ]; do sleep 1; done")),
+            None,
+            "{test}"
+        );
+    }
+    let busy = "while [ ! -e /tmp/.tmpAbC123/go ]; do sleep 1; ./poll.sh; done";
+    assert_eq!(sh(busy), None);
 }

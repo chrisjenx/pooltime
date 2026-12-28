@@ -417,35 +417,56 @@ fn one_simulator_is_shut_down_a_pass() {
     assert_eq!(stops.iter().map(|s| s.id.0).collect::<Vec<_>>(), [50, 80]);
 }
 
+/// No process has a pid this high.
+const SHELL: u32 = 5_000_000;
+
 /// A shell with parent 1 that waits for a file in `folder`, and its pause number `n`.
-fn lost_shell(folder: &std::path::Path, n: u32) -> Vec<Proc> {
-    let mut shell = proc(10, 1, "sh", "live");
+fn lost_shell(folder: &Path, n: u32) -> Vec<Proc> {
+    let mut shell = proc(SHELL, 1, "sh", "live");
     shell.what.waits_in = Some(folder.to_owned());
-    vec![shell, proc(100 + n, 10, "sleep", "live")]
+    vec![shell, proc(100 + n, SHELL, "sleep", "live")]
 }
 
-/// The pids stopped over 31 looks, a minute apart, of what `look` gives.
-fn over_half_an_hour(look: impl Fn(u32) -> Vec<Proc>) -> Vec<u32> {
+/// The pids stopped over 31 looks, `gap` apart, of what `look` gives.
+fn over_looks(gap: Duration, look: impl Fn(u32) -> Vec<Proc>) -> Vec<u32> {
     let mut reaper = Reaper::default();
     let start = Instant::now();
     let mut stopped = Vec::new();
     for n in 0..=30 {
-        let now = start + Duration::from_secs(60) * n;
-        let plan = reaper.plan(&look(n), &sessions(), |_| None, now, NOW);
-        assert!(
-            n == 30 || plan.stops.is_empty(),
-            "stopped after {n} minutes"
-        );
+        let plan = reaper.plan(&look(n), &sessions(), |_| None, start + gap * n, NOW);
+        assert!(n == 30 || plan.stops.is_empty(), "stopped at look {n}");
         stopped.extend(plan.stops.iter().map(|s| s.id.0));
     }
     stopped
 }
 
+const MINUTE: Duration = Duration::from_secs(60);
+
 #[test]
 fn a_shell_left_waiting_in_a_folder_that_is_gone_goes_after_half_an_hour() {
     let temp = tempfile::tempdir().unwrap();
     let gone = temp.path().join(".tmpAbC123");
-    assert_eq!(over_half_an_hour(|n| lost_shell(&gone, n)), [10]);
+    assert_eq!(over_looks(MINUTE, |n| lost_shell(&gone, n)), [SHELL]);
+    // Some looks find the next pause half started, the last one ending, or nothing.
+    let got = over_looks(MINUTE, |n| {
+        let mut procs = lost_shell(&gone, n);
+        match n % 6 {
+            0 => procs[1].what.kind = "bash".into(),
+            1 => procs[1].what.kind = "unnamed".into(),
+            2 => drop(procs.pop()),
+            _ => {}
+        }
+        procs
+    });
+    assert_eq!(got, [SHELL]);
+    // macOS hides the environment of its shells.
+    let got = over_looks(MINUTE, |n| {
+        let mut procs = lost_shell(&gone, n);
+        procs[0].what.session = None;
+        procs[0].cwd = Some("/Users/me/app/.claude/worktrees/fix".into());
+        procs
+    });
+    assert_eq!(got, [SHELL]);
 }
 
 #[test]
@@ -453,7 +474,7 @@ fn a_waiting_shell_stays_when_its_file_may_come_or_it_does_more() {
     let temp = tempfile::tempdir().unwrap();
     let gone = temp.path().join(".tmpAbC123");
     let spared = |what: &str, change: &dyn Fn(u32, &mut Vec<Proc>)| {
-        let got = over_half_an_hour(|n| {
+        let got = over_looks(MINUTE, |n| {
             let mut procs = lost_shell(&gone, n);
             change(n, &mut procs);
             procs
@@ -473,17 +494,81 @@ fn a_waiting_shell_stays_when_its_file_may_come_or_it_does_more() {
     spared("no session's", &|_, p| p[0].what.session = None);
     spared("a session's own command", &|_, p| p[0].what.wrapper = true);
     spared("something works under it", &|_, p| {
-        p.push(proc(50, 10, "rsync", "live"))
+        p.push(proc(50, SHELL, "rsync", "live"));
     });
     spared("it worked a while ago", &|n, p| {
         if n == 10 {
-            p.push(proc(50, 10, "rsync", "live"));
+            p.push(proc(50, SHELL, "rsync", "live"));
         }
     });
     spared("one long sleep", &|_, p| {
-        p[1] = proc(100, 10, "sleep", "live")
+        p[1] = proc(100, SHELL, "sleep", "live")
     });
+    spared("a script under it", &|_, p| {
+        p[1] = proc(100, SHELL, "bash", "live")
+    });
+    spared("it was never seen to pause", &|_, p| p.truncate(1));
     spared("it waits for nothing known", &|_, p| {
         p[0].what.waits_in = None
     });
+    // Looks that don't follow each other say nothing of the time between.
+    assert!(over_looks(5 * MINUTE, |n| lost_shell(&gone, n)).is_empty());
+}
+
+/// A real one, as the kernel shows it.
+#[test]
+fn a_real_shell_left_waiting_is_found() {
+    use std::process::{Command, Stdio};
+    let temp = tempfile::Builder::new()
+        .prefix("look-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cwd = temp.path().join(".claude/worktrees/fix");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let file = temp.path().join(".tmpAbC123/go");
+    let wait = format!("while [ ! -e {} ]; do sleep 0.01; done", file.display());
+    // The shell between ends, and leaves it to nobody.
+    let out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "/bin/sh -c \"$1\" >/dev/null 2>&1 & echo $!",
+            "sh",
+            &wait,
+        ])
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let pid: u32 = String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let mut eyes = crate::fleet::agent::usage::Eyes::default();
+    let mut reaper = Reaper::default();
+    let start = Instant::now();
+    let mut found = None;
+    // A busy machine may let few of them see a pause.
+    for n in 0..200 {
+        let mut procs = eyes.look();
+        procs.retain(|p| p.pid == pid || p.ppid == pid);
+        // The user's systemd takes it in on Linux; it isn't among these.
+        procs
+            .iter_mut()
+            .filter(|p| p.pid == pid)
+            .for_each(|p| p.ppid = 1);
+        let plan = reaper.plan(&procs, &sessions(), |_| None, start + MINUTE * n, NOW);
+        found = plan.stops.first().map(|s| (n, s.id.0));
+        if found.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    // It ends once its file is there.
+    std::fs::create_dir(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "").unwrap();
+    let (looks, stopped) = found.expect("found");
+    assert_eq!(stopped, pid);
+    assert!(looks >= 30, "after {looks} minutes");
 }

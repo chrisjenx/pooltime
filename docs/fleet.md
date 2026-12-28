@@ -4368,9 +4368,11 @@ running, on every machine it runs on.
 - `cat`, `grep x`, `head` and the like in a session's command, without a file to read, that have
   waited 30 minutes for the input Claude Code gave the command, which never comes. The command they
   are part of then goes on or ends, and its session hears of it.
-- A shell that a session's program left behind (what started it is gone), looping until a file is
-  there in a randomly named temporary folder (`.tmpXXXXXX`, `tmp.XXXXXX`) that no longer exists, so
-  that file never comes. For 30 minutes nothing but the loop's own `sleep` may have run under it.
+- A shell that a program of a session's left behind (its parent is gone; known by the session's id,
+  or by a working folder in a `.claude/worktrees/`), whose script ends in a loop that only sleeps
+  until a file is there, in a randomly named temporary folder (`.tmpXXXXXX`, `tmp.XXXXXX`) that no
+  longer exists: that file never comes. It must have looked so for 30 minutes, at one look a
+  minute, with nothing but the loop's own short pauses seen under it.
 
 Everything else stays, whoever started it: build daemons (they end by themselves when idle), `adb`,
 databases, `tmux`, servers, emulators with a window, and anything still running under
