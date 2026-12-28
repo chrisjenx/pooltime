@@ -3942,6 +3942,49 @@ mod tests {
         assert!(note.contains("reconnecting"), "{note}");
     }
 
+    /// Offline lists pinned sessions with the rest. Their order must hold for any mix of them:
+    /// `sort_by` panics on one that contradicts itself, which ended the view (#452).
+    #[test]
+    fn a_machine_with_pinned_sessions_going_offline_keeps_the_view_up() {
+        let mut a = app();
+        let mut snap = a.snap.clone();
+        snap.machines[1].online = false;
+        for seed in 0..200u64 {
+            // A small generator: the same mixes every run.
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            snap.offline_sessions = (0..60)
+                .map(|i| {
+                    let mut s = sess(&format!("off-{i}"), "w", SessionState::Done, next(50));
+                    s.machine = "b".into();
+                    s.offline_since = Some(1_000);
+                    s.info.pinned = next(3) == 0;
+                    s.info.pin_order = s.info.pinned.then(|| next(60) as u32);
+                    s.info.order = (next(5) > 0).then(|| next(1_000));
+                    s
+                })
+                .collect();
+            a.set_snapshot(snap.clone());
+            let pinned: Vec<bool> = a
+                .entries()
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Session(i) => Some(&a.snap.sessions[*i]),
+                    Entry::Header(_) => None,
+                })
+                .filter(|s| s.offline_since.is_some())
+                .map(|s| s.info.pinned)
+                .collect();
+            assert_eq!(pinned.len(), 60);
+            assert!(pinned.is_sorted_by(|x, y| x >= y), "pinned ones first");
+        }
+    }
+
     /// The view runs on `b`, so `b` is on: only its agent can be away.
     #[test]
     fn the_views_own_machine_is_never_called_offline() {

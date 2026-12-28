@@ -855,15 +855,21 @@ fn common_title(snap: &Snapshot, idx: &[usize]) -> String {
         .unwrap_or_default()
 }
 
-/// Order inside a group: pinned ones follow the pin list; the rest follow Claude Code's
-/// `stateOrder` stamp, highest first with unstamped (new) sessions on top, then newest created.
+/// Order inside a group: pinned ones first (Offline lists both kinds), by the pin list; the rest
+/// follow Claude Code's `stateOrder` stamp, highest first with unstamped (new) sessions on top,
+/// then newest created.
 pub(super) fn list_order(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
     let by_created = || {
         created(b)
             .cmp(&created(a))
             .then_with(|| a.name.cmp(&b.name))
     };
-    if a.pinned && b.pinned {
+    // Each kind has an order of its own, so the two are never compared by either: `sort_by`
+    // panics on an order that contradicts itself.
+    if a.pinned != b.pinned {
+        return b.pinned.cmp(&a.pinned);
+    }
+    if a.pinned {
         let pin = |i: &SessionInfo| i.pin_order.unwrap_or(u32::MAX);
         return pin(a).cmp(&pin(b)).then_with(by_created);
     }

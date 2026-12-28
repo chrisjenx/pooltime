@@ -3,17 +3,19 @@
 //! "Process reaping").
 //!
 //! Only what is known to come from a Claude Code session is considered: by its session id, or by
-//! running in the shell of a session's command. Of that, only kinds that serve nobody else
-//! ([`DISPOSABLE`]); a build daemon, a server, a database or `tmux` stays, whoever started it.
+//! running in the shell of a session's command, or for a shell by the worktree it is in. Of that,
+//! only kinds that serve nobody else ([`DISPOSABLE`]), and shells waiting for what can't come; a
+//! build daemon, a server, a database or `tmux` stays, whoever started it.
 //! Any doubt spares. A stop is SIGTERM to the process and what runs under it, the deepest first,
 //! after a fresh look shows the same process; one that ignores it is left.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::log::{Action, Decision};
 use crate::fleet::agent::usage::simulators::Users;
-use crate::fleet::agent::usage::{attached, Proc, DISPOSABLE, SIMULATOR};
+use crate::fleet::agent::usage::{attached, feeds_nobody, Proc, DISPOSABLE, SIMULATOR};
 
 pub const ID: &str = "processes";
 
@@ -25,6 +27,12 @@ pub const GONE_FOR: Duration = Duration::from_secs(30 * 60);
 const DONE_FOR_MS: u64 = 60 * 60 * 1000;
 /// How long a filter must have waited without using the processor at all.
 const BLOCKED_FOR: Duration = Duration::from_secs(30 * 60);
+/// How long a shell must have waited for a file that can't come any more, and in how many looks
+/// it must have been seen to pause.
+const LOST_FOR: Duration = Duration::from_secs(30 * 60);
+const LOST_LOOKS: u32 = 15;
+/// Looks further apart than this don't follow each other.
+const LOOK_GAP: Duration = Duration::from_secs(3 * 60);
 /// When a simulator that didn't shut down is tried again.
 const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 type Id = (u32, u64);
@@ -94,15 +102,40 @@ enum Verdict {
     Other,
 }
 
+/// A shell waiting for a file that can't come, as the looks so far found it.
+struct Lost {
+    since: Instant,
+    last: Instant,
+    /// Looks that found it in one of its pauses.
+    pauses: u32,
+    /// What ran under it at the last look.
+    under: Vec<Id>,
+}
+
 /// Finds what to stop. Kept between passes: whether a process made progress takes two looks.
-#[derive(Default)]
 pub struct Reaper {
+    /// [`feeds_nobody`], but in tests with made-up processes.
+    feeds_nobody: fn(u32) -> bool,
     /// Processor time each waiting filter had used, and since when that hasn't changed.
     still: HashMap<Id, (u64, Instant)>,
+    /// The shells waiting for a file that can't come.
+    lost: HashMap<Id, Lost>,
     /// Told to stop before: not again, and not logged again.
     asked: HashSet<Id>,
     /// Simulators that didn't shut down, and when.
     failed: HashMap<Id, Instant>,
+}
+
+impl Default for Reaper {
+    fn default() -> Reaper {
+        Reaper {
+            feeds_nobody,
+            still: HashMap::new(),
+            lost: HashMap::new(),
+            asked: HashSet::new(),
+            failed: HashMap::new(),
+        }
+    }
 }
 
 impl Reaper {
@@ -122,6 +155,7 @@ impl Reaper {
         }
         let ids: HashSet<Id> = procs.iter().map(id).collect();
         self.still.retain(|i, _| ids.contains(i));
+        self.lost.retain(|i, _| ids.contains(i));
         self.asked.retain(|i| ids.contains(i));
         self.failed
             .retain(|i, at| ids.contains(i) && now.duration_since(*at) < RETRY_AFTER);
@@ -137,6 +171,9 @@ impl Reaper {
             }
             let verdict = match self.blocked(p, &by_pid, &stdin_id, now) {
                 true => Verdict::Stop("waited 30 minutes for input that never comes"),
+                false if self.lost(p, procs, &by_pid, now) => {
+                    Verdict::Stop("waits for a file in a temporary folder that is gone")
+                }
                 false if p.what.kind == SIMULATOR => simulators.left(p, sessions, now_ms),
                 false => left(p, attached, sessions, now_ms),
             };
@@ -200,6 +237,59 @@ impl Reaper {
         stdin_id(p.pid).is_some_and(|i| stdin_id(shell.pid) == Some(i))
     }
 
+    /// A shell a session's program left behind, looping until a file is there whose folder is gone
+    /// ([`What::waits_in`]): what would have made the file is gone with it. Seen so for
+    /// [`LOST_FOR`] without a break, with nothing staying under it from one look to the next.
+    ///
+    /// [`What::waits_in`]: crate::fleet::agent::usage::What::waits_in
+    fn lost(
+        &mut self,
+        p: &Proc,
+        procs: &[Proc],
+        by_pid: &HashMap<u32, &Proc>,
+        now: Instant,
+    ) -> bool {
+        let Some(folder) = &p.what.waits_in else {
+            return false;
+        };
+        let parent = by_pid.get(&p.ppid);
+        let orphan = p.ppid == 1 || parent.is_some_and(|q| q.what.kind == "systemd");
+        // macOS doesn't show what is in the environment of its own shells: the folder tells then.
+        let in_worktree = |c: &Path| c.to_string_lossy().contains("/.claude/worktrees/");
+        let known = p.what.session.is_some() || p.cwd.as_deref().is_some_and(in_worktree);
+        let under: Vec<&Proc> = procs.iter().filter(|q| q.ppid == p.pid).collect();
+        // A look may find the next pause before it is `sleep`, still the shell's copy, or one that
+        // is just ending.
+        let brief = |q: &&Proc| {
+            let kind = q.what.kind.as_str();
+            matches!(kind, "sleep" | "sh" | "bash" | "zsh" | "dash" | "unnamed")
+        };
+        if !orphan || !known || p.what.wrapper || !under.iter().all(brief) || !gone(p.pid, folder) {
+            self.lost.remove(&id(p));
+            return false;
+        }
+        let pausing = under.iter().any(|q| q.what.kind == "sleep");
+        let under: Vec<Id> = under.into_iter().map(id).collect();
+        let new = || Lost {
+            since: now,
+            last: now,
+            pauses: 0,
+            under: Vec::new(),
+        };
+        let seen = self.lost.entry(id(p)).or_insert_with(new);
+        let stayed = under.iter().any(|i| seen.under.contains(i));
+        if stayed || now.duration_since(seen.last) > LOOK_GAP {
+            *seen = new();
+        }
+        seen.last = now;
+        seen.under = under;
+        seen.pauses += u32::from(pausing);
+        // Asked last, as it takes a moment: what reads its output would find that at an end.
+        now.duration_since(seen.since) >= LOST_FOR
+            && seen.pauses >= LOST_LOOKS
+            && (self.feeds_nobody)(p.pid)
+    }
+
     /// Notes that `stop` was carried out (or, in report mode, logged).
     pub fn done(&mut self, stop: &Stop) {
         self.asked.extend(stop.tree.iter().copied());
@@ -209,6 +299,19 @@ impl Reaper {
     pub fn failed(&mut self, stop: &Stop, now: Instant) {
         self.failed.insert(stop.id, now);
     }
+}
+
+/// Whether `folder`, as process `pid` sees it, was removed. The one it was in must be there: a
+/// volume that is away proves nothing.
+fn gone(pid: u32, folder: &Path) -> bool {
+    // On Linux a process may have a `/tmp` of its own.
+    let root = Path::new("/proc").join(pid.to_string()).join("root");
+    let folder = match folder.strip_prefix("/") {
+        Ok(f) if cfg!(target_os = "linux") && root.symlink_metadata().is_ok() => root.join(f),
+        _ => folder.to_owned(),
+    };
+    let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    folder.symlink_metadata().is_err_and(missing) && folder.parent().is_some_and(Path::is_dir)
 }
 
 /// The shell Claude Code runs the command in that `p` is part of, with only shells in between.

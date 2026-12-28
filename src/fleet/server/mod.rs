@@ -409,7 +409,7 @@ pub struct FleetState {
     versions: Mutex<update::VersionBook>,
     /// Peer messages each machine sent lately ([`peers::RateLimit`]).
     peer_sends: Mutex<peers::RateLimit>,
-    /// `fleet_start`'s rate limits and running sessions ([`peers::Starts`]).
+    /// Each machine's `fleet_start` calls lately ([`peers::Starts`]).
     fleet_starts: Mutex<peers::Starts>,
     /// `pooltime fleet update`: the host's update and the nudge.
     pub remote_update: Arc<remote_update::RemoteUpdate>,

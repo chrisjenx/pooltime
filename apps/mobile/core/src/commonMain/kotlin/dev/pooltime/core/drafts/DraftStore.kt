@@ -68,8 +68,8 @@ object DraftKeys {
  * succeeded, and an empty draft is not kept.
  */
 class DraftStore(
-    driver: SqlDriver,
-    private val scope: CoroutineScope,
+    internal val driver: SqlDriver,
+    internal val scope: CoroutineScope,
     private val debounceMs: Long = 300,
     private val clock: () -> Long = ::nowMs,
 ) {

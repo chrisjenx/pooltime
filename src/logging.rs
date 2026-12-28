@@ -49,19 +49,25 @@ pub struct PruneStats {
 pub fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let location = info
-            .location()
-            .map(|l| format!("{}:{}", l.file(), l.line()))
-            .unwrap_or_default();
-        let payload = info.payload();
-        let message = payload
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_default();
+        let (location, message) = panic_text(info);
         tracing::error!(%location, %message, "panic");
         default(info);
     }));
+}
+
+/// Where a panic happened (`file:line`) and what it said.
+pub fn panic_text(info: &std::panic::PanicHookInfo) -> (String, String) {
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}", l.file(), l.line()))
+        .unwrap_or_default();
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    (location, message)
 }
 
 /// Run `fut`, turning a panic into `None` (logged with `task`), so a background loop survives

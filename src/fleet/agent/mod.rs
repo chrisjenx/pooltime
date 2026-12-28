@@ -23,6 +23,7 @@ pub mod mcp;
 pub mod mcp_login;
 pub mod mcp_status;
 pub mod moves;
+pub mod own_worktree;
 pub mod peer_settings;
 pub mod peers;
 pub mod profiles;
