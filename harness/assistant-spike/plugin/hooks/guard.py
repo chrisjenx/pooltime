@@ -149,7 +149,7 @@ def stopping(given, store):
     if not dialogs or session.get("prompt"):
         return safe(session, store)
     if session.get("running"):
-        return "Something still runs in it."
+        return f"It stands at its dialog, but a stop would end what runs in it ({', '.join(session['running'])}). Only the owner can close that dialog, there: its question belongs on the list."
     asked = [q for q in store.read("questions.json", []) if (q.get("key") or "").startswith(f"{session['id']}:")]
     for dialog in dialogs:
         its = [q for q in asked if q["key"].startswith(f"{session['id']}:{dialog}:")]
@@ -174,7 +174,7 @@ def whose(given, store):
         return (f"Name it by its id: {', '.join(s['id'] for s in named)}" if named else "No session of this project has that id."), None
     if session["id"] not in store.read("started.json", []) and not store.settings().get("removes_all"):
         return "You didn't start this session. Ask the owner with `asks question`.", None
-    if session.get("active"):
+    if session.get("active") and session.get("tempo") != "blocked":
         return "It is working.", None
     return None, session
 

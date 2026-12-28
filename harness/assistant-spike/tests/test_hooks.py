@@ -149,7 +149,8 @@ class Hooks(unittest.TestCase):
         self.assertIn("safe-to-remove", stop(dialogs=[]))
         self.assertIn("safe-to-remove", stop(prompt={"what": "Bash"}))
         self.assertIn("working", stop(active=True))
-        self.assertIn("runs", stop(running=["CI"]))
+        self.assertIn("a stop would end", stop(active=True, tempo="blocked", running=["local_bash"]))
+        self.assertIn("safe-to-remove", stop("remove", active=True, tempo="blocked", running=["local_bash"]))
         self.assertIn("isn't settled", stop(dialogs=["other"]))
         for second in (ask(1, open=True), ask(1, answer="Yes"), ask(1, settled="no longer asked there")):
             self.s.write("questions.json", [ask(0, settled="Overtaken"), second])

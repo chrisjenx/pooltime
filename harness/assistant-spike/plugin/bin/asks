@@ -219,6 +219,10 @@ def main():
             if command == "pick":
                 q.update(pick=int(plain[1]) if len(plain) > 1 and plain[1].isdigit() else None, why=named.get("why", ""), kind=(named.get("kind") or q.get("kind") or "").lower() or None)
             else:
+                s = next((s for s in store.read("sessions.json", {"sessions": []})["sessions"] if q.get("key") and s["id"] == q["key"].split(":")[0]), None)
+                if s and in_dialog(q) and q["key"].split(":")[1] in s.get("dialogs", []) and s["running"]:
+                    raise Refused(f"{s['name']} stands at this question until somebody closes it there, and it can't be stopped for that: {', '.join(s['running'])} would end with it. "
+                                  f"Off the list, nobody would see it stand there. Leave it on: `asks pick {q['id']} N --why …` with what they said already, so that one press ends it.")
                 q.update(open=False, answer=None, settled=named.get("why") or "settled", answered_at=now())
             store.write("questions.json", asked)
     elif command == "learned":

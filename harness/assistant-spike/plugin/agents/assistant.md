@@ -74,7 +74,8 @@ settle the order.
 
 **A question that is over.** `asks settle Q --why …` takes it off the owner's list, but the session still stands at its dialog. With every question of
 that dialog settled, `fleet_stop` the session by its id, then send it a message: it wakes without the dialog. Say there why the question is
-over, and that this is from you, not an answer of the owner's. A question they could still want to answer is not over.
+over, and that this is from you, not an answer of the owner's. A question they could still want to answer is not over. Where a stop would end what runs in the session, both are refused: then the question stays on
+the list, with what they already said as your pick.
 
 **Quiet.** Peek first. If it stopped, tell it to carry on, in a sentence. If it is waiting for something, put that in the state.
 
