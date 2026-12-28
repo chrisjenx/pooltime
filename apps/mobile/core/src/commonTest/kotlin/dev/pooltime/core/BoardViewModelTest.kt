@@ -1415,6 +1415,8 @@ class BoardViewModelTest {
         after("it asks something itself", false, "after its own question") { rests(SessionState.Blocked, SessionStatus.Waiting) }
         after("so does its hook", false, "after its own question") { rests(); hook = "t1" }
         after("it waits for an approval", false, "after an approval it waits for") { rests(SessionState.Blocked, SessionStatus.Waiting); needs = "approve Bash" }
+        after("it is done, and in a turn", false, null) { rests(status = SessionStatus.Busy) }
+        after("it is done, and at a question", false, null) { rests(status = SessionStatus.Waiting) }
         after("it is away", false, null) { rests(); online = false }
         after("it went away in a turn", false, null) { online = false }
         after("its process ended with a question", true, null) { rests(SessionState.Blocked, null) }
@@ -1495,6 +1497,110 @@ class BoardViewModelTest {
         assertEquals("Q1", vm.shown)
     }
 
+    /** What came back stays, whatever the session does while they answer it. */
+    @Test
+    fun aQuestionThatCameBackStaysThroughTheSessionsTurns() = runTest {
+        val f = Fleet(this)
+        f.file = board(q("Q1"))
+        val first = f.open()
+        f.works()
+        first.sent("Q1")
+        // Read long before it is asked again, and never quiet since.
+        advanceTimeBy(10_000)
+        f.rests()
+        advanceTimeBy(BoardAnswers.QUIET_MS)
+        f.works()
+        assertHas(first.line("Q1"))
+        f.rests(SessionState.Blocked, SessionStatus.Waiting)
+        assertHas(first.line("Q1"))
+        f.works()
+        assertTrue(first.now.calm)
+        advanceTimeBy(BoardAnswers.ASKED_STILL_MS)
+        runCurrent()
+        assertEquals("Q1", first.shown)
+        // The app is closed, and opened in the turn.
+        f.repo.stop()
+        val vm = f.restart()
+        f.repo.start()
+        runCurrent()
+        assertEquals("Q1" to 1, vm.shown to vm.now.waiting)
+        vm.type(vm.question("Q1"), "Only on Mondays")
+        f.rests()
+        f.works()
+        assertEquals("Q1" to 1, vm.shown to vm.now.waiting)
+        assertTrue(vm.say(vm.question("Q1"), "Only on Mondays"))
+        vm.leave()
+        advanceTimeBy(5_000)
+        f.push()
+        assertEquals(listOf("Q1: 1", "Q1: Only on Mondays"), f.replies)
+        // The new answer starts anew: nobody saw it read.
+        advanceTimeBy(BoardAnswers.ASKED_STILL_MS * 2)
+        f.push()
+        assertTrue(vm.now.calm)
+        assertTrue(vm.line("Q1")!!.endsWith("and reads it at its next step"), vm.line("Q1"))
+    }
+
+    /** Quiet before it had the answer says nothing of it. */
+    @Test
+    fun theQuietCountsFromWhenItHadTheAnswer() = runTest {
+        val f = Fleet(this)
+        f.file = board(q("Q1"))
+        val vm = f.open()
+        f.refuse = { throw IllegalStateException("connection reset") }
+        vm.sent("Q1")
+        runCurrent()
+        f.rests()
+        advanceTimeBy(10 * minute)
+        f.push()
+        f.outbox.arrived("s1", mapOf(f.outbox.messages.value.single().id to "row1"))
+        advanceTimeBy(BoardAnswers.QUIET_MS - 1)
+        runCurrent()
+        assertEquals(false, vm.answer("Q1")?.read)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(true, vm.answer("Q1")?.read)
+    }
+
+    @Test
+    fun whatIsNotTakenIsNotSaidToBe() = runTest {
+        val f = Fleet(this)
+        val vm = f.open()
+        val q1 = vm.question("Q1")
+        vm.sent("Q1")
+        runCurrent()
+        // It went on its way as they tapped Send again.
+        vm.select("Q1")
+        assertEquals(listOf(false, false, false), listOf(vm.pick(q1, q1.options[1]), vm.say(q1, "Only on Mondays"), vm.again("Q1")))
+        assertEquals("Q1" to "Only on Mondays", vm.shown to vm.typed("Q1"))
+        f.driver.full = true
+        assertEquals(false, vm.yes("Q2"))
+        f.driver.full = false
+        assertEquals(true, vm.yes("Q2"))
+        assertEquals(listOf("Q1: 1"), f.replies)
+    }
+
+    /** Nothing in the fleet has to change for that. */
+    @Test
+    fun theQuietCountsFromWhenItsQuestionsAreOpened() = runTest {
+        val f = Fleet(this)
+        f.file = board(q("Q1"))
+        f.other = board(q("B1"))
+        val first = f.open()
+        f.works()
+        first.sent("Q1")
+        advanceTimeBy(BoardAnswers.ASKED_STILL_MS)
+        f.repo.stop()
+        f.ends()
+        f.restart("s2")
+        f.repo.start()
+        runCurrent()
+        val vm = f.open(start = false)
+        assertTrue(vm.now.calm)
+        advanceTimeBy(BoardAnswers.QUIET_MS)
+        runCurrent()
+        assertEquals("Q1", vm.shown)
+    }
+
     /** The app sees what the session does whether its questions are open or not. */
     @Test
     fun theQuietCountsWithoutTheScreen() = runTest {
@@ -1503,10 +1609,8 @@ class BoardViewModelTest {
         val first = f.open()
         f.works()
         first.sent("Q1")
-        f.rests()
         f.close(first)
         advanceTimeBy(BoardAnswers.ASKED_STILL_MS)
-        f.works()
         f.rests()
         advanceTimeBy(BoardAnswers.QUIET_MS / 2)
         val vm = f.open(start = false)
@@ -1623,6 +1727,7 @@ class BoardViewModelTest {
         vm.leave()
         runCurrent()
         assertEquals<Any?>(AnswerStep.Sent to f.clock(), vm.answer("Q1")?.let { it.step to it.at })
+        assertEquals(false, vm.answer("Q1")?.read)
     }
 
     @Test

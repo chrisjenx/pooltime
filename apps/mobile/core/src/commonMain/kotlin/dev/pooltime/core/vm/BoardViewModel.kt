@@ -307,17 +307,17 @@ class BoardViewModel(
 
     /**
      * The next question shows at once, while this answer can still be taken back. False when it
-     * wasn't taken: nothing can go now, or the question came under their finger this very moment.
+     * wasn't taken: nothing can go now, it can't be kept, it is answered already, or the question
+     * came under their finger this very moment.
      */
-    private fun answered(question: String, give: () -> Unit): Boolean {
+    private fun answered(question: String, give: () -> Boolean): Boolean {
         if (_ui.value.offline || changed?.let { ticks() - it < SETTLE_MS } == true) return false
         val order = _ui.value.items
         notice = null
-        give()
-        // Not when it came back at once.
-        if (answers.of(key).value.of(question)?.underWay == true) selected = after(question, order)
+        val taken = give()
+        if (taken) selected = after(question, order)
         refresh()
-        return true
+        return taken
     }
 
     /** Take back the answer that has not gone yet, and show its question. */

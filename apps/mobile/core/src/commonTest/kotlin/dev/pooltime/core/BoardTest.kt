@@ -205,6 +205,8 @@ class BoardTest {
         assertEquals("“Yes” is on its way to shop", way(AnswerStep.Sending, 0))
         assertEquals("shop has “Yes” since 00:00", way(AnswerStep.Sent, 0))
         assertEquals("shop has “Yes” since 00:00 and reads it at its next step", way(AnswerStep.Sent, 0, reads = "at its next step"))
+        val read = BoardAnswer(BoardRef("j1", "a1", "Q1", "Go?", option = "Yes", send = "Q1: 1"), step = AnswerStep.Sent, read = true)
+        assertEquals("shop has “Yes” since 00:00", standLine(BoardItem("Q1", "Go?", Stand.OnItsWay, q, read, reads = "at its next step"), "shop", 1_000) { 0 })
         assertEquals("shop took “Yes”, but its chat doesn't show it", way(AnswerStep.NotSeen, 0))
         assertEquals("“first line…” is on its way to shop", way(AnswerStep.Sending, 0, "first line\nsecond"))
         fun asks(a: BoardAnswer?, of: BoardQuestion = q) = standLine(BoardItem("Q1", "Go?", Stand.Asks, of, a), "shop", 0)

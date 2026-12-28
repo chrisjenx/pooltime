@@ -390,9 +390,10 @@ place of what it is doing (the Sessions badge counts the session once), and it o
   does](#messages-the-session-doesnt-show-yet): kept on the phone until the session has it. Then its
   question says "shop has “Yes” since 17:00" until a newer list comes without the question, and
   "reads it at its next step" while the session is in a turn (or after its own question, or an
-  approval). What its machine keeps until the session runs says so. When the session has had the
-  answer for 5 minutes, the app has seen it quiet for 15 seconds (in no turn, with no question of
-  its own) and its newest list still asks, the question is shown again with what you answered.
+  approval) and hasn't read it. What its machine keeps until the session runs says so. The session
+  has read an answer once the app saw it quiet for 15 seconds since (in no turn, with no question of
+  its own). When it has read it, has had it for 5 minutes and its newest list still asks, the
+  question is shown again with what you answered, and stays, whatever the session does then.
   **Send again** is there only for an answer that may not have arrived, and one that didn't go
   brings its question back with the reason, **Try again** and your words. Both have their 5 seconds
   to take back. When the app is closed in those, an answer given before that may have arrived stands
