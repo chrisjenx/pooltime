@@ -111,7 +111,10 @@ pub fn check_own_worktrees(on: &OwnWorktrees) -> Check {
         }
     };
     let odd = (!odd.is_empty()).then(|| {
-        format!("[prompts] own_worktrees has {odd:?}, which is no owner/repo and covers nothing")
+        format!(
+            "[prompts] own_worktrees has {odd:?}, which can't be listed and covers nothing: it takes \
+             \"owner/repo\", and no name that starts with a dot"
+        )
     });
     if let (true, Some(odd)) = (of.is_empty(), &odd) {
         return Check::warn(format!("{asks} ({odd})"));
@@ -863,6 +866,7 @@ mod tests {
             ),
             (of(&["acme/app", "app"]), Mark::Warn, "has [\"app\"]"),
             (of(&["app"]), Mark::Warn, "asks you"),
+            (of(&["acme/.github"]), Mark::Warn, "can't be listed"),
             (
                 OwnWorktrees::Unknown("acme/app".into()),
                 Mark::Warn,

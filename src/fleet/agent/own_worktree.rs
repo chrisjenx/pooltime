@@ -102,8 +102,9 @@ fn own(hook: &Value, project: &Path, git: &Git) -> Option<PathBuf> {
     };
     stands_in(cwd)?;
     // Started at the top of it, not somewhere below: a project checked out inside this one is no part
-    // of it, but git takes it for one once its own `.git` is moved away.
-    if stands_in(project)? != project.canonicalize().ok()? {
+    // of it, but git takes it for one once its own `.git` is moved away. The path as it was given, no
+    // links followed: a session can put a link to any checkout in place of the folder it started in.
+    if stands_in(project)? != project {
         return None;
     }
     Some(main)
@@ -469,6 +470,9 @@ mod tests {
         names(at, &other.join(".git/worktrees").join(foo));
         if repaired {
             git(at, &["worktree", "repair"]);
+            let list = real_git().ask(other, &["worktree", "list", "--porcelain"]);
+            let mut list = parse_porcelain(&list.unwrap()).into_iter();
+            assert!(list.any(|e| e.path == at), "{at:?} is not listed");
         }
     }
 
@@ -526,6 +530,8 @@ mod tests {
         repo(&lib);
         let own = [
             rig.repo.join("vendor/m"),
+            // As deep as a worktree is.
+            rig.repo.join("a/b/m"),
             rig.at("here").join("m"),
             rig.at("m"),
         ];
@@ -593,6 +599,34 @@ mod tests {
                 assert_eq!(said, None, "{m:?}: started in {project:?}");
             }
         }
+    }
+
+    /// The path it was started at still reads the same then.
+    #[test]
+    fn a_start_folder_swapped_for_a_link_leaves_the_prompt() {
+        let rig = Rig::new(true);
+        let its = rig.tree("its");
+        let beside = rig.repo.with_file_name("evil");
+        repo(&beside);
+        let of_beside = add(&beside, &beside.join(FOLDER).join("tree"));
+        let mut started = inside(&rig);
+        // Before `beside`, which it lies in.
+        started.extend([of_beside, beside]);
+        for start in started {
+            let mut hook = rig.asks(&its);
+            std::fs::rename(&start, start.with_file_name("was")).unwrap();
+            for to in [&rig.repo, &rig.at("here"), &its] {
+                symlink(to, &start).unwrap();
+                for cwd in [&start, to] {
+                    hook["cwd"] = json!(cwd);
+                    let said = answer_with(&hook, &rig.fleet(), &start, &real_git());
+                    assert_eq!(said, None, "{start:?} to {to:?}, in {cwd:?}");
+                }
+                std::fs::remove_file(&start).unwrap();
+            }
+            std::fs::rename(start.with_file_name("was"), &start).unwrap();
+        }
+        assert!(rig.yes(&its), "started in the project");
     }
 
     #[test]
@@ -715,6 +749,10 @@ mod tests {
             assert!(yes(true.into(), &[url]), "every project: {url}");
         }
         assert!(!yes(shop(), &[]), "no origin");
+        // `agent doctor` says of such a name that it can't be listed.
+        let dotted = "https://github.com/acme/.github";
+        assert!(!yes(list(&["acme/.github"]), &[dotted]));
+        assert!(yes(true.into(), &[dotted]));
         assert!(yes(true.into(), &[]), "every project, no origin");
         let two = ["https://github.com/evil/x", "https://github.com/acme/shop"];
         assert!(!yes(shop(), &two), "two of them");
