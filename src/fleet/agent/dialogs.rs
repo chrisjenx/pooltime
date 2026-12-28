@@ -104,6 +104,10 @@ fn private(fleet_dir: &Path) -> bool {
 pub struct Hello {
     /// Claude Code's input to the hook, as it is.
     pub hook: Value,
+    /// It is beside a permission prompt and says [`PRINTS`]. One of an older pooltime doesn't, so what it
+    /// does with an answer couldn't be told, and it drops the owner's words: it is let go at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub says: bool,
 }
 
 /// A hook that waits beside a dialog.
@@ -448,13 +452,13 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
     if !matches!(hello, Ok(Ok(n)) if n > 0) {
         return;
     }
-    let Ok(Hello { hook }) = serde_json::from_str(&line) else {
+    let Ok(Hello { hook, says }) = serde_json::from_str(&line) else {
         return;
     };
     let dirs = profiles.all().iter().map(|p| p.dir.clone()).collect();
     if prompt::call(&hook).is_some() {
         let Some(reach) = on.prompts else { return };
-        if !prompt::plain(&line) {
+        if !says || !prompt::plain(&line) {
             return;
         }
         let write = tokio::sync::Mutex::new(write);

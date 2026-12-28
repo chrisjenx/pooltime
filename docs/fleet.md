@@ -841,7 +841,8 @@ this is the agent's and the server's part: `pooltime view` and the phone app don
 the session as one that needs input, as always.
 
 As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
-prompt. A session has `prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
+prompt. (An older pooltime's is let go at once: it couldn't say whether it used an answer.) A session has
+`prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
 ask. That a view gets when it asks. Do so, and show Allow and Deny, only with `prompt_answers_2` in both the
 `server_capabilities` and the `capabilities` of the session's machine. Without it, offer the way to the session as ever.
 (1.77 has `prompt_answers`, an earlier form that lacks part of this. Take no notice of it.)
@@ -864,7 +865,8 @@ What isn't there is left out: `agent`, `gap`, `hints`, `odd`, `odd_more`, `odd_n
   can say how much there is to read. `agent` is the kind of subagent that asks, left out for the session itself.
 - Claude Code's reason for asking isn't there: it tells the hook none.
 - `allowable: false` means that this is not all of it, and `gap` says why: `hidden` (something looks like a credential
-  and is masked), `unseen` (it has characters that don't show, or not as what they are) or `cut` (over 32 KB). Then it
+  and is masked), `unseen` (it has characters that don't show, or not as what they are, or a
+  name in it has a line end, a tab, or a blank at its edge) or `cut` (over 32 KB). Then it
   can only be denied, or answered in the session.
 - `hints`, left out when there are none, names what is easily overlooked in a call that is all there: `blank_run` (three
   blank lines or 40 columns of blanks in a row, so the rest may be out of sight) and `odd_characters` (one that isn't
@@ -872,6 +874,8 @@ What isn't there is left out: `agent`, `gap`, `hints`, `odd`, `odd_more`, `odd_n
 - `odd`, in a field that has such characters, names the first 200, for a view to mark: `{"at": 5, "char": "а"}`, where
   `at` counts the characters (Unicode scalar values, not UTF-16 units) before it in `text`. `odd_more: true` says that
   there are more than those, further on or in what is masked or cut off: say `and more, not marked`.
+  One with no width, or that is drawn on the one before it, is named too when that is ASCII, a blank or nothing, in a
+  word or not: an accent of its own (U+0301), say, or a Hangul vowel. A view may show it on something else, or not at all.
 - Such a character may stand outside the texts, and then it is said which part has one: `odd_name: true` in a field for
   its `name`, and `odd_in` in the prompt, a list of `tool`, `cwd` and `agent`. Mark that part as a whole.
 - Many odd characters are harmless, as the `ü` in `für` is. And it is no proof that the rest is what it looks like: a
@@ -899,9 +903,9 @@ Allow is for this one call: no rule is kept and no mode changes. Deny tells Clau
 followed by your words if there are any, and it goes on without. The first answer counts, here or in the session.
 
 `200` with `{"ok": true}` means that the hook gave Claude Code the answer and the session went on with it. For a denied
-call, Claude was told so. For an allowed one, it has a result, or the session no longer stands at a permission prompt; for
-a subagent's, which the session didn't show before, that is looked at after 2 s. It doesn't mean that the call is done,
-or that it worked.
+call, Claude was told so. For an allowed one, it has a result, or the session has worked on for 2 s, at no permission
+prompt and with no sign that somebody said no there at the same moment. It doesn't mean that the call is done, or that it
+worked.
 
 | Refused with | When |
 |---|---|

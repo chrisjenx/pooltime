@@ -4684,7 +4684,7 @@ async fn an_agent_serves_only_the_hooks_that_are_turned_on() {
         let mut c = tokio::net::UnixStream::connect(&socket).await.unwrap();
         let hook = json!({"session_id": sid, "hook_event_name": "PermissionRequest",
             "tool_name": "Bash", "tool_input": {"command": "git push"}});
-        let line = format!("{}\n", json!({"hook": hook}));
+        let line = format!("{}\n", json!({"hook": hook, "says": true}));
         c.write_all(line.as_bytes()).await.unwrap();
         let mut said = Vec::new();
         let read = tokio::time::timeout(E2E_WAIT, c.read_to_end(&mut said));
