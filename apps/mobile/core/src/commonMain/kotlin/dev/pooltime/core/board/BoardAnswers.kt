@@ -463,8 +463,11 @@ class BoardAnswers(
         /** The session has an answer at least this long before its owner is asked again. */
         const val ASKED_STILL_MS = 5 * 60_000L
 
-        /** And was seen quiet for this long, so that no turn is about to start with what was queued. */
-        const val QUIET_MS = 60_000L
+        /**
+         * And was seen quiet for this long: longer than the gap between two turns, and than its newest
+         * list takes to come in, but short, as its owner may look at the app for seconds only.
+         */
+        const val QUIET_MS = 15_000L
 
         /** After this long without a newer list that says it was read, the screen offers the chat. */
         const val SLOW_MS = 2 * 60_000L
