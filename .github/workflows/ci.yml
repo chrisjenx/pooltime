@@ -57,6 +57,9 @@ jobs:
       cancel-in-progress: false
     # A hung step fails the job instead of holding a runner for hours.
     timeout-minutes: 45
+    env:
+      # A pull request's macOS job leaves out what is the same on Linux (`.config/nextest.toml`).
+      NEXTEST_PROFILE: ${{ github.event_name == 'pull_request' && matrix.os == 'macos-latest' && 'ci-macos' || 'ci' }}
     strategy:
       fail-fast: false
       # No Intel Mac: pooltime has no Intel Mac build. macos-latest is Apple silicon and moves to
@@ -80,6 +83,7 @@ jobs:
         if: runner.os == 'macOS'
         run: echo CARGO_PROFILE_DEV_DEBUG=none >> "$GITHUB_ENV"
       - name: fmt
+        if: runner.os == 'Linux'
         run: cargo fmt --check
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -92,15 +96,15 @@ jobs:
         run: cargo test --no-run --test it
       # Each test in its own process; a hung one is killed and named (`.config/nextest.toml`).
       - name: test
-        run: cargo nextest run --profile ci
+        run: cargo nextest run
       - name: doc tests
         run: cargo test --doc
       - name: failed tests
         if: failure()
-        run: sh scripts/name-failed-tests.sh target/nextest/ci/junit.xml
+        run: sh scripts/name-failed-tests.sh target/nextest/$NEXTEST_PROFILE/junit.xml
       - name: slow tests
         if: always()
-        run: sh scripts/check-slow-tests.sh target/nextest/ci/junit.xml
+        run: sh scripts/check-slow-tests.sh target/nextest/$NEXTEST_PROFILE/junit.xml
       - name: docs
         run: sh scripts/check-docs.sh
         env:
@@ -109,8 +113,11 @@ jobs:
         run: bash scripts/tests/homebrew-formula-test.sh
       - name: when macOS is needed
         if: runner.os == 'Linux'
-        run: sh scripts/tests/ci-needs-macos-test.sh
+        run: |
+          sh scripts/tests/ci-needs-macos-test.sh
+          python3 scripts/check-macos-skips.py
       - name: assistant backtest scripts
+        if: runner.os == 'Linux'
         run: python3 -m unittest discover -s scripts/assistant-backtest
       - name: shellcheck
         if: runner.os == 'Linux'

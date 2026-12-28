@@ -2946,6 +2946,7 @@ async fn resource_loop(
 ) {
     let start = Instant::now();
     let mut next_scan = start;
+    let (mut next_others, mut other_worktrees) = (start, Vec::new());
     let mut next_size = start + SIZE_EVERY;
     let mut next_clean = start + FIRST_CLEANUP_AFTER;
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
@@ -2966,7 +2967,7 @@ async fn resource_loop(
             profiles.all().iter().map(|p| p.dir.clone()).collect(),
             &state_dir(cfg),
         ),
-        more_repos: cfg.all_repos(),
+        roots: cfg.project_roots(),
         log: Some(cleanup::log::Log::path(&state_dir(cfg))),
     };
     let mut next_measure = start + FIRST_CLEANUP_AFTER;
@@ -2987,6 +2988,10 @@ async fn resource_loop(
         // Session events (a merged PR settled, a stop, a removal): their worktrees now.
         let evs = lock(tracker).take_events();
         if !evs.is_empty() && cfg.cleanup.enabled {
+            // They come once: not without `gh` because the last pass used up its calls.
+            if let Some(g) = &gh {
+                g.new_pass();
+            }
             let pass = cleanup::run_events(
                 cfg.repos.clone(),
                 cfg.cleanup.clone(),
@@ -3034,21 +3039,38 @@ async fn resource_loop(
                     .collect::<Vec<_>>(),
                 cfg.all_repos(),
             );
-            let repos = cfg.repos.clone();
+            let (repos, policy) = (cfg.repos.clone(), cfg.cleanup.clone());
+            let (roots, at) = (opts.roots.clone(), lock(tracker).session_folders());
+            // Those of projects outside the list are only for show here: less often.
+            let scan_others = Instant::now() >= next_others;
+            if scan_others {
+                next_others = Instant::now() + clean_every;
+            }
+            let mut others = std::mem::take(&mut other_worktrees);
             let (commands, wts) = tokio::join!(
                 tokio::task::spawn_blocking(move || {
                     dirs.into_iter()
                         .map(|(id, dir)| (id, crate::fleet::claude::commands::scan(&dir, &all)))
                         .collect::<HashMap<_, _>>()
                 }),
-                tokio::task::spawn_blocking(move || cleanup::scan(&repos)),
+                tokio::task::spawn_blocking(move || {
+                    let mut wts = cleanup::scan(&repos);
+                    if let (true, true) = (scan_others, policy.every_repo) {
+                        let more = cleanup::projects::find(&roots, &at);
+                        others = cleanup::scan_more(&cleanup::other_repos(&repos, &more));
+                    }
+                    others.retain(|w| w.path.is_dir());
+                    wts.extend(others.iter().cloned());
+                    (wts, others)
+                }),
             );
             if let Ok(c) = commands {
                 let mut t = lock(tracker);
                 t.set_commands(c.get(&profiles.default().id).cloned().unwrap_or_default());
                 t.set_profile_commands(c);
             }
-            if let Ok(wts) = wts {
+            if let Ok((wts, others)) = wts {
+                other_worktrees = others;
                 lock(tracker).set_worktrees(wts);
             }
             let full = Instant::now() >= next_size;
@@ -3159,6 +3181,7 @@ async fn resource_loop(
             for e in &pass.errors {
                 tracing::warn!("cleanup: {e}");
             }
+            lock(tracker).set_claims(pass.claims);
             if !pass.removed.is_empty() {
                 let mut t = lock(tracker);
                 for c in pass.removed {

@@ -650,7 +650,7 @@ fn hook_input(id: &str, message: &str) -> String {
         "hook_event_name": "PostToolUse",
         "tool_name": "PushNotification",
         "tool_input": {"message": message, "status": "proactive"},
-        "tool_response": {"sent": false},
+        "tool_response": {"pushSent": false, "localSent": false, "disabledReason": "user_present"},
     })
     .to_string()
 }
@@ -752,7 +752,7 @@ async fn the_hook_hands_the_message_over_and_says_so() {
             out,
             json!({"hookSpecificOutput": {
                 "hookEventName": "PostToolUse",
-                "additionalContext": "pooltime delivers this to the user's phone (when they are away from it, at once); ignore \"Mobile push not sent\".",
+                "additionalContext": "pooltime sends this to the user's phone: at once, or, while they use a pooltime view, when they leave it. Ignore \"not sent\".",
             }})
         );
         assert!(

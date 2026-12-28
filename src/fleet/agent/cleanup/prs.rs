@@ -23,6 +23,11 @@ pub struct MergedPr {
 /// `None` when it can't tell.
 pub trait PrLookup: Send + Sync {
     fn merged(&self, repo: &Path, branch: &str) -> Option<Vec<MergedPr>>;
+
+    /// When it last asked about `branch`; `None`: never.
+    fn last_asked(&self, _repo: &Path, _branch: &str) -> Option<Instant> {
+        None
+    }
 }
 
 /// No lookups: only git ancestry decides.
@@ -149,6 +154,13 @@ impl PrLookup for Gh {
             .insert(key, (Instant::now(), v.clone()));
         v
     }
+
+    fn last_asked(&self, repo: &Path, branch: &str) -> Option<Instant> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(&(repo.to_path_buf(), branch.to_owned()))
+            .map(|(at, _)| *at)
+    }
 }
 
 #[cfg(test)]
@@ -220,6 +232,10 @@ pub(crate) mod tests {
         for i in 0..MAX_CALLS_PER_PASS + 3 {
             gh.merged(tmp.path(), &format!("b{i}"));
         }
+        // Those left out go first the next time.
+        assert!(gh.last_asked(tmp.path(), "b0").is_some());
+        let left_out = format!("b{MAX_CALLS_PER_PASS}");
+        assert_eq!(gh.last_asked(tmp.path(), &left_out), None);
         let count = || {
             std::fs::read_to_string(tmp.path().join("calls"))
                 .unwrap()

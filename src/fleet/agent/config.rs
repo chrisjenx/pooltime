@@ -162,6 +162,9 @@ pub struct CleanupConfig {
     pub enabled: bool,
     /// A merged, clean, pushed worktree is removed once untouched this long.
     pub worktree_idle_hours: u64,
+    /// Look after the worktrees of every project on the machine, not only the listed ones
+    /// (`--repo`): in the others, those in `.claude/worktrees/`.
+    pub every_repo: bool,
     pub interval_minutes: u64,
     /// Caches trimmed to a cap; one at the path of a built-in cache replaces it.
     pub caches: Vec<CacheConfig>,
@@ -192,6 +195,9 @@ pub struct CleanupConfig {
     /// A subagent's worktree (`agent-<17 hex>`), never pushed, goes after this many idle days
     /// (with a backup ref).
     pub subagent_days: u64,
+    /// A clean worktree in a `.claude/worktrees/` that no session has goes after this many hours,
+    /// merged or not (a backup ref keeps commits that didn't land).
+    pub unclaimed_hours: u64,
     /// A finished session whose pull request merged loses its worktree after this many quiet
     /// minutes (unless pinned).
     pub merged_settle_minutes: u64,
@@ -229,6 +235,7 @@ impl Default for CleanupConfig {
         CleanupConfig {
             enabled: true,
             worktree_idle_hours: 24,
+            every_repo: true,
             interval_minutes: 30,
             caches: Vec::new(),
             build_output: true,
@@ -241,6 +248,7 @@ impl Default for CleanupConfig {
             on_remote_days: 30,
             local_days: 30,
             subagent_days: 2,
+            unclaimed_hours: 3,
             merged_settle_minutes: 30,
             gh: true,
             sessions_root: PathBuf::from("~/pooltime-sessions"),
@@ -280,6 +288,7 @@ impl CleanupConfig {
             on_remote: days(self.on_remote_days),
             local: days(self.local_days),
             subagent: days(self.subagent_days),
+            unclaimed: std::time::Duration::from_secs(self.unclaimed_hours.saturating_mul(3600)),
         }
     }
 
@@ -869,6 +878,16 @@ impl AgentConfig {
             add_folders(&mut all, &self.clone_root(), true);
         }
         all
+    }
+
+    /// The folders projects are in: `repo_roots` and [`Self::clone_root`].
+    pub fn project_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self.repo_roots.iter().map(|r| expand_home(r)).collect();
+        // Unit tests never read the home folder.
+        if self.clone_root.is_some() || !cfg!(test) {
+            roots.push(self.clone_root());
+        }
+        roots
     }
 
     /// Where a repo cloned for a session goes: `clone_root`, else the first of `repo_roots`,
