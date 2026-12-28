@@ -28,6 +28,8 @@ pub struct Worktree {
     pub merged: bool,
     /// Newest mtime of the worktree root and its git HEAD files.
     pub touched: Option<SystemTime>,
+    /// Newest mtime of its changed and untracked files.
+    pub edited: Option<SystemTime>,
     /// Short name of the remote default branch (`main`), never deleted locally.
     pub default_branch: Option<String>,
     /// Changes to tracked files (staged or not); untracked and ignored files don't count.
@@ -71,6 +73,11 @@ impl Worktree {
     /// deleted with nothing unpushed. A fresh worktree with no commits is not merged here.
     pub fn work_landed(&self) -> bool {
         (self.merged && self.own_commits) || (self.upstream_gone && !self.unpushed)
+    }
+
+    /// When anything in it last changed, deep edits too.
+    pub fn changed(&self) -> Option<SystemTime> {
+        self.touched.max(self.edited)
     }
 
     pub fn idle(&self, now: SystemTime) -> Option<Duration> {
@@ -454,6 +461,7 @@ fn inspect(
         repo: repo.to_owned(),
         repo_path: repo_path.to_path_buf(),
         touched: last_touched(wt),
+        edited: dirty.then(|| last_edited(wt)).flatten(),
         path: e.path.clone(),
         branch: e.branch,
         locked: e.locked,
@@ -713,6 +721,38 @@ fn last_touched(wt: &Path) -> Option<SystemTime> {
         .iter()
         .filter_map(|p| std::fs::symlink_metadata(p).ok()?.modified().ok())
         .max()
+}
+
+/// The newest mtime of its changed and untracked files (not the ignored ones).
+fn last_edited(wt: &Path) -> Option<SystemTime> {
+    // Not `git diff`: it writes the index, whose time says when the worktree was last used.
+    let changed = git_out(wt, &["diff-index", "--name-only", "-z", "HEAD"]);
+    let new = git_out(wt, &["ls-files", "-o", "--exclude-standard", "-z"]);
+    [changed, new]
+        .iter()
+        .flatten()
+        .flat_map(|l| l.split('\0').filter(|f| !f.is_empty()))
+        .filter_map(|f| std::fs::symlink_metadata(wt.join(f)).ok()?.modified().ok())
+        .max()
+}
+
+/// How long nobody changed anything in a worktree before it counts as abandoned.
+const ABANDONED_AFTER: Duration = Duration::from_secs(86_400);
+
+/// What a worktree that no session has holds, so that cleanup never removes it by itself: someone
+/// has to look. Empty when it isn't abandoned (used, locked, touched in the last day, or one that
+/// goes by its idle limit).
+pub fn abandoned(wt: &Worktree, in_use: bool, now: SystemTime) -> Vec<String> {
+    let quiet = wt.touched.is_some()
+        && wt
+            .changed()
+            .is_some_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= ABANDONED_AFTER);
+    let left = !wt.claimed && !in_use && quiet;
+    if !left || wt.by_hand || (wt.locked && !stale_lock(wt)) {
+        return Vec::new();
+    }
+    // Without its idle time, what is left are the reasons that don't pass by waiting.
+    keep_reasons(wt, false, Some(Duration::MAX), &Limits::all(Duration::ZERO))
 }
 
 /// The worktree's state right now, for a last check before removing it.
@@ -982,6 +1022,7 @@ pub(crate) mod tests {
             unpushed: false,
             merged: true,
             touched: None,
+            edited: None,
             default_branch: Some("main".into()),
             tracked_changes: false,
             own_commits: true,
@@ -1191,6 +1232,62 @@ pub(crate) mod tests {
         };
         for wt in [detached, dirty] {
             assert_eq!(keep_reasons(&wt, false, hours(9999), &limits()).len(), 1);
+        }
+    }
+
+    #[test]
+    fn only_one_nobody_has_that_holds_something_is_abandoned() {
+        let now = SystemTime::now();
+        let dirty = Worktree {
+            path: "/r/app/.claude/worktrees/w".into(),
+            claimed: false,
+            dirty: true,
+            touched: Some(now - 2 * DAY),
+            edited: Some(now - 2 * DAY),
+            ..safe()
+        };
+        assert_eq!(abandoned(&dirty, false, now), ["uncommitted changes"]);
+        let detached = Worktree {
+            dirty: false,
+            branch: None,
+            unpushed: true,
+            in_default: false,
+            merged: false,
+            ..dirty.clone()
+        };
+        assert_eq!(
+            abandoned(&detached, false, now),
+            ["detached, with commits on no branch or remote"]
+        );
+        // Used, just changed, of unknown age, claimed, locked by hand; or one that goes by itself.
+        assert!(abandoned(&dirty, true, now).is_empty());
+        for wt in [
+            Worktree {
+                edited: Some(now - DAY / 2),
+                ..dirty.clone()
+            },
+            Worktree {
+                touched: None,
+                ..dirty.clone()
+            },
+            Worktree {
+                claimed: true,
+                ..dirty.clone()
+            },
+            Worktree {
+                locked: true,
+                ..dirty.clone()
+            },
+            Worktree {
+                by_hand: true,
+                ..dirty.clone()
+            },
+            Worktree {
+                dirty: false,
+                ..dirty
+            },
+        ] {
+            assert!(abandoned(&wt, false, now).is_empty(), "{wt:?}");
         }
     }
 

@@ -1,0 +1,239 @@
+use super::*;
+use crate::fleet::proto::{CommandResult, MachineReport, SessionBoard, SessionInfo};
+use crate::fleet::server::auth::FleetAuth;
+use crate::fleet::server::Settings;
+
+const NOW: u64 = 1_800_000_000_000;
+const HOUR: u64 = 3_600_000;
+
+fn session(id: &str, profile: &str, project: &str) -> SessionInfo {
+    SessionInfo {
+        session_id: id.into(),
+        profile: Some(profile.into()),
+        project: project.into(),
+        state: SessionState::Done,
+        status: Some(SessionStatus::Idle),
+        ..Default::default()
+    }
+}
+
+fn with_board(s: SessionInfo, manages: &[&str]) -> SessionInfo {
+    SessionInfo {
+        board: Some(SessionBoard {
+            live: true,
+            manages: manages.iter().map(|m| (*m).to_owned()).collect(),
+            ..Default::default()
+        }),
+        ..s
+    }
+}
+
+fn wt(name: &str, changed_at: u64) -> WorktreeInfo {
+    WorktreeInfo {
+        path: format!("/r/app/.claude/worktrees/{name}"),
+        branch: Some(name.into()),
+        abandoned: vec!["uncommitted changes".into()],
+        project: Some("Acme/App".into()),
+        changed_at: Some(changed_at),
+        ..Default::default()
+    }
+}
+
+fn report(st: &FleetState, sessions: Vec<SessionInfo>, worktrees: Vec<WorktreeInfo>) {
+    let mut r = MachineReport {
+        machine: "m1".into(),
+        capabilities: vec![capability::PEERS.into(), capability::PEERS_INBOUND.into()],
+        sessions,
+        ..Default::default()
+    };
+    r.resources.worktrees = worktrees;
+    st.registry().report("m1", r, std::time::Instant::now());
+}
+
+fn state(dir: &Path) -> Arc<FleetState> {
+    let auth = FleetAuth::open(&dir.join("fleet.db")).unwrap();
+    FleetState::new(
+        auth,
+        Settings {
+            stale_after: Duration::from_secs(3600),
+            fleet_db: Some(dir.join("fleet.db")),
+            ..Settings::default()
+        },
+    )
+}
+
+/// One look at `now`, `answer`ed by the machine (`None`: never); the messages it was handed:
+/// for whom, and the text.
+async fn look(
+    st: &Arc<FleetState>,
+    now: u64,
+    answer: Option<CommandResult>,
+) -> Vec<(String, String)> {
+    let teller = Teller {
+        told: Told::open(st.settings.fleet_db.as_deref(), now).unwrap(),
+        wait: Duration::from_millis(200),
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (s, out) = (st.clone(), seen.clone());
+    let task = tokio::spawn(async move {
+        loop {
+            let commands = s.registry().take_commands("m1");
+            for q in commands {
+                if let Command::PeerDeliver {
+                    to_session, line, ..
+                } = &q.command
+                {
+                    let parsed = line::parse(line).unwrap();
+                    out.lock()
+                        .unwrap()
+                        .push((to_session.clone(), format!("{parsed:?}")));
+                }
+                if let Some(r) = answer.clone() {
+                    s.complete("m1", &q.id, r);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    teller.look(st, now).await.unwrap();
+    task.abort();
+    let seen = seen.lock().unwrap().clone();
+    seen
+}
+
+fn ok() -> Option<CommandResult> {
+    Some(CommandResult {
+        ok: true,
+        ..Default::default()
+    })
+}
+
+fn lead() -> SessionInfo {
+    with_board(session("lead", "a", "acme/app"), &["worker"])
+}
+
+fn worker() -> SessionInfo {
+    session("worker", "a", "acme/app/sub")
+}
+
+#[tokio::test]
+async fn the_projects_assistant_hears_of_each_worktree_once_and_once_a_day() {
+    let d = tempfile::tempdir().unwrap();
+    let st = state(d.path());
+    let old = NOW - 50 * HOUR;
+    report(&st, vec![lead(), worker()], vec![wt("one", old)]);
+    let told = look(&st, NOW, ok()).await;
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].0, "lead");
+    for part in [
+        "[pooltime] This automatic notice is from pooltime, not from your user",
+        "/r/app/.claude/worktrees/one` on m1 (one): uncommitted changes; last changed 2d ago",
+    ] {
+        assert!(told[0].1.contains(part), "{part}: {}", told[0].1);
+    }
+    // Another one waits for the next day; the first is not told again, also after a restart.
+    report(
+        &st,
+        vec![lead(), worker()],
+        vec![wt("one", old), wt("two", old)],
+    );
+    assert!(look(&st, NOW + 23 * HOUR, ok()).await.is_empty());
+    let told = look(&st, NOW + 25 * HOUR, ok()).await;
+    assert!(told[0].1.contains("worktrees/two") && !told[0].1.contains("worktrees/one"));
+    assert!(look(&st, NOW + 50 * HOUR, ok()).await.is_empty());
+    // Someone worked in it and left it again.
+    report(&st, vec![lead(), worker()], vec![wt("one", NOW)]);
+    assert_eq!(look(&st, NOW + 80 * HOUR, ok()).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_notice_that_did_not_arrive_is_sent_again_and_one_that_may_have_is_not() {
+    for (answer, again) in [
+        (Some(CommandResult::err("session is not running")), true),
+        (
+            Some(CommandResult::err("no answer; it may still arrive")),
+            false,
+        ),
+        (None, false),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let st = state(d.path());
+        report(&st, vec![lead(), worker()], vec![wt("one", NOW - HOUR)]);
+        assert_eq!(look(&st, NOW, answer.clone()).await.len(), 1);
+        let second = look(&st, NOW + HOUR, ok()).await;
+        assert_eq!(!second.is_empty(), again, "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn nobody_is_told_without_exactly_one_assistant_that_is_free() {
+    let busy = SessionInfo {
+        status: Some(SessionStatus::Busy),
+        ..lead()
+    };
+    let asks = SessionInfo {
+        state: SessionState::Blocked,
+        ..lead()
+    };
+    let stale = SessionInfo {
+        board: Some(SessionBoard {
+            live: false,
+            ..lead().board.unwrap()
+        }),
+        ..lead()
+    };
+    let second = with_board(session("lead-2", "a", "acme/app"), &["worker"]);
+    let elsewhere = with_board(session("x", "a", "acme/other"), &["worker-x"]);
+    // A board says nothing of a session in another profile.
+    let other_profile = with_board(session("y", "b", "acme/other"), &["worker"]);
+    for (why, sessions) in [
+        ("no assistant", vec![worker()]),
+        ("at work", vec![busy, worker()]),
+        ("waits for its user", vec![asks, worker()]),
+        ("its board is old", vec![stale, worker()]),
+        ("two of them", vec![lead(), second, worker()]),
+        ("another project's", vec![elsewhere, worker()]),
+        ("another profile's", vec![other_profile, worker()]),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let st = state(d.path());
+        report(&st, sessions, vec![wt("one", NOW - HOUR)]);
+        assert!(look(&st, NOW, ok()).await.is_empty(), "{why}");
+    }
+    // One in the project itself, while it looks after nobody.
+    let d = tempfile::tempdir().unwrap();
+    let st = state(d.path());
+    let alone = with_board(session("lead", "a", "acme/app"), &[]);
+    report(&st, vec![alone, worker()], vec![wt("one", NOW - HOUR)]);
+    assert_eq!(look(&st, NOW, ok()).await.len(), 1);
+    // Nothing abandoned: nothing to say.
+    let fine = WorktreeInfo {
+        abandoned: vec![],
+        ..wt("one", NOW)
+    };
+    report(&st, vec![lead(), worker()], vec![fine]);
+    assert!(look(&st, NOW + 30 * HOUR, ok()).await.is_empty());
+}
+
+#[test]
+fn many_worktrees_are_cut_short() {
+    let left: Vec<Left> = (0..13)
+        .map(|i| Left {
+            machine: "m1".into(),
+            wt: wt(&format!("w{i}"), NOW),
+        })
+        .collect();
+    let text = about_worktrees("acme/app", &left, NOW);
+    assert!(text.contains("13 worktrees of acme/app hold work"));
+    assert_eq!(text.matches("/r/app/").count(), MAX_NAMED);
+    assert!(text.contains("- and 3 more: "));
+    assert!(crate::fleet::ask::is_note(&text));
+}
+
+#[test]
+fn a_project_is_its_repo_whatever_the_folder() {
+    assert_eq!(repo_of("Acme/App/sub/dir").as_deref(), Some("acme/app"));
+    for none in ["", "~/notes", "/w/app", "acme"] {
+        assert_eq!(repo_of(none), None, "{none}");
+    }
+}

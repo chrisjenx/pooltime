@@ -4766,6 +4766,20 @@ limit. A pinned
 session keeps its worktree. The session stays listed, and its row says
 `worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their limit.
 
+**Abandoned worktrees.** One in a `.claude/worktrees/` that no session has, that nobody changed
+anything in for a day, and that holds something cleanup never deletes (uncommitted changes, commits on
+a detached HEAD, a paused rebase, a `.env`) needs someone to look. The fleet server tells the project's
+assistant session of it: what each one is, where, and what it holds. The assistant finds out what it is,
+saves what is worth keeping and removes the rest; unsaved work it never throws away without asking you.
+
+- A project's assistant is the one session with a live board ([`manages`](#a-sessions-board)) that looks
+  after sessions of that GitHub repo in its own profile, or, when none does, the one with a live board
+  that works in it. With none, or more than one, nobody is told: `pooltime agent cleanup --dry-run` on
+  the machine lists them.
+- It hears of a project's worktrees at most once a day, of each one once unless something in it
+  changed, and only while it isn't busy or waiting for you. The notice is marked as pooltime's, never
+  as yours. What was told is kept in `fleet.db`.
+
 **No-project folders** (`@home`): only direct children of `sessions_root` that carry a
 `.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a
 `sessions_root` that is a symlink is left alone). A folder goes to `sessions_root/.trash/` when its
