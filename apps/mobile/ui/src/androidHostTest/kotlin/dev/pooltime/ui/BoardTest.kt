@@ -410,14 +410,17 @@ class BoardTest {
     @Test
     @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
     fun noAnswerIsCutAtFontScale2() {
-        server.with(cards.replace("\"No\"", "\"$long\""))
+        val means = "Nothing new to build, the drawing is there already"
+        server.with(cards.replace("\"No\"", "\"$long\"").replace("\"pick\":true", "\"pick\":true,\"description\":\"$means\""))
         show()
         shown("Build the cart card like this?")
         shot("question-fs2")
-        val option = rule.onNodeWithText(long, useUnmergedTree = true).performScrollTo()
-        val out = mutableListOf<TextLayoutResult>()
-        option.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(out)
-        assertTrue("all of it", !out.single().hasVisualOverflow)
+        for (words in listOf(means, long)) {
+            val option = rule.onNodeWithText(words, useUnmergedTree = true).performScrollTo()
+            val out = mutableListOf<TextLayoutResult>()
+            option.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(out)
+            assertTrue("all of it: $words", !out.single().hasVisualOverflow)
+        }
         rule.onNodeWithTag(OWN_WORDS).performScrollTo().assertIsDisplayed()
         shot("question-fs2-end")
     }

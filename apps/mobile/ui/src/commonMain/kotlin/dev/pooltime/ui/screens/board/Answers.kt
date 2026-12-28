@@ -207,7 +207,8 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
         // The keyboard takes half the screen: the question stays, the options are back with it gone.
         if (!typing) {
             if (picked != null) {
-                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                // Not at its intrinsic height: that leaves out the line its tag wraps to.
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s), verticalAlignment = Alignment.CenterVertically) {
                     Option(picked, on, filled = true, marked = given?.option == picked.label, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.weight(1f), showDescription = !viewer, sends = q.sends(picked)) { actions.onPick(q, picked) }
                     if (!writing) Pencil { writing = true }
                 }
