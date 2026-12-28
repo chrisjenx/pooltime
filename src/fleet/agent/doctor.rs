@@ -88,31 +88,42 @@ impl Report {
 /// Where the prompt to enter a worktree of the same project is answered here (`[prompts]`).
 pub fn check_own_worktrees(on: &OwnWorktrees) -> Check {
     let what = "entering a worktree of the same project";
-    let of = match on {
+    let asks = format!("{what}: asks you when Claude Code does");
+    let known = |p: &&String| crate::fleet::proto::valid_github_project(p);
+    let (of, odd) = match on {
+        OwnWorktrees::Unknown(v) => {
+            return Check::warn(format!(
+                "{asks} ([prompts] own_worktrees is {v}: it takes true, false or a list of \
+                 \"owner/repo\")"
+            ))
+        }
         on if on.is_off() => {
             return Check {
                 mark: Mark::Info,
-                text: format!(
-                    "{what}: asks you when Claude Code does ([prompts] own_worktrees is off)"
-                ),
+                text: format!("{asks} ([prompts] own_worktrees is off)"),
             }
         }
-        OwnWorktrees::All(_) => "in every project on this machine".to_owned(),
+        OwnWorktrees::All(_) => ("every project on this machine".to_owned(), vec![]),
         OwnWorktrees::Of(projects) => {
-            let odd = |p: &&String| !crate::fleet::proto::valid_github_project(p);
-            if let Some(p) = projects.iter().find(odd) {
-                return Check::warn(format!(
-                    "{what}: [prompts] own_worktrees has {p:?}, which is no owner/repo and \
-                     covers nothing"
-                ));
-            }
-            format!("in {}", projects.join(", "))
+            let (good, odd): (Vec<_>, Vec<_>) = projects.iter().partition(known);
+            let good: Vec<&str> = good.into_iter().map(String::as_str).collect();
+            (good.join(", "), odd)
         }
     };
-    Check::ok(format!(
-        "{what}: yes without asking you {of}, also one with somebody else's pull request, whose \
+    let odd = (!odd.is_empty()).then(|| {
+        format!("[prompts] own_worktrees has {odd:?}, which is no owner/repo and covers nothing")
+    });
+    if let (true, Some(odd)) = (of.is_empty(), &odd) {
+        return Check::warn(format!("{asks} ({odd})"));
+    }
+    let yes = format!(
+        "{what}: yes without asking you in {of}, also one with somebody else's pull request, whose \
          CLAUDE.md, settings and hooks are then loaded ([prompts] own_worktrees)"
-    ))
+    );
+    match odd {
+        Some(odd) => Check::warn(format!("{yes}; {odd}")),
+        None => Check::ok(yes),
+    }
 }
 
 /// Every check, the network ones included (the fleet server, the inference endpoint).
@@ -845,13 +856,33 @@ mod tests {
             (of(&[]), Mark::Info, "asks you"),
             (true.into(), Mark::Ok, "in every project on this machine"),
             (of(&["acme/app", "acme/x"]), Mark::Ok, "in acme/app, acme/x"),
-            (of(&["acme/app", "app"]), Mark::Warn, "\"app\""),
+            (
+                of(&["acme/app", "app"]),
+                Mark::Warn,
+                "you in acme/app, also",
+            ),
+            (of(&["acme/app", "app"]), Mark::Warn, "has [\"app\"]"),
+            (of(&["app"]), Mark::Warn, "asks you"),
+            (
+                OwnWorktrees::Unknown("acme/app".into()),
+                Mark::Warn,
+                "asks you",
+            ),
+            (
+                OwnWorktrees::Unknown("acme/app".into()),
+                Mark::Warn,
+                "is \"acme/app\"",
+            ),
         ] {
             let c = check_own_worktrees(&on);
             assert_eq!(c.mark, mark, "{on:?}");
             assert!(c.text.contains(says), "{on:?}: {}", c.text);
             let named = c.text.contains("somebody else's pull request");
-            assert_eq!(named, mark == Mark::Ok, "{on:?}");
+            assert_eq!(
+                named,
+                on.covers(|| Some("github.com/acme/app".into())),
+                "{on:?}"
+            );
         }
     }
 

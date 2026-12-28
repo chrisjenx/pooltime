@@ -399,6 +399,8 @@ pub enum OwnWorktrees {
     All(bool),
     /// `owner/repo`, as the project's `origin` has it.
     Of(Vec<String>),
+    /// Neither, so off. Kept as it is written, and no reason to refuse the rest of the file.
+    Unknown(toml::Value),
 }
 
 impl Default for OwnWorktrees {
@@ -418,6 +420,7 @@ impl OwnWorktrees {
         match self {
             OwnWorktrees::All(on) => !on,
             OwnWorktrees::Of(projects) => projects.is_empty(),
+            OwnWorktrees::Unknown(_) => true,
         }
     }
 
@@ -427,9 +430,13 @@ impl OwnWorktrees {
         match self {
             OwnWorktrees::All(on) => *on,
             OwnWorktrees::Of(projects) => origin().is_some_and(|o| {
-                let named = |p: &String| o == format!("github.com/{}", p.to_ascii_lowercase());
+                let named = |p: &String| {
+                    crate::fleet::proto::valid_github_project(p)
+                        && o == format!("github.com/{}", p.to_ascii_lowercase())
+                };
                 projects.iter().any(named)
             }),
+            OwnWorktrees::Unknown(_) => false,
         }
     }
 }
