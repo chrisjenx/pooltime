@@ -42,8 +42,11 @@ def board(store):
     shown = [question(q, None) for q in top] + [question(q, q.get("held") or q["pressed"]["answer"]) for q in kept]
     handed = [q for q in asked if not q["open"] and q.get("given") and now - q["answered_at"] < TRIED]
     held = [c for c in (covers(q) for q in top + kept + handed if not q.get("stuck")) if c]
+    everyone = store.read("sessions.json", {"sessions": []})["sessions"]
+    asking = {c["session"] for c in held}
+    held += [{"session": s["id"], "flag": s["flag"]["what"]} for s in everyone if s["id"] in asking and (s.get("flag") or {}).get("fresh")]
     me = (store.read("collect.json", {}).get("me") or {}).get("id")
-    sessions = [s["id"] for s in store.read("sessions.json", {"sessions": []})["sessions"] if s["id"] != me]
+    sessions = [s["id"] for s in everyone if s["id"] != me]
     return {"v": 1, "title": store.settings().get("title") or os.path.basename(store.dir), "questions": shown,
             "manages": sorted(sessions), "covers": [c for n, c in enumerate(held) if c not in held[:n]]}
 

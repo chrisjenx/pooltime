@@ -42,6 +42,14 @@ class Board(unittest.TestCase):
         self.assertEqual(got["manages"], ["one"])
         self.assertEqual([q["prepared"] for q in got["questions"]], [False, False, False, True])
 
+    def test_a_flag_raised_with_the_question_is_covered_and_another_is_not(self):
+        flag = {"what": "Say yes here to push", "fresh": True}
+        self.s.write("sessions.json", {"sessions": [{"id": "one", "flag": flag}, {"id": "two", "flag": {"what": "Plug in your phone", "fresh": True}}]})
+        self.s.ask("May I push?", who="Shop: cards", key="one:needs:May I push?")
+        self.assertEqual(self.file()["covers"], [{"session": "one", "needs": "May I push?"}, {"session": "one", "flag": "Say yes here to push"}])
+        self.s.write("sessions.json", {"sessions": [{"id": "one", "flag": {**flag, "fresh": False}}]})
+        self.assertEqual(board.board(self.s)["covers"], [{"session": "one", "needs": "May I push?"}])
+
     def test_what_could_not_be_handed_over_is_the_owners_there(self):
         q, _ = self.s.ask("Colour?", ["Red"], who="Shop: cards", key="one:toolu_1:0")
         self.s.hold(q, "Red")

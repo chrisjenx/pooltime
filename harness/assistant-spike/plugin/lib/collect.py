@@ -77,7 +77,7 @@ class Collector:
             active = s["state"] == "working" and (s["tempo"] == "active" or bool(s["running"]))
             last = max(s.get("written") or 0, seconds(s["updated"]))
             row = {k: s[k] for k in ("id", "job", "name", "machine", "state", "tempo", "detail", "needs", "prs", "branch", "running")}
-            row.update(active=active, last=last)
+            row.update(active=active, last=last, flag=s.get("flag"))
             if mine:
                 state["me"] = {"state": s["state"], "at": now(), "id": sid, "job": s["job"]}
             else:

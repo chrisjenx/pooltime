@@ -232,6 +232,16 @@ class Collect(unittest.TestCase):
             c.others({"said": {}})
             self.assertIn("lab assistant is down: its session is failed", self.events()[0])
 
+    def test_the_flag_a_session_raised(self):
+        path = os.path.join(self.tmp.name, "f.jsonl")
+        raised = lambda **what: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "f", "name": "mcp__pooltime-fleet__fleet_needs_you", "input": what}]}}
+        peer = {"type": "user", "origin": {"kind": "peer"}, "message": {"content": "go on"}}
+        for rows, flag in (([peer], None), ([raised(what="Say yes")], {"what": "Say yes", "fresh": True}), ([raised(what="Say yes"), peer], {"what": "Say yes", "fresh": False}),
+                           ([raised(what="Say yes"), raised(settled=True)], None)):
+            with open(path, "w") as f:
+                f.writelines(json.dumps(r) + "\n" for r in rows)
+            self.assertEqual(remote_read.tail_of(path)[4], flag)
+
     def test_transcript(self):
         path = os.path.join(self.tmp.name, "t.jsonl")
         human = {"kind": "human"}
@@ -258,7 +268,7 @@ class Collect(unittest.TestCase):
         with open(path, "w") as f:  # rewritten, and longer than before
             f.write("".join(json.dumps(r) + "\n" for r in [{"type": "x", "pad": "." * 5000}, *rows]))
         self.assertEqual(len(remote_read.new_from_owner(path, look, since)[0]), 3)
-        said, dialogs, shown, _ = remote_read.tail_of(path)
+        said, dialogs, shown, _, _ = remote_read.tail_of(path)
         self.assertEqual((said, dialogs[0]["key"], shown), ("ok", "t1", []))
 
     def test_a_question_comes_with_its_pictures(self):

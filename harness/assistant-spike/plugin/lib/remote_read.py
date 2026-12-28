@@ -141,25 +141,30 @@ def tail_of(path):
     with open(path, "rb") as f:
         f.seek(max(0, os.path.getsize(path) - TAIL))
         data = f.read()
-    said, asked, shown, answered, every = "", {}, [], [], {}
+    said, asked, shown, answered, every, flag = "", {}, [], [], {}, None
     for row in rows(data):
         if row.get("isSidechain"):
             continue
         if from_owner(row):
             shown = []
         content = (row.get("message") or {}).get("content")
+        if flag and (from_owner(row) or "peer" in ((o.get("origin") or {}).get("kind") for o in (row, row.get("attachment") or {}))):
+            flag = {**flag, "fresh": False}  # raised before it was told something: maybe not for what it asks now
         if row.get("type") == "assistant" and isinstance(content, list):
             said = text_of(content).strip() or said
             shown += links_in(text_of(content), row.get("timestamp"))
             for b in content:
                 if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
                     asked[b["id"]] = every[b["id"]] = b["input"].get("questions", [])
+                elif b.get("type") == "tool_use" and (b.get("name") or "").endswith("fleet_needs_you"):
+                    what = b["input"].get("what")
+                    flag = {"what": what, "fresh": True} if isinstance(what, str) and not b["input"].get("settled") else None
         elif row.get("type") == "user" and isinstance(content, list):
             answered += answers_in(row, every)
             for b in content:
                 if isinstance(b, dict) and b.get("type") == "tool_result":
                     asked.pop(b.get("tool_use_id"), None)
-    return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:], answered[-8:]
+    return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:], answered[-8:], flag
 
 
 def mark_at(f, offset):
@@ -220,12 +225,12 @@ def read(ask):
                  "state": job.get("state"), "tempo": job.get("tempo"), "needs": job.get("needs"), "detail": job.get("detail"),
                  "updated": job.get("updatedAt"), "cwd": cwd, "branch": job.get("worktreeBranch"), "running": kinds,
                  "prs": [c["href"] for c in job.get("children") or [] if c.get("kind") == "pr" and c.get("href")][-8:],
-                 "said": "", "dialogs": [], "shown": [], "answered": [], "owner": [], "look": None}
+                 "said": "", "dialogs": [], "shown": [], "answered": [], "flag": None, "owner": [], "look": None}
         paths = glob.glob(os.path.join(home, "projects", "*", glob.escape(sid) + ".jsonl"))
         if paths:
             path = max(paths, key=os.path.getmtime)
             found["written"] = int(os.path.getmtime(path))
-            found["said"], found["dialogs"], found["shown"], found["answered"] = tail_of(path)
+            found["said"], found["dialogs"], found["shown"], found["answered"], found["flag"] = tail_of(path)
             found["said"] = found["said"][-3000:]
             if ask.get("pictures"):
                 found["messages"] = pictures(path)
