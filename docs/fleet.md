@@ -4486,6 +4486,13 @@ running, on every machine it runs on.
 - `cat`, `grep x`, `head` and the like in a session's command, without a file to read, that have
   waited 30 minutes for the input Claude Code gave the command, which never comes. The command they
   are part of then goes on or ends, and its session hears of it.
+- A shell that a program of a session's left behind (its parent is gone; known by the session's id,
+  or by a working folder in a `.claude/worktrees/`), whose script ends in a loop that only sleeps
+  until a file is there, in a randomly named temporary folder (`.tmpXXXXXX`, `tmp.XXXXXX`) that no
+  longer exists: that file never comes. It must have looked so for 30 minutes, at one look a
+  minute, with nothing but the loop's own short pauses seen under it, and write to no other
+  program. About one in ten such folders has a name that could be a word; a shell waiting in one
+  stays.
 
 Everything else stays, whoever started it: build daemons (they end by themselves when idle), `adb`,
 databases, `tmux`, servers, emulators with a window, and anything still running under
@@ -6087,8 +6094,9 @@ a call to one answers with that pointer.
 - `fleet_start`: starts a session. The tool and the fleet rule tell sessions that when you say a
   new, different or separate session you mean this, and that a subagent, subworker or background
   agent is one inside the session you are talking to. `prompt` is required, and `project` or `folder: true`; `name`,
-  `machine`, `model`, `automated` and `started_by` are optional (the last two:
-  [Automated sessions](#automated-sessions-fleet_tag)). `project` is `owner/repo[/subdir]`, as in the session's
+  `machine`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`), `automated` and
+  `started_by` are optional (the last two: [Automated sessions](#automated-sessions-fleet_tag)).
+  Without `model` or `effort` the session runs on the profile's. `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions (on a remote machine, unless [`start_on`](#where-new-sessions-start) says otherwise), among the machines that accept starts; `machine` may also be `@remote` or `@local`,
@@ -6278,12 +6286,10 @@ that open the server's API, with `pooltime secrets guard` (or `pooltime agent do
   that profile's sessions on every machine, not just the ones it started. Likewise any machine can
   message sessions on every machine with `inbound` on, in the profiles both serve; set
   `inbound = false` where that is not wanted.
-- **Starts are bounded**, because sessions can start sessions that start sessions: each machine may
-  start 3 sessions a minute and 20 an hour (the tool answers with a message Claude can read), and
-  at most 8 sessions started through `fleet_start` may run in the fleet at once. A start counts
-  from its request, stays counted for 2 minutes whatever its state, and then only while the session
-  is working or blocked. A session that finished its turn and is waiting no longer counts toward
-  the 8; neither does a stopped one. A start whose request got lost frees its slot after 6 minutes.
+- **Starts are rate-limited**, because sessions can start sessions that start sessions: a loop is
+  slowed to 3 a minute and 20 an hour for each machine (the tool answers with a message Claude can
+  read; a start that fails counts too). Nothing limits how many run at once: when the machines are
+  full, add a machine.
 - **Limits.** One line is at most 1 MiB; at most 16 connections to a stand-in at once; the server
   remembers sessions it saw for 30 seconds; a message id is delivered once (the last 1024 ids in
   10 minutes).
