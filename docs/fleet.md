@@ -575,7 +575,9 @@ compressed (`Content-Encoding: zstd`): one zstd frame for the whole stream, flus
 so a list costs little more than what changed since the one before (about 3 KB instead of 325 KB on
 a busy fleet). Without it, or with an encoding the server doesn't know, the stream is plain, as from
 an older server, so look at the answer's `Content-Encoding`. `Accept-Encoding` alone changes nothing:
-phones and proxies send it on their own. The phone app reads the plain stream.
+phones and proxies send it on their own. The phone app reads the plain stream. A view that can't read
+the compressed one, because a proxy changed it, asks for the plain one instead. A compressed stream
+takes about 8 MB of memory at each end.
 
 Scripts (smoke tests, an Ansible verify step) can drive sessions without the TUI, through the
 same fleet API:

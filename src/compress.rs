@@ -122,6 +122,10 @@ impl StreamDecoder {
 
     /// What `piece` completes.
     pub fn push(&mut self, piece: &[u8]) -> std::io::Result<Vec<u8>> {
+        if piece.is_empty() {
+            // zstd takes a run of these for a stream that is stuck.
+            return Ok(Vec::new());
+        }
         self.0.write_all(piece)?;
         self.0.flush()?;
         Ok(std::mem::take(self.0.get_mut()))
@@ -454,6 +458,7 @@ mod tests {
             assert!(got == raw, "{n}: {} of {} bytes", got.len(), raw.len());
         }
         let sent = enc.push(b": keepalive\n\n").unwrap();
+        assert!((0..50).all(|_| dec.push(b"").unwrap().is_empty()));
         assert_eq!(dec.push(&sent).unwrap(), b": keepalive\n\n");
     }
 

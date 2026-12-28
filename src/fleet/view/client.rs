@@ -1282,43 +1282,62 @@ impl Client {
     /// `on_event(None)` whenever the stream is down; reconnects with backoff.
     pub async fn follow(&self, mut on_event: impl FnMut(Option<Snapshot>)) {
         let mut wait = Duration::from_secs(1);
+        let mut compressed = true;
         loop {
-            let _ = self.follow_once(&mut on_event, &mut wait).await;
+            let ended = self.follow_once(&mut on_event, &mut wait, compressed).await;
+            if ended.is_err_and(|e| e.is::<Unreadable>()) {
+                compressed = false;
+            }
             on_event(None);
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(BACKOFF_MAX);
         }
     }
 
+    /// Lists are large and mostly the same as the one before, so they are asked for `compressed`;
+    /// an older server sends them plain all the same. [`Unreadable`] when something on the way
+    /// (a proxy) spoils that before the first list.
     async fn follow_once(
         &self,
         on_event: &mut impl FnMut(Option<Snapshot>),
         wait: &mut Duration,
+        compressed: bool,
     ) -> anyhow::Result<()> {
-        // Lists are large and mostly the same as the one before. An older server sends them plain.
-        let resp = self
-            .request(reqwest::Method::GET, "/events?encoding=zstd")
-            .header("accept-encoding", "zstd")
-            .send()
-            .await?;
-        let resp = Self::check(resp).await?;
-        let mut zstd = match resp.headers().get("content-encoding").map(|v| v.as_bytes()) {
+        let req = if compressed {
+            self.request(reqwest::Method::GET, "/events?encoding=zstd")
+                .header("accept-encoding", "zstd")
+        } else {
+            self.request(reqwest::Method::GET, "/events")
+        };
+        let resp = Self::check(req.send().await?).await?;
+        let encoding = resp.headers().get("content-encoding");
+        let mut zstd = match encoding.map(|v| v.as_bytes()) {
             None | Some(b"identity") => None,
             Some(b"zstd") => Some(crate::compress::StreamDecoder::new()?),
-            Some(_) => anyhow::bail!("the event stream has an unknown encoding"),
+            Some(_) => return Err(Unreadable.into()),
         };
         let mut stream = resp.bytes_stream();
         let mut parser = SseParser::new(crate::sse::DEFAULT_MAX_LINE);
+        let mut listed = false;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             let events = match &mut zstd {
-                Some(z) => parser.push(&z.push(&chunk)?)?,
+                Some(z) => match z.push(&chunk) {
+                    Ok(text) => parser.push(&text)?,
+                    Err(_) if !listed => return Err(Unreadable.into()),
+                    Err(e) => return Err(e.into()),
+                },
+                // Compressed, and nothing says so: no event starts like this.
+                None if !listed && chunk.first() == Some(&ZSTD_FIRST) => {
+                    return Err(Unreadable.into())
+                }
                 None => parser.push(&chunk)?,
             };
             for ev in events {
                 if ev.event.as_deref() == Some("snapshot") {
                     if let Ok(snap) = serde_json::from_str(&ev.data) {
                         *wait = Duration::from_secs(1);
+                        listed = true;
                         on_event(Some(snap));
                     }
                 }
@@ -1327,6 +1346,14 @@ impl Client {
         Ok(())
     }
 }
+
+/// The first byte of every zstd frame.
+const ZSTD_FIRST: u8 = 0x28;
+
+/// The compressed event stream didn't arrive as the server sent it: ask for the plain one.
+#[derive(Debug, thiserror::Error)]
+#[error("the compressed event stream can't be read")]
+struct Unreadable;
 
 /// `path` with `query` (`name=value` items) after a `?`, when there are any.
 fn with_query(path: &str, query: &[String]) -> String {
