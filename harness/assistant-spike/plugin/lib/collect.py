@@ -152,6 +152,11 @@ class Collector:
         if needs and not s["dialogs"]:
             key = f"{s['id']}:needs:{one_line(needs, 300)}"
             keys.add(key)
+            before = [q for q in self.store.read("questions.json", []) if q["open"] and (q.get("key") or "").startswith(f"{s['id']}:needs:")]
+            if before and all(q["key"] != key for q in before):  # often the same thing in other words
+                self.event(state, f"{s['name']} now says it waits for: {one_line(needs)}. From it the owner has {', '.join(q['id'] + ' (' + one_line(q['text'], 80) + ')' for q in before)}. "
+                                  f"The same thing: `asks same Q`. Something else: `asks question … --from \"{s['name']}\"` as well. Over: `asks settle Q --why …`.", urgent=True, key=f"waits:{key}")
+                return keys
             # Claude Code's own summary of its last message, not a question anybody asked: the assistant judges it, the owner never sees it raw.
             self.event(state, f"{s['name']} may wait for the owner, by an automatic summary: {one_line(needs)}. `sessions peek` it. A real decision of theirs in "
                               f"this project, and it only wants to know: `asks question … --from \"{s['name']}\"`. One it needs their own yes for (to push, merge, build, spend): tell it to ask "
@@ -179,7 +184,15 @@ class Collector:
         with self.store.lock():
             asked, changed = self.store.read("questions.json", []), False
             for q in asked:
-                if q["open"] and q.get("key") and q["key"] not in open_keys and q["key"].split(":")[0] in reached:
+                if q["open"] and ":needs:" in (q.get("key") or "") and q["key"].split(":")[0] in latest:
+                    # Taken over by the assistant: a summary in other words doesn't end it. The owner's answer does, or the assistant.
+                    s, waited = latest[q["key"].split(":")[0]], state.setdefault("waited", [])
+                    if q["key"] in open_keys and q["id"] not in waited:
+                        waited.append(q["id"])
+                    elif q["id"] in waited and not s["needs"] and not s["dialogs"] and s["state"] != "blocked":
+                        self.event(state, f"{q['who']} went on without an answer to {q['id']} ({one_line(q['text'], 90)}). Answered there, or no longer needed: `asks settle {q['id']} --why …`. "
+                                          "Else leave it.", key=f"on:{q['id']}")
+                elif q["open"] and q.get("key") and q["key"] not in open_keys and q["key"].split(":")[0] in reached:
                     q.update(open=False, settled="no longer asked there", answered_at=now())
                     sid, dialog = q["key"].split(":")[:2]
                     answer = told.get((sid, dialog, q["text"]))

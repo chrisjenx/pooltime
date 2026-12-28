@@ -208,8 +208,10 @@ class Collect(unittest.TestCase):
         subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), "question", "Way A?", "--from", "cart", "--nothing-to-see", "t", "--kind", "way"], env=env, check=True)
         self.took(session(needs="Which  way?"))
         self.assertEqual([(q["who"], q["open"]) for q in self.s.read("questions.json", [])], [("cart", True)])
-        self.took(session())
+        for _ in range(4):
+            self.took()
         self.assertFalse(self.s.read("questions.json", [])[0]["open"])
+
     def test_still(self):
         old = int(time.time()) - 5 * 3600
         self.took(session(tempo="idle", written=old))
@@ -266,6 +268,28 @@ class Collect(unittest.TestCase):
         self.assertFalse(self.s.answerable(self.s.asked()[0]))
         self.took(session(takes=True, **dialog))
         self.assertTrue(self.s.answerable(self.s.asked()[0]))
+
+    def test_a_question_taken_over_outlives_other_words(self):
+        waits = dict(state="blocked", tempo="blocked")
+        self.took(session(**waits, needs="Which tag?"))
+        self.s.ask("Which tag shall it use?", ["A"], who="cart", key="id-cart:needs:Which tag?")
+        self.took(session(**waits, needs="Which tag?"))
+        for _ in range(2):
+            self.took(session(**waits, needs="Still waits for your answer"))
+        self.assertTrue(self.s.read("questions.json", [])[0]["open"])
+        said = [e for e in self.events() if "`asks same Q`" in e]
+        self.assertEqual(len(said), 1)
+        self.assertIn("Q1 (Which tag shall it use?)", said[0])
+        asks = os.path.join(HERE, "..", "plugin", "bin", "asks")
+        subprocess.run([sys.executable, asks, "same", "Q1"], env={**os.environ, "ASKS_DIR": self.s.dir}, check=True)
+        self.assertEqual(self.s.read("questions.json", [])[0]["key"], "id-cart:needs:Still waits for your answer")
+        for _ in range(2):
+            self.took(session())
+        self.assertTrue(self.s.read("questions.json", [])[0]["open"])
+        self.assertEqual(len([e for e in self.events() if "went on without an answer to Q1" in e]), 1)
+        for _ in range(4):
+            self.took()
+        self.assertFalse(self.s.read("questions.json", [])[0]["open"])  # its session is gone
 
     def test_the_flag_a_session_raised(self):
         path = os.path.join(self.tmp.name, "f.jsonl")

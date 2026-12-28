@@ -25,6 +25,7 @@ asks rule TEXT --from "Q3,Q8" [--kind WORD] [--why TEXT]     asks the owner for 
 asks decide TEXT --answer A --rule L1 --why TEXT             what you decided by a rule instead of asking; they see it and can undo it
 asks pick Q N --why TEXT     your pick for a worker's question
 asks settle Q --why TEXT     a question that is no longer one
+asks same Q                 its session only says the same thing in other words now
 asks close R --note TEXT
 asks propose FILE       the set-up page: {"stages":[{"name","group","check"?,"kinds"?}],"wrong":[..],"sessions":{"take":[..],
                         "leave":[..]},"found":[{"words","who"}],"looks":[..],"questions":[{"text","options"?,"pick"?,"why"?}]}
@@ -81,6 +82,11 @@ def show(store, plain, named):
     print("\n".join(out[:limit]) or "Nothing is open.")
     if len(out) > limit:
         print(f"and {len(out) - limit} more")
+
+
+def needs_key(sid, needs):
+    needs = " ".join(needs.split())
+    return f"{sid}:needs:{needs[:299] + '…' if len(needs) > 300 else needs}"
 
 
 def brief(store, data, asked, rows):
@@ -185,7 +191,7 @@ def main():
             if not s:
                 raise Refused(f"There is no session {named['from']!r}.")
             who, needs = s["name"], s["needs"] or s["detail"] or ""
-            key = f"{s['id']}:needs:{' '.join(needs.split())[:299] + '…' if len(' '.join(needs.split())) > 300 else ' '.join(needs.split())}"
+            key = needs_key(s["id"], needs)
         if not named.get("kind"):
             raise Refused("Say what sort of decision it is: --kind look, wording, merge, where-to-run … The same word for the same sort, so that your picks can be counted. "
                           f"Used so far: {', '.join(sorted(k for k in store.learned())) or 'none'}.")
@@ -195,6 +201,15 @@ def main():
         if new and (items or named.get("links")):
             from look import attach
             print("\n".join(attach(store, qid, items, links=named.get("links", "").split(","))))
+    elif command == "same":
+        with store.lock():
+            asked = store.read("questions.json", [])
+            q = next((q for q in asked if q["id"] == plain[0].upper() and q["open"] and ":needs:" in (q.get("key") or "")), None)
+            s = next((s for s in store.read("sessions.json", {"sessions": []})["sessions"] if q and s["id"] == q["key"].split(":")[0]), None)
+            if not s:
+                raise Refused(f"{plain[0]} is not an open question from a session.")
+            q["key"] = needs_key(s["id"], s["needs"] or s["detail"] or "")
+            store.write("questions.json", asked)
     elif command in ("pick", "settle"):
         with store.lock():
             asked = store.read("questions.json", [])
