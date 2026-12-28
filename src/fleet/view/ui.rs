@@ -2086,10 +2086,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         let block = peek_block().border_style(Style::new().fg(AMBER));
         let inner = block.inner(a.peek);
         frame.render_widget(block, a.peek);
-        // Only what is all there counts as shown.
-        if inner.height as usize >= d.lines.len() {
-            ask.drew(&d, now);
-        }
+        ask.drew(&d, inner.height as usize, now);
         typed_at(frame, d.cursor, inner);
         frame.render_widget(Paragraph::new(d.lines), inner);
     } else {

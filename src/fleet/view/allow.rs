@@ -18,7 +18,7 @@ use super::app::{Action, App};
 use super::input::Input;
 use super::model::{plain, tilde, RowId, ViewMode};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
-use crate::fleet::prompt::{seen, MAX_WORDS};
+use crate::fleet::prompt::{joins, seen, MAX_WORDS};
 use crate::fleet::proto::{
     capability, server_capability, FleetSession, PermissionPrompt, PromptField, PromptGap,
     PromptType, SessionInfo, SessionState, SessionStatus, HINT_BLANK_RUN, HINT_ODD,
@@ -36,6 +36,8 @@ const AGAIN: Duration = Duration::from_secs(5);
 const NAMED: usize = 6;
 /// The fewest rows of a call that are worth scrolling through.
 const LEAST: usize = 3;
+/// The fewest columns: an Allow has to say what it holds.
+const NARROW: usize = 34;
 /// What a session at a permission prompt waits for, as Claude Code says it.
 const AT_A_PROMPT: &str = "permission prompt";
 
@@ -124,6 +126,8 @@ pub struct Ask {
     id: String,
     /// Which one it is, of how many that wait.
     place: (usize, usize),
+    /// An answer went out to it already that may have been taken ([`App::ask_may_count`]).
+    may_count: bool,
     said: Option<Said>,
     stage: Stage,
 }
@@ -148,7 +152,7 @@ struct Call {
     body: Vec<Para>,
     /// What the session says it is for: under the call, always in sight, unless it is long.
     says: Option<Para>,
-    pick: Option<Choice>,
+    pick: Cell<Option<Choice>>,
     words: Input,
     sent: Option<(Choice, Instant)>,
     /// The first unit in sight ([`Row::from`]).
@@ -209,15 +213,15 @@ impl Para {
 }
 
 /// `text` with everything that doesn't show by itself spelled out and marked, and so are the
-/// characters that `odd` says of, by their place.
+/// characters that `odd` says of, by their place. One that joins the one before it would be drawn on
+/// that, or left out, and make the row wider or narrower than its characters are.
 fn cells(text: &str, odd: impl Fn(usize) -> bool) -> Vec<(char, Look)> {
     let mut out = Vec::new();
     for (at, c) in text.chars().enumerate() {
         match c {
             '\t' => out.extend([(' ', Look::Call); 4]),
-            c if !seen(c) => {
-                let name = format!("<U+{:04X}>", c as u32);
-                out.extend(name.chars().map(|c| (c, Look::Mark)));
+            c if c == '\n' || !seen(c) || joins(c) => {
+                out.extend(spelled(c).chars().map(|c| (c, Look::Mark)));
             }
             c if odd(at) => out.push((c, Look::Mark)),
             c => out.push((c, Look::Call)),
@@ -226,9 +230,25 @@ fn cells(text: &str, odd: impl Fn(usize) -> bool) -> Vec<(char, Look)> {
     out
 }
 
-/// `text` as a part of the view's own line.
+fn spelled(c: char) -> String {
+    format!("<U+{:04X}>", c as u32)
+}
+
+/// A name, `text`, as a part of the view's own line: with nothing in it that could be missed there.
 fn shown(text: &str) -> String {
-    cells(text, |_| false).into_iter().map(|(c, _)| c).collect()
+    let (start, end) = (text.len() - text.trim_start().len(), text.trim_end().len());
+    let mut out = String::new();
+    for (at, c) in text.char_indices() {
+        match c == '\t' || (c == ' ' && (at < start || at >= end)) {
+            true => out += &spelled(c),
+            false => out.extend(
+                cells(c.encode_utf8(&mut [0; 4]), |_| false)
+                    .iter()
+                    .map(|(c, _)| c),
+            ),
+        }
+    }
+    out
 }
 
 /// The lines of a field: numbered when there are several.
@@ -238,11 +258,24 @@ fn lines(f: &PromptField) -> Vec<Para> {
     let mut out = Vec::new();
     for (n, line) in f.text.split('\n').enumerate() {
         let odd = |i: usize| f.odd.iter().any(|o| o.at == at + i);
+        let mut cells = cells(line, odd);
+        // Blanks at an edge are easily missed.
+        let ends = cells.iter().rev().take_while(|(c, _)| *c == ' ').count();
+        let starts = match n {
+            0 => cells.iter().take_while(|(c, _)| *c == ' ').count(),
+            _ => 0,
+        };
+        let from = cells.len() - ends;
+        for (i, (_, look)) in cells.iter_mut().enumerate() {
+            if i < starts || i >= from {
+                *look = Look::Mark;
+            }
+        }
         out.push(Para {
             number: several.then_some(n + 1),
             counts: true,
             deletes: f.deletes.contains(&(n + 1)),
-            cells: cells(line, odd),
+            cells,
         });
         at += line.chars().count() + 1;
     }
@@ -297,7 +330,7 @@ fn body(p: &PermissionPrompt) -> (Vec<Para>, Option<Para>) {
         if main.is_some_and(|m| std::ptr::eq(m, f)) {
             continue;
         }
-        let command = main.is_some_and(|m| m.name == "command");
+        let command = ["Bash", "PowerShell"].contains(&p.tool.as_str());
         let mut its = if command && f.name == "description" && text(&f) {
             let mut its = named(f, "It says");
             if its.len() == 1 {
@@ -347,7 +380,7 @@ fn rows(all: &[Para], width: usize) -> Vec<Row> {
         while i < p.cells.len() {
             let c = p.cells[i].0;
             let w = c.width().unwrap_or(0);
-            if used + w > room && c != ' ' {
+            if used + w > room && (c != ' ' || p.cells[i].1 == Look::Mark) {
                 let end = blank.filter(|b| *b > start).unwrap_or(i);
                 out.push(Row {
                     para,
@@ -456,7 +489,7 @@ impl Call {
             prompt,
             body,
             says,
-            pick: None,
+            pick: Cell::default(),
             words: Input::default(),
             sent: None,
             top: 0,
@@ -518,8 +551,11 @@ impl Call {
     /// The choice after or before the one picked, of those that can be.
     fn step(&mut self, down: bool) {
         let all = self.choices();
-        let at = self.pick.and_then(|p| all.iter().position(|c| *c == p));
-        self.pick = match (at, down) {
+        let at = self
+            .pick
+            .get()
+            .and_then(|p| all.iter().position(|c| *c == p));
+        let to = match (at, down) {
             // Not past an Allow that isn't there yet: there is more to read.
             (None, true) if self.prompt.allowable && !self.read() => None,
             (None, true) => all.iter().copied().find(|c| self.can(*c)),
@@ -527,10 +563,11 @@ impl Call {
             (None, false) => Some(Choice::Deny),
             (Some(i), true) => {
                 let next = all[i + 1..].iter().copied().find(|c| self.can(*c));
-                next.or(self.pick)
+                next.or(self.pick.get())
             }
             (Some(i), false) => all[..i].iter().rev().copied().find(|c| self.can(*c)),
         };
+        self.pick.set(to);
     }
 
     fn deletes(&self) -> usize {
@@ -620,6 +657,7 @@ impl Ask {
             cwd: s.info.cwd.clone(),
             id,
             place: (1, 1),
+            may_count: false,
             said,
             stage: Stage::Reading(None),
         }
@@ -756,7 +794,12 @@ impl Ask {
                 let why = format!("What it asks could not be read: {why}");
                 d.extend(wrap(&[(why, amber())], width));
                 d.push(Line::raw(""));
-                d.push(Line::styled("Nothing was sent. Trying again…", grey()));
+                let sent = if self.may_count {
+                    ""
+                } else {
+                    "Nothing was sent. "
+                };
+                d.push(Line::styled(format!("{sent}Trying again…"), grey()));
             }
             Stage::Gone(call, why) => {
                 let room = room.saturating_sub(2 * usize::from(next.is_some()));
@@ -811,7 +854,11 @@ impl Ask {
         }
         d.push(Line::raw(""));
         d.extend(wrap(&[(why.to_owned(), white())], width));
-        d.push(Line::styled("Nothing was sent from here.", grey()));
+        let sent = match self.may_count {
+            true => "It may have been your answer.",
+            false => "Nothing was sent from here.",
+        };
+        d.push(Line::styled(sent, grey()));
     }
 
     /// `None` when there is no room for it. `tight`: with what the session says in the call.
@@ -824,6 +871,9 @@ impl Ask {
         now_ms: u64,
         tight: bool,
     ) -> Option<Drawn> {
+        if width < NARROW {
+            return None;
+        }
         let mut d = Drawn::default();
         let room = room.checked_sub(self.said(width).len())?;
         d.extend(self.head(call, false, now_ms, width));
@@ -944,7 +994,7 @@ impl Ask {
             return (out, None);
         }
         for c in call.choices() {
-            let on = call.pick == Some(*c);
+            let on = call.pick.get() == Some(*c);
             let lead = match on {
                 true => Span::styled("❯ ", Style::new().fg(LAVENDER).add_modifier(Modifier::BOLD)),
                 false => Span::raw("  "),
@@ -1017,12 +1067,16 @@ impl Ask {
         (out, cursor)
     }
 
-    /// That `d` was on the screen, all of it.
-    pub fn drew(&self, d: &Drawn, now: Instant) {
-        let (Some(call), Some((from, to, size, says))) = (self.call(), d.sight) else {
+    /// That `d` was on the screen, in a box of so many rows. Only what is all there counts as shown;
+    /// with less than that nothing is picked any more.
+    pub fn drew(&self, d: &Drawn, height: usize, now: Instant) {
+        let Some(call) = self.call() else { return };
+        let at = &call.drawn;
+        let Some((from, to, size, says)) = d.sight.filter(|_| height >= d.lines.len()) else {
+            call.pick.set(None);
+            at.since.set(None);
             return;
         };
-        let at = &call.drawn;
         at.size.set(size);
         at.since.set(at.since.get().or(Some(now)));
         // What the session says comes last there, so what was read before it still counts.
@@ -1046,7 +1100,7 @@ impl Ask {
             return format!("sent… · {close}");
         }
         let choose = "↑/↓ to choose";
-        let enter = match call.pick {
+        let enter = match call.pick.get() {
             None => {
                 let (height, w) = call.drawn.size.get();
                 let rows = rows(&call.all(call.drawn.all_in_body.get()), w);
@@ -1175,6 +1229,10 @@ impl App {
             };
             self.ask = s.and_then(|s| Some(Ask::new(s, its(&s)?, None)));
         }
+        let may_count = self.ask.as_ref().is_some_and(|a| self.ask_may_count(&a.id));
+        if let Some(a) = &mut self.ask {
+            a.may_count = may_count;
+        }
         let Some(ask) = &self.ask else { return };
         if ask.sent() || matches!(ask.stage, Stage::Done) {
             return;
@@ -1214,7 +1272,7 @@ impl App {
         let goes_on = s.info.status == Some(SessionStatus::Busy)
             || (s.info.status.is_none() && s.info.state == SessionState::Working);
         match goes_on && !subagent && ask.call().is_some() {
-            true => "It was answered there already.".into(),
+            true => "It was answered already.".into(),
             false => "It no longer waits here.".into(),
         }
     }
@@ -1284,7 +1342,14 @@ impl App {
         let here = self.ask.as_ref().is_some_and(|x| x.id == a.id && x.sent());
         let machine = self.ask_session(&a.session).map(|s| s.machine.clone());
         let machine = machine.or_else(|| self.ask.as_ref().map(|x| x.machine.clone()));
-        let said = say(a, &plain(name), &machine.unwrap_or_default(), &outcome);
+        if outcome != Outcome::Unsure {
+            if let Some(n) = self.ask_out.get_mut(&a.id) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        let earlier = self.ask_may_count(&a.id);
+        let machine = machine.unwrap_or_default();
+        let said = say(a, &plain(name), &machine, &outcome, earlier);
         // Those are over, whatever the list says yet.
         let over = [
             Outcome::Taken,
@@ -1311,6 +1376,11 @@ impl App {
         }
     }
 
+    /// Whether an answer went out to the prompt `id` that may have been taken.
+    pub(super) fn ask_may_count(&self, id: &str) -> bool {
+        self.ask_out.get(id).is_some_and(|n| *n > 0)
+    }
+
     /// Whether there is one to go on to.
     pub(super) fn ask_has_next(&self) -> bool {
         self.ask_next().is_some()
@@ -1331,8 +1401,9 @@ impl App {
             self.ask = None;
             return Some(Action::None);
         }
+        // Those are for the row the cursor is on, which can be another session's.
         if ctrl && matches!(key.code, KeyCode::Char('x' | 't')) {
-            return None;
+            return Some(Action::None);
         }
         let ask = self.ask.as_mut()?;
         if matches!(ask.stage, Stage::Gone(..)) && key.code == KeyCode::Enter {
@@ -1341,17 +1412,23 @@ impl App {
         let Some(call) = ask.call_mut().filter(|c| c.sent.is_none()) else {
             return Some(Action::None);
         };
-        let deny = call.pick == Some(Choice::Deny);
+        let deny = call.pick.get() == Some(Choice::Deny);
         match key.code {
-            KeyCode::Down if call.pick.is_none() && call.scroll(1) => {}
-            KeyCode::Up if call.pick.is_none() && call.scroll(-1) => {}
+            KeyCode::Down if call.pick.get().is_none() && call.scroll(1) => {}
+            KeyCode::Up if call.pick.get().is_none() && call.scroll(-1) => {}
             KeyCode::Down => call.step(true),
             KeyCode::Up => call.step(false),
             KeyCode::PageDown => drop(call.scroll(call.page())),
             KeyCode::PageUp => drop(call.scroll(-call.page())),
             KeyCode::Char(' ') if !deny => drop(call.scroll(call.page())),
+            _ if deny && super::app::is_newline(key) => {
+                if call.words.text.chars().count() < MAX_WORDS {
+                    call.words.insert('\n');
+                }
+            }
+            KeyCode::Enter if deny && call.words.continue_line() => {}
             KeyCode::Enter => {
-                let pick = call.pick;
+                let pick = call.pick.get();
                 return Some(pick.map_or(Action::None, |c| self.ask_choose(c, now)));
             }
             KeyCode::Char(c) if deny && !ctrl && !alt => {
@@ -1396,12 +1473,13 @@ impl App {
             return s.map_or(Action::None, Action::Attach);
         }
         if !connected {
-            let why = "no connection to the fleet server: nothing was sent";
+            let why = "no connection to the fleet server: it was not sent";
             self.set_status(why, true, now);
             return Action::None;
         }
-        call.pick = Some(c);
+        call.pick.set(Some(c));
         call.sent = Some((c, now));
+        *self.ask_out.entry(id.clone()).or_default() += 1;
         let words = call.words.text.trim();
         let deny = c == Choice::Deny;
         let answer = Answer {
@@ -1429,7 +1507,7 @@ impl App {
     pub(super) fn ask_words(&mut self) -> Option<Option<&mut Input>> {
         let ask = self.ask.as_mut()?;
         let call = ask.call_mut().filter(|c| c.sent.is_none());
-        let call = call.filter(|c| c.pick == Some(Choice::Deny));
+        let call = call.filter(|c| c.pick.get() == Some(Choice::Deny));
         Some(call.map(|c| &mut c.words))
     }
 
@@ -1441,11 +1519,13 @@ impl App {
         if let Some(words) = words {
             let room = MAX_WORDS.saturating_sub(words.text.chars().count());
             let text = text.replace("\r\n", "\n");
-            let clean = text
-                .chars()
-                .map(|c| if c.is_whitespace() { ' ' } else { c });
+            let clean = text.chars().map(|c| match c {
+                '\n' => c,
+                c if c.is_whitespace() => ' ',
+                c => c,
+            });
             clean
-                .filter(|c| !c.is_control())
+                .filter(|c| *c == '\n' || !c.is_control())
                 .take(room)
                 .for_each(|c| words.insert(c));
         }
@@ -1453,8 +1533,9 @@ impl App {
     }
 }
 
-/// What came of an answer, in one line.
-fn say(a: &Answer, name: &str, machine: &str, outcome: &Outcome) -> Said {
+/// What came of an answer, in one line. `earlier`: another one of the owner's went out to the same
+/// prompt, and may have been taken.
+fn say(a: &Answer, name: &str, machine: &str, outcome: &Outcome, earlier: bool) -> Said {
     let ok = ("✓", GREEN);
     let (no, bad) = (("–", AMBER), ("✗", RED));
     let (mark, text) = match outcome {
@@ -1467,11 +1548,17 @@ fn say(a: &Answer, name: &str, machine: &str, outcome: &Outcome) -> Said {
             (ok, format!("{name} {what}"))
         }
         Outcome::Late => {
-            let text = "it was answered there already. Yours was not used.";
+            let text = match earlier {
+                true => "it was answered already, maybe by your first answer.",
+                false => "it was answered already. Yours was not used.",
+            };
             (no, format!("{name}: {text}"))
         }
         Outcome::Gone => {
-            let text = "it no longer waits there. Yours was not used.";
+            let text = match earlier {
+                true => "it no longer waits there. Your first answer may have counted.",
+                false => "it no longer waits there. Yours was not used.",
+            };
             (no, format!("{name}: {text}"))
         }
         Outcome::NoHook => {
@@ -1491,10 +1578,20 @@ fn say(a: &Answer, name: &str, machine: &str, outcome: &Outcome) -> Said {
             (no, format!("{name}: {text}"))
         }
         Outcome::Offline => {
-            let text = format!("not taken, {machine} can't be reached. Nothing was sent.");
+            let sent = match earlier {
+                true => "This one was not sent.",
+                false => "Nothing was sent.",
+            };
+            let text = format!("not taken, {machine} can't be reached. {sent}");
             (bad, format!("{name}: {text}"))
         }
-        Outcome::NotSent(why) => (bad, format!("{name}: nothing was sent, {}", plain(why))),
+        Outcome::NotSent(why) => {
+            let what = match earlier {
+                true => "this one was not sent",
+                false => "nothing was sent",
+            };
+            (bad, format!("{name}: {what}, {}", plain(why)))
+        }
         Outcome::Unsure => {
             let text = "sent, but nothing shows that it was taken. Look there first.";
             (no, format!("{name}: {text}"))

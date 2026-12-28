@@ -456,6 +456,8 @@ pub struct App {
     /// The prompts that wait, in the order they came up here, and those of them that are over.
     pub(super) ask_known: Vec<String>,
     pub(super) ask_done: HashSet<String>,
+    /// How many answers went out to a prompt, of those that nobody knows the fate of.
+    pub(super) ask_out: HashMap<String, usize>,
     /// The reply typed in the peek box.
     pub reply: Input,
     /// The list row under the mouse pointer.
@@ -597,6 +599,7 @@ impl App {
             ask: None,
             ask_known: Vec::new(),
             ask_done: HashSet::new(),
+            ask_out: HashMap::new(),
             reply: Input::default(),
             hover: None,
             input_images: Vec::new(),
@@ -3861,7 +3864,7 @@ fn image_file(text: &str) -> Option<PathBuf> {
 
 /// Keys that add a line to what is being typed, as in Claude Code: Shift+Enter (in terminals
 /// that report it) and Ctrl+J. A `\\` before Enter does too ([`Input::continue_line`]).
-fn is_newline(key: KeyEvent) -> bool {
+pub(super) fn is_newline(key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Enter => key.modifiers.contains(KeyModifiers::SHIFT),
         KeyCode::Char('j') => key.modifiers.contains(KeyModifiers::CONTROL),

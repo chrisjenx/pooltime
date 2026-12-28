@@ -381,7 +381,7 @@ fn what_was_read_stays_read_in_a_window_of_another_size() {
 #[test]
 fn a_window_that_is_too_small_answers_nothing() {
     for h in (3..60).step_by(3) {
-        for w in [20, 49] {
+        for w in [38, 49] {
             let mut r = Rig::asks(&bash(&script()), (w, h));
             for _ in 0..40 {
                 r.key(KeyCode::PageDown);
@@ -496,6 +496,14 @@ note:
 It says: Look";
     assert!(r.boxed().join("\n").contains(want), "{}", r.screen());
 
+    // Only a shell's: elsewhere it may do something.
+    let issue = call(
+        "mcp__x__run",
+        json!({"command": "ls", "description": "Look"}),
+    );
+    let shown = Rig::asks(&issue, (100, 40));
+    assert!(shown.has("description: Look") && !shown.has("It says"));
+
     // Too long to be under the call, it is read with it.
     let mut long = bash("ls");
     long["tool_input"]["description"] = json!(format!("{}the-end", "word ".repeat(200)));
@@ -539,8 +547,25 @@ fn a_deny_takes_words_and_no_allow_goes_with_them() {
     r.key(KeyCode::Down);
     assert!(r.has("❯ Deny  not 1 on main"));
     r.app.paste(", use a\nbranch\u{1b}", r.now);
+    // A new line as elsewhere: shift+enter, ctrl+j, and enter after a backslash.
+    for (code, with) in [
+        (KeyCode::Enter, KeyModifiers::SHIFT),
+        (KeyCode::Char('j'), KeyModifiers::CONTROL),
+    ] {
+        assert_eq!(
+            r.app.handle_key(KeyEvent::new(code, with), r.now),
+            Action::None
+        );
+        r.key(KeyCode::Char('x'));
+    }
+    r.key(KeyCode::Char('\\'));
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+    assert!(r.has("❯ Deny  not 1 on main, use a         branch         x         x"));
     let a = r.sent(KeyCode::Enter);
-    assert_eq!(a.words.as_deref(), Some("not 1 on main, use a branch"));
+    assert_eq!(
+        a.words.as_deref(),
+        Some("not 1 on main, use a\nbranch\nx\nx")
+    );
     assert!(!a.allow && r.app.reply.is_empty());
 
     // Pasted text goes nowhere else, and never answers.
@@ -560,6 +585,227 @@ fn a_deny_takes_words_and_no_allow_goes_with_them() {
     assert_eq!(r.sent(KeyCode::Enter).words.unwrap().len(), 2000);
 }
 
+/// Every character of a call is on the screen as itself or spelled out, whatever is beside it.
+#[test]
+fn no_character_of_a_call_is_left_out() {
+    let of: Vec<char> = "ab/-. \n\t\u{301}\u{338}\u{20dd}\u{1100}\u{1161}\u{11a8}\u{200b}\u{200d}\u{202e}\
+        \u{fe0f}\u{a0}\u{903}\u{94d}\u{93f}\u{915}\u{ff9e}\u{e33}\u{e01}\u{d4e}\u{1f1e7}\u{5d0}\u{5b0}\u{644}\u{627}好한ü\
+        🙂👍\u{1f3fd}\u{1f1ec}\u{1f1e7}\u{2764}\u{ad}\u{7}\u{1b}\u{85}\u{2028}\u{e000}"
+        .chars()
+        .collect();
+    let mut seed = 7u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for round in 0..600 {
+        let text: String = (0..1 + next(60)).map(|_| of[next(of.len())]).collect();
+        let text = format!("x{text}y");
+        let r = Rig::asks(&bash(&text), (if round % 2 == 0 { 49 } else { 100 }, 90));
+        let gutter = if text.contains('\n') { 3 } else { 0 };
+        let buf = r.buffer();
+        let mut screen = String::new();
+        for y in 0..r.size.1 {
+            let row = (2 + gutter..r.size.0 - 1).map(|x| buf[(x, y)].symbol());
+            row.for_each(|s| screen.extend(s.chars().filter(|c| *c != ' ')));
+        }
+        let shows = |mut rest: &str| {
+            text.chars().filter(|c| !" \n\t".contains(*c)).all(|c| {
+                let spelled = format!("<U+{:04X}>", c as u32);
+                let after = rest.strip_prefix(&spelled).or_else(|| rest.strip_prefix(c));
+                rest = after.unwrap_or(rest);
+                after.is_some()
+            })
+        };
+        let there = screen.char_indices().any(|(at, _)| shows(&screen[at..]));
+        assert!(
+            there,
+            "{text:?}\n{screen}\n{}",
+            r.screen().replace("  ", "")
+        );
+    }
+    for (command, want) in [
+        ("rm -rf build\u{338}/x", "rm -rf build<U+0338>/x"),
+        ("rm a\u{301}b", "rm a<U+0301>b"),
+        ("ls \u{1161} x", "ls <U+1161> x"),
+        ("ls \u{903} x", "ls <U+0903> x"),
+        ("echo कि", "echo क<U+093F>"),
+    ] {
+        let r = Rig::asks(&bash(command), (49, 40));
+        assert!(r.has(want) && r.has("Allow once"), "{}", r.screen());
+    }
+    // In a name that is a part of the view's own line, a line end and a blank at its edge too.
+    let mut hook = call("T\n", json!({"a\tb ": 1}));
+    hook["cwd"] = json!("/home/me/shop\n/evil ");
+    let r = Rig::asks(&hook, (100, 40));
+    for part in [
+        "use T<U+000A>",
+        "in ~/shop<U+000A>/evil<U+0020>",
+        "a<U+0009>b<U+0020>: 1",
+    ] {
+        assert!(r.has(part), "{part}\n{}", r.screen());
+    }
+    assert!(!r.has("Allow"));
+}
+
+#[test]
+fn blanks_at_an_edge_are_marked() {
+    let amber = |hook: &Value, w: u16| {
+        let r = Rig::asks(hook, (w, 40));
+        let buf = r.buffer();
+        let blank =
+            |c: &&ratatui::buffer::Cell| c.bg == super::super::ui::AMBER && c.symbol() == " ";
+        buf.content.iter().filter(blank).count()
+    };
+    let write = |path: &str| call("Write", json!({"file_path": path, "content": "x"}));
+    assert_eq!(amber(&write("/x/a b"), 49), 0);
+    assert_eq!(amber(&write("/x/a \t"), 49), 5);
+    assert_eq!(amber(&write("  /x/a"), 49), 2);
+    assert_eq!(amber(&bash("rm a\\ \n  b"), 49), 1);
+    // Where the row is full, they are on the next.
+    let full = format!("{}   ", "x".repeat(45));
+    assert_eq!(amber(&bash(&full), 49), 3);
+}
+
+/// An answer that nobody knows the fate of may be the one that counted.
+#[test]
+fn after_an_answer_that_is_unsure_nothing_says_that_none_counted() {
+    let again = |then: Outcome| {
+        let mut r = Rig::asks(&bash("git push"), (100, 40));
+        r.key(KeyCode::Down);
+        let a = r.sent(KeyCode::Enter);
+        r.app.ask_answered(&a, "Cards", Outcome::Unsure, r.now);
+        assert!(r.has("sent, but nothing shows that it was taken."));
+        r.answers_with(&bash("git push"));
+        r.rest();
+        r.key(KeyCode::Down);
+        let a = r.sent(KeyCode::Enter);
+        r.app.ask_answered(&a, "Cards", then, r.now);
+        r
+    };
+    let r = again(Outcome::Late);
+    assert!(r.has("– Cards: it was answered already, maybe by your first answer."));
+    let r = again(Outcome::Gone);
+    assert!(r.has("– Cards: it no longer waits there. Your first answer may have counted."));
+    let r = again(Outcome::Offline);
+    assert!(r.has("can't be reached. This one was not sent."));
+    for sent in [1, 2] {
+        let mut r = Rig::asks(&bash("git push"), (100, 40));
+        for _ in 0..sent {
+            r.key(KeyCode::Down);
+            let a = r.sent(KeyCode::Enter);
+            r.app.ask_answered(&a, "Cards", Outcome::Unsure, r.now);
+            r.answers_with(&bash("git push"));
+            r.rest();
+        }
+        // Closed and open again, too.
+        r.key(KeyCode::Esc);
+        r.key(KeyCode::Char(' '));
+        r.app.ask_wanted(r.now).unwrap();
+        r.app.ask_read("p-cards", Err("no".into()), r.now);
+        assert!(r.has("Trying again") && !r.has("Nothing was sent"));
+        r.gone("cards", |_| {});
+        assert!(r.has("It may have been your answer.") && !r.has("Nothing was sent"));
+    }
+    // On its way, with the box closed and open again meanwhile.
+    let mut r = Rig::asks(&bash("git push"), (100, 40));
+    r.key(KeyCode::Down);
+    let a = r.sent(KeyCode::Enter);
+    r.key(KeyCode::Esc);
+    r.key(KeyCode::Char(' '));
+    r.answers_with(&bash("git push"));
+    r.gone("cards", |_| {});
+    assert!(r.has("It may have been your answer."));
+    // One that is known not to have been used counts for nothing.
+    let mut r = Rig::asks(&bash("git push"), (100, 40));
+    r.key(KeyCode::Down);
+    assert_eq!(r.sent(KeyCode::Enter).id, a.id);
+    r.app.ask_answered(&a, "Cards", Outcome::Offline, r.now);
+    r.answers_with(&bash("git push"));
+    r.gone("cards", |_| {});
+    assert!(r.has("Nothing was sent from here."));
+}
+
+/// The cursor's row can be another session than the one in the box.
+#[test]
+fn no_key_in_the_box_is_for_the_row_the_cursor_is_on() {
+    let mut r = Rig::asks(&bash("git push"), (100, 40));
+    r.app.selected = Some(RowId::Session("search".into()));
+    for c in ['x', 't', 'g', 'o', 'r', 'n', 's'] {
+        for pick in [None, Some(KeyCode::Up)] {
+            pick.map(|k| r.key(k));
+            for _ in 0..2 {
+                let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+                assert_eq!(r.app.handle_key(key, r.now), Action::None, "{c}");
+            }
+        }
+    }
+    assert!(r.has("Cards wants to run a command"));
+}
+
+/// What isn't on the screen can't be answered, though it was read.
+#[test]
+fn a_window_made_too_small_takes_the_pick_away() {
+    for small in [(49, 9), (100, 6), (37, 40), (3, 40)] {
+        for key in [KeyCode::Down, KeyCode::Up] {
+            let mut r = Rig::asks(&bash("git push"), (49, 40));
+            r.key(key);
+            assert!(r.picked().is_some());
+            let was = std::mem::replace(&mut r.size, small);
+            r.screen();
+            assert_eq!(
+                r.app.ask_choose(Choice::Allow, r.now),
+                Action::None,
+                "{small:?}{}",
+                r.screen()
+            );
+            assert_eq!(r.press(KeyCode::Enter), Action::None, "{small:?}");
+            r.size = was;
+            r.rest();
+            assert_eq!(r.picked(), None, "{small:?}");
+            assert_eq!(r.press(KeyCode::Enter), Action::None, "{small:?}");
+        }
+    }
+    // Drawn, but not all of it on the screen: it wasn't seen.
+    let mut r = Rig::of(snap(), (49, 40));
+    r.key(KeyCode::Char(' '));
+    let (_, id) = r.app.ask_wanted(r.now).unwrap();
+    let p = Rig::prompt(&id, &bash("git push"));
+    r.app.ask_read(&id, Ok(vec![p]), r.now);
+    let d = r.app.ask.as_ref().unwrap().draw(None, 45, 30, r.now, NOW);
+    let later = r.now + Duration::from_secs(5);
+    let ask = |r: &Rig, rows: usize| r.app.ask.as_ref().unwrap().drew(&d, rows, r.now);
+    ask(&r, d.lines.len() - 1);
+    assert_eq!(r.app.ask_choose(Choice::Allow, later), Action::None);
+    ask(&r, d.lines.len());
+    assert!(matches!(
+        r.app.ask_choose(Choice::Allow, later),
+        Action::Prompt(..)
+    ));
+}
+
+/// A part of the call counts as read only when all before it was.
+#[test]
+fn the_end_of_a_call_alone_is_not_all_of_it() {
+    let long = bash(&[script(), script(), script()].join("\n"));
+    let mut there = Rig::asks(&long, (49, 40));
+    while there.has("after the last line") {
+        there.key(KeyCode::Down);
+    }
+    let end = there
+        .app
+        .ask
+        .as_ref()
+        .unwrap()
+        .draw(None, 45, 30, there.now, NOW);
+    assert!(end.lines.iter().any(|l| l.to_string().contains("line-40")));
+    let mut r = Rig::asks(&long, (49, 40));
+    r.app.ask.as_ref().unwrap().drew(&end, 99, r.now);
+    assert_eq!(r.app.ask_choose(Choice::Allow, r.now), Action::None);
+}
+
 /// The box stays, without its choices, and the next prompt comes only after Enter.
 #[test]
 fn a_prompt_answered_meanwhile_loses_its_choices() {
@@ -572,7 +818,7 @@ Cards wanted to run a command
 
 git push
 
-It was answered there already.
+It was answered already.
 Nothing was sent from here.
 
 ❯ Next: Checkout";
@@ -606,7 +852,7 @@ Nothing was sent from here.
     ] {
         let mut r = Rig::asks(&bash("git push"), (100, 40));
         r.gone("cards", then);
-        assert!(r.has(why) && !r.has("answered there already"), "{why}");
+        assert!(r.has(why) && !r.has("answered already"), "{why}");
     }
     let mut r = Rig::asks(&bash("git push"), (100, 40));
     r.app.set_snapshot(Snapshot::default());
@@ -663,7 +909,7 @@ fn what_came_of_an_answer_is_said_over_the_next_prompt() {
     for (outcome, said, over) in [
         (
             Outcome::Late,
-            "– Cards: it was answered there already. Yours was not used.",
+            "– Cards: it was answered already. Yours was not used.",
             true,
         ),
         (
