@@ -455,6 +455,8 @@ pub struct App {
     pub ask: Option<super::allow::Ask>,
     /// The prompts that wait, in the order they came up here, and those of them that are over.
     pub(super) ask_known: Vec<String>,
+    /// The folders each session was seen to work in ([`super::allow::place`]).
+    pub(super) ask_places: HashMap<String, HashSet<String>>,
     pub(super) ask_done: HashSet<String>,
     /// How many answers went out to a prompt, of those that nobody knows the fate of.
     pub(super) ask_out: HashMap<String, usize>,
@@ -602,6 +604,7 @@ impl App {
             peek: false,
             ask: None,
             ask_known: Vec::new(),
+            ask_places: HashMap::new(),
             ask_done: HashSet::new(),
             ask_out: HashMap::new(),
             ask_flying: HashSet::new(),
@@ -927,6 +930,7 @@ impl App {
         self.apply_pending(Instant::now());
         self.select_pending(Instant::now());
         self.fix_selection();
+        self.ask_saw_places();
         self.ask_sync();
     }
 

@@ -135,6 +135,8 @@ pub struct Ask {
     machine: String,
     /// Who the session runs as there.
     user: String,
+    /// The folder that needn't be said ([`App::ask_usual`]).
+    usual: Option<String>,
     id: String,
     /// Which one it is, of how many that wait.
     place: (usize, usize),
@@ -750,6 +752,7 @@ impl Ask {
             name: plain(&s.info.name),
             machine: s.machine.clone(),
             user: String::new(),
+            usual: None,
             id,
             place: (1, 1),
             may_count: false,
@@ -825,10 +828,10 @@ impl Ask {
             };
             add(text, grey());
         }
-        // Always: what the usual one is of a session that goes between its worktree and the main
-        // checkout isn't known here.
-        let style = if odd("cwd") { marked() } else { grey() };
-        add(format!("in {}", self.folder(&shown(&p.cwd))), style);
+        if self.usual.as_ref() != Some(&p.cwd) || odd("cwd") {
+            let style = if odd("cwd") { marked() } else { grey() };
+            add(format!("in {}", self.folder(&shown(&p.cwd))), style);
+        }
         let deletes: Vec<usize> = (p.input.iter())
             .flat_map(|f| f.deletes.iter().copied())
             .collect();
@@ -1339,6 +1342,27 @@ fn row(p: &Para, r: &Row, gutter: usize, width: usize) -> Line<'static> {
     line
 }
 
+/// The worktree that the folder `path` is in, by where they are kept.
+fn worktree(path: &str) -> Option<&str> {
+    const KEPT: &str = "/.claude/worktrees/";
+    let from = path.rfind(KEPT)? + KEPT.len();
+    let end = path[from..].find('/').map_or(path.len(), |n| from + n);
+    (end > from).then(|| &path[..end])
+}
+
+/// Where a session works that is in `cwd` now: a worktree, the folder it was started in, or another.
+fn place<'a>(cwd: &'a str, start: &'a str) -> &'a str {
+    let within = |f: &str| {
+        let rest = cwd.strip_prefix(f);
+        !f.is_empty() && rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    match worktree(cwd) {
+        Some(w) => w,
+        None if within(start) => start,
+        None => cwd,
+    }
+}
+
 /// Whether the session is at a permission prompt.
 pub fn at_a_prompt(info: &SessionInfo) -> bool {
     let waits = info.status == Some(SessionStatus::Waiting)
@@ -1387,6 +1411,41 @@ impl App {
         }
         all.sort_by_key(|(at, ..)| *at);
         all.into_iter().map(|(_, s, id)| (s, id)).collect()
+    }
+
+    /// Keep where the sessions work: one may leave its worktree.
+    pub(super) fn ask_saw_places(&mut self) {
+        let mut before = std::mem::take(&mut self.ask_places);
+        for s in &self.snap.sessions {
+            let i = &s.info;
+            let mut seen = before.remove(&i.session_id).unwrap_or_default();
+            if !i.cwd.is_empty() {
+                let now = place(&i.cwd, &i.project_dir);
+                if !seen.contains(now) {
+                    seen.insert(now.to_owned());
+                }
+            }
+            self.ask_places.insert(i.session_id.clone(), seen);
+        }
+    }
+
+    /// The folder that a prompt of `s` needn't name: the one it is in, if it is not known to work in
+    /// any other. One with a worktree has to be in that.
+    fn ask_usual(&self, s: &FleetSession) -> Option<String> {
+        let (i, start) = (&s.info, s.info.project_dir.as_str());
+        let here = place(&i.cwd, start);
+        // Not a folder within it.
+        if i.cwd.is_empty() || (i.cwd != here && i.cwd != start) {
+            return None;
+        }
+        let its_own = match worktree(start) {
+            Some(w) => w == here,
+            None => worktree(here).is_some() || (here == start && i.worktree_branch.is_none()),
+        };
+        let known = |p: &String| p == here || (p == start && worktree(here).is_some());
+        let seen = self.ask_places.get(&i.session_id);
+        let only = seen.is_none_or(|all| all.iter().all(known));
+        (its_own && only).then(|| i.cwd.clone())
     }
 
     fn ask_session(&self, id: &str) -> Option<&FleetSession> {
@@ -1487,8 +1546,11 @@ impl App {
         let machine = self.ask.as_ref().map(|a| a.machine.as_str());
         let user = (self.snap.machines.iter()).find(|m| Some(m.name.as_str()) == machine);
         let user = user.map(|m| m.user.clone()).unwrap_or_default();
+        let s = self.ask.as_ref().and_then(|a| self.ask_session(&a.session));
+        let usual = s.and_then(|s| self.ask_usual(s));
         if let Some(a) = &mut self.ask {
             a.user = user;
+            a.usual = usual;
             a.may_count = may_count;
         }
         let Some(ask) = &self.ask else { return };

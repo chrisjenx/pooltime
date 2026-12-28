@@ -23,6 +23,7 @@ fn waiting(name: &str) -> FleetSession {
     s.info.waiting_for = Some("permission prompt".into());
     s.info.prompt_hooks = vec![format!("p-{}", s.info.session_id)];
     s.info.cwd = "/home/me/shop".into();
+    s.info.project_dir = s.info.cwd.clone();
     s
 }
 
@@ -186,7 +187,7 @@ fn a_short_command_looks_like_this() {
     r.app.ask_read(&id, Ok(vec![p]), r.now);
     let want = "\
 Cards wants to run a command           1 of 3
-same as you allowed 4m ago · in ~/shop
+same as you allowed 4m ago
 
 ./gradlew :app:testDebugUnitTest --tests
 '*CardTest*'
@@ -221,12 +222,12 @@ It says: Run the card tests
         r.app.ask_read(&id, Ok(vec![p]), r.now);
     };
     call(&mut r, 2);
-    assert_eq!(r.boxed()[1], "3rd time in 10 min · in ~/shop");
+    assert_eq!(r.boxed()[1], "3rd time in 10 min");
     let mut s = snap();
     s.sessions[0].info.name = "A session with a name".into();
     r = Rig::of(s, (49, 40));
     call(&mut r, 1);
-    assert_eq!(r.boxed()[1], "1 of 3 · 2nd time in 10 min · in ~/shop");
+    assert_eq!(r.boxed()[1], "1 of 3 · 2nd time in 10 min");
     let mut s = snap();
     s.sessions.truncate(1);
     r = Rig::of(s, (49, 40));
@@ -477,13 +478,14 @@ fn the_start_of_a_call_doesnt_look_like_all_of_it() {
         "Bash",
         json!({"command": script, "timeout": 5, "description": "Clean up", "run_in_background": true}),
     );
+    hook["cwd"] = json!("/home/me/shop/app");
     hook["agent_id"] = json!("a1");
     hook["agent_type"] = json!("general-purpose");
     for size in [(100, 60), (49, 60), (49, 24)] {
         let r = Rig::asks(&hook, size);
         assert!(r.has(" of 60"), "{}", r.screen());
         assert!(r.has("1 line deletes: 50") && !r.has("maybe more"));
-        assert!(r.has("subagent") && r.has("general-purpose") && r.has("~/shop"));
+        assert!(r.has("subagent") && r.has("general-purpose") && r.has("in ~/shop/app"));
         assert!(r.has("also in it: timeout, run_in_background"));
         assert!(r.has("It says: Clean up") && r.has("is hidden"));
         assert!(!r.has("Allow once"));
@@ -525,20 +527,57 @@ fn the_start_of_a_call_doesnt_look_like_all_of_it() {
 }
 
 #[test]
-fn the_folder_is_always_said() {
-    // Its usual one here is its worktree, and that isn't known: it is in the main checkout now.
+fn a_session_that_leaves_its_usual_folder_says_where_it_is() {
+    const SHOP: &str = "/home/me/shop";
+    const OWN: &str = "/home/me/shop/.claude/worktrees/cards";
+    // What is said when the session was started in `start`, was seen in those folders one after the
+    // other, and asks in the last.
+    let says = |start: &str, seen: &[&str], branch: Option<&str>| {
+        let at = |cwd: &str| {
+            let mut s = snap();
+            s.sessions[0].info.project_dir = start.into();
+            s.sessions[0].info.cwd = cwd.into();
+            s.sessions[0].info.worktree_branch = branch.map(str::to_owned);
+            s
+        };
+        let mut r = Rig::of(at(seen[0]), (100, 40));
+        for cwd in &seen[1..] {
+            r.app.set_snapshot(at(cwd));
+        }
+        r.key(KeyCode::Char(' '));
+        let mut hook = bash("make clean");
+        hook["cwd"] = json!(seen.last().unwrap());
+        r.answers_with(&hook);
+        let row = r.boxed().into_iter().find(|l| l.starts_with("in "));
+        row.unwrap_or_default()
+    };
+    // Its only one, or the worktree it went into.
+    assert_eq!(says(SHOP, &[SHOP], None), "");
+    assert_eq!(says(OWN, &[OWN], None), "");
+    assert_eq!(says(SHOP, &[OWN], Some("cards")), "");
+    assert_eq!(says(SHOP, &[SHOP, OWN], None), "");
+    // From its worktree to the main checkout: seen here, or told by how it was started or its branch.
+    assert_eq!(says(SHOP, &[SHOP, OWN, SHOP], None), "in ~/shop");
+    assert_eq!(says(OWN, &[SHOP], None), "in ~/shop");
+    assert_eq!(says(SHOP, &[SHOP], Some("cards")), "in ~/shop");
+    // To another's worktree, one kept elsewhere, and a folder within its own.
+    let other = "/home/me/shop/.claude/worktrees/search";
+    let said = "in ~/shop/.claude/worktrees/search";
+    assert_eq!(says(OWN, &[other], None), said);
+    assert_eq!(says(SHOP, &[OWN, other], Some("cards")), said);
+    assert_eq!(says(SHOP, &["/home/me/wt"], Some("cards")), "in ~/wt");
+    let sub = format!("{SHOP}/app");
+    assert_eq!(says(SHOP, &[&sub], None), "in ~/shop/app");
+    assert_eq!(says(SHOP, &[&sub, SHOP], None), "");
+}
+
+#[test]
+fn only_its_own_home_is_shortened() {
     let mut hook = bash("rm -rf build");
-    let r = Rig::asks(&hook, (100, 40));
-    assert_eq!(r.app.snap.sessions[0].info.cwd, "/home/me/shop");
-    assert!(r.has("in ~/shop"));
     for (cwd, shown) in [
-        (
-            "/home/me/shop/.claude/worktrees/cards",
-            "in ~/shop/.claude/worktrees/cards",
-        ),
+        ("/home/me/other", "in ~/other"),
         ("/Users/me/shop", "in ~/shop"),
         ("/home/me", "in ~ "),
-        // Not its own home.
         ("/home/you/shop", "in /home/you/shop"),
         ("/home/mean/shop", "in /home/mean/shop"),
         ("/Users/Shared/shop", "in /Users/Shared/shop"),
@@ -553,9 +592,11 @@ fn the_folder_is_always_said() {
     s.machines[0].user = String::new();
     let mut r = Rig::of(s, (100, 40));
     r.key(KeyCode::Char(' '));
-    hook["cwd"] = json!("/home/me/shop");
-    r.answers_with(&hook);
-    assert!(r.has("in /home/me/shop"), "{}", r.screen());
+    r.answers_with(&{
+        hook["cwd"] = json!("/home/me/other");
+        hook
+    });
+    assert!(r.has("in /home/me/other"), "{}", r.screen());
 }
 
 #[test]
@@ -1297,7 +1338,6 @@ fn the_box_shows_beside_the_list_and_takes_no_key_but_tab() {
     let r = shown((49, 44));
     let want = "\
 Cards wants to run a command           1 of 3
-in ~/shop
 
 git push
 
