@@ -34,8 +34,8 @@ use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::looks::Tracker;
 use crate::fleet::proto::{
     Command, FleetSession, OptionMeans, PastedImage, ProjectSummary, ReportAnswer, SaidAt,
-    SessionState, Snapshot, StallKind, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, NO_HOOK,
-    STOPPED_FOR_MOVE,
+    SessionState, Snapshot, StallKind, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, INTERRUPTED,
+    NO_HOOK, STOPPED_FOR_MOVE,
 };
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::dialogs;
@@ -250,6 +250,8 @@ async fn send_reply(
         text,
         images,
         dialog,
+        send_id: None,
+        tried_ms_ago: None,
     };
     match state
         .call(machine, command, state.settings.command_wait)
@@ -265,6 +267,10 @@ async fn send_reply(
             ),
         )
         .coded(QUEUED)),
+        Ok(r) if run::unsure(&r) => Err(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the session did not confirm the reply: it may not have been delivered",
+        )),
         Ok(_) => Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "the session did not take the reply",
@@ -290,6 +296,12 @@ async fn send_reply(
 
 /// The code of a refused answer whose dialog had one already.
 pub(super) const FIRST: &str = "answered_first";
+
+/// The code of a refusal that passes by itself. Nothing was delivered.
+pub(super) const TRY_AGAIN: &str = "try_again";
+
+/// The code of a reply that would be refused every time. Nothing was delivered.
+pub(super) const REFUSED: &str = "refused";
 
 /// The code of a refused answer that picks an option with a hidden part.
 const HIDDEN_LABEL: &str = "hidden_label";
@@ -327,6 +339,66 @@ pub(super) fn own_names<'a>(
     }
 }
 
+/// A reply for a dialog that is not open (any more). Nothing was sent.
+pub(super) fn dialog_over() -> ApiError {
+    let said = "the session has moved on: that question is not the one open there";
+    ApiError::new(StatusCode::CONFLICT, said).coded(Refusal::MovedOn.as_str())
+}
+
+/// What answers are for, and the reply that says the same.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Its<'a> {
+    pub dialog: &'a str,
+    /// As the [`Command::Answer`]'s.
+    pub send_id: Option<&'a str>,
+    pub tried_ms_ago: Option<u64>,
+    pub text: Option<&'a str>,
+}
+
+impl<'a> Its<'a> {
+    fn only(dialog: &'a str) -> Its<'a> {
+        Its {
+            dialog,
+            ..Its::default()
+        }
+    }
+}
+
+/// [`send_answers`], for a view that sends the same as one text too, under its own `send_id`.
+/// `false` also when they don't fit the dialog, which that view may show in other words than the
+/// session has: the text goes. Not where it would say a label with a hidden part.
+pub(super) async fn give_answers(
+    state: &Shared,
+    machine: &str,
+    session_id: &str,
+    answers: (&[DialogAnswer], &[PastedImage]),
+    its: Its<'_>,
+) -> Result<bool, ApiError> {
+    let given = match send_answers(state, machine, session_id, answers, its).await {
+        Err(e) if e.code() == Some(Refusal::MovedOn.as_str()) => Err(dialog_over()),
+        Err(e) if e.0 == StatusCode::BAD_REQUEST => Ok(false),
+        given => given,
+    }?;
+    if !given {
+        sayable(answers.0)?;
+    }
+    Ok(given)
+}
+
+const OFFLINE: &str = "the session's machine is offline";
+const STOPPED: &str =
+    "the session is stopped while it moves to another machine: see what it asks once it runs there";
+
+/// Whether answers were refused before anyone looked for an earlier try of them.
+pub(super) fn not_looked_for(e: &ApiError) -> bool {
+    e.code() == Some(TRY_AGAIN) && [OFFLINE, STOPPED].contains(&e.message())
+}
+
+/// Whether the dialog that an answer was for is over: it had another one, or this one before.
+pub(super) fn is_over(e: &ApiError) -> bool {
+    e.code() == Some(Refusal::MovedOn.as_str()) || e.code() == Some(FIRST)
+}
+
 /// Send the owner's `answers` to the open `dialog`, each to its own question, through the hook that
 /// waits beside it. `false`: none does, or its machine knows nothing of them, and nothing was sent.
 async fn send_answers(
@@ -334,25 +406,24 @@ async fn send_answers(
     machine: &str,
     session_id: &str,
     (answers, images): (&[DialogAnswer], &[PastedImage]),
-    dialog: &str,
+    its: Its<'_>,
 ) -> Result<bool, ApiError> {
     let command = Command::Answer {
         session_id: session_id.to_string(),
-        dialog: dialog.to_string(),
+        dialog: its.dialog.to_string(),
         answers: answers.to_vec(),
         images: images.to_vec(),
+        send_id: its.send_id.map(str::to_owned),
+        tried_ms_ago: its.tried_ms_ago,
+        text: (its.tried_ms_ago.and(its.text)).map(str::to_owned),
     };
     let sent = state.call(machine, command, state.settings.command_wait);
+    let try_again = |why: &str| ApiError::new(StatusCode::CONFLICT, why).coded(TRY_AGAIN);
     let r = match sent.await {
         Ok(r) if r.ok => return Ok(true),
         Ok(r) => r,
         Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => return Ok(false),
-        Err(CallError::Enqueue(EnqueueError::Offline(_))) => {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "the session's machine is offline",
-            ))
-        }
+        Err(CallError::Enqueue(EnqueueError::Offline(_))) => return Err(try_again(OFFLINE)),
         Err(CallError::Timeout) => {
             return Err(ApiError::new(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -365,10 +436,7 @@ async fn send_answers(
     }
     Err(match r.error.as_deref().unwrap_or_default() {
         NO_HOOK => return Ok(false),
-        STOPPED_FOR_MOVE => ApiError::new(
-            StatusCode::CONFLICT,
-            "the session is stopped while it moves to another machine: see what it asks once it runs there",
-        ),
+        STOPPED_FOR_MOVE => try_again(STOPPED),
         ANSWERED_FIRST => ApiError::new(
             StatusCode::CONFLICT,
             "that dialog was answered in the session first: your answer was not used",
@@ -382,6 +450,14 @@ async fn send_answers(
             StatusCode::BAD_REQUEST,
             "the session's machine could not fit the answers to that dialog",
         ),
+        e if e.contains(INTERRUPTED) => ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the machine's agent stopped meanwhile: the answers may not have been delivered",
+        ),
+        // Where a view keeps the reply; without an id nobody knows what an older agent did.
+        e if its.send_id.is_some() && super::passes(e) => {
+            try_again("the session can't take an answer right now")
+        }
         _ => ApiError::new(
             StatusCode::BAD_GATEWAY,
             "the session did not take the answers",
@@ -1264,7 +1340,7 @@ pub(super) async fn answer_dialog(
             &s.machine,
             &sid,
             (answers, &[]),
-            id,
+            Its::only(id),
         )
         .await
         {
@@ -1342,7 +1418,9 @@ async fn deliver_answer(
     let at = noted.at;
     let sid = &item.session_id;
     let by_question = match &dialog {
-        Some(d) if in_dialog => send_answers(&state, &machine, sid, (&answers, &images), d).await,
+        Some(d) if in_dialog => {
+            send_answers(&state, &machine, sid, (&answers, &images), Its::only(d)).await
+        }
         _ => Ok(false),
     };
     let sent = match by_question {
@@ -1654,7 +1732,7 @@ async fn deliver_ask(
                 words: Some(text),
                 ..DialogAnswer::default()
             }];
-            match send_answers(&state, &machine, sid, (&words, &[]), d).await {
+            match send_answers(&state, &machine, sid, (&words, &[]), Its::only(d)).await {
                 Ok(true) => Ok(()),
                 Ok(false) => {
                     let of = sid.clone();
@@ -6898,7 +6976,12 @@ mod tests {
                 json!("moved_on"),
             ),
             (two(two_answers()), ANSWER_UNSURE, 504, Value::Null),
-            (two(two_answers()), STOPPED_FOR_MOVE, 409, Value::Null),
+            (
+                two(two_answers()),
+                STOPPED_FOR_MOVE,
+                409,
+                json!("try_again"),
+            ),
             (
                 two(two_answers()),
                 "the answer does not fit the dialog: x",
@@ -6935,6 +7018,325 @@ mod tests {
             assert_eq!(sent, usize::from(!result.is_empty()), "{result}: once");
             assert_eq!(stored(&state, id).resolution, None);
         }
+    }
+
+    /// Posts `body` as a reply to `s1`, which has a dialog open; `answer` is what its machine says to
+    /// answers by question, and `reply` to a text. Answers what came back and what was sent.
+    async fn replied(
+        body: Value,
+        able: bool,
+        answer: CommandResult,
+        reply: CommandResult,
+    ) -> (StatusCode, Value, Vec<Command>) {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        at_a_dialog(&state, able);
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Answer { .. } => answer.clone(),
+            Command::Reply { .. } => reply.clone(),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let path = "/fleet/v1/sessions/s1/reply";
+        let (status, v) = send(&state, "POST", path, &view, Some(body)).await;
+        let mut sent = f.commands();
+        sent.retain(|c| matches!(c, Command::Answer { .. } | Command::Reply { .. }));
+        (status, v, sent)
+    }
+
+    fn with_answers() -> Value {
+        json!({"text": AS_ONE, "send_id": "a-1", "dialog": "t1", "answers": two_answers()})
+    }
+
+    #[tokio::test]
+    async fn a_views_reply_answers_the_dialog_by_question() {
+        let (status, v, sent) = replied(with_answers(), true, ok(), ok()).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            (&v["result"]["ok"], &v["machine"]),
+            (&json!(true), &json!("m1"))
+        );
+        assert!(
+            matches!(&sent[..], [Command::Answer { dialog, answers, send_id: Some(id), .. }]
+                if dialog == "t1" && answers.len() == 2 && id == "a-1"),
+            "{sent:?}"
+        );
+    }
+
+    /// No hook waits, the machine knows none, or the view has the questions in other words.
+    #[tokio::test]
+    async fn a_views_answers_go_as_text_where_they_cant_go_by_question() {
+        let misfit = format!("{BAD_ANSWER}: a picked label is not one of its question's");
+        for (able, why) in [(true, NO_HOOK), (false, ""), (true, &misfit)] {
+            let mut body = with_answers();
+            body["tried_ms_ago"] = json!(700);
+            let (status, v, sent) = replied(body, able, CommandResult::err(why), ok()).await;
+            assert_eq!(status, StatusCode::OK, "{why}: {v}");
+            assert_eq!(v["result"]["ok"], true);
+            let want = Command::Reply {
+                session_id: "s1".into(),
+                text: AS_ONE.into(),
+                images: vec![],
+                dialog: Some("t1".into()),
+                send_id: Some("a-1".into()),
+                tried_ms_ago: Some(700),
+            };
+            assert_eq!(sent.last(), Some(&want), "{why}");
+            assert_eq!(sent.len(), 1 + usize::from(able));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_views_reply_to_a_dialog_that_is_over_says_so_with_a_code() {
+        use crate::fleet::proto::MOVED_ON;
+        let text = json!({"text": "Red", "dialog": "t1"});
+        for (body, answer, reply, code) in [
+            (with_answers(), ANSWERED_FIRST, "", "answered_first"),
+            (with_answers(), MOVED_ON, "", "moved_on"),
+            (with_answers(), NO_HOOK, MOVED_ON, "moved_on"),
+            (text, "", MOVED_ON, "moved_on"),
+        ] {
+            let (answer, reply) = (CommandResult::err(answer), CommandResult::err(reply));
+            let (status, v, _) = replied(body, true, answer, reply).await;
+            assert_eq!(
+                (status, &v["code"]),
+                (StatusCode::CONFLICT, &json!(code)),
+                "{v}"
+            );
+        }
+        // Nobody knows whether they arrived: sent again, they are looked for.
+        let unsure = CommandResult::err(ANSWER_UNSURE);
+        let (status, _, sent) = replied(with_answers(), true, unsure, ok()).await;
+        assert_eq!((status, sent.len()), (StatusCode::GATEWAY_TIMEOUT, 1));
+        // A hidden label as a text would name no option.
+        let mut hidden = with_answers();
+        hidden["answers"][0]["picked"] = json!(["Use •••"]);
+        let no = CommandResult::err(NO_HOOK);
+        let (status, v, _) = replied(hidden, true, no, ok()).await;
+        assert_eq!(
+            (status, &v["code"]),
+            (StatusCode::CONFLICT, &json!("hidden_label"))
+        );
+    }
+
+    /// Sent before as a text, which is in the dialog now: only the machine knows.
+    #[tokio::test]
+    async fn a_views_answers_sent_again_are_asked_for_as_text_too() {
+        let mut body = with_answers();
+        body["tried_ms_ago"] = json!(700);
+        let first = || CommandResult::err(ANSWERED_FIRST);
+        let (status, v, sent) = replied(body.clone(), true, first(), ok()).await;
+        assert_eq!((status, sent.len()), (StatusCode::OK, 2), "{v}");
+        let no = CommandResult::err(crate::fleet::proto::MOVED_ON);
+        let (status, v, _) = replied(body, true, first(), no).await;
+        assert_eq!(
+            (status, &v["code"]),
+            (StatusCode::CONFLICT, &json!("answered_first"))
+        );
+    }
+
+    /// What passes by itself, and what nobody knows, are told apart from what is refused for good.
+    #[tokio::test]
+    async fn a_view_is_told_when_to_send_a_reply_again() {
+        use crate::fleet::claude::{lock, reply::REPLY_UNSURE};
+        use crate::fleet::proto::IMAGE_REFUSED;
+        lock::set_moving("try-again-test", "mini-1");
+        lock::set_move_stopped("try-again-test");
+        let moving = lock::refuse_reply_if_stopped(&["try-again-test"]).unwrap_err();
+        lock::clear_moving("try-again-test");
+        let text = json!({"text": "Go on.", "send_id": "a-1"});
+        let err = |why: &str| CommandResult::err(why);
+        for (why, status, code) in [
+            (moving.to_string(), 409, json!("try_again")),
+            (
+                "could not send the reply: starting (gave up waiting for the session)".into(),
+                409,
+                json!("try_again"),
+            ),
+            (format!("no answer; {REPLY_UNSURE}"), 504, Value::Null),
+            (
+                format!("{INTERRUPTED} (the agent stopped)"),
+                504,
+                Value::Null,
+            ),
+            // For good: the same again would be refused again.
+            (
+                format!("{IMAGE_REFUSED}: image #1 is a .sh"),
+                409,
+                json!("refused"),
+            ),
+            // For good, as far as anyone knows.
+            ("the service refused it".into(), 200, Value::Null),
+        ] {
+            let (got, v, _) = replied(text.clone(), true, ok(), err(&why)).await;
+            assert_eq!((got.as_u16(), &v["code"]), (status, &code), "{why}: {v}");
+            // A view that sends no id is answered as it was.
+            let (got, _, _) = replied(json!({"text": "Go on."}), true, ok(), err(&why)).await;
+            assert_eq!(got, StatusCode::OK);
+        }
+        let mut again = with_answers();
+        again["tried_ms_ago"] = json!(5);
+        let stopped = || err(STOPPED_FOR_MOVE);
+        let (status, _, _) = replied(again, true, stopped(), ok()).await;
+        assert_eq!(
+            status,
+            StatusCode::GATEWAY_TIMEOUT,
+            "it may have it already"
+        );
+        let (status, v, sent) = replied(with_answers(), true, stopped(), ok()).await;
+        assert_eq!(
+            (status, &v["code"]),
+            (StatusCode::CONFLICT, &json!("try_again"))
+        );
+        assert_eq!(sent.len(), 1);
+    }
+
+    /// What would be refused every time is not unsure because it was tried before.
+    #[tokio::test]
+    async fn a_view_that_sends_a_reply_again_hears_what_is_refused_for_good() {
+        let mut hidden = with_answers();
+        hidden["answers"][0]["picked"] = json!(["Use •••"]);
+        hidden["tried_ms_ago"] = json!(5);
+        let no = CommandResult::err(NO_HOOK);
+        let (status, v, sent) = replied(hidden, true, no, ok()).await;
+        assert_eq!(
+            (status, &v["code"], sent.len()),
+            (StatusCode::CONFLICT, &json!("hidden_label"), 1)
+        );
+        // An agent that takes no replies.
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        let s = blocked("s1", "default", "o/homelab");
+        let r = machine_report("m1", &[], vec![profile("default", true)], vec![s]);
+        state.registry().report("m1", r, Instant::now());
+        let view = token(&state, Role::View, "phone");
+        let body = json!({"text": "Go on.", "send_id": "a-1", "tried_ms_ago": 5});
+        let path = "/fleet/v1/sessions/s1/reply";
+        let (status, v) = send(&state, "POST", path, &view, Some(body)).await;
+        assert_eq!((status, &v["code"]), (StatusCode::CONFLICT, &Value::Null));
+        // What its machine says of the answers is no more unsure than of a text.
+        let full = "keep replies.json: No space left on device";
+        let late = "could not send: starting (gave up waiting for the session)";
+        for tried in [false, true] {
+            for (why, want) in [
+                (full, (409, json!("try_again"))),
+                (late, (409, json!("try_again"))),
+                ("something broke", (200, Value::Null)),
+            ] {
+                let mut body = with_answers();
+                if tried {
+                    body["tried_ms_ago"] = json!(5);
+                }
+                let r = CommandResult::err(why);
+                let (status, v, sent) = replied(body, true, r, ok()).await;
+                assert_eq!((status.as_u16(), v["code"].clone()), want, "{why}: {v}");
+                assert_eq!(sent.len(), 1);
+                if want.0 == 200 {
+                    assert_eq!(v["result"]["ok"], false, "{v}");
+                }
+            }
+        }
+        // The machine never said: that stays unsure, also the first time.
+        let gone = || CommandResult::err(crate::fleet::proto::INTERRUPTED);
+        let (status, _, _) = replied(with_answers(), true, gone(), ok()).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    /// The machine the session is on now looks for the text that the one before it may have sent.
+    #[tokio::test]
+    async fn answers_sent_again_say_since_when_and_what_as_text() {
+        let mut body = with_answers();
+        body["tried_ms_ago"] = json!(700);
+        let (_, _, sent) = replied(body, true, ok(), ok()).await;
+        assert!(
+            matches!(&sent[..], [Command::Answer { tried_ms_ago: Some(700), text: Some(t), .. }]
+                if t == AS_ONE),
+            "{sent:?}"
+        );
+    }
+
+    /// A body that is refused before it is read would be refused again.
+    #[tokio::test]
+    async fn a_reply_that_is_too_large_is_refused_for_good() {
+        let big = "a".repeat((64 << 20) + 1);
+        let (status, v, _) = replied(json!({"text": big}), true, ok(), ok()).await;
+        assert_eq!(
+            (status, &v["code"]),
+            (StatusCode::PAYLOAD_TOO_LARGE, &json!("refused"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_a_session_on_a_machine_that_is_away_can_be_sent_again() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_with(d.path(), on(), |s| s.stale_after = Duration::from_millis(1));
+        at_a_dialog(&state, true);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let view = token(&state, Role::View, "phone");
+        let body = json!({"text": "Go on.", "send_id": "a-1"});
+        let path = "/fleet/v1/sessions/s1/reply";
+        let (status, v) = send(&state, "POST", path, &view, Some(body)).await;
+        assert!(status.is_client_error());
+        assert_eq!(v["code"], "try_again", "{v}");
+        // One sent before may have arrived then.
+        let body = json!({"text": "Go on.", "send_id": "a-1", "tried_ms_ago": 5});
+        let (status, _) = send(&state, "POST", path, &view, Some(body)).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    /// With an id the machine says `ok` to a reply that waits for the session to start.
+    #[tokio::test]
+    async fn a_reply_that_waits_leaves_its_item_queued() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let would = item(
+            "default",
+            "s1",
+            ItemKind::WouldReply,
+            Some("Region B"),
+            true,
+        );
+        let id = insert(&state, &would);
+        let _f = fake(&state, "m1", |c| match c {
+            Command::Reply { .. } => CommandResult {
+                error: Some(format!("{REPLY_QUEUED} but the session did not restart")),
+                ..ok()
+            },
+            c => agent(true)(c),
+        });
+        let view = token(&state, Role::View, "phone");
+        let body = json!({"text": "Region B", "send_id": "a-1"});
+        let path = "/fleet/v1/sessions/s1/reply";
+        let (status, v) = send(&state, "POST", path, &view, Some(body)).await;
+        assert_eq!((status, &v["result"]["ok"]), (StatusCode::OK, &json!(true)));
+        let end = Instant::now() + Duration::from_secs(10);
+        while stored(&state, id).resolution.is_none() && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(stored(&state, id).queued);
+    }
+
+    #[tokio::test]
+    async fn a_replys_id_and_answers_are_checked() {
+        let long = "a".repeat(65);
+        for body in [
+            json!({"text": "Go on.", "send_id": ""}),
+            json!({"text": "Go on.", "send_id": "a b"}),
+            json!({"text": "Go on.", "send_id": "a/b"}),
+            json!({"text": "Go on.", "send_id": long}),
+            json!({"text": "Red", "answers": two_answers()}),
+        ] {
+            let (status, v, sent) = replied(body, true, ok(), ok()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+            assert!(sent.is_empty());
+        }
+        let plain = json!({"text": "Go on.", "send_id": "A-1"});
+        let (status, _, sent) = replied(plain, true, ok(), ok()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            matches!(&sent[..], [Command::Reply { send_id: Some(id), dialog: None, .. }] if id == "A-1")
+        );
     }
 
     /// A label with a hidden part is no answer the session would know: only its machine can fill it

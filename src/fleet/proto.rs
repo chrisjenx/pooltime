@@ -142,6 +142,9 @@ pub mod capability {
     /// Code's hook waits beside it ([`super::SessionInfo::dialog_hook`]); listed while the agent
     /// listens for the hooks.
     pub const DIALOG_ANSWERS: &str = "dialog_answers";
+    /// Delivers a reply once however often it is sent ([`super::Command::Reply`]'s `send_id`),
+    /// also over a restart of the agent and a move of the session.
+    pub const REPLY_ONCE: &str = "reply_once";
     /// Runs an SSH server for shells another fleet machine or the admin view opens through the
     /// fleet server ([`super::Command::OpenShell`], `pooltime ssh`); listed unless the owner set
     /// `[shell] enabled = false`. A machine asking for a shell must list it too.
@@ -1607,6 +1610,10 @@ pub mod server_capability {
     /// Pages a transcript from a given time (`GET …/transcript_page?at=`), on machines with
     /// [`super::capability::TRANSCRIPT_AT`].
     pub const TRANSCRIPT_AT: &str = "transcript_at";
+    /// Takes a `send_id` with a reply (`POST /fleet/v1/sessions/{id}/reply`), and `dialog` and
+    /// `answers` for an open question. With a machine that lists [`super::capability::REPLY_ONCE`],
+    /// sending the same one again is always safe.
+    pub const REPLY_ONCE: &str = "reply_once";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
@@ -4215,6 +4222,12 @@ pub fn valid_move_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// What an agent says of an image that it takes from nobody, whenever it comes. Nothing was sent.
+pub const IMAGE_REFUSED: &str = "an image can't be taken";
+
+/// How an agent's answer begins to a command it was running when it stopped: it may have run.
+pub const INTERRUPTED: &str = "it was interrupted";
+
 /// An agent's refusal of a [`Command::Reply`] whose dialog is not the one that is open: nothing was
 /// sent.
 pub const MOVED_ON: &str = "the session has moved on: that dialog is not the one open there";
@@ -4303,11 +4316,19 @@ pub enum Command {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PastedImage>,
-        /// The dialog it answers: the id of its call, or an empty text for words that must not
+        /// The dialog it answers (a question or a plan): the id of its call, or an empty text for words that must not
         /// reach a dialog. The agent refuses with [`MOVED_ON`] when another one (or one at all) is
         /// open right before it sends. `None`, or an older agent: sent whatever is open.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dialog: Option<String>,
+        /// The sender's own id for these words, the same each time they are sent: they are
+        /// delivered once ([`capability::REPLY_ONCE`]; an older agent knows nothing of it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_id: Option<String>,
+        /// Sent before under the same `send_id`, first this long ago: it may have arrived, here
+        /// or on the machine the session was on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tried_ms_ago: Option<u64>,
     },
     /// Answer the open question dialog `dialog` (the id of its call) question by question,
     /// through the hook that waits beside it. Refused with [`MOVED_ON`], [`ANSWERED_FIRST`],
@@ -4320,6 +4341,16 @@ pub enum Command {
         /// Named by `[Image #id]` in an answer's words or note.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PastedImage>,
+        /// As a [`Command::Reply`]'s. [`NO_HOOK`] when it went as one of those already.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_id: Option<String>,
+        /// As a [`Command::Reply`]'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tried_ms_ago: Option<u64>,
+        /// The answers as the one text that goes in their place, and that another machine may
+        /// have sent before: it is looked for where there is a `tried_ms_ago`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
@@ -6761,12 +6792,38 @@ mod tests {
                 text: "t".into(),
                 images: vec![],
                 dialog: None,
+                send_id: None,
+                tried_ms_ago: None,
             },
         ] {
             let v = serde_json::to_value(&cmd).unwrap();
             assert!(v["kind"].is_string());
             assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
         }
+    }
+
+    /// What a reply is sent with since, an agent of before it does not know: it takes the rest.
+    #[test]
+    fn a_replys_id_is_left_out_without_one_and_passed_over_by_older_agents() {
+        let reply = |id: Option<&str>, ago| Command::Reply {
+            session_id: "s".into(),
+            text: "t".into(),
+            images: vec![],
+            dialog: None,
+            send_id: id.map(Into::into),
+            tried_ms_ago: ago,
+        };
+        let v = serde_json::to_value(reply(None, None)).unwrap();
+        assert_eq!(v, json!({"kind": "reply", "session_id": "s", "text": "t"}));
+        let mut v = serde_json::to_value(reply(Some("a-1"), Some(5))).unwrap();
+        assert_eq!(
+            (&v["send_id"], &v["tried_ms_ago"]),
+            (&json!("a-1"), &json!(5))
+        );
+        // As these two are to an older agent.
+        v["of_a_later_version"] = json!(true);
+        let back: Command = serde_json::from_value(v).unwrap();
+        assert_eq!(back, reply(Some("a-1"), Some(5)));
     }
 
     #[test]
@@ -6787,6 +6844,8 @@ mod tests {
             text: "t".into(),
             images: vec![],
             dialog: None,
+            send_id: None,
+            tried_ms_ago: None,
         };
         assert_eq!(reply.capability(), Some("reply"));
         assert!(!serde_json::to_string(&reply).unwrap().contains("images"));
@@ -6801,6 +6860,8 @@ mod tests {
             text: "[Image #1] this".into(),
             images: vec![img.clone()],
             dialog: None,
+            send_id: None,
+            tried_ms_ago: None,
         };
         assert_eq!(reply.capability(), Some("images"));
         let back: Command = serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();

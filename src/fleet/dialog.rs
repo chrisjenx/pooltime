@@ -42,6 +42,39 @@ pub struct DialogAnswer {
     pub note: Option<String>,
 }
 
+/// `text` as the answer to `q`: the options it names, where it is nothing but them (several with
+/// `, ` between them where the question takes that), else the owner's words, after any such options.
+pub fn from_text(q: &Question, text: &str) -> DialogAnswer {
+    let mut rest = text.trim();
+    let mut picked: Vec<String> = Vec::new();
+    while !rest.is_empty() {
+        let fits = |label: &str| {
+            let after = rest.strip_prefix(label).filter(|_| !label.is_empty())?;
+            match after.strip_prefix(", ") {
+                Some(more) if q.multi_select => Some(more.trim_start()),
+                _ => after.is_empty().then_some(""),
+            }
+        };
+        let labels = q.options.iter().map(|o| o.label.as_str());
+        let named = labels.filter(|l| !picked.iter().any(|p| p == l));
+        // The longest: one label can be the start of another.
+        let Some((label, more)) = named
+            .filter_map(|l| Some((l, fits(l)?)))
+            .max_by_key(|(l, _)| l.len())
+        else {
+            break;
+        };
+        picked.push(label.to_owned());
+        rest = more;
+    }
+    DialogAnswer {
+        question: q.question.clone(),
+        picked,
+        words: (!rest.is_empty()).then(|| rest.to_owned()),
+        note: None,
+    }
+}
+
 /// Not one that only holds what shows as nothing, such as a zero-width space.
 fn said(text: &Option<String>) -> Option<&str> {
     let shows = |c: char| !c.is_whitespace() && !c.is_control() && !unseen(c);
@@ -265,6 +298,30 @@ mod tests {
             q("Which fruits?", "Fruits", true, &["Apple", "Plum"]),
             q("Which size?", "Size", false, &["S", "M"]),
         ]
+    }
+
+    #[test]
+    fn a_text_is_the_options_it_names_or_words() {
+        let one = q("Which color?", "Color", false, &["Red", "Red, dark"]);
+        let many = q("Which fruits?", "Fruits", true, &["Apple", "Plum"]);
+        for (q, text, picked, words) in [
+            (&one, " Red ", vec!["Red"], None),
+            (&one, "Red, dark", vec!["Red, dark"], None),
+            (&one, "Red, but light", vec![], Some("Red, but light")),
+            (&one, "Reddish", vec![], Some("Reddish")),
+            (&many, "Plum, Apple", vec!["Plum", "Apple"], None),
+            (&many, "Plum, a ripe one", vec!["Plum"], Some("a ripe one")),
+            (&many, "Plum, Plum", vec!["Plum"], Some("Plum")),
+            (&many, "None", vec![], Some("None")),
+        ] {
+            let a = from_text(q, text);
+            let got: Vec<&str> = a.picked.iter().map(String::as_str).collect();
+            assert_eq!((got, a.words()), (picked, words), "{text}");
+            assert_eq!(
+                places(std::slice::from_ref(q), &[a]).map(|p| p.len()),
+                Ok(1)
+            );
+        }
     }
 
     fn raw(questions: &[Question]) -> Value {

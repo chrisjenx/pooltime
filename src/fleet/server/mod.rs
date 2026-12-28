@@ -2327,6 +2327,8 @@ mod tests {
             text: "x".into(),
             images: vec![],
             dialog: None,
+            send_id: None,
+            tried_ms_ago: None,
         };
         let r = state.call("m1", reply, Duration::from_millis(20)).await;
         assert!(matches!(

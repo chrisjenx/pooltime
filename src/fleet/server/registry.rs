@@ -408,6 +408,7 @@ impl Registry {
                 server_capability::SESSION_MODEL,
                 server_capability::RESPAWN,
                 server_capability::SSH,
+                server_capability::REPLY_ONCE,
             ]
             .map(String::from)
             .to_vec(),
@@ -2154,7 +2155,8 @@ mod tests {
                 "home_folder",
                 "session_model",
                 "respawn",
-                "ssh"
+                "ssh",
+                "reply_once"
             ]
         );
         let v = serde_json::to_value(&snap).unwrap();
@@ -2171,7 +2173,8 @@ mod tests {
                 "home_folder",
                 "session_model",
                 "respawn",
-                "ssh"
+                "ssh",
+                "reply_once"
             ])
         );
         // An older server's snapshot has none: views offer no profile choice through it.
