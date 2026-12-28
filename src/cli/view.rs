@@ -134,8 +134,8 @@ pub enum ViewCmd {
     },
 }
 
-const ASSISTANT_REMOVED: &str = "the Assistant and `pooltime view assistant` were removed.\n\
-     Assistant sessions, one per project, replace them.";
+const ASSISTANT_REMOVED: &str = "the Assistant and `pooltime view assistant` were removed:\n\
+     https://github.com/chrisjenx/pooltime/issues/482";
 
 #[derive(Debug, Args)]
 pub struct AssistantCmd {
@@ -1142,6 +1142,25 @@ mod tests {
         assert!(said.contains("pooltime server promote"), "{said}");
         let other = admin_only(refused(reqwest::StatusCode::BAD_REQUEST)).to_string();
         assert_eq!(other, "this needs a admin token");
+    }
+
+    #[test]
+    fn profile_may_come_before_or_after_a_subcommand() {
+        let work = ["--profile", "claude-work"];
+        let start = ["start", "app", "fix it"];
+        for args in [
+            [&work[..], &start].concat(),
+            [&start[..1], &work, &start[1..]].concat(),
+            [&start[..], &work].concat(),
+        ] {
+            let argv = [&["pooltime"], &args[..]].concat();
+            let v = Cli::try_parse_from(argv).unwrap().view;
+            assert_eq!(v.profile.as_deref(), Some("claude-work"), "{args:?}");
+            assert!(matches!(v.cmd, Some(ViewCmd::Start { .. })), "{args:?}");
+        }
+        let all = [&["pooltime"], &start[..], &["--all-profiles"]].concat();
+        assert!(Cli::try_parse_from(&all).unwrap().view.all_profiles);
+        assert!(Cli::try_parse_from([&all[..], &work].concat()).is_err());
     }
 
     #[test]

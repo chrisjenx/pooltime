@@ -1431,8 +1431,7 @@ the last page or batch) to resume after a reconnect without gaps.
 
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
 (`?agent=ID` reads a subagent's transcript, `?machine=` prefers the session's row on that machine
-while a move shows it on two; with the assistant on, a user message that is one of its replies
-carries `"by_assistant": true`). `?at=` (Unix ms) starts the page at the first message of that time or
+while a move shows it on two). `?at=` (Unix ms) starts the page at the first message of that time or
 later instead: page on from its `after`, and back from its `before` (`transcript_at` in both the
 server's and the machine's capabilities; an older agent is not asked). And `GET /fleet/v1/sessions/{id}/files?q=` lists
 files in the session's folder for `@` mentions (git's files, 200 at most; outside a git repo a
@@ -2399,11 +2398,15 @@ VIEW has no registered devices (register in the app under Settings > Notificatio
 
 ## Assistant (`[fleet.assistant]`)
 
-> **Removed.** Nothing described in this part runs any more, whatever the config says: no levels, no answers, no
-> held-back pushes, no `ctrl+n` screen; the `view assistant` command only says so. Assistant sessions, one per project, replace it. A
-> `[fleet.assistant]` table still loads and is kept when the config is saved; the fleet server logs once at start that
-> `enabled` does nothing. What the Assistant stored is still deleted after `retention`. The text below goes together
-> with the code ([#482](https://github.com/chrisjenx/pooltime/issues/482)).
+> **Removed** ([#482](https://github.com/chrisjenx/pooltime/issues/482)). Nothing described in this part runs any
+> more, whatever the config says: no levels, no answers, no held-back pushes, no `ctrl+n` screen; the `view assistant`
+> command only says so. The text below goes together with the code.
+>
+> - A question in the text of a finished or still working session is no longer listed or pushed.
+> - A push that a server held back at `safe` or above at the moment of the upgrade isn't sent again. Its session is
+>   under Needs input.
+> - A `[fleet.assistant]` table still loads and is kept when the config is saved; the fleet server logs once at start
+>   that `enabled` does nothing. What the Assistant stored is still deleted after `retention`.
 
 The fleet server can supervise background sessions that stall: notice them, judge what to do, and (only
 where you allow it) answer. It is off by default. With `enabled = false` the server, agents, pushes, views and
@@ -5914,7 +5917,7 @@ on by default and macOS only.
   would hold that job), and the stand-in comes back at once when the move ends, without the
   backoff a stand-in that keeps failing gets.
 - **Not shown elsewhere.** `claude agents` doesn't list stand-ins, and neither do `pooltime
-  view`, the phone app or the assistant: they show real sessions only.
+  view` or the phone app: they show real sessions only.
 
 ### Messages
 
@@ -5964,8 +5967,7 @@ the next one says how many failures in between went without a notice. A notice t
 written doesn't count. A notice that the target isn't running says to list agents again before
 resending. The notice says not to reply, so a failure can't ping-pong.
 
-A message from another machine is not owner activity: it doesn't count towards the assistant's
-`owner_quiet`, and nothing about it reaches the assistant or the phone. The only change to
+A message from another machine is not owner activity, and nothing about it reaches the phone. The only change to
 pushes is that a turn which a peer message started doesn't push "finished", since two chatting
 sessions would buzz the phone on every exchange. "Needs input" still pushes.
 
@@ -6432,7 +6434,7 @@ A shell is per machine, not per Claude Code profile. Every profile on a machine 
 same OS user, so a shell there can read any of them, as a terminal at that machine can; a rule
 per profile could not be enforced on a process running as that user. So there is no per-account
 rule. The work profile stays separate where pooltime keeps it separate: its own account (never
-the pool), config sync never carries it, and the assistant never reads it. pooltime moves no
+the pool), and config sync never carries it. pooltime moves no
 profile data over SSH. What SSH does add, a session in one profile reaching another profile's
 files on another machine, is covered by the classifier rules below; if a machine must not be
 reachable from the others at all, turn its shells off.
@@ -6728,8 +6730,9 @@ pooltime agent set --claude-config-dir /Users/me/.claude-fleet --ssh me@mini-1 \
 pooltime agent run
 ```
 
-A wrapper script works too. Name its folder with `--claude-config-dir` all the same, and have the script keep
-the folder it is given, or this machine can't check whether a [waiting shell](#sessions-that-need-you-while-they-work) needs you:
+A wrapper script works too. Name its folder with `--claude-config-dir` all the same. The script must keep a
+`CLAUDE_CONFIG_DIR` that is set, as this one does: with one that sets its own, the machine can't check whether a
+[waiting shell](#sessions-that-need-you-while-they-work) needs you.
 
 ```sh
 cat > ~/bin/claude-fleet <<'EOF'

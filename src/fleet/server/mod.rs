@@ -1566,8 +1566,8 @@ impl Hosted {
         let mut assistant = cfg.assistant.clone().bounded();
         if std::mem::take(&mut assistant.enabled) {
             tracing::warn!(
-                "[fleet.assistant] does nothing any more: the Assistant was removed; use an \
-                 assistant session, one per project, instead"
+                "[fleet.assistant] does nothing any more: the Assistant was removed \
+                 (https://github.com/chrisjenx/pooltime/issues/482)"
             );
         }
         Ok(Hosted {
