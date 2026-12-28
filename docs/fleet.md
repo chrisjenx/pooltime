@@ -904,8 +904,8 @@ followed by your words if there are any, and it goes on without. The first answe
 
 `200` with `{"ok": true}` means that the hook gave Claude Code the answer and the session went on with it. For a denied
 call, Claude was told so. For an allowed one, it has a result, or the session has worked on for 2 s, at no permission
-prompt and with no sign that somebody said no there at the same moment. It doesn't mean that the call is done, or that it
-worked.
+prompt and with no refusal in its transcript, in case somebody said no there at the same moment. It doesn't mean that the
+call is done, or that it worked.
 
 | Refused with | When |
 |---|---|
