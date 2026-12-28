@@ -1235,3 +1235,35 @@ fn every_sign_of_a_remote_or_a_dependent_keeps_a_repository() {
     assert!(gone.target.ends_with("plain-repo"));
     assert_eq!(gone.why, ["unchanged for 30 days, unused"]);
 }
+
+/// Temporary (#487): how often a look runs out of its time.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn tmp_487() {
+    for what in ["mounts", "open files"] {
+        let (mut all, mut took, until) = (0, vec![], Instant::now() + Duration::from_secs(60));
+        let mut errors = std::collections::BTreeMap::<String, usize>::new();
+        while Instant::now() < until {
+            let t = Instant::now();
+            let r = match what {
+                "mounts" => mounts(Path::new("/tmp")).map(|_| ()),
+                _ => open_files::sample().map(|_| ()),
+            };
+            all += 1;
+            took.push(t.elapsed());
+            if let Err(e) = r {
+                *errors.entry(format!("{e:#}")).or_default() += 1;
+            }
+        }
+        took.sort();
+        let at = |p: usize| took[(took.len() - 1) * p / 100];
+        let failed: usize = errors.values().sum();
+        eprintln!(
+            "LOOKS {what}: {failed} of {all} gave up; median {:?} p99 {:?} longest {:?} {errors:?}",
+            at(50),
+            at(99),
+            at(100)
+        );
+    }
+}
