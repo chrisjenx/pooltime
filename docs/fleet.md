@@ -296,7 +296,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
 | `--ssh [USER@]HOST` | how a view on another machine reaches this one over ssh. Only needed when this machine runs a pooltime older than the attach relay (see [Opening a session](#opening-a-session)) and for `pooltime fleet onboard`; a current agent opens sessions through the fleet server with no ssh |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
-| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (set `--claude-config-dir` too: the [Assistant](#profiles-are-separate-tenants) needs it) |
+| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (name the folder it uses with `--claude-config-dir` too) |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
@@ -331,8 +331,8 @@ started with a `--settings` of its own. To keep a server off, name it in `disabl
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
 pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
 inference from the default profile's `settings.json`, and that the default profile's id is one the
-other machines serve. It warns when no [Assistant](#profiles-are-separate-tenants) run can work in a profile
-because of its settings or the `claude` command. On a machine that isn't `light` it warns when config sync is off or secrets
+other machines serve. It warns when [waiting shells](#sessions-that-need-you-while-they-work) can't be checked in a
+profile because of its settings or the `claude` command. On a machine that isn't `light` it warns when config sync is off or secrets
 go nowhere (or into another profile than the default); it says whether the
 [pool's MCP](#the-pools-mcp-server-on-every-machine) is set up here or why not, and names (never the
 values) the MCP servers [kept on this machine](#mcp-servers-kept-on-one-machine) because they hold a
@@ -712,8 +712,7 @@ goes back to its group by itself. If it stays, or was wrong, press `Opt+D`. The 
 take it back` for 5 seconds, then the dismissal is sent. Quitting or opening the session sends it
 at once. The session isn't told: reply to it for that. Dismissing doesn't answer a question the session also
 asks, and works while its machine is offline. The
-[phone app](mobile.md#sessions-that-need-you) has the same flags, and on the Assistant's pages they are
-[to-dos](#in-pooltime-view).
+[phone app](mobile.md#sessions-that-need-you) has the same flags.
 
 The phone gets one push for a new flag, and up to three reminders, only while the session has nothing else to do
 ([push.md](push.md#flags-and-news)).
@@ -747,7 +746,7 @@ whether it waits for something only you can do. Only a sure yes raises a flag. A
 deploy, a server, a tunnel, a timer or another session is a no.
 
 - **It runs** as `claude -p` in the session's own profile, with no tools, one check at a time. It counts in the pool's
-  usage, also with the Assistant off. A check that fails is tried twice more, 5 minutes apart.
+  usage. A check that fails is tried twice more, 5 minutes apart.
 - **The model reads** the shell's command and its description, the start of the script it runs (8 KB), and what the
   session said last (4 KB).
 - **Masked** first: in the command and the script, values given to names like `API_KEY` or `password`, `Authorization` and
@@ -1121,6 +1120,8 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
   lists files in the session's
   folder (only from machines whose agent lists files; a path with a space goes in as `@"a b.md"`).
   The list shows in the box under the reply. `Esc` hides it; a second `Esc` closes the box.
+- **Reply to a question:** while a dialog with one question waits, a reply is its answer (see
+  [A reply reaches its session, once](#a-reply-reaches-its-session-once)).
 - **Pin:** `Ctrl+T` pins in Claude Code's own pin list on the session's machine, so `claude agents`
   there shows the pin too. Pinned sessions list first.
 - **Reorder:** `Shift+↑`/`↓` swaps a session with its neighbour, on any machine. No view keeps an
@@ -1320,6 +1321,9 @@ referenced by this session and not under this machine's repos, temp folders or s
 folders`; a named one in a place that is never sent answers `PATH is referenced by this session
 but not under …`, with the reason. Without `session` (older apps and servers) nothing changes.
 
+The pictures and pages on the session's [board](#a-sessions-board) count as named by a tool call,
+under these same rules and no others.
+
 **A name the session wrote elsewhere.** The app links a bare file name in a message
 (`profile-compare.html` in a code span) by joining it to the session's folder, but the session may
 have written the file somewhere else (a tool's own folder, say). When a request with `session`
@@ -1358,6 +1362,73 @@ it (`~/.mytool/.cache/…`, `~/.mytool/.git/config`) still is. A named file refu
 a hidden folder that could be shared says how, ending ``…; to open files in ~/.mytool, run
 `pooltime agent set --share-hidden ~/.mytool` on MACHINE``. A running agent picks the list up when it restarts.
 
+### A reply reaches its session, once
+
+`POST /fleet/v1/sessions/{id}/reply` sends a session its user's next message, for every view and the
+phone app:
+
+```json
+{"text": "Blue", "send_id": "6f1c2a90-reply", "tried_ms_ago": 4200,
+ "dialog": "toolu_…", "answers": [{"question": "Which color?", "picked": ["Blue"]}]}
+```
+
+Only `text` is needed (and `images` when it has any).
+
+**Into the open question.** While a dialog with one question is open, and the pooltime plugin's hook
+[waits beside it](#each-question-of-a-dialog-its-own-answer), the machine hands the reply to that hook.
+Claude Code's background service would answer the dialog with it too, but not while something else is
+open in front of it, such as a subagent's permission prompt: Claude Code then queues the message
+behind the question, which goes on waiting. Slash commands, replies to a dialog of several questions
+and those with no hook to take them go through the background service, as before.
+
+- `dialog` is the id of the dialog the reply is for: a question's, or a plan's that waits to be
+  approved. When another one is open by now, or none, nothing is sent: `409`, `code: "moved_on"`. No hook
+  waits beside a plan, so a reply to one goes through the background service.
+- `answers` has [an answer to each question](#each-question-of-a-dialog-its-own-answer) of that
+  dialog. `text` says the same and goes in their place where no hook waits, the machine is too old
+  for them, or they don't fit the dialog as the machine has it. `409`, `code: "answered_first"`: the
+  dialog had another answer already. `409`, `code: "hidden_label"`: a picked label has a hidden part, so
+  a text can't say which it is.
+
+**Once.** `send_id` is the sender's own id for the reply: 1 to 64 letters, digits or dashes, the same
+each time it is sent. `tried_ms_ago` says that it was sent before, and how long ago the first time was.
+Where both the server (`server_capabilities`) and the session's machine (`capabilities`) list
+`reply_once`, sending it again is always safe, whatever became of the last try:
+
+- The machine keeps what became of each reply for two weeks in `~/.pooltime/fleet/replies.json`: ids,
+  times and a fingerprint of the words, never the words. One that the session has is answered `ok` and
+  not sent again. Where that file can't be written, no reply with a `send_id` goes.
+- One that may have arrived (the agent stopped while it sent it, Claude Code never answered, the
+  session has moved here since) is looked for in the session's transcript and its queued prompt, by the
+  same words from then on. It is sent when it isn't there, 15 s after the last try ended: until then it
+  could still show. When the same words were sent more than once, each reply has a row of its own; for
+  one that names a dialog, those from before that dialog don't count.
+- After a try that Claude Code's background service never answered it isn't sent before the session has
+  written something since, the service was restarted, or 10 minutes are over: each copy that a stuck one
+  takes would reach the session later. Nor is it while the service answers nothing at all.
+- An answered dialog counts as having the reply only when the reply names that dialog, or when its answer
+  (or what you told Claude in place of approving a plan) is the whole reply, word for word. A plan's
+  approval says nothing of the words that gave it: it counts for a reply that names the plan and says yes
+  and nothing else (`Yes, go ahead`). For any other reply to it, but a no, the answer is `504` for up to 10
+  minutes, unless this machine knows that the session was never given it, and then `moved_on`. A bare yes
+  that names no plan is `504` for those 10 minutes too when a plan was approved since, unless another
+  reply was for that plan: sent again, it could approve something else.
+- **What it can't tell apart:** a reply that this machine has no note of (the first request never got
+  here, or the session was on another machine) is looked for from 2 minutes before its first try. The
+  same words are taken for it when they were typed in the session since then, or sent through a view
+  while the session was on the other machine, whose notes stay there. It is then answered `ok` and not sent.
+
+| Answer | What it means for a reply with a `send_id` |
+|---|---|
+| `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a move, a rewind, a machine that is away |
+| `409`, `code: "refused"` (`413` for a request over 64 MB) | not delivered, and the same again would be refused again: an image of a kind that isn't taken, broken or too large |
+| `409`, any other | not delivered, and it won't be |
+| `504` | nobody knows yet whether the session has it: send it again with the same id. Also in place of `try_again` for one with `tried_ms_ago` that its machine can't look for now |
+| `200`, with `ok: false` in the result | not delivered, for the reason in `error`, which may pass or not |
+
+With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
+that as a note in the result's `error`: it goes when the session next starts.
+
 ### Links to other sessions
 
 A session's own link (OSC 8) to `pooltime://session/<session id>` opens that session in the view
@@ -1368,6 +1439,79 @@ the profiles shown; otherwise you are in the list, which says why, as it does wh
 machine is offline or it is moving. A link to the session you are in, and any other `pooltime:`
 link, does nothing. In a session on the view's own machine clicks are Claude Code's, these links'
 too.
+
+### A session's board
+
+A session can keep a list of questions for its owner, its **board**, by writing `board.json` in its
+job folder's `tmp` (`$CLAUDE_JOB_DIR/tmp/board.json`). To change it, write a new file beside it and
+rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` does
+not show boards yet.
+
+```json
+{
+  "v": 1,
+  "title": "shop",
+  "at": 1798400000,
+  "questions": [
+    {
+      "id": "Q29",
+      "text": "Build the card like this?",
+      "detail": "markdown, may be empty",
+      "why": "Less to read, as you asked.",
+      "at": 1798396000,
+      "from": {"name": "Shop: cards", "session": "<session id>"},
+      "prepared": true,
+      "state": "open",
+      "options": [{"label": "Yes", "send": "Q29: 1", "pick": true, "description": ""}],
+      "own_words": "Q29: ",
+      "pictures": [{"path": "/path/to/1.png", "caption": "After", "said": "bigger please"}],
+      "said": [{"text": "bigger please", "where": "Shop: cards"}],
+      "page": "/path/to/index.html"
+    }
+  ]
+}
+```
+
+- Only `v` (always 1), and a question's `id` and `text`, must be there; any other field may be missing
+  or `null`. Unknown fields are ignored.
+- `state` is `open` (also when it is missing) or `kept`: answered, but not yet with the session that
+  asked; `answer` then holds the words.
+- An answer is a plain reply to the session: an option's `send`, or `own_words` followed by what
+  you typed.
+- The file is at most 256 KiB, a regular file, and neither it, its `tmp` nor the job folder is a
+  link: no file in a repository is a board. Code the session runs from a repository can still write
+  one, as it can do anything else the session can.
+- Anything else is no board, without an error in a view. That includes a file that is not valid JSON,
+  such as one with half an emoji (`"\ud83d"`) where a text was cut: cut texts between whole
+  characters. The agent logs such a file at `debug`, once per content, with the job and the place but
+  no text.
+
+The agent reports only this on the session, and leaves `board` out when there is none:
+
+```json
+"board": {
+  "title": "shop",
+  "waiting": 1,
+  "version": "5f0c2a9be1d34c77",
+  "path": "/path/to/profile/jobs/<id>/tmp/board.json"
+}
+```
+
+`title` is one line of at most 120 characters without invisible or direction-changing ones (empty when
+nothing is left), `waiting` counts the open questions, and `version` is
+made from the content, so it changes exactly when that does, not when the file is only touched. A
+changed board is reported as soon as a renamed session is (the agent watches the job folders;
+without a watch, at its next look, every 2 s), and read again only when its file changed. A view
+gets the file itself, and the pictures and pages it names, with
+`GET /fleet/v1/files/{machine}?path=PATH&session=ID`: the board lies in the session's job folder, and
+what it names opens [as a file the session names](#files-from-remote-sessions) does. So a picture in
+a hidden folder (`.scratch/show/1.png` in a worktree) opens while any session of the profile that is
+working or blocked has its folder in that worktree, and after that only when its repo is one of the
+machine's repos or under a repo root. A picture in the job's own `tmp` opens for as long as the
+session is listed.
+
+A move does not carry the board (it is in the job's `tmp`), nor counts it among the files the session
+should save first: the session writes it again on the new machine. The text of a board is never logged.
 
 ## Uploads from the phone app
 
@@ -1432,8 +1576,7 @@ the last page or batch) to resume after a reconnect without gaps.
 
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
 (`?agent=ID` reads a subagent's transcript, `?machine=` prefers the session's row on that machine
-while a move shows it on two; with the assistant on, a user message that is one of its replies
-carries `"by_assistant": true`). `?at=` (Unix ms) starts the page at the first message of that time or
+while a move shows it on two). `?at=` (Unix ms) starts the page at the first message of that time or
 later instead: page on from its `after`, and back from its `before` (`transcript_at` in both the
 server's and the machine's capabilities; an older agent is not asked). And `GET /fleet/v1/sessions/{id}/files?q=` lists
 files in the session's folder for `@` mentions (git's files, 200 at most; outside a git repo a
@@ -2302,7 +2445,7 @@ sender_id = "123456789012"
 |---|---|---|
 | `enabled` | `false` | send pushes |
 | `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
-| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting), put a [flag](#sessions-that-need-you-while-they-work) up, or has news for you (`PushNotification`). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push, which waits while the assistant may still answer and goes late if the assistant lets go of the stall without holding or replying, or if its deadline, `grace` plus a minute after the stall was first suspected, passes with no judge running; a server restart inside that window can lose a held-back generic push) |
+| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting), put a [flag](#sessions-that-need-you-while-they-work) up, or has news for you (`PushNotification`). `finished`: a working session ended done or failed. `held`: the same as `needs_input` (it was the removed [Assistant](#assistant-fleetassistant)'s) |
 | `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title (at most 60 characters) and what happened as the body ("Needs your input"), with the session's profile label as subtitle and group when the fleet's sessions span more than one profile (apps that draw nothing themselves show "Work · fix-login needs your input"). A flag's words ("Needs you: Plug in your iPhone") and the message of a `PushNotification` are then shown too, so they can be on the lock screen. Never question or file text |
 | `min_interval` | `60s` | at most one push per device, session and event this often. A repeated question or finish within it is dropped; a flag or news waits until it has passed |
 | `idle_after` | `5m` | pushes wait while you are at a pooltime view (a key or mouse input less than this long ago) and go, what still matters, once you have been away this long. `"0s"`: never held ([push.md](push.md)) |
@@ -2368,12 +2511,6 @@ wait out a backoff and a device's full cap (20 in ten minutes) but do not count 
 so they never use up what new questions need; one held back is sent on a later check, not
 dropped, and only reminders sent count toward the three.
 
-With the [assistant](#assistant-fleetassistant) on, a session it is handling (its generic push
-held back while it may answer, at `safe` or above) gets no reminders: you have not been told yet.
-Once the assistant holds the item for you (the `held` push) or lets go of it (the late generic
-push), reminders count from then, not from when the wait began. A `held` push is a Needs you
-notice: a device with Needs you off gets neither it nor the late generic push.
-
 **Routes** (view or admin token; machine tokens get 403; errors are `{"error": "..."}`):
 
 - `GET /fleet/v1/push`: `{"enabled": true, "events": ["needs_input", "finished"], "android":
@@ -2405,6 +2542,16 @@ unregistered token`). It says so when pushes are disabled, the service account i
 VIEW has no registered devices (register in the app under Settings > Notifications).
 
 ## Assistant (`[fleet.assistant]`)
+
+> **Removed** ([#482](https://github.com/chrisjenx/pooltime/issues/482)). Nothing described in this part runs any
+> more, whatever the config says: no levels, no answers, no held-back pushes, no `ctrl+n` screen; the `view assistant`
+> command only says so. The text below goes together with the code.
+>
+> - A question in the text of a finished or still working session is no longer listed or pushed.
+> - A push that a server held back at `safe` or above at the moment of the upgrade is not sent. Its session is
+>   under Needs input.
+> - A `[fleet.assistant]` table still loads and is kept when the config is saved; the fleet server logs once at start
+>   that `enabled` does nothing. What the Assistant stored is still deleted after `retention`.
 
 The fleet server can supervise background sessions that stall: notice them, judge what to do, and (only
 where you allow it) answer. It is off by default. With `enabled = false` the server, agents, pushes, views and
@@ -2540,8 +2687,8 @@ those missing from a stall it holds for you, the assistant can ask the session f
 - The message is fixed text in code that names which of the three are missing. Nothing the judge or the session
   wrote goes into it. It starts with `[pooltime Assistant]`, says it isn't from you, and that it is no answer and
   no approval.
-- **At `shadow` nothing is sent**: the Assistant's screens suggest it (below), `pooltime view assistant` says what
-  it would ask for, and `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
+- **At `shadow` nothing is sent**: the Assistant's screens suggest it (below), `view assistant` says what
+  it would ask for, and `view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
   question named; what only an earlier look found missing still holds the item, and is yours to ask for.
 - Once per question: not again until you have written in that session yourself, by the command neither.
 - Never into an open question dialog or a permission prompt (it would count as the answer). One exception, only when
@@ -2926,11 +3073,12 @@ the session. The first answer counts. In place of `text`, the route above takes 
 | `400` | the answers don't fit the dialog: another question or label, two answers to one question, nothing in one | stays open |
 | `409`, `code: "moved_on"` | that dialog is not the one open now | stays open |
 | `409`, `code: "hidden_label"` | no hook waits, and a picked label has a hidden part (`•••`, as for a token): a message with it would not say which option. Pick it in the session, or answer in your own words | stays open |
-| `409` | the session is stopped for a move: see what it asks once it runs on the other machine (`502` from an older agent) | stays open |
+| `409`, `code: "try_again"` | the session is stopped for a move: see what it asks once it runs on the other machine (`502` from an older agent) | stays open |
 | `409`, `code: "answered_first"` | you answered in the session first; what you sent was not used | closes at the next look |
 | `504` | the answer was handed over, and the session did not show within 10 s that it took it: look there before you send again | stays open |
 
-The assistant's own answers don't go this way: what it may send, and when, is as before.
+The assistant's own answers are one text: what it may send, and when, is as before. The machine puts
+that text into the dialog the same way, [as any reply](#a-reply-reaches-its-session-once).
 
 **Pictures** (`images`) can't be handed over as pictures, as a dialog's answers are text. The
 machine saves each and puts its path in the words or the note that name it (`[Image #1]`), so the
@@ -3847,7 +3995,7 @@ question, when the session still shows it).
 
 The same from the command line, for a script or a quick change:
 
-```sh
+```text
 pooltime view assistant                  # Needs you, To check and Projects (one line for no project), then exit
 pooltime view assistant --json           # the server's answers, {"overview": ..., "projects": ...}
 pooltime view assistant level shop-app safe --care strict
@@ -3891,7 +4039,7 @@ counts as a tracker's.
 `level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
 `--care`, a care); a care you do not name is left alone. To scope it to one profile, add `--profile ID`
-(`pooltime view assistant --profile ID …`, or before `assistant`); without it, `CLAUDE_CONFIG_DIR`
+(`view assistant --profile ID …`, or before `assistant`); without it, `CLAUDE_CONFIG_DIR`
 decides, as for the view.
 
 ### Raising a project, pausing
@@ -3900,7 +4048,7 @@ Levels and care live on the fleet server, per profile and project (and per sessi
 and every change is logged in the activity feed (`GET /fleet/v1/assistant/activity`). Change them from the view (`l` / `L` / `c` in the Assistant mode)
 or the command line (any view client can also use `PUT /fleet/v1/assistant/settings`):
 
-```sh
+```text
 pooltime view assistant level o/homelab shadow            # judge and show, send nothing
 pooltime view assistant level o/homelab safe --care relaxed
 pooltime view --profile claude-work assistant level o/shop-app safe --care strict
@@ -4009,7 +4157,7 @@ The assistant's files are in the fleet server's `assistant` folder, beside `flee
 - `rules/<profile>.md`: your standing rules for one profile, in plain markdown (`## Never ask`,
   `## Always ask`, and `### owner/repo` headings for rules that apply to one project only). Each is
   made on first use: the pooled profile's with the personal starting rules, every other profile's
-  with the always-ask list alone. See and change them with `pooltime view assistant rules` (an admin
+  with the always-ask list alone. See and change them with `view assistant rules` (an admin
   view; each change is in the activity feed, without its words for a profile that keeps no text), or in any editor; the next judge run reads the change.
   A session's `rules add` [only proposes the rule](#the-item-card) until you accept it. A rule
   backs an answer only in the file's own form: a list item under `## Never ask`, or under a project's
@@ -5915,7 +6063,7 @@ on by default and macOS only.
   would hold that job), and the stand-in comes back at once when the move ends, without the
   backoff a stand-in that keeps failing gets.
 - **Not shown elsewhere.** `claude agents` doesn't list stand-ins, and neither do `pooltime
-  view`, the phone app or the assistant: they show real sessions only.
+  view` or the phone app: they show real sessions only.
 
 ### Messages
 
@@ -5965,8 +6113,7 @@ the next one says how many failures in between went without a notice. A notice t
 written doesn't count. A notice that the target isn't running says to list agents again before
 resending. The notice says not to reply, so a failure can't ping-pong.
 
-A message from another machine is not owner activity: it doesn't count towards the assistant's
-`owner_quiet`, and nothing about it reaches the assistant or the phone. The only change to
+A message from another machine is not owner activity, and nothing about it reaches the phone. The only change to
 pushes is that a turn which a peer message started doesn't push "finished", since two chatting
 sessions would buzz the phone on every exchange. "Needs input" still pushes.
 
@@ -6078,8 +6225,7 @@ Code refuses (commits on no remote), the session stays and says why; it is tried
 has worked again. A removal that fails any other way (no answer, a timeout) is tried again an hour
 later. Only machines on this version or later are asked.
 
-Tagged sessions send no phone pushes and raise no flags, and the Assistant leaves them alone: it doesn't look at them,
-answer them or count them under "need you".
+Tagged sessions send no phone pushes and raise no flags.
 
 The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
 tag of a session no machine has listed for 90 days is forgotten.
@@ -6089,7 +6235,7 @@ tag of a session no machine has listed for 90 days is forgotten.
 `fleet_answer { session, dialog, answers, skipped, from }` puts your answer into the question dialog that another
 session of the same profile has open, on any machine. It is for a session that shows you the questions of
 others: you pick there, and it passes on what you chose, in your words. The tool tells sessions never to answer
-from their own judgement; the server can't check that. It works whatever the Assistant's level is, and with the Assistant off.
+from their own judgement; the server can't check that.
 
 - `session`: its id, job id or exact name.
 - `dialog`: the `tool_use` id (`toolu_…`) of the `AskUserQuestion` call in that session's transcript. Refused when
@@ -6113,10 +6259,6 @@ message. The caller hears one of these:
 | nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or no hook waits. Where part of the question is hidden (`•••`) or no hook waits, open the session and answer there |
 | it was answered already | you or another view were first; this answer was not used |
 | not sure | nothing confirmed it: look at the session before sending it again |
-
-With the Assistant on, it counts as your answer from a view: the dialog's own item is closed as answered, with what you
-said, and the session's other questions stay listed. The activity says that it came through a session, and on which
-machine; such an answer never counts in [the figures](#figures-and-suggestions) that a raise of the level goes by.
 
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 
@@ -6438,7 +6580,7 @@ A shell is per machine, not per Claude Code profile. Every profile on a machine 
 same OS user, so a shell there can read any of them, as a terminal at that machine can; a rule
 per profile could not be enforced on a process running as that user. So there is no per-account
 rule. The work profile stays separate where pooltime keeps it separate: its own account (never
-the pool), config sync never carries it, and the assistant never reads it. pooltime moves no
+the pool), and config sync never carries it. pooltime moves no
 profile data over SSH. What SSH does add, a session in one profile reaching another profile's
 files on another machine, is covered by the classifier rules below; if a machine must not be
 reachable from the others at all, turn its shells off.
@@ -6606,12 +6748,12 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
   makes a machine local: a machine reporting the view's host name is still opened remotely, through
   the server when it reports `attach` and the server relays it, else over ssh.
   PR links open only when they are plain `http(s)://` URLs.
-- **Assistant text on the server.** With the assistant on (`[fleet.assistant] enabled`), the server
-  stores text derived from sessions at level `watch` and above: the question a session is stuck on,
+- **Assistant text on the server.** While the [removed Assistant](#assistant-fleetassistant) was on, the server
+  stored text derived from sessions at level `watch` and above: the question a session is stuck on,
   the replies it would send or sent, the assistant's reasons, two lines on where each project stands (from
   `shadow`), and the decision log
   (`fleet/assistant/decisions.md`). It lives in `fleet.db` (mode 0600) and is deleted after
-  `retention` once the assistant is turned off. Sessions at `off` store none, and neither does a
+  `retention`. Sessions at `off` stored none, and neither did a
   profile with `store_text = false`: its rows keep only ids, levels and outcomes, and its
   `decisions.md` lines hold no text.
 - **Port tunnels** reach only a machine's own loopback, on ports its sessions listen on unless the
@@ -6652,7 +6794,8 @@ An agent sends the server, and the server passes to every view:
   command line); its worktrees (path, branch, size, state) and what cleanup
   removed; the state of shared Claude files;
 - for each session: name, folder, project, state, the row summary and the question it asks, what it
-  [needs you for](#sessions-that-need-you-while-they-work), PR numbers, links and check status, colour, branch and times;
+  [needs you for](#sessions-that-need-you-while-they-work), the title and number of open questions of
+  its [board](#a-sessions-board) and that file's path, PR numbers, links and check status, colour, branch and times;
 - the message of a session's `PushNotification` call, for your phone.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names
   of the files left out of the pack (never their contents).
@@ -6734,8 +6877,9 @@ pooltime agent set --claude-config-dir /Users/me/.claude-fleet --ssh me@mini-1 \
 pooltime agent run
 ```
 
-A wrapper script works too. Name its folder with `--claude-config-dir` all the same, and have the script keep
-the folder it is given, or the Assistant can't run on this machine:
+A wrapper script works too. Name its folder with `--claude-config-dir` all the same. The script must keep a
+`CLAUDE_CONFIG_DIR` that is set, as this one does: with one that sets its own, the machine can't check whether a
+[waiting shell](#sessions-that-need-you-while-they-work) needs you.
 
 ```sh
 cat > ~/bin/claude-fleet <<'EOF'

@@ -1126,7 +1126,7 @@ fn rooted(rule: &str, config_dir: &Path) -> String {
 /// What a run in `cli`'s profile is given of its settings, or why no run can work there: settings
 /// that can't be used, or a command that picks a profile folder of its own.
 pub(super) async fn ready(cli: &ClaudeCli, work_dir: &Path) -> Result<RunSettings> {
-    std::fs::create_dir_all(work_dir).context("creating the assistant's work folder")?;
+    std::fs::create_dir_all(work_dir).context("creating the work folder of model runs")?;
     let settings = run_settings(&cli.resolved_config_dir())?;
     if super::profiles::may_pick_folder(&cli.argv) {
         keeps_folder(cli, work_dir).await?;

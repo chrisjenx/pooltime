@@ -21,6 +21,11 @@ const BUSY_RETRIES: u32 = 10;
 // While the session restarts (`ERESPAWNING`), which takes longer, a reply retries until its
 // deadline (`ClaudeCli::reply_session`'s, inside the server's wait for the answer).
 
+/// How the error of a reply ends that nobody knows the end of: a dialog or the background service
+/// may have it. Any other error means that nothing was delivered (but
+/// [`REPLY_QUEUED`](super::actions::REPLY_QUEUED)).
+pub const REPLY_UNSURE: &str = "the reply may or may not have arrived";
+
 /// The service requests a reply made: each one's answer code (`ok`, the service's code, or
 /// `unreachable` / `no-answer`) and how long it took. Never the text or the key.
 #[derive(Debug, Default)]
@@ -239,7 +244,48 @@ pub async fn present_at(sock: &Path, config_dir: &Path, job_id: &str) -> Option<
     }
 }
 
+/// How the background service takes a request that changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Service {
+    /// It answers, and runs since then (Unix ms).
+    Up(u64),
+    /// It takes the request and says nothing.
+    Stuck,
+    /// None is there.
+    Gone,
+}
+
+async fn state_at(sock: &Path, config_dir: &Path, job_id: &str) -> Service {
+    let body = json!({
+        "proto": PROTO, "op": "has", "short": job_id, "auth": control_key(config_dir)
+    });
+    match request(sock, &body, REQUEST_TIMEOUT).await {
+        Answer::NoAnswer {
+            connected: true, ..
+        } => Service::Stuck,
+        Answer::NoAnswer { .. } => Service::Gone,
+        // It makes its socket when it starts.
+        Answer::Value(_) => {
+            let made = std::fs::metadata(sock).and_then(|m| m.modified()).ok();
+            let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            Service::Up(made.map_or(0, |t| t.as_millis() as u64))
+        }
+    }
+}
+
 impl super::ClaudeCli {
+    /// [`state_at`] for this CLI's service, before a reply that it may have goes again.
+    pub(crate) async fn service_state(&self, session_id: &str) -> Service {
+        let dir = self.resolved_config_dir();
+        let Ok(sock) = self.service_socket(&dir) else {
+            return Service::Gone;
+        };
+        let (d, sid) = (dir.clone(), session_id.to_owned());
+        let job = tokio::task::spawn_blocking(move || super::peek::job_for_session(&d, &sid));
+        let job = job.await.ok().flatten().unwrap_or_default();
+        state_at(&sock, &dir, &job).await
+    }
+
     /// The service socket to talk to: Claude Code's own for the config dir (or a test's).
     fn service_socket(&self, config_dir: &Path) -> Result<PathBuf, String> {
         #[cfg(test)]
@@ -323,7 +369,7 @@ async fn send(
                 error,
             } => {
                 trace.push("no-answer", took);
-                return Delivery::Failed(format!("{error}; the reply may or may not have arrived"));
+                return Delivery::Failed(format!("{error}; {REPLY_UNSURE}"));
             }
         };
         if v.get("ok").and_then(Value::as_bool) == Some(true) {

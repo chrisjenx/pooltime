@@ -1,5 +1,5 @@
-//! `pooltime view` ended from outside while an answer of the owner's is still held: the terminal
-//! window closed, or a `SIGTERM`. The answer is sent before the view goes.
+//! `pooltime view` ended from outside while a flag the owner dismissed is still held: the terminal
+//! window closed, or a `SIGTERM`. The dismissal is sent before the view goes.
 
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -12,27 +12,23 @@ use axum::{Json, Router};
 use pooltime::fleet::attach::pty;
 use serde_json::{json, Value};
 
-type Answers = Arc<Mutex<Vec<(i64, String)>>>;
+/// Sessions whose flag was dismissed, and since when it was up.
+type Dismissed = Arc<Mutex<Vec<(String, Option<u64>)>>>;
 
-/// A fleet server with one decision waiting; what it was answered lands in the list.
-async fn fake_server() -> (String, Answers) {
-    let answers: Answers = Arc::default();
-    let item = json!({
-        "id": 1, "profile": "default", "text_stored": true, "session_id": "s-one",
-        "machine": "desk", "project": "acme/shop-app", "name": "one", "level": "shadow",
-        "care": "normal", "kind": "held", "stall": "question", "question": "Which region?",
-        "steps": [], "suggested_answers": [], "reply": null, "reason": "",
-        "created_at": 1, "fingerprint": "f1",
-    });
-    let overview = json!({
-        "enabled": true, "paused": false, "needs_you": [item], "to_check": [], "handled": [],
-        "judging": [], "budgets": [], "rules_paths": {},
-    });
+/// A fleet server with one session that has a flag up; what was dismissed lands in the list.
+async fn fake_server() -> (String, Dismissed) {
+    let dismissed: Dismissed = Arc::default();
+    // Whatever an older server's Assistant holds, a view shows none of it.
     let snapshot = json!({
-        "machines": [], "sessions": [], "server_capabilities": ["assistant"],
-        "assistant": {"version": 1, "needs_you": 1},
+        "machines": [],
+        "sessions": [{
+            "machine": "desk", "session_id": "s-one", "name": "one", "state": "working",
+            "needs_you": {"what": "Plug in your iPhone", "source": "agent", "since": 5},
+        }],
+        "server_capabilities": ["assistant"],
+        "assistant": {"version": 1, "needs_you": 3},
     });
-    let got = answers.clone();
+    let got = dismissed.clone();
     let events = move || async move {
         use futures_util::StreamExt;
         let first = format!("event: snapshot\ndata: {snapshot}\n\n");
@@ -40,28 +36,19 @@ async fn fake_server() -> (String, Answers) {
             .chain(futures_util::stream::pending());
         axum::body::Body::from_stream(stream)
     };
-    let app = Router::new()
-        .route("/fleet/v1/events", get(events))
-        .route(
-            "/fleet/v1/assistant",
-            get(move || async move { Json(overview) }),
-        )
-        .route(
-            "/fleet/v1/assistant/projects",
-            get(async || Json(json!([]))),
-        )
-        .route(
-            "/fleet/v1/assistant/items/{id}/answer",
-            post(async move |Path(id): Path<i64>, Json(body): Json<Value>| {
-                let text = body["text"].as_str().unwrap_or_default().to_owned();
-                got.lock().unwrap().push((id, text));
-                Json(json!({}))
-            }),
-        );
+    let app = Router::new().route("/fleet/v1/events", get(events)).route(
+        "/fleet/v1/sessions/{id}/needs-you",
+        post(
+            async move |Path(id): Path<String>, Json(body): Json<Value>| {
+                got.lock().unwrap().push((id, body["since"].as_u64()));
+                Json(json!({"machine": "desk", "result": {"ok": true}}))
+            },
+        ),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
-    (url, answers)
+    (url, dismissed)
 }
 
 /// The built `pooltime view` on a terminal of its own.
@@ -184,41 +171,52 @@ impl Drop for View {
     }
 }
 
-/// The view with `West` given to the decision, a moment into its hold.
+/// The view with the flag dismissed, a moment into its hold.
 async fn holding(server: &str) -> View {
     let mut v = View::start(server);
-    v.shows("1 needs you").await;
-    v.keys(b"\x0e");
-    v.shows("1 decision").await;
-    v.keys(b"\r");
-    v.shows("space write").await;
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    v.keys(b" West");
-    v.shows("You say    West").await;
-    v.keys(b"\r");
-    v.shows("sends in").await;
+    v.shows("Plug in your iPhone").await;
+    v.keys(b"\x1bd");
+    v.shows("dismissed").await;
     v
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_the_terminal_sends_what_is_held() {
-    let (server, answers) = fake_server().await;
+    let (server, dismissed) = fake_server().await;
     let mut v = holding(&server).await;
-    assert!(answers.lock().unwrap().is_empty(), "held");
+    assert!(dismissed.lock().unwrap().is_empty(), "held");
     drop(v.terminal.take());
     v.ends().await;
-    assert_eq!(*answers.lock().unwrap(), [(1, "West".to_owned())]);
+    assert_eq!(*dismissed.lock().unwrap(), [("s-one".to_owned(), Some(5))]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sigterm_sends_what_is_held() {
-    let (server, answers) = fake_server().await;
+    let (server, dismissed) = fake_server().await;
     let mut v = holding(&server).await;
-    assert!(answers.lock().unwrap().is_empty(), "held");
+    assert!(dismissed.lock().unwrap().is_empty(), "held");
     // SAFETY: plain kill of our own child.
     unsafe { libc::kill(v.child.id() as libc::pid_t, libc::SIGTERM) };
     assert!(v.ends().await);
-    assert_eq!(*answers.lock().unwrap(), [(1, "West".to_owned())]);
+    assert_eq!(*dismissed.lock().unwrap(), [("s-one".to_owned(), Some(5))]);
+}
+
+/// The Assistant was removed: with an older server that still runs it, `ctrl+n` leaves the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_n_does_nothing_with_a_server_that_runs_the_assistant() {
+    let (server, _) = fake_server().await;
+    let mut v = View::start(&server);
+    v.shows("Plug in your iPhone").await;
+    v.keys(b"\x0e");
+    // Typed after it, so on screen only once it was handled.
+    v.keys(b"next");
+    v.shows("next").await;
+    let text = v.screen.screen().contents();
+    assert!(text.contains("Plug in your iPhone"), "{text}");
+    assert!(
+        !text.contains("Assistant") && !text.contains("3 need you"),
+        "{text}"
+    );
 }
 
 /// While it starts, the view asks its terminal about its keyboard and waits for the reply, in a

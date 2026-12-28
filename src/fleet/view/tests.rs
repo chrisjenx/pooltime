@@ -1376,9 +1376,11 @@ mod assistant {
         }
     }
 
-    /// The fleet with the assistant on: a brief and the capability.
+    /// The fleet with the assistant on, as only these tests can have it: a brief and the
+    /// capability.
     fn on_app() -> App {
         let mut a = app();
+        a.old_assistant = true;
         let mut snap = a.snap.clone();
         snap.server_capabilities = vec!["assistant".into()];
         snap.assistant = Some(brief(1, 2));
@@ -1555,6 +1557,7 @@ mod assistant {
     #[test]
     fn assistant_mode_hidden_without_server_capability() {
         let mut a = app();
+        a.old_assistant = true;
         let mut seen = vec![a.mode];
         for _ in 0..3 {
             ctrl_s(&mut a);
@@ -1624,15 +1627,50 @@ mod assistant {
         assert_eq!(a.mode, ViewMode::Folder, "and esc");
     }
 
+    /// The Assistant was removed: whatever a server that still runs it says, the view asks it for
+    /// nothing, shows what it shows without it, and `ctrl+n` changes nothing.
     #[test]
-    fn ctrl_n_without_the_assistant_says_so() {
-        let mut a = App::new(None);
-        ctrl_n(&mut a);
-        assert_eq!(a.mode, ViewMode::State);
-        assert!(a
-            .status
-            .as_ref()
-            .is_some_and(|s| s.text.contains("assistant is off")));
+    fn an_older_servers_assistant_is_not_shown() {
+        for (w, h) in [(120, 30), (49, 30)] {
+            let (mut plain, mut a) = (app(), app());
+            let mut snap = a.snap.clone();
+            snap.server_capabilities = vec!["assistant".into(), "assistant_dialog".into()];
+            snap.assistant = Some(AssistantBrief {
+                levels: BTreeMap::from([("laptop-api refactor".to_owned(), Level::Autopilot)]),
+                judging: vec!["laptop-api refactor".into()],
+                paused: true,
+                ..brief(4, 5)
+            });
+            a.set_snapshot(snap);
+            assert!(a.assistant_wanted(Instant::now()).is_none());
+            assert_eq!(rendered(&a, w, h), rendered(&plain, w, h));
+            for _ in 0..3 {
+                ctrl_n(&mut a);
+                assert_ne!(a.mode, ViewMode::Assistant);
+                assert_eq!(a.mode, plain.mode);
+                assert!(a.status.is_none());
+                assert_eq!(rendered(&a, w, h), rendered(&plain, w, h));
+                ctrl_s(&mut a);
+                ctrl_s(&mut plain);
+            }
+            // The table of keys, and what is typed.
+            for a in [&mut a, &mut plain] {
+                ch(a, '?');
+                assert!(a.help);
+            }
+            let help = screen(&a, w, h);
+            assert_eq!(help, screen(&plain, w, h));
+            assert!(
+                !help.contains("ctrl+n") && !help.contains("Assistant"),
+                "{help}"
+            );
+            for a in [&mut a, &mut plain] {
+                press(a, KeyCode::Esc);
+                typed(a, "fix the build");
+            }
+            ctrl_n(&mut a);
+            assert_eq!(rendered(&a, w, h), rendered(&plain, w, h));
+        }
     }
 
     #[test]
@@ -1823,6 +1861,7 @@ mod assistant {
         let plain = rendered(&app(), 120, 30);
         // The existing list render, cell for cell, whatever the assistant data says.
         let mut a = app();
+        a.old_assistant = true;
         let mut snap = a.snap.clone();
         snap.assistant = Some(AssistantBrief {
             levels: BTreeMap::from([("laptop-api refactor".to_owned(), Level::Autopilot)]),
@@ -2717,6 +2756,7 @@ mod assistant {
     #[test]
     fn p_still_cycles_profile_and_filters_items() {
         let mut a = profiled_app(ProfileFilter::All);
+        a.old_assistant = true;
         let mut snap = a.snap.clone();
         snap.server_capabilities.push("assistant".into());
         snap.assistant = Some(brief(1, 2));
@@ -13007,6 +13047,7 @@ mod assistant_settings {
     /// The Assistant mode on the server's data under `filter`, the cursor on project `name`.
     async fn on_project(s: &Server, name: &str, filter: ProfileFilter) -> App {
         let mut app = App::new(Some("laptop".into()));
+        app.old_assistant = true;
         app.connected = true;
         app.profile = filter;
         refresh(&mut app, s).await;

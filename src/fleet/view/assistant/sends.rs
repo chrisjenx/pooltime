@@ -10,6 +10,7 @@ use super::{clock, item_label, AItem, App, Confirm, State, ViewMode, AGREE_AFTER
 use crate::fleet::proto::FleetSession;
 use crate::fleet::view::app::{referenced, Action};
 use crate::fleet::view::model::{move_under_way, needs_input, work_group, Group};
+use crate::fleet::view::newest::{Passed, Place};
 
 /// How long an answer given on a project's page waits before it goes: `u` takes it back. A flag
 /// that is dismissed waits as long.
@@ -136,17 +137,25 @@ impl Note {
         self.lost || !self.hidden
     }
 
-    /// What `s`, its session as it is now, says of it. Whether it went.
-    fn seen(&mut self, s: &FleetSession) -> bool {
-        let on = self.machine.get_or_insert_with(|| s.machine.clone());
-        self.lost |= s.machine != *on;
-        if self.lost || s.offline_since.is_some() {
+    /// What `p`, where its session is now, says of it. Whether it went.
+    fn seen(&mut self, p: &Place) -> bool {
+        let on = self.machine.get_or_insert_with(|| p.machine.clone());
+        self.lost |= p.machine != *on;
+        if self.lost || p.offline {
             return false;
         }
-        let runs = runs(s);
-        let went = self.idle && runs;
-        self.idle |= !runs;
+        let went = self.idle && p.runs;
+        self.idle |= !p.runs;
         went
+    }
+}
+
+/// Where `s` is, and whether it runs.
+pub(in crate::fleet::view) fn place(s: &FleetSession) -> Place {
+    Place {
+        machine: s.machine.clone(),
+        offline: s.offline_since.is_some(),
+        runs: runs(s),
     }
 }
 
@@ -713,10 +722,10 @@ impl App {
         // Where it is now: it may have moved meanwhile. If it seems to run, that is from before: a
         // start counts from here on. One that is not listed did not run, or it would not be queued.
         let mut note = note;
-        let s = (self.snap.sessions.iter()).find(|s| s.info.session_id == note.item.session_id);
-        if let Some(s) = s.filter(|s| s.offline_since.is_none()) {
-            note.idle = !runs(s);
-            note.seen(s);
+        let now_at = self.assistant.places.get(&note.item.session_id);
+        if let Some(p) = now_at.filter(|p| !p.offline) {
+            note.idle = !p.runs;
+            note.seen(p);
         }
         self.assistant.notes.push(note);
         if self.mode != ViewMode::Assistant || !self.assistant.writing() {
@@ -725,20 +734,59 @@ impl App {
         }
     }
 
-    /// What a new snapshot says of the notes: those whose session started since went.
+    /// What a new snapshot says of the notes: those whose session started since went. The snapshot
+    /// must be as the server sent it, without the changes the view shows ahead of the server.
     pub(in crate::fleet::view) fn notes_seen(&mut self) {
-        let sessions = &self.snap.sessions;
         let st = &mut self.assistant;
-        for s in sessions {
-            let on = st.last_on.entry(s.info.session_id.clone()).or_default();
-            on.clone_from(&s.machine);
+        // The first of two rows for one session counts, as in the rest of the view.
+        let rows = self.snap.sessions.iter().rev();
+        st.places = rows
+            .map(|s| (s.info.session_id.clone(), place(s)))
+            .collect();
+        for (id, p) in &st.places {
+            let on = st.last_on.entry(id.clone()).or_default();
+            on.clone_from(&p.machine);
         }
+        self.notes_placed();
+    }
+
+    /// The same of a list that the view may not get itself, as a newer one took its place: what it
+    /// said of the sessions that changed.
+    pub(in crate::fleet::view) fn sessions_passed(&mut self, passed: Vec<Passed>, now: Instant) {
+        let st = &mut self.assistant;
+        if let Some(links) = &self.links {
+            for m in &self.snap.machines {
+                links.left(&m.name, "", now);
+            }
+            for (id, _) in &passed {
+                if let Some(on) = st.last_on.get(id) {
+                    links.left(on, id, now);
+                }
+            }
+        }
+        for (id, place) in passed {
+            match place {
+                Some(p) => {
+                    let on = st.last_on.entry(id.clone()).or_default();
+                    on.clone_from(&p.machine);
+                    st.places.insert(id, p);
+                }
+                None => {
+                    st.places.remove(&id);
+                }
+            }
+        }
+        // A list that changed nothing tells a note something too: where its session is.
+        self.notes_placed();
+    }
+
+    fn notes_placed(&mut self) {
+        let st = &mut self.assistant;
+        let places = &st.places;
         let lost = |st: &State| st.notes.iter().filter(|n| n.lost).count();
         let before = lost(st);
-        st.notes.retain_mut(|n| {
-            let s = (sessions.iter()).find(|s| s.info.session_id == n.item.session_id);
-            !s.is_some_and(|s| n.seen(s))
-        });
+        st.notes
+            .retain_mut(|n| !places.get(&n.item.session_id).is_some_and(|p| n.seen(p)));
         if lost(st) > before {
             // One that was hidden needs its row.
             self.page_sync(Instant::now());

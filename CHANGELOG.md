@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.76.0](https://github.com/chrisjenx/pooltime/compare/v1.75.0...v1.76.0) (2026-12-28)
+
+
+### Features
+
+* **fleet:** a session can publish a board of questions ([#457](https://github.com/chrisjenx/pooltime/issues/457)) ([e5e7a1f](https://github.com/chrisjenx/pooltime/commit/e5e7a1f043ca53847c977cbaffd96dcfb2f5378e))
+* **fleet:** entering a worktree of the same project needs no yes (setting) ([#472](https://github.com/chrisjenx/pooltime/issues/472)) ([c020cb4](https://github.com/chrisjenx/pooltime/commit/c020cb46767322c87b714e71e8f4bbf49f5916b5))
+
+
+### Bug Fixes
+
+* **app:** a message stays until its session has it, and says why when it can't ([#458](https://github.com/chrisjenx/pooltime/issues/458)) ([9fc1633](https://github.com/chrisjenx/pooltime/commit/9fc16335f05d2e489c1b28052b55657814aa78c6))
+* **fleet:** a reply reaches the session's open question, and is never delivered twice ([#459](https://github.com/chrisjenx/pooltime/issues/459)) ([360643e](https://github.com/chrisjenx/pooltime/commit/360643ecf60be12702e5888c1986ed3c448028f5))
+* **view:** only the newest fleet list is kept while a session is open ([#479](https://github.com/chrisjenx/pooltime/issues/479)) ([e0749d9](https://github.com/chrisjenx/pooltime/commit/e0749d945b76d0bd45dafb4e5820a11b06102288))
+
 ## [1.75.0](https://github.com/chrisjenx/pooltime/compare/v1.74.0...v1.75.0) (2026-12-28)
 
 

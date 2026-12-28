@@ -1004,9 +1004,9 @@ fn asset_within(p: &Path, folder: &Path, scope: &Path) -> bool {
 /// Which version of a file parsed references belong to: (dev, inode, mtime s, mtime ns, ctime s,
 /// ctime ns, length). The change time is set by the kernel, so a rewrite of the same size whose
 /// modification time was set back (`touch -r`) is still a new version.
-type Version = (u64, u64, i64, i64, i64, i64, u64);
+pub(crate) type Version = (u64, u64, i64, i64, i64, i64, u64);
 
-fn version(meta: &std::fs::Metadata) -> Version {
+pub(crate) fn version(meta: &std::fs::Metadata) -> Version {
     use std::os::unix::fs::MetadataExt;
     (
         meta.dev(),
@@ -2514,6 +2514,76 @@ mod tests {
         );
         // A folded escape is the file it lands on.
         assert!(t.read("mocks/proj-1/x/../unnamed.md").is_err());
+    }
+
+    #[test]
+    fn what_a_board_names_opens_as_what_the_transcript_names() {
+        let t = Session::new(&[], &["nothing"]);
+        let put = |rel: &str, text: &str| {
+            let p = t.home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        put("shop/page/index.html", r#"<img src="in-page.png">"#);
+        for f in ["1.png", "unnamed.png", "page/in-page.png", "page/other.png"] {
+            put(&format!("shop/{f}"), "x");
+        }
+        let hidden = "git/shop/.claude/worktrees/w/.scratch/show/1.png";
+        for f in [hidden, "shop/.env", ".config/app/1.png", "cfg/claude/1.png"] {
+            put(f, "x");
+        }
+        std::os::unix::fs::symlink(t.home.join(".config/app/1.png"), t.home.join("shop/l.png"))
+            .unwrap();
+        let board = [
+            "~/shop/1.png",
+            "~/shop/page/index.html",
+            "~/shop/.env",
+            "~/shop/l.png",
+            "~/.config/app/1.png",
+            "~/cfg/claude/1.png",
+            &format!("~/{hidden}"),
+        ]
+        .map(str::to_owned);
+        let read = |rel: &str, roots: &[PathBuf], board: &[String]| {
+            let home = Some(t.home.as_path());
+            let refs = crate::fleet::claude::refs::SessionRefs::of(&t.transcript, &[], home)
+                .naming(board, home);
+            let session = SessionFiles {
+                refs: &refs,
+                protected: &[t.home.join("cfg/claude")],
+                shared: &[],
+                machine: "mach-a",
+            };
+            read_with(roots, &s(&t.home.join(rel)), home, Some(&session))
+        };
+        for f in [
+            "shop/1.png",
+            "shop/page/index.html",
+            "shop/page/in-page.png",
+        ] {
+            assert!(read(f, &[], &board).is_ok(), "{f}");
+            assert!(read(f, &[], &[]).is_err(), "{f} without the board");
+        }
+        for (f, why) in [
+            ("shop/unnamed.png", "is not referenced by this session"),
+            ("shop/page/other.png", "is not referenced by this session"),
+            ("shop/.env", "refused: sensitive file"),
+            ("shop/l.png", "is referenced by this session but"),
+            (".config/app/1.png", "is referenced by this session but"),
+            ("cfg/claude/1.png", "is referenced by this session but"),
+            // A name alone opens no hidden folder; the work tree of a running session does.
+            (hidden, "is referenced by this session but"),
+        ] {
+            let err = read(f, &[], &board).unwrap_err();
+            assert!(err.contains(why), "{f}: {err}");
+        }
+        let tree = t.home.join("git/shop/.claude/worktrees/w");
+        let folder = s(&tree);
+        let roots = session_roots([folder.as_str()], Some(&t.home), &[], &[], &[], |_| {
+            Some(tree.clone())
+        });
+        assert_eq!(read(hidden, &roots, &board).unwrap(), b"x");
     }
 
     #[test]

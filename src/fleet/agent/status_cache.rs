@@ -6,7 +6,8 @@
 //! holds counts, `paused`, session ids, levels and care only (never text), and is
 //! `{written_at, needs_you: {profile: n}, paused, sessions: {session_id: {level, care}}}`, mode
 //! 0600. No file means the assistant is off (or the server is older), and the status line says
-//! nothing.
+//! nothing. The Assistant was removed, and `pooltime statusline` no longer reads the file: a server
+//! that has it no more lets each agent remove it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

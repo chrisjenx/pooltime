@@ -489,7 +489,8 @@ pub struct FleetCfg {
     /// `[fleet.push]`: remote push notifications to the phone app (`docs/fleet.md`).
     #[serde(skip_serializing_if = "PushCfg::is_default")]
     pub push: PushCfg,
-    /// `[fleet.assistant]`: the supervising assistant (`docs/fleet.md`). Off by default.
+    /// `[fleet.assistant]`: the old Assistant, which was removed. Read and written back, but of
+    /// it only `retention` still counts, for what it stored.
     #[serde(skip_serializing_if = "AssistantCfg::is_default")]
     pub assistant: AssistantCfg,
     /// `[fleet.weights]`: what a session of each project costs a machine, by repo name or
@@ -826,8 +827,8 @@ pub enum PushEvent {
     NeedsInput,
     /// A working session ended done or failed.
     Finished,
-    /// The assistant holds an item for the owner (a session at `safe` or `autopilot`). Not in
-    /// the default list: with it off, a held item still pushes when `needs_input` is on.
+    /// The removed Assistant held an item for the owner. In a config's list it counts as
+    /// `needs_input` (`Push::from_cfg`).
     Held,
     /// A session still needs input some minutes after it first asked (sent only to devices whose
     /// notification settings ask for reminders; not an `events` entry: it follows `needs_input`).
@@ -1526,6 +1527,32 @@ mod tests {
         assert_eq!(p.model_for(Care::Strict), None);
         assert_eq!(p.model_for(Care::Normal), Some("sonnet"));
         assert_eq!(p.model_for(Care::Relaxed), Some("sonnet"));
+    }
+
+    /// The Assistant was removed: a config that had it on still loads, and keeps all of it.
+    #[test]
+    fn a_config_of_the_old_assistant_loads_and_is_saved_whole() {
+        let text = r#"
+            [fleet.push]
+            events = ["held"]
+            [fleet.assistant]
+            enabled = true
+            default_level = "safe"
+            retention = "7d"
+            [fleet.assistant.profiles.claude-work]
+            max_level = "shadow"
+            store_text = false
+        "#;
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert_eq!(cfg.fleet.push.events, [PushEvent::Held]);
+        assert!(cfg.fleet.assistant.enabled);
+        let saved = toml::to_string(&cfg).unwrap();
+        let again: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(again.fleet.assistant, cfg.fleet.assistant);
+        assert_eq!(again.fleet.push, cfg.fleet.push);
+        for kept in ["enabled = true", "safe", "7d", "claude-work", "shadow"] {
+            assert!(saved.contains(kept), "{kept}: {saved}");
+        }
     }
 
     #[test]
