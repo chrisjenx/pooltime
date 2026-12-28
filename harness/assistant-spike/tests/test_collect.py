@@ -232,6 +232,24 @@ class Collect(unittest.TestCase):
         self.assertIn("Q1 Merge it? → Yes", self.events()[-1])
         self.assertIn("asks pick Q2 N", self.events()[-1])
 
+    def test_a_session_that_strays_is_seen(self):
+        rid = self.s.change("added", lambda d: self.s.new(d, {"title": "Bigger buttons", "words": "x", "own": True}))["id"]
+        self.s.change("set", lambda d: self.s.find(d, rid).update(who=["cart"], links=["https://g/pull/1"]) or self.s.find(d, rid))
+        self.took(session())
+        self.took(session(prs=["https://g/pull/1"]))
+        self.assertFalse([e for e in self.events() if "opened" in e])
+        self.took(session(prs=["https://g/pull/1", "https://g/pull/2"]))
+        self.assertEqual([e for e in self.events() if "opened" in e and "pull/2" in e and "Bigger buttons" in e], [self.events()[-1]])
+        self.took(session(prs=["https://g/pull/1", "https://g/pull/2"], look={"offset": 20, "mark": "m", "compacted": 1}))
+        self.assertIn("cut down (1 times", self.events()[-1])
+        many = len(self.events())
+        self.took(session(prs=["https://g/pull/1", "https://g/pull/2"], look={"offset": 30, "mark": "m", "compacted": 1}))
+        self.assertEqual(len(self.events()), many)  # each said once
+        state = self.s.read("collect.json", {})
+        self.s.write("collect.json", {**state, "jobs_at": state["jobs_at"] - 4 * 3600})
+        self.took(session(detail="Repainting the search", look={"offset": 30, "mark": "m", "compacted": 1}))
+        self.assertIn('cart: "Bigger buttons" / now: Repainting the search', self.events()[-1])
+
     def test_still(self):
         old = int(time.time()) - 5 * 3600
         self.took(session(tempo="idle", written=old))

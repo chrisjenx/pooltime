@@ -79,6 +79,40 @@ class Asks(unittest.TestCase):
         for fine in ("Should the train line be blue?", "Merge the running total?", "Which command centre?"):
             self.assertEqual(ask(fine)[0], 0, fine)
 
+    def test_a_session_gets_one_job(self):
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        put = lambda *x: subprocess.run([ASKS, "set", *x], env=env, capture_output=True, text=True)  # noqa: E731
+        self.s.write("settings.json", {"maker": "tools"})
+        own = lambda title: self.s.change("added", lambda d: self.s.new(d, {"title": title, "words": title, "own": True}))["id"]  # noqa: E731
+        a, b, c = own("Cards"), own("Search"), own("Card colours")
+        self.assertEqual(put(a, "who=cards").returncode, 0)
+        no = put(b, "who=cards")
+        self.assertTrue(no.returncode)
+        self.assertIn("start a new session", no.stdout + no.stderr)
+        self.assertEqual(self.s.find(self.s.list(), b)["who"], [])
+        self.assertEqual(put(c, "who=cards", f"parent={a}").returncode, 0)  # a part of its job
+        self.assertEqual(put(a, "who=cards", "state=half").returncode, 0)
+        self.assertEqual(put(b, "who=search").returncode, 0)
+        for name in ("tools", "Scheduled: looks"):
+            self.assertEqual([put(r, f"who={name}").returncode for r in (a, b)], [0, 0], name)
+        mid, _ = self.s.hear("also make the search faster please, it is slow", source="worker cards")
+        d = self.s.sort(mid, {"requests": [{"title": "Faster search", "words": "make the search faster"}], "left_out": [{"quote": "it is slow", "why": "why"}]})[0]["id"]
+        self.assertEqual(put(d, "who=cards").returncode, 0)  # the owner asked for it there
+
+    def test_an_answer_under_a_question_passes_a_stage(self):
+        rid = self.one()
+        qid, _ = self.s.ask("Which icon?", ["A, pickup", "B"], about=rid)
+        with self.assertRaises(Refused):
+            self.s.owner_answered(rid, "main", qid)  # no answer yet
+        self.s.answered(qid, "A, pickup")
+        other = self.s.change("added", lambda d: self.s.new(d, {"title": "Other", "words": "other", "own": True}))["id"]
+        with self.assertRaises(Refused):
+            self.s.owner_answered(other, "main", qid)  # asked about something else
+        self.s.owner_answered(rid, "main", qid)
+        passed = self.s.find(self.s.list(), rid)["passed"]["main"]
+        self.assertEqual(passed["by"], "owner")
+        self.assertIn("A, pickup", passed["proof"])
+
     def test_sort_refuses_words_not_in_message(self):
         mid, _ = self.s.hear("make it blue")
         with self.assertRaises(Refused):

@@ -6,6 +6,7 @@ import board  # noqa: E402
 from store import GONE, LONG, Store, now  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
+STRAYS = 3 * 3600  # how often it is shown what each session is for beside what it does
 HERE = os.path.dirname(os.path.realpath(__file__))
 
 
@@ -89,8 +90,9 @@ class Collector:
                 if s["name"] not in alone:  # what the owner types there is still listed
                     open_keys |= self.asks(state, s)
                     self.moved(state, s, before, active, last, first)
+                    self.on_its_job(state, s, before, active, first)
             state["seen"][sid] = {"look": s["look"] or (before or {}).get("look"), "machine": s["machine"], "name": s["name"], "state": s["state"], "active": active,
-                                  "last": last, "gone": False, "missing": 0, "mine": mine, "still": (before or {}).get("still")}
+                                  "last": last, "prs": s["prs"] or [], "gone": False, "missing": 0, "mine": mine, "still": (before or {}).get("still")}
         for sid, seen in state["seen"].items():
             if sid in latest or seen["gone"]:
                 continue
@@ -113,6 +115,7 @@ class Collector:
             if row >= 3 and kind not in ruled:
                 self.event(state, f"your pick was the owner's answer {row} times in a row for {kind!r}. If one sentence says what they always choose, `asks rule` it; "
                                   "not for merges to a product, releases, money or what can't be undone, unless they brought it up.", key=f"rule:{kind}")
+        self.jobs(state, shown)
         state["looks"] += 1
         store.write("sessions.json", {"at": now(), "sessions": sorted(shown, key=lambda s: s["name"])})
         store.write("collect.json", state)
@@ -232,6 +235,34 @@ class Collector:
         if s["state"] == "working" and not active and now() - last > STILL and before.get("still") != last:
             self.event(state, f"still for {(now() - last) // 3600}h though it says it works: {name}: {one_line(s['detail'])}", key=f"still:{sid}:{last}")
             before["still"] = last
+
+    def on_its_job(self, state, s, before, active, first):
+        """Signs that a session has left the one job it was started for."""
+        name, sid = s["name"], s["id"]
+        its = [r for r in self.store.list()["requests"] if name in r["who"]]
+        if first or not before or name == self.s.get("maker") or not its:
+            return
+        job, linked = its[0]["title"], {u for r in its for u in r["links"]}
+        for url in [u for u in s["prs"] or [] if "prs" in before and u not in before["prs"] and u not in linked]:
+            self.event(state, f"{name} opened {url}. Its job is \"{job}\". Part of that: link it (`asks set {its[0]['id']} links=…`). If not, it is off its job: it finishes or hands over that "
+                              "branch, the rest goes into an issue, and it goes back or is done.", key=f"pr:{sid}:{url}")
+        times, had = ((x or {}).get("compacted") or 0 for x in (s["look"], before.get("look")))
+        if times > had:
+            self.event(state, f"{name}'s conversation got too long and was cut down ({times} times now). Its job is \"{job}\". Close to its end: let it finish. If not: have it push, write what "
+                              "is left into the issue, and stop; a new session takes that up.", key=f"long:{sid}:{times}")
+        if active and "scheduled" not in name.lower() and self.at_work_for_us(s) and not self.store.holding(name) and now() - max(r["done_at"] or r["last_sign"] for r in its) > 900:
+            self.event(state, f"{name} works on though its job is over (\"{job}\"): {one_line(s['detail'])}. Only what that job broke is still its own; else have it push, note the rest in an issue "
+                              "and stop, then clean it up.", key=f"beyond:{sid}:{','.join(r['id'] for r in its)}")
+
+    def jobs(self, state, shown):
+        """Every few hours of work: what each session is for beside what it does, so that one that strays is seen."""
+        if now() - state.setdefault("jobs_at", now()) < STRAYS:
+            return
+        its = {n: r["title"] for r in reversed(self.store.list()["requests"]) for n in r["who"] if not r["done_at"]}
+        rows = [f"{s['name']}: \"{its[s['name']]}\" / now: {one_line(s['detail'], 100)}" for s in shown if s["active"] and s["name"] in its and s["name"] != self.s.get("maker")]
+        state["jobs_at"] = now()
+        if rows:
+            self.event(state, "still on their jobs? Peek only at those where the two don't fit, and bring those back. " + " · ".join(rows), key=f"jobs:{now()}")
 
     def at_work_for_us(self, s):
         return s["id"] in self.store.read("started.json", []) or any(s["name"] in r["who"] and not r["done_at"] for r in self.store.list()["requests"])

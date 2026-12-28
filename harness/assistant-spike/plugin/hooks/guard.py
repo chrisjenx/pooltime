@@ -2,7 +2,7 @@
 import calendar, glob, json, os, re, shlex, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
-from store import settled_here, squash  # noqa: E402
+from store import ONE_JOB, settled_here, squash  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
@@ -191,7 +191,10 @@ def starting(given, store):
     if wanted not in (project, project.split("/")[-1]):
         return f"Only in this project: {project}."
     if any(s["name"] == given.get("name") for s in known(store)):
-        return "A session has that name already. Give it work, or take another name."
+        return "A session has that name already. Take another name: one session, one job."
+    prompt = squash(str(given.get("prompt", "")))
+    if "done when:" not in prompt or squash(ONE_JOB) not in prompt:
+        return f"One session, one job. End its prompt with a line `Done when: …` that can be checked, and with exactly this: {ONE_JOB}"
     if str(given.get("model", "")).lower() not in ("haiku", "sonnet", "opus"):
         return ("Choose the `model` for this job. sonnet: the usual for watching CI, merges and deploys, scheduled looks, clean-ups, docs and small clear fixes. "
                 "opus: features, bugs whose cause isn't known, looks, anything with judgement in it. haiku: only copying and counting.")

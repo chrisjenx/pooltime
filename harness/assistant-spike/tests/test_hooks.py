@@ -4,7 +4,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HOOKS = os.path.join(HERE, "..", "plugin", "hooks")
 sys.path[:0] = [HOOKS, os.path.join(HERE, "..", "plugin", "lib")]
 import guard, hear, stop  # noqa: E402
-from store import Store, same_answer  # noqa: E402
+from store import ONE_JOB, Store, same_answer  # noqa: E402
 
 ALLOWED = """asks show
 asks note R1 'costs $(5) `x`'
@@ -198,7 +198,7 @@ class Hooks(unittest.TestCase):
 
     def test_only_this_project(self):
         self.s.write("sessions.json", {"sessions": [{"name": "a", "id": "1", "job": "j", "machine": "m2"}]})
-        send, begin = (lambda to: self.guard("SendMessage", to=to)), (lambda **g: self.guard("mcp__f__fleet_start", **g))
+        send, begin = (lambda to: self.guard("SendMessage", to=to)), (lambda **g: self.guard("mcp__f__fleet_start", **{"prompt": f"Fix it.\nDone when: it is on main.\n{ONE_JOB}", **g}))
         for to in ("a", "a (m2)"):
             self.assertIsNone(send(to), to)
         self.s.write("settings.json", {"project": "o/shop", "maker": "tools"})
@@ -207,6 +207,8 @@ class Hooks(unittest.TestCase):
             self.assertTrue(send(to), to)
         self.assertIsNone(begin(project="O/Shop", name="new", automated=True, model="sonnet"))
         self.assertIsNone(begin(project="shop", name="new", automated=False, model="opus"))
+        for prompt in ("Fix it.", f"Fix it. {ONE_JOB}", "Done when: it works. Then look for more."):
+            self.assertIn("one job", begin(project="shop", name="new", automated=True, model="sonnet", prompt=prompt))
         self.assertIn("automated", begin(project="shop", name="new", model="opus"))  # it has to decide each time
         self.assertIn("`model`", begin(project="shop", name="new", automated=True))
         self.assertIn("`model`", begin(project="shop", name="new", automated=True, model="fable"))

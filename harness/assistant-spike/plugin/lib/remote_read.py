@@ -249,15 +249,16 @@ def new_from_owner(path, before, since):
     """What the owner typed after `since` and past the last look, whole. Lines that can't be theirs aren't parsed."""
     out, begun = [], False
     with open(path, "rb") as f:
-        offset = (before or {}).get("offset") or 0
+        offset, compacted = (before or {}).get("offset") or 0, (before or {}).get("compacted") or 0
         if offset > os.path.getsize(path) or offset and mark_at(f, offset) != before.get("mark"):
-            offset = 0
+            offset = compacted = 0
         begun = offset > 0
         f.seek(offset)
         for line in f:
             if not line.endswith(b"\n"):
                 break
             offset += len(line)
+            compacted += b'"isCompactSummary":true' in line
             if b'"human"' not in line and (begun or b'"user"' not in line):
                 continue
             try:
@@ -268,7 +269,7 @@ def new_from_owner(path, before, since):
             first, begun = not begun, begun or row.get("type") == "user"
             if said and said[1].strip() and not said[1].startswith("[Request interrupted") and (row.get("timestamp") or "9") > since:
                 out.append({"key": said[0], "at": row.get("timestamp"), "text": said[1], "first": first})
-        return out, {"offset": offset, "mark": mark_at(f, offset)}
+        return out, {"offset": offset, "mark": mark_at(f, offset), **({"compacted": compacted} if compacted else {})}
 
 
 def processes():

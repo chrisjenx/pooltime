@@ -16,7 +16,7 @@ asks note R TEXT        a line in its history
 asks pass R STAGE --by session --proof TEXT
 asks check [R]          runs the approved checks
 asks try CHECK URL ..   runs a check before it is approved; changes nothing
-asks pass R STAGE --by owner --said WORDS     they said yes already: their exact words
+asks pass R STAGE --by owner --said WORDS     they said yes already: their exact words; pressed or typed under a question of yours: --answer Q22
 asks question TEXT --show FILE or --links URL,.. [--options "A|B|C"] [--pick 1] [--why TEXT] [--for R]
                         FILE: [{"session","path","caption","said"?}], from `sessions pictures NAME`: what they need to see to answer.
                         Nothing to see at all: --nothing-to-see WHY. A session only wants to know: --from NAME; needs it their own yes, it asks itself
@@ -154,6 +154,7 @@ def main():
     elif command == "set":
         def apply(data):
             r = store.find(data, plain[0])
+            before = list(r["who"])
             for pair in plain[1:]:
                 key, _, value = pair.partition("=")
                 if key in ("who", "links"):
@@ -170,6 +171,7 @@ def main():
                     raise Refused(f"{key} can't be set. A stage passes with `asks pass` or a check.")
             if not r["title"] or len(r["title"]) > 30:
                 raise Refused("A title has 1 to 30 characters.")
+            store.one_job(data, r, [name for name in r["who"] if name not in before])
             r["last_sign"] = now()
             store.move_on(data, r)
             return r
@@ -180,6 +182,8 @@ def main():
             r["last_sign"] = now()
             return r
         store.change("note", apply, text=" ".join(plain[1:]))
+    elif command == "pass" and named.get("by") == "owner" and named.get("answer"):
+        store.owner_answered(plain[0], plain[1], named["answer"])
     elif command == "pass" and named.get("by") == "owner":
         store.owner_said(plain[0], plain[1], named.get("said") or "")
     elif command == "pass":

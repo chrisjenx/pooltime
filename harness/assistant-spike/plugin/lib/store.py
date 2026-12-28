@@ -6,6 +6,8 @@ QUIET = 4 * 3600
 UNSORTED_AMBER = 600
 QUEUED = 900  # seconds an answer may wait in the busy assistant's queue before its question shows again
 GONE = "no longer asked there"
+ONE_JOB = ("This session has this one job. Fix what the job needs and what it breaks, nothing else: whatever else you find goes into an issue in a few lines, and you go on. "
+           "Take it to its end, clean up after yourself, say that it is done, and stop.")
 ON_ITS_WAY = 300  # seconds an answer may take to reach the session that asked
 LONG = 200  # characters from which words typed in another session have to be sorted
 TITLE = 30
@@ -288,6 +290,28 @@ class Store:
             raise Refused(f"The owner typed no such words: {words!r}. Quote them exactly, or ask.")
         place = "" if where["source"] == "owner" else f", in {where['source'].removeprefix('worker ')}"
         return self.passed(rid, stage, "owner", f'you: "{words[:90]}" ({time.strftime("%-d %b", time.localtime(where["at"]))}{place})')
+
+    def owner_answered(self, rid, stage, qid):
+        """A stage the owner passed by what they pressed or typed under a question about this request."""
+        q = next((q for q in self.read("questions.json", []) if q["id"] == qid.upper()), None)
+        if not q or not q.get("answer"):
+            raise Refused(f"{qid} has no answer of the owner's.")
+        request = self.find(self.list(), rid)
+        if request["id"] not in about(q) and q["who"] not in request["who"]:
+            raise Refused(f"{q['id']} was not asked about {request['id']}.")
+        return self.passed(rid, stage, "owner", f'you: "{q["answer"][:60]}" to "{q["text"][:50]}" ({time.strftime("%-d %b", time.localtime(q["answered_at"]))})')
+
+    def one_job(self, data, request, names):
+        """A session has one job from its start to its end: what isn't a part of it goes to a new one."""
+        top = request["parent"] or request["id"]
+        typed = next((m["source"] for m in self.messages() if m["id"] == request.get("from")), "")
+        for name in names:
+            if name == self.settings().get("maker") or "scheduled" in name.lower() or typed == f"worker {name}":
+                continue  # who mends these tools; what runs on a schedule; where the owner asked for it themselves
+            had = [r for r in data["requests"] if name in r["who"] and (r["parent"] or r["id"]) != top]
+            if had:
+                raise Refused(f"{name} has its job: {had[0]['id']} {had[0]['title']}. One session, one job: start a new session for this. "
+                              f"Only if this is needed for that job, or was broken by it: `asks set {request['id']} parent={had[0]['parent'] or had[0]['id']} who={name}`.")
 
     def undone(self, rid, stage, why):
         def apply(data):
