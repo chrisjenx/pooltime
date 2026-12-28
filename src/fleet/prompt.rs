@@ -841,7 +841,7 @@ mod tests {
             let f = &p.input[0];
             assert_eq!((f.odd.len(), f.odd_more), (listed, more), "{text:.40}");
         }
-        let v = serde_json::to_value(&shown(&bash("ls"), "p", 0).unwrap()).unwrap();
+        let v = serde_json::to_value(shown(&bash("ls"), "p", 0).unwrap()).unwrap();
         for k in ["odd_in", "hints", "asked_before"] {
             assert!(v.get(k).is_none(), "{k}");
         }
