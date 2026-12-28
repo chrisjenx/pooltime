@@ -571,6 +571,16 @@ pooltime view
 `pooltime view --json` prints the fleet snapshot (machines and sessions) as JSON and exits. It
 shows the same profile's sessions as the view would (below).
 
+A view follows the fleet over `GET /fleet/v1/events`: Server-Sent Events, each a `snapshot` with the
+whole list, sent on every change (at most every 250 ms). `?encoding=zstd` asks for the stream
+compressed (`Content-Encoding: zstd`): one zstd frame for the whole stream, flushed after each event,
+so a list costs little more than what changed since the one before (about 3 KB instead of 325 KB on
+a busy fleet). Without it, or with an encoding the server doesn't know, the stream is plain, as from
+an older server, so look at the answer's `Content-Encoding`. `Accept-Encoding` alone changes nothing:
+phones and proxies send it on their own. The phone app reads the plain stream. A view that can't read
+the compressed one, because a proxy changed it, asks for the plain one instead. A compressed stream
+takes about 8 MB of memory at each end.
+
 Scripts (smoke tests, an Ansible verify step) can drive sessions without the TUI, through the
 same fleet API:
 
