@@ -707,11 +707,6 @@ impl Shown {
             Category::System => Shown::Other,
         }
     }
-
-    /// Whether it goes when what it tells of ends.
-    fn is_wait(self) -> bool {
-        matches!(self, Shown::Waiting | Shown::Flag | Shown::Item)
-    }
 }
 
 impl Dispatcher {
