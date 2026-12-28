@@ -317,6 +317,15 @@ async fn a_stopped_session_only_gets_new_flags() {
     assert!(f.calls().is_empty(), "{:?}", f.calls());
 }
 
+#[test]
+fn claude_codes_default_written_out_is_no_flag() {
+    let of = |flags: &[&str]| model_flag(&flags.iter().map(|f| f.to_string()).collect::<Vec<_>>());
+    assert_eq!(of(&["--model", "opus"]).as_deref(), Some("opus"));
+    assert_eq!(of(&["--model", "default"]), None);
+    let written = ["--launch-model-request", "default", "--model", "claude-x"];
+    assert_eq!(of(&written), None);
+}
+
 #[tokio::test]
 async fn an_idle_running_session_is_stopped_patched_and_restarted() {
     let f = Fake::new(
@@ -330,9 +339,17 @@ async fn an_idle_running_session_is_stopped_patched_and_restarted() {
         .set_model(&f.sid, Some("default"), Some("max"))
         .await;
     assert_eq!(got.unwrap(), model_change::APPLIED);
+    // Named: without a `--model` it would start on the model of its last answer.
     assert_eq!(
         f.flags(),
-        ["--name=n", "--effort", "max", APPROVE_PROJECT_MCP]
+        [
+            "--name=n",
+            "--model",
+            "default",
+            "--effort",
+            "max",
+            APPROVE_PROJECT_MCP
+        ]
     );
     assert_eq!(
         f.calls_after(2).await,

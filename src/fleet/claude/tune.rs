@@ -236,10 +236,14 @@ fn was_hooked(config_dir: &Path, job: &str) -> bool {
 }
 
 /// The model job `job` runs on by itself, where something was set over it: its last answer may
-/// name another.
+/// name another. Without the hook's note, what this side saw when it was set.
 pub fn own_model(config_dir: &Path, job: &str) -> Option<String> {
     let said: Said = load(config_dir, job, HOOK_FILE);
-    said.own.and_then(|o| o.model).filter(|m| !m.is_empty())
+    let tune: Tune = load(config_dir, job, FILE);
+    said.own
+        .and_then(|o| o.model)
+        .or(tune.model.and(tune.from.model))
+        .filter(|m| !m.is_empty())
 }
 
 /// Set the model and/or effort of job `state` (`None` keeps); what came of earlier choices.
@@ -258,7 +262,10 @@ fn set(
             value: v.to_owned(),
             // Later than what it is to win over, also when the clock was set back.
             at: now_ms().max(picked.max(files.failed_at()) + 1),
-            own: flag_value(&files.flags, flag),
+            own: match flag {
+                "--model" => model::model_flag(&files.flags),
+                f => flag_value(&files.flags, f),
+            },
         })
     };
     let model_set = new(model, "--model", picked.model.max(app.model));
@@ -271,7 +278,7 @@ fn set(
         let last = state.transcript.as_deref().map(model::last_answer);
         let last = last.unwrap_or_default();
         ModelEffort {
-            model: flag_value(&files.flags, "--model").or(last.model),
+            model: model::model_flag(&files.flags).or(last.model),
             effort: flag_value(&files.flags, "--effort").or(last.effort),
         }
     });

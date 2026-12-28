@@ -79,6 +79,14 @@ pub fn flag_value(flags: &[String], flag: &str) -> Option<String> {
     found.filter(|v| !v.is_empty() && !v.starts_with('-'))
 }
 
+/// The model a session with `flags` was given: `None` also for Claude Code's default, which
+/// `claude respawn` writes out as `--launch-model-request default --model <id>`.
+pub fn model_flag(flags: &[String]) -> Option<String> {
+    let is_default = |f: &str| flag_value(flags, f).as_deref() == Some("default");
+    flag_value(flags, "--model")
+        .filter(|_| !is_default("--launch-model-request") && !is_default("--model"))
+}
+
 /// The model and effort of a transcript's last answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Answer {
@@ -209,7 +217,7 @@ pub fn info(
     ModelInfo {
         model: answer.model,
         effort: answer.effort,
-        model_flag: flag_value(flags, "--model"),
+        model_flag: model_flag(flags),
         effort_flag: flag_value(flags, "--effort"),
         effort_fixed_by: job
             .and_then(|j| j.effort_env.as_ref())

@@ -3438,6 +3438,14 @@ mod tests {
         s.cwd = "/Users/me/git/app".into();
         // It was cleared since it started: its $CLAUDE_CODE_SESSION_ID is another one.
         s.other_ids = vec!["s-now".into()];
+        // Tuned: mini-2's pooltime doesn't know that yet.
+        s.model_info = Some(ModelInfo {
+            tuned: Some(crate::fleet::proto::Tuned {
+                model: Some("sonnet".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
         m1.sessions = vec![s];
         m1.cc_version = Some(version.clone());
         let mut m2 = machine(&caps, true);
@@ -3489,7 +3497,9 @@ mod tests {
         m1.capabilities = all;
         m2.capabilities.retain(|c| c != capability::MOVE_RESUMED);
         state.registry().report("mini-1", m1, Instant::now());
-        state.registry().report("mini-2", m2, Instant::now());
+        state
+            .registry()
+            .report("mini-2", m2.clone(), Instant::now());
         // Both minis answer the survey and the check (nothing blocks), so the move starts.
         {
             use crate::fleet::proto::{Command, CommandResult, MoveSurvey};
@@ -3510,6 +3520,13 @@ mod tests {
                 ..Default::default()
             });
         }
+        let mut able = m2.clone();
+        able.capabilities.push(capability::TUNE.into());
+        state.registry().report("mini-2", able, Instant::now());
+        let dry = json!({"to": "mini-2", "session": "s-now", "check": true});
+        let r = move_call(&state, &laptop, dry).await;
+        assert!(!result_text(&r).contains("fleet_tune"), "{r}");
+        state.registry().report("mini-2", m2, Instant::now());
         let r = move_call(&state, &laptop, json!({"to": "mini-2", "session": "s-now"})).await;
         assert_eq!(r["isError"], false, "{r}");
         let moved: Vec<String> = state
@@ -3518,11 +3535,18 @@ mod tests {
             .iter()
             .map(|m| m.session_id.clone())
             .collect();
-        // (Its refused dry run above, and this one.)
-        assert_eq!(moved.len(), 2, "the move goes by the session's first id");
+        // (Its two dry runs above, and this one.)
+        assert_eq!(moved.len(), 3, "the move goes by the session's first id");
         let t = result_text(&r);
         assert!(
             t.starts_with("Moving \"watch slack\" from mini-1 to mini-2 (move m"),
+            "{t}"
+        );
+        assert!(
+            t.contains(
+                " The check noted: fleet_tune's choice for it (sonnet) ends with the move: \
+                 mini-2's pooltime is too old for it. "
+            ),
             "{t}"
         );
         // By its name it is the same session (here: already moving).

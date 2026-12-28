@@ -140,24 +140,36 @@ pub fn queue_prompt(config_dir: &Path, job_id: &str, text: &str) -> Result<()> {
 }
 
 /// Set the session's restart flags (`respawnFlags`) for `--model` and `--effort`: `Some(v)` puts
-/// `--flag v` in place of every form of the flag already there, `Some("default")` removes it (the
-/// profile's setting applies again), `None` leaves it. Every other flag is kept in order.
+/// `--flag v` in place of every form of the flag already there, `None` leaves it. `Some("default")`
+/// removes `--effort` (the profile's setting applies again), but writes the profile's model, or
+/// `default` for Claude Code's: a session without a `--model` starts on the model of its last
+/// answer. Every other flag is kept in order.
 pub fn set_flags(
     config_dir: &Path,
     job_id: &str,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<()> {
+    let settings = config_dir.join("settings.json");
+    let model = model.map(|m| match m {
+        "default" => crate::fleet::agent::profiles::default_model(&settings)
+            .filter(|m| super::actions::valid_model(m))
+            .unwrap_or_else(|| m.to_owned()),
+        m => m.to_owned(),
+    });
     patch_state(config_dir, job_id, |obj| {
         let mut flags: Vec<Value> = obj
             .get("respawnFlags")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for (flag, value) in [("--model", model), ("--effort", effort)] {
-            if let Some(v) = value {
-                flags = super::model::with_flag(flags, flag, (v != "default").then_some(v));
-            }
+        if let Some(m) = &model {
+            // What an earlier `default` was written out from: it would win.
+            flags = super::model::with_flag(flags, "--launch-model-request", None);
+            flags = super::model::with_flag(flags, "--model", Some(m));
+        }
+        if let Some(e) = effort {
+            flags = super::model::with_flag(flags, "--effort", (e != "default").then_some(e));
         }
         obj.insert("respawnFlags".into(), Value::Array(flags));
     })

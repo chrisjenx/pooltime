@@ -201,6 +201,52 @@ fn a_pick_in_a_view_takes_back_what_was_set() {
 }
 
 #[test]
+fn the_default_picked_in_a_view_names_the_model_to_restart_on() {
+    let flags = |settings: Option<&str>| {
+        let job = Job::new(json!([
+            "--launch-model-request",
+            "default",
+            "--model",
+            "claude-x"
+        ]));
+        if let Some(s) = settings {
+            std::fs::write(job.cfg().join("settings.json"), s).unwrap();
+        }
+        super::super::jobfiles::set_flags(job.cfg(), "abc", Some("default"), None).unwrap();
+        job.state().respawn_flags
+    };
+    // `claude respawn` writes out what it means.
+    assert_eq!(flags(None), ["--model", "default"]);
+    assert_eq!(flags(Some("{}")), ["--model", "default"]);
+    // The profile's own setting, which `default` would pass over.
+    let set = r#"{"model": "opus[1m]"}"#;
+    assert_eq!(flags(Some(set)), ["--model", "opus[1m]"]);
+}
+
+#[test]
+fn a_tune_over_the_default_outlives_the_model_it_is_written_out_as() {
+    let job = Job::new(json!(["--model", "default"]));
+    job.set(Some("sonnet"), None);
+    assert_eq!(job.tuned().unwrap().from.model, some("claude-opus-5-5"));
+    job.flags(json!([
+        "--launch-model-request",
+        "default",
+        "--model",
+        "claude-x"
+    ]));
+    assert_eq!(job.on().0, some("sonnet"));
+}
+
+#[test]
+fn a_move_knows_its_own_model_also_without_the_hooks_note() {
+    let job = Job::new(json!([]));
+    assert_eq!(own_model(job.cfg(), "abc"), None);
+    job.set(Some("sonnet"), None);
+    std::fs::write(job.cfg().join("jobs/abc").join(HOOK_FILE), "{\"own").unwrap();
+    assert_eq!(own_model(job.cfg(), "abc"), some("claude-opus-5-5"));
+}
+
+#[test]
 fn a_model_that_claude_code_adds_is_no_pick() {
     let job = Job::new(json!([]));
     job.set(Some("sonnet"), Some("low"));
@@ -304,7 +350,26 @@ async fn a_session_without_the_hook_is_refused() {
     job.runs(Some(8), 0);
     job.put(HOOK_FILE, json!({"pid": 7}));
     assert_eq!(refused().await, STARTING);
-    assert_eq!(current(job.cfg(), "abc", &[], Some(8)), None);
+}
+
+#[tokio::test]
+async fn what_was_set_shows_only_while_the_process_has_the_hook() {
+    let job = Job::new(json!([]));
+    job.set(Some("sonnet"), None);
+    let shown = || async {
+        let row = job.cli().list().await.unwrap().remove(0);
+        row.model_info.unwrap().tuned.and_then(|t| t.model)
+    };
+    // Running as 7: no word from a hook, or from an earlier process's.
+    assert_eq!(shown().await, None);
+    job.put(HOOK_FILE, json!({"pid": 6}));
+    assert_eq!(shown().await, None);
+    job.put(HOOK_FILE, json!({"pid": 7}));
+    assert_eq!(shown().await, some("sonnet"));
+    // Asleep: it holds again with the next start.
+    job.runs(None, 0);
+    job.put(HOOK_FILE, json!({"pid": 6}));
+    assert_eq!(shown().await, some("sonnet"));
 }
 
 #[tokio::test]

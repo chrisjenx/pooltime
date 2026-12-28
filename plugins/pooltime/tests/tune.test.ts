@@ -31,7 +31,6 @@ function session(on: any, tune: object | string | undefined, world: World = {}) 
   if (tune !== undefined) files[TUNE] = typeof tune === 'string' ? tune : JSON.stringify(tune)
   if (world.says) files[HOOK] = JSON.stringify(world.says)
   const sent: string[] = []
-  const written: string[] = []
   const ended: string[] = []
   mock.env(on, { CLAUDE_JOB_DIR: '/cfg/jobs/abc' })
   const clock = mock.clock(on, { now: 1000 })
@@ -46,7 +45,6 @@ function session(on: any, tune: object | string | undefined, world: World = {}) 
   })
   on('fs.write', (_: unknown, e: any) => {
     if (world.readonly) throw new Error('disk full')
-    written.push(e.path)
     files[e.path] = e.text
     return { value: undefined }
   })
@@ -70,14 +68,19 @@ function session(on: any, tune: object | string | undefined, world: World = {}) 
     const stopReason = isDead ? null : 'end_turn'
     return { turnId, index, answer: isDead ? '' : 'hi', toolUses: [], stopReason, usage }
   })
-  return { files, sent, clock, written, ended, says: () => JSON.parse(files[HOOK] ?? '{}') }
+  return { files, sent, clock, ended, says: () => JSON.parse(files[HOOK] ?? '{}') }
 }
 
 const set = (value: string, own: string | undefined, at = 900) => ({ value, at, own })
 const BOTH = { model: set('sonnet', 'opus'), effort: set('low', 'high') }
 
-// The text of a step's answer.
+const start = ($: any) => $.session.start({ cwd: '/r', surface: 'terminal', isInteractive: true })
+const started = new WeakSet()
+
+// The text of a step's answer; the first starts the session.
 async function step($: any, more = {}) {
+  if (!started.has($)) await start($)
+  started.add($)
   let text = ''
   for await (const chunk of $.turn.step({ ...STEP, ...more })) text += chunk.text ?? ''
   return text
@@ -88,8 +91,6 @@ async function prints($: any, text: string, type = 'user') {
   const row = { message: { type, role: 'user', content }, door: 'command' }
   await $.session.append({ ...row, origin: { kind: 'engine' }, uuid: 'u1' } as any)
 }
-
-const start = ($: any) => $.session.start({ cwd: '/r', surface: 'terminal', isInteractive: true })
 
 test('main runs on the tuned model and effort, a subagent on its own', async ($, on) => {
   const { sent } = session(on, BOTH)
@@ -105,7 +106,6 @@ for (const [what, process] of [
 ] as const) {
   test(`what a session starts from its Bash is not the session: ${what}`, async ($, on) => {
     const { files, sent } = session(on, BOTH, { process })
-    await start($)
     await step($)
     await prints($, 'Set model to `Opus`')
     expect(sent).toEqual(['opus-own high'])
@@ -114,10 +114,10 @@ for (const [what, process] of [
 }
 
 test('a session that was never tuned is left alone', async ($, on) => {
-  const { sent, written } = session(on, undefined)
+  const { sent, says } = session(on, undefined)
   await step($)
   expect(sent).toEqual(['opus-own high'])
-  expect(written).toEqual([])
+  expect(says()).toEqual({ pid: 4242 })
 })
 
 test('no file, or one that cannot be read, changes nothing', async ($, on) => {
@@ -197,6 +197,7 @@ test('an outage of both says nothing about the model', async ($, on) => {
 
 test('a request that is broken off ends beneath, and counts for nothing', async ($, on) => {
   const { sent, ended, says } = session(on, BOTH)
+  await start($)
   for await (const chunk of $.turn.step(STEP as any)) if (chunk.kind === 'text') break
   expect(sent).toEqual(['sonnet low'])
   expect(ended).toEqual(['sonnet'])
@@ -234,6 +235,9 @@ async function alone(
     sent.push(e.model)
     return answer(e.model, () => cut.abort())
   }
+  // Heard only where the session starts as a job of its own.
+  expect(hooks['turn.step']).toBeUndefined()
+  await hooks['session.start']($, {}, async () => ({}))
   const stream = hooks['turn.step']($, STEP, Object.assign(request, { signal: cut.signal }))
   const shown: unknown[] = []
   for (;;) {
@@ -290,13 +294,13 @@ test('a request that the user interrupts before an answer does not go out again'
 
 // A woken session may take the model of its last answer for its own.
 const NOFLAG = { model: set('sonnet', undefined) }
-const KEPT = { own: { model: OWN, effort: 'high', flag: null } }
+const KEPT = { own: { model: OWN, effort: 'high' }, ran: ['sonnet'] }
 
 test('the first tune keeps what the session had before', async ($, on) => {
   const { files, sent, says } = session(on, NOFLAG, { flags: [] })
   await step($)
   expect(sent).toEqual(['sonnet high'])
-  expect(says()).toEqual(KEPT)
+  expect(says()).toEqual({ pid: 4242, ...KEPT })
   // Written whole.
   expect(Object.keys(files).filter((f) => f.endsWith('.tmp'))).toEqual([])
 })
@@ -333,16 +337,120 @@ test('the tuned model that the owner picks as their own stays', async ($, on) =>
 
 test('a model that Claude Code itself switched to is the session\'s own from then', async ($, on) => {
   const says = { ...KEPT, failed: { at: 950 } }
-  const { sent } = session(on, NOFLAG, { flags: [], says, model: 'fallback' })
-  await ($ as any).classic.PostModelSwitch({ source: 'auto', from_model: OWN, to_model: 'fallback' })
-  await step($, { model: 'fallback' })
-  expect(sent).toEqual(['fallback high'])
+  const { sent } = session(on, NOFLAG, { flags: [], says, model: 'sonnet-1' })
+  await ($ as any).classic.PostModelSwitch({ source: 'auto', from_model: OWN, to_model: 'sonnet-1' })
+  await step($, { model: 'sonnet-1' })
+  expect(sent).toEqual(['sonnet-1 high'])
 })
 
 test('nothing goes out on a tune before what the session had is kept', async ($, on) => {
-  const { sent } = session(on, NOFLAG, { flags: [], readonly: true })
+  const world = { flags: [], readonly: true }
+  const { sent } = session(on, NOFLAG, world)
   await step($)
+  await step($)
+  const own = 'opus-own high'
+  expect(sent).toEqual([own, own])
+  world.readonly = false
+  await step($)
+  expect(sent).toEqual([own, own, 'sonnet high'])
+})
+
+test('a pick holds also when it cannot be written', async ($, on) => {
+  const world = { flags: [], readonly: false }
+  const { sent } = session(on, NOFLAG, world)
+  await step($)
+  world.readonly = true
+  await prints($, 'Set model to `Opus`')
+  await step($)
+  expect(sent).toEqual(['sonnet high', 'opus-own high'])
+})
+
+// The default, picked after a tune: the woken session takes the tuned model of its last answer.
+test('the default picked in a view: the model it restarts with is its own', async ($, on) => {
+  const says = { own: { model: 'fable-own', effort: 'high' }, ran: ['sonnet'] }
+  const flags = ['--launch-model-request', 'default', '--model', OWN]
+  const w = session(on, { picked: { model: 950 } }, { flags, says })
+  await step($)
+  expect(w.sent).toEqual(['opus-own high'])
+  expect(w.says().own.model).toBe(OWN)
+})
+
+test('the default picked in the session, asleep before an answer on it', async ($, on) => {
+  const tune = { model: set('sonnet', 'fable') }
+  const world = { flags: ['--model', 'fable'], model: 'fable-own' }
+  const w = session(on, tune, world)
+  await step($, { model: 'fable-own' })
+  // `/model default` takes the flag out.
+  world.flags = []
+  world.model = OWN
+  w.files['/cfg/jobs/abc/state.json'] = JSON.stringify({ respawnFlags: [] })
+  await prints($, 'Set model to `Opus`')
+  // Woken up.
+  world.model = 'sonnet-1'
+  await step($, { model: 'sonnet-1' })
+  await step($, { model: 'sonnet-1' })
+  expect(w.sent).toEqual(['sonnet high', 'opus-own high', 'opus-own high'])
+  expect(w.says().own.model).toBe(OWN)
+})
+
+test("a --model that the profile's settings add says nothing about a restored one", async ($, on) => {
+  const says = { ...KEPT, failed: { at: 950 } }
+  const world = { flags: ['--model', 'haiku'], says, model: 'sonnet-1' }
+  const { sent } = session(on, NOFLAG, world)
+  await step($, { model: 'sonnet-1' })
   expect(sent).toEqual(['opus-own high'])
+})
+
+for (const [what, tune] of [
+  ['picked over', { picked: { model: 950 } }],
+  ['failed', { model: set('sonnet', 'opus') }],
+] as const) {
+  test(`a tune that is over leaves the requests alone: ${what}`, async ($, on) => {
+    // `opus` means a newer model by now.
+    const says = { ...KEPT, failed: { at: 950 } }
+    const w = session(on, tune, { says, model: 'opus-newer' })
+    await step($, { model: 'opus-newer' })
+    await step($, { model: 'opus-newer', agentId: 'a1' })
+    expect(w.sent).toEqual(['opus-newer high', 'opus-newer high'])
+    expect(w.says().own.model).toBe('opus-newer')
+  })
+}
+
+test('a restored model that was set before the last one is not its own either', async ($, on) => {
+  const world = { flags: [], model: OWN }
+  const { files, sent } = session(on, NOFLAG, world)
+  await step($)
+  files[TUNE] = JSON.stringify({ model: set('haiku', undefined, 950) })
+  await step($)
+  // Woken up on the first, the second picked over in a view.
+  world.model = 'sonnet-1'
+  files[TUNE] = JSON.stringify({ picked: { model: 960 } })
+  await step($, { model: 'sonnet-1' })
+  expect(sent).toEqual(['sonnet high', 'haiku high', 'opus-own high'])
+})
+
+test('without a readable note of its own, what the agent saw counts', async ($, on) => {
+  const tune = { ...NOFLAG, from: { model: OWN } }
+  const w = session(on, tune, { flags: [], model: 'sonnet-1', dead: ['sonnet'] })
+  w.files[HOOK] = '{"own":{"mod'
+  await step($, { model: 'sonnet-1' })
+  expect(w.sent).toEqual(['sonnet high', 'opus-own high'])
+  expect(w.says().own.model).toBe(OWN)
+})
+
+test('the agent leaves out the context window that the session itself has', async ($, on) => {
+  const tune = { model: set('opus', undefined), from: { model: OWN } }
+  const w = session(on, tune, { flags: [], model: `${OWN}[1m]` })
+  await step($, { model: `${OWN}[1m]` })
+  expect(w.says().own.model).toBe(`${OWN}[1m]`)
+})
+
+test('nothing hears the answers of a process that is no job', async () => {
+  const hooks: Record<string, any> = {}
+  register(((name: string, a: any, b: any) => (hooks[name] = b ?? a)) as any)
+  const $ = { env: { get: async () => undefined } }
+  await hooks['session.start']($, {}, async () => ({}))
+  expect(hooks['turn.step']).toBeUndefined()
 })
 
 test('so does one picked while the hook was off', async ($, on) => {
@@ -417,6 +525,7 @@ test('a session says which process has the hook, and keeps what it said', async 
   const { sent, says } = session(on, BOTH, { says: { pid: 1, picked } })
   await start($)
   expect(says()).toEqual({ pid: 4242, picked })
+  started.add($)
   await step($)
   expect(sent).toEqual(['opus-own low'])
 })

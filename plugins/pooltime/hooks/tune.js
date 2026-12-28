@@ -2,8 +2,9 @@
 // for this session. Two files in the session's job folder, each written by one side only:
 // - pooltime-tune.json, by the machine's agent (src/fleet/claude/tune.rs): what was set, when, and
 //   which `--model` and `--effort` the session had then;
-// - pooltime-tune.hook.json, by this hook: its process, the model and effort the session had
-//   before, when the owner last picked one in the session, and when what was set went unanswered.
+// - pooltime-tune.hook.json, by this hook: its process, the model and effort the session has by
+//   itself (`own`), the models it ran on here (`ran`), when the owner last picked one in the
+//   session, and when what was set went unanswered.
 // Both sides take what was set only while nothing newer says otherwise. Without the first file, or
 // when anything here fails, a request goes out as Claude Code made it. The profile's settings and
 // the session's own flags are never touched.
@@ -40,20 +41,21 @@ async function ours($) {
   // Not to be read just now: asked again at the next event.
   if (!process.pid) return null;
   const own = process.jobId === dir.split("/").pop();
-  return (job = own ? { dir, pid, says: await json($, `${dir}/${HOOK}`) } : null);
+  return (job = own ? { dir, pid, says: await json($, `${dir}/${HOOK}`), isSaved: true } : null);
 }
 
-// Whether it is on the disk now; kept in memory either way.
-function say($, { dir, says }, more) {
-  Object.assign(says, more);
-  const text = JSON.stringify(says);
+// Whether it is on the disk now. Kept in memory either way: a pick holds also when it can't be
+// written.
+function say($, mine, more) {
+  Object.assign(mine.says, more);
+  const text = JSON.stringify(mine.says);
   writing = writing.then(async () => {
     try {
-      await $.fs.write(`${dir}/${HOOK}.tmp`, text);
-      await $.fs.rename(`${dir}/${HOOK}.tmp`, `${dir}/${HOOK}`);
-      return true;
+      await $.fs.write(`${mine.dir}/${HOOK}.tmp`, text);
+      await $.fs.rename(`${mine.dir}/${HOOK}.tmp`, `${mine.dir}/${HOOK}`);
+      return (mine.isSaved = true);
     } catch {
-      return false;
+      return (mine.isSaved = false);
     }
   });
   return writing;
@@ -101,73 +103,97 @@ function effective(tune, says, flags) {
   return set;
 }
 
-// Keep the model and effort the session had before; whether they are on the disk. Once known, the
-// model changes only with a pick, a switch by Claude Code or the `--model` flag: a session that
-// wakes up takes the model of its last answer for its own, which may be one that was set here.
-async function noteOwn($, mine, model, effort, flags) {
-  const was = mine.says.own;
-  const now = flags ? flag(flags, "--model") : (was?.flag ?? null);
-  const own = { model: was && was.flag === now ? was.model : model, effort, flag: now };
-  return JSON.stringify(own) === JSON.stringify(was) || (await say($, mine, { own }));
+// Whether `name`, an alias such as `sonnet` or a full id, means `model`.
+function means(name, model) {
+  const [n, m] = [name, model].map((x) => String(x ?? "").replace(/\[.*\]$/, "").replace(/-\d{8}$/, ""));
+  return n !== "" && (n === m || m.split("-").includes(n));
+}
+
+// The model the session has by itself, where Claude Code takes `model` for it. That is so unless
+// the session woke up on a model that was set here: one without a `--model` takes the model of its
+// last answer, whatever flag Claude Code then adds from the profile's settings.
+function ownModel({ own, ran = [] }, tune, model, flags) {
+  if (![...ran, tune.model?.value].some((name) => means(name, model))) return model;
+  if (flags && means(flag(flags, "--model"), model)) return model;
+  // Without this hook's own note (its file was damaged), what the agent saw.
+  const before = own?.model ?? tune.from?.model ?? model;
+  return means(before, model) ? model : before;
+}
+
+// Keep what the session has by itself, and that it runs on `set` now; whether it is on the disk.
+async function note($, mine, own, set) {
+  const { says } = mine;
+  const ran = [...new Set([...(says.ran ?? []), ...(set ? [set] : [])])];
+  const isSame = JSON.stringify([own, ran]) === JSON.stringify([says.own, says.ran ?? []]);
+  return (isSame && mine.isSaved) || (await say($, mine, { own, ran }));
+}
+
+// A step of a session in the fleet.
+async function* step($, e, next) {
+  const mine = await ours($);
+  const tune = mine ? await json($, `${mine.dir}/${TUNE}`) : {};
+  // Never set: nothing to do or to put right.
+  if (!tune.model && !tune.effort && !mine?.says.own) return yield* next(e);
+  const { says } = mine;
+  const model = await $.session.model();
+  const { respawnFlags } = await json($, `${mine.dir}/state.json`);
+  const flags = Array.isArray(respawnFlags) ? respawnFlags : null;
+  const before = ownModel(says, tune, model, flags);
+  let set = {};
+  let at;
+  if (e.agentId === undefined) {
+    ({ at, ...set } = effective(tune, says, flags));
+    if (!(await note($, mine, { model: before, effort: e.effort }, set.model))) set = {};
+  }
+  // Claude Code's own fallback, or the model a subagent was given: that stands.
+  if (e.model !== model) return yield* next(e);
+  const own = before === model ? e : { ...e, model: before };
+  if (!set.model && !set.effort) return yield* next(own);
+
+  // What comes before an answer is held back: without one, the request goes out again on the
+  // session's own choice.
+  const held = [];
+  const stream = next({ ...own, ...set });
+  let ended = false;
+  let begun = false;
+  try {
+    for (;;) {
+      const { done, value } = await stream.next();
+      ended = done;
+      if (done && !begun && value.stopReason === null && !next.signal.aborted) break;
+      if (done || value.kind !== "engine") {
+        begun = true;
+        yield* held.splice(0);
+      }
+      if (done) {
+        if (value.stopReason !== null && says.misses) await say($, mine, { misses: undefined });
+        return value;
+      }
+      if (begun) yield value;
+      else held.push(value);
+    }
+  } finally {
+    if (!ended) await stream.return?.();
+  }
+  const answer = yield* next(own);
+  if (answer.stopReason !== null) {
+    // Kept in the file: a session may be woken anew for each message.
+    const count = (says.misses?.of === at ? says.misses.count : 0) + 1;
+    const failed = { at: Math.max(await $.clock.now(), at) };
+    await say($, mine, count < MISSES ? { misses: { of: at, count } } : { misses: undefined, failed });
+  }
+  return answer;
 }
 
 export const register = (on) => {
+  job = undefined;
   on("session.start", async ($, e, next) => {
     const mine = await ours($);
     if (mine) await say($, mine, { pid: mine.pid });
+    // Claude Code hands every piece of an answer through a hook on this, at about 0.1 ms: only
+    // where the fleet can set something. `job` is null for sure in any other process.
+    if (job !== null) on("turn.step", step);
     return next(e);
-  });
-
-  on("turn.step", async function* ($, e, next) {
-    const mine = await ours($);
-    const tune = mine ? await json($, `${mine.dir}/${TUNE}`) : {};
-    // Never set: nothing to do or to put right.
-    if (!tune.model && !tune.effort && !mine?.says.own) return yield* next(e);
-    const { says } = mine;
-    const main = e.agentId === undefined;
-    const model = await $.session.model();
-    const { respawnFlags } = await json($, `${mine.dir}/state.json`);
-    const flags = Array.isArray(respawnFlags) ? respawnFlags : null;
-    const isKept = main && (await noteOwn($, mine, model, e.effort, flags));
-    // Claude Code's own fallback, or the model a subagent was given: that stands.
-    if (e.model !== model) return yield* next(e);
-    const own = { ...e, model: says.own?.model ?? model };
-    const { at, ...set } = isKept ? effective(tune, says, flags) : {};
-    if (!set.model && !set.effort) return yield* next(own);
-
-    // What comes before an answer is held back: without one, the request goes out again on the
-    // session's own choice.
-    const held = [];
-    const stream = next({ ...own, ...set });
-    let ended = false;
-    let begun = false;
-    try {
-      for (;;) {
-        const { done, value } = await stream.next();
-        ended = done;
-        if (done && !begun && value.stopReason === null && !next.signal.aborted) break;
-        if (done || value.kind !== "engine") {
-          begun = true;
-          yield* held.splice(0);
-        }
-        if (done) {
-          if (value.stopReason !== null && says.misses) await say($, mine, { misses: undefined });
-          return value;
-        }
-        if (begun) yield value;
-        else held.push(value);
-      }
-    } finally {
-      if (!ended) await stream.return?.();
-    }
-    const answer = yield* next(own);
-    if (answer.stopReason !== null) {
-      // Kept in the file: a session may be woken anew for each message.
-      const count = (says.misses?.of === at ? says.misses.count : 0) + 1;
-      const failed = { at: Math.max(await $.clock.now(), at) };
-      await say($, mine, count < MISSES ? { misses: { of: at, count } } : { misses: undefined, failed });
-    }
-    return answer;
   });
 
   // What /model, /effort and their pickers print once something was picked. Printed also when the
