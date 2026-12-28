@@ -21,18 +21,23 @@ fun takenOutcome(t: Taken, name: String, s: FleetSession?): Outcome = Outcome(
 fun outcomeOf(x: PromptItem, name: String, machine: String, s: FleetSession?): Outcome? {
     // Answers that may have arrived: this is said before anything of one that didn't.
     val before = x.unknown.sortedDescending().joinToString(" or ") { "your ${answer(it)}" }
-    val nobodyKnows = "Whether $before was used isn’t known."
+    val sent = x.unknown.sortedDescending().joinToString(" and ") { if (it) "an Allow" else "a Deny" }
     return when (x.step) {
         PromptStep.Sending -> Outcome("Sending…")
         PromptStep.Checking -> Outcome("No reply came. Looking what became of ${x.sent?.let { "your ${answer(it)}" } ?: "your answer"}…", "It isn’t sent again.")
         PromptStep.Over -> when {
             x.unsure -> Outcome(
                 when {
-                    x.note == PromptNote.AnsweredFirst -> "Another answer came first, maybe your own."
-                    x.note == PromptNote.MovedOn || moved(x, s) -> "It no longer waits there."
+                    x.note == PromptNote.AnsweredFirst -> "It was answered already, maybe by your first answer."
+                    x.note == PromptNote.MovedOn -> "It no longer waits there."
+                    x.note == null && moved(x, s) -> "It was answered already."
                     else -> OVER
                 },
-                "$nobodyKnows The session shows what it did.",
+                when (x.note) {
+                    null -> "It may have been your answer. You sent $sent."
+                    PromptNote.AnsweredFirst -> "You sent $sent before."
+                    else -> "Your first answer may have counted. You sent $sent before."
+                },
             )
             x.note == PromptNote.AnsweredFirst -> Outcome("It was answered already.", "Yours was not used.")
             x.note == PromptNote.MovedOn -> Outcome("It no longer waits there.", "Yours was not used.")
@@ -43,7 +48,7 @@ fun outcomeOf(x: PromptItem, name: String, machine: String, s: FleetSession?): O
         }
         PromptStep.Open -> when (x.note) {
             PromptNote.NoReply -> Outcome("No reply came, and it still waits there.", "Answer again if you want to: the first answer counts.")
-            PromptNote.Changed -> Outcome("It asks for something else now.", "Read it again." + if (x.unsure) " $nobodyKnows" else "")
+            PromptNote.Changed -> Outcome("It asks for something else now.", "Read it again." + if (x.unsure) " You sent $sent before, and it may have counted." else "")
             else -> {
                 val no = x.note?.let { refusal(it, machine, name) }
                 if (!x.unsure) no?.outcome

@@ -23,12 +23,14 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.up
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.board.BoardInfo
 import dev.pooltime.core.notify.AppForeground
+import dev.pooltime.core.prompt.Prompts
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.FleetSession
@@ -94,6 +96,9 @@ class PromptTest {
     private var caps = listOf("reply", Capability.PROMPT_ANSWERS)
     private var serverCaps = listOf(ServerCapability.PROMPT_ANSWERS)
     private var online = true
+
+    /** There is another session that `shop` looks after, and it stands still too. */
+    private var third = false
     private fun snapshot(): Snapshot {
         val shop = FleetSession(
             machine = "mini-2", sessionId = "shop", jobId = "shop", name = "Shop assistant", cwd = folder, projectDir = folder,
@@ -103,9 +108,10 @@ class PromptTest {
         val cards = shop.copy(sessionId = "cards", jobId = "cards", name = "Shop: cards", board = null, order = 5).let {
             if (hooks.isEmpty()) it else it.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = hooks)
         }
+        val stock = shop.copy(sessionId = "stock", jobId = "stock", name = "Shop: stock", board = null, order = 1, state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = listOf("p9"))
         return Snapshot(
             machines = listOf(MachineInfo(name = "mini-2", online = online, capabilities = caps)),
-            sessions = if (online) listOf(shop, cards) else emptyList(),
+            sessions = if (online) listOfNotNull(shop, cards, stock.takeIf { third }) else emptyList(),
             offlineSessions = if (online) emptyList() else listOf(shop, cards),
             serverCapabilities = serverCaps,
         )
@@ -117,7 +123,7 @@ class PromptTest {
     )
     private val server by lazy {
         FakeServer(snapshot(), mapOf("cards" to chat, "shop" to chat)).apply {
-            files["$folder/board.json"] = """{"v":1,"title":"shop","manages":["cards"],"questions":[{"id":"Q1","text":"Build the cart card?","options":[{"label":"Yes, build it","send":"Q1: 1","pick":true}]}]}""".encodeToByteArray()
+            files["$folder/board.json"] = """{"v":1,"title":"shop","manages":["cards","stock"],"questions":[{"id":"Q1","text":"Build the cart card?","options":[{"label":"Yes, build it","send":"Q1: 1","pick":true}]}]}""".encodeToByteArray()
             prompts["cards"] = standing
         }
     }
@@ -189,8 +195,8 @@ class PromptTest {
     @Test
     fun aHoldAllowsItOnceAndATapDoesNothing() {
         show()
-        shown("Claude Code asks")
-        rule.onNodeWithText(tests).assertIsDisplayed()
+        shown(tests)
+        rule.onNodeWithText("Claude Code asks", substring = true).assertIsDisplayed()
         rule.onNodeWithText("It says: Run the card tests").assertIsDisplayed()
         rule.onNodeWithText("3rd time in 10 min, the same as you allowed 4 min ago.").assertIsDisplayed()
         rule.onNodeWithText("Stands still 4m", substring = true).assertExists()
@@ -221,6 +227,7 @@ class PromptTest {
         hold()
         shown("Sending…")
         shot("sending")
+        until("sent") { answers.isNotEmpty() }
         assertEquals(listOf(allowed("p1")), answers)
         server.promptGate!!.complete(Unit)
         shown("Allowed once · taken.")
@@ -363,7 +370,8 @@ class PromptTest {
     fun aMarkThatMeltsIntoALetterIsSpelledOut() {
         standing = prompt("p1", "test a =\u0338 b", more = ""","hints":["odd_characters"]""", inCommand = ""","odd":[{"at":8,"char":"\u0338"}]""")
         show()
-        shown("test a =⟨U+0338⟩ b")
+        shown("test a =<U+0338> b")
+        rule.onNodeWithText("Spelled out: 1 character that would be drawn on another.").assertIsDisplayed()
         ready()
         shot("melting")
     }
@@ -375,6 +383,22 @@ class PromptTest {
         offers("Read to the end to allow")
         rule.onNodeWithText("There is more to read").assertIsDisplayed()
         repeat(12) { rule.onNodeWithTag(PROMPT_TEXT).performTouchInput { swipeUp() } }
+        ready()
+    }
+
+    @Test
+    fun theMiddleOfALongLineHasToBeSeenToo() {
+        standing = prompt("p1", "echo " + "a".repeat(6000))
+        show()
+        offers("Read to the end to allow")
+        // Straight to the folder under it, which is the end.
+        rule.onNodeWithTag(PROMPT_TEXT).performScrollToIndex(1)
+        shown("In ~/git/shop")
+        settle()
+        rule.waitForIdle()
+        offers("Read to the end to allow")
+        allowButton.assertIsNotEnabled()
+        repeat(14) { rule.onNodeWithTag(PROMPT_TEXT).performTouchInput { swipeDown() } }
         ready()
     }
 
@@ -480,7 +504,7 @@ class PromptTest {
         ready()
         shot("no-reply")
         stands()
-        shown("Whether your Allow was used isn’t known.")
+        shown("It may have been your answer. You sent an Allow.")
         shot("unknown")
         assertEquals(1, answers.size)
     }
@@ -550,6 +574,27 @@ class PromptTest {
         hold()
         until("sent") { answers.size == 1 }
         shown("Allowed once · taken.")
+    }
+
+    @Test
+    fun underAnotherScreenTheAssistantForgetsTheCalls() {
+        third = true
+        server.prompts["stock"] = prompt("p9", "ls stock", minutes = 1)
+        show("shop")
+        shown("3 for you")
+        ready()
+        val prompts = koin.koin.get<Prompts>()
+        fun known() = prompts.of("stock").value.items.size
+        assertEquals(1, known())
+        rule.onNodeWithText("Shop: cards").performClick()
+        tagged(PROMPT_PANEL)
+        rule.waitUntil("forgotten", 10_000) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
+            known() == 0
+        }
+        rule.onNodeWithContentDescription("Back").performClick()
+        until("read again") { known() == 1 }
+        ready()
     }
 
     @Test

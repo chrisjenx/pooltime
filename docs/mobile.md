@@ -448,7 +448,7 @@ place in the session, under "Stands still 12m":
   folder, and whether it asked the same lately ("3rd time in 10 min, the same as you allowed 4 min ago").
 - What is easily overlooked is marked: characters that may only look like others, long blanks and many empty
   lines (said in words, such as `⟨212 spaces⟩`), and characters that show as nothing or melt into the one
-  before them, such as `⟨U+0338⟩`. The server names the first 200 odd characters of a text; past that it says
+  before them, such as `<U+0338>`. The server names the first 200 odd characters of a text; past that it says
   "and more, not marked". Lines that seem to delete something are red and counted, with a way to the first
   one, and Allow names them. That is a help for the eye: a line that isn't red may delete too, and the app
   never calls a command safe.

@@ -58,21 +58,21 @@ class PromptTextTest {
 
     @Test
     fun aCharacterThatShowsAsNothingIsNamed() {
-        assertEquals("a⟨U+202E⟩b⟨U+200B⟩c⟨U+00A0⟩d⟨U+000D⟩", line("a\u202Eb\u200Bc\u00A0d\r").text)
-        assertEquals("x⟨U+E0041⟩y⟨U+3164⟩", line("x\uDB40\uDC41y\u3164").text)
-        assertEquals("⟨U+D83D⟩x", line("\uD83Dx").text, "half of a pair")
+        assertEquals("a<U+202E>b<U+200B>c<U+00A0>d<U+000D>", line("a\u202Eb\u200Bc\u00A0d\r").text)
+        assertEquals("x<U+E0041>y<U+3164>", line("x\uDB40\uDC41y\u3164").text)
+        assertEquals("<U+D83D>x", line("\uD83Dx").text, "half of a pair")
         assertEquals("ok 😀 für", line("ok 😀 für").text)
     }
 
     @Test
     fun whatMeltsIntoTheOneBeforeItIsNamed() {
-        assertEquals("a =⟨U+0338⟩ b", line("a =\u0338 b").text)
-        assertEquals("e⟨U+0301⟩x⟨U+0336⟩-⟨U+20DD⟩", line("e\u0301x\u0336-\u20DD").text)
+        assertEquals("a =<U+0338> b", line("a =\u0338 b").text)
+        assertEquals("e<U+0301>x<U+0336>-<U+20DD>", line("e\u0301x\u0336-\u20DD").text)
         // Beyond the first 65536, a skin tone, a flag, and a part of a syllable.
-        assertEquals("a⟨U+1E8D0⟩ 👍⟨U+1F3FD⟩ ⟨U+1F1E9⟩⟨U+1F1EA⟩ 가⟨U+11A8⟩", line("a\uD83A\uDCD0 👍🏽 🇩🇪 가\u11A8").text)
+        assertEquals("a<U+1E8D0> 👍<U+1F3FD> <U+1F1E9><U+1F1EA> 가<U+11A8>", line("a\uD83A\uDCD0 👍🏽 🇩🇪 가\u11A8").text)
         assertEquals("für 漢字 한글 שלום café →", line("für 漢字 한글 שלום café →").text)
         // The server marks some of them: they are still spelled out.
-        assertEquals(listOf("⟨U+0338⟩"), marked("=\u0338", 1))
+        assertEquals(listOf("<U+0338>"), marked("=\u0338", 1))
     }
 
     @Test
@@ -141,7 +141,7 @@ class PromptTextTest {
     }
 
     @Test
-    fun aNameIsShownWithAllThatIsInIt() = assertEquals("Ba⟨U+200B⟩sh ⏎ x", plainly("Ba\u200Bsh\nx"))
+    fun aNameIsShownWithAllThatIsInIt() = assertEquals("Ba<U+200B>sh ⏎ x", plainly("Ba\u200Bsh\nx"))
 
     private fun prompt(tool: String = "Bash", input: List<PromptField> = emptyList(), allowable: Boolean = true, gap: String? = null, hints: List<String> = emptyList(), oddIn: List<String> = emptyList(), before: AskedBefore? = null) =
         PermissionPrompt("p", "d", tool, input, allowable = allowable, gap = gap, hints = hints, oddIn = oddIn, askedBefore = before)
@@ -165,6 +165,13 @@ class PromptTextTest {
         assertEquals(listOf("Some characters may only look like others: marked, and more, not marked."), hintLines(prompt(input = listOf(PromptField(odd = odd, oddMore = true)), hints = listOf("odd_characters"))))
         assertEquals(listOf("Some characters may only look like others: not marked."), hintLines(prompt(hints = listOf("odd_characters"))))
         assertEquals(listOf("Some characters may only look like others: marked."), hintLines(prompt(oddIn = listOf("cwd"))))
+        // One that is spelled out looks like no other.
+        val joined = OddChar(3, "\u0338")
+        assertEquals(listOf("Spelled out: 1 character that would be drawn on another."), hintLines(prompt(input = listOf(PromptField(odd = listOf(joined))), hints = listOf("odd_characters"))))
+        assertEquals(
+            listOf("Some characters may only look like others: marked.", "Spelled out: 2 characters that would be drawn on others."),
+            hintLines(prompt(input = listOf(PromptField(odd = odd + joined + joined)), hints = listOf("odd_characters"))),
+        )
         assertEquals(listOf("Look closely: moon phase."), hintLines(prompt(hints = listOf("moon_phase"))), "one that this build doesn't know")
     }
 

@@ -336,7 +336,7 @@ class PromptsTest {
             advanceTimeBy(600_000)
             assertEquals(1, f.posts.size)
             f.works()
-            assertEquals("It no longer waits there. Whether your Allow was used isn’t known. The session shows what it did.", f.said())
+            assertEquals("It was answered already. It may have been your answer. You sent an Allow.", f.said())
         }
     }
 
@@ -350,7 +350,7 @@ class PromptsTest {
         f.prompts = emptyList()
         advanceTimeBy(200)
         assertEquals(PromptStep.Over, f.first.step)
-        assertTrue("Whether your Allow was used isn’t known" in f.said())
+        assertTrue("It may have been your answer. You sent an Allow." in f.said())
         // Another one, whose row had dropped it before the connection broke.
         val g = Fleet(this).open()
         g.read()
@@ -360,7 +360,7 @@ class PromptsTest {
         g.works()
         assertEquals(PromptStep.Sending, g.first.step, "its own answer decides")
         advanceTimeBy(200)
-        assertTrue("Whether your Deny was used isn’t known" in g.said())
+        assertTrue("It may have been your answer. You sent a Deny." in g.said())
     }
 
     @Test
@@ -434,7 +434,15 @@ class PromptsTest {
         assertEquals(PromptNote.NoReply, f.first.note)
         f.reply = HttpStatusCode.Conflict to """{"error":"x","code":"answered_first"}"""
         assertTrue(f.allow())
-        assertEquals("Another answer came first, maybe your own. Whether your Allow was used isn’t known. The session shows what it did.", f.said())
+        assertEquals("It was answered already, maybe by your first answer. You sent an Allow before.", f.said())
+        val g = Fleet(this).open()
+        g.read()
+        g.reply = null
+        g.deny()
+        advanceTimeBy(1_000)
+        g.reply = HttpStatusCode.Conflict to """{"error":"x","code":"moved_on"}"""
+        assertTrue(g.allow())
+        assertEquals("It no longer waits there. Your first answer may have counted. You sent a Deny before.", g.said())
     }
 
     /** The screen is left, for long enough, and opened again. */
@@ -464,7 +472,7 @@ class PromptsTest {
             back(f)
             f.read()
             f.works()
-            assertEquals("It no longer waits there. Whether your Allow was used isn’t known. The session shows what it did.", f.said())
+            assertEquals("It was answered already. It may have been your answer. You sent an Allow.", f.said())
         }
         // Both, and it may still stand there.
         val g = Fleet(this).open()
@@ -475,7 +483,7 @@ class PromptsTest {
         g.deny()
         g.hooks = emptyList()
         g.push()
-        assertEquals("It can’t be answered from here any more. Whether your Allow or your Deny was used isn’t known. The session shows what it did.", g.said())
+        assertEquals("It can’t be answered from here any more. It may have been your answer. You sent an Allow and a Deny.", g.said())
         // What is known to have had no effect is not remembered, nor one that was taken.
         val h = Fleet(this).open()
         h.read()
@@ -501,7 +509,7 @@ class PromptsTest {
         assertEquals(listOf("""[{"id":"p1","allow":true}]"""), f.drafts.keys().map { f.drafts.load(it).text }, "and nothing of what it asked")
         f.read()
         f.works()
-        assertTrue("Whether your Allow was used isn’t known" in f.said())
+        assertTrue("It may have been your answer. You sent an Allow." in f.said())
         assertEquals(1, f.posts.size)
     }
 
@@ -521,10 +529,11 @@ class PromptsTest {
                 assertEquals(PromptStep.Checking, f.first.step)
                 f.works()
             }
+            assertEquals(PromptStep.Over, f.first.step, "at once")
             f.push()
             f.push()
             assertEquals(PromptStep.Over, f.first.step)
-            assertEquals("It no longer waits there. Whether your Allow was used isn’t known. The session shows what it did.", f.said())
+            assertEquals("It was answered already. It may have been your answer. You sent an Allow.", f.said())
         }
     }
 
@@ -535,7 +544,7 @@ class PromptsTest {
         f.read()
         val other = Any()
         f.store.shown("s1", "p1", "d-p1", other)
-        assertFalse(f.allow(), "it came just now")
+        assertFalse(f.first.ready || f.allow(), "it came just now")
         advanceTimeBy(Prompts.SETTLE_MS / 2)
         f.store.hidden("s1", screen)
         advanceTimeBy(Prompts.SETTLE_MS / 2 + 1)
@@ -591,6 +600,16 @@ class PromptsTest {
         assertEquals(1, texts(f))
         assertFalse(f.allow(), "it isn't read yet")
         // Failed within the second after it was left.
+        val e = Fleet(this).open()
+        e.read()
+        e.takes = 500
+        e.reply = f.reply
+        e.allow()
+        e.store.hidden("s1", screen)
+        e.store.unwatch("s1")
+        advanceTimeBy(5_000)
+        e.open()
+        assertEquals(PromptNote.MachineAway, e.first.note)
         val g = Fleet(this).open()
         g.read()
         g.takes = 500
@@ -600,12 +619,13 @@ class PromptsTest {
         g.store.unwatch("s1")
         advanceTimeBy(600)
         assertEquals(0, texts(g))
+        assertEquals(1, g.gets)
         val before = g.gets
         advanceTimeBy(60_000)
         assertEquals(before, g.gets, "and nothing is read while nobody watches")
         g.works()
         g.open()
-        assertEquals("It no longer waits there. Whether your Allow was used isn’t known. The session shows what it did.", g.said())
+        assertEquals("It was answered already. It may have been your answer. You sent an Allow.", g.said())
     }
 
     @Test

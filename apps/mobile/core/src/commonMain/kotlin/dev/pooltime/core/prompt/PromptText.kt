@@ -120,7 +120,7 @@ private fun pieces(points: List<Int>, start: Int, odd: Set<Int>): List<Piece> {
     return out
 }
 
-private fun named(c: Int) = "⟨U+${c.toString(16).uppercase().padStart(4, '0')}⟩"
+private fun named(c: Int) = "<U+${c.toString(16).uppercase().padStart(4, '0')}>"
 
 private fun string(c: Int): String =
     if (c < 0x10000) c.toChar().toString() else charArrayOf((0xD800 + ((c - 0x10000) shr 10)).toChar(), (0xDC00 + ((c - 0x10000) and 0x3FF)).toChar()).concatToString()
@@ -260,16 +260,19 @@ private const val LONG_TEXT = 12
 
 /** What is easily overlooked in [p], one sentence each. Never that nothing is. */
 fun hintLines(p: PermissionPrompt): List<String> {
-    val marked = p.oddIn.isNotEmpty() || p.input.any { it.odd.isNotEmpty() || it.oddName }
+    // One that is spelled out looks like no other.
+    val (spelled, odd) = p.input.flatMap { it.odd }.partition { o -> codePoints(o.char).firstOrNull()?.let(::hides) == true }
+    val marked = p.oddIn.isNotEmpty() || odd.isNotEmpty() || p.input.any { it.oddName }
     val more = p.input.any { it.oddMore }
     val out = mutableListOf<String>()
-    if ("odd_characters" in p.hints || marked || more) {
+    if (("odd_characters" in p.hints && spelled.isEmpty()) || marked || more) {
         out += "Some characters may only look like others: " + when {
             marked && more -> "marked, and more, not marked."
             marked -> "marked."
             else -> "not marked."
         }
     }
+    if (spelled.isNotEmpty()) out += if (spelled.size == 1) "Spelled out: 1 character that would be drawn on another." else "Spelled out: ${spelled.size} characters that would be drawn on others."
     for (h in p.hints.distinct()) when (h) {
         "odd_characters" -> {}
         "blank_run" -> out += "It has long blanks. Read on after them."

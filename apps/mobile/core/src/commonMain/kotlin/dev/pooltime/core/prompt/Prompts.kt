@@ -553,7 +553,7 @@ class Prompts(
             // It may have arrived.
             else -> {
                 change(p, key(x)) { it.copy(step = PromptStep.Checking, unknown = x.unknown + allow, note = null) }
-                if (live(p)?.let { !answerable(fleet.value.snapshot, it) } == true) look(p) else if (p.watchers > 0) load(p)
+                if (live(p)?.let { !answerable(fleet.value.snapshot, it) } == true) look(p) else load(p)
             }
         }
         if (p.watchers <= 0) {

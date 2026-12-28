@@ -2081,7 +2081,7 @@ class BoardViewModelTest {
     @Test
     fun underAnotherScreenItKnowsNoneOfTheCalls() = runTest {
         val f = Fleet(this)
-        f.file = managing("a", "b")
+        f.file = managing("a", "b", "c")
         f.standing = mapOf("a" to listOf("p1" to 1L), "b" to listOf("p2" to 2L))
         val vm = f.open()
         vm.select("prompt:b")
@@ -2094,12 +2094,12 @@ class BoardViewModelTest {
         advanceTimeBy(Prompts.LEAVE_MS + 1)
         assertEquals(listOf(0, 0), vm.now.items.mapNotNull { it.prompt?.prompts?.items?.size })
         assertEquals(4, vm.now.waiting, "they still count")
-        f.standing = mapOf("a" to listOf("p1" to 1L, "p3" to 3L), "b" to listOf("p2" to 2L))
+        f.standing = mapOf("a" to listOf("p1" to 1L, "p3" to 3L), "b" to listOf("p2" to 2L), "c" to listOf("p4" to 4L))
         f.push()
-        assertTrue(listOf("a", "b").all { f.prompts.of(it).value.items.isEmpty() }, "nor is a new one read")
+        assertTrue(listOf("a", "b", "c").all { f.prompts.of(it).value.items.isEmpty() }, "nor is a new one read")
         vm.screenShown()
         runCurrent()
-        assertEquals(listOf(2, 1), vm.now.items.mapNotNull { it.prompt?.prompts?.items?.size })
+        assertEquals(listOf(2, 1, 1), vm.now.items.mapNotNull { it.prompt?.prompts?.items?.size })
         assertEquals("prompt:b", vm.shown)
     }
 
