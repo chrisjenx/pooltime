@@ -79,6 +79,12 @@ impl View {
 
     /// With `home` as its pooltime home.
     pub(crate) fn start_in(home: tempfile::TempDir, server: &str) -> View {
+        let view = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        View::start_by(view, home, server)
+    }
+
+    /// Run by `cmd`, which is given `view` as its last argument.
+    fn start_by(mut cmd: std::process::Command, home: tempfile::TempDir, server: &str) -> View {
         let fleet = home.path().join("fleet");
         std::fs::create_dir_all(&fleet).unwrap();
         let cert = fleet.join("cert.pem");
@@ -94,7 +100,6 @@ impl View {
         .unwrap();
         let (master, slave): (OwnedFd, OwnedFd) =
             pty::open_pty(Some(pty::winsize(120, 40))).unwrap();
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
         cmd.env("POOLTIME_HOME", home.path())
             .env("HOME", home.path())
             .env("TERM", "xterm-256color")
@@ -135,6 +140,22 @@ impl View {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("no {needle:?} on:\n{}", self.screen.screen().contents());
+    }
+
+    /// Wait until the view writes `query`, which the screen doesn't show.
+    async fn asks(&mut self, query: &str) {
+        let mut got = Vec::new();
+        for _ in 0..750 {
+            let mut buf = [0u8; 8192];
+            if let Ok(n) = self.terminal.as_mut().unwrap().read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            if got.windows(query.len()).any(|w| w == query.as_bytes()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no {query:?} in {got:?}");
     }
 
     pub(crate) fn keys(&mut self, bytes: &[u8]) {
@@ -198,4 +219,57 @@ async fn a_sigterm_sends_what_is_held() {
     unsafe { libc::kill(v.child.id() as libc::pid_t, libc::SIGTERM) };
     assert!(v.ends().await);
     assert_eq!(*answers.lock().unwrap(), [(1, "West".to_owned())]);
+}
+
+/// While it starts, the view asks its terminal about its keyboard and waits for the reply, in a
+/// read that takes a closed terminal for "try again" (#460).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_terminal_in_the_middle_of_a_read_ends_the_view() {
+    let (server, _) = fake_server().await;
+    let mut v = View::start(&server);
+    // This terminal never replies.
+    v.asks("\x1b[c").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(v.terminal.take());
+    let closed = std::time::Instant::now();
+    assert!(v.ends().await, "as when it is quit");
+    assert!(closed.elapsed() < Duration::from_secs(5), "{closed:?}");
+}
+
+/// The same for a view run in a shell, as it is in a terminal window: the shell ends first and
+/// takes the terminal with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_terminal_of_the_views_shell_in_the_middle_of_a_read_ends_the_view() {
+    let (server, _) = fake_server().await;
+    let home = tempfile::tempdir().unwrap();
+    let pid_file = home.path().join("pid");
+    let mut sh = std::process::Command::new("sh");
+    sh.arg("-c").arg(format!(
+        "trap 'exit 0' HUP; exec 3<&0; '{}' \"$1\" <&3 & echo $! > '{}'; wait",
+        env!("CARGO_BIN_EXE_pooltime"),
+        pid_file.display()
+    ));
+    sh.arg("sh");
+    let mut v = View::start_by(sh, home, &server);
+    v.asks("\x1b[c").await;
+    let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: plain kills of the view this test started.
+    let signal = |s| unsafe { libc::kill(pid, s) } == 0;
+    // It looks only once the shell is gone, whichever of them is quicker.
+    assert!(signal(libc::SIGSTOP));
+    drop(v.terminal.take());
+    v.ends().await;
+    signal(libc::SIGCONT);
+    let closed = std::time::Instant::now();
+    while signal(0) {
+        if closed.elapsed() > Duration::from_secs(6) {
+            signal(libc::SIGKILL);
+            panic!("the view was still running");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
