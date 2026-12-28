@@ -4,11 +4,11 @@
 //! an error, and nothing may be taken as unused. Other users' processes can't be seen.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::bail;
 
@@ -88,11 +88,58 @@ pub(super) fn timed<T: Send + 'static>(
     }
 }
 
+/// How long processes that can't be read are looked at again: ending takes milliseconds.
+#[cfg(target_os = "linux")]
+pub(super) const ENDING: Duration = Duration::from_secs(2);
+
+/// `read` each of the processes `left` (their folders in `/proc`). On its way out a process has
+/// already given up what `/proc` shows of it, while its state still says that it runs. So those
+/// that can't be read are read again, all of them, for `limit` at most after the first round.
+/// One that still can't be read then is an error: what it uses is unknown.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn read_all(
+    mut left: Vec<PathBuf>,
+    limit: Duration,
+    mut read: impl FnMut(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut since = None;
+    loop {
+        let mut failed = None;
+        left.retain(|dir| match read(dir) {
+            Ok(()) => false,
+            Err(e) => {
+                failed = Some(e);
+                true
+            }
+        });
+        let Some(e) = failed else {
+            return Ok(());
+        };
+        if since.get_or_insert_with(Instant::now).elapsed() >= limit {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The folders of all processes in `/proc`.
+#[cfg(target_os = "linux")]
+pub(super) fn process_dirs() -> std::io::Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for e in std::fs::read_dir("/proc")? {
+        let e = e?;
+        let name = e.file_name();
+        if name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            dirs.push(e.path());
+        }
+    }
+    Ok(dirs)
+}
+
 #[cfg(not(target_os = "linux"))]
 mod platform {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    use std::time::Instant;
 
     use anyhow::Context;
 
@@ -247,7 +294,6 @@ mod platform {
 mod platform {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
 
     use anyhow::Context;
 
@@ -481,6 +527,46 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(timed(&STUCK, LIMIT, || Ok(())).is_ok());
+    }
+
+    /// Folders of processes, by number.
+    fn dirs(pids: &[u32]) -> Vec<PathBuf> {
+        pids.iter().map(|p| PathBuf::from(p.to_string())).collect()
+    }
+
+    #[test]
+    fn a_process_that_is_ending_is_read_again_until_it_has_ended() {
+        let mut looks = Vec::new();
+        let hour = Duration::from_secs(3600);
+        read_all(dirs(&[1, 2, 3]), hour, |dir| {
+            looks.push(dir.to_owned());
+            let nth = looks.iter().filter(|d| *d == dir).count();
+            match dir.to_str() {
+                Some("2") if nth <= 3 => bail!("EINVAL"),
+                Some("3") if nth <= 1 => bail!("EINVAL"),
+                _ => Ok(()),
+            }
+        })
+        .unwrap();
+        assert_eq!(looks, dirs(&[1, 2, 3, 2, 3, 2, 2]), "only those that fail");
+    }
+
+    #[test]
+    fn a_process_that_stays_unreadable_is_an_error() {
+        let limit = Duration::from_millis(30);
+        for limit in [Duration::ZERO, limit] {
+            let mut good = 0;
+            let e = read_all(dirs(&[1, 2, 3]), limit, |dir| {
+                if dir == Path::new("2") {
+                    bail!("process 2 can't be read");
+                }
+                good += 1;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(e.to_string().contains("process 2"), "{e:#}");
+            assert_eq!(good, 2, "the others are read, once each");
+        }
     }
 
     #[cfg(not(target_os = "linux"))]

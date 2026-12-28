@@ -1062,6 +1062,33 @@ fn a_mount_only_a_sandbox_sees_counts() {
     assert!(!in_mounts(&seen, Path::new("/tmp"), OsStr::new("bar")));
 }
 
+#[test]
+fn only_a_process_that_ended_may_have_no_mounts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("12");
+    assert_eq!(mountinfo(&dir).unwrap(), None, "gone");
+    fs::create_dir(&dir).unwrap();
+    let status = |state: &str| {
+        let text = format!("Name:\tState: Z\nState:\t{state}\nPPid:\t7\n");
+        fs::write(dir.join("status"), text).unwrap();
+    };
+    for state in ["Z (zombie)", "X (dead)"] {
+        status(state);
+        assert_eq!(mountinfo(&dir).unwrap(), None, "{state}");
+    }
+    // Ending, or one that can't be read: it looks the same, and may have any.
+    for state in ["R (running)", "S (sleeping)", "D (disk sleep)"] {
+        status(state);
+        assert!(mountinfo(&dir).is_err(), "{state}");
+    }
+    // Its state can't be read either, which doesn't mean that it ended.
+    fs::remove_file(dir.join("status")).unwrap();
+    fs::create_dir(dir.join("status")).unwrap();
+    assert!(mountinfo(&dir).is_err());
+    fs::write(dir.join("mountinfo"), "30 1 8:1 / / rw\n").unwrap();
+    assert_eq!(mountinfo(&dir).unwrap().unwrap(), "30 1 8:1 / / rw\n");
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let ok = std::process::Command::new("git")
         .args(["-c", "user.name=T", "-c", "user.email=user@example.com"])
