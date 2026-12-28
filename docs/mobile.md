@@ -426,20 +426,43 @@ Settings (dark), with the push line (the fleet server card is cut from the shot)
 
 A question Claude asks with `AskUserQuestion` is answered on a card like Claude Code's own dialog:
 radio buttons (one choice) or checkboxes (several), an "Other" choice with its own text, then
-**Submit**; several questions in one call go one at a time behind tabs. The answer goes to the
-session as its next message (the chosen labels; with several questions one `Header: answer` line
-each), the only input path the phone has. When Claude instead lists a few options in plain text
+**Submit**; several questions in one call go one at a time behind tabs. The answer goes to that
+question, choice by choice, where the session's machine can put it in the dialog; otherwise as the
+session's next message (the chosen labels; with several questions one `Header: answer` line each).
+When Claude instead lists a few options in plain text
 and ends by asking which, they show as chips over the composer; a tap puts the option in the reply
 to send as it is or with more words. Code blocks, diffs and command output keep their lines whole
 and scroll sideways.
 
 A message sent while Claude works is queued by Claude Code and handed over mid-turn, usually with
 the next tool result, not as a turn of its own. The phone shows it as your message where Claude
-got it, with a small "queued" under it (the same for a message typed in the terminal). A reply sent
-from the phone shows at once at the end of the conversation, lighter and outlined, "queued ·
-waiting for Claude" while the session works ("sending…" otherwise), and becomes the normal bubble
-once the transcript has it. A failed send takes it back and keeps the draft. A queued message is
-not a rewind point.
+got it, with a small "queued" under it (the same for a message typed in the terminal). A queued
+message is not a rewind point.
+
+### Messages the session doesn't show yet
+
+The app keeps every message and answer you send, on the device, until the session's conversation
+shows it, also across an app restart. Until then it stands at the end of the conversation, lighter
+and outlined, and the line under it says where it is; what it says first is whether it arrived:
+
+| Line | Meaning |
+| --- | --- |
+| Sending… | on its way |
+| Not sent yet · … | no connection, the session's machine is offline or can't be reached: it goes by itself |
+| Not sent yet · sends after you answer Claude's question | a question opened before it went, which it would have answered: it goes after your answer |
+| Sent · … | the session has it, and reads it at its next step, or after you answered its question or an approval in a terminal |
+| Not delivered · … | it can't be delivered, and why: **Send again**, **Edit** or **Delete** (**Copy** where the session is gone) |
+| Can't tell if it arrived · … | the connection broke while it was sent and nothing can say whether it got there: **Send again** or **Delete** |
+| Sent, but it never showed up here · … | the session took it 30 seconds ago, does nothing else and doesn't show it: **Send again** or **Delete** |
+
+A long press offers what else can be done, such as **Send now** or **Edit** for one that waits;
+Edit puts it back in the composer, and a deletion can be undone. Messages to one session go one at a
+time, in order. Each carries an id, so one that is tried again is delivered once; where the server
+or the machine is too old to know the id (`reply_once`), one that may have arrived is not tried
+again by itself. The app sends only while it runs: what still waits when it is closed goes when you
+open it again. You can write to a session whose machine is offline, too. The session list marks the
+rows of sessions with such messages, and a bar on top says when one needs you, also for a session
+that was removed.
 
 A compaction (`/compact` or automatic) is one row like a tool call, as in the terminal: "Conversation
 compacted", auto or manual and the tokens before and after (`auto · 167.8k → 12.4k`). Tap it for

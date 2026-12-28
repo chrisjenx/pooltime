@@ -304,11 +304,14 @@ private fun KeptButtons(acts: List<Act>, text: String) {
 @Composable
 fun KeptMessages(items: List<Item>, onLink: LinkHandler, modifier: Modifier = Modifier, instead: @Composable () -> Unit) {
     val kept = items.filterIsInstance<Item.UserText>().filter { it.kept != null }
-    Column(modifier.fillMaxSize()) {
-        Box(Modifier.weight(1f)) { instead() }
-        if (kept.isNotEmpty()) {
-            Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState(Int.MAX_VALUE)).padding(horizontal = 16.dp, vertical = 8.dp)) {
-                for (i in kept) KeptBubble(i, i.kept!!, onLink)
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val most = maxHeight * 0.6f
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f)) { instead() }
+            if (kept.isNotEmpty()) {
+                Column(Modifier.heightIn(max = most).fillMaxWidth().verticalScroll(rememberScrollState(Int.MAX_VALUE)).padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    for (i in kept) KeptBubble(i, i.kept!!, onLink)
+                }
             }
         }
     }
