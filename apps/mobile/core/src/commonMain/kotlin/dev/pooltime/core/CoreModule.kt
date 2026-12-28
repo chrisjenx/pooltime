@@ -84,7 +84,9 @@ val coreModule: Module = module {
         )
     }
     single { dev.pooltime.core.repo.Presence(get(), get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main), getOrNull()) }
-    viewModel { (id: String) -> dev.pooltime.core.vm.BoardViewModel(id, get(), get()) }
+    // Permission prompts: an answer under way outlives the screen. On the main thread, as its words' drafts are.
+    single { dev.pooltime.core.prompt.Prompts(get<SessionsRepository>().state, { get<ConnectionRepository>().api() }, get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
+    viewModel { (id: String) -> dev.pooltime.core.vm.BoardViewModel(id, get(), get(), prompts = get()) }
     single<TunnelSessionFactory> { fleetTunnels { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.tunnel.BrowserWebData(get()) }
     viewModel { (machine: String, session: String, port: Int) ->

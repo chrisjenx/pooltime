@@ -71,6 +71,7 @@ import dev.pooltime.core.board.boardTag
 import dev.pooltime.core.board.detailParts
 import dev.pooltime.core.board.standLine
 import dev.pooltime.core.board.standWord
+import dev.pooltime.core.prompt.wants
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.util.clockTime
 import dev.pooltime.core.util.nowMs
@@ -79,7 +80,9 @@ import dev.pooltime.core.vm.BoardUi
 import dev.pooltime.core.vm.Stand
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
+import dev.pooltime.ui.screens.prompt.startOf
 import dev.pooltime.ui.theme.LocalStatusColors
+import dev.pooltime.ui.theme.Mono
 import dev.pooltime.ui.theme.Spacing
 import kotlinx.coroutines.flow.StateFlow
 
@@ -168,15 +171,16 @@ fun QuestionHead(ui: BoardUi, item: BoardItem, now: Long, onList: () -> Unit, on
 
 /** `1 of 7` among those that need an answer, else how it stands. */
 internal fun placeOf(ui: BoardUi, item: BoardItem): String = when (item.stand) {
-    Stand.Asks -> "${ui.asks.indexOfFirst { it.id == item.id } + 1} of ${ui.asks.size}"
+    Stand.Asks, Stand.Prompt -> "${ui.asks.indexOfFirst { it.id == item.id } + 1} of ${ui.asks.size}"
     else -> standWord(item).orEmpty()
 }
 
 @Composable
 internal fun AskerLine(ui: BoardUi, item: BoardItem, now: Long, onOpenSession: (String) -> Unit, modifier: Modifier = Modifier, room: Dp = Spacing.s) {
     // Empty for one that is no longer asked: what stands beside it keeps its place.
-    val q = item.question ?: return Spacer(modifier)
-    val from: Asker? = q.from?.takeIf { it.name.isNotBlank() }
+    val still = item.prompt
+    if (item.question == null && still == null) return Spacer(modifier)
+    val from: Asker? = still?.let { Asker(it.session.name.ifBlank { "Session" }, it.session.sessionId) } ?: item.question?.from?.takeIf { it.name.isNotBlank() }
     val style = MaterialTheme.typography.labelMedium
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         if (from != null) {
@@ -190,9 +194,20 @@ internal fun AskerLine(ui: BoardUi, item: BoardItem, now: Long, onOpenSession: (
                 modifier = Modifier.weight(1f, fill = false).then(if (open) Modifier.clickable(onClickLabel = "Open the session") { onOpenSession(from.session) } else Modifier).padding(vertical = room),
             )
         }
-        val old = age(now, q.at)
+        val old = age(now, askedAt(item))
         if (old.isNotEmpty()) Text((if (from != null) " · " else "") + old, style = style, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
     }
+}
+
+/** When it was asked: Unix ms. */
+private fun askedAt(item: BoardItem): Long? = item.question?.at ?: item.prompt?.prompts?.first?.prompt?.askedAt?.takeIf { it > 0 }
+
+/** Which session stands still, and at what: only for a list, where nothing is answered. */
+private fun rowText(item: BoardItem): String {
+    val p = item.prompt ?: return item.asked
+    val name = p.session.name.ifBlank { "A session" }
+    val first = p.prompts.first?.prompt
+    return if (item.stand == Stand.PromptOver) "$name stood still" else "$name stands still: " + if (first != null) "wants to ${wants(first)}" else "asks for a permission"
 }
 
 @Composable
@@ -338,17 +353,20 @@ private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boole
             val line = with(LocalDensity.current) { MaterialTheme.typography.bodyLarge.lineHeight.toDp() }
             Box(
                 Modifier.padding(top = ((line - 12.dp) / 2).coerceAtLeast(0.dp)).size(12.dp).clip(CircleShape)
-                    .background(if (failed || item.stand == Stand.Unsent) status.failed else if (item.stand == Stand.Asks) status.needsInput else status.muted),
+                    .background(if (failed || item.stand == Stand.Unsent) status.failed else if (item.waits) status.needsInput else status.muted),
             )
             Spacer(Modifier.width(Spacing.m))
             Column(Modifier.weight(1f)) {
-                Text(item.asked, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(rowText(item), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                item.prompt?.prompts?.first?.takeIf { item.waits }?.let {
+                    Text(startOf(it.prompt), style = Mono, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 if (!quiet) (if (brief) standWord(item) else standLine(item, ui.name, now))?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = if (failed || item.stand == Stand.Unsent) status.failed else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             Column(Modifier.padding(start = Spacing.m), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                Text(age(now, item.question?.at), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                Text(age(now, askedAt(item)), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 val tag = remember(item.question) { item.question?.let(::boardTag) }
                 if (item.stand == Stand.Asks) tag?.let {
                     Surface(shape = RoundedCornerShape(50), color = Color.Transparent, contentColor = MaterialTheme.colorScheme.onSurfaceVariant, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
@@ -379,7 +397,7 @@ fun CalmHeader(ui: BoardUi, modifier: Modifier = Modifier) {
             Spacer(Modifier.width(Spacing.m))
         }
         Text(
-            if (waits == 0) "Nothing waits for you" else if (waits == 1) "1 question for you" else "$waits questions for you",
+            if (waits == 0) "Nothing waits for you" else if (ui.asks.any { it.prompt != null }) "$waits for you" else if (waits == 1) "1 question for you" else "$waits questions for you",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
         )

@@ -3,6 +3,8 @@ package dev.pooltime.core.notify
 import dev.pooltime.core.board.boardAsks
 import dev.pooltime.core.board.boardLine
 import dev.pooltime.core.board.questionsOf
+import dev.pooltime.core.prompt.atPrompt
+import dev.pooltime.core.prompt.toolOf
 import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.NeedsYou
@@ -267,8 +269,9 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
  */
 fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null, board: Boolean = false): WaitingAlert {
     val name = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
-    // `needs` is the question itself; `waiting_for` only says what kind of answer.
-    val what = s.needs?.takeIf { it.isNotBlank() } ?: when (s.waitingFor) {
+    // `needs` is the question itself; `waiting_for` only says what kind of answer. Of a permission
+    // prompt only the tool is named: never what it is to do.
+    val what = if (atPrompt(s)) "Asks for a permission" + s.needs?.let(::toolOf)?.let { ": $it" }.orEmpty() else s.needs?.takeIf { it.isNotBlank() } ?: when (s.waitingFor) {
         "input" -> "Waiting for your answer"
         "permission", "approval" -> "Waiting for your approval"
         else -> "Waiting for you"

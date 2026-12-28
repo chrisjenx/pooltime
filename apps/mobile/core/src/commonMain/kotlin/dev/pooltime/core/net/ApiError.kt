@@ -46,7 +46,12 @@ sealed class ApiError(message: String, cause: Throwable? = null) : Exception(mes
     class Server(val status: Int, detail: String, val code: String? = null) : ApiError(detail)
 
     /** A 2xx whose body this build cannot read. */
-    class Decode(cause: Throwable) : ApiError("Could not read the server's answer: ${cause.message}", cause)
+    open class Decode protected constructor(message: String, cause: Throwable?) : ApiError(message, cause) {
+        constructor(cause: Throwable) : this("Could not read the server's answer: ${cause.message}", cause)
+    }
+
+    /** As [Decode], for an answer that must not be repeated anywhere: not even what was wrong with it, which quotes it. */
+    class DecodeQuietly : Decode("Could not read the server's answer", null)
 
     /**
      * The server runs standalone, without a pool (`pooltime server run`). The server's own text says

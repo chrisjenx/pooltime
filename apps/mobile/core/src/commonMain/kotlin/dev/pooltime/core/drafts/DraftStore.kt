@@ -60,6 +60,9 @@ object DraftKeys {
 
     /** What was typed and answered on the board of job [job] and is not known to have arrived. */
     fun board(job: String) = "board:$job"
+
+    /** The words typed for a Deny of a session's permission prompt; never anything of the prompt. */
+    fun prompt(sessionId: String) = "prompt:$sessionId"
     const val NEW_SESSION = "new-session"
 }
 

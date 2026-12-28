@@ -59,6 +59,8 @@ import dev.pooltime.ui.components.barHeight
 import dev.pooltime.ui.components.rememberComposerFocus
 import dev.pooltime.ui.components.rememberResizableSplit
 import dev.pooltime.ui.platform.rememberBeingRemade
+import dev.pooltime.ui.screens.prompt.PromptBody
+import dev.pooltime.ui.screens.prompt.PromptDesk
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Spacing
 
@@ -168,7 +170,7 @@ fun rememberForYou(ui: BoardUi, vm: BoardViewModel, chatFocus: ComposerFocus, di
 }
 
 /** Which question an item is: what was typed, folded or opened for one is no other's. */
-internal fun questionKey(item: BoardItem?): String? = item?.let { "${it.id}@${it.question?.at}:${it.asked}" }
+internal fun questionKey(item: BoardItem?): String? = item?.let { "${it.id}@${it.question?.at}:${it.prompt?.prompts?.first?.digest ?: it.asked}" }
 
 /** What the answers do, [putInChat] with the words of a question that is no longer asked. */
 @Composable
@@ -227,7 +229,7 @@ private fun ListLead(ui: BoardUi, dialog: Boolean) {
 
 /** For you on a narrow window: one question, or the list where the composer is back ([dialog]: with the session's own question in it). */
 @Composable
-fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, typing: Boolean, dialog: Boolean, modifier: Modifier = Modifier) {
+fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, desk: PromptDesk?, typing: Boolean, dialog: Boolean, modifier: Modifier = Modifier) {
     val now = rememberNow(counting(ui))
     Column(modifier.fillMaxSize()) {
         val item = ui.current
@@ -236,7 +238,8 @@ fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkH
             dialog || forYou.calm || item == null -> QuestionList(ui, now, null, forYou::select, forYou::showChat, barShown = true, header = { ListLead(ui, dialog) })
             else -> {
                 if (!typing) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = forYou::step, onOpenSession = onOpenSession)
-                QuestionBody(ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, Modifier.weight(1f))
+                if (desk != null) PromptBody(desk, now, Modifier.weight(1f))
+                else QuestionBody(ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, Modifier.weight(1f))
             }
         }
     }
@@ -268,7 +271,7 @@ fun QuestionsSheet(ui: BoardUi, forYou: ForYou) {
 /** The question picked in the list beside it, with its [answers] in the composer's place. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, typing: Boolean, answers: @Composable () -> Unit) {
+fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, desk: PromptDesk?, typing: Boolean, answers: @Composable () -> Unit) {
     val item = ui.current
     val now = rememberNow(counting(ui))
     Scaffold(
@@ -281,7 +284,7 @@ fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHan
                         if (!typing) AskerLine(ui, item, now, onOpenSession, room = 0.dp)
                     }
                 },
-                expandedHeight = barHeight(lines = if (typing || item.question == null) 1 else 2, compact = typing),
+                expandedHeight = barHeight(lines = if (typing || (item.question == null && item.prompt == null)) 1 else 2, compact = typing),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
@@ -289,6 +292,7 @@ fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHan
     ) { pad ->
         when {
             !ui.loaded -> Box(Modifier.padding(pad))
+            desk != null -> PromptBody(desk, now, Modifier.padding(pad))
             item != null -> QuestionBody(ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, Modifier.padding(pad))
         }
     }

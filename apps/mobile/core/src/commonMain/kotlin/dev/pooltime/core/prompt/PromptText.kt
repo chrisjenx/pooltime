@@ -1,0 +1,234 @@
+package dev.pooltime.core.prompt
+
+import dev.pooltime.core.proto.PermissionPrompt
+import dev.pooltime.core.proto.PromptField
+
+/** What a piece of a call's text is, for the eye. */
+enum class Mark {
+    None,
+
+    /** May only look like another character. */
+    Odd,
+
+    /** Blanks that would not be seen, or a character that shows as nothing: said in its place. */
+    Blank,
+}
+
+class Piece(val text: String, val mark: Mark = Mark.None) {
+    override fun toString() = "Piece"
+}
+
+/** One line of a field as it is shown. */
+class PromptLine(
+    /** Its number in the field, from 1. */
+    val number: Int,
+    val pieces: List<Piece>,
+    /** It seems to delete something for good. */
+    val deletes: Boolean = false,
+    /** It has letters that run from right to left: it has to be laid out by force as it is stored. */
+    val turned: Boolean = false,
+) {
+    val text: String get() = pieces.joinToString("") { it.text }
+
+    override fun toString() = "PromptLine($number)"
+}
+
+/** So many columns of blanks, or empty lines, in a row are said in words. */
+private const val LONG_BLANK = 40
+private const val EMPTY_LINES = 3
+private const val TAB = 8
+
+/** So far may a line be indented before its blanks are shown. */
+private const val INDENT = 16
+
+/**
+ * The text of [f], line by line, with nothing in it that can't be seen: a run of spaces that could
+ * pass for one, or for the end of the line, shows as dots, a long one and a lot of empty lines are
+ * said in words, and so is a character that shows as nothing. Characters are counted as the server
+ * does, by code point.
+ */
+fun linesOf(f: PromptField): List<PromptLine> {
+    val odd = f.odd.mapTo(HashSet()) { it.at }
+    val out = mutableListOf<PromptLine>()
+    val deletes = f.deletes.toSet()
+    var at = 0
+    var number = 0
+    // Empty lines not shown yet: they may turn out to be many.
+    val empty = mutableListOf<PromptLine>()
+    fun flush() {
+        if (empty.size >= EMPTY_LINES) out += PromptLine(empty.first().number, listOf(Piece("⟨${empty.size} empty lines⟩", Mark.Blank))) else out += empty
+        empty.clear()
+    }
+    for (raw in f.text.split('\n')) {
+        number++
+        val points = codePoints(raw)
+        val line = PromptLine(number, pieces(points, at, odd), number in deletes, points.any(::runsLeft))
+        at += points.size + 1
+        if (points.all { it == ' '.code || it == '\t'.code }) {
+            if (points.isEmpty() || columns(points) < LONG_BLANK) empty += line else { flush(); out += line }
+        } else {
+            flush()
+            out += line
+        }
+    }
+    flush()
+    return out
+}
+
+private fun columns(points: List<Int>) = points.sumOf { if (it == '\t'.code) TAB else 1 }
+
+private fun pieces(points: List<Int>, start: Int, odd: Set<Int>): List<Piece> {
+    val out = mutableListOf<Piece>()
+    val plain = StringBuilder()
+    fun add(text: String, mark: Mark) {
+        if (plain.isNotEmpty()) out += Piece(plain.toString())
+        plain.clear()
+        out += Piece(text, mark)
+    }
+    var i = 0
+    while (i < points.size) {
+        val c = points[i]
+        if (c == ' '.code || c == '\t'.code) {
+            var end = i
+            while (end < points.size && (points[end] == ' '.code || points[end] == '\t'.code)) end++
+            val run = points.subList(i, end)
+            val tabs = run.count { it == '\t'.code }
+            when {
+                columns(run) >= LONG_BLANK -> add(if (tabs == 0) "⟨${run.size} spaces⟩" else "⟨${run.size} blanks⟩", Mark.Blank)
+                // Between words, or as the start of a line, they are what they look like.
+                tabs == 0 && end < points.size && (run.size == 1 || (i == 0 && run.size <= INDENT)) -> repeat(run.size) { plain.append(' ') }
+                else -> add(run.joinToString("") { if (it == '\t'.code) "⇥  " else "·" }, Mark.Blank)
+            }
+            i = end
+            continue
+        }
+        val hidden = hides(c)
+        if (start + i in odd) {
+            // In JSON an escape stands for the character: all of it.
+            val long = if (c == '\\'.code) (if (points.getOrNull(i + 1) == 'u'.code) 6 else 2) else 1
+            val end = minOf(i + long, points.size)
+            add(points.subList(i, end).joinToString("") { if (hides(it)) named(it) else string(it) }, Mark.Odd)
+            i = end
+            continue
+        }
+        if (hidden) add(named(c), Mark.Blank) else plain.append(string(c))
+        i++
+    }
+    if (plain.isNotEmpty()) out += Piece(plain.toString())
+    return out
+}
+
+private fun named(c: Int) = "⟨U+${c.toString(16).uppercase().padStart(4, '0')}⟩"
+
+private fun string(c: Int): String =
+    if (c < 0x10000) c.toChar().toString() else charArrayOf((0xD800 + ((c - 0x10000) shr 10)).toChar(), (0xDC00 + ((c - 0x10000) and 0x3FF)).toChar()).concatToString()
+
+fun codePoints(s: String): List<Int> {
+    val out = ArrayList<Int>(s.length)
+    var i = 0
+    while (i < s.length) {
+        val c = s[i++]
+        if (c.isHighSurrogate() && i < s.length && s[i].isLowSurrogate()) out += 0x10000 + ((c.code - 0xD800) shl 10) + (s[i++].code - 0xDC00) else out += c.code
+    }
+    return out
+}
+
+/** Characters without a category of their own that show as nothing, or as a blank. */
+private val Nothing = setOf(0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0, 0xFFFC, 0xFFFD, 0x1D159, 0x16FE4)
+
+/** Whether [c] doesn't show as itself. The server lets none of these be allowed; here they are at least seen. */
+private fun hides(c: Int): Boolean = when {
+    c in Nothing || c in 0x180B..0x180F || c in 0xFE00..0xFE0F || c in 0x1D173..0x1D17A || c in 0xE0000..0xE0FFF || c >= 0xF0000 -> true
+    c >= 0x10000 -> false
+    else -> when (c.toChar().category) {
+        CharCategory.CONTROL, CharCategory.FORMAT, CharCategory.PRIVATE_USE, CharCategory.UNASSIGNED, CharCategory.SURROGATE,
+        CharCategory.LINE_SEPARATOR, CharCategory.PARAGRAPH_SEPARATOR, CharCategory.SPACE_SEPARATOR,
+        -> true
+        else -> false
+    }
+}
+
+/** Letters of the scripts that run from right to left. */
+private fun runsLeft(c: Int): Boolean = c in 0x0590..0x08FF || c in 0xFB1D..0xFDFF || c in 0xFE70..0xFEFF || c in 0x10800..0x10FFF || c in 0x1E800..0x1EFFF
+
+/** [text] of a part that isn't a field (the tool, the folder), with everything in it to be seen. */
+fun plainly(text: String): String = linesOf(PromptField(text = text)).joinToString(" ⏎ ") { it.text }
+
+/** `run a command`, `change a file`: what a session at [p] wants to do. */
+fun wants(p: PermissionPrompt): String = when (p.tool) {
+    "Bash", "PowerShell" -> "run a command"
+    "EnterWorktree" -> "enter a worktree"
+    "Edit", "MultiEdit", "Write", "NotebookEdit" -> "change a file"
+    "Read" -> "read a file"
+    "WebFetch" -> "open a web page"
+    "WebSearch" -> "search the web"
+    else -> "use ${plainly(p.tool)}"
+}
+
+/** What is said of a field beside its name: only where its text alone could be taken for something else. */
+fun typeNote(f: PromptField): String? = when (f.type) {
+    "string" -> if (LooksTyped.matches(f.text.trim())) "text" else if (f.text.isEmpty()) "empty text" else null
+    "" -> null
+    else -> f.type
+}
+
+private val LooksTyped = Regex("""-?\d+(\.\d+)?([eE][+-]?\d+)?|true|false|null|[\[{"][\s\S]*""")
+
+/** How the lines that delete are counted: `2 lines delete: 23 and 31`; null when none is marked. */
+fun deletesLine(p: PermissionPrompt): String? {
+    val lines = deleteLines(p)
+    if (lines.isEmpty()) return null
+    val shown = lines.take(4)
+    val named = if (lines.size > shown.size) shown.joinToString(", ") + " and ${lines.size - shown.size} more" else listOf(shown.dropLast(1).joinToString(", "), shown.last().toString()).filter { it.isNotEmpty() }.joinToString(" and ")
+    return if (lines.size == 1) "1 line deletes: $named" else "${lines.size} lines delete: $named"
+}
+
+fun deleteLines(p: PermissionPrompt): List<Int> = p.input.flatMap { it.deletes }.distinct().sorted()
+
+/** What Allow says: it names what it lets through. */
+fun allowLabel(p: PermissionPrompt): String = when (val n = deleteLines(p).size) {
+    0 -> "Hold to allow once"
+    1 -> "Hold to allow once, with the delete"
+    else -> "Hold to allow once, with the $n deletes"
+}
+
+/** What is easily overlooked in [p], one sentence each. Never that nothing is. */
+fun hintLines(p: PermissionPrompt): List<String> {
+    val marked = p.oddIn.isNotEmpty() || p.input.any { it.odd.isNotEmpty() || it.oddName }
+    val more = p.input.any { it.oddMore }
+    val out = mutableListOf<String>()
+    if ("odd_characters" in p.hints || marked || more) {
+        out += "Some characters may only look like others: " + when {
+            marked && more -> "marked, and more, not marked."
+            marked -> "marked."
+            else -> "not marked."
+        }
+    }
+    for (h in p.hints.distinct()) when (h) {
+        "odd_characters" -> {}
+        "blank_run" -> out += "It has long blanks. Read on after them."
+        else -> out += "Look closely: ${plainly(h.replace('_', ' '))}."
+    }
+    return out
+}
+
+/** Why [p] can't be allowed from here; null when it can. */
+fun gapLine(p: PermissionPrompt): String? = if (p.allowable) null else when (p.gap) {
+    "cut" -> "Too long to show whole here"
+    "hidden" -> "Something in it looks like a password or key and is hidden here"
+    "unseen" -> "It has characters that don’t show, or not as what they are"
+    else -> "Not all of it can be shown here"
+} + ", so it can’t be allowed from here. Allow it at a terminal, in the session."
+
+/** `3rd time in 10 min, the same as you allowed 4 min ago.`; null for the first time. */
+fun beforeLine(p: PermissionPrompt, now: Long): String? {
+    val b = p.askedBefore?.takeIf { it.times > 0 } ?: return null
+    val n = b.times + 1
+    val nth = "$n" + if (n % 100 in 11..13) "th" else when (n % 10) { 1 -> "st"; 2 -> "nd"; 3 -> "rd"; else -> "th" }
+    val allowed = b.allowedAt?.let { ((now - it) / 60_000).coerceAtLeast(0) }
+    return "$nth time in 10 min" + when {
+        allowed == null -> ", the same every time."
+        allowed < 1 -> ", the same as you allowed just now."
+        else -> ", the same as you allowed $allowed min ago."
+    }
+}

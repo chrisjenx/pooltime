@@ -129,7 +129,8 @@ import androidx.compose.foundation.layout.FlowRow
  * field is back (to focus it). [startFolded]: a card that appears while the user types in the
  * composer starts folded, so the field does not vanish under their fingers. [savedPicks] and
  * [onPicks] keep the question's picks outside the card (see [QuestionCard]). Raising [unfold] opens a
- * folded card.
+ * folded card. [prompt], a permission prompt of the session, stands before everything else: while
+ * [promptOpen] it is all there is.
  */
 @Composable
 fun AskOrReply(
@@ -143,6 +144,8 @@ fun AskOrReply(
     savedPicks: (callId: String) -> QuestionDraft? = { null },
     onPicks: (QuestionDraft) -> Unit = {},
     unfold: Int = 0,
+    promptOpen: Boolean = false,
+    prompt: (@Composable () -> Unit)? = null,
     noCard: @Composable () -> Unit = {},
     composer: @Composable (showField: Boolean, top: @Composable () -> Unit) -> Unit,
 ) {
@@ -156,15 +159,17 @@ fun AskOrReply(
         fold.value = true
         replyAsked++
     }
-    composer(!open) {
+    composer(!open && !promptOpen) {
+        prompt?.invoke()
         when {
+            promptOpen -> {}
             question != null -> QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply, savedPicks = savedPicks, onPicks = onPicks, onAnswer = onAnswer)
             plan != null -> PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, onAnswer = onAnswer)
             else -> noCard()
         }
     }
     // After the field is composed again, so it can take the focus.
-    if (replyAsked > 0 && !open) LaunchedEffect(replyAsked) { onReplyInChat() }
+    if (replyAsked > 0 && !open && !promptOpen) LaunchedEffect(replyAsked) { onReplyInChat() }
 }
 
 /**

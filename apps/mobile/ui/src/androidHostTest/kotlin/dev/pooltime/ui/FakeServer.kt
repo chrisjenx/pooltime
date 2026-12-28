@@ -54,6 +54,17 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     /** The files on its machines, by path. */
     val files = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
 
+    /** What sessions stand still at, by session id: the `prompts` of the server's answer. */
+    val prompts = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** What an answer to a prompt gets: its status and body; null breaks the connection. */
+    @Volatile
+    var promptReply: Pair<HttpStatusCode, String>? = HttpStatusCode.OK to """{"ok":true}"""
+
+    /** Answers to prompts wait here until it is done. */
+    @Volatile
+    var promptGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
     /** As with an old agent: no session has a transcript. */
     @Volatile
     var noTranscripts = false
@@ -85,6 +96,14 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
             path.endsWith("/sessions") -> respond(snapshot.json(), HttpStatusCode.OK, json)
             "/files/" in path -> files[req.url.parameters["path"]]?.let { respond(it, HttpStatusCode.OK) }
                 ?: respond("""{"error":"no such file"}""", HttpStatusCode.NotFound, json)
+            path.endsWith("/prompt") && req.method == HttpMethod.Get ->
+                respond("""{"prompts":[${prompts[path.split('/').let { it[it.size - 2] }].orEmpty()}]}""", HttpStatusCode.OK, json)
+            path.endsWith("/prompt") -> {
+                sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
+                promptGate?.await()
+                val (status, text) = promptReply ?: error("the connection broke")
+                respond(text, status, json)
+            }
             req.method == HttpMethod.Post && "/sessions/" in path -> {
                 sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
                 refusal?.let { respond("""{"error":"$it"}""", refusalStatus, json) }

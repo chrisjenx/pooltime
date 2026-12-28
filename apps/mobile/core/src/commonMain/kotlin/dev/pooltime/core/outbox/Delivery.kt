@@ -64,8 +64,8 @@ sealed interface HeldBy {
     /** Its open question comes first. */
     data object Question : HeldBy
 
-    /** An approval comes first, which only a terminal gives; [needs] in the session's words (`approve Bash`). */
-    data class Approval(val needs: String?) : HeldBy
+    /** An approval comes first, given at a terminal or, when [here], from here; [needs] in the session's words (`approve Bash`). */
+    data class Approval(val needs: String?, val here: Boolean = false) : HeldBy
 
     /** Its machine keeps it for now; [why] in the machine's words. */
     data class Machine(val why: String) : HeldBy
@@ -140,7 +140,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
             at.gone -> Delivery.Ended
             s == null || at.offline != null -> Delivery.Held(HeldBy.Start)
             // An approval is in front of everything, a question too.
-            asks(s) && approval(s) -> Delivery.Held(HeldBy.Approval(s.needs))
+            asks(s) && approval(s) -> Delivery.Held(HeldBy.Approval(s.needs, here = s.promptHooks.isNotEmpty()))
             // The answer to the very question that is open can't wait for that question.
             m.card != null && (m.card == at.open || asks(s)) -> if (late) Delivery.NotSeen else Delivery.Held(HeldBy.Start)
             at.question || asks(s) -> Delivery.Held(HeldBy.Question)
@@ -175,7 +175,7 @@ fun answerTooLate(m: OutMessage, session: FleetSession): Boolean {
 fun asksOwner(s: FleetSession): Boolean =
     s.dialogHook != null || (asks(s) && s.status == SessionStatus.Waiting && !approval(s))
 
-/** What [s] asks is an approval, which only a terminal gives. */
+/** What [s] asks is an approval: no message answers it. */
 internal fun approval(s: FleetSession): Boolean {
     val what = listOfNotNull(s.waitingFor, s.needs).joinToString(" ").lowercase()
     return "plan" !in what && ("permission" in what || "approval" in what || s.needs?.trim()?.startsWith("approve", ignoreCase = true) == true)

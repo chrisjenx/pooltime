@@ -220,6 +220,8 @@ data class FleetSession(
     val machine: String = "",
     @SerialName("session_id") val sessionId: String = "",
     @SerialName("job_id") val jobId: String = "",
+    /** Other ids it goes by: the transcript it runs now, and those before a move. */
+    @SerialName("other_ids") val otherIds: List<String> = emptyList(),
     val name: String = "",
     val cwd: String = "",
     @SerialName("project_dir") val projectDir: String = "",
@@ -234,6 +236,8 @@ data class FleetSession(
     val dialog: String? = null,
     /** Several question dialogs of it are open: nobody knows which of them it waits at. */
     val dialogs: Boolean = false,
+    /** The permission prompts of it that can be answered from here, the oldest first: their ids alone. */
+    @SerialName("prompt_hooks") val promptHooks: List<String> = emptyList(),
     /** Only Claude Code's reading of its text says that it waits, while it keeps a live board; the server's to say. */
     val guessed: Boolean = false,
     /** Another session has what this one waits for on its board; null from older servers. */
@@ -591,6 +595,9 @@ object ServerCapability {
 
     /** Changes a session's model and effort (`/fleet/v1/sessions/{id}/model`) and forwards a dispatch's `effort`. */
     const val SESSION_MODEL = "session_model"
+
+    /** Has views allow or deny a session's permission prompt ([Capability.PROMPT_ANSWERS]). */
+    const val PROMPT_ANSWERS = Capability.PROMPT_ANSWERS
 }
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */
@@ -667,6 +674,13 @@ object Capability {
      * dispatch's `effort`. A view offers the control only when the server lists it too.
      */
     const val SESSION_MODEL = "session_model"
+
+    /**
+     * Shows a view a permission prompt with everything that has to be marked in it, and takes its
+     * Allow or Deny ([FleetSession.promptHooks]). Only where the server lists it too: with less, a
+     * view offers no buttons.
+     */
+    const val PROMPT_ANSWERS = "prompt_answers_2"
 }
 
 /** Where an upload stands on the server (`/fleet/v1/uploads/{id}`). */

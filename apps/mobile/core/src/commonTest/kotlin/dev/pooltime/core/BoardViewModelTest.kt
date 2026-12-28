@@ -27,6 +27,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.With
+import dev.pooltime.core.prompt.Prompts
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.ExtraTime
 import dev.pooltime.core.repo.Link
@@ -105,6 +106,11 @@ class BoardViewModelTest {
         /** What came, in order: `file s1`, `s1 Q1: 1`. */
         val log = mutableListOf<String>()
 
+        /** Other sessions that stand still at a permission prompt: its id, and each prompt with when it was asked. */
+        var standing = emptyMap<String, List<Pair<String, Long>>>()
+        var profileOf = emptyMap<String, String>()
+        var otherIds = emptyMap<String, List<String>>()
+
         /** The id `s1` has now, and where it runs. */
         var id = "s1"
         var machine = "mini-1"
@@ -121,6 +127,13 @@ class BoardViewModelTest {
         private val engine = testEngine(scope.testScheduler) { req ->
             val path = req.url.encodedPath
             when {
+                path.endsWith("/prompt") && req.method == HttpMethod.Get -> path.substringAfter("/sessions/").substringBefore('/').let { id ->
+                    respond("""{"prompts":[${standing[id].orEmpty().joinToString(",") { (p, at) -> """{"id":"$p","digest":"$p","tool":"Bash","allowable":true,"asked_at":$at}""" }}]}""", HttpStatusCode.OK, json)
+                }
+                path.endsWith("/prompt") -> {
+                    log += "${path.substringAfter("/sessions/").substringBefore('/')} ${req.body.toByteArray().decodeToString()}"
+                    respond("""{"ok":true}""", HttpStatusCode.OK, json)
+                }
                 path.endsWith("/events") -> respond(ByteChannel().also { stream = it; if (connects) it.event(snapshot()) }, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
                 "/files/" in path -> {
                     val name = req.url.parameters["path"].orEmpty()
@@ -182,10 +195,12 @@ class BoardViewModelTest {
             Dispatchers.setMain(StandardTestDispatcher(scope.testScheduler))
         }
 
+        lateinit var prompts: Prompts
         var boards = boards()
             private set
         private fun boards(): Boards {
             val reader = BoardReader(repo.state, conn, BoardCache(files), app, StandardTestDispatcher(scope.testScheduler), clock)
+            prompts = Prompts(repo.state, conn::api, drafts, app, ticksOn)
             return Boards(BoardAnswers(AnswerSender(outbox, repo.state, clock), reader, drafts, app, clock, ticksOn), reader, BoardPictures(conn, app))
         }
 
@@ -195,12 +210,15 @@ class BoardViewModelTest {
         )
 
         private fun rows() = if (!listed) emptyList() else listOf(row()) + listOfNotNull(
+            *standing.map { (id, all) ->
+                FleetSession(machine = machine, sessionId = id, jobId = "j-$id", name = id, profile = profileOf[id], otherIds = otherIds[id].orEmpty(), state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", promptHooks = all.map { it.first })
+            }.toTypedArray(),
             other?.let { row().copy(sessionId = "s2", jobId = "j2", name = "bakery assistant", board = BoardInfo("bakery", 1, "${it.hashCode()}", "/home/user/j2/board.json")) },
         )
 
         private fun snapshot() = Snapshot(
-            machines = listOf(MachineInfo(name = machine, online = online, capabilities = if (once) listOf(Capability.REPLY_ONCE) else emptyList())),
-            serverCapabilities = if (once) listOf(Capability.REPLY_ONCE) else emptyList(),
+            machines = listOf(MachineInfo(name = machine, online = online, capabilities = listOf(Capability.PROMPT_ANSWERS) + if (once) listOf(Capability.REPLY_ONCE) else emptyList())),
+            serverCapabilities = listOf(Capability.PROMPT_ANSWERS) + if (once) listOf(Capability.REPLY_ONCE) else emptyList(),
             sessions = if (online) rows() else emptyList(),
             offlineSessions = if (online) emptyList() else rows().map { it.copy(offlineSince = 1) },
         )
@@ -246,7 +264,7 @@ class BoardViewModelTest {
 
         fun open(start: Boolean = true, session: String = "s1"): BoardViewModel {
             if (start) repo.start()
-            return BoardViewModel(session, repo, boards, clock, ticks).also { scope.runCurrent() }
+            return BoardViewModel(session, repo, boards, clock, ticks, prompts).also { scope.runCurrent() }
         }
 
         /** The screen of [vm] is left, and gone. */
@@ -1974,5 +1992,74 @@ class BoardViewModelTest {
         advanceTimeBy(Presence.LINGER_MS * 2)
         assertEquals(Link.Live, f.repo.state.value.link)
         assertEquals(listOf("Q1: 1"), f.replies)
+    }
+
+    private fun managing(vararg ids: String) = """{"v":1,"title":"shop","manages":[${ids.joinToString(",") { "\"$it\"" }}],"questions":[${q("Q1")},${q("Q2")}]}"""
+
+    /** The prompt that [vm] shows was read, and is allowed. */
+    private fun TestScope.allow(f: Fleet, vm: BoardViewModel): Boolean {
+        val at = vm.now.current!!.prompt!!
+        val x = at.prompts.first!!
+        f.prompts.shown(at.session.sessionId, x.id, x.digest)
+        f.prompts.readAll(at.session.sessionId, x.id, x.digest)
+        advanceTimeBy(Prompts.SETTLE_MS + 1)
+        return f.prompts.allow(at.session.sessionId, x.id, x.digest).also { runCurrent() }
+    }
+
+    @Test
+    fun aSessionThatStandsStillComesFirst() = runTest {
+        val f = Fleet(this)
+        f.file = managing("a", "b", "old-c", "d", "s1")
+        f.standing = mapOf("a" to listOf("p1" to 90L), "b" to listOf("p2" to 10L), "c" to listOf("p3" to 50L), "d" to listOf("p4" to 1L), "e" to listOf("p5" to 1L))
+        // Under another id; of another profile; and one that it doesn't look after.
+        f.otherIds = mapOf("c" to listOf("old-c"))
+        f.profileOf = mapOf("d" to "claude-work")
+        val vm = f.open()
+        assertEquals(listOf("prompt:b", "prompt:c", "prompt:a", "Q1", "Q2"), vm.now.items.map { it.id }, "the oldest first")
+        assertEquals("prompt:b", vm.shown)
+        assertEquals(5, vm.now.waiting)
+        assertTrue(allow(f, vm))
+        assertEquals("""b {"id":"p2","digest":"p2","decision":"allow"}""", f.log.last())
+        assertEquals("prompt:c", vm.shown, "the next in line")
+        assertEquals("b", vm.now.taken!!.session.name)
+        assertEquals(4, vm.now.waiting)
+        assertTrue(f.log.none { it.startsWith("s1 ") }, "not through the session of the board")
+    }
+
+    @Test
+    fun aQuestionThatComesUpWhereAPromptStoodIsNotAnsweredByThatFinger() = runTest {
+        val f = Fleet(this)
+        f.hurried = true
+        f.file = managing("a")
+        f.standing = mapOf("a" to listOf("p1" to 1L))
+        val vm = f.open()
+        advanceTimeBy(10_000)
+        assertTrue(allow(f, vm))
+        assertEquals("Q1", vm.shown)
+        assertTrue(!vm.yes("Q1"))
+        advanceTimeBy(BoardViewModel.SETTLE_MS)
+        assertTrue(vm.yes("Q1"))
+    }
+
+    @Test
+    fun aPromptThatComesDoesntTakeTheQuestionShown() = runTest {
+        val f = Fleet(this)
+        f.file = managing("a")
+        val vm = f.open()
+        vm.select("Q2")
+        f.standing = mapOf("a" to listOf("p1" to 1L))
+        f.push()
+        assertEquals("Q2", vm.shown)
+        assertEquals("prompt:a", vm.now.items.first().id)
+        // Seen, and answered there: it stays while it is on screen, and doesn't count.
+        vm.select("prompt:a")
+        f.prompts.shown("a", "p1", "p1")
+        f.standing = emptyMap()
+        f.push()
+        assertEquals(Stand.PromptOver, vm.now.items.firstOrNull { it.id == "prompt:a" }?.stand ?: Stand.PromptOver)
+        assertEquals(2, vm.now.waiting)
+        // Its screen gone, nothing of it is kept.
+        f.close(vm)
+        assertTrue(f.prompts.of("a").value.items.isEmpty())
     }
 }
