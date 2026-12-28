@@ -205,8 +205,8 @@ struct Seen {
     /// ([`Detector::told_question`]): one that comes back from another session's board is no news
     /// then.
     question: Option<(Question, bool)>,
-    /// While it waits with a question of its own (or by a guess the owner knows): since when, and whether it was already waiting
-    /// when first seen.
+    /// While it waits with a question of its own (or by a guess the owner knows): since when, and
+    /// whether it was already waiting when first seen.
     since: Instant,
     baseline: bool,
     busy: bool,
@@ -279,13 +279,19 @@ impl Detector {
             let told = before
                 .and_then(|b| b.question.as_ref())
                 .zip(question.as_ref())
-                .is_some_and(|((was, told), now)| (*told || by_board) && was.is(now));
+                .is_some_and(|((was, told), now)| (*told || by_board) && was.is(now))
+                // Stopped by a sign-in or a limit since, which may leave the words as they were.
+                && !(before.is_some_and(|b| b.guessed) && own && !covers::read_in_text(&s.info));
             let own_new = own && !before.is_some_and(|b| b.own) && !told;
             // A wait goes on from where it started; one already going in a machine's first
             // report started when, nobody knows. A question of its own is another one than those on
             // its board. A guess the owner was told of stays one while its board comes and goes.
             let (since, baseline) = match before {
                 Some(b) if b.own && own => (b.since, b.baseline),
+                // One wait with the questions on that board.
+                Some(Seen { board: Some(a), .. }) if told && by_board && own => {
+                    (a.since, a.baseline)
+                }
                 Some(b) if told && (b.own || b.guessed) && (own || guessed) => {
                     (b.since, b.baseline)
                 }
@@ -354,14 +360,15 @@ impl Detector {
                 && agents.is_some()
                 && !had_to_wait
                 && recent(had.and_then(|b| b.first));
-            let stopped_asking = before.is_some_and(|b| b.own) && !own;
+            // A guess that counts no more, as its board is live again, was not answered.
+            let stopped_asking = before.is_some_and(|b| b.own) && !own && !guessed;
             let board = match &s.info.board {
                 Some(b) if b.waiting == 0 => None,
                 Some(b) if on_board => {
                     let old = had.filter(|_| had_board).cloned();
                     let mut a = old.unwrap_or_else(|| Asked {
                         open: b.waiting,
-                        version: String::new(),
+                        version: b.version.clone(),
                         live: true,
                         away: None,
                         since: now,
@@ -370,9 +377,9 @@ impl Detector {
                         reminded: false,
                         told: !known_machine,
                     });
-                    // More to answer, or the owner just answered another question of it: that may
-                    // bring new reminders, but never puts off the next one.
-                    let more = b.waiting > a.open;
+                    // More to answer, or something else, or the owner just answered another
+                    // question of it: that may bring new reminders, but never puts off the next one.
+                    let more = b.waiting > a.open || b.version != a.version;
                     if a.reminded && (more || stopped_asking) {
                         (a.since, a.reminded) = (now, false);
                     }
@@ -1082,9 +1089,9 @@ mod tests {
                 (1, Working, "", live, NEEDS, Some(0)),
                 (2, Blocked, GUESS, live, &[], Some(1)),
                 // The list shows it by the guess, so it is reminded of.
-                (12, Blocked, GUESS, stale, &[], Some(10)),
+                (12, Blocked, GUESS, stale, &[], Some(11)),
                 (13, Blocked, GUESS, live, &[], Some(12)),
-                (23, Blocked, GUESS, stale, &[], Some(21)),
+                (23, Blocked, GUESS, stale, &[], Some(22)),
                 // The same words after another turn are said anew.
                 (24, Working, "", stale, &[], None),
                 (25, Blocked, GUESS, stale, NEEDS, Some(0)),
@@ -1095,6 +1102,25 @@ mod tests {
         d.next(&snap(vec![with_board(Blocked, GUESS, true, 1)]), t0);
         let t = d.next(&snap(vec![with_board(Blocked, GUESS, false, 1)]), t0);
         assert_eq!(t.len(), 1);
+    }
+
+    /// The words may stay as they were when a limit stops the session.
+    #[test]
+    fn a_stop_by_a_limit_after_a_guess_pushes() {
+        use SessionState::{Blocked, Working};
+        let now = Instant::now();
+        let mut d = seen(with_board(Working, "", true, 0), now);
+        d.next(&snap(vec![with_board(Working, "", true, 1)]), now);
+        d.told_question("a");
+        let guess = || with_board(Blocked, GUESS, true, 1);
+        for _ in 0..2 {
+            assert!(d.next(&snap(vec![guess()]), now).is_empty());
+        }
+        let mut stopped = guess();
+        stopped.info.detail = Some("You've hit your session limit \u{b7} resets 3pm".into());
+        let t = d.next(&snap(vec![stopped.clone()]), now);
+        assert_eq!(events(&t), [("a", PushEvent::NeedsInput)]);
+        assert!(d.next(&snap(vec![stopped]), now).is_empty(), "once");
     }
 
     /// An empty board says nothing of what is read in the text: that is news once it counts, but
@@ -1167,16 +1193,19 @@ mod tests {
             assert_eq!(at(1205, Some((true, "v4")), &mut d), (1, 0));
         }
         // First seen stale by a new server: another one is news from the start.
-        for (version, news) in [("", 0), ("v2", 1)] {
-            let mut d = seen(with_board(SessionState::Working, "", false, 1), t0);
-            d.next(
-                &snap(vec![with_board(SessionState::Working, "", false, 1)]),
-                t0,
-            );
-            let mut s = with_board(SessionState::Working, "", true, 1);
+        let of = |live, version: &str| {
+            let mut s = with_board(SessionState::Working, "", live, 1);
             s.info.board.as_mut().unwrap().version = version.into();
-            assert_eq!(d.next(&snap(vec![s]), t0).len(), news);
+            s
+        };
+        for (version, news) in [("v1", 0), ("v2", 1)] {
+            let mut d = seen(of(false, "v1"), t0);
+            assert!(d.next(&snap(vec![of(false, "v1")]), t0).is_empty());
+            let t = d.next(&snap(vec![of(true, version)]), t0);
+            assert_eq!(t.len(), news, "{version}");
         }
+        // One that is live then is reminded of once.
+        assert!(seen(of(true, "v1"), t0).waits()[0].0.baseline);
     }
 
     #[test]

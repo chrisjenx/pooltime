@@ -4853,9 +4853,13 @@ mod tests {
         assert_eq!(bodies(&fake), ["Needs your input"]);
     }
 
-    /// A question every 10 minutes for 4 hours, with a reminder every 30.
-    #[tokio::test]
-    async fn a_board_that_keeps_growing_is_reminded_of() {
+    /// The minutes of `s0`'s pushes, and of its reminders (one every 30 minutes, to one phone),
+    /// with a look a minute. `at`: what it is at then (`needs` if blocked), and its board (live,
+    /// open, version).
+    fn told_over(
+        minutes: u32,
+        at: impl Fn(u32) -> (Option<&'static str>, (bool, u32, &'static str)),
+    ) -> (Vec<u32>, Vec<u32>) {
         let t0 = Instant::now();
         let device = PushToken {
             token: "t".into(),
@@ -4866,18 +4870,25 @@ mod tests {
                 ..PushPrefs::default()
             }),
         };
-        let mut detector = Detector::default();
-        let mut reminders = Reminders::default();
-        let (mut pushes, mut reminded) = (0, Vec::new());
-        for minute in 0..=240u32 {
+        let (mut detector, mut reminders) = (Detector::default(), Reminders::default());
+        let (mut pushed, mut reminded) = (Vec::new(), Vec::new());
+        for minute in 0..=minutes {
             let now = t0 + Duration::from_secs(60 * u64::from(minute));
-            let mut s = info("s0", SessionState::Working, "claude-work", "Work");
+            let (needs, (live, waiting, version)) = at(minute);
+            let state = needs.map_or(SessionState::Working, |_| SessionState::Blocked);
+            let mut s = info("s0", state, "claude-work", "Work");
+            s.needs = needs.map(str::to_owned);
             s.board = Some(crate::fleet::proto::SessionBoard {
-                live: true,
-                waiting: minute / 10,
+                live,
+                waiting,
+                version: version.into(),
                 ..Default::default()
             });
-            pushes += detector.next(&snap_of(vec![s]), now).len();
+            for t in detector.next(&snap_of(vec![s]), now) {
+                assert!(t.asks);
+                detector.told_question("s0");
+                pushed.push(minute);
+            }
             let waits: Vec<Wait> = detector.waits().iter().map(|(w, _)| w.clone()).collect();
             for due in reminders.due(now, &waits, std::slice::from_ref(&device)) {
                 reminders.sent(&due);
@@ -4885,8 +4896,76 @@ mod tests {
                 reminded.push(minute);
             }
         }
-        assert_eq!(pushes, 1);
+        (pushed, reminded)
+    }
+
+    #[test]
+    fn a_board_that_keeps_growing_is_reminded_of() {
+        // A question every 10 minutes for 4 hours.
+        let (pushed, reminded) = told_over(240, |m| (None, (true, m / 10, "v")));
+        assert_eq!(pushed, [10]);
         assert_eq!(reminded, [40, 80, 120, 160, 200, 240]);
+    }
+
+    /// The owner was told, and nothing changes but that the board comes and goes.
+    #[test]
+    fn a_guess_beside_a_board_that_comes_and_goes_is_reminded_of_as_one_wait() {
+        const GUESS: &str = "answer the question in that session";
+        let every_other_minute: fn(u32) -> bool = |m| m % 2 == 0;
+        let naps: fn(u32) -> bool = |m| m % 60 < 40;
+        for (hours, live) in [(8, every_other_minute), (12, naps)] {
+            let told = told_over(60 * hours, |m| match m {
+                0 => (None, (true, 0, "v0")),
+                1 => (None, (true, 1, "v1")),
+                m => (Some(GUESS), (live(m), 1, "v1")),
+            });
+            assert_eq!(told, (vec![1], vec![31, 61, 91]), "{hours}");
+        }
+    }
+
+    #[test]
+    fn a_question_in_place_of_another_brings_new_reminders_and_no_push() {
+        let told = told_over(400, |m| {
+            let version = if m < 100 { "a" } else { "b" };
+            (None, (true, m.min(1), version))
+        });
+        assert_eq!(told, (vec![1], vec![31, 61, 91, 130, 160, 190]));
+    }
+
+    /// Its board's next reminder does not come right after the owner answered it.
+    #[test]
+    fn an_answer_to_its_own_question_starts_its_boards_reminders_over() {
+        let told = told_over(150, |m| {
+            let asks = (40..50).contains(&m).then_some("answer: A? (A / B)");
+            (asks, (true, m.min(1), "v"))
+        });
+        assert_eq!(told, (vec![1, 40], vec![31, 80, 110, 140]));
+    }
+
+    #[tokio::test]
+    async fn a_reminder_that_went_out_lets_more_questions_bring_new_ones() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        let at = |waiting| {
+            let mut s = info("s0", SessionState::Working, "claude-work", "Work");
+            s.board = Some(crate::fleet::proto::SessionBoard {
+                live: true,
+                waiting,
+                ..Default::default()
+            });
+            snap_of(vec![s])
+        };
+        let (mut detector, mut reminders) = (Detector::default(), Reminders::default());
+        let long_ago = Instant::now() - Duration::from_secs(3600);
+        detector.next(&at(0), long_ago);
+        assert_eq!(detector.next(&at(1), long_ago).len(), 1);
+        let waits = detector.waits().to_vec();
+        let tally = remind_round(&state, &at(1), &waits, &mut reminders, &mut detector).await;
+        assert_eq!(tally.sent, 1);
+        let now = Instant::now();
+        assert!(detector.next(&at(2), now).is_empty());
+        assert_eq!(detector.waits()[0].0.since, now);
     }
 
     /// What the phone shows of a flag and a board by one push stays while either stands.
