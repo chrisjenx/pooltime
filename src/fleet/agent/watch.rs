@@ -1,5 +1,5 @@
 //! Wakes the report loop as soon as Claude Code changes what a report shows (a session's name,
-//! colour, state, order or pins), instead of on the next tick, the way `claude agents` follows
+//! colour, state, order, board or pins), instead of on the next tick, the way `claude agents` follows
 //! its own files.
 
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::Notify;
 
 /// Watch `<config>/jobs` and call `wake` on each change to a session's `state.json` or
-/// `stateOrder`, the pins, or a session folder coming or going. `None` while the folder doesn't
+/// `stateOrder`, its board, the pins, or a session folder coming or going. `None` while the folder doesn't
 /// exist yet (no session has run) or can't be watched; the report loop's tick still runs.
 pub fn start(jobs: &Path, wake: Arc<Notify>) -> Option<RecommendedWatcher> {
     if !jobs.is_dir() {
@@ -30,9 +30,9 @@ pub fn start(jobs: &Path, wake: Arc<Notify>) -> Option<RecommendedWatcher> {
     Some(watcher)
 }
 
-/// Whether a change at `path` can change a report: `<jobs>/<id>` itself, its `state.json` or
-/// `stateOrder`, or `<jobs>/pins.json`. Transcripts and temporary files are ignored, since they
-/// change all the time while a session works.
+/// Whether a change at `path` can change a report: `<jobs>/<id>` itself, its `state.json`,
+/// `stateOrder` or board (`tmp/board.json`), or `<jobs>/pins.json`. Transcripts and other
+/// temporary files are ignored, since they change all the time while a session works.
 fn relevant(jobs: &Path, path: &Path) -> bool {
     // FSEvents reports `/private/var/...` for `/var/...`; compare from `jobs/` on.
     let rel: PathBuf = match path.strip_prefix(jobs) {
@@ -50,6 +50,7 @@ fn relevant(jobs: &Path, path: &Path) -> bool {
     match parts.as_slice() {
         [one] => *one == "pins.json" || !one.to_string_lossy().contains('.'),
         [_, file] => *file == "state.json" || *file == "stateOrder",
+        [_, tmp, file] => *tmp == "tmp" && *file == crate::fleet::claude::board::FILE,
         _ => false,
     }
 }
@@ -121,6 +122,7 @@ mod tests {
             "/c/jobs/ab12cd34",
             "/c/jobs/ab12cd34/state.json",
             "/c/jobs/ab12cd34/stateOrder",
+            "/c/jobs/ab12cd34/tmp/board.json",
             "/c/jobs/pins.json",
             "/private/c/jobs/ab12cd34/state.json",
         ] {
@@ -130,6 +132,10 @@ mod tests {
             "/c/jobs/ab12cd34/timeline.jsonl",
             "/c/jobs/ab12cd34/state.json.tmp.1",
             "/c/jobs/ab12cd34/tmp/x",
+            "/c/jobs/ab12cd34/tmp/.board.json.tmp",
+            "/c/jobs/ab12cd34/tmp/repo/board.json",
+            "/c/jobs/ab12cd34/other/board.json",
+            "/c/jobs/ab12cd34/board.json",
             "/c/jobs/pins.json.tmp",
             "/c/other/state.json",
         ] {
@@ -147,6 +153,24 @@ mod tests {
         // Let the watcher settle before the change it should see.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         std::fs::write(jobs.join("ab12cd34/state.json"), "{}").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
+            .await
+            .expect("woken by the change");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_board_wakes_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = dir.path().join("jobs");
+        let tmp = jobs.join("ab12cd34/tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wake = Arc::new(Notify::new());
+        let _w = start(&jobs, wake.clone()).expect("watching");
+        // Let the watcher settle, and drop any wake for the folders just made: only the board's
+        // counts.
+        let quiet = std::time::Duration::from_millis(300);
+        while tokio::time::timeout(quiet, wake.notified()).await.is_ok() {}
+        crate::fsutil::atomic_write_relaxed(&tmp.join("board.json"), b"{}", 0o600).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
             .await
             .expect("woken by the change");

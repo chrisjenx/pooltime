@@ -1320,6 +1320,9 @@ referenced by this session and not under this machine's repos, temp folders or s
 folders`; a named one in a place that is never sent answers `PATH is referenced by this session
 but not under …`, with the reason. Without `session` (older apps and servers) nothing changes.
 
+The pictures and pages on the session's [board](#a-sessions-board) count as named by a tool call,
+under these same rules and no others.
+
 **A name the session wrote elsewhere.** The app links a bare file name in a message
 (`profile-compare.html` in a code span) by joining it to the session's folder, but the session may
 have written the file somewhere else (a tool's own folder, say). When a request with `session`
@@ -1368,6 +1371,79 @@ the profiles shown; otherwise you are in the list, which says why, as it does wh
 machine is offline or it is moving. A link to the session you are in, and any other `pooltime:`
 link, does nothing. In a session on the view's own machine clicks are Claude Code's, these links'
 too.
+
+### A session's board
+
+A session can keep a list of questions for its owner, its **board**, by writing `board.json` in its
+job folder's `tmp` (`$CLAUDE_JOB_DIR/tmp/board.json`). To change it, write a new file beside it and
+rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` does
+not show boards yet.
+
+```json
+{
+  "v": 1,
+  "title": "shop",
+  "at": 1798400000,
+  "questions": [
+    {
+      "id": "Q29",
+      "text": "Build the card like this?",
+      "detail": "markdown, may be empty",
+      "why": "Less to read, as you asked.",
+      "at": 1798396000,
+      "from": {"name": "Shop: cards", "session": "<session id>"},
+      "prepared": true,
+      "state": "open",
+      "options": [{"label": "Yes", "send": "Q29: 1", "pick": true, "description": ""}],
+      "own_words": "Q29: ",
+      "pictures": [{"path": "/path/to/1.png", "caption": "After", "said": "bigger please"}],
+      "said": [{"text": "bigger please", "where": "Shop: cards"}],
+      "page": "/path/to/index.html"
+    }
+  ]
+}
+```
+
+- Only `v` (always 1), and a question's `id` and `text`, must be there; any other field may be missing
+  or `null`. Unknown fields are ignored.
+- `state` is `open` (also when it is missing) or `kept`: answered, but not yet with the session that
+  asked; `answer` then holds the words.
+- An answer is a plain reply to the session: an option's `send`, or `own_words` followed by what
+  you typed.
+- The file is at most 256 KiB, a regular file, and neither it, its `tmp` nor the job folder is a
+  link: no file in a repository is a board. Code the session runs from a repository can still write
+  one, as it can do anything else the session can.
+- Anything else is no board, without an error in a view. That includes a file that is not valid JSON,
+  such as one with half an emoji (`"\ud83d"`) where a text was cut: cut texts between whole
+  characters. The agent logs such a file at `debug`, once per content, with the job and the place but
+  no text.
+
+The agent reports only this on the session, and leaves `board` out when there is none:
+
+```json
+"board": {
+  "title": "shop",
+  "waiting": 1,
+  "version": "5f0c2a9be1d34c77",
+  "path": "/path/to/profile/jobs/<id>/tmp/board.json"
+}
+```
+
+`title` is one line of at most 120 characters without invisible or direction-changing ones (empty when
+nothing is left), `waiting` counts the open questions, and `version` is
+made from the content, so it changes exactly when that does, not when the file is only touched. A
+changed board is reported as soon as a renamed session is (the agent watches the job folders;
+without a watch, at its next look, every 2 s), and read again only when its file changed. A view
+gets the file itself, and the pictures and pages it names, with
+`GET /fleet/v1/files/{machine}?path=PATH&session=ID`: the board lies in the session's job folder, and
+what it names opens [as a file the session names](#files-from-remote-sessions) does. So a picture in
+a hidden folder (`.scratch/show/1.png` in a worktree) opens while any session of the profile that is
+working or blocked has its folder in that worktree, and after that only when its repo is one of the
+machine's repos or under a repo root. A picture in the job's own `tmp` opens for as long as the
+session is listed.
+
+A move does not carry the board (it is in the job's `tmp`), nor counts it among the files the session
+should save first: the session writes it again on the new machine. The text of a board is never logged.
 
 ## Uploads from the phone app
 
@@ -6652,7 +6728,8 @@ An agent sends the server, and the server passes to every view:
   command line); its worktrees (path, branch, size, state) and what cleanup
   removed; the state of shared Claude files;
 - for each session: name, folder, project, state, the row summary and the question it asks, what it
-  [needs you for](#sessions-that-need-you-while-they-work), PR numbers, links and check status, colour, branch and times;
+  [needs you for](#sessions-that-need-you-while-they-work), the title and number of open questions of
+  its [board](#a-sessions-board) and that file's path, PR numbers, links and check status, colour, branch and times;
 - the message of a session's `PushNotification` call, for your phone.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names
   of the files left out of the pack (never their contents).
