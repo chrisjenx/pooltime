@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::log::{Action, Decision};
 use crate::fleet::agent::usage::simulators::Users;
-use crate::fleet::agent::usage::{attached, feeds_another, Proc, DISPOSABLE, SIMULATOR};
+use crate::fleet::agent::usage::{attached, feeds_nobody, Proc, DISPOSABLE, SIMULATOR};
 
 pub const ID: &str = "processes";
 
@@ -113,8 +113,9 @@ struct Lost {
 }
 
 /// Finds what to stop. Kept between passes: whether a process made progress takes two looks.
-#[derive(Default)]
 pub struct Reaper {
+    /// [`feeds_nobody`], but in tests with made-up processes.
+    feeds_nobody: fn(u32) -> bool,
     /// Processor time each waiting filter had used, and since when that hasn't changed.
     still: HashMap<Id, (u64, Instant)>,
     /// The shells waiting for a file that can't come.
@@ -123,6 +124,18 @@ pub struct Reaper {
     asked: HashSet<Id>,
     /// Simulators that didn't shut down, and when.
     failed: HashMap<Id, Instant>,
+}
+
+impl Default for Reaper {
+    fn default() -> Reaper {
+        Reaper {
+            feeds_nobody,
+            still: HashMap::new(),
+            lost: HashMap::new(),
+            asked: HashSet::new(),
+            failed: HashMap::new(),
+        }
+    }
 }
 
 impl Reaper {
@@ -274,7 +287,7 @@ impl Reaper {
         // Asked last, as it takes a moment: what reads its output would find that at an end.
         now.duration_since(seen.since) >= LOST_FOR
             && seen.pauses >= LOST_LOOKS
-            && !feeds_another(p.pid)
+            && (self.feeds_nobody)(p.pid)
     }
 
     /// Notes that `stop` was carried out (or, in report mode, logged).

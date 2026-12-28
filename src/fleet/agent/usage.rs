@@ -725,10 +725,10 @@ pub(super) fn stdin_id(pid: u32) -> Option<String> {
     platform::stdin_id(pid)
 }
 
-/// Whether what a process writes goes to another one, which may end or act when it stops: its
-/// output is a pipe or a socket.
-pub(super) fn feeds_another(pid: u32) -> bool {
-    platform::feeds_another(pid)
+/// Whether what a process writes goes to a file or a terminal, known for sure. Into a pipe or a
+/// socket it goes to another process, which may end or act when this one stops.
+pub(super) fn feeds_nobody(pid: u32) -> bool {
+    platform::feeds_nobody(pid)
 }
 
 impl Watch {
@@ -1000,9 +1000,9 @@ mod platform {
         id.filter(|_| kind == "unix")
     }
 
-    pub fn feeds_another(pid: u32) -> bool {
+    pub fn feeds_nobody(pid: u32) -> bool {
         let kind = descriptor(pid, "1").map(|(kind, _)| kind);
-        kind.is_some_and(|k| matches!(k.as_str(), "PIPE" | "FIFO" | "unix"))
+        kind.is_some_and(|k| matches!(k.as_str(), "CHR" | "REG"))
     }
 
     /// What descriptor `n` is, and which one. Asked rarely (of a process that has waited long), so
@@ -1192,10 +1192,10 @@ mod platform {
         link.starts_with("socket:").then(|| link.into_owned())
     }
 
-    pub fn feeds_another(pid: u32) -> bool {
+    pub fn feeds_nobody(pid: u32) -> bool {
         use std::os::unix::fs::FileTypeExt;
         let kind = std::fs::metadata(format!("/proc/{pid}/fd/1")).map(|m| m.file_type());
-        kind.is_ok_and(|k| k.is_fifo() || k.is_socket())
+        kind.is_ok_and(|k| k.is_char_device() || k.is_file())
     }
 
     fn what(dir: &Path, name: &str) -> What {

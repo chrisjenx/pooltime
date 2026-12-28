@@ -429,7 +429,19 @@ fn lost_shell(folder: &Path, n: u32) -> Vec<Proc> {
 
 /// The pids stopped over 31 looks, `gap` apart, of what `look` gives.
 fn over_looks(gap: Duration, look: impl Fn(u32) -> Vec<Proc>) -> Vec<u32> {
-    let mut reaper = Reaper::default();
+    looked_over(|_| true, gap, look)
+}
+
+/// The same with `feeds_nobody` for [`Reaper::feeds_nobody`].
+fn looked_over(
+    feeds_nobody: fn(u32) -> bool,
+    gap: Duration,
+    look: impl Fn(u32) -> Vec<Proc>,
+) -> Vec<u32> {
+    let mut reaper = Reaper {
+        feeds_nobody,
+        ..Reaper::default()
+    };
     let start = Instant::now();
     let mut stopped = Vec::new();
     for n in 0..=30 {
@@ -511,6 +523,9 @@ fn a_waiting_shell_stays_when_its_file_may_come_or_it_does_more() {
     spared("it waits for nothing known", &|_, p| {
         p[0].what.waits_in = None
     });
+    // What it writes to can't be told: there is no such process.
+    let real = Reaper::default().feeds_nobody;
+    assert!(looked_over(real, MINUTE, |n| lost_shell(&gone, n)).is_empty());
     // Looks that don't follow each other say nothing of the time between.
     assert!(over_looks(5 * MINUTE, |n| lost_shell(&gone, n)).is_empty());
 }
@@ -540,7 +555,8 @@ fn left_waiting(output: &str) -> Left {
     std::fs::create_dir_all(&cwd).unwrap();
     let file = temp.path().join(".tmpAbC123/go");
     let wait = format!("while [ ! -e {} ]; do sleep 0.01; done", file.display());
-    let own = "echo $$ > pid.new; mv pid.new pid; exec /bin/sh -c \"$1\"";
+    // The limit ends it by itself should this test be killed, or panic before it knows the pid.
+    let own = "ulimit -t 60; echo $$ > pid.new; mv pid.new pid; exec /bin/sh -c \"$1\"";
     let start = format!("/bin/sh -c '{own}' sh \"$1\" 2>/dev/null {output} &");
     // The shell between ends, and leaves it to nobody.
     let ok = Command::new("/bin/sh")
