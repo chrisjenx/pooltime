@@ -302,6 +302,11 @@ class Store:
             raise Refused(f"{q['id']} was not asked about {request['id']}.")
         return self.passed(rid, stage, "owner", f'you: "{q["answer"][:60]}" to "{q["text"][:50]}" ({time.strftime("%-d %b", time.localtime(q["answered_at"]))})')
 
+    def owner_there(self, name):
+        """When the owner last wrote in that session themselves, if that was in the last four hours: it isn't cleaned up under them."""
+        wrote = max((m["at"] for m in self.messages() if m.get("source") == f"worker {name}"), default=0)
+        return wrote if now() - wrote < QUIET else None
+
     def one_job(self, data, request, names):
         """A session has one job from its start to its end: what isn't a part of it goes to a new one."""
         top = request["parent"] or request["id"]

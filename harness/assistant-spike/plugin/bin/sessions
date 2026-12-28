@@ -121,8 +121,8 @@ def main():
         had = store.holding(s["name"])
         if had:
             why.append(f"it is still needed for {', '.join(r['id'] + ' at ' + r['stage'] for r in had)}. Is its part finished? Then pass that stage (`asks pass`) and ask again")
-        wrote = max((m["at"] for m in store.messages() if m.get("source") == f"worker {s['name']}"), default=0)
-        if now() - wrote < 4 * 3600:
+        wrote = store.owner_there(s["name"])
+        if wrote:
             why.append(f"the owner wrote there at {time.strftime('%H:%M', time.localtime(wrote))}: give it four hours, or ask them")
         with store.lock():
             store.write("safe.json", {**store.read("safe.json", {}), s["id"]: {"safe": not why, "at": now()}})

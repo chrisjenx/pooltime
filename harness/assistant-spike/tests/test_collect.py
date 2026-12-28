@@ -525,6 +525,16 @@ class Collect(unittest.TestCase):
             self.took(session(**old))
         self.assertEqual(sum("nothing left to do: cart" in e for e in self.events()), 1)
 
+    def test_a_session_the_owner_wrote_in_is_left_alone_for_four_hours(self):
+        old = {"state": "done", "tempo": "idle", "written": int(time.time()) - 1300}
+        self.s.hear("and what about the tags", source="worker cart", note=True, at=int(time.time()) - 3 * 3600)
+        for _ in range(3):
+            self.took(session(**old))
+        self.assertFalse(any("nothing left" in e for e in self.events()))
+        with mock.patch.object(st, "QUIET", 2 * 3600):  # the time is over
+            self.took(session(**old))
+        self.assertEqual(sum("nothing left to do: cart" in e for e in self.events()), 1)
+
     def test_a_session_waits_for_the_owners_look(self):
         self.s.change("stages", lambda d: d.update(stages=[{"name": "built", "group": "moving"}, {"name": "look", "group": "yours"}, {"name": "out", "group": "done", "check": "in-release"}]) or [])
         rid = self.s.change("added", lambda d: self.s.new(d, {"title": "Tidy", "words": "tidy", "who": ["cart"]}))["id"]

@@ -230,7 +230,7 @@ class Collector:
             done = s["state"] == "done" and self.at_work_for_us(s)  # it says it is finished with what it was given: soon, not in 20 minutes
             self.event(state, f"{'finished' if done else 'idle'}: {name}: {one_line(s['said'].splitlines()[-1] if s['said'] else s['detail'])}",
                        key=f"idle:{sid}:{last}", idle=sid, hold=DONE if done else None)
-        if not active and not s["running"] and not s["needs"] and not s["dialogs"] and now() - last > IDLE and not self.store.holding(name):
+        if not active and not s["running"] and not s["needs"] and not s["dialogs"] and now() - last > IDLE and not self.store.holding(name) and not self.store.owner_there(name):
             self.event(state, f"nothing left to do: {name}. Clean it up now: `sessions safe-to-remove \"{name}\"`, then `fleet_remove`.", key=f"over:{sid}:{last}")
         if s["state"] == "working" and not active and now() - last > STILL and before.get("still") != last:
             self.event(state, f"still for {(now() - last) // 3600}h though it says it works: {name}: {one_line(s['detail'])}", key=f"still:{sid}:{last}")
