@@ -153,6 +153,8 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
         /** The question its owner was told of last, while the session still asks it. */
         val told: Question?,
         val at: Long,
+        /** It asked only by a guess, beside its live board. */
+        val guessed: Boolean = false,
     ) {
         val waits get() = alerts && (blocked || flags.isNotEmpty() || open)
 
@@ -178,7 +180,9 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
             val boardFirst = onBoard && knownBoard == null
             val blocked = s.state == SessionState.Blocked && s.with == null
             val question = questionOf(s)
-            val told = was?.told?.takeIf { s.unsettled || question?.same(it) == true }
+            // Beside a live board only a guess doesn't count: a limit or a sign-in stopped it since, which may leave the words.
+            val stopped = was?.guessed == true && blocked && s.board?.live == true
+            val told = was?.told?.takeIf { !stopped && (s.unsettled || question?.same(it) == true) }
             val flags = flagsOf(s, was)
             val flag = flags.lastOrNull()?.takeIf { f -> was?.flags.orEmpty().none { sameAsk(it, f) } }
             val flagUp = if (flag != null) at.takeIf { before != null } else was?.flagUp
@@ -204,6 +208,7 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
                 // A guess speaks of what is on the live board, so the alert for that told of it.
                 told = if (alerts && (blocked || (onBoard && s.guess != null))) question else told,
                 at = at,
+                guessed = s.guess != null,
             )
             now[s.sessionId] = w
             if (before == null || !alerts) continue

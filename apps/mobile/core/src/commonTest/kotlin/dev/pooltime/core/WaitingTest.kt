@@ -209,6 +209,35 @@ class WaitingTest {
         assertEquals(listOf("Answer on the board"), auto.next(guess(false)))
     }
 
+    /** A limit or a sign-in stops a session, and may leave the words that were a guess until then. */
+    @Test
+    fun aStopWithTheWordsOfAGuessIsNewsBesideTheLiveBoard() {
+        for (questions in listOf(0, 1)) {
+            val stopped = s("a", SessionState.Blocked, "Shall I go on?").asking(questions)
+            val guess = dev.pooltime.core.sessions.byItsBoard(stopped.copy(guessed = true))
+            val f = Follow(works.asking(0))
+            // Its owner was told of the words.
+            f.next(stopped.asking(questions, live = false))
+            f.next(guess)
+            assertEquals(emptyList(), f.next(guess))
+            assertEquals(listOf("Shall I go on?"), f.next(stopped))
+            assertEquals(emptyList(), f.next(stopped))
+            // A reply to the guess that didn't take is no stop.
+            val g = Follow(works.asking(0))
+            g.next(stopped.asking(questions, live = false))
+            g.next(guess)
+            g.next(works.asking(questions).copy(unsettled = true))
+            g.next(guess)
+            assertEquals(emptyList(), g.next(stopped.asking(questions, live = false)))
+        }
+        // Nor is a question of its own that was on another session's board meanwhile.
+        val asks = which.asking(1)
+        val f = Follow(works.asking(1))
+        assertEquals(listOf("Which database?"), f.next(asks))
+        f.next(asks.copy(with = lead))
+        assertEquals(emptyList(), f.next(asks))
+    }
+
     /** Beside a board with nothing on it nobody was told of the guess, until it counts. */
     @Test
     fun aGuessBesideAnEmptyBoardAlertsOnceForEachTurn() {
