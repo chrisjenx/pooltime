@@ -299,7 +299,14 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         &session_id,
         job.as_ref(),
         transcript.as_deref(),
-        super::tune::current(config_dir, &job_id, pid),
+        super::tune::current(
+            config_dir,
+            &job_id,
+            job.as_ref()
+                .map(|j| j.respawn_flags.as_slice())
+                .unwrap_or_default(),
+            pid,
+        ),
     ));
     // A process that has ended leaves its shells in the job file.
     let background = job

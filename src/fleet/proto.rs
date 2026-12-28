@@ -133,6 +133,9 @@ pub mod capability {
     /// Changes a session's model and effort ([`super::Command::SetModel`]), reports
     /// [`super::SessionInfo::model_info`] and takes a dispatch's `effort`.
     pub const SESSION_MODEL: &str = "session_model";
+    /// Sends a session's requests on another model and effort without a restart
+    /// ([`super::Command::Tune`]) and reports [`super::ModelInfo::tuned`].
+    pub const TUNE: &str = "tune";
     /// Respawns sessions on the installed Claude Code ([`super::Command::Respawn`]) and reports
     /// [`super::SessionInfo::claude`].
     pub const RESPAWN: &str = "respawn";
@@ -1052,11 +1055,10 @@ pub struct ModelInfo {
     /// The effort of the session's last answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The model it was set to: by `fleet_tune` while it runs, else the `--model` it (re)starts
-    /// with (Claude Code keeps a session's own pick there).
+    /// The `--model` the session (re)starts with (Claude Code keeps a session's own pick there).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_flag: Option<String>,
-    /// The effort it was set to, likewise; none means the profile's default.
+    /// The `--effort` the session (re)starts with; none means the profile's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort_flag: Option<String>,
     /// What fixes the effort whatever is picked (`CLAUDE_CODE_EFFORT_LEVEL`).
@@ -1069,6 +1071,40 @@ pub struct ModelInfo {
     /// read anew.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+    /// What `fleet_tune` set for it, while that holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tuned: Option<Tuned>,
+}
+
+/// What the session's requests go out on since a `fleet_tune` ([`Command::Tune`]), over its own
+/// model and effort ([`ModelInfo::tuned`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tuned {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// What it ran on before.
+    pub from: ModelEffort,
+    /// Who set it: a session's name, or its machine.
+    pub by: String,
+    /// When (unix ms).
+    pub at: u64,
+    /// Since when it is off, as its requests went unanswered: the session is back on its own
+    /// (unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<u64>,
+}
+
+/// A model and an effort, as far as known.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelEffort {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// A model or effort change the agent applies when the session's turn ends
@@ -1093,11 +1129,10 @@ pub mod model_change {
     pub const APPLIED: &str = "applied";
     /// The session is stopped; it starts on the new choice with the next message.
     pub const NEXT_START: &str = "next_start";
-    /// The session is mid-turn (or, for a `tune`, open in a terminal); the agent restarts it on
-    /// the new choice when that ends.
+    /// The session is mid-turn; the agent restarts it on the new choice when the turn ends.
     pub const AFTER_TURN: &str = "after_turn";
     /// The running session's next model request goes out on it, without a restart
-    /// ([`Command::SetModel`]'s `tune`).
+    /// ([`Command::Tune`](super::Command::Tune)).
     pub const NEXT_REQUEST: &str = "next_request";
 }
 
@@ -4258,11 +4293,18 @@ pub enum Command {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
-        /// Asked for by a session (`fleet_tune`): one that runs the plugin's hook takes it with
-        /// its next model request, without a restart; any other as above, once no terminal has it
-        /// open. The user's own choice wins. Older agents take it as the user's.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        tune: bool,
+    },
+    /// Send the session's requests on another model and/or effort from the next one on
+    /// (`fleet_tune`), without a restart and with its own flags as they are. Refused where the
+    /// session runs without the pooltime plugin's hook.
+    Tune {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        /// Who asks ([`Tuned::by`]).
+        by: String,
     },
     /// Restart the session on the installed Claude Code (now, or when its work ends).
     Respawn {
@@ -4621,6 +4663,7 @@ impl Command {
             Command::Reply { .. } => Some(capability::REPLY),
             Command::Answer { .. } => Some(capability::DIALOG_ANSWERS),
             Command::SetModel { .. } => Some(capability::SESSION_MODEL),
+            Command::Tune { .. } => Some(capability::TUNE),
             Command::Respawn { .. } => Some(capability::RESPAWN),
             Command::MovePin { .. } => Some(capability::PIN),
             Command::ReadFile { .. } => Some(capability::FILES),
@@ -4737,6 +4780,9 @@ pub struct CommandResult {
     /// [`Command::SetModel`]'s and [`Command::Respawn`]'s answer: a [`model_change`] value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_change: Option<String>,
+    /// [`Command::Tune`]'s answer: what came of earlier choices, in sentences for the caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// [`Command::MoveSurvey`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub move_survey: Option<MoveSurvey>,
@@ -7409,7 +7455,6 @@ mod tests {
             session_id: "s1".into(),
             model: Some("sonnet".into()),
             effort: None,
-            tune: false,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(

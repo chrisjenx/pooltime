@@ -1535,11 +1535,11 @@ runs at most four page or file-list reads at a time.
 ## Model and effort
 
 Each session row carries `model_info`: the model and effort of its last answer (read from the end of
-its transcript) and how many tokens the conversation had with it, what it was set to (by
-`fleet_tune`, else the `--model`/`--effort` it restarts with: its job's `respawnFlags`, where Claude
-Code also keeps a `/model` or `/effort` picked in a terminal), an effort fixed by
-`CLAUDE_CODE_EFFORT_LEVEL`, and a change still waiting for its turn to end. Agents and servers with
-the `session_model` capability serve:
+its transcript) and how many tokens the conversation had with it, the `--model`/`--effort` it
+restarts with (its job's `respawnFlags`, where Claude Code also keeps a `/model` or `/effort` picked
+in a terminal), an effort fixed by `CLAUDE_CODE_EFFORT_LEVEL`, a change still waiting for its turn to
+end, and what `fleet_tune` set (`tuned`, [below](#changing-it-while-the-session-works-fleet_tune)).
+Agents and servers with the `session_model` capability serve:
 
 - `POST /fleet/v1/sessions/{id}/model` `{"model": "sonnet", "effort": "low"}` (either may be left
   out; `"default"` goes back to the profile's): the agent sets the job's restart flags and restarts
@@ -1561,31 +1561,41 @@ default. A restart costs the session's MCP connections and monitors, like a rewi
 
 A session can change another one's model and effort (or its own) with the fleet's MCP tool
 `fleet_tune {session, model?, effort?}`, such as down to a smaller model once the hard part is done
-and only CI is left to watch. Nothing restarts: the pooltime plugin has a hook in the session that
-sends its requests on the model and effort its agent wrote to the job's folder
+and only CI is left to watch. Nothing restarts and the session's own flags stay: the pooltime plugin
+has a hook in the session that sends its requests on the model and effort its agent wrote to the
+job's folder
 ([the spike](spikes.md#changing-a-running-sessions-model-and-effort-claude-code-21358-2026-12-27)).
 
 - The model changes with the next request, also in the middle of a turn. The effort changes with the
-  next turn: Claude Code keeps a turn on the effort it began with.
+  next turn: Claude Code keeps a turn on the effort it began with. A sleeping session takes both with
+  its next message.
 - Its subagents and background commands go on as they are. A subagent started later without a
   model of its own gets the session's own model, not the tuned one.
-- It holds after a respawn, a wake-up, `/clear` and a move (where it becomes the model and effort
-  the session is started with), and never changes the profile's defaults.
-- What you pick wins: in the session (`/model`, `/effort`) over what was set before, in the app also
-  while your choice still waits for the turn's end.
-- Claude Code's own fallback model stands, and compaction goes by the session's own model: that one's
-  window says when, and it writes the summary. So a conversation can outgrow a smaller tuned model. The
-  tool refuses a model whose window, as the pool lists it, has less than a fifth to spare; an alias
-  isn't checked.
-- A request that the model doesn't answer goes to the session's own model. After two in a row the
-  session stays on its own, and its row says so for 15 minutes.
+- It holds after a respawn, a wake-up, `/clear` and a move, and never changes the profile's defaults.
+- What you pick later wins, in the session (`/model`, `/effort`) and in the app; a choice made in the
+  app that still waits for the turn's end can't be tuned over. The next `fleet_tune` says what you had
+  picked.
+- A request that goes unanswered goes out again on the session's own model and effort. After two in a
+  row the session stays on its own, and the next `fleet_tune` says so.
+- Claude Code's own fallback model stands. Compaction goes by the window of the model Claude Code
+  takes for the session's own, so a conversation can outgrow a smaller tuned model.
 - The answer says what the session last ran on, when the change applies and how many tokens its
   conversation has: another model reads all of them anew once, so for a long conversation with little
   left to do, a small new session may be cheaper.
 
-A session without the hook (started before the plugin had it, on a Claude Code without function
-hooks, or with the plugin off) is restarted on the new choice, once its work has ended and no terminal
-has it open. A stopped session starts on it. A machine with an older pooltime changes it as from the app.
+It is refused, with the reason:
+
+- for a session whose process runs without the hook: started before the plugin had it, on a Claude Code
+  without function hooks, or with the plugin off. Start a new session on the model you want instead;
+- on a machine whose agent lacks the `tune` capability;
+- for a model that is neither an alias (`opus`, `sonnet`, `haiku`, `fable`) nor an id the pool lists,
+  one whose window has less than a fifth to spare for the conversation, and an effort the model
+  doesn't have, where the pool lists its levels (`supported_efforts`);
+- for a session on `opusplan`, which changes models by itself.
+
+`model_info.tuned` says what was set (`model`, `effort`), what the session ran on before (`from`), who
+set it (`by`: a session's name, or its machine), when (`at`), and since when it is off because it went
+unanswered (`failed`). The agent and the server log each change.
 
 ## Rewinding a session
 

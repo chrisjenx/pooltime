@@ -3393,6 +3393,7 @@ async fn execute(
             | Command::Reply { .. }
             | Command::Answer { .. }
             | Command::SetModel { .. }
+            | Command::Tune { .. }
             | Command::Respawn { .. }
             | Command::Rewind { dry_run: false, .. }
             | Command::FetchUpload { .. }
@@ -4238,13 +4239,27 @@ async fn handle(
             session_id,
             model,
             effort,
-            tune,
         } => {
             let change = cli
-                .set_model(session_id, model.as_deref(), effort.as_deref(), *tune)
+                .set_model(session_id, model.as_deref(), effort.as_deref())
                 .await?;
             Ok(CommandResult {
                 model_change: Some(change.to_owned()),
+                ..done(session_id)
+            })
+        }
+        Command::Tune {
+            session_id,
+            model,
+            effort,
+            by,
+        } => {
+            let (change, note) = cli
+                .tune(session_id, model.as_deref(), effort.as_deref(), by)
+                .await?;
+            Ok(CommandResult {
+                model_change: Some(change.to_owned()),
+                note,
                 ..done(session_id)
             })
         }
@@ -4547,6 +4562,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
@@ -4594,6 +4610,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
@@ -4670,6 +4687,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Reply { .. } => "reply",
         Command::Answer { .. } => "answer",
         Command::SetModel { .. } => "set_model",
+        Command::Tune { .. } => "tune",
         Command::Respawn { .. } => "respawn",
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
@@ -4741,6 +4759,7 @@ fn target_of(command: &Command) -> &str {
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }

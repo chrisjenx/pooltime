@@ -10,8 +10,7 @@
 //! message. A session mid-turn keeps the change pending until the turn ends
 //! ([`ClaudeCli::apply_pending`]).
 //!
-//! A change by `fleet_tune` needs no restart where the plugin's hook runs ([`super::tune`]);
-//! anywhere else it is one of the above, and waits while a terminal has the session open.
+//! What `fleet_tune` sets is another thing: no restart, and the flags stay ([`super::tune`]).
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -24,10 +23,9 @@ use serde_json::Value;
 
 use super::jobfiles::valid_job_id;
 use super::state::JobState;
-use super::tune::{self, Tuned};
 use super::ClaudeCli;
 use crate::fleet::proto::{
-    model_change, valid_effort, ModelInfo, PendingModel, SessionInfo, SessionState,
+    model_change, valid_effort, ModelInfo, PendingModel, SessionInfo, SessionState, Tuned,
 };
 
 /// The end of a transcript read for its last answer; widened once when it holds none.
@@ -178,47 +176,18 @@ fn answer_of(line: &str) -> Option<Answer> {
     })
 }
 
-/// A value that waits to be set.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Want {
-    value: String,
-    /// The user's choice (in a view), not another session's.
-    by_user: bool,
-    /// The session's flag when it was asked for: one that differs since is a later pick.
-    own: Option<String>,
-}
-
 /// A change waiting for its session's turn to end, or the last one that failed.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct Pending {
     config_dir: PathBuf,
-    model: Option<Want>,
-    effort: Option<Want>,
+    model: Option<String>,
+    effort: Option<String>,
     since: u64,
     error: Option<String>,
     failed_at: Option<SystemTime>,
     /// Being applied now (not applied a second time meanwhile).
     applying: bool,
-    /// Not tried again before (unix ms).
-    not_before: u64,
 }
-
-impl Pending {
-    fn wants(&self) -> impl Iterator<Item = &Want> {
-        self.model.iter().chain(&self.effort)
-    }
-
-    /// Without what the user picked in the session itself since.
-    fn still_wanted(mut self, flags: &[String]) -> Pending {
-        let keep = |w: &Want, flag| !tune::flag_changed(flag, w.own.as_deref(), flags);
-        self.model = self.model.filter(|w| keep(w, "--model"));
-        self.effort = self.effort.filter(|w| keep(w, "--effort"));
-        self
-    }
-}
-
-/// How long after a try that found the session in use the next one comes.
-const AGAIN_MS: u64 = if cfg!(test) { 100 } else { 15_000 };
 
 /// Pending changes by session id (the id the agent reports the session under).
 static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> = LazyLock::new(Default::default);
@@ -227,39 +196,35 @@ fn pending() -> std::sync::MutexGuard<'static, HashMap<String, Pending>> {
     PENDING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The session's [`ModelInfo`] from its job file, its transcript and what `fleet_tune` set
-/// ([`tune::current`]), with its pending change.
+/// The session's [`ModelInfo`] from its job file and transcript, with its pending change and what
+/// `fleet_tune` set ([`super::tune::current`]).
 pub fn info(
     session_id: &str,
     job: Option<&JobState>,
     transcript: Option<&Path>,
-    tuned: Tuned,
+    tuned: Option<Tuned>,
 ) -> ModelInfo {
     let answer = transcript.map(last_answer).unwrap_or_default();
     let flags = job.map(|j| j.respawn_flags.as_slice()).unwrap_or_default();
-    let failed = tuned.failed.and_then(tune_failure);
     ModelInfo {
         model: answer.model,
         effort: answer.effort,
-        model_flag: tuned.model.or_else(|| flag_value(flags, "--model")),
-        effort_flag: tuned.effort.or_else(|| flag_value(flags, "--effort")),
-        context_tokens: answer.context,
+        model_flag: flag_value(flags, "--model"),
+        effort_flag: flag_value(flags, "--effort"),
         effort_fixed_by: job
             .and_then(|j| j.effort_env.as_ref())
             .map(|_| "CLAUDE_CODE_EFFORT_LEVEL".to_owned()),
-        pending: pending_of(session_id).or(failed),
+        pending: pending_of(session_id),
+        context_tokens: answer.context,
+        tuned,
     }
 }
 
-/// A tuned model that doesn't answer, reported for a while like a change that failed.
-fn tune_failure(failed: tune::Failed) -> Option<PendingModel> {
-    let age = crate::util::now_ms().saturating_sub(failed.at);
-    (age <= FAILED_KEPT.as_millis() as u64).then(|| PendingModel {
-        model: Some(failed.model),
-        since: failed.at,
-        error: Some("that model gives no answer, so the session went back to its own".into()),
-        ..PendingModel::default()
-    })
+/// Which of model and effort the user set in a view for the session, still waiting for its work
+/// to end.
+pub(super) fn waiting(session_id: &str) -> (bool, bool) {
+    let waits = pending_of(session_id).filter(|p| p.error.is_none());
+    waits.map_or((false, false), |p| (p.model.is_some(), p.effort.is_some()))
 }
 
 fn pending_of(session_id: &str) -> Option<PendingModel> {
@@ -272,8 +237,8 @@ fn pending_of(session_id: &str) -> Option<PendingModel> {
         return None;
     }
     Some(PendingModel {
-        model: p.model.as_ref().map(|w| w.value.clone()),
-        effort: p.effort.as_ref().map(|w| w.value.clone()),
+        model: p.model.clone(),
+        effort: p.effort.clone(),
         since: p.since,
         error: p.error.clone(),
     })
@@ -391,14 +356,12 @@ const WAKE_REFUSAL: &str = "the session has a scheduled wake-up (/loop or a cron
 
 impl ClaudeCli {
     /// Change the model and/or effort session `session_id` runs on: a [`model_change`] value
-    /// saying when it applies. `tune`: asked for by a session (`fleet_tune`), not the user:
-    /// without a restart where the session can, and never over what the user chose.
+    /// saying when it applies.
     pub async fn set_model(
         &self,
         session_id: &str,
         model: Option<&str>,
         effort: Option<&str>,
-        tune: bool,
     ) -> Result<&'static str> {
         check(model, effort)?;
         let key = self.canonical_id(session_id).await;
@@ -408,69 +371,36 @@ impl ClaudeCli {
         super::lock::refuse_if_moving(&[session_id, &key])?;
         let (row, running) = self.session_row(session_id).await?;
         let dir = self.resolved_config_dir();
-        let sid = row.session_id.clone();
-        let flags = own_flags(&dir, &row.job_id);
-        // What still waits is kept, but for what this sets.
-        let waiting = pending().get(&sid).filter(|p| p.error.is_none()).cloned();
-        let mut all = waiting.unwrap_or_default().still_wanted(&flags);
-        let users = |new: Option<&str>, w: &Option<Want>| {
-            new.is_some() && w.as_ref().is_some_and(|w| w.by_user)
-        };
-        if tune && (users(model, &all.model) || users(effort, &all.effort)) {
-            bail!("the user just picked another one for it, which applies once its work has ended");
-        }
-        if tune && row.pid.is_some_and(|p| tune::hooked(&dir, &row.job_id, p)) {
-            tune::set(&dir, &row.job_id, model, effort)?;
-            // What a session asked for before is older than this.
-            all.model = all.model.filter(|_| model.is_none());
-            all.effort = all.effort.filter(|_| effort.is_none());
-            wait_for_end(&sid, all);
-            tracing::info!(session = %sid, "model change goes out with the next request");
-            return Ok(model_change::NEXT_REQUEST);
-        }
-        let want = |new: Option<&str>, old: Option<Want>, flag| match new {
-            Some(v) => Some(Want {
-                value: v.to_owned(),
-                by_user: !tune,
-                own: flag_value(&flags, flag),
-            }),
-            None => old,
-        };
-        let all = Pending {
-            config_dir: dir.clone(),
-            model: want(model, all.model, "--model"),
-            effort: want(effort, all.effort, "--effort"),
-            since: crate::util::now_ms(),
-            ..Pending::default()
-        };
-        let mut now = match busy(&dir, &row, running, &[session_id, &key, &sid]) {
+        match busy(&dir, &row, running, &[session_id, &key, &row.session_id]) {
             Busy::Wake => bail!("{WAKE_REFUSAL}"),
-            Busy::Turn | Busy::Work => false,
-            Busy::No => true,
-        };
-        if tune && now && running {
-            now = self.unattended(&row).await;
-        }
-        if !now {
-            wait_for_end(&sid, all);
-            tracing::info!(session = %sid, "model change waits for the session's work to end");
-            return Ok(model_change::AFTER_TURN);
+            Busy::Turn | Busy::Work => {
+                pending().insert(
+                    row.session_id.clone(),
+                    Pending {
+                        config_dir: dir,
+                        model: model.map(str::to_owned),
+                        effort: effort.map(str::to_owned),
+                        since: crate::util::now_ms(),
+                        error: None,
+                        failed_at: None,
+                        applying: false,
+                    },
+                );
+                tracing::info!(session = %row.session_id, "model change waits for the session's work to end");
+                return Ok(model_change::AFTER_TURN);
+            }
+            Busy::No => {}
         }
         // A new choice replaces one still waiting, or one that failed.
-        pending().remove(&sid);
-        self.restart_on(&key, &row.job_id, running, &all).await?;
-        tracing::info!(session = %sid, restarted = running, "model change applied");
+        pending().remove(&row.session_id);
+        self.restart_on(&key, &row.job_id, running, model, effort)
+            .await?;
+        tracing::info!(session = %row.session_id, restarted = running, "model change applied");
         Ok(if running {
             model_change::APPLIED
         } else {
             model_change::NEXT_START
         })
-    }
-
-    /// Whether no terminal has the session open; not known: as if one had.
-    async fn unattended(&self, row: &SessionInfo) -> bool {
-        let dir = self.resolved_config_dir();
-        super::peek::attached_known(&dir, &row.job_id, &row.session_id).await == Some(false)
     }
 
     /// Patch job `job`'s restart flags; a running one is stopped first and restarted after
@@ -482,7 +412,8 @@ impl ClaudeCli {
         key: &str,
         job: &str,
         running: bool,
-        change: &Pending,
+        model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<()> {
         if !valid_job_id(job) {
             bail!("invalid job id");
@@ -491,12 +422,11 @@ impl ClaudeCli {
             self.stop(job).await?;
         }
         let (dir, j) = (self.resolved_config_dir(), job.to_owned());
-        let value = |w: &Option<Want>| w.as_ref().map(|w| w.value.clone());
-        let (m, e) = (value(&change.model), value(&change.effort));
+        let (m, e) = (model.map(str::to_owned), effort.map(str::to_owned));
         let patched = tokio::task::spawn_blocking(move || {
             super::jobfiles::set_flags(&dir, &j, m.as_deref(), e.as_deref())?;
-            // The flags say it now, also when they are what they were.
-            tune::clear(&dir, &j, m.is_some(), e.is_some())
+            // The user's choice ends what a session set.
+            super::tune::picked(&dir, &j, m.is_some(), e.is_some())
         })
         .await
         .map_err(anyhow::Error::from)
@@ -552,7 +482,6 @@ impl ClaudeCli {
         let waiting: std::collections::HashSet<String> = pending()
             .iter()
             .filter(|(_, p)| p.config_dir == dir && p.error.is_none() && !p.applying)
-            .filter(|(_, p)| crate::util::now_ms() >= p.not_before)
             .map(|(sid, _)| sid.clone())
             .collect();
         // Read outside the lock (it reads job files): those whose work has ended. A wake-up
@@ -592,11 +521,8 @@ impl ClaudeCli {
                         map.remove(&sid);
                         tracing::info!(session = %sid, "model change applied after the session's work");
                     }
-                    // Busy again (a reply started a new turn), or open in a terminal: a later pass.
-                    Ok(false) => {
-                        cur.applying = false;
-                        cur.not_before = crate::util::now_ms() + AGAIN_MS;
-                    }
+                    // Busy again (a reply started a new turn): a later pass.
+                    Ok(false) => cur.applying = false,
                     Err(e) => {
                         tracing::warn!(session = %sid, error = %format!("{e:#}"), "model change after the session's work failed");
                         cur.applying = false;
@@ -621,45 +547,16 @@ impl ClaudeCli {
             Busy::Wake => bail!("{WAKE_REFUSAL}"),
             Busy::No => {}
         }
-        // As it is now: another change may have taken something out of it, or its place.
-        let Some(p) = pending()
-            .get(session_id)
-            .filter(|c| c.since == p.since)
-            .cloned()
-        else {
-            return Ok(true);
-        };
-        let p = p.still_wanted(&own_flags(&dir, &row.job_id));
-        if p.wants().next().is_none() {
-            return Ok(true);
-        }
-        // The user's own choice in a view doesn't wait for a terminal, a session's does.
-        if running && p.wants().any(|w| !w.by_user) && !self.unattended(&row).await {
-            return Ok(false);
-        }
-        self.restart_on(&key, &row.job_id, running, &p).await?;
+        self.restart_on(
+            &key,
+            &row.job_id,
+            running,
+            p.model.as_deref(),
+            p.effort.as_deref(),
+        )
+        .await?;
         Ok(true)
     }
-}
-
-/// Keep `change` until the session's work has ended (nothing, when it wants nothing any more).
-fn wait_for_end(session_id: &str, change: Pending) {
-    let mut map = pending();
-    if change.wants().next().is_none() {
-        // One that failed stays shown.
-        if map.get(session_id).is_some_and(|p| p.error.is_none()) {
-            map.remove(session_id);
-        }
-        return;
-    }
-    map.insert(session_id.to_owned(), change);
-}
-
-/// The flags job `job` restarts with.
-pub(super) fn own_flags(dir: &Path, job: &str) -> Vec<String> {
-    super::state::read(dir, job)
-        .map(|j| j.respawn_flags)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

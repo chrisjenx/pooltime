@@ -1,25 +1,38 @@
-//! The model and effort `fleet_tune` set for a running session, without a restart: the pooltime
-//! plugin's hook sends the main conversation's requests on them
-//! (`plugins/pooltime/hooks/tune.js`; the spike is in docs/spikes.md). Two files in the session's
-//! job folder, each written by one side only: this side's says what was set, when, and which flags
-//! the session had then; the hook's says which process it runs in, when the owner last picked a
-//! model or an effort in the session, and a model that doesn't answer. Both sides take what was
-//! set only while nothing newer says otherwise ([`effective`]).
+//! The model and effort `fleet_tune` sets for a session, without a restart: the pooltime plugin's
+//! hook sends the main conversation's requests on them (`plugins/pooltime/hooks/tune.js`; the
+//! spike is in docs/spikes.md). Only through that hook: a session whose process runs without it
+//! is refused, and no session's own flags are touched.
 //!
-//! The files stay with the job, so a respawn or a wake-up keeps the choice. The session's own
-//! flags are left alone.
+//! Two files in the session's job folder, each written by one side only: this side's says what
+//! was set, when, by whom, and which flags the session had then; the hook's says which process it
+//! runs in, what the session ran on before, when the owner last picked a model or an effort in
+//! the session, and when what was set went unanswered. Both sides take what was set only while
+//! nothing newer says otherwise ([`current`]). The files stay with the job, so a respawn or a
+//! wake-up keeps the choice, and go along with a move ([`carry`]).
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::jobfiles::job_path;
-use super::model::{flag_value, own_flags};
+use super::model::{self, flag_value};
+use super::state::JobState;
+use super::ClaudeCli;
+use crate::fleet::proto::{model_change, ModelEffort, Tuned};
+use crate::util::now_ms;
 
 const FILE: &str = "pooltime-tune.json";
 const HOOK_FILE: &str = "pooltime-tune.hook.json";
+/// How long after its start a session without the hook may still be loading it (ms).
+const STARTING_MS: u64 = 60_000;
+
+const NO_HOOK: &str = "it has run since before pooltime could do this; start a new session on the \
+     model you want";
+const STARTING: &str = "its process has only just started, or runs without pooltime's plugin: try \
+     again in a minute, else start a new session on the model you want";
 
 /// One value that was set.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +52,26 @@ struct Tune {
     model: Option<Set>,
     #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<Set>,
+    /// What the session ran on before.
+    from: ModelEffort,
+    by: String,
+    /// When the owner last picked each in a view, which took back what was set.
+    #[serde(skip_serializing_if = "Picked::is_none")]
+    picked: Picked,
+}
+
+/// When the owner last picked each (unix ms).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Picked {
+    model: u64,
+    effort: u64,
+}
+
+impl Picked {
+    fn is_none(&self) -> bool {
+        *self == Picked::default()
+    }
 }
 
 /// What the hook says.
@@ -48,30 +81,14 @@ struct Said {
     pid: u32,
     picked: Picked,
     failed: Option<Failed>,
+    /// What the session runs on by itself; known once something was set.
+    own: Option<ModelEffort>,
 }
 
-/// When the owner last picked each in the session (unix ms).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(default)]
-struct Picked {
-    model: u64,
-    effort: u64,
-}
-
-/// A model that gave no answer where the session's own did.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct Failed {
-    pub model: String,
-    pub at: u64,
-}
-
-/// What a session's requests go out on, where that isn't its own choice.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Tuned {
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    /// The model that was set last doesn't answer: the session is back on its own.
-    pub failed: Option<Failed>,
+struct Failed {
+    at: u64,
 }
 
 /// A file that is missing or can't be read counts as an empty one.
@@ -84,89 +101,206 @@ fn load<T: DeserializeOwned + Default>(config_dir: &Path, job: &str, file: &str)
 
 /// Whether the owner picked another `--model` or `--effort` since a session had `then`. Claude
 /// Code adds a `--model` by itself to a session that had none, so that says nothing.
-pub fn flag_changed(flag: &str, then: Option<&str>, now: &[String]) -> bool {
+fn flag_changed(flag: &str, then: Option<&str>, now: &[String]) -> bool {
     !(flag == "--model" && then.is_none()) && flag_value(now, flag).as_deref() != then
 }
 
-/// What `fleet_tune` set for job `job` and still holds: `tuned` in tune.js is the same.
-pub fn effective(config_dir: &Path, job: &str) -> Tuned {
-    let tune: Tune = load(config_dir, job, FILE);
-    if tune == Tune::default() {
-        return Tuned::default();
+/// What a job's files say together.
+struct Files {
+    tune: Tune,
+    said: Said,
+    flags: Vec<String>,
+}
+
+impl Files {
+    fn read(config_dir: &Path, job: &str, flags: &[String]) -> Files {
+        Files {
+            tune: load(config_dir, job, FILE),
+            said: load(config_dir, job, HOOK_FILE),
+            flags: flags.to_vec(),
+        }
     }
-    let said: Said = load(config_dir, job, HOOK_FILE);
-    let flags = own_flags(config_dir, job);
-    let holds =
-        |s: &Set, flag, picked| s.at > picked && !flag_changed(flag, s.own.as_deref(), &flags);
-    let model = tune
-        .model
-        .filter(|s| holds(s, "--model", said.picked.model));
-    let effort = tune
-        .effort
-        .filter(|s| holds(s, "--effort", said.picked.effort));
-    let failed = said.failed.filter(|f| {
-        model
-            .as_ref()
-            .is_some_and(|s| s.value == f.model && f.at >= s.at)
-    });
-    Tuned {
-        model: model.map(|s| s.value).filter(|_| failed.is_none()),
-        effort: effort.map(|s| s.value),
-        failed,
+
+    /// What was set and not picked over by the owner since.
+    fn standing(&self) -> [Option<&Set>; 2] {
+        let holds = |s: &&Set, flag, picked: u64| {
+            s.at > picked && !flag_changed(flag, s.own.as_deref(), &self.flags)
+        };
+        let (t, picked) = (&self.tune, self.said.picked);
+        [
+            (t.model.as_ref()).filter(|s| holds(s, "--model", picked.model)),
+            (t.effort.as_ref()).filter(|s| holds(s, "--effort", picked.effort)),
+        ]
+    }
+
+    fn failed_at(&self) -> u64 {
+        self.said.failed.map_or(0, |f| f.at)
+    }
+
+    /// What holds now: `effective` in tune.js is the same. When all of it went unanswered, that
+    /// it did.
+    fn tuned(&self) -> Option<Tuned> {
+        let standing = self.standing();
+        let answered = standing.map(|s| s.filter(|s| s.at > self.failed_at()));
+        let failed = answered.iter().all(Option::is_none);
+        let [model, effort] = if failed { standing } else { answered };
+        let at = [model, effort].into_iter().flatten().map(|s| s.at).max()?;
+        Some(Tuned {
+            model: model.map(|s| s.value.clone()),
+            effort: effort.map(|s| s.value.clone()),
+            from: self.said.own.clone().unwrap_or(self.tune.from.clone()),
+            by: self.tune.by.clone(),
+            at,
+            failed: failed.then(|| self.failed_at()),
+        })
+    }
+
+    /// What came of earlier choices, for who sets a `model` and/or an `effort` now.
+    fn earlier(&self, model: bool, effort: bool) -> Option<String> {
+        let mut said = Vec::new();
+        if let Some(t) = self.tuned().filter(|t| t.failed.is_some()) {
+            said.push(format!(
+                "What was set for it before ({}) went unanswered, so it had gone back to its own.",
+                words(t.model.as_deref(), t.effort.as_deref())
+            ));
+        }
+        let own = self.said.own.clone().unwrap_or_default();
+        let (t, hook) = (&self.tune, self.said.picked);
+        for (flag, set, picked, own, replaces) in [
+            (
+                "--model",
+                &t.model,
+                hook.model.max(t.picked.model),
+                own.model,
+                model,
+            ),
+            (
+                "--effort",
+                &t.effort,
+                hook.effort.max(t.picked.effort),
+                own.effort,
+                effort,
+            ),
+        ] {
+            let since = set.as_ref().map_or(0, |s| s.at);
+            let changed = set
+                .as_ref()
+                .is_some_and(|s| flag_changed(flag, s.own.as_deref(), &self.flags));
+            if picked <= since && !changed {
+                continue;
+            }
+            let what = &flag[2..];
+            // As picked, else as the hook knows it (`default` has no flag).
+            let value = flag_value(&self.flags, flag).or(own).unwrap_or_default();
+            let value = if value.is_empty() { "default" } else { &value };
+            said.push(match replaces {
+                true => {
+                    format!(
+                        "The user had picked its {what} ({value}) themselves: this replaces it."
+                    )
+                }
+                false => format!("The user picked its {what} ({value}) themselves: that stays."),
+            });
+        }
+        (!said.is_empty()).then(|| said.join(" "))
     }
 }
 
-/// [`effective`] for a job that runs as process `pid`, or not at all: nothing while it runs
-/// without the hook.
-pub fn current(config_dir: &Path, job: &str, pid: Option<u32>) -> Tuned {
-    if pid.is_some_and(|p| !hooked(config_dir, job, p)) {
-        return Tuned::default();
+/// `sonnet at low effort`.
+pub fn words(model: Option<&str>, effort: Option<&str>) -> String {
+    match (model, effort) {
+        (Some(m), Some(e)) => format!("{m} at {e} effort"),
+        (Some(m), None) => m.to_owned(),
+        (None, e) => format!("{} effort", e.unwrap_or("its own")),
     }
-    effective(config_dir, job)
+}
+
+/// What was set for job `job`, which has `flags` and runs as process `pid` (or not at all):
+/// nothing while it runs without the hook.
+pub fn current(config_dir: &Path, job: &str, flags: &[String], pid: Option<u32>) -> Option<Tuned> {
+    if pid.is_some_and(|p| !hooked(config_dir, job, p)) {
+        return None;
+    }
+    Files::read(config_dir, job, flags).tuned()
 }
 
 /// Whether process `pid` of job `job` loaded the hook: not one started before the plugin had it,
 /// on a Claude Code without function hooks, or with the plugin off.
-pub fn hooked(config_dir: &Path, job: &str, pid: u32) -> bool {
+fn hooked(config_dir: &Path, job: &str, pid: u32) -> bool {
     load::<Said>(config_dir, job, HOOK_FILE).pid == pid
 }
 
-/// Set job `job`'s model and/or effort from now on (`None` keeps).
-pub fn set(config_dir: &Path, job: &str, model: Option<&str>, effort: Option<&str>) -> Result<()> {
-    let flags = own_flags(config_dir, job);
+/// Whether a process of job `job` ever loaded the hook.
+fn was_hooked(config_dir: &Path, job: &str) -> bool {
+    job_path(config_dir, job).is_some_and(|d| d.join(HOOK_FILE).is_file())
+}
+
+/// The model job `job` runs on by itself, where something was set over it: its last answer may
+/// name another.
+pub fn own_model(config_dir: &Path, job: &str) -> Option<String> {
     let said: Said = load(config_dir, job, HOOK_FILE);
+    said.own.and_then(|o| o.model).filter(|m| !m.is_empty())
+}
+
+/// Set the model and/or effort of job `state` (`None` keeps); what came of earlier choices.
+fn set(
+    config_dir: &Path,
+    job: &str,
+    state: &JobState,
+    model: Option<&str>,
+    effort: Option<&str>,
+    by: &str,
+) -> Result<Option<String>> {
+    let files = Files::read(config_dir, job, &state.respawn_flags);
+    let (picked, app) = (files.said.picked, files.tune.picked);
     let new = |value: Option<&str>, flag, picked: u64| {
         value.map(|v| Set {
             value: v.to_owned(),
             // Later than what it is to win over, also when the clock was set back.
-            at: crate::util::now_ms().max(picked + 1),
-            own: flag_value(&flags, flag),
+            at: now_ms().max(picked.max(files.failed_at()) + 1),
+            own: flag_value(&files.flags, flag),
         })
     };
-    let failed = said.failed.map_or(0, |f| f.at);
-    let model = new(model, "--model", said.picked.model.max(failed));
-    let effort = new(effort, "--effort", said.picked.effort);
+    let model_set = new(model, "--model", picked.model.max(app.model));
+    let effort_set = new(effort, "--effort", picked.effort.max(app.effort));
+    // Before the first of them, the last answer is still on the session's own.
+    let from = files.said.own.clone().unwrap_or_else(|| {
+        if files.tune.model.is_some() || files.tune.effort.is_some() {
+            return files.tune.from.clone();
+        }
+        let last = state.transcript.as_deref().map(model::last_answer);
+        let last = last.unwrap_or_default();
+        ModelEffort {
+            model: flag_value(&files.flags, "--model").or(last.model),
+            effort: flag_value(&files.flags, "--effort").or(last.effort),
+        }
+    });
+    let note = files.earlier(model.is_some(), effort.is_some());
     change(config_dir, job, |t| {
-        t.model = model.or(t.model.take());
-        t.effort = effort.or(t.effort.take());
-    })
+        t.model = model_set.or(t.model.take());
+        t.effort = effort_set.or(t.effort.take());
+        t.from = from;
+        t.by = by.to_owned();
+    })?;
+    Ok(note)
 }
 
-/// Take back what was set for job `job`: its flags say it now.
-pub fn clear(config_dir: &Path, job: &str, model: bool, effort: bool) -> Result<()> {
+/// The owner picked a model and/or an effort for job `job` in a view: its flags say it now.
+pub fn picked(config_dir: &Path, job: &str, model: bool, effort: bool) -> Result<()> {
     change(config_dir, job, |t| {
-        t.model = t.model.take().filter(|_| !model);
-        t.effort = t.effort.take().filter(|_| !effort);
+        let now = now_ms();
+        if model {
+            (t.model, t.picked.model) = (None, now);
+        }
+        if effort {
+            (t.effort, t.picked.effort) = (None, now);
+        }
     })
 }
 
 fn change(config_dir: &Path, job: &str, f: impl FnOnce(&mut Tune)) -> Result<()> {
-    let was: Tune = load(config_dir, job, FILE);
-    let mut tune = was.clone();
+    let mut tune: Tune = load(config_dir, job, FILE);
     f(&mut tune);
-    if tune == was {
-        return Ok(());
-    }
     let file = job_path(config_dir, job)
         .context("invalid job id")?
         .join(FILE);
@@ -174,145 +308,128 @@ fn change(config_dir: &Path, job: &str, f: impl FnOnce(&mut Tune)) -> Result<()>
         .context("setting the session's model")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{json, Value};
+/// Both files of a job, for the machine it moves to ([`carry`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Carried {
+    pub tune: Value,
+    pub hook: Value,
+}
 
-    /// A job `abc` with `flags`.
-    fn job(flags: Value) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("jobs/abc")).unwrap();
-        put(&dir, "state.json", json!({ "respawnFlags": flags }));
-        dir
+/// What a move takes along of job `job`; `None` when nothing was ever set for it.
+pub fn carry(config_dir: &Path, job: &str) -> Option<Carried> {
+    let tune: Value = load(config_dir, job, FILE);
+    let mut hook: Value = load(config_dir, job, HOOK_FILE);
+    if let Some(h) = hook.as_object_mut() {
+        h.remove("pid");
     }
+    tune.is_object().then_some(Carried { tune, hook })
+}
 
-    fn put(dir: &tempfile::TempDir, file: &str, v: Value) {
-        std::fs::write(dir.path().join("jobs/abc").join(file), v.to_string()).unwrap();
-    }
-
-    fn tuned(dir: &tempfile::TempDir) -> (Option<String>, Option<String>) {
-        let t = effective(dir.path(), "abc");
-        (t.model, t.effort)
-    }
-
-    fn some(s: &str) -> Option<String> {
-        Some(s.to_owned())
-    }
-
-    /// The hook itself is tested with `claude plugin test plugins/pooltime`.
-    #[test]
-    fn the_plugin_loads_a_hook_that_uses_these_files() {
-        let hooks = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks");
-        let v: Value =
-            serde_json::from_slice(&std::fs::read(hooks.join("hooks.json")).unwrap()).unwrap();
-        assert_eq!(v["modules"], json!(["./tune.js"]));
-        let js = std::fs::read_to_string(hooks.join("tune.js")).unwrap();
-        for name in [FILE, HOOK_FILE] {
-            assert!(js.contains(&format!("\"{name}\"")), "{name}");
+/// Put what a move brought into the folder of job `job`, before its process starts there; without
+/// any, take out what an earlier stay left.
+pub fn restore(config_dir: &Path, job: &str, carried: Option<&Carried>) -> Result<()> {
+    let dir = job_path(config_dir, job).context("invalid job id")?;
+    let Some(c) = carried else {
+        for f in [FILE, HOOK_FILE] {
+            match std::fs::remove_file(dir.join(f)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
         }
-    }
-
-    #[test]
-    fn what_was_set_is_kept_merged_and_taken_back() {
-        let dir = job(json!(["--model", "opus"]));
-        let cfg = dir.path();
-        assert!(set(cfg, "../x", Some("sonnet"), None).is_err());
-        assert_eq!(effective(cfg, "abc"), Tuned::default());
-        set(cfg, "abc", Some("sonnet"), None).unwrap();
-        set(cfg, "abc", None, Some("low")).unwrap();
-        assert_eq!(tuned(&dir), (some("sonnet"), some("low")));
-        // As the hook reads it.
-        let v: Value =
-            serde_json::from_slice(&std::fs::read(cfg.join("jobs/abc").join(FILE)).unwrap())
-                .unwrap();
-        assert_eq!(v["model"]["value"], "sonnet");
-        assert_eq!(v["model"]["own"], "opus");
-        assert!(v["model"]["at"].as_u64().unwrap() > 1_700_000_000_000);
-        assert_eq!(v["effort"]["value"], "low");
-        assert!(v["effort"].get("own").is_none());
-        clear(cfg, "abc", true, false).unwrap();
-        assert_eq!(tuned(&dir), (None, some("low")));
-        for bad in ["{\"mod", "[]", "{\"model\": 3}"] {
-            std::fs::write(cfg.join("jobs/abc").join(FILE), bad).unwrap();
-            assert_eq!(effective(cfg, "abc"), Tuned::default(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_later_pick_wins_and_a_still_later_tune_wins_over_that() {
-        let dir = job(json!(["--model", "opus", "--effort=high"]));
-        let cfg = dir.path();
-        let both = || set(cfg, "abc", Some("sonnet"), Some("low")).unwrap();
-        both();
-        // Picked in the session, as the hook notes it; its clock may be ahead.
-        let later = crate::util::now_ms() + 60_000;
-        put(
-            &dir,
-            HOOK_FILE,
-            json!({"pid": 7, "picked": {"model": later}}),
-        );
-        assert_eq!(tuned(&dir), (None, some("low")));
-        both();
-        assert_eq!(tuned(&dir), (some("sonnet"), some("low")));
-        // Picked while the hook was off: only the flags tell.
-        put(
-            &dir,
-            "state.json",
-            json!({"respawnFlags": ["--model", "opus", "--effort", "max"]}),
-        );
-        assert_eq!(tuned(&dir), (some("sonnet"), None));
-        put(
-            &dir,
-            "state.json",
-            json!({"respawnFlags": ["--model", "fable", "--effort", "high"]}),
-        );
-        assert_eq!(tuned(&dir), (None, some("low")));
-    }
-
-    #[test]
-    fn a_model_that_claude_code_adds_is_no_pick() {
-        let dir = job(json!([]));
-        set(dir.path(), "abc", Some("sonnet"), Some("low")).unwrap();
-        put(
-            &dir,
-            "state.json",
-            json!({"respawnFlags": ["--model", "opus", "--effort", "max"]}),
-        );
-        assert_eq!(tuned(&dir), (some("sonnet"), None));
-    }
-
-    #[test]
-    fn a_model_that_does_not_answer_is_left_until_it_is_set_again() {
-        let dir = job(json!([]));
-        set(dir.path(), "abc", Some("sonnet"), Some("low")).unwrap();
-        let failed = |model: &str| {
-            let at = crate::util::now_ms() + 60_000;
-            put(
-                &dir,
-                HOOK_FILE,
-                json!({"pid": 7, "failed": {"model": model, "at": at}}),
-            );
+        return Ok(());
+    };
+    std::fs::create_dir_all(&dir)?;
+    for (f, v) in [(FILE, &c.tune), (HOOK_FILE, &c.hook)] {
+        let v = if v.is_object() {
+            v
+        } else {
+            &Value::Object(Default::default())
         };
-        failed("haiku");
-        assert_eq!(tuned(&dir), (some("sonnet"), some("low")));
-        failed("sonnet");
-        assert_eq!(tuned(&dir), (None, some("low")));
-        assert!(effective(dir.path(), "abc").failed.is_some());
-        set(dir.path(), "abc", Some("sonnet"), None).unwrap();
-        assert_eq!(tuned(&dir), (some("sonnet"), some("low")));
+        crate::fsutil::atomic_write(&dir.join(f), &serde_json::to_vec(v)?, 0o600)?;
     }
+    Ok(())
+}
 
-    #[test]
-    fn only_the_process_that_loaded_the_hook_runs_on_it() {
-        let dir = job(json!([]));
-        let cfg = dir.path();
-        set(cfg, "abc", Some("sonnet"), None).unwrap();
-        let on = |pid| current(cfg, "abc", pid).model;
-        assert_eq!(on(None), some("sonnet"), "stopped: from its next start");
-        assert_eq!(on(Some(7)), None, "no hook");
-        put(&dir, HOOK_FILE, json!({"pid": 7}));
-        assert_eq!(on(Some(7)), some("sonnet"));
-        assert_eq!(on(Some(8)), None, "a later process without it");
+/// Whether the job folder `dir` holds nothing but what [`restore`] put there: no job was started
+/// in it.
+pub fn alone_in(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+    !names.is_empty() && names.iter().all(|n| n == FILE || n == HOOK_FILE)
+}
+
+impl ClaudeCli {
+    /// Send the requests of session `session_id` on `model` and/or `effort` from the next one on,
+    /// as `by` asks: a [`model_change`] value saying when it applies, and what came of earlier
+    /// choices. Refused where the hook can't do it, or the owner's own choice still waits.
+    pub async fn tune(
+        &self,
+        session_id: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        by: &str,
+    ) -> Result<(&'static str, Option<String>)> {
+        model::check(model, effort)?;
+        if [model, effort].contains(&Some("default")) {
+            bail!("name a model or an effort level");
+        }
+        let key = self.canonical_id(session_id).await;
+        super::lock::refuse_if_moving(&[session_id, &key])?;
+        let _turn = super::lock::wait(&key).await?;
+        // Again with the lock: a move may have started while this waited its turn.
+        super::lock::refuse_if_moving(&[session_id, &key])?;
+        let (row, _) = self.session_row(session_id).await?;
+        let (dir, job) = (self.resolved_config_dir(), row.job_id.clone());
+        let hooked = match row.pid {
+            Some(p) => hooked(&dir, &job, p),
+            None => was_hooked(&dir, &job),
+        };
+        if !hooked {
+            let started = row.started_at.or(row.created_at).unwrap_or(0);
+            let new = now_ms().saturating_sub(started) < STARTING_MS;
+            let known = row.pid.is_some() && was_hooked(&dir, &job);
+            if new || known || super::lock::is_restarting(&key) {
+                bail!("{STARTING}");
+            }
+            bail!("{NO_HOOK}");
+        }
+        let state = super::state::read(&dir, &job).context("its job file can't be read")?;
+        if flag_value(&state.respawn_flags, "--model").as_deref() == Some("opusplan") {
+            bail!(
+                "it runs on opusplan, which changes the model by itself; start a new session on \
+                 the model you want"
+            );
+        }
+        let (m, e) = model::waiting(&row.session_id);
+        if (m && model.is_some()) || (e && effort.is_some()) {
+            bail!("the user just picked another one for it, which applies once its work has ended");
+        }
+        let (m, e, b) = (
+            model.map(str::to_owned),
+            effort.map(str::to_owned),
+            by.to_owned(),
+        );
+        let note = tokio::task::spawn_blocking(move || {
+            set(&dir, &job, &state, m.as_deref(), e.as_deref(), &b)
+        })
+        .await??;
+        tracing::info!(
+            session = %row.session_id,
+            model = model.unwrap_or("unchanged"),
+            effort = effort.unwrap_or("unchanged"),
+            %by,
+            "a session's model was changed by fleet_tune"
+        );
+        let when = match row.pid {
+            Some(_) => model_change::NEXT_REQUEST,
+            None => model_change::NEXT_START,
+        };
+        Ok((when, note))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -921,27 +921,20 @@ fn unpushed_warning(branches: &[String]) -> Option<String> {
     ))
 }
 
-/// The model and effort the session goes on with: what `fleet_tune` set, else the `--model` and
-/// `--effort` its job was started with.
+/// The `--model` and `--effort` the session's job was started with.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LaunchFlags {
     model: Option<String>,
     effort: Option<String>,
 }
 
-/// [`LaunchFlags`] of job `job` in the profile at `cfg`: its [`tune`](crate::fleet::claude::tune)
-/// over its `state.json`'s `respawnFlags`.
+/// [`LaunchFlags`] of job `job` in the profile at `cfg`: its `state.json`'s `respawnFlags`.
 fn launch_flags(cfg: &Path, job: &str) -> LaunchFlags {
-    let flags = crate::fleet::claude::jobfiles::job_path(cfg, job)
+    crate::fleet::claude::jobfiles::job_path(cfg, job)
         .and_then(|p| std::fs::read(p.join("state.json")).ok())
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .map(|v| flags_of(&v))
-        .unwrap_or_default();
-    let tuned = crate::fleet::claude::tune::effective(cfg, job);
-    LaunchFlags {
-        model: tuned.model.or(flags.model),
-        effort: tuned.effort.or(flags.effort),
-    }
+        .unwrap_or_default()
 }
 
 /// [`LaunchFlags`] from a `state.json`'s `respawnFlags` (`["--model", "opus", …]` or
@@ -1161,9 +1154,14 @@ fn make_pack(
         move_id: rec.id.clone(),
         session_id: sid.to_owned(),
         name,
-        // As it was started (`opus[1m]` keeps its context size); else its last answer's.
+        // As it was started (`opus[1m]` keeps its context size); else its last answer's, unless
+        // that was on what `fleet_tune` set.
         model: flags
             .model
+            .or_else(|| {
+                let job = rec.job_id.as_deref()?;
+                crate::fleet::claude::tune::own_model(cfg, job)
+            })
             .or_else(|| conversation::last_model(&transcript)),
         effort: flags.effort,
         from_machine: machine.to_owned(),
@@ -1199,6 +1197,7 @@ fn make_pack(
             git: Some(git_way),
             conversation_id: Some(ids.now.clone()),
             other_ids: ids.others(),
+            tune: (rec.job_id.as_deref()).and_then(|j| crate::fleet::claude::tune::carry(cfg, j)),
             deps: None,
         },
     };
@@ -2236,26 +2235,6 @@ mod tests {
             Some("opus")
         );
         assert_eq!(launch_flags(cfg.path(), "ffff0000"), LaunchFlags::default());
-        // What `fleet_tune` set goes along, over the flags.
-        crate::fleet::claude::tune::set(cfg.path(), "abcd1234", Some("sonnet"), Some("low"))
-            .unwrap();
-        assert_eq!(
-            launch_flags(cfg.path(), "abcd1234"),
-            LaunchFlags {
-                model: Some("sonnet".into()),
-                effort: Some("low".into())
-            }
-        );
-        // But not over a model picked in the session since.
-        std::fs::write(
-            job.join("state.json"),
-            r#"{"respawnFlags":["--model","fable"]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            launch_flags(cfg.path(), "abcd1234").model.as_deref(),
-            Some("fable")
-        );
     }
 
     #[test]

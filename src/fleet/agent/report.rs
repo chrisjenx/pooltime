@@ -110,6 +110,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::CLONE,
         capability::HOME_FOLDER,
         capability::SESSION_MODEL,
+        capability::TUNE,
         capability::RESPAWN,
         capability::REMOVE_FINISHED,
     ]

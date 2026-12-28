@@ -435,15 +435,15 @@ transcripts. The hook is `plugins/pooltime/hooks/tune.js`; it reads a file in th
    chunks came. Calling `next(e)` again from the hook gets the answer from the session's own model,
    and the error isn't recorded when its chunks weren't passed on (a conversation of 317k tokens,
    tuned to a model of 200k).
-8. **Compaction knows nothing of the hook.** The window it goes by is that of the session's own model
-   (`$.session.usage({ breakdown })` names it), so a conversation can outgrow a smaller tuned model
-   without being compacted. The summary is written by the session's own model too.
+8. **Compaction knows nothing of the hook.** The window it goes by is that of the model Claude Code
+   takes for the session's own (`$.session.usage({ breakdown })` names it), so a conversation can
+   outgrow a smaller tuned model without being compacted. That model writes the summary too.
 9. Claude Code's own fallback (`--fallback-model`) is a step of its own whose `e.model` differs from
    `$.session.model()`.
 10. **`$CLAUDE_JOB_DIR` doesn't say whose process it is**: a `claude -p` in a session's Bash has it
-    too. The job's own session has its id in the job's `state.json` (`sessionId`, or
-    `resumeSessionId` since a `/clear` or a resume), already at `session.start`. `sh -c 'echo $PPID'`
-    from the hook gives the pid that `claude agents` lists.
+    too. Claude Code's record of the process does (`sessions/<pid>.json` in the config folder, there
+    at `session.start`): `jobId` names the job, and is missing for such a `claude -p`.
+    `sh -c 'echo $PPID'` from the hook gives the pid, the one that `claude agents` lists.
 11. What the owner picks: `/model`, `/effort` and their pickers print `Set model to …`, `Set effort
     level to …`, `Effort level set to auto` or `Effort set to auto for this session` through the
     `session.append` door `command`, also when the pick is what the session had. The row is a `user` one,
@@ -452,6 +452,17 @@ transcripts. The hook is `plugins/pooltime/hooks/tune.js`; it reads a file in th
     model differs. The pick is in `respawnFlags` right after; `auto` and `default` take the flag out.
 12. An installed plugin's hooks module loads in background sessions (`modules` in `hooks.json`),
     behind a switch Anthropic can turn off (`tengu_plugin_hooks_modules` in the debug log). So the
-    hook leaves its pid in the job's folder, and the agent restarts a session whose process didn't.
+    hook leaves its pid in the job's folder, and the agent refuses a session whose process didn't.
 13. Claude Code 2.0.76, which has no function hooks, loads the plugin as before: its four shell hooks
     and its skills, no error. 2.1.353 loads the module too.
+14. **A session without `--model` in its `respawnFlags` can wake up on the tuned model as its own.**
+    Claude Code takes the model of the transcript's last answer: `$.session.model()` at
+    `session.start` is then the tuned one, from the second wake after the tune, and calling `next(e)`
+    again goes to the same dead model. Seen with an endpoint of our own and an API key; not in six
+    wakes through the pool. So the hook writes down what the session had before, ahead of the first
+    tuned request, and learns it anew only from a pick, a switch by Claude Code or a changed flag.
+    Checked: tuned asleep, two wakes, then the model dead for two wakes: each time the session's own
+    model answered, the tune ended after the second, and the next wake was on its own model again.
+    With `model` in the profile's settings, Claude Code puts `--model` into the flags by itself.
+15. `claude --bg --resume <id>` starts the job in a folder that is there already and leaves the files
+    in it, so a move can bring the tune's files before the process starts.

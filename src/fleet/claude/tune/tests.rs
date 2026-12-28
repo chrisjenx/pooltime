@@ -1,0 +1,325 @@
+use super::*;
+use serde_json::json;
+
+const SID: &str = "s-tune-1";
+
+/// A profile with a job `abc` that `claude agents` lists.
+struct Job(tempfile::TempDir);
+
+impl Job {
+    /// With `flags`; its last answer ran on Opus at high.
+    fn new(flags: Value) -> Job {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("jobs/abc")).unwrap();
+        std::fs::write(
+            dir.path().join("claude.sh"),
+            "case \"$1\" in agents) cat \"$0.json\";; *) echo \"$*\" >> \"$0.calls\";; esac\n",
+        )
+        .unwrap();
+        let job = Job(dir);
+        job.answered("claude-opus-5-5");
+        job.flags(flags);
+        job.runs(Some(7), 0);
+        job
+    }
+
+    fn cfg(&self) -> &Path {
+        self.0.path()
+    }
+
+    fn put(&self, file: &str, v: Value) {
+        std::fs::write(self.cfg().join("jobs/abc").join(file), v.to_string()).unwrap();
+    }
+
+    /// Its last answer, at high effort.
+    fn answered(&self, model: &str) {
+        let row = json!({"type": "assistant", "effort": "high",
+                         "message": {"model": model, "usage": {"input_tokens": 5}}});
+        std::fs::write(self.cfg().join("t.jsonl"), format!("{row}\n")).unwrap();
+    }
+
+    fn flags(&self, flags: Value) {
+        let state = json!({"sessionId": SID, "state": "done", "respawnFlags": flags,
+                           "linkScanPath": self.cfg().join("t.jsonl")});
+        self.put("state.json", state);
+    }
+
+    fn state(&self) -> JobState {
+        super::super::state::read(self.cfg(), "abc").unwrap()
+    }
+
+    /// Listed as running as `pid`, or stopped.
+    fn runs(&self, pid: Option<u32>, started: u64) {
+        let mut row = json!({"id": "abc", "sessionId": SID, "kind": "background", "cwd": "/r",
+                             "state": "done", "startedAt": started});
+        if let Some(p) = pid {
+            row["pid"] = json!(p);
+            row["status"] = json!("idle");
+        }
+        std::fs::write(self.cfg().join("claude.sh.json"), json!([row]).to_string()).unwrap();
+    }
+
+    fn cli(&self) -> ClaudeCli {
+        let script = self.cfg().join("claude.sh").display().to_string();
+        let mut cli = ClaudeCli::new(vec!["sh".into(), script]);
+        cli.config_dir = Some(self.cfg().to_owned());
+        cli
+    }
+
+    fn set(&self, model: Option<&str>, effort: Option<&str>) -> Option<String> {
+        super::set(self.cfg(), "abc", &self.state(), model, effort, "lead").unwrap()
+    }
+
+    fn tuned(&self) -> Option<Tuned> {
+        current(self.cfg(), "abc", &self.state().respawn_flags, None)
+    }
+
+    fn on(&self) -> (Option<String>, Option<String>) {
+        let t = self.tuned().unwrap_or_default();
+        (t.model, t.effort)
+    }
+
+    fn file(&self, name: &str) -> Value {
+        load(self.cfg(), "abc", name)
+    }
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.to_owned())
+}
+
+fn later() -> u64 {
+    now_ms() + 60_000
+}
+
+/// The hook itself is tested with `claude plugin test plugins/pooltime`.
+#[test]
+fn the_plugin_loads_a_hook_that_uses_these_files() {
+    let hooks = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks");
+    let v: Value =
+        serde_json::from_slice(&std::fs::read(hooks.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(v["modules"], json!(["./tune.js"]));
+    let js = std::fs::read_to_string(hooks.join("tune.js")).unwrap();
+    for name in [FILE, HOOK_FILE] {
+        assert!(js.contains(&format!("\"{name}\"")), "{name}");
+    }
+}
+
+#[test]
+fn what_was_set_says_who_when_and_over_what() {
+    let job = Job::new(json!(["--model", "opus"]));
+    assert_eq!(job.tuned(), None);
+    let before = now_ms();
+    assert_eq!(job.set(Some("sonnet"), None), None);
+    job.set(None, Some("low"));
+    let t = job.tuned().unwrap();
+    assert_eq!((t.model, t.effort), (some("sonnet"), some("low")));
+    // The flag, and what the last answer says where there is none.
+    assert_eq!(t.from.model, some("opus"));
+    assert_eq!(t.from.effort, some("high"));
+    assert_eq!((t.by.as_str(), t.failed), ("lead", None));
+    assert!(t.at >= before);
+    // As the hook reads it.
+    let v = job.file(FILE);
+    assert_eq!(v["model"]["value"], "sonnet");
+    assert_eq!(v["model"]["own"], "opus");
+    assert!(v["model"]["at"].as_u64().unwrap() >= before);
+    assert!(v["effort"].get("own").is_none());
+    // The hook knows better what the session had.
+    job.put(
+        HOOK_FILE,
+        json!({"own": {"model": "claude-opus-5-5[1m]", "effort": "max"}}),
+    );
+    let from = job.tuned().unwrap().from;
+    assert_eq!(from.model, some("claude-opus-5-5[1m]"));
+    assert_eq!(own_model(job.cfg(), "abc"), from.model);
+    for bad in ["{\"mod", "[]", "{\"model\": 3}"] {
+        std::fs::write(job.cfg().join("jobs/abc").join(FILE), bad).unwrap();
+        assert_eq!(job.tuned(), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_later_pick_wins_and_a_still_later_tune_wins_over_that() {
+    let job = Job::new(json!(["--model", "opus", "--effort=high"]));
+    let both = || job.set(Some("sonnet"), Some("low"));
+    both();
+    // Picked in the session, as the hook notes it; its clock may be ahead.
+    job.put(
+        HOOK_FILE,
+        json!({"pid": 7, "picked": {"model": later()}, "own": {"model": "claude-opus-5-5"}}),
+    );
+    assert_eq!(job.on(), (None, some("low")));
+    // The caller hears of it, whether it stays or not.
+    let stays = job.set(None, Some("max")).unwrap();
+    assert_eq!(
+        stays,
+        "The user picked its model (opus) themselves: that stays."
+    );
+    let over = both().unwrap();
+    assert!(
+        over.starts_with("The user had picked its model (opus) themselves: this"),
+        "{over}"
+    );
+    assert_eq!(job.on(), (some("sonnet"), some("low")));
+    assert_eq!(both(), None, "said once");
+    // Picked while the hook was off: only the flags tell.
+    job.flags(json!(["--model", "opus", "--effort", "max"]));
+    assert_eq!(job.on(), (some("sonnet"), None));
+    let over = both().unwrap();
+    assert_eq!(
+        over,
+        "The user had picked its effort (max) themselves: this replaces it."
+    );
+    job.flags(json!(["--model", "fable", "--effort", "max"]));
+    assert_eq!(job.on(), (None, some("low")));
+}
+
+#[test]
+fn what_the_session_had_before_the_first_tune_stays_known() {
+    let job = Job::new(json!([]));
+    job.set(Some("sonnet"), None);
+    // Answered on it, by a hook that didn't say what was before.
+    job.answered("claude-sonnet-5-5-later");
+    job.set(None, Some("low"));
+    assert_eq!(job.tuned().unwrap().from.model, some("claude-opus-5-5"));
+}
+
+#[test]
+fn a_pick_in_a_view_takes_back_what_was_set() {
+    let job = Job::new(json!(["--model", "opus", "--effort", "high"]));
+    job.set(Some("sonnet"), Some("low"));
+    // The same model as before: the flags don't tell.
+    picked(job.cfg(), "abc", true, false).unwrap();
+    assert_eq!(job.on(), (None, some("low")));
+    let over = job.set(Some("sonnet"), None).unwrap();
+    assert_eq!(
+        over,
+        "The user had picked its model (opus) themselves: this replaces it."
+    );
+    assert_eq!(job.on(), (some("sonnet"), some("low")));
+}
+
+#[test]
+fn a_model_that_claude_code_adds_is_no_pick() {
+    let job = Job::new(json!([]));
+    job.set(Some("sonnet"), Some("low"));
+    job.flags(json!(["--model", "opus", "--effort", "max"]));
+    assert_eq!(job.on(), (some("sonnet"), None));
+}
+
+#[test]
+fn what_went_unanswered_shows_as_failed_until_it_is_set_again() {
+    let job = Job::new(json!([]));
+    job.set(Some("sonnet"), Some("low"));
+    let at = later();
+    job.put(HOOK_FILE, json!({"pid": 7, "failed": {"at": at}}));
+    let t = job.tuned().unwrap();
+    assert_eq!((t.model, t.failed), (some("sonnet"), Some(at)));
+    let note = job.set(None, Some("max")).unwrap();
+    assert_eq!(
+        note,
+        "What was set for it before (sonnet at low effort) went unanswered, so it had gone back \
+         to its own."
+    );
+    // The model stays off.
+    let t = job.tuned().unwrap();
+    assert_eq!((t.model, t.effort, t.failed), (None, some("max"), None));
+}
+
+#[test]
+fn a_move_takes_it_along_without_the_process() {
+    let job = Job::new(json!(["--model", "opus"]));
+    assert_eq!(carry(job.cfg(), "abc"), None);
+    job.set(Some("sonnet"), None);
+    let own = json!({"model": "claude-opus-5-5", "effort": "high", "flag": "opus"});
+    job.put(
+        HOOK_FILE,
+        json!({"pid": 7, "own": own, "misses": {"of": 1, "count": 1}}),
+    );
+    let sent = serde_json::to_string(&carry(job.cfg(), "abc").unwrap()).unwrap();
+    let got: Carried = serde_json::from_str(&sent).unwrap();
+
+    let there = tempfile::tempdir().unwrap();
+    let dir = there.path().join("jobs/abc");
+    assert!(!alone_in(&dir));
+    restore(there.path(), "abc", Some(&got)).unwrap();
+    assert!(alone_in(&dir), "no job yet");
+    let hook: Value = load(there.path(), "abc", HOOK_FILE);
+    assert_eq!(hook, json!({"own": own, "misses": {"of": 1, "count": 1}}));
+    let flags = ["--model".to_owned(), "opus".to_owned()];
+    let t = current(there.path(), "abc", &flags, None).unwrap();
+    assert_eq!(t, job.tuned().unwrap());
+    std::fs::write(dir.join("state.json"), "{}").unwrap();
+    assert!(!alone_in(&dir));
+    // The next time it comes without any.
+    restore(there.path(), "abc", None).unwrap();
+    assert_eq!(current(there.path(), "abc", &flags, None), None);
+    assert!(dir.join("state.json").exists());
+    restore(there.path(), "other", None).unwrap();
+    assert!(!there.path().join("jobs/other").exists());
+    assert!(restore(there.path(), "../x", Some(&got)).is_err());
+}
+
+#[tokio::test]
+async fn a_running_session_takes_it_without_a_restart_or_new_flags() {
+    let job = Job::new(json!(["--model", "opus"]));
+    job.put(HOOK_FILE, json!({"pid": 7}));
+    let cli = job.cli();
+    let got = cli.tune(SID, Some("sonnet"), Some("low"), "lead").await;
+    assert_eq!(got.unwrap(), (model_change::NEXT_REQUEST, None));
+    let info = cli.list().await.unwrap()[0].model_info.clone().unwrap();
+    let t = info.tuned.unwrap();
+    assert_eq!((t.model, t.effort), (some("sonnet"), some("low")));
+    // What it last ran on and its flags are told as they are.
+    assert_eq!(info.model, some("claude-opus-5-5"));
+    assert_eq!(info.model_flag, some("opus"));
+    assert_eq!(info.context_tokens, Some(5));
+    assert_eq!(job.state().respawn_flags, ["--model", "opus"]);
+    // Asleep: with its next message.
+    job.runs(None, 0);
+    let got = cli.tune(SID, Some("haiku"), None, "lead").await;
+    assert_eq!(got.unwrap(), (model_change::NEXT_START, None));
+    assert_eq!(job.on(), (some("haiku"), some("low")));
+    assert_eq!(job.state().respawn_flags, ["--model", "opus"]);
+    assert!(!job.cfg().join("claude.sh.calls").exists(), "no restart");
+}
+
+#[tokio::test]
+async fn a_session_without_the_hook_is_refused() {
+    let job = Job::new(json!([]));
+    let cli = job.cli();
+    let refused = || async {
+        let e = cli.tune(SID, Some("sonnet"), None, "lead").await;
+        assert!(!job.cfg().join("jobs/abc").join(FILE).exists());
+        e.unwrap_err().to_string()
+    };
+    // Running since before the plugin had it, and asleep since.
+    assert_eq!(refused().await, NO_HOOK);
+    job.runs(None, 0);
+    assert_eq!(refused().await, NO_HOOK);
+    // Just started, or in a process that hasn't said so (yet).
+    job.runs(Some(7), now_ms());
+    assert_eq!(refused().await, STARTING);
+    job.runs(Some(8), 0);
+    job.put(HOOK_FILE, json!({"pid": 7}));
+    assert_eq!(refused().await, STARTING);
+    assert_eq!(current(job.cfg(), "abc", &[], Some(8)), None);
+}
+
+#[tokio::test]
+async fn what_the_session_or_its_user_decides_is_not_tuned_over() {
+    let job = Job::new(json!(["--model=opusplan"]));
+    job.put(HOOK_FILE, json!({"pid": 7}));
+    let cli = job.cli();
+    let e = cli.tune(SID, None, Some("low"), "lead").await.unwrap_err();
+    assert!(e.to_string().contains("opusplan"), "{e}");
+    for (m, e) in [
+        (Some("default"), None),
+        (None, Some("default")),
+        (None, None),
+    ] {
+        assert!(cli.tune(SID, m, e, "lead").await.is_err());
+    }
+    assert!(!job.cfg().join("jobs/abc").join(FILE).exists());
+}
