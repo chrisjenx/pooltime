@@ -576,6 +576,22 @@ impl Supervisor {
                 }
             }
         }
+        // At `off` a session is not looked at any more, so nothing else would ever close what was
+        // held for it: also while its machine is offline.
+        let mut off = Vec::new();
+        for row in survey.rows.iter().chain(&survey.offline) {
+            if row.level != Level::Off {
+                continue;
+            }
+            let sid = &row.session.info.session_id;
+            let held = survey.held_of(sid, |_| true).into_iter();
+            off.extend(held.map(|i| (i, row.policy.store_text)));
+            self.gate.forget(sid);
+            self.done.remove(sid);
+            self.scanned.remove(sid);
+        }
+        self.unsee(off.iter().map(|(i, _)| i)).await;
+        sweeps.extend(off);
         let present: BTreeSet<String> = survey
             .rows
             .iter()
@@ -736,17 +752,18 @@ impl Supervisor {
     }
 
     /// What was filed for sessions tagged automated since is no longer marked seen, so one
-    /// untagged while it still waits is listed again. As in [`Supervisor::look_again`], never an
-    /// item filed at a level that sends.
+    /// untagged while it still waits is listed again.
     async fn forget_automated(&self, survey: &Survey) {
-        let fps: Vec<String> = survey
-            .open
-            .iter()
-            .filter(|i| {
-                survey.automated.contains(&i.session_id)
-                    && about_a_stall(i.kind)
-                    && !i.level.sends()
-            })
+        let automated = |i: &&Item| survey.automated.contains(&i.session_id);
+        self.unsee(survey.open.iter().filter(automated)).await;
+    }
+
+    /// The stalls of `items`, which are about to close, are no longer marked seen: one that is
+    /// still there when its session is looked at again is listed again. As in
+    /// [`Supervisor::look_again`], never one filed at a level that sends.
+    async fn unsee(&self, items: impl Iterator<Item = &Item>) {
+        let fps: Vec<String> = items
+            .filter(|i| about_a_stall(i.kind) && !i.level.sends())
             .map(|i| i.fingerprint.clone())
             .collect();
         if fps.is_empty() {
@@ -7556,6 +7573,42 @@ mod tests {
         run(&mut sup, &state).await;
         assert_eq!(f.judges().len(), 1);
         assert_eq!(open(&state)[0].kind, ItemKind::WouldReply);
+    }
+
+    /// Nothing is looked at there any more, so nothing else would ever close it.
+    #[tokio::test]
+    async fn switching_to_off_closes_what_was_held_and_raising_it_lists_that_again() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        let needs = || {
+            let (a, snap) = (a(&state), state.snapshot());
+            a.machine_summary("m1", &snap).needs_you["default"]
+        };
+        level(&state, "default", "o/shop", Level::Watch, Care::Normal);
+        report_default(
+            &state,
+            vec![
+                blocked("s1", "default", "o/shop", "Which region?"),
+                blocked("s2", "default", "o/app", "Which color?"),
+            ],
+        );
+        let _f = fake(&state, "m1", answers(REGION, judged(hold_it())));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let of = |sid: &str| {
+            let items = open(&state);
+            items.iter().filter(|i| i.session_id == sid).count()
+        };
+        assert_eq!((of("s1"), of("s2"), needs()), (1, 1, 2));
+        level(&state, "default", "o/shop", Level::Off, Care::Normal);
+        run(&mut sup, &state).await;
+        assert_eq!((of("s1"), of("s2"), needs()), (0, 1, 1), "only its own");
+        run(&mut sup, &state).await;
+        assert_eq!((of("s1"), of("s2"), needs()), (0, 1, 1));
+        // It still waits when the owner wants to know again.
+        level(&state, "default", "o/shop", Level::Watch, Care::Normal);
+        run(&mut sup, &state).await;
+        assert_eq!((of("s1"), of("s2"), needs()), (1, 1, 2));
     }
 
     #[tokio::test]
