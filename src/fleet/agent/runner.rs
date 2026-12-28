@@ -236,6 +236,8 @@ impl Link {
 
 /// How often the peer manager re-applies its last snapshot (removal graces, respawns).
 const PEERS_TICK: Duration = Duration::from_secs(2);
+/// How long the server may take to say which prompts it lists: they are hidden meanwhile.
+const PROMPTS_TIMEOUT: Duration = Duration::from_secs(5);
 /// A relayed message's limit: the server waits up to 75 s for the target machine.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(80);
 /// Inbound lines being relayed at once (each in its own task).
@@ -598,6 +600,10 @@ pub async fn run_launched(
     let move_ctx = Arc::new(move_ctx);
     // Carried on where they were (an agent restarted mid-move); reported with the first report.
     super::moves::resume(&move_ctx);
+    let hooks = super::dialogs::Serves {
+        dialogs: cfg.dialogs.answers,
+        prompts: cfg.prompts.answers.then(|| prompts_listed(&link)),
+    };
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
@@ -606,7 +612,7 @@ pub async fn run_launched(
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
-        _ = super::dialogs::listen(profiles.clone(), state_dir(&cfg), cfg.dialogs.answers, resend.clone()) => {}
+        _ = super::dialogs::listen(profiles.clone(), state_dir(&cfg), hooks, resend.clone()) => {}
         _ = resource_loop(&cfg, &profiles, &tracker, &updates) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
@@ -1172,6 +1178,7 @@ async fn report_loop(
                 }
                 refs.apply(&mut sessions);
                 profiles.dialogs().mark(&mut sessions);
+                profiles.prompts().mark(&mut sessions);
                 shell_checks.look(profiles, &mut sessions, complete, crate::util::now_ms());
                 if cfg.tunnel.enabled {
                     ports.fill(&mut sessions, &home).await;
@@ -1199,7 +1206,9 @@ async fn report_loop(
                 report.ssh_open = u32::try_from(updates.shells().open_count()).ok();
                 moves.sweep_kept();
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
-                report::add_dialogs(&mut report, profiles.dialogs().listening());
+                let hooks = profiles.dialogs().listening();
+                report::add_dialogs(&mut report, hooks && cfg.dialogs.answers);
+                report::add_prompts(&mut report, hooks && cfg.prompts.answers);
                 if let Some(m) = peers {
                     let part = peers_part(m, &by_id, &report.sessions).await;
                     report::add_peers(&mut report, &cfg.peers, part);
@@ -1323,6 +1332,21 @@ async fn report_loop(
             }
         }
     }
+}
+
+/// Asks the server which prompts of this machine it lists for the owner's views.
+fn prompts_listed(link: &Link) -> super::prompts::Reach {
+    let link = link.clone();
+    Arc::new(move || {
+        let link = link.clone();
+        Box::pin(async move {
+            let path = "/fleet/v1/prompts";
+            let asked = link.send(reqwest::Method::GET, path, None::<&()>, PROMPTS_TIMEOUT);
+            let said = asked.await.ok()?.bytes().await.ok()?;
+            let listed: crate::fleet::proto::PromptsListed = serde_json::from_slice(&said).ok()?;
+            Some(listed.ids)
+        })
+    })
 }
 
 /// What a file read may open, for reads in one profile.
@@ -3430,6 +3454,7 @@ async fn execute(
         Command::Dispatch { .. }
             | Command::Reply { .. }
             | Command::Answer { .. }
+            | Command::AnswerPrompt { .. }
             | Command::SetModel { .. }
             | Command::Respawn { .. }
             | Command::Rewind { dry_run: false, .. }
@@ -3533,6 +3558,19 @@ async fn run_command(
     // A view may name a resumed session by another of its ids: act on the one reported.
     let canonical = canonical_command(profiles, &queued.command).await;
     let command = canonical.as_ref().unwrap_or(&queued.command);
+    // These end the session's process or take it elsewhere: its prompts are its own again first.
+    if let (
+        Command::Stop { .. }
+        | Command::Remove { .. }
+        | Command::SetModel { .. }
+        | Command::Respawn { .. }
+        | Command::Rewind { dry_run: false, .. }
+        | Command::MoveStart { .. },
+        Some(session),
+    ) = (command, session_of(command))
+    {
+        profiles.prompts().let_go(session, false);
+    }
     let result = match command {
         Command::OpenTunnel { id, port, any_port } => {
             open_tunnel(cfg, link, ports, id, *port, *any_port).await
@@ -4297,6 +4335,32 @@ async fn handle(
                 ..r
             })
         }
+        Command::Prompts { session_id } => Ok(CommandResult {
+            ok: true,
+            session_id: Some(session_id.clone()),
+            prompts: Some(profiles.prompts().list(session_id)),
+            ..Default::default()
+        }),
+        Command::AnswerPrompt {
+            session_id,
+            prompt,
+            digest,
+            allow,
+        } => {
+            let hooks = profiles.prompts();
+            let r = hooks.answer(session_id, prompt, digest, *allow).await;
+            // Never what it asked.
+            tracing::info!(
+                session = %session_id,
+                allow,
+                outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
+                "answer to a permission prompt"
+            );
+            Ok(CommandResult {
+                session_id: Some(session_id.clone()),
+                ..r
+            })
+        }
         Command::SetModel {
             session_id,
             model,
@@ -4608,6 +4672,8 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::Prompts { session_id }
+        | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
@@ -4655,6 +4721,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::Prompts { session_id }
+        | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
@@ -4731,6 +4799,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::SetOrder { .. } => "set_order",
         Command::Reply { .. } => "reply",
         Command::Answer { .. } => "answer",
+        Command::Prompts { .. } => "prompts",
+        Command::AnswerPrompt { .. } => "answer_prompt",
         Command::SetModel { .. } => "set_model",
         Command::Respawn { .. } => "respawn",
         Command::MovePin { .. } => "move_pin",
@@ -4802,6 +4872,8 @@ fn target_of(command: &Command) -> &str {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::Prompts { session_id }
+        | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
@@ -6785,6 +6857,122 @@ esac
             let r = results.lock().unwrap()[1].clone();
             assert_eq!(r["ok"], false);
             assert!(r["error"].as_str().unwrap().contains("messages"), "{r}");
+        }
+
+        /// A command, run as one handed out by the server.
+        async fn run_one(
+            f: &FakeProfiles,
+            set: &Arc<ProfileSet>,
+            server: &str,
+            (id, command): (&str, Command),
+        ) {
+            let cfg = f.cfg();
+            let link = link_to(server.to_owned());
+            let moves = Arc::new(crate::fleet::agent::moves::Moves::load(
+                &state_dir(&cfg),
+                Arc::new(crate::fleet::agent::update::Shared::default()),
+            ));
+            let resend = Arc::new(Notify::new());
+            let mctx = move_ctx(&cfg, set, &link, &moves, &resend, &state_dir(&cfg));
+            execute(
+                &cfg,
+                set,
+                &link,
+                QueuedCommand {
+                    id: id.into(),
+                    command,
+                },
+                &ClientRefs::default(),
+                &Ledger::new(&f.root().join("fleet")),
+                &PortWatch::default(),
+                &Arc::new(mctx),
+                None,
+            )
+            .await;
+        }
+
+        /// What ends a session's process, or takes it elsewhere, first lets the hooks beside its
+        /// prompts go.
+        #[tokio::test]
+        async fn what_ends_a_session_lets_its_prompts_go() {
+            // Moves are marked for the whole process.
+            const SID: &str = "lets-its-prompts-go";
+            let (server, _) = serve("/fleet/v1/commands/{id}/result", vec![]).await;
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let set = Arc::new(f.set());
+            let command = |mut v: serde_json::Value| -> Command {
+                v["session_id"] = SID.into();
+                serde_json::from_value(v).unwrap()
+            };
+            for (v, goes) in [
+                (serde_json::json!({"kind": "stop"}), true),
+                (serde_json::json!({"kind": "remove"}), true),
+                (serde_json::json!({"kind": "respawn"}), true),
+                (
+                    serde_json::json!({"kind": "set_model", "model": "opus"}),
+                    true,
+                ),
+                (
+                    serde_json::json!({"kind": "rewind", "message_uuid": "m1", "mode": "both"}),
+                    true,
+                ),
+                (
+                    serde_json::json!({"kind": "rewind", "message_uuid": "m1", "mode": "both", "dry_run": true}),
+                    false,
+                ),
+                (
+                    serde_json::json!({"kind": "move_start", "move_id": "mv1", "to": "mini-1"}),
+                    true,
+                ),
+                (serde_json::json!({"kind": "prompts"}), false),
+                (serde_json::json!({"kind": "reply", "text": "hi"}), false),
+            ] {
+                set.prompts().let_go(SID, false);
+                for (session, unseen) in [(SID, true), (SID, false), ("s2", true)] {
+                    set.prompts().hold(session, unseen);
+                }
+                let id = v.to_string();
+                run_one(&f, &set, &server, (&id, command(v))).await;
+                let left = set.prompts().list(SID).len();
+                assert_eq!(left, if goes { 0 } else { 2 }, "{id}");
+                assert!(
+                    !set.prompts().list("s2").is_empty(),
+                    "another session: {id}"
+                );
+            }
+            crate::fleet::claude::lock::clear_moving(SID);
+        }
+
+        /// Handed out again, an answer is not given again: another prompt may be there by now.
+        #[tokio::test]
+        async fn an_answer_to_a_prompt_runs_once() {
+            use crate::fleet::claude::lock;
+            use crate::fleet::proto::{MOVED_ON, STOPPED_FOR_MOVE};
+            // Moves are marked for the whole process.
+            const SID: &str = "a77ac422-0000-0000-0000-000000000001";
+            let (server, results) = serve("/fleet/v1/commands/{id}/result", vec![]).await;
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let cwd = f.root().to_string_lossy().into_owned();
+            f.sessions(0, &[("a77ac422", SID, &cwd)]);
+            let set = Arc::new(f.set());
+            let answer = || Command::AnswerPrompt {
+                session_id: SID.into(),
+                prompt: "p1".into(),
+                digest: "d".into(),
+                allow: true,
+            };
+            run_one(&f, &set, &server, ("cmd-1", answer())).await;
+            // It would come to something else now.
+            lock::set_moving(SID, "mini-1");
+            lock::set_move_stopped(SID);
+            for id in ["cmd-1", "cmd-2"] {
+                run_one(&f, &set, &server, (id, answer())).await;
+            }
+            lock::clear_moving(SID);
+            let results = results.lock().unwrap();
+            let said: Vec<_> = results.iter().map(|r| r["error"].as_str()).collect();
+            let (first, now) = (Some(MOVED_ON), Some(STOPPED_FOR_MOVE));
+            assert_eq!(said, [first, first, now]);
         }
 
         fn ledger_has(dir: &Path, id: &str) -> bool {

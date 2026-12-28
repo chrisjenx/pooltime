@@ -311,6 +311,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         claude: super::refresh::info(config_dir, pid, &job_id),
         automated: None,
         dialog_hook: None,
+        prompt_hooks: Vec::new(),
         board: None,
         needs_you: None,
         shell_waits: Vec::new(),

@@ -28,7 +28,12 @@ pub enum AgentCmd {
     /// What Claude Code runs beside a question dialog (the pooltime plugin's hook), so that a view
     /// can answer it question by question. Not for you to run.
     #[command(hide = true)]
-    DialogHook,
+    DialogHook {
+        /// Beside a permission prompt, for Allow or Deny from a view. (A pooltime from before that
+        /// refuses it, and so holds no prompt up.)
+        #[arg(long)]
+        prompts: bool,
+    },
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run {
         /// The launcher's socket (set by the launcher).
@@ -2026,7 +2031,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
         std::process::exit(0);
     }
     match cmd {
-        AgentCmd::DialogHook => Ok(crate::cli::dialog_hook::run(&paths.home)),
+        AgentCmd::DialogHook { prompts } => Ok(crate::cli::dialog_hook::run(&paths.home, prompts)),
         AgentCmd::Join {
             code,
             code_file,

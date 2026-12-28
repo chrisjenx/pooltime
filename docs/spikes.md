@@ -404,3 +404,40 @@ Sleeping sessions, checked against Claude Code 2.1.358 (2026-12-24), same setup:
     delivered (0.4 s after the send) to the session with its conversation, as fact 13 says.
 19. An entry whose `status` Claude Code doesn't know (`asleep`) is listed without a state and is
     messageable.
+
+## The PermissionRequest hook: Claude Code 2.1.358 (2026-12-27)
+
+Recorded for answers to permission prompts (`docs/fleet.md`, "Entering a worktree without asking" and "Allow and Deny
+from a view"). Checked on macOS with `claude --bg` sessions of a small model in a scratch repository, with a sandbox
+`CLAUDE_CONFIG_DIR` and test plugins loaded with `--plugin-dir`, never a live profile. These are Claude Code internals
+and may change in a release.
+
+1. The input has `session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode` (`default` for manual, `auto`),
+   `effort`, `model`, `context_window`, `hook_event_name`, `tool_name` and `tool_input` (the whole call, `description`
+   included). Most calls have `permission_suggestions` too (`EnterWorktree` had none).
+2. A subagent's hook has the same, with the session's own `session_id` and `transcript_path`, and `agent_id` and
+   `agent_type` beside them. `cwd` is the folder of whoever asks. The subagent's own rows are in
+   `<transcript without .jsonl>/subagents/agent-<agent_id>.jsonl`.
+3. There is no `tool_use_id`, and nothing of the reason that the prompt shows ("permission-root relocation to … that
+   this session can't confirm as its own"). `prompt_id` is the user's message, the same for every prompt of a turn.
+4. A hook's output goes to the prompt it was started for. `{"behavior": "allow"}` alone is enough for `EnterWorktree`
+   and `Bash`, for a subagent in auto mode too, and after a wait of 50 s.
+5. `EnterWorktree` asks for a worktree nested in another one (`.claude/worktrees/a/.claude/worktrees/b`) when the
+   session was started neither in `a` nor in the main checkout, and for one outside `.claude/worktrees/`. It doesn't
+   ask for one right in the project's `.claude/worktrees/`, nor for one nested in the session's own.
+6. While the hook of the session's own call waits, the prompt is there and usable. The hook hears nothing when it is
+   answered there: no signal, and its input stays as it was.
+7. **While the hooks of a background subagent's call wait, the prompt is not shown.** The session is `busy` all the
+   time, and `claude agents` lists it as `working`. The prompt comes up as soon as the hooks are done with no decision.
+8. Stopping such a subagent ends its waiting hook with SIGTERM.
+9. Two calls that ask at once each start their hooks (two `WebFetch` in one message, two subagents), and the prompts
+   come one after the other (`1 of 2`). Two `Bash` calls in one message asked one by one.
+10. `sessions/<pid>.json` has `status: "waiting"` and `waitingFor: "permission prompt"` while a prompt is shown, also
+    between two of them, and `busy` right after the last answer.
+11. The same file has `unwatched: true` while nobody has the session open. The field is gone within a second of
+    `claude attach`, and of opening it from `claude agents`, which runs no `attach`; the list alone changes nothing.
+12. The call's row is in the transcript while its prompt is open only sometimes (seen for `Bash` and `WebFetch`, not
+    for `Write` or two `Bash` calls at once). A `PreToolUse` hook for the tool makes sure of it (see the note on
+    question dialogs in `docs/fleet.md`).
+13. The matcher is a JavaScript regular expression once it has other characters than letters, digits, `_` and `|`:
+    `^(?!AskUserQuestion$|ExitPlanMode$)` leaves those two out.
