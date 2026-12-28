@@ -40,9 +40,9 @@ class DiskTest {
         val d = diskView(machine(460))!!
         assertEquals("46% free", d.share)
         assertEquals("460 GB free of 1000 GB", d.free)
-        // No-break spaces inside an entry: a line never breaks between a name and its size.
+        // No-break spaces before the size and in it: a line never breaks between a name and its size.
         assertEquals("Gradle\u00A0129\u00A0GB · Worktrees\u00A0126\u00A0GB", d.clears)
-        assertEquals("Android\u00A0emulators\u00A029\u00A0GB", d.keeps)
+        assertEquals("Android emulators\u00A029\u00A0GB", d.keeps)
         assertFalse(d.low)
         assertEquals("49% free", diskView(machine(499))!!.share)
     }

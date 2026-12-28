@@ -18,10 +18,12 @@ import dev.pooltime.core.proto.Cleanup
 import dev.pooltime.core.proto.DiskUse
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.Resources
+import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.ui.screens.MACHINES_LINK
 import dev.pooltime.ui.screens.MACHINES_SHEET
+import dev.pooltime.ui.screens.PROFILE_CHIP
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Rule
@@ -84,8 +86,8 @@ class MachinesSheetTest {
         AppForeground.set(false)
     }
 
-    private fun show(machines: List<MachineInfo>, theme: ThemeMode) {
-        koin = koinApplication { modules(FakeServer(FakeFleet.snapshot().copy(machines = machines)).modules(theme)) }
+    private fun show(machines: List<MachineInfo>, theme: ThemeMode, fleet: Snapshot = FakeFleet.snapshot()) {
+        koin = koinApplication { modules(FakeServer(fleet.copy(machines = machines)).modules(theme)) }
         rule.activityRule.scenario.onActivity { it.setContent { KoinIsolatedContext(koin) { PooltimeApp() } } }
         rule.waitUntil("the list", 10_000) { rule.onAllNodesWithTag(MACHINES_LINK).fetchSemanticsNodes().isNotEmpty() }
         rule.waitForIdle()
@@ -114,7 +116,7 @@ class MachinesSheetTest {
         open("half")
         rule.onNodeWithText("46% free").assertIsDisplayed()
         rule.onNodeWithText("453 GB free of 994 GB").assertIsDisplayed()
-        rule.onNodeWithText("Gradle 129 GB · Worktrees 126 GB · Xcode builds 5 GB".replace(Regex("(?<!·) (?!·)"), "\u00A0")).assertIsDisplayed()
+        rule.onNodeWithText("Gradle\u00A0129\u00A0GB · Worktrees\u00A0126\u00A0GB · Xcode builds\u00A05\u00A0GB").assertIsDisplayed()
         // The one with half its disk free has no lists.
         rule.onNodeWithText("52% free").performScrollTo().assertIsDisplayed()
         rule.onAllNodesWithText("pooltime clears").assertCountEquals(1)
@@ -140,5 +142,17 @@ class MachinesSheetTest {
         open("large-font")
         rule.onNodeWithText("6% free").assertIsDisplayed()
         rule.onNodeWithText("mini-4").assertIsDisplayed()
+    }
+
+    /** The profile chip takes part of the title's room. */
+    @Test
+    @Config(fontScale = 1.8f)
+    fun a_low_disk_beside_the_profile_chip() {
+        val fleet = FakeFleet.profiles()
+        val chip = low.copy(profiles = fleet.machines.first { it.profiles.size > 1 }.profiles)
+        show(listOf(half, chip), ThemeMode.Dark, fleet)
+        rule.onNodeWithTag(PROFILE_CHIP).assertIsDisplayed()
+        captureScreenRoboImage("build/outputs/roborazzi/machines/chip-title.png")
+        titleIsWhole("Live · 2/2 machines · mini-4 disk low")
     }
 }

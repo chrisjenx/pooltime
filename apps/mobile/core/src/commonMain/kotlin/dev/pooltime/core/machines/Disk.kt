@@ -78,7 +78,7 @@ fun cleanedLine(cleaned: List<Cleanup>, nowMs: Long): String? {
 private const val NBSP = '\u00A0'
 
 private fun names(uses: List<DiskUse>): String? =
-    uses.sortedByDescending { it.bytes }.joinToString(" · ") { "${it.name} ${diskSize(it.bytes)}".replace(' ', NBSP) }.ifEmpty { null }
+    uses.sortedByDescending { it.bytes }.joinToString(" · ") { it.name + NBSP + diskSize(it.bytes).replace(' ', NBSP) }.ifEmpty { null }
 
 /** In whole percent. Just under a limit never reads as the limit. */
 private fun percent(share: Double): Int {

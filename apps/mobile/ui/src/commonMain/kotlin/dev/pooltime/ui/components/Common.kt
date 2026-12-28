@@ -517,7 +517,7 @@ fun BarTitle(title: String, subtitle: AnnotatedString, subtitleColor: Color = Co
                 onTextLayout = { layout = it },
                 modifier = Modifier.drawBehind {
                     val l = layout ?: return@drawBehind
-                    val part = underlined?.takeIf { it.last < l.layoutInput.text.length } ?: return@drawBehind
+                    val part = underlined?.takeIf { it.last < l.layoutInput.text.length && l.getLineForOffset(it.last) == 0 } ?: return@drawBehind
                     val end = l.getBoundingBox(part.last).right.coerceAtMost(size.width)
                     val y = l.getLineBaseline(0) + 3.dp.toPx()
                     val dot = 1.dp.toPx()

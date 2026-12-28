@@ -536,4 +536,16 @@ fn what_takes_the_space_is_listed_largest_first() {
         ..CleanupConfig::default()
     };
     assert!(go(&off).iter().all(|u| !u.trimmed));
+    // Without the built-in caches only a configured one goes.
+    let own = |caches: Vec<CacheConfig>| CleanupConfig {
+        builtin_caches: false,
+        caches,
+        ..CleanupConfig::default()
+    };
+    assert!(!go(&own(Vec::new()))[0].trimmed);
+    let cap = CacheConfig {
+        path: "~/.gradle/caches/build-cache-1".into(),
+        max_gb: 5.0,
+    };
+    assert!(go(&own(vec![cap]))[0].trimmed);
 }

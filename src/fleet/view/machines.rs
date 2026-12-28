@@ -322,7 +322,7 @@ pub(super) fn short_bytes(n: u64) -> String {
         unit += 1;
     }
     let tenths = (v * 10.0).round() as u64;
-    let text = if tenths >= 100 || tenths % 10 == 0 {
+    let text = if tenths >= 100 || tenths.is_multiple_of(10) {
         format!("{}", v.round())
     } else {
         format!("{}.{}", tenths / 10, tenths % 10)

@@ -585,6 +585,18 @@ pub fn measure(
 ) -> Vec<DiskUse> {
     // Nothing is trimmed by itself where its cleaner is off or only reports.
     let cleans = |id: &str| policy.enabled && policy.mode_of(id) == CleanupMode::On;
+    let caps: Vec<PathBuf> = super::effective_caches(policy, Some(home))
+        .iter()
+        .map(|(c, _)| super::expand(&c.path, Some(home)))
+        .collect();
+    // By a cap of its own, or below the free space this pass keeps.
+    let trims = |rels: &[&str]| {
+        cleans("caches")
+            && (policy.builtin_caches && policy.keep_free_percent > 0
+                || rels
+                    .iter()
+                    .any(|r| caps.iter().any(|c| c.starts_with(home.join(r)))))
+    };
     let sum = |dirs: Vec<PathBuf>| -> u64 {
         dirs.iter()
             .filter(|p| p.is_dir())
@@ -597,13 +609,14 @@ pub fn measure(
         .map(|(name, rels, trimmed)| DiskUse {
             name: (*name).into(),
             bytes: sum(rels.iter().map(|r| home.join(r)).collect()),
-            trimmed: *trimmed && cleans("caches"),
+            trimmed: *trimmed && trims(rels),
         })
         .collect();
     out.push(DiskUse {
         name: "Worktrees".into(),
         bytes: sum(inside(repos, ".claude/worktrees")),
-        trimmed: cleans("worktrees"),
+        // Their builds go even where the worktrees themselves stay.
+        trimmed: cleans("worktrees") || policy.build_output && cleans("build-output"),
     });
     out.push(DiskUse {
         name: "Claude Code conversations".into(),

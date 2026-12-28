@@ -213,7 +213,7 @@ fun SessionsScreen(
                         IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
                     },
                     // A low disk's name wraps under the count instead of being cut off.
-                    expandedHeight = barHeight(lines = if (ui.link == Link.Live && lowDisks(ui.machines) != null) 3 else 2),
+                    expandedHeight = barHeight(lines = if (ui.link == Link.Live && lowDisks(ui.machines) != null) 1 + lowDiskLines() else 2),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 LinkBanner(ui.link, vm::reconnect)
@@ -446,6 +446,10 @@ private fun ProfileSheetRow(label: String, counts: String?, selected: Boolean, t
     )
 }
 
+/** The lines a low disk's name may need under the title, beside the profile chip. */
+@Composable
+private fun lowDiskLines(): Int = if (LocalDensity.current.fontScale > 1.3f) 3 else 2
+
 /** The title over the connection's state; a tap opens the machines while it says how many there are. */
 @Composable
 private fun SessionsTitle(ui: SessionsUi, onMachines: () -> Unit) {
@@ -461,7 +465,7 @@ private fun SessionsTitle(ui: SessionsUi, onMachines: () -> Unit) {
         }
     }
     Box(Modifier.testTag(MACHINES_LINK).clickable(onClickLabel = "Show the machines", role = Role.Button, onClick = onMachines)) {
-        BarTitle("Sessions", sub, subtitleLines = if (low != null) 2 else 1, underlined = text.indexOf("· ") + 2 until text.length)
+        BarTitle("Sessions", sub, subtitleLines = if (low != null) lowDiskLines() else 1, underlined = text.indexOf("· ") + 2 until text.length)
     }
 }
 
