@@ -534,6 +534,10 @@ enabled = true                    # false: not offered here; views then use ssh 
 [dialogs]                         # see "Each question of a dialog its own answer"
 answers = true                    # false: an answer from a view goes as one text, for all questions
 
+[prompts]                         # see "Entering a worktree without asking"
+own_worktrees = false             # true: entering a worktree of the same project needs no yes, in
+                                  # any project; ["owner/repo"]: in these GitHub projects
+
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
 allow_from = []                   # who may open one here ("NAME", "view:NAME"); empty: every fleet machine
@@ -762,6 +766,50 @@ deploy, a server, a tunnel, a timer or another session is a no.
 `agent` or `shell` and `since` in Unix milliseconds. `POST /fleet/v1/sessions/{id}/needs-you` with
 `{"dismiss": true}` (view token) dismisses the flag that shows. Add `"since": <the flag's>` to name it: when
 another flag shows by then, or none, nothing changes and the answer is still 200.
+
+### Entering a worktree without asking
+
+Claude Code asks before a session or its subagent enters a worktree that it "can't confirm as its own", such as one
+in another worktree's `.claude/worktrees/`. The session stands still until you answer. To have that question
+answered with yes on a machine, set this in its `agent.toml`:
+
+```toml
+[prompts]
+own_worktrees = ["acme/shop"]     # in these GitHub projects; true: in every project on the machine
+```
+
+A project is the one that `origin` of its main checkout names. A session can change that in its own repository, so the
+list is a convenience and no guard against a session that does. A repository whose name starts with a dot, such as
+`.github`, can't be listed. It is off until you set it, and a change counts from the
+next prompt on, without a restart. `pooltime agent doctor` says what it covers, and names what is no project.
+
+**What you give up.** Entering a worktree gives the session write access there and loads that folder's `CLAUDE.md`,
+settings and hooks. A stranger's pull request that somebody checked out is a worktree of your project, too: with this
+on, a session enters it, and takes its files for the project's own, without a word to you. So name only projects whose
+worktrees hold code you trust.
+
+The pooltime plugin's hook gives the answer, for that one time, and only when all of this holds:
+
+- The call names an existing folder by its full path, and nothing else. (A call without a path makes a new worktree.)
+  A path through a link doesn't count, nor one with `..` or with characters that don't show.
+- The folder lies in `.claude/worktrees/` of the project's main checkout, or in another worktree there.
+- Git lists it as a worktree of the repository that the session works in and was started in, and the folder still
+  belongs to that repository.
+- The folder the session is in belongs to the main checkout, or to a worktree that the repository itself lists in
+  `.claude/worktrees/` of the main checkout or of another such worktree.
+- The folder the session was started in is the top of one of these. A session started in a subfolder, or in a worktree
+  somewhere else, keeps its prompt, and so does one started in another project that is checked out inside this one.
+  The exception is a clone right in this project's `.claude/worktrees/` that has git list it as a worktree here (a
+  session in it can do that): it can't be told from one.
+
+In any other case the prompt stays as it is, for you: also when git is missing, fails or takes over 5 s, when the
+settings can't be read, and in the `dontAsk` mode, where Claude Code refuses instead of asking.
+
+It is no guard against a project you trusted: the settings of one can set `POOLTIME_HOME` or `PATH` for the hook, and so
+turn this on, as they could bring a hook of their own that says yes.
+
+It needs the pooltime plugin in the profile. A session that runs already gets the hook once it is restarted or you type
+`/reload-plugins` there.
 
 ### Keys
 
