@@ -104,6 +104,8 @@ project_id = "pooltime-you"
 sender_id = "123456789012"
 ```
 
+A list from before that names `held` needs no change: `held` counts as `needs_input`.
+
 Restart the fleet server (`pooltime service restart`, or restart `pooltime server run`). A missing or
 broken service account is logged once and the server runs on without pushes.
 

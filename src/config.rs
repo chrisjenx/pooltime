@@ -827,8 +827,8 @@ pub enum PushEvent {
     NeedsInput,
     /// A working session ended done or failed.
     Finished,
-    /// The assistant holds an item for the owner (a session at `safe` or `autopilot`). Not in
-    /// the default list: with it off, a held item still pushes when `needs_input` is on.
+    /// The removed Assistant held an item for the owner. In a config's list it counts as
+    /// `needs_input` (`Push::from_cfg`).
     Held,
     /// A session still needs input some minutes after it first asked (sent only to devices whose
     /// notification settings ask for reminders; not an `events` entry: it follows `needs_input`).
