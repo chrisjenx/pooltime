@@ -220,6 +220,15 @@ impl Lookup {
         )
     }
 
+    /// Whether the owner set this session to `off`, themselves or by its project or its profile's
+    /// default. Not when only the profile's cap makes it so: a profile whose settings can't be
+    /// read for one report counts as not pooled in it, and is capped at `off`.
+    pub(crate) fn switched_off(&self, s: &FleetSession, policy: &ProfilePolicy) -> bool {
+        let session = self.settings.get(&session_scope(s));
+        let project = self.settings.get(&project_scope(s, policy));
+        levels::chosen(session, project, policy) == Level::Off
+    }
+
     /// The project's own level, without a session override or the pause: what a suggestion is
     /// about.
     pub(crate) fn project_level(

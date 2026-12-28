@@ -576,11 +576,11 @@ impl Supervisor {
                 }
             }
         }
-        // At `off` a session is not looked at any more, so nothing else would ever close what was
-        // held for it: also while its machine is offline.
+        // A session switched to `off` is not looked at any more, so nothing else would ever close
+        // what was held for it: also while its machine is offline.
         let mut off = Vec::new();
         for row in survey.rows.iter().chain(&survey.offline) {
-            if row.level != Level::Off {
+            if !survey.lookup.switched_off(&row.session, &row.policy) {
                 continue;
             }
             let sid = &row.session.info.session_id;
@@ -1836,6 +1836,11 @@ async fn look(
         "assistant: stall"
     );
     if !job.level.judges() {
+        // Switched to `off` since this look began. Tried again, for a cap that is so for one
+        // report ([`Lookup::switched_off`]).
+        if matches!(current(&state, &a, &job).await, Some((Level::Off, _))) {
+            return End::Retry(RETRY);
+        }
         rec.listed(job.level, job.care).await;
         return End::Settled;
     }
@@ -7575,6 +7580,11 @@ mod tests {
         assert_eq!(open(&state)[0].kind, ItemKind::WouldReply);
     }
 
+    /// How many items are open for session `sid`.
+    fn open_for(state: &FleetState, sid: &str) -> usize {
+        open(state).iter().filter(|i| i.session_id == sid).count()
+    }
+
     /// Nothing is looked at there any more, so nothing else would ever close it.
     #[tokio::test]
     async fn switching_to_off_closes_what_was_held_and_raising_it_lists_that_again() {
@@ -7589,26 +7599,109 @@ mod tests {
             &state,
             vec![
                 blocked("s1", "default", "o/shop", "Which region?"),
-                blocked("s2", "default", "o/app", "Which color?"),
+                blocked("s2", "default", "o/shop-api", "Which color?"),
             ],
         );
         let _f = fake(&state, "m1", answers(REGION, judged(hold_it())));
         let mut sup = Supervisor::new(a(&state).clone());
         run(&mut sup, &state).await;
-        let of = |sid: &str| {
-            let items = open(&state);
-            items.iter().filter(|i| i.session_id == sid).count()
-        };
-        assert_eq!((of("s1"), of("s2"), needs()), (1, 1, 2));
+        let now = || (open_for(&state, "s1"), open_for(&state, "s2"), needs());
+        assert_eq!(now(), (1, 1, 2));
         level(&state, "default", "o/shop", Level::Off, Care::Normal);
         run(&mut sup, &state).await;
-        assert_eq!((of("s1"), of("s2"), needs()), (0, 1, 1), "only its own");
+        assert_eq!(now(), (0, 1, 1), "only its own");
         run(&mut sup, &state).await;
-        assert_eq!((of("s1"), of("s2"), needs()), (0, 1, 1));
+        assert_eq!(now(), (0, 1, 1));
         // It still waits when the owner wants to know again.
         level(&state, "default", "o/shop", Level::Watch, Care::Normal);
         run(&mut sup, &state).await;
-        assert_eq!((of("s1"), of("s2"), needs()), (1, 1, 2));
+        assert_eq!(now(), (1, 1, 2));
+    }
+
+    #[tokio::test]
+    async fn what_was_held_at_a_level_that_sends_is_not_listed_again_after_off() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        let asks = blocked("s1", "default", "o/shop", "Which region?");
+        report_default(&state, vec![asks]);
+        let f = fake(&state, "m1", answers(REGION, judged(hold_it())));
+        let mut sup = Supervisor::new(a(&state).clone());
+        for (at, listed) in [(Level::Safe, 1), (Level::Off, 0), (Level::Safe, 0)] {
+            level(&state, "default", "o/shop", at, Care::Normal);
+            run(&mut sup, &state).await;
+            assert_eq!(open_for(&state, "s1"), listed, "{at:?}");
+        }
+        assert_eq!(f.judges().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn switching_to_off_closes_what_was_held_on_a_machine_that_is_offline() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_with(d.path(), on(), |s| s.stale_after = Duration::from_secs(3));
+        let asks = blocked("s1", "default", "o/shop", "Which region?");
+        report_default(&state, vec![asks]);
+        let _f = fake(&state, "m1", answers(REGION, ok()));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+        assert!(state.snapshot().sessions.is_empty());
+        run(&mut sup, &state).await;
+        assert_eq!(open_for(&state, "s1"), 1, "it may come back");
+        level(&state, "default", "o/shop", Level::Off, Care::Normal);
+        run(&mut sup, &state).await;
+        assert_eq!(open_for(&state, "s1"), 0);
+    }
+
+    /// A profile whose settings can't be read for one report is reported as not pooled in it.
+    #[tokio::test]
+    async fn a_profile_that_is_not_pooled_for_one_report_loses_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        level(&state, "default", "o/app", Level::Watch, Care::Normal);
+        let reports = |pooled: bool| {
+            let asks = [("s1", "o/shop"), ("s2", "o/app")];
+            let rows = asks.map(|(id, p)| blocked(id, "default", p, "Which region?"));
+            report(
+                &state,
+                "m1",
+                ALL,
+                vec![profile("default", pooled)],
+                rows.into(),
+            );
+        };
+        reports(true);
+        let f = fake(&state, "m1", answers(REGION, judged(hold_it())));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let held = open(&state);
+        assert_eq!((held.len(), f.judges().len()), (2, 1));
+        for pooled in [false, true] {
+            reports(pooled);
+            run(&mut sup, &state).await;
+            assert_eq!(open(&state), held, "pooled: {pooled}");
+        }
+        assert_eq!(f.judges().len(), 1, "not judged again");
+    }
+
+    #[tokio::test]
+    async fn a_look_that_ends_after_the_switch_to_off_lists_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Watch, Care::Normal);
+        let asks = blocked("s1", "default", "o/shop", "Which region?");
+        report_default(&state, vec![asks]);
+        let st = state.clone();
+        let f = fake(&state, "m1", move |c| {
+            if matches!(c, Command::Peek { .. }) {
+                level(&st, "default", "o/shop", Level::Off, Care::Normal);
+            }
+            answers(REGION, ok())(c)
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!((f.peeks(), open_for(&state, "s1")), (1, 0));
     }
 
     #[tokio::test]

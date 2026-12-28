@@ -20,10 +20,7 @@ pub fn resolve(
     policy: &ProfilePolicy,
     paused: bool,
 ) -> (Level, Care) {
-    let level = session
-        .and_then(|s| s.level)
-        .or_else(|| project.and_then(|p| p.level))
-        .unwrap_or(policy.default_level);
+    let level = chosen(session, project, policy);
     let care = session
         .and_then(|s| s.care)
         .or_else(|| project.and_then(|p| p.care))
@@ -33,6 +30,18 @@ pub fn resolve(
         level = level.min(Level::Shadow);
     }
     (level, care)
+}
+
+/// The level the owner set for a session, its project or its profile's default, before any cap.
+pub fn chosen(
+    session: Option<&Setting>,
+    project: Option<&Setting>,
+    policy: &ProfilePolicy,
+) -> Level {
+    session
+        .and_then(|s| s.level)
+        .or_else(|| project.and_then(|p| p.level))
+        .unwrap_or(policy.default_level)
 }
 
 /// A change of level the track record argues for. Serialized as `{"raise": "safe"}`.

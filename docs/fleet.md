@@ -2427,9 +2427,10 @@ A level is how much the assistant may do. Order: `off < watch < shadow < safe < 
 | `safe` | yes | yes | only low-risk steps; the rest is held with its suggested answer ready | first real use |
 | `autopilot` | yes | yes | everything the acting rules allow | trusted projects |
 
-Switching a project or session to `off` takes what was held for it off the list and out of the count. Raise it
-again and what still waits is listed again, but for what was held at `safe` or `autopilot`: a reply may have
-gone out for that.
+Switching a project or session to `off` takes what was held for it off the list and out of the count. If you
+raise the level again, what still waits is listed again. Questions that were held at `safe` or `autopilot` are
+not listed again, because a reply may already have gone out for them. When only the profile's `max_level` makes
+it `off`, nothing is taken off the list.
 
 **Only high confidence is ever sent, and it has to be earned.** The judge must quote what its reply rests on,
 whole, and code looks the quote up:
