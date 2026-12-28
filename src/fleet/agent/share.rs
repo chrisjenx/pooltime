@@ -114,6 +114,22 @@ normally enough: look for a running one first (`adb devices`, `xcrun simctl list
 and use it, unless your test needs its own; never one per agent. Before you stop one, check that
 no other session uses it. Give every wait and poll loop a time limit.
 
+**Waiting on GitHub.** Every session shares two hourly limits: REST (`gh run list`, `gh run view`,
+`gh run watch`, `gh api`) and GraphQL (`gh pr checks`, `gh pr view`). So never poll in a tight loop
+or with `--watch`. To wait for a pull request's checks, run this in the background:
+```
+for i in $(seq 30); do
+  gh event listen --resource <PR URL> --timeout 10m \\
+    --event com.github.pull_request.check_suite.status.changed.v1 & l=$!; sleep 5
+  out=$(gh pr checks <PR URL> 2>&1); rc=$?
+  case \"$rc $out\" in 8*|*\"no checks reported\"*) ;; *) kill $l; break;; esac
+  wait $l; case $? in 0|8) ;; *) sleep 120;; esac
+done; echo \"$out\"; exit $rc
+```
+Exit 0: none failed (look for cancelled ones); 8: still pending; 1: one failed, or none ever
+started (a merge conflict?). `gh event listen --help` lists events for reviews, merges and pushes.
+A run with no pull request (main, a deploy): look every 5 minutes at most.
+
 **Other machines.** `pooltime ssh <machine> -- <cmd>`, or `ssh`/`scp`/`rsync` to
 `<machine>.pooltime`, reach any fleet machine that is up and takes shells, the laptop too, through
 the fleet server. Use them for the task at hand, never to show the user a file (above), nor for
@@ -157,6 +173,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "877d0ac2a81de8bad055050ec5199d3d0a213d46ccb5482a3c940864dd1bc2b6",
     // Before it said to choose a session's model and effort.
     "60b0a36d7a52ef8837ee1848234b3bb43ca145cd910269d960e501b661331815",
+    // Before it said how to wait on GitHub without using up its hourly limit.
+    "41b391981f8c09d83f7cbfdef7b2a9598928a15ebeacdce10e95e496f20f3558",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1140,9 +1158,10 @@ mod tests {
         // 4000 until it said how to show the user a file, 4900 until it told a new session
         // from an agent inside this one, 5200 until automated sessions were tagged,
         // 5400 until sessions shared emulators, 5900 until a message woke a sleeping one,
-        // 6200 until sessions said when they needed the user).
+        // 6200 until sessions said when they needed the user, 6400 until they waited on
+        // GitHub's events rather than polling).
         assert!(
-            FLEET_RULE_TEXT.len() < 6400,
+            FLEET_RULE_TEXT.len() < 7600,
             "{} bytes",
             FLEET_RULE_TEXT.len()
         );
@@ -1150,7 +1169,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "41b391981f8c09d83f7cbfdef7b2a9598928a15ebeacdce10e95e496f20f3558"
+            "9a14a625d09eb79ff8f3277a4a0f9644b255b71cb4b5ecc7ef55b85ee08635fe"
         );
     }
 
