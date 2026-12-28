@@ -11,6 +11,8 @@
 //!
 //! Inbound: a client may itself send `Content-Encoding: gzip` / `zstd` bodies;
 //! [`decode_inbound`] inflates them (bounded) before the request is parsed and routed.
+//!
+//! The fleet's event stream: [`StreamEncoder`] and [`StreamDecoder`], one zstd frame per stream.
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,6 +84,51 @@ impl Codec {
             "zstd" => Some(Codec::Zstd),
             _ => None,
         }
+    }
+}
+
+/// How far back a [`StreamEncoder`] looks for what it sent before: 8 MiB, many whole fleet lists,
+/// and the most that HTTP allows zstd (RFC 9659).
+const STREAM_WINDOW_LOG: u32 = 23;
+
+/// Compresses a stream of messages, each readable as soon as it arrives. One that is mostly like
+/// an earlier one costs little more than what is new in it.
+pub struct StreamEncoder(zstd::stream::write::Encoder<'static, Vec<u8>>);
+
+impl StreamEncoder {
+    pub fn new() -> std::io::Result<StreamEncoder> {
+        let mut e = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
+        e.window_log(STREAM_WINDOW_LOG)?;
+        Ok(StreamEncoder(e))
+    }
+
+    /// The bytes to send for `message`.
+    pub fn push(&mut self, message: &[u8]) -> std::io::Result<Bytes> {
+        self.0.write_all(message)?;
+        self.0.flush()?;
+        Ok(std::mem::take(self.0.get_mut()).into())
+    }
+}
+
+/// Reads what a [`StreamEncoder`] sent, in pieces of any size.
+pub struct StreamDecoder(zstd::stream::write::Decoder<'static, Vec<u8>>);
+
+impl StreamDecoder {
+    pub fn new() -> std::io::Result<StreamDecoder> {
+        Ok(StreamDecoder(
+            zstd::stream::write::Decoder::new(Vec::new())?,
+        ))
+    }
+
+    /// What `piece` completes.
+    pub fn push(&mut self, piece: &[u8]) -> std::io::Result<Vec<u8>> {
+        if piece.is_empty() {
+            // zstd takes a run of these for a stream that is stuck.
+            return Ok(Vec::new());
+        }
+        self.0.write_all(piece)?;
+        self.0.flush()?;
+        Ok(std::mem::take(self.0.get_mut()))
     }
 }
 
@@ -378,5 +425,46 @@ mod tests {
             br#"{"error":{"message":"image: invalid base64 encoding"}}"#
         ));
         assert!(!refuses_coding(StatusCode::TOO_MANY_REQUESTS, b"gzip"));
+    }
+
+    /// A list of 400 KB with little in it that repeats, and `n` somewhere in the middle.
+    fn list(n: u32) -> Vec<u8> {
+        let mut x = 1u64;
+        let mut row = |i: u32| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let n = if i == 5000 { n } else { i };
+            format!("{n}:{x:016x}{:016x}{x:o},", x.rotate_left(29))
+        };
+        (0..7000).map(&mut row).collect::<String>().into_bytes()
+    }
+
+    #[test]
+    fn a_stream_gives_each_message_at_once_and_repeats_cost_next_to_nothing() {
+        let mut enc = StreamEncoder::new().unwrap();
+        let mut dec = StreamDecoder::new().unwrap();
+        // More than the window holds.
+        for n in 0..30 {
+            let raw = list(n);
+            assert!(raw.len() > 400_000, "{}", raw.len());
+            let sent = enc.push(&raw).unwrap();
+            if n > 0 {
+                assert!(sent.len() < raw.len() / 100, "{n}: {} bytes", sent.len());
+            }
+            // All of it is there before the next one comes, however the bytes are cut.
+            let got: Vec<u8> = sent
+                .chunks(if n % 2 == 0 { 7 } else { 60_000 })
+                .flat_map(|c| dec.push(c).unwrap())
+                .collect();
+            assert!(got == raw, "{n}: {} of {} bytes", got.len(), raw.len());
+        }
+        let sent = enc.push(b": keepalive\n\n").unwrap();
+        assert!((0..50).all(|_| dec.push(b"").unwrap().is_empty()));
+        assert_eq!(dec.push(&sent).unwrap(), b": keepalive\n\n");
+    }
+
+    #[test]
+    fn a_stream_that_is_not_zstd_is_an_error() {
+        let mut dec = StreamDecoder::new().unwrap();
+        assert!(dec.push(b"event: snapshot\ndata: {}\n\n").is_err());
     }
 }

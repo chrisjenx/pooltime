@@ -148,6 +148,7 @@ fn snapshot() -> Snapshot {
         .map(String::from)
         .to_vec(),
         resources: Resources {
+            disk_use: vec![],
             disk_free_bytes: Some(200 << 30),
             disk_total_bytes: Some(1 << 40),
             mem_total_bytes: Some(32 << 30),

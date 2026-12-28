@@ -2538,6 +2538,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     profiles.all().iter().map(|p| p.dir.clone()).collect(),
                     &agent::runner::state_dir(&cfg),
                 ),
+                more_repos: cfg.all_repos(),
                 log: Some(log_path),
             };
             let pass = agent::cleanup::run_once(

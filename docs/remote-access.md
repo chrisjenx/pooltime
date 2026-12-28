@@ -272,7 +272,9 @@ The certificate always names `localhost` and `127.0.0.1`, so the proxy verifies 
 
 - **Streaming:** `/fleet/v1/events` and `/fleet/v1/sessions/*/transcript` are server-sent events
   (keepalive every 15 s), and agents long-poll `/fleet/v1/commands` for 25 s. Turn response
-  buffering off and allow reads of at least a few minutes. Don't compress `text/event-stream`.
+  buffering off and allow reads of at least a few minutes. Don't compress `text/event-stream`:
+  the server compresses `/fleet/v1/events` itself for the clients that ask for it, far better than
+  a proxy can ([A view](fleet.md#3-a-view)). Pass its `Content-Encoding: zstd` through as it is.
 - **Uploads:** pasted images and command results are up to 64 MiB; allow that request body size
   and enough time to read it. Files uploaded from the phone app (up to 100 MiB) travel in 4 MiB
   chunks, one request each, and the agent fetches them with resumable range requests, so a proxy

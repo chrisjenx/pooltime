@@ -171,6 +171,12 @@ pub struct CleanupConfig {
     /// Trim the usual build caches when they exist: Xcode DerivedData (40 GB), Gradle's build
     /// cache and transforms (20 GB each), cargo's registry cache (10 GB).
     pub builtin_caches: bool,
+    /// Below this much free disk, old builds and caches go until this much is free again
+    /// ([`super::cleanup::headroom`]). 0 turns it off.
+    pub keep_free_percent: u64,
+    /// A build or cache entry counts as old once nothing wrote to it for this many days (at
+    /// least 1). When those aren't enough, ones older than a day go too.
+    pub old_days: u64,
     /// `on` (the default), `report` (every cleaner plans and logs, nothing is deleted) or `off`.
     pub mode: CleanupMode,
     /// Cleaner ids turned off on this machine (`worktrees`, `build-output`, `caches`,
@@ -227,6 +233,8 @@ impl Default for CleanupConfig {
             caches: Vec::new(),
             build_output: true,
             builtin_caches: true,
+            keep_free_percent: 50,
+            old_days: 3,
             mode: CleanupMode::On,
             off: Vec::new(),
             report_only: Vec::new(),

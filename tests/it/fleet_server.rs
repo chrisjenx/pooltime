@@ -375,6 +375,7 @@ async fn resources_and_version_reach_the_snapshot() {
     let mut r = machine("mini", &["app"], 0);
     r.pooltime_version = Some("9.9.9".into());
     r.resources = Resources {
+        disk_use: vec![],
         disk_free_bytes: Some(40 << 30),
         disk_total_bytes: Some(500 << 30),
         mem_total_bytes: Some(32 << 30),
@@ -1518,6 +1519,64 @@ async fn events_send_a_snapshot_then_each_change() {
         second.contains("\"mini\"") && second.contains("mini-s0"),
         "{second}"
     );
+}
+
+/// The stream comes compressed only to a client that asks for that in the address: apps from before
+/// it, whose phone or proxy may accept zstd on its own, get it plain.
+#[tokio::test]
+async fn events_come_compressed_to_who_asks_and_plain_to_everyone_else() {
+    use futures_util::StreamExt;
+    let f = start(Settings {
+        sse_keepalive: Duration::from_millis(300),
+        ..Settings::default()
+    })
+    .await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&m, &machine("mini", &["app"], 1)).await;
+    let get = async |query: &str| {
+        f.client
+            .get(format!("{}/fleet/v1/events{query}", f.base))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .header("accept-encoding", "gzip, deflate, br, zstd")
+            .bearer_auth(&v)
+            .send()
+            .await
+            .unwrap()
+    };
+    for query in ["", "?encoding=lz9", "?other=1"] {
+        let resp = get(query).await;
+        assert_eq!(resp.status(), 200, "{query}");
+        assert!(resp.headers().get("content-encoding").is_none(), "{query}");
+        let first = resp.bytes_stream().next().await.unwrap().unwrap();
+        assert!(first.starts_with(b"event: snapshot\ndata: "), "{query}");
+    }
+
+    let resp = get("?encoding=zstd").await;
+    assert_eq!(resp.headers()["content-encoding"], "zstd");
+    assert_eq!(
+        resp.headers()["content-type"],
+        "text/event-stream; charset=utf-8"
+    );
+    let mut stream = resp.bytes_stream();
+    let mut zstd = pooltime::compress::StreamDecoder::new().unwrap();
+    let mut text = String::new();
+    let mut until = async |what: &str| {
+        let wait = async {
+            while !text.contains(what) {
+                let chunk = stream.next().await.unwrap().unwrap();
+                text.push_str(&String::from_utf8(zstd.push(&chunk).unwrap()).unwrap());
+            }
+            std::mem::take(&mut text)
+        };
+        let got = tokio::time::timeout(Duration::from_secs(10), wait).await;
+        got.unwrap_or_else(|_| panic!("no {what} in time"))
+    };
+    let first = until("\n\n").await;
+    assert!(first.starts_with("event: snapshot\ndata: ") && first.contains("mini-s0"));
+    until(": keepalive\n\n").await;
+    f.report(&m, &machine("mini", &["app"], 2)).await;
+    until("mini-s1").await;
 }
 
 #[tokio::test]

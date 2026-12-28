@@ -292,8 +292,8 @@ one's saves it within a minute, and the setup script installs `bw`. See
 
 | Flag | Meaning |
 |---|---|
-| `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos are cleaned up automatically |
-| `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
+| `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos' worktrees are removed automatically |
+| `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos' worktrees are removed automatically |
 | `--ssh [USER@]HOST` | how a view on another machine reaches this one over ssh. Only needed when this machine runs a pooltime older than the attach relay (see [Opening a session](#opening-a-session)) and for `pooltime fleet onboard`; a current agent opens sessions through the fleet server with no ssh |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (name the folder it uses with `--claude-config-dir` too) |
@@ -510,6 +510,8 @@ gh = true                         # ask gh whether a PR merged at exactly the wo
 interval_minutes = 30             # how often the cleanup runs
 build_output = true               # delete target/ and build/ of merged, clean, idle worktrees
 builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Safe worktree auto-clean)
+keep_free_percent = 50            # with less of the disk free, old builds and caches go (0: off)
+old_days = 3                      # ... once nothing wrote to them this long (at least 1)
 sessions_root = "~/pooltime-sessions"  # folders of sessions with no project (@home)
 folder_finished_days = 7          # a no-project folder goes to the trash this long after its session finished
 folder_trash_days = 2             # and is deleted from the trash this much later
@@ -568,6 +570,16 @@ pooltime view
 
 `pooltime view --json` prints the fleet snapshot (machines and sessions) as JSON and exits. It
 shows the same profile's sessions as the view would (below).
+
+A view follows the fleet over `GET /fleet/v1/events`: Server-Sent Events, each a `snapshot` with the
+whole list, sent on every change (at most every 250 ms). `?encoding=zstd` asks for the stream
+compressed (`Content-Encoding: zstd`): one zstd frame for the whole stream, flushed after each event,
+so a list costs little more than what changed since the one before (about 3 KB instead of 325 KB on
+a busy fleet). Without it, or with an encoding the server doesn't know, the stream is plain, as from
+an older server, so look at the answer's `Content-Encoding`. `Accept-Encoding` alone changes nothing:
+phones and proxies send it on their own. The phone app reads the plain stream. A view that can't read
+the compressed one, because a proxy changed it, asks for the plain one instead. A compressed stream
+takes about 8 MB of memory at each end.
 
 Scripts (smoke tests, an Ansible verify step) can drive sessions without the TUI, through the
 same fleet API:
@@ -4634,7 +4646,7 @@ unless you set `crossSessionInbound` yourself.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
-folders only when all of these hold: its work has landed (commits were made on the branch, per its
+folders, however much of the disk is free, only when all of these hold: its work has landed (commits were made on the branch, per its
 reflog, and they are in the default branch; or its upstream was deleted with nothing unpushed); it
 has no changes to tracked files; nothing changed its tracked files or index for at least an hour;
 and no session or process has its working directory inside it or names it on its command line.
@@ -4654,6 +4666,35 @@ Built in (`[cleanup] builtin_caches`, on by default), each only when it exists: 
 transforms folder (`transforms-*`, `<version>/transforms`; 20 GB each), and cargo's
 `~/.cargo/registry/cache/<registry>` (10 GB). A `[[cleanup.caches]]` entry with the same path sets
 another cap.
+
+Gradle's build cache is the exception to that wait, as on a busy machine some Gradle always runs:
+its entries are single files that never change, so one that goes is only built again. While a Gradle
+runs, the ones over the cap go too, oldest first, but never one less than a day old or one a process
+has open.
+
+**Keeping half of the disk free.** Disks slow down and wear faster as they fill up, so each pass ends
+by looking at the free space. With less than `[cleanup] keep_free_percent` (50) of the disk free, what
+nothing wrote to for `old_days` (3) goes, caches first, until enough is free; if that isn't enough,
+what is older than a day goes too:
+
+- entries of Gradle's build cache; a Gradle version's whole folder in `~/.gradle/caches` that no build
+  used that long, and the logs of Gradle daemons that are gone; Xcode's DerivedData, a project's
+  folder at a time; Homebrew's downloads (installed versions stay). A folder is renamed first and then
+  deleted, so its tool finds all of it or none;
+- the build output of linked worktrees on that disk, merged or not, with changed files or not: a
+  `target/` or `build/` folder that git ignores, with no tracked file or git checkout inside, once no
+  session or process uses the worktree. This covers every repo the machine offers, not only `--repo`
+  ones. Sources, notes and commits stay, and a main checkout keeps its builds.
+
+Nothing goes that a process has open or names, or whose tool runs (Xcode, Homebrew, a Gradle daemon of
+that version), and nothing at all when open files can't be listed. A cache with a `[[cleanup.caches]]`
+entry keeps to its own cap. This only ever deletes: sessions and builds start as before, however full
+the disk is, and with nothing old left it stays that full. The modes below hold it back as `caches`
+and `build-output`.
+
+Every three hours the agent also measures what takes the space (Gradle, Android emulators and SDK, iOS
+simulators, worktrees, conversations, ...), including what it never deletes, and reports it to the
+fleet server (`disk_use` in the machine's resources).
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of
