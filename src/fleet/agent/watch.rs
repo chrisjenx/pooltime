@@ -166,8 +166,10 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let wake = Arc::new(Notify::new());
         let _w = start(&jobs, wake.clone()).expect("watching");
-        // Let the watcher settle before the change it should see.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Let the watcher settle, and drop any wake for the folders just made: only the board's
+        // counts.
+        let quiet = std::time::Duration::from_millis(300);
+        while tokio::time::timeout(quiet, wake.notified()).await.is_ok() {}
         crate::fsutil::atomic_write_relaxed(&tmp.join("board.json"), b"{}", 0o600).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
             .await

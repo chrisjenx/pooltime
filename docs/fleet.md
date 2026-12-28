@@ -1363,7 +1363,12 @@ not show boards yet.
 - An answer is a plain reply to the session: an option's `send`, or `own_words` followed by what
   you typed.
 - The file is at most 256 KiB, a regular file, and neither it, its `tmp` nor the job folder is a
-  link: nothing in a repository can publish a board. Anything else is no board, without an error.
+  link: no file in a repository is a board. Code the session runs from a repository can still write
+  one, as it can do anything else the session can.
+- Anything else is no board, without an error in a view. That includes a file that is not valid JSON,
+  such as one with half an emoji (`"\ud83d"`) where a text was cut: cut texts between whole
+  characters. The agent logs such a file at `debug`, once per content, with the job and the place but
+  no text.
 
 The agent reports only this on the session, and leaves `board` out when there is none:
 
@@ -1376,18 +1381,21 @@ The agent reports only this on the session, and leaves `board` out when there is
 }
 ```
 
-`title` is one line of at most 120 characters, `waiting` counts the open questions, and `version` is
+`title` is one line of at most 120 characters without invisible or direction-changing ones (empty when
+nothing is left), `waiting` counts the open questions, and `version` is
 made from the content, so it changes exactly when that does, not when the file is only touched. A
 changed board is reported as soon as a renamed session is (the agent watches the job folders;
 without a watch, at its next look, every 2 s), and read again only when its file changed. A view
 gets the file itself, and the pictures and pages it names, with
 `GET /fleet/v1/files/{machine}?path=PATH&session=ID`: the board lies in the session's job folder, and
 what it names opens [as a file the session names](#files-from-remote-sessions) does. So a picture in
-a hidden folder (`.scratch/show/1.png` in the session's worktree) opens while the session is working
-or blocked, and after that only when its repo is one of the machine's repos or under a repo root.
+a hidden folder (`.scratch/show/1.png` in a worktree) opens while any session of the profile that is
+working or blocked has its folder in that worktree, and after that only when its repo is one of the
+machine's repos or under a repo root. A picture in the job's own `tmp` opens for as long as the
+session is listed.
 
-A move does not carry the board (it is in the job's `tmp`): the session writes it again on the new
-machine. The text of a board is never logged.
+A move does not carry the board (it is in the job's `tmp`), nor counts it among the files the session
+should save first: the session writes it again on the new machine. The text of a board is never logged.
 
 ## Uploads from the phone app
 

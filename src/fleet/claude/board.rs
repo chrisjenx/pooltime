@@ -4,9 +4,9 @@
 //! itself, and the pictures and pages it names, as any other file of the session
 //! (`agent::files`).
 //!
-//! Only a real file on a real path counts, so nothing in a repository can publish a board: a link
-//! (the file, its `tmp` or the job folder) is no board. Its text is private: nothing here logs
-//! it, nor why a file was not taken for a board.
+//! Only a real file on a real path counts, so no file in a repository is a board: a link (the
+//! file, its `tmp` or the job folder) is none. Code the session runs from there can still write
+//! one, as it can do anything else the session can. The text is private: nothing here logs it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::jobfiles::job_path;
 use crate::fleet::agent::files::{version, Version};
-use crate::fleet::proto::{SessionBoard, SessionInfo};
+use crate::fleet::proto::{hides, SessionBoard, SessionInfo};
 
 /// The board's name in the `tmp` folder of a job.
 pub const FILE: &str = "board.json";
@@ -29,8 +29,17 @@ const MAX_TITLE: usize = 120;
 /// changed.
 #[derive(Default)]
 pub struct Boards {
-    /// By board file: which version was read, and what it says (`None`: not a board).
-    read: Mutex<HashMap<PathBuf, (Version, Option<SessionBoard>)>>,
+    /// By board file.
+    read: Mutex<HashMap<PathBuf, Read>>,
+}
+
+/// A board file as last read.
+struct Read {
+    at: Version,
+    /// What it says; `None`: not a board.
+    board: Option<SessionBoard>,
+    /// [`content`] of one that is no JSON, which was logged.
+    broken: Option<String>,
 }
 
 impl std::fmt::Debug for Boards {
@@ -52,11 +61,27 @@ impl Boards {
         for s in sessions {
             s.board = find(config_dir, &s.job_id).and_then(|(file, now)| {
                 let board = match read.get(&file) {
-                    Some((then, board)) if *then == now => board.clone(),
-                    _ => {
+                    Some(r) if r.at == now => r.board.clone(),
+                    last => {
                         let (at, bytes) = open(&file)?;
-                        let board = summary(&bytes, &file);
-                        read.insert(file.clone(), (at, board.clone()));
+                        let (board, broken) = match serde_json::from_slice(&bytes) {
+                            Ok(json) => (summary(&json, &bytes, &file), None),
+                            Err(e) => {
+                                let of = content(&bytes);
+                                // Its writer may touch it every minute: once per content.
+                                if last.and_then(|r| r.broken.as_ref()) != Some(&of) {
+                                    let (line, column) = (e.line(), e.column());
+                                    tracing::debug!(job = %s.job_id, line, column, "a board is not readable as JSON");
+                                }
+                                (None, Some(of))
+                            }
+                        };
+                        let r = Read {
+                            at,
+                            board: board.clone(),
+                            broken,
+                        };
+                        read.insert(file.clone(), r);
                         board
                     }
                 };
@@ -72,7 +97,8 @@ impl Boards {
 pub fn named(config_dir: &Path, job_id: &str) -> Vec<String> {
     let board = find(config_dir, job_id)
         .and_then(|(file, _)| open(&file))
-        .and_then(|(_, bytes)| parse(&bytes));
+        .and_then(|(_, bytes)| serde_json::from_slice(&bytes).ok())
+        .filter(known);
     let Some(board) = board else {
         return Vec::new();
     };
@@ -118,10 +144,14 @@ fn open(file: &Path) -> Option<(Version, Vec<u8>)> {
     (bytes.len() as u64 <= MAX_BOARD).then(|| (version(&meta), bytes))
 }
 
-/// `bytes` as a board of the one format known (`"v": 1`).
-fn parse(bytes: &[u8]) -> Option<Value> {
-    let board: Value = serde_json::from_slice(bytes).ok()?;
-    (board.get("v").and_then(Value::as_u64) == Some(1)).then_some(board)
+/// Whether `board` is of the one format known (`"v": 1`).
+fn known(board: &Value) -> bool {
+    board.get("v").and_then(Value::as_u64) == Some(1)
+}
+
+/// What tells one content of a board from the next.
+fn content(bytes: &[u8]) -> String {
+    crate::release::sha256_hex(bytes)[..16].to_owned()
 }
 
 /// The board's questions: the entries with the two fields each must have.
@@ -132,24 +162,29 @@ fn questions(board: &Value) -> impl Iterator<Item = &Value> {
         .filter(|q| ["id", "text"].iter().all(|k| q[*k].is_string()))
 }
 
-fn summary(bytes: &[u8], file: &Path) -> Option<SessionBoard> {
-    let board = parse(bytes)?;
+/// `board`, read from the `bytes` of `file`, as reported.
+fn summary(board: &Value, bytes: &[u8], file: &Path) -> Option<SessionBoard> {
+    if !known(board) {
+        return None;
+    }
     let open = |q: &&Value| match q.get("state") {
         None | Some(Value::Null) => true,
         Some(state) => state == "open",
     };
     Some(SessionBoard {
         title: title(board.get("title").and_then(Value::as_str).unwrap_or("")),
-        waiting: u32::try_from(questions(&board).filter(open).count()).unwrap_or(u32::MAX),
-        version: crate::release::sha256_hex(bytes)[..16].to_owned(),
+        waiting: u32::try_from(questions(board).filter(open).count()).unwrap_or(u32::MAX),
+        version: content(bytes),
         path: file.to_str()?.to_owned(),
         extra: serde_json::Map::new(),
     })
 }
 
-/// `title` on one line of at most [`MAX_TITLE`] characters: it goes out with every report.
+/// `title` on one line of at most [`MAX_TITLE`] characters, without those that show nothing
+/// themselves (text that turns direction or hides): it goes out with every report.
 fn title(title: &str) -> String {
-    let plain = title.replace(char::is_control, " ");
+    let shown: String = title.chars().filter(|c| !hides(*c)).collect();
+    let plain = shown.replace(char::is_control, " ");
     let one = plain.split_whitespace().collect::<Vec<_>>().join(" ");
     crate::fleet::proto::cut(one, MAX_TITLE)
 }
@@ -226,6 +261,64 @@ mod tests {
     }
 
     #[test]
+    fn a_title_shows_only_what_can_be_seen() {
+        for (said, shown) in [
+            ("sh\u{200B}op\u{202E} cards\u{2066}", "shop cards"),
+            ("\u{202E}\u{200B} \u{2066}\n\u{FEFF}", ""),
+            ("caf\u{E9} \u{1F6D2}", "caf\u{E9} \u{1F6D2}"),
+        ] {
+            assert_eq!(title(said), shown);
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_no_json_is_logged_once_per_content_and_without_its_text() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        crate::test_support::ensure_callsites_stay_enabled();
+        let log = Log::default();
+        let to = log.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || to.clone())
+            .finish();
+        let (dir, tmp) = profile();
+        let (file, boards) = (tmp.join(FILE), Boards::default());
+        let mut minute = 0;
+        // Written, and touched a minute later as its writer does.
+        let mut lines = |text: &str| {
+            for _ in 0..2 {
+                std::fs::write(&file, text).unwrap();
+                minute += 1;
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(60 * minute);
+                let f = std::fs::File::options().append(true).open(&file).unwrap();
+                f.set_modified(at).unwrap();
+                assert_eq!(look(&boards, dir.path()), None);
+            }
+            let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(!said.contains("NEEDLE"), "{said}");
+            assert_eq!(said.lines().count(), said.matches("aaaa1111").count());
+            said.lines().count()
+        };
+        tracing::subscriber::with_default(sub, || {
+            // Half an emoji, as text cut in the middle of one leaves it.
+            assert_eq!(lines(r#"{"v":1,"title":"NEEDLE \ud83d"}"#), 1);
+            assert_eq!(lines(r#"{"v":1,"title":"NEEDLE"#), 2);
+            // Of a later format: nothing is wrong with it.
+            assert_eq!(lines(r#"{"v":2,"title":"NEEDLE"}"#), 2);
+        });
+    }
+
+    #[test]
     fn anything_else_is_no_board() {
         let (dir, tmp) = profile();
         let file = tmp.join(FILE);
@@ -293,8 +386,8 @@ mod tests {
         put(&tmp, &json!({"v": 1, "title": "one"}));
         let first = look(&boards, dir.path()).unwrap();
         // What was read is taken as it is while the file is the same.
-        for (_, board) in boards.read.lock().unwrap().values_mut() {
-            board.as_mut().unwrap().title = "kept".into();
+        for r in boards.read.lock().unwrap().values_mut() {
+            r.board.as_mut().unwrap().title = "kept".into();
         }
         assert_eq!(look(&boards, dir.path()).unwrap().title, "kept");
         // Of the same length: the content makes the version.
