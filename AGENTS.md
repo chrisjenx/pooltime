@@ -200,6 +200,12 @@ For anything the user sees: the terminal view, the phone app, the Assistant.
    they decide when that stops.
 6. **Feedback given twice becomes a test**, written as a table over every case, not only the one reported.
 
+## Finished sessions
+
+A session that has finished its work keeps what should last (pushed, merged, noted in the issue),
+then removes itself with its worktree and branch. The owner agreed this for pooltime only, so it
+stays out of the rules pooltime shares with every project (`src/fleet/agent/share.rs`).
+
 ## What sessions are told (keep it current)
 
 pooltime puts text into every Claude Code session it serves. When a change alters what sessions
@@ -221,6 +227,11 @@ knows: a test pins each current text and fails when it changes, saying where the
 (`FLEET_RULE_PAST`, or the rule's `old` list).
 
 ## Releasing
+
+A merged change to pooltime is released and installed without asking the owner again, unless it is
+a breaking change. "Again" means after their look at a visible change ("UI changes", step 5), which
+still comes before the merge. An update that could take the pool down while the owner is away still
+waits for them.
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please)
 (`release-please-config.json`, `.release-please-manifest.json`); nobody edits versions or
