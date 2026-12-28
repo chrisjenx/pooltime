@@ -453,6 +453,9 @@ fn a_call_that_cant_be_shown_whole_has_no_allow() {
     assert_eq!(r.boxed().join("\n"), want);
     r.key(KeyCode::Down);
     assert!(r.picked().unwrap().starts_with("Deny"));
+    let mut r = Rig::asks(&bash(&long), (49, 60));
+    r.key(KeyCode::Down);
+    assert!(r.picked().unwrap().starts_with("Deny"), "the first ↓");
     let r = Rig::asks(&bash("rm a\u{200b}b"), (49, 40));
     assert!(r.has("rm a<U+200B>b") && !r.has("look like"));
     let buf = r.buffer();
@@ -1387,6 +1390,14 @@ fn tab_then_enter_allows_only_what_was_there_for_half_a_second() {
     }
     r.key(KeyCode::Tab);
     assert_eq!(r.sent(KeyCode::Enter).id, "p-checkout");
+
+    // Another session is the cursor's since the last frame: into its box, not the one still there.
+    let mut r = beside(&hook, (100, 40));
+    r.rest();
+    r.app.select(&RowId::Session("checkout".into()));
+    r.press(KeyCode::Tab);
+    assert_eq!(r.app.ask.as_ref().unwrap().session, "checkout");
+    assert_eq!(r.press(KeyCode::Enter), Action::None);
 
     // Another prompt of the same session under the cursor: from the start.
     let mut r = beside(&hook, (100, 40));

@@ -577,7 +577,26 @@ const MEASURED: &[(&str, &[&str], bool)] = &[
 /// The sizes of the folders builds and tools fill under `home`, of the worktrees in `repos` and
 /// of the conversations in `profiles`, largest first; those of nothing are left out. Slow: it
 /// walks them all.
-pub fn measure(home: &Path, repos: &[PathBuf], profiles: &[PathBuf]) -> Vec<DiskUse> {
+pub fn measure(
+    home: &Path,
+    repos: &[PathBuf],
+    profiles: &[PathBuf],
+    policy: &CleanupConfig,
+) -> Vec<DiskUse> {
+    // Nothing is trimmed by itself where its cleaner is off or only reports.
+    let cleans = |id: &str| policy.enabled && policy.mode_of(id) == CleanupMode::On;
+    let caps: Vec<PathBuf> = super::effective_caches(policy, Some(home))
+        .iter()
+        .map(|(c, _)| super::expand(&c.path, Some(home)))
+        .collect();
+    // By a cap of its own, or below the free space this pass keeps.
+    let trims = |rels: &[&str]| {
+        cleans("caches")
+            && (policy.builtin_caches && policy.keep_free_percent > 0
+                || rels
+                    .iter()
+                    .any(|r| caps.iter().any(|c| c.starts_with(home.join(r)))))
+    };
     let sum = |dirs: Vec<PathBuf>| -> u64 {
         dirs.iter()
             .filter(|p| p.is_dir())
@@ -590,13 +609,14 @@ pub fn measure(home: &Path, repos: &[PathBuf], profiles: &[PathBuf]) -> Vec<Disk
         .map(|(name, rels, trimmed)| DiskUse {
             name: (*name).into(),
             bytes: sum(rels.iter().map(|r| home.join(r)).collect()),
-            trimmed: *trimmed,
+            trimmed: *trimmed && trims(rels),
         })
         .collect();
     out.push(DiskUse {
         name: "Worktrees".into(),
         bytes: sum(inside(repos, ".claude/worktrees")),
-        trimmed: true,
+        // Their builds go even where the worktrees themselves stay.
+        trimmed: cleans("worktrees") || policy.build_output && cleans("build-output"),
     });
     out.push(DiskUse {
         name: "Claude Code conversations".into(),

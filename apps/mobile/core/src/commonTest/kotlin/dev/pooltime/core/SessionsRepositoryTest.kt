@@ -5,6 +5,8 @@ import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.FleetApiFactory
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.sessions.Group
+import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.core.store.CredentialStore
 import dev.pooltime.core.store.Credentials
 import dev.pooltime.core.store.MemoryStore
@@ -85,6 +87,68 @@ class SessionsRepositoryTest {
         assertIs<Link.Failed>(link)
         assertIs<ApiError.Unauthorized>(link.error)
         assertEquals("a", repo.state.value.snapshot!!.sessions.single().sessionId)
+    }
+
+    @Test
+    fun aGuessedWaitIsTakenByWhatTheSessionDoes() = runTest {
+        val row = """{"session_id":"lead","state":"blocked","status":"idle","needs":"Tell me when it may go out","guessed":true,"board":{"waiting":0,"version":"1","path":"/b","live":true}}"""
+        val engine = testEngine(testScheduler) {
+            respond(ByteReadChannel("event: snapshot\ndata: {\"sessions\":[$row]}\n\n"), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
+        }
+        val conn = ConnectionRepository(CredentialStore(MemoryStore()).apply { save(creds) }) { s, _, t -> FleetApi(engine, s, t) }
+        val cache = MemoryFileCache()
+        val repo = SessionsRepository(conn, backgroundScope, cache = cache)
+        repo.start()
+        runCurrent()
+        assertEquals(Group.Idle, stateGroup(repo.state.value.snapshot!!.sessions.single()))
+        // From the device's copy too, at the next launch.
+        assertEquals(Group.Idle, stateGroup(SessionsRepository(conn, backgroundScope, cache = cache).state.value.snapshot!!.sessions.single()))
+    }
+
+    @Test
+    fun aGuessedWaitIsNoneAfterAPullToRefreshNorOffline() = runTest {
+        val row = """{"session_id":"lead","state":"blocked","status":"idle","needs":"Tell me when it may go out","guessed":true,"board":{"waiting":0,"version":"1","path":"/b","live":true}}"""
+        val engine = testEngine(testScheduler) { req ->
+            val body = if (req.url.encodedPath.endsWith("/sessions")) """{"sessions":[$row],"offline_sessions":[${row.replace("lead", "away")}]}""" else """{"machine":"m","result":{"ok":true}}"""
+            respond(body, HttpStatusCode.OK)
+        }
+        val conn = ConnectionRepository(CredentialStore(MemoryStore()).apply { save(creds) }) { s, _, t -> FleetApi(engine, s, t) }
+        val repo = SessionsRepository(conn, backgroundScope, settleMs = 0, clock = { testScheduler.currentTime })
+        repo.refresh()
+        repo.stop()
+        fun groups() = repo.state.value.snapshot!!.let { it.sessions + it.offlineSessions }.map(::stateGroup)
+        assertEquals(listOf(Group.Idle, Group.Idle), groups())
+        // Also where an action is shown on top of it.
+        repo.pin("lead", true)
+        assertEquals(listOf(Group.Idle, Group.Idle), groups())
+        assertTrue(repo.state.value.snapshot!!.sessions.single().pinned)
+    }
+
+    @Test
+    fun aReplyToASessionWhoseQuestionAnotherHasMovesItToWorkAtOnce() = runTest {
+        val row = """{"session_id":"a","state":"blocked","needs":"Which layout?","with":{"name":"shop lead","session":"lead"}}"""
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val engine = testEngine(testScheduler) { req ->
+            if (req.url.encodedPath.endsWith("/sessions")) return@testEngine respond("""{"sessions":[$row]}""", HttpStatusCode.OK)
+            gate.await()
+            respond("""{"error":"it moved on"}""", HttpStatusCode.Conflict)
+        }
+        val conn = ConnectionRepository(CredentialStore(MemoryStore()).apply { save(creds) }) { s, _, t -> FleetApi(engine, s, t) }
+        val repo = SessionsRepository(conn, backgroundScope, clock = { testScheduler.currentTime })
+        repo.refresh()
+        repo.stop()
+        val job = backgroundScope.launch { runCatching { repo.reply("a", "The first") } }
+        runCurrent()
+        fun shown() = repo.state.value.snapshot!!.sessions.single()
+        val replied = shown()
+        gate.complete(Unit)
+        job.join()
+        assertEquals(Group.Working, stateGroup(replied))
+        assertNull(replied.with)
+        // Not the agent's word yet: no answer is known to have been read.
+        assertTrue(replied.unsettled)
+        assertEquals("shop lead", shown().with?.name)
+        assertTrue(!shown().unsettled)
     }
 
     @Test

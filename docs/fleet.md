@@ -669,7 +669,8 @@ all profiles, then each profile the fleet knows, then all again.
 - **Machines**: each machine's load, available memory (cached files count as free), "memory pressure"
   in amber while the machine is short of memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
-  the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
+  the state of its shared Claude files. With less than half of the disk free it also says what takes
+  the space: what pooltime clears by itself, and what it keeps and only you can delete. `Esc` goes back to the list. You can still type a task here.
 
 Sessions tagged [automated](#automated-sessions-fleet_tag) list in one Automated group, after the
 others and folded at first, in the State and Folder screens. They stay there while they wait for an
@@ -2778,8 +2779,9 @@ Claude Code changes:
 POOLTIME_MOVE_E2E=1 cargo test --test it move_e2e -- --nocapture
 ```
 
-They need `claude` on `PATH` and take about 15 minutes, one test at a time. They start Claude Code's
-background service for each temporary profile and stop it at the end. Each agent also has a
+They need `claude` on `PATH`, run four at a time (add `--test-threads 4` on a machine with fewer
+cores) and take about 8 minutes. They start Claude Code's background service for each temporary
+profile and stop it at the end. Each agent also has a
 temporary home folder for everything pooltime derives from it (Deploy's login, for
 one), and each move is checked to have restored no env keys and written
 nothing there; only the `claude` and `git` processes see your real `HOME` (Claude Code's own files
@@ -4951,7 +4953,8 @@ and `build-output`.
 
 Every three hours the agent also measures what takes the space (Gradle, Android emulators and SDK, iOS
 simulators, worktrees, conversations, ...), including what it never deletes, and reports it to the
-fleet server (`disk_use` in the machine's resources).
+fleet server (`disk_use` in the machine's resources). The machines screen and the phone app show it
+while less than half of the disk is free.
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of

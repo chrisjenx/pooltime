@@ -32,6 +32,8 @@ data class BoardInfo(
     @Serializable(with = VersionText::class) val version: String = "",
     /** The file, on the session's machine. */
     val path: String = "",
+    /** It was written lately: whoever keeps it is still at it. */
+    val live: Boolean = false,
 )
 
 /** A version as text, whether it comes as a number or a string. */
@@ -234,15 +236,18 @@ private fun JsonObject.list(name: String): List<JsonElement> = (this[name] as? J
 /** The board of [s], when it publishes one that can be fetched. */
 fun boardOf(s: FleetSession?): BoardInfo? = s?.board?.takeIf { it.path.isNotBlank() }
 
+/** How many questions stand on the board of [s], whether someone still keeps that or not. */
+fun questionsOf(s: FleetSession): Int = (boardOf(s)?.waiting ?: 0).coerceAtLeast(0)
+
 /** The row's words for the questions a session keeps for its owner; null when none waits. */
-fun boardLine(s: FleetSession): String? = when (val n = boardOf(s)?.waiting ?: 0) {
-    in Int.MIN_VALUE..0 -> null
-    1 -> "1 question for you"
-    else -> "$n questions for you"
+fun boardLine(s: FleetSession): String? = when (val n = questionsOf(s)) {
+    0 -> null
+    1 -> "1 question"
+    else -> "$n questions"
 }
 
-/** How many questions for its owner stand on the board of [s]: it needs its owner for them, once. */
-fun boardAsks(s: FleetSession): Int = boardOf(s)?.waiting ?: 0
+/** How many questions for its owner stand on the board of [s], while someone keeps that: it needs its owner for them, once. */
+fun boardAsks(s: FleetSession): Int = boardOf(s)?.takeIf { it.live }?.waiting ?: 0
 
 /** How many sessions wait for their owner (the badge): each once, however much it wants. */
 fun waitingSessions(snap: Snapshot): Int = snap.sessions.count { groupOf(it) != Group.Automated && stateGroup(it) == Group.NeedsInput }

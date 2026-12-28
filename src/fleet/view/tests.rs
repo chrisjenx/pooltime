@@ -12637,6 +12637,124 @@ fn the_machines_screen_shows_open_shells() {
     assert_eq!(s.matches("ssh from").count(), 1, "{s}");
 }
 
+/// One machine with `free` of its 1000 GB disk free, and what takes the rest.
+fn with_disk(free: u64) -> App {
+    use crate::fleet::proto::{Cleanup, DiskUse};
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    snap.machines.truncate(1);
+    let m = &mut snap.machines[0];
+    m.online = true;
+    let r = &mut m.resources;
+    r.worktrees.clear();
+    r.disk_total_bytes = Some(1000 << 30);
+    r.disk_free_bytes = Some(free << 30);
+    let used = |name: &str, gb: u64, trimmed: bool| DiskUse {
+        name: name.into(),
+        bytes: gb << 30,
+        trimmed,
+    };
+    r.disk_use = vec![
+        used("Worktrees", 126, true),
+        used("Gradle", 129, true),
+        used("Android emulators", 29, false),
+        used("Claude Code conversations", 20, false),
+        used("Android SDK", 15, false),
+        used("Rust", 2, false),
+        used("Unused", 0, false),
+    ];
+    let gone = |path: &str, hours: u64, mb: u64| Cleanup {
+        at: NOW - hours * 3_600_000,
+        path: path.into(),
+        bytes: mb << 20,
+        reason: "5130 entries not written to for 3 days".into(),
+    };
+    r.cleaned = vec![
+        gone("~/.gradle/caches/build-cache-1", 2, 21 << 10),
+        gone("~/git/app/.claude/worktrees/fix-login", 5, 3174),
+        gone("~/git/app/.claude/worktrees/old", 30, 9 << 10),
+    ];
+    a.set_snapshot(snap);
+    a
+}
+
+#[test]
+fn machines_say_what_takes_the_disk_under_half_free() {
+    let page = machines_page(&with_disk(460), 130);
+    let text = page.join("\n");
+    assert!(page[0].contains("disk 460 GB free (46%)"), "{text}");
+    let at = page.iter().position(|l| l.contains("pooltime clears"));
+    let at = at.unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(
+        page[at..at + 3],
+        [
+            "    pooltime clears  Gradle 129 GB · Worktrees 126 GB",
+            "    pooltime keeps   Android emulators 29 GB · Claude Code conversations 20 GB · \
+             Android SDK 15 GB · Rust 2 GB",
+            "    cleaned 24 GB in 24h · build-cache-1 2h ago (21 GB, 5130 entries not written to \
+             for 3 days)",
+        ]
+    );
+    // Names that don't fit are added up, and the reason goes.
+    let page = machines_page(&with_disk(460), 72);
+    let text = page.join("\n");
+    assert!(
+        text.contains("keeps   Android emulators 29 GB · + 3 smaller 37 GB\n"),
+        "{text}"
+    );
+    assert!(text.contains("build-cache-1 2h ago (21 GB)"), "{text}");
+    assert!(page[at..].iter().all(|l| l.chars().count() <= 72), "{text}");
+}
+
+#[test]
+fn sizes_round_once() {
+    let gb = |v: f64| super::machines::short_bytes((v * f64::from(1 << 30)) as u64);
+    assert_eq!(gb(15.46), "15 GB");
+    assert_eq!(gb(3.1), "3.1 GB");
+    assert_eq!(gb(5.0), "5 GB");
+}
+
+#[test]
+fn a_half_free_disk_adds_no_lines_and_a_full_one_is_amber() {
+    let text = machines_page(&with_disk(500), 130).join("\n");
+    assert!(text.contains("disk 500 GB free"), "{text}");
+    assert!(
+        !text.contains('%') && !text.contains("pooltime clears"),
+        "{text}"
+    );
+    assert!(text.contains("cleaned 24 GB in 24h"), "{text}");
+    // Just under the limits never reads as the limit.
+    let text = machines_page(&with_disk(499), 130).join("\n");
+    assert!(text.contains("free (49%)"), "{text}");
+    let text = machines_page(&with_disk(99), 130).join("\n");
+    assert!(text.contains("disk 99 GB free (9%)"), "{text}");
+
+    let color = |free: u64, has: &str| {
+        let lines = super::machines::machine_lines(&with_disk(free), 130, NOW);
+        let spans = lines.into_iter().flat_map(|l| l.spans);
+        let of: Vec<_> = spans.filter(|s| s.content.contains(has)).collect();
+        assert_eq!(of.len(), 1, "{has}");
+        of[0].style.fg
+    };
+    assert_eq!(color(460, "GB free"), Some(super::ui::GREY));
+    assert_eq!(color(460, "(46%)"), None);
+    assert_eq!(color(460, "Android emulators"), Some(super::ui::GREY));
+    assert_eq!(color(60, "GB free"), Some(super::ui::AMBER));
+    assert_eq!(color(60, "Android emulators"), Some(super::ui::AMBER));
+    assert_eq!(color(60, "Worktrees 126"), Some(super::ui::GREY));
+
+    // Not measured yet, or an older agent.
+    let mut a = with_disk(460);
+    let mut snap = a.snap.clone();
+    snap.machines[0].resources.disk_use.clear();
+    a.set_snapshot(snap);
+    let text = machines_page(&a, 130).join("\n");
+    assert!(
+        !text.contains("pooltime clears") && !text.contains("pooltime keeps"),
+        "{text}"
+    );
+}
+
 /// Two minis and a laptop: one busy, one on an agent too old to say, one offline.
 fn machines_with_usage() -> super::app::App {
     use crate::fleet::proto::{Usage, UsageGroup};

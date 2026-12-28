@@ -1,6 +1,8 @@
 package dev.pooltime.core.sessions
 
 import dev.pooltime.core.board.boardAsks
+import dev.pooltime.core.board.boardLine
+import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
@@ -40,9 +42,55 @@ enum class ViewMode { State, Folder }
  */
 fun activityOf(s: FleetSession): ActivityKind? = s.activity?.kind?.takeIf { it != ActivityKind.Unknown }
 
-/** Waiting for an answer: blocked, or working with status `waiting` (as the server's "needs input" push). */
-fun needsInput(s: FleetSession): Boolean =
+/** Waiting for an answer, whoever is to give it: blocked, or working with status `waiting`. */
+fun asks(s: FleetSession): Boolean =
     s.state == SessionState.Blocked || (s.state == SessionState.Working && s.status == SessionStatus.Waiting)
+
+/**
+ * Waiting for an answer from its owner (as the server's "needs input" push). One whose question
+ * another session has on its board isn't ([FleetSession.with]): it is asked there.
+ */
+fun needsInput(s: FleetSession): Boolean = asks(s) && s.with == null
+
+/**
+ * What a row says of a session whose wait another one has: an arrow to it once it is on its list;
+ * null without one. The name keeps [room] characters.
+ */
+fun withLine(s: FleetSession, room: Int = Int.MAX_VALUE): String? = s.with?.let {
+    val name = cut(oneLine(it.name).ifEmpty { "another session" }, room)
+    if (it.pending) "$name first" else "→ $name"
+}
+
+/** The same for a screen reader, which has no word for the arrow. */
+fun withSpoken(s: FleetSession): String? = withLine(s)?.replaceFirst("→ ", "asked by ")
+
+private fun cut(text: String, room: Int): String {
+    if (text.length <= room) return text
+    val n = room - 1
+    return text.take(if (n > 0 && text[n - 1].isHighSurrogate()) n - 1 else n).trimEnd() + "…"
+}
+
+/** The name of the session that has the question keeps this many characters on a row, or the end of the row is cut. */
+private const val NAME_LEAST = 24
+
+/**
+ * [s] by what it does, where it waits for its owner only by Claude Code's reading of its text while
+ * it keeps a live board ([FleetSession.guessed], the server's to say): what it asks stands there, so
+ * that reading says nothing. Any other session as it is.
+ */
+fun byItsBoard(s: FleetSession): FleetSession {
+    if (!s.guessed || s.state != SessionState.Blocked) return s
+    // Where nobody says what it does, its turn is over.
+    val activity = if (activityOf(s) == null) Activity(ActivityKind.Idle) else s.activity
+    return s.copy(state = SessionState.Working, needs = null, waitingFor = null, guess = s.needs, activity = activity)
+}
+
+/** How Claude Code puts an open dialog in what a session needs; the question and its options follow. */
+private const val DIALOG = "answer:"
+
+/** What [s] asks, as another session's list has it where that is where it is asked. */
+fun question(s: FleetSession): String? =
+    if (asks(s) && s.with != null) s.needs?.let { it.trimStart().removePrefix(DIALOG).trimStart() } else s.needs
 
 /** Waiting for its owner: for an answer, or with a flag up ([FleetSession.needsYou]), which it may have while it works. */
 fun needsOwner(s: FleetSession): Boolean = needsInput(s) || s.needsYou != null
@@ -63,7 +111,7 @@ fun flagBlocks(s: FleetSession): Boolean {
 }
 
 /** It has a flag up and goes on with other work meanwhile. One at a question doesn't. */
-fun stillWorking(s: FleetSession): Boolean = s.needsYou != null && !needsInput(s) && !flagBlocks(s)
+fun stillWorking(s: FleetSession): Boolean = s.needsYou != null && !asks(s) && !flagBlocks(s)
 
 /** Whether [a] and [b] are one flag, which may have come to block its session meanwhile. */
 fun sameFlag(a: NeedsYou, b: NeedsYou): Boolean = a.copy(blocked = false) == b.copy(blocked = false)
@@ -81,6 +129,8 @@ fun stateGroup(s: FleetSession): Group = if (needsOwner(s) || boardAsks(s) > 0) 
 /** The same with its flag and board aside: how its own work stands. */
 fun workGroup(s: FleetSession): Group {
     if (needsInput(s)) return Group.NeedsInput
+    // Another session has its question: nothing runs until that is answered.
+    if (asks(s)) return Group.Idle
     val activity = activityOf(s)
     return when (s.state) {
         SessionState.Blocked -> Group.NeedsInput
@@ -209,13 +259,34 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
 
 /**
  * The row summary: the question a waiting session asks, else what it is doing, led by why it is
- * not simply working when it is not (`waiting on 2 subagents · Running the tests`).
+ * not simply working when it is not (`waiting on 2 subagents · Running the tests`). Before all
+ * that, what is on a board: its own questions, or who has the one it asks.
  */
-fun summary(s: FleetSession): String {
-    val raw = if (needsInput(s)) s.needs ?: s.detail else s.detail
+fun summary(s: FleetSession): String = summary(s, withLine(s))
+
+/** The [summary] for a screen reader; null where that is the one on the row. */
+fun summarySpoken(s: FleetSession): String? = s.with?.let { summary(s, withSpoken(s)) }
+
+/** The [summary] in the room that [fits] knows: the name of the session that has the question is cut before the question. */
+fun summaryIn(s: FleetSession, fits: (String) -> Boolean): String {
+    val whole = summary(s)
+    val name = s.with?.name?.let(::oneLine).orEmpty()
+    if (fits(whole)) return whole
+    fun at(room: Int) = summary(s, withLine(s, room))
+    var short = NAME_LEAST
+    var long = name.length
+    while (long - short > 1) {
+        val mid = (short + long) / 2
+        if (fits(at(mid))) short = mid else long = mid
+    }
+    return at(short)
+}
+
+private fun summary(s: FleetSession, with: String?): String {
+    val raw = if (asks(s)) question(s) ?: s.detail else s.detail
     val text = oneLine(raw ?: "")
     val held = s.automated?.let { t -> t.waitingOn?.let { "waiting on $it" } ?: t.kept?.let { "not removed: $it" } }
-    return listOfNotNull(held, activityLabel(s), text).filter { it.isNotEmpty() }.joinToString(" · ")
+    return listOfNotNull(boardLine(s), with, held, activityLabel(s), text).filter { it.isNotEmpty() }.joinToString(" · ")
 }
 
 private fun oneLine(text: String): String = text.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
@@ -235,6 +306,8 @@ data class FlagLine(
     val tail: String,
     /** The shortest [text] may be cut to. */
     val least: Int,
+    /** The whole line for a screen reader, where that is another ([withSpoken]). */
+    val spoken: String? = null,
 )
 
 /**
@@ -244,9 +317,9 @@ data class FlagLine(
 fun flagLine(s: FleetSession, underNeedsInput: Boolean): FlagLine? {
     val flag = s.needsYou ?: return null
     val lead = if (underNeedsInput) "" else NEEDS_YOU
-    val asks = if (needsInput(s)) summary(s) else ""
-    val what = listOf(oneLine(flag.what), asks).filter { it.isNotEmpty() }.joinToString(" · ")
-    return FlagLine(lead + what, if (stillWorking(s)) STILL_WORKING else "", lead.length + WHAT_LEAST)
+    fun words(with: String?) = lead + listOf(oneLine(flag.what), if (asks(s)) summary(s, with) else "").filter { it.isNotEmpty() }.joinToString(" · ")
+    val spoken = if (asks(s) && s.with != null) words(withSpoken(s)) else null
+    return FlagLine(words(withLine(s, NAME_LEAST)), if (stillWorking(s)) STILL_WORKING else "", lead.length + WHAT_LEAST, spoken)
 }
 
 /**
@@ -437,6 +510,13 @@ private fun stateWord(state: SessionState): String = when (state) {
     SessionState.Unknown -> "Idle"
 }
 
+/**
+ * Whether the dot of [s] is that of a session whose process has exited. Not where it waits for an
+ * answer, or did by a guess: the terminal draws those by their group too, whatever became of the process.
+ */
+fun exited(s: FleetSession): Boolean =
+    !processAlive(s) && stateGroup(s) != Group.NeedsInput && s.state != SessionState.Blocked && !(s.guessed && s.state == SessionState.Working)
+
 /** Whether the session's Claude Code process still runs (`claude agents` reports a status only then). */
 fun processAlive(s: FleetSession): Boolean = s.status != null
 
@@ -501,7 +581,7 @@ fun pulses(s: FleetSession): Boolean = if (s.needsYou != null) stillWorking(s) e
  * Older agents report no activity: then a busy status (or a working state with a live process) counts.
  */
 fun atWork(s: FleetSession): Boolean {
-    if (needsInput(s)) return false
+    if (asks(s)) return false
     if (doneButWorking(s)) return true
     if (s.state != SessionState.Working && s.state != SessionState.Unknown) return false
     return when (activityOf(s)) {
@@ -516,7 +596,7 @@ fun atWork(s: FleetSession): Boolean {
  * by a guess, from its last words: that one sits idle, or has no process that could ask.
  */
 fun asksItself(s: FleetSession): Boolean =
-    s.dialogHook != null || (needsInput(s) && processAlive(s) && s.status != SessionStatus.Idle)
+    s.dialogHook != null || (asks(s) && processAlive(s) && s.status != SessionStatus.Idle)
 
 /**
  * Whether [s] neither works on a turn nor asks something itself: it has read all that it was sent.
@@ -526,7 +606,7 @@ fun isQuiet(s: FleetSession): Boolean = (!processAlive(s) || s.status == Session
 
 /** Whether [s] is running a turn right now (the transcript shows "working…" at its end). */
 fun runningTurn(s: FleetSession): Boolean {
-    if (needsInput(s)) return false
+    if (asks(s)) return false
     if (s.state != SessionState.Working && s.state != SessionState.Unknown) return false
     return when (activityOf(s)) {
         // Stalled: the turn runs, retrying the model API.
