@@ -15,6 +15,7 @@ impl ClaudeCli {
         let out = self.run(&["agents", "--json", "--all"], None).await?;
         let config_dir = self.resolved_config_dir();
         let scanner = self.prs.clone();
+        let boards = self.boards.clone();
         *self.everyone.lock().unwrap_or_else(|e| e.into_inner()) = everyone(&out);
         // Job files are read per session and a transcript's first scan can read tens of MB:
         // keep both off the async workers.
@@ -24,6 +25,7 @@ impl ClaudeCli {
                 .map(|r| (r.info, r.transcript))
                 .collect();
             scanner.apply(&config_dir, &mut rows);
+            boards.apply(&config_dir, rows.iter_mut().map(|(info, _)| info));
             anyhow::Ok(rows)
         })
         .await
@@ -309,6 +311,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         claude: super::refresh::info(config_dir, pid, &job_id),
         automated: None,
         dialog_hook: None,
+        board: None,
         needs_you: None,
         shell_waits: Vec::new(),
         only_shell: false,

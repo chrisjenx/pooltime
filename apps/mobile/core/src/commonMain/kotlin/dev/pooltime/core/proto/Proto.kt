@@ -219,6 +219,8 @@ data class FleetSession(
     val state: SessionState = SessionState.Unknown,
     val status: SessionStatus? = null,
     @SerialName("waiting_for") val waitingFor: String? = null,
+    /** The question dialog open in it that takes an answer from here (its call's id); null from older agents. */
+    @SerialName("dialog_hook") val dialogHook: String? = null,
     @SerialName("started_at") val startedAt: Long? = null,
     val detail: String? = null,
     val needs: String? = null,
@@ -596,7 +598,7 @@ data class CommandOutcome(
 data class JoinResponse(val token: String, val role: String, val name: String)
 
 @Serializable
-data class ErrorBody(val error: String? = null)
+data class ErrorBody(val error: String? = null, val code: String? = null)
 
 /** Capability names an agent lists (`proto::capability`). */
 object Capability {
@@ -606,6 +608,12 @@ object Capability {
     const val PIN = "pin"
     const val RENAME = "rename"
     const val REPLY = "reply"
+
+    /**
+     * Delivers a reply once, however often it is sent with the same `send_id`. Only when the server
+     * lists it too ([Snapshot.serverCapabilities]).
+     */
+    const val REPLY_ONCE = "reply_once"
     const val IMAGES = "images"
     const val REWIND = "rewind"
     /** Opens tunnels to the ports its sessions listen on. */

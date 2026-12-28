@@ -790,6 +790,10 @@ pub struct SessionInfo {
     /// question ([`Command::Answer`]). `None`: no hook waits, or an older agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialog_hook: Option<String>,
+    /// The board of questions the session published for its owner. `None`: it has none, or an
+    /// older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board: Option<SessionBoard>,
     /// What the session needs from its owner, though it may still be working. The server's to
     /// say: what an agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -882,6 +886,7 @@ impl Default for SessionInfo {
             claude: None,
             automated: None,
             dialog_hook: None,
+            board: None,
             needs_you: None,
             shell_waits: Vec::new(),
             only_shell: false,
@@ -889,6 +894,34 @@ impl Default for SessionInfo {
             background: Default::default(),
             extra: serde_json::Map::new(),
         }
+    }
+}
+
+/// The board a session published ([`SessionInfo::board`]): what a list shows of it. The questions
+/// are in the file, which a view fetches as any file of that session.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionBoard {
+    /// On one line; may be empty.
+    pub title: String,
+    /// Its questions still open.
+    pub waiting: u32,
+    /// Another one whenever the file's content is (never for a new time alone).
+    pub version: String,
+    /// The file on the session's machine.
+    pub path: String,
+    /// Fields from a newer agent, passed through as [`SessionInfo::extra`].
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Without the title: a board's text is never logged.
+impl std::fmt::Debug for SessionBoard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionBoard")
+            .field("waiting", &self.waiting)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1062,10 +1095,12 @@ pub mod model_change {
     pub const AFTER_TURN: &str = "after_turn";
 }
 
-/// An effort level a session can be set to ([`Command::SetModel`], a dispatch's `effort`), or
-/// `default` (the profile's).
+/// The effort levels a session can be set to ([`Command::SetModel`], a dispatch's `effort`).
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// One of [`EFFORTS`], or `default` (the profile's).
 pub fn valid_effort(e: &str) -> bool {
-    matches!(e, "low" | "medium" | "high" | "xhigh" | "max" | "default")
+    e == "default" || EFFORTS.contains(&e)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -6833,6 +6868,23 @@ mod tests {
         let v = serde_json::to_value(&s).unwrap();
         let s: SessionInfo = serde_json::from_value(v).unwrap();
         assert_eq!(s.activity.unwrap().kind, ActivityKind::Idle);
+    }
+
+    #[test]
+    fn a_board_is_optional_and_its_unknown_fields_pass_through() {
+        let s: SessionInfo = serde_json::from_value(json!({"session_id": "s"})).unwrap();
+        assert_eq!(s.board, None);
+        assert!(serde_json::to_value(&s).unwrap().get("board").is_none());
+        let board = json!({
+            "title": "shop", "waiting": 2, "version": "0123456789abcdef",
+            "path": "/c/jobs/aaaa1111/tmp/board.json", "future": {"x": 1}
+        });
+        let s: SessionInfo =
+            serde_json::from_value(json!({"session_id": "s", "board": board})).unwrap();
+        assert_eq!(s.board.as_ref().unwrap().waiting, 2);
+        assert_eq!(serde_json::to_value(&s).unwrap()["board"], board);
+        // Its text is not for logs.
+        assert!(!format!("{s:?}").contains("shop"));
     }
 
     #[test]

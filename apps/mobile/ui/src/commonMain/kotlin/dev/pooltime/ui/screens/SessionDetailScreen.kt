@@ -1,5 +1,16 @@
 package dev.pooltime.ui.screens
 
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
+import dev.pooltime.core.outbox.Why
+import dev.pooltime.core.outbox.Delivery
+import dev.pooltime.core.outbox.stuck
+import dev.pooltime.core.outbox.HeldBy
+import dev.pooltime.core.transcript.Item
+import dev.pooltime.ui.screens.transcript.KeptActions
+import dev.pooltime.ui.screens.transcript.KeptBubble
+import dev.pooltime.ui.screens.transcript.KeptMessages
+import dev.pooltime.ui.screens.transcript.LocalKeptActions
 import dev.pooltime.ui.screens.transcript.BackgroundBar
 import dev.pooltime.ui.screens.transcript.BackgroundSheetContent
 import dev.pooltime.core.util.webLink
@@ -156,7 +167,22 @@ fun SessionDetailScreen(
     val rewind by vm.rewind.ui.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
+    LaunchedEffect(vm) {
+        vm.undo.collect { u ->
+            // Its time runs from now: not behind another message.
+            snackbar.currentSnackbarData?.dismiss()
+            launch { if (snackbar.showSnackbar(u.said, actionLabel = "Undo", duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) u.undo() }
+        }
+    }
     LaunchedEffect(vm) { vm.closed.collect { onBack() } }
+    val copied = rememberCoroutineScope()
+    // Raised by a kept message's line that waits for the question: opens its card.
+    var unfold by remember { mutableStateOf(0) }
+    val asks = transcript.question != null
+    val keptActions = remember(vm, asks) {
+        KeptActions(vm::sendAgain, vm::editKept, vm::deleteKept, onQuestion = if (asks) ({ unfold++ }) else null, onHold = haptics::confirm) { copied.launch { snackbar.showSnackbar("Copied") } }
+    }
+    val kept = remember(transcript.items) { transcript.items.mapNotNull { (it as? Item.UserText)?.kept } }
     val dismissed by vm.dismissed.collectAsStateWithLifecycle()
     DismissedFlag(dismissed, vm.refusedDismissals, snackbar, onUndo = vm::undoDismiss, onLeave = vm::sendDismissed)
     // The live transcript follows the screen: paused in the background or under another screen.
@@ -268,16 +294,17 @@ fun SessionDetailScreen(
                 plan = transcript.plan,
                 busy = ui.busy,
                 onLink = links,
-                onAnswer = { haptics.confirm(); vm.answer(it) },
+                onAnswer = { text, answers -> haptics.confirm(); vm.answer(text, answers) },
                 startFolded = focus.focused,
-                onReplyInChat = { if (canReply && !ui.gone && offline == null) focus.request() },
+                onReplyInChat = { if (canReply && !ui.gone) focus.request() },
                 // Kept by the session, not the screen: opening another session and back keeps them.
                 savedPicks = vm::questionDraft,
                 onPicks = { vm.saveQuestion(it.callId, it.picks, it.page) },
+                unfold = unfold,
                 noCard = {
                     BackgroundBar(transcript.background, transcript.live) { focus.leave(); background = true }
                     if (transcript.choices.isNotEmpty()) {
-                        ChoiceChips(transcript.choices, enabled = canReply && !ui.gone && offline == null) { haptics.tap(); vm.useChoice(it) }
+                        ChoiceChips(transcript.choices, enabled = canReply && !ui.gone) { haptics.tap(); vm.useChoice(it) }
                     }
                 },
             ) { showField, top ->
@@ -294,14 +321,17 @@ fun SessionDetailScreen(
                     attachments = ui.attachments,
                     onAttachment = { focus.leave(); openTag = it },
                     sendBlocked = ui.sendBlocked,
-                    busy = ui.busy,
-                    enabled = canReply && !ui.gone && offline == null,
+                    busy = false,
+                    // Also while its machine is away: what is sent then waits here for it.
+                    enabled = canReply && !ui.gone,
                     hint = when {
                         ui.gone -> "This session is no longer in the fleet"
-                        offline != null && offline.reconnecting -> "Reconnecting to ${offline.machine}…"
-                        offline != null -> "${offline.machine} is offline"
+                        offline != null -> "Message · sends when ${offline.machine} is back"
                         !canReply -> "This machine's agent can't take replies (update pooltime there)"
                         transcript.question != null -> "Message (the question above is still open)"
+                        // Answered from here already: what is typed now is another message.
+                        kept.any { (it.delivery as? Delivery.Held)?.by is HeldBy.Approval } -> "Message · read after the approval in a terminal"
+                        kept.any { it.answer && !it.delivery.stuck } -> "Message, / for commands, @ for files"
                         s.state == SessionState.Blocked -> "Answer ${s.name}…"
                         else -> "Message, / for commands, @ for files"
                     },
@@ -310,6 +340,8 @@ fun SessionDetailScreen(
                             confirmSend = true
                         } else {
                             haptics.confirm()
+                            // An Undo of an edit is over with it.
+                            snackbar.currentSnackbarData?.dismiss()
                             vm.sendReply()
                         }
                     },
@@ -337,7 +369,7 @@ fun SessionDetailScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (s != null) dev.pooltime.ui.components.SessionColorMark(s, Modifier.padding(end = Spacing.s), height = if (typing) 20.dp else 32.dp)
                             Column {
-                                Text(s?.name ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(s?.name ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 // Compact while typing (D52): one line, a lower bar, no banner.
                                 if (s != null && !typing) {
                                     Text(
@@ -447,13 +479,26 @@ fun SessionDetailScreen(
         bottomBar = { if (withComposer) composerBox(Modifier) },
     ) { pad ->
         if (s == null) {
-            CenteredMessage(if (ui.gone) "Session gone" else "Loading…", if (ui.gone) "It was removed or its machine went offline." else null, loading = !ui.gone)
+            // A message refused because the session is gone knows it before the list does.
+            val removed = kept.any { it.delivery == Delivery.Refused(Why.Gone) }
+            val gone = ui.gone || removed
+            CompositionLocalProvider(LocalKeptActions provides keptActions) {
+                KeptMessages(transcript.items, links, Modifier.padding(pad)) {
+                    CenteredMessage(if (gone) "Session gone" else "Loading…", when {
+                        removed -> "This session was removed. What you sent it is below."
+                        gone -> "It was removed or its machine went offline."
+                        else -> null
+                    }, loading = !gone)
+                }
+            }
             return@Scaffold
         }
         if (offlineText != null && !transcript.loaded) {
             // No copy of the conversation on this device: the banner says why, and it loads once live.
-            Column(Modifier.padding(pad).fillMaxSize()) {
-                CenteredMessage(if (offline != null && offline.reconnecting) "Reconnecting…" else "Offline", "The conversation loads once ${s.machine} is back.")
+            CompositionLocalProvider(LocalKeptActions provides keptActions) {
+                KeptMessages(transcript.items, links, Modifier.padding(pad)) {
+                    CenteredMessage(if (offline != null && offline.reconnecting) "Reconnecting…" else "Offline", "The conversation loads once ${s.machine} is back.")
+                }
             }
             return@Scaffold
         }
@@ -463,11 +508,14 @@ fun SessionDetailScreen(
                 // The bar above has the flag.
                 SessionInfo(s, ui, flagCard = false)
                 Gap(12)
+                CompositionLocalProvider(LocalKeptActions provides keptActions) {
+                    transcript.items.filterIsInstance<Item.UserText>().forEach { i -> i.kept?.let { KeptBubble(i, it, links) } }
+                }
                 Text("Update pooltime on ${s.machine} to read this session's conversation here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             return@Scaffold
         }
-        CompositionLocalProvider(LocalPromptActions provides promptActions) {
+        CompositionLocalProvider(LocalPromptActions provides promptActions, LocalKeptActions provides keptActions) {
             TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize(), onRetryOlder = vm::retryOlder, onRetry = vm::retryTranscript)
         }
     }

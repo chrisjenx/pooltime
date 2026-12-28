@@ -127,6 +127,9 @@ pub struct AgentConfig {
     /// `[dialogs]`: answers to each question of a session's dialog ([`super::dialogs`]).
     #[serde(default, skip_serializing_if = "DialogsConfig::is_default")]
     pub dialogs: DialogsConfig,
+    /// `[prompts]`: Claude Code's permission prompts ([`super::own_worktree`]).
+    #[serde(default, skip_serializing_if = "PromptsConfig::is_default")]
+    pub prompts: PromptsConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -375,6 +378,72 @@ impl Default for DialogsConfig {
 impl DialogsConfig {
     fn is_default(&self) -> bool {
         *self == DialogsConfig::default()
+    }
+}
+
+/// `[prompts]`: what the pooltime plugin's hook may do with Claude Code's permission prompts
+/// (`docs/fleet.md`, "Entering a worktree without asking"). Read by the hook each time, so a change
+/// counts at once.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptsConfig {
+    /// In which projects entering a worktree of the session's own is answered yes
+    /// ([`super::own_worktree`]).
+    pub own_worktrees: OwnWorktrees,
+}
+
+/// `[prompts] own_worktrees`: `true` for every project on the machine, or a list of GitHub projects.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OwnWorktrees {
+    All(bool),
+    /// `owner/repo`, as the project's `origin` has it.
+    Of(Vec<String>),
+    /// Neither, so off. Kept as it is written, and no reason to refuse the rest of the file.
+    Unknown(toml::Value),
+}
+
+impl Default for OwnWorktrees {
+    fn default() -> Self {
+        OwnWorktrees::All(false)
+    }
+}
+
+impl From<bool> for OwnWorktrees {
+    fn from(on: bool) -> Self {
+        OwnWorktrees::All(on)
+    }
+}
+
+impl OwnWorktrees {
+    pub fn is_off(&self) -> bool {
+        match self {
+            OwnWorktrees::All(on) => !on,
+            OwnWorktrees::Of(projects) => projects.is_empty(),
+            OwnWorktrees::Unknown(_) => true,
+        }
+    }
+
+    /// Whether it is on for the project whose `origin` is `host/owner/repo` in lower case (`None`: it
+    /// has none that can be told). Only asked for where there is a list.
+    pub fn covers(&self, origin: impl FnOnce() -> Option<String>) -> bool {
+        match self {
+            OwnWorktrees::All(on) => *on,
+            OwnWorktrees::Of(projects) => origin().is_some_and(|o| {
+                let named = |p: &String| {
+                    crate::fleet::proto::valid_github_project(p)
+                        && o == format!("github.com/{}", p.to_ascii_lowercase())
+                };
+                projects.iter().any(named)
+            }),
+            OwnWorktrees::Unknown(_) => false,
+        }
+    }
+}
+
+impl PromptsConfig {
+    fn is_default(&self) -> bool {
+        *self == PromptsConfig::default()
     }
 }
 
@@ -684,6 +753,7 @@ impl AgentConfig {
             loaded_from: LoadedFrom::default(),
             inference: InferenceConfig::default(),
             dialogs: DialogsConfig::default(),
+            prompts: PromptsConfig::default(),
             report_every: default_report_every(),
         }
     }

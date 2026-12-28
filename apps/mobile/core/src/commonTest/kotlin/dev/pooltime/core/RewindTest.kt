@@ -506,7 +506,7 @@ class RewindTest {
         val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
         val repo = SessionsRepository(conn, backgroundScope)
         val drafts = DraftStore(testDriver(), backgroundScope)
-        val vm = SessionDetailViewModel(sid, repo, conn, drafts)
+        val vm = SessionDetailViewModel(sid, repo, conn, drafts, compute = StandardTestDispatcher(testScheduler))
         vm.onComposer("an older draft", 14)
         vm.addImage("png", "AAAA")
         vm.openRewind("0b1c0000-0000-4000-8000-000000000003")

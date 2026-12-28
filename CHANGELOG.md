@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.75.0](https://github.com/chrisjenx/pooltime/compare/v1.74.0...v1.75.0) (2026-12-28)
+
+
+### Features
+
+* **fleet:** fleet_start takes an effort ([#470](https://github.com/chrisjenx/pooltime/issues/470)) ([3c8e07a](https://github.com/chrisjenx/pooltime/commit/3c8e07a95bd9307d8896f87fda0387ae01be8d8e))
+
+
+### Bug Fixes
+
+* **fleet:** fleet_start no longer stops at eight running sessions ([#471](https://github.com/chrisjenx/pooltime/issues/471)) ([b42948d](https://github.com/chrisjenx/pooltime/commit/b42948d353c79fb0c42ad1c97d2e37774a9f102c))
+* **fleet:** shells left waiting for a file that can't come are stopped ([#469](https://github.com/chrisjenx/pooltime/issues/469)) ([b409367](https://github.com/chrisjenx/pooltime/commit/b409367bbc9c71611ac651bf0ff605da85aa5021))
+* **view:** a machine with pinned sessions going offline no longer crashes the view ([#455](https://github.com/chrisjenx/pooltime/issues/455)) ([21284be](https://github.com/chrisjenx/pooltime/commit/21284be336ab7ddb5b8b0cff5ff097e407002e98))
+* **view:** closing the terminal in the middle of a read no longer hangs the view ([#467](https://github.com/chrisjenx/pooltime/issues/467)) ([a56828f](https://github.com/chrisjenx/pooltime/commit/a56828f9ee08f26bf9b55a5ccb2bfe2bf84d456f))
+
 ## [1.74.0](https://github.com/chrisjenx/pooltime/compare/v1.73.0...v1.74.0) (2026-12-27)
 
 

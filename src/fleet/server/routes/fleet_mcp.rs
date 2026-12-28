@@ -30,7 +30,7 @@ use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
 use crate::fleet::ask::Refusal;
 use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::proto::{
-    capability, effective_location, placement_rule, Automated, Command, StallKind,
+    capability, effective_location, placement_rule, Automated, Command, StallKind, EFFORTS,
 };
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::peers;
@@ -171,6 +171,7 @@ fn tools() -> Value {
                     "name": { "type": "string", "description": "A short name for the session (default: from the prompt)" },
                     "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines), or @remote / @local for any machine at that location; default: the user's setting (remote unless they changed it). An automated session takes only a remote one" },
                     "model": { "type": "string", "description": "A model alias or id (default: the machine's)" },
+                    "effort": { "type": "string", "enum": EFFORTS, "description": "How hard the model thinks (default: the profile's). Choose it for the job: lower for routine work, higher for hard problems" },
                     "folder": { "type": "boolean", "description": "Start with no project, in a new folder of the session's own (leave `project` out)" },
                     "automated": { "type": "boolean", "description": "Tag it automated (see fleet_tag): for a session you start on a schedule or for an outside event, not because the user asked for it" },
                     "started_by": { "type": "string", "description": "Your own session id ($CLAUDE_CODE_SESSION_ID): the new session is tagged automated when yours is" },
@@ -452,6 +453,18 @@ fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 /// The placement target of an automated session: the user's own machine may go offline.
 pub(super) const REMOTE: &str = "@remote";
 
+/// The `effort` a tool was given, if any; anything but one of [`EFFORTS`] is refused.
+fn effort_arg(args: &Value) -> Result<Option<String>, String> {
+    match args.get("effort") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(e)) if EFFORTS.contains(&e.as_str()) => Ok(Some(e.clone())),
+        Some(other) => Err(format!(
+            "`effort` must be one of {}, not {other}",
+            EFFORTS.join(", ")
+        )),
+    }
+}
+
 /// Whether `machine` (as a tool was given it) is a machine the user works at.
 fn is_local(state: &FleetState, machine: &str) -> bool {
     use super::super::placement::{parse_target, Target};
@@ -500,6 +513,10 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
             );
         }
     };
+    let effort = match effort_arg(args) {
+        Ok(e) => e,
+        Err(e) => return tool_error(e),
+    };
     let automated = args.get("automated").and_then(Value::as_bool) == Some(true)
         || arg(args, "started_by").is_some_and(|by| {
             // By its id also while no machine lists it.
@@ -539,18 +556,25 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
                 "machine {m} doesn't serve the Claude Code profile {profile:?}: pick another machine or leave `machine` out"
             ));
         }
-    }
-    let mut slot = {
-        let reg = state.registry();
-        let mut starts = state.fleet_starts.lock().unwrap_or_else(|e| e.into_inner());
-        match starts.admit(&reg, caller, now) {
-            Ok(key) => Slot {
-                state,
-                key: Some(key),
-            },
-            Err(r) => return tool_error(r.to_string()),
+        if effort.is_some()
+            && !r
+                .capabilities
+                .iter()
+                .any(|c| c == capability::SESSION_MODEL)
+        {
+            return tool_error(format!(
+                "machine {m} can't start a session at a given effort (its pooltime is older): leave `effort` out, or pick another machine"
+            ));
         }
-    };
+    }
+    let admitted = state
+        .fleet_starts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .admit(caller, now);
+    if let Err(r) = admitted {
+        return tool_error(r.to_string());
+    }
     let name = crate::fleet::claude::actions::dispatch_name(
         &arg(args, "name")
             .map(str::to_owned)
@@ -563,11 +587,11 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         machine,
         subdir,
         model: arg(args, "model").map(str::to_owned),
+        effort,
         profile: Some(profile.to_owned()),
         folder,
         ..StartRequest::default()
     };
-    // Dropped here (an error, or the request itself dropped mid-wait), the slot goes back.
     let out = start_session(state, req, StartOrigin::Fleet { automated }).await;
     let out = match out {
         Ok(o) => o,
@@ -593,7 +617,6 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         .filter(|s| !s.is_empty())
         .or_else(|| out.result.session_id.clone())
         .unwrap_or_default();
-    slot.started(&id);
     let tagged = if !automated {
         String::new()
     } else if id.is_empty() {
@@ -1143,36 +1166,6 @@ fn removed_tool(name: &str) -> String {
     )
 }
 
-/// A `fleet_start`'s running slot ([`peers::Starts::admit`]): given back when dropped, unless
-/// [`Slot::started`] handed it to the session it started.
-struct Slot<'a> {
-    state: &'a FleetState,
-    key: Option<String>,
-}
-
-impl Slot<'_> {
-    fn release(&mut self, session: Option<&str>) {
-        if let Some(key) = self.key.take() {
-            self.state
-                .fleet_starts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .started(&key, session, Instant::now());
-        }
-    }
-
-    /// The start began session `id`: it holds the slot now.
-    fn started(&mut self, id: &str) {
-        self.release(Some(id));
-    }
-}
-
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        self.release(None);
-    }
-}
-
 fn fleet_machines(state: &FleetState, caller: &str, profile: &str) -> Value {
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
@@ -1233,7 +1226,7 @@ mod tests {
     use super::*;
     use crate::fleet::proto::{
         Automated, Command, CommandResult, FlagSource, MachineReport, NeedsYou, ProfileInfo, Repo,
-        SessionInfo,
+        SessionInfo, SessionState,
     };
     use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
     use crate::fleet::server::Settings;
@@ -1354,12 +1347,20 @@ mod tests {
                 let cmds = state.registry().take_commands(machine);
                 for q in cmds {
                     if let Command::Dispatch { name, .. } = &q.command {
-                        seen2.lock().unwrap().push(q.command.clone());
+                        let n = {
+                            let mut seen = seen2.lock().unwrap();
+                            seen.push(q.command.clone());
+                            seen.len()
+                        };
+                        let id = match n {
+                            1 => "s-new".to_owned(),
+                            n => format!("s-new-{n}"),
+                        };
                         let r = CommandResult {
                             ok: true,
-                            session_id: Some("s-new".into()),
+                            session_id: Some(id.clone()),
                             session: Some(SessionInfo {
-                                session_id: "s-new".into(),
+                                session_id: id,
                                 name: name.clone(),
                                 ..SessionInfo::default()
                             }),
@@ -2150,7 +2151,74 @@ mod tests {
         assert_eq!(subdir.as_deref(), Some("web"));
         assert_eq!(profile.as_deref(), Some("personal"));
         assert_eq!(*model, None);
-        assert_eq!(state.fleet_starts.lock().unwrap().running(), 1);
+    }
+
+    #[tokio::test]
+    async fn fleet_start_takes_an_effort() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = three(&state);
+        let start = |effort: Value| {
+            let args =
+                json!({"project": "acme/app", "prompt": "go", "model": "sonnet", "effort": effort});
+            call(&state, "personal", &laptop, args)
+        };
+        // Unknown ones are refused before anything is sent, naming those there are.
+        for bad in [
+            json!("ultra"),
+            json!("default"),
+            json!("High"),
+            json!(""),
+            json!(3),
+        ] {
+            let r = start(bad.clone()).await;
+            assert_eq!(r["isError"], true, "{bad}: {r}");
+            assert!(
+                result_text(&r).contains("low, medium, high, xhigh, max"),
+                "{r}"
+            );
+        }
+        // A machine that starts sessions on a model but is too old for efforts isn't picked, and
+        // says so when it is named.
+        let old = [STARTS, &[capability::MODEL]].concat();
+        state
+            .registry()
+            .report("mini-1", machine(&old, true), Instant::now());
+        let r = start(json!("low")).await;
+        assert_eq!(r["isError"], true, "{r}");
+        let named =
+            json!({"project": "acme/app", "prompt": "go", "effort": "low", "machine": "mini-1"});
+        let r = call(&state, "personal", &laptop, named).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(result_text(&r).contains("leave `effort` out"), "{r}");
+        assert!(state.registry().take_commands("mini-1").is_empty());
+        // One that takes them gets the start, though it is the busier one.
+        let new = [old.as_slice(), &[capability::SESSION_MODEL]].concat();
+        let mut busier = machine(&new, true);
+        busier.sessions = vec![SessionInfo {
+            state: crate::fleet::proto::SessionState::Working,
+            ..row("s-9999", "99999999", "busy", Some("personal"))
+        }];
+        state.registry().report("mini-2", busier, Instant::now());
+        let (old_task, on_old) = answer(&state, "mini-1");
+        let (new_task, on_new) = answer(&state, "mini-2");
+        for e in [json!("low"), Value::Null] {
+            let r = start(e).await;
+            assert_eq!(r["isError"], false, "{r}");
+        }
+        old_task.abort();
+        new_task.abort();
+        let [with_effort @ Command::Dispatch { model, effort, .. }] = &on_new.lock().unwrap()[..]
+        else {
+            panic!("{on_new:?}");
+        };
+        assert_eq!(model.as_deref(), Some("sonnet"));
+        assert_eq!(effort.as_deref(), Some("low"));
+        // Also what keeps it from an older machine that a view names.
+        assert_eq!(with_effort.capability(), Some(capability::SESSION_MODEL));
+        let [Command::Dispatch { effort: None, .. }] = &on_old.lock().unwrap()[..] else {
+            panic!("{on_old:?}");
+        };
     }
 
     #[tokio::test]
@@ -2330,7 +2398,6 @@ mod tests {
             "{r}"
         );
         assert!(state.registry().take_commands("mini-2").is_empty());
-        assert_eq!(state.fleet_starts.lock().unwrap().running(), 0);
         // A bad project.
         let r = call(
             &state,
@@ -2371,39 +2438,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_fleet_start_frees_its_running_slot() {
+    async fn a_fleet_start_that_fails_counts_toward_the_rate() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path());
         let laptop = three(&state);
-        // Nobody answers: the call waits for mini-1 until it is dropped.
-        let (s2, t2) = (state.clone(), laptop.clone());
-        let call_task = tokio::spawn(async move {
-            call(
-                &s2,
-                "personal",
-                &t2,
-                json!({"project": "acme/app", "prompt": "go"}),
-            )
-            .await
-        });
-        let mut queued = false;
-        for _ in 0..500 {
-            if state.fleet_starts.lock().unwrap().running() == 1
-                && !state.registry().take_commands("mini-1").is_empty()
-            {
-                queued = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        // No machine that takes starts has the project.
+        state
+            .registry()
+            .report("mini-1", machine(NO_STARTS, true), Instant::now());
+        let args = json!({"project": "acme/app", "prompt": "go"});
+        for _ in 0..peers::STARTS_PER_MINUTE {
+            let r = call(&state, "personal", &laptop, args.clone()).await;
+            assert!(
+                result_text(&r).starts_with("the session didn't start:"),
+                "{r}"
+            );
         }
-        assert!(queued, "the dispatch was queued with a slot held");
-        call_task.abort();
-        let _ = call_task.await;
-        assert_eq!(
-            state.fleet_starts.lock().unwrap().running(),
-            0,
-            "a dropped request gives its slot back"
-        );
+        let r = call(&state, "personal", &laptop, args).await;
+        assert!(result_text(&r).contains("try again in"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn fleet_start_takes_a_ninth_running_session() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = three(&state);
+        let callers = [
+            laptop,
+            token(&state, Role::Machine, "mini-1"),
+            token(&state, Role::Machine, "mini-2"),
+        ];
+        let (task, _) = answer(&state, "mini-1");
+        let mut running = Vec::new();
+        // Three from each machine, so that none meets its rate limit.
+        for n in 1..=9 {
+            let r = call(
+                &state,
+                "personal",
+                &callers[n % callers.len()],
+                json!({"project": "acme/app", "prompt": "go", "machine": "mini-1"}),
+            )
+            .await;
+            assert_eq!(r["isError"], false, "start {n}: {r}");
+            let id = if n == 1 {
+                "s-new".into()
+            } else {
+                format!("s-new-{n}")
+            };
+            assert!(result_text(&r).contains(&format!("(session {id})")), "{r}");
+            running.push(SessionInfo {
+                session_id: id,
+                state: SessionState::Working,
+                ..SessionInfo::default()
+            });
+            let mut report = machine(STARTS, true);
+            report.sessions = running.clone();
+            state.registry().report("mini-1", report, Instant::now());
+        }
+        task.abort();
     }
 
     /// Two questions, open as the dialog `t1`.

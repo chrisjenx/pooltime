@@ -147,7 +147,7 @@ class LayoutTest {
     @Test
     fun longPlanScrollsInsideItsCard() {
         val plan = (1..40).joinToString("\n\n") { "Step $it of the plan" }
-        show { PlanCard(ToolCall("p1", "ExitPlanMode", JsonObject(mapOf("plan" to JsonPrimitive(plan))), null), busy = false, onLink = {}, onAnswer = {}) }
+        show { PlanCard(ToolCall("p1", "ExitPlanMode", JsonObject(mapOf("plan" to JsonPrimitive(plan))), null), busy = false, onLink = {}, onAnswer = { _, _ -> }) }
         rule.onNodeWithText("Approve").assertIsDisplayed()
         rule.onNodeWithText("Step 40 of the plan").performScrollTo().assertIsDisplayed()
         shot("plan-card-fs2")
@@ -197,7 +197,7 @@ class LayoutTest {
     @Test
     fun singleQuestionIsARadioGroupWithOtherAndSubmit() {
         var sent: String? = null
-        show { QuestionCard(askCall(multiQuestion = false), busy = false, onLink = {}) { sent = it } }
+        show { QuestionCard(askCall(multiQuestion = false), busy = false, onLink = {}) { it, _ -> sent = it } }
         rule.onNodeWithText("Submit").assertIsNotEnabled()
         rule.onNodeWithText("Files").performScrollTo().performClick()
         rule.onNodeWithText("Memory").performScrollTo().performClick()
@@ -210,7 +210,7 @@ class LayoutTest {
     @Test
     fun severalQuestionsGoOneAtATimeAndSubmitAll() {
         var sent: String? = null
-        show { QuestionCard(askCall(multiQuestion = true), busy = false, onLink = {}) { sent = it } }
+        show { QuestionCard(askCall(multiQuestion = true), busy = false, onLink = {}) { it, _ -> sent = it } }
         rule.onNodeWithText("SQLite (Recommended)").performScrollTo().performClick()
         rule.onNodeWithText("Submit (1/2)").assertIsNotEnabled()
         rule.onNodeWithText("Next question").performClick()
@@ -227,7 +227,7 @@ class LayoutTest {
     @Test
     fun questionPicksSurviveRecreation() {
         val restore = StateRestorationTester(rule)
-        restore.setContent { PooltimeTheme(ThemeMode.Light) { QuestionCard(askCall(multiQuestion = false), busy = false, onLink = {}) {} } }
+        restore.setContent { PooltimeTheme(ThemeMode.Light) { QuestionCard(askCall(multiQuestion = false), busy = false, onLink = {}) { _, _ -> } } }
         rule.onNodeWithText("Files").performScrollTo().performClick()
         restore.emulateSavedInstanceStateRestore()
         rule.onAllNodes(isSelectable() and isSelected()).assertCountEquals(1)

@@ -1,5 +1,9 @@
 package dev.pooltime.ui.screens
 
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Warning
+import dev.pooltime.core.outbox.KeptNote
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import dev.pooltime.ui.components.focusOnShow
@@ -63,6 +67,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.proto.FleetSession
@@ -137,6 +142,7 @@ fun SessionsScreen(
     vm: SessionsViewModel = koinViewModel(),
 ) {
     val ui by vm.ui.collectAsStateWithLifecycle()
+    val kept by vm.kept.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val haptics = rememberHaptics()
     var searching by remember { mutableStateOf(false) }
@@ -197,6 +203,9 @@ fun SessionsScreen(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 LinkBanner(ui.link, vm::reconnect)
+                kept.values.filter { it.stuck }.takeIf { it.isNotEmpty() }?.let { notes ->
+                    KeptBar(notes) { haptics.tap(); onOpen(dev.pooltime.core.proto.FleetSession(sessionId = it.session, name = it.name)) }
+                }
                 ui.updateProblem?.let { UpdateBar(it, onDismiss = { vm.dismissUpdate(it) }) }
             }
         },
@@ -258,12 +267,53 @@ fun SessionsScreen(
                             "No sessions yet",
                             "${ui.machinesOnline} of ${ui.machinesTotal} machines online. Start one with New session.",
                         )
-                    else -> SessionList(ui, now, selectedId, onOpen, vm, bottomContentPadding(pad, Spacing.fabClearance))
+                    else -> SessionList(ui, kept, now, selectedId, onOpen, vm, bottomContentPadding(pad, Spacing.fabClearance))
                 }
             }
         }
     }
 }
+
+/** A row's line about messages sent to it that this device still keeps. */
+@Composable
+private fun KeptLine(n: KeptNote) {
+    val many = n.count > 1
+    val (icon, color, text) = when (n.kind) {
+        KeptNote.Kind.NotDelivered -> Triple(Icons.Default.Warning, MaterialTheme.colorScheme.error, if (many) "${n.count} messages weren't delivered" else "Your message wasn't delivered")
+        KeptNote.Kind.Unsure -> Triple(Icons.Default.Info, LocalStatusColors.current.needsInput, if (many) "Check ${n.count} messages: they may not have arrived" else "Check your message: it may not have arrived")
+        // Some go only while their conversation is open.
+        KeptNote.Kind.Answer -> Triple(Icons.Default.Refresh, MaterialTheme.colorScheme.onSurfaceVariant, "Your answer is waiting: open to send it")
+        KeptNote.Kind.Waiting -> Triple(Icons.Default.Refresh, MaterialTheme.colorScheme.onSurfaceVariant, if (many) "${n.count} messages are waiting to send" else "Your message is waiting to send")
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, Modifier.size(with(LocalDensity.current) { 12.sp.toDp() }), tint = color)
+        Spacer(Modifier.width(6.dp))
+        Text(text, style = MaterialTheme.typography.bodyMedium, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/**
+ * Messages that need their owner, over the list: also the only way to one whose session was removed.
+ * It goes when they are dealt with. Opens the first one's session.
+ */
+@Composable
+private fun KeptBar(notes: List<KeptNote>, onOpen: (KeptNote) -> Unit) {
+    val color = LocalStatusColors.current.needsInput
+    val first = notes.firstOrNull { it.kind == KeptNote.Kind.NotDelivered } ?: notes.first()
+    val name = first.name.ifEmpty { "a session" }
+    // Named first: the one it opens.
+    val text = when {
+        notes.size > 1 -> "Messages to $name and ${if (notes.size == 2) "1 other session" else "${notes.size - 1} other sessions"} " +
+            if (notes.all { it.kind == KeptNote.Kind.NotDelivered }) "weren't delivered" else "may not have arrived"
+        first.kind == KeptNote.Kind.NotDelivered -> "Your message to $name wasn't delivered"
+        else -> "Your message to $name may not have arrived"
+    }
+    dev.pooltime.ui.components.ActionBar(color, Modifier.testTag(KEPT_BAR), action = "Open", onAction = { onOpen(first) }) {
+        Text(text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+    }
+}
+
+const val KEPT_BAR = "kept-bar"
 
 /** Test tags: the profile chip in the title, a row's profile tag, a profile in the sheet, the counts row, an offline row. */
 const val PROFILE_CHIP = "profile-chip"
@@ -400,7 +450,7 @@ private fun Counts(ui: SessionsUi, modifier: Modifier) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel, contentPadding: PaddingValues) {
+private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel, contentPadding: PaddingValues) {
     // Push-to-screen latency: logged when the list composes a new snapshot.
     val shown = ui.updatedAt
     SideEffect { shown?.let { debugLog("composed snapshot of $it at ${nowMs()} (+${nowMs() - it} ms)") } }
@@ -461,10 +511,10 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
                         val offline = ui.offline[s.sessionId]
                         // Nothing can be sent to an offline session: no swipe to pin, no menu.
                         if (offline != null) {
-                            SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm, offline, ui.modelPills[s.sessionId])
+                            SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm, offline, ui.modelPills[s.sessionId], kept[s.sessionId])
                         } else {
                             SwipeActions(s, onPin = vm::togglePin) {
-                                SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm, modelTag = ui.modelPills[s.sessionId])
+                                SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm, modelTag = ui.modelPills[s.sessionId], kept = kept[s.sessionId])
                             }
                         }
                     }
@@ -492,6 +542,8 @@ private fun SessionRow(
     offline: OfflineMark? = null,
     /** Its model, when off its profile's default. */
     modelTag: String? = null,
+    /** Messages sent to it that this device still keeps. */
+    kept: KeptNote? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
@@ -562,6 +614,7 @@ private fun SessionRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                kept?.let { KeptLine(it) }
                 Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(
