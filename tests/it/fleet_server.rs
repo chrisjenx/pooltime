@@ -4233,6 +4233,16 @@ fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
     assert_eq!(said(&own), "", "not turned on");
     let on = format!("{toml}[prompts]\nown_worktrees = true\n");
     std::fs::write(fleet.join("agent.toml"), on).unwrap();
+    // macOS' `/usr/bin/git` looks for the real one at first use, and a busy runner takes longer for
+    // that than the hook gives git. It remembers it for the same PATH and HOME.
+    let mut first = Command::new("git");
+    first
+        .arg("--version")
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", &root);
+    let out = procs::output(&mut first);
+    assert!(out.status.success(), "{out:?}");
     let yes: Value = serde_json::from_str(&said(&own)).unwrap();
     let decision = &yes["hookSpecificOutput"]["decision"];
     assert_eq!(decision, &json!({"behavior": "allow"}));
