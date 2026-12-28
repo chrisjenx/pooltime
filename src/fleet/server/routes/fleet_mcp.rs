@@ -171,6 +171,7 @@ fn tools() -> Value {
                     "name": { "type": "string", "description": "A short name for the session (default: from the prompt)" },
                     "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines), or @remote / @local for any machine at that location; default: the user's setting (remote unless they changed it). An automated session takes only a remote one" },
                     "model": { "type": "string", "description": "A model alias or id (default: the machine's)" },
+                    "effort": { "type": "string", "enum": EFFORTS, "description": "How hard the model thinks (default: the profile's). Choose it for the job: lower for routine work, higher for hard problems" },
                     "folder": { "type": "boolean", "description": "Start with no project, in a new folder of the session's own (leave `project` out)" },
                     "automated": { "type": "boolean", "description": "Tag it automated (see fleet_tag): for a session you start on a schedule or for an outside event, not because the user asked for it" },
                     "started_by": { "type": "string", "description": "Your own session id ($CLAUDE_CODE_SESSION_ID): the new session is tagged automated when yours is" },
@@ -452,6 +453,21 @@ fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 /// The placement target of an automated session: the user's own machine may go offline.
 pub(super) const REMOTE: &str = "@remote";
 
+/// The efforts a tool takes (the levels of [`crate::fleet::proto::valid_effort`]).
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The `effort` a tool was given, if any; anything but one of [`EFFORTS`] is refused.
+fn effort_arg(args: &Value) -> Result<Option<String>, String> {
+    match args.get("effort") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(e)) if EFFORTS.contains(&e.as_str()) => Ok(Some(e.clone())),
+        Some(other) => Err(format!(
+            "`effort` must be one of {}, not {other}",
+            EFFORTS.join(", ")
+        )),
+    }
+}
+
 /// Whether `machine` (as a tool was given it) is a machine the user works at.
 fn is_local(state: &FleetState, machine: &str) -> bool {
     use super::super::placement::{parse_target, Target};
@@ -499,6 +515,10 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
                 "fleet_start needs `project` (owner/repo[/subdir]), or `folder: true` for a session with no project",
             );
         }
+    };
+    let effort = match effort_arg(args) {
+        Ok(e) => e,
+        Err(e) => return tool_error(e),
     };
     let automated = args.get("automated").and_then(Value::as_bool) == Some(true)
         || arg(args, "started_by").is_some_and(|by| {
@@ -563,6 +583,7 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         machine,
         subdir,
         model: arg(args, "model").map(str::to_owned),
+        effort,
         profile: Some(profile.to_owned()),
         folder,
         ..StartRequest::default()
@@ -2151,6 +2172,60 @@ mod tests {
         assert_eq!(profile.as_deref(), Some("personal"));
         assert_eq!(*model, None);
         assert_eq!(state.fleet_starts.lock().unwrap().running(), 1);
+    }
+
+    #[tokio::test]
+    async fn fleet_start_takes_an_effort() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = three(&state);
+        let start = |effort: Value| {
+            let args =
+                json!({"project": "acme/app", "prompt": "go", "model": "sonnet", "effort": effort});
+            call(&state, "personal", &laptop, args)
+        };
+        // Unknown ones are refused before anything is sent, naming those there are.
+        for bad in [
+            json!("ultra"),
+            json!("default"),
+            json!("High"),
+            json!(""),
+            json!(3),
+        ] {
+            let r = start(bad.clone()).await;
+            assert_eq!(r["isError"], true, "{bad}: {r}");
+            assert!(
+                result_text(&r).contains("low, medium, high, xhigh, max"),
+                "{r}"
+            );
+        }
+        // mini-1 is too old to take one: refused rather than started at its default.
+        let r = start(json!("low")).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(state.registry().take_commands("mini-1").is_empty());
+        let caps = [STARTS, &[capability::MODEL, capability::SESSION_MODEL]].concat();
+        state
+            .registry()
+            .report("mini-1", machine(&caps, true), Instant::now());
+        let (task, seen) = answer(&state, "mini-1");
+        for e in [json!("max"), Value::Null] {
+            let r = start(e).await;
+            assert_eq!(r["isError"], false, "{r}");
+        }
+        task.abort();
+        let sent: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| match c {
+                Command::Dispatch { model, effort, .. } => (model.clone(), effort.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let sonnet = Some("sonnet".to_owned());
+        let want = [(sonnet.clone(), Some("max".to_owned())), (sonnet, None)];
+        assert!(EFFORTS.iter().all(|e| crate::fleet::proto::valid_effort(e)));
+        assert_eq!(sent, want);
     }
 
     #[tokio::test]
