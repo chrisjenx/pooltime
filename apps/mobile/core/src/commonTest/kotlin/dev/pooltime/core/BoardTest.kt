@@ -21,6 +21,7 @@ import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.With
 import dev.pooltime.core.vm.BoardItem
 import dev.pooltime.core.vm.Stand
 import kotlin.test.Test
@@ -130,9 +131,9 @@ class BoardTest {
         fun row(json: String) = FleetJson.decodeFromString(FleetSession.serializer(), json)
         val s = row("""{"session_id":"s1","board":{"title":"shop","waiting":7,"version":12,"path":"/home/user/b.json"}}""")
         assertEquals(BoardInfo("shop", 7, "12", "/home/user/b.json"), boardOf(s))
-        assertEquals("7 questions for you", boardLine(s))
+        assertEquals("7 questions", boardLine(s))
         assertEquals("abc", row("""{"board":{"version":"abc","path":"/b"}}""").board?.version)
-        assertEquals("1 question for you", boardLine(row("""{"board":{"waiting":1,"version":null,"path":"/b"}}""")))
+        assertEquals("1 question", boardLine(row("""{"board":{"waiting":1,"version":null,"path":"/b"}}""")))
         // Nothing waits, no file to fetch, or no board: the row is as it was.
         assertNull(boardLine(row("""{"board":{"waiting":0,"path":"/b"}}""")))
         assertNull(boardOf(row("""{"board":{"waiting":3}}""")))
@@ -143,7 +144,7 @@ class BoardTest {
 
     @Test
     fun theBadgeCountsASessionOnce() {
-        val board = BoardInfo("shop", 7, "1", "/b")
+        val board = BoardInfo("shop", 7, "1", "/b", live = true)
         val working = FleetSession(sessionId = "a", state = SessionState.Working)
         val blocked = FleetSession(sessionId = "b", state = SessionState.Blocked)
         fun n(vararg s: FleetSession) = waitingSessions(Snapshot(sessions = s.toList()))
@@ -152,6 +153,7 @@ class BoardTest {
         assertEquals(1, n(blocked.copy(board = board)))
         assertEquals(2, n(blocked, working.copy(board = board)))
         assertEquals(0, n(working.copy(board = board.copy(waiting = 0))))
+        assertEquals(1, n(blocked.copy(with = With("shop", "a")), working.copy(board = board)), "asked there, not twice")
         assertEquals(0, n(working.copy(board = board, automated = Automated())))
     }
 

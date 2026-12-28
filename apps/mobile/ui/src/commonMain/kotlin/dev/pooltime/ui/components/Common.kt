@@ -65,7 +65,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.PrTone
-import dev.pooltime.core.sessions.processAlive
+import dev.pooltime.core.sessions.exited
 import dev.pooltime.core.sessions.pulses
 import dev.pooltime.ui.platform.reduceMotion
 import androidx.compose.ui.draw.drawBehind
@@ -130,8 +130,7 @@ fun StateGlyph(s: FleetSession, modifier: Modifier = Modifier, size: Int = 12) {
     // Working now (a turn, or work it started): a ring grows out of the dot and fades, like a ping,
     // so a running session stands out in the list. Still for idle, scheduled, waiting and finished.
     val live = pulses(s) && !reduceMotion()
-    val exited = !processAlive(s) && stateGroup(s) != Group.NeedsInput
-    val fill = if (exited) color.copy(alpha = 0.35f) else color
+    val fill = if (exited(s)) color.copy(alpha = 0.35f) else color
     if (!live) {
         Box(modifier.size(size.dp).clip(CircleShape).background(fill).semantics { stateDescription = "still" })
         return
@@ -322,6 +321,9 @@ fun ActionBar(color: Color, modifier: Modifier = Modifier, action: String, onAct
 /** Test tags: the bar of a session with a flag, and its text (as a row's in the list). */
 const val NEEDS_YOU_BAR = "needs-you-bar"
 const val FLAG_TEXT = "flag-text"
+
+/** The line of a row that says which session has its question. */
+const val WITH_TEXT = "with-text"
 
 /**
  * What the session needs its owner to do, in full, under the title: the words of the push that was

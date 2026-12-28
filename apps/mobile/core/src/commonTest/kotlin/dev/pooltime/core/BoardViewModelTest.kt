@@ -26,6 +26,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.With
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.ExtraTime
 import dev.pooltime.core.repo.Link
@@ -169,6 +170,7 @@ class BoardViewModelTest {
         var state = SessionState.Working
         var status: SessionStatus? = null
         var activity: Activity? = null
+        var with: With? = null
         var finishedAt: Long? = null
         var needs: String? = null
         var outbox = outbox()
@@ -188,7 +190,7 @@ class BoardViewModelTest {
         }
 
         private fun row() = FleetSession(
-            machine = machine, sessionId = id, jobId = "j1", name = "shop assistant", state = state, status = status, activity = activity, finishedAt = finishedAt, needs = needs,
+            machine = machine, sessionId = id, jobId = "j1", name = "shop assistant", state = state, status = status, activity = activity, finishedAt = finishedAt, needs = needs, with = with,
             board = BoardInfo("shop", 3, "${file.hashCode()}", "/home/user/j1/board.json").takeIf { hasBoard }, dialogHook = hook,
         )
 
@@ -1413,6 +1415,7 @@ class BoardViewModelTest {
         after("it works on", false, "at its next step") { }
         after("it retries the model", false, "at its next step") { activity = Activity(ActivityKind.Stalled) }
         after("it asks something itself", false, "after its own question") { rests(SessionState.Blocked, SessionStatus.Waiting) }
+        after("another session has what it asks", false, "after its own question") { rests(SessionState.Blocked, SessionStatus.Waiting); with = With("bakery", "s2") }
         after("so does its hook", false, "after its own question") { rests(); hook = "t1" }
         after("it waits for an approval", false, "after an approval it waits for") { rests(SessionState.Blocked, SessionStatus.Waiting); needs = "approve Bash" }
         after("it is done, and in a turn", false, null) { rests(status = SessionStatus.Busy) }

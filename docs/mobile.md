@@ -371,8 +371,8 @@ stops following it and a button jumps back to the latest.
 ## Questions a session keeps for you
 
 A session can publish a board: a `board.json` with the questions it keeps for you, each with its
-options, pictures, detail and what you said before. Its row then says "3 questions for you" in
-place of what it is doing (the Sessions badge counts the session once), and it opens on **For you**;
+options, pictures, detail and what you said before. Its row then says "3 questions" before
+what it is doing (the Sessions badge counts the session once), and it opens on **For you**;
 **Chat**, one tap away, is the session as always. A session without a board looks as before.
 
 - One question at a time, with **‹ ›** for its neighbours and **1 of 7** for the whole list, where
@@ -416,6 +416,23 @@ place of what it is doing (the Sessions badge counts the session once), and it o
 On a wide window the list stands beside the question (or the chat), over the whole window; a picture
 takes the list's place, so the answers stay beside it. While the session has a question or plan of
 its own open, that comes first; a tap on a question of the list opens it all the same.
+
+A session with open questions on its board is listed under **Needs input**, once, while someone keeps
+the board. A session whose own question stands on another one's board isn't: it is under Idle, isn't
+counted and gives no alert, and its row says `→ shop lead` before the question (`shop lead first` while
+that is on its way there). It can still be answered in its own chat; a tap on it in the session's
+details opens the session that has it. The fleet server decides which those are.
+
+The app tells of a board as the server's pushes do: once when its questions go from none to some
+(`3 questions`), not for each one more, nor when a board comes back that nobody kept for less than five
+minutes, or that is unchanged. A flag has an alert of its own, but one that comes within two minutes
+of the board's first question shares that one's. The notification stays while questions stand on the
+board. A question you were told of is no news when it comes back from another session's board, or
+when its session was away for less than an hour.
+
+While someone keeps its board, a session is there only for the questions on it, an open question
+dialog or permission prompt of its own, or a [flag](#sessions-that-need-you). What Claude Code reads as
+a question in its text doesn't count then: it is listed by what it is doing.
 
 The app fetches the file when the version on the session changes, and never polls. What you typed and
 answered belongs to the session's job, so it stays when the session gets another id.
