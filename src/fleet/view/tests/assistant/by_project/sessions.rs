@@ -1837,3 +1837,110 @@ fn words_reach_only_the_session_they_were_typed_at() {
     }
     assert!(sent > 60 && back > 10, "{sent} {back}");
 }
+
+/// Lists that came while a session was open are taken in at once when it is left, and only the
+/// newest is there whole. What became of queued words is told as if each had been seen: also of a
+/// session that started and stopped again, or moved away and back, in the meantime.
+#[test]
+fn lists_missed_while_a_session_was_open_tell_of_queued_words_as_seen_ones_do() {
+    use crate::fleet::view::{coalesce, drain, newest, Msg};
+    let (mut went, mut lost, mut stays) = (0, 0, 0);
+    for seed in 1..=120u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let start = || {
+            let mut a = page(vec![
+                over("the-one", SessionState::Stopped, 5, ""),
+                done("two", 9),
+            ]);
+            go(&mut a, "the-one");
+            say_here(&mut a, "and the blog");
+            later(&mut a, KeyCode::Enter);
+            // Each key above is two seconds after the last one on this thread.
+            let sent = a.assistant_tick(Instant::now() + Duration::from_secs(1_000_000));
+            let [Action::AssistantSay { id, .. }] = sent[..] else {
+                panic!("{sent:?}");
+            };
+            (a, id)
+        };
+        let ((mut seen, id), (mut left, _)) = (start(), start());
+        let one = seen.snap.sessions.iter().find(|s| s.info.name == "the-one");
+        let one = one.unwrap().clone();
+        let mut incoming = newest::Incoming::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = (rx, incoming.newest());
+        // The view had the list as it was when the session was opened.
+        tx.send(Msg::Listed(incoming.arrived(seen.snap.clone())))
+            .unwrap();
+        drain(
+            &mut left,
+            &mut coalesce::Coalescer::default(),
+            &rx,
+            Instant::now(),
+        );
+
+        let steps = 1 + next(8);
+        let queued_at = next(steps + 1);
+        let mut log = Vec::new();
+        for n in 0..=steps {
+            if n == queued_at {
+                log.push("queued".to_owned());
+                seen.assistant_queued(id, Instant::now());
+                tx.send(Msg::AssistantQueued { id }).unwrap();
+            }
+            if n == steps {
+                break;
+            }
+            let mut s = one.clone();
+            if next(2) == 0 {
+                s.info = busy("the-one").info;
+                s.info.session_id.clone_from(&one.info.session_id);
+            }
+            if next(6) == 0 {
+                s.machine = "mini-2".into();
+            }
+            if next(6) == 0 {
+                s.offline_since = Some(1);
+            }
+            let listed = next(5) > 0;
+            log.push(format!(
+                "{listed} {} {:?} {:?}",
+                s.machine, s.info.state, s.offline_since
+            ));
+            let mut snap = seen.snap.clone();
+            snap.sessions.retain(|s| s.info.name != "the-one");
+            if listed {
+                snap.sessions.push(s);
+            }
+            seen.set_snapshot(snap.clone());
+            tx.send(Msg::Listed(incoming.arrived(snap))).unwrap();
+        }
+        drain(
+            &mut left,
+            &mut coalesce::Coalescer::default(),
+            &rx,
+            Instant::now(),
+        );
+        let told = |a: &App| {
+            let notes = a.assistant.notes_all();
+            let on = a.assistant.last_on_all();
+            (notes.iter().map(|n| n.4).collect::<Vec<_>>(), on)
+        };
+        assert_eq!(told(&left), told(&seen), "{seed}: {log:#?}");
+        assert_eq!(left.snap.sessions, seen.snap.sessions);
+        match told(&seen).0[..] {
+            [] => went += 1,
+            [true] => lost += 1,
+            _ => stays += 1,
+        }
+    }
+    assert!(
+        went > 10 && lost > 10 && stays > 10,
+        "{went} {lost} {stays}"
+    );
+}

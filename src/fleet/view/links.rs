@@ -323,6 +323,16 @@ impl Links {
         });
     }
 
+    /// `session` was listed on `machine` until now: its listener, if any, has [`GRACE`] from here.
+    pub fn left(&self, machine: &str, session: &str, now: Instant) {
+        let key = (machine.to_owned(), session_seg(session).to_owned());
+        if let Ok(mut slots) = self.inner.slots.lock() {
+            if let Some(Slot::Live { seen, .. }) = slots.map.get_mut(&key) {
+                *seen = now;
+            }
+        }
+    }
+
     /// Start a listener for `session` on `machine`: its links' base, and what stops it.
     fn open(
         &self,
@@ -1553,6 +1563,22 @@ mod tests {
         assert!(is_source(content_type("a.xml", b"x")));
         assert!(!is_source(content_type("a.html", b"x")));
         assert!(!is_source(content_type("a.svg", b"x")));
+    }
+
+    /// The view may not look at the lists for hours, while a session is open: one whose session was
+    /// listed all along still has its grace period from when it left.
+    #[test]
+    fn a_listener_has_its_grace_period_after_lists_nobody_looked_at() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
+        let t0 = Instant::now();
+        l.base_at("mini", "s-1", t0).unwrap();
+        l.base_at("mini", "s-2", t0).unwrap();
+        let late = t0 + GRACE * 9;
+        l.left("mini", "s-1", late);
+        l.keep([], [], late);
+        assert_eq!(l.open_bases(), ["http://127.0.0.1:9/t/mini/s-1"]);
+        l.keep([], [], late + GRACE);
+        assert_eq!(l.open_bases(), [""; 0]);
     }
 
     /// A session's listener stays while its session is in the snapshot, and closes [`GRACE`]

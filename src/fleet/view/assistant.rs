@@ -39,6 +39,7 @@ use unicode_width::UnicodeWidthStr;
 use super::app::{Action, App};
 use super::input::Input;
 use super::model::{age, pad, still_working, truncate, ProfileFilter, ViewMode, STILL_WORKING};
+use super::newest::Place;
 use super::ui::{safe_url, tone_color, AMBER, DARK_GREY, GREEN, GREY, LAVENDER, RED};
 use crate::config::{Care, Level};
 use crate::fleet::asking::list_mark;
@@ -59,7 +60,7 @@ pub use images::{unread_image, Images};
 use page::{Page, Section};
 use reply::Reply;
 use rich::{CardLines, Linker};
-pub(super) use sends::HOLD;
+pub(super) use sends::{place, HOLD};
 use sends::{Answered, Note, Returned};
 pub use sends::{ALREADY, UNCONFIRMED};
 
@@ -896,6 +897,8 @@ pub struct State {
     note_ids: u64,
     /// The machine each session was last listed on, by session id.
     last_on: HashMap<String, String>,
+    /// What lists since the snapshot shown said of their sessions ([`App::sessions_passed`]).
+    passed: HashMap<String, Option<Place>>,
     /// What came of asking a session first, by item, until the lists show it.
     ended: BTreeMap<i64, Ended>,
     /// Answers to ask the server about: nobody confirmed them.
@@ -1179,6 +1182,7 @@ impl State {
             notes: std::mem::take(&mut self.notes),
             note_ids: self.note_ids,
             last_on: std::mem::take(&mut self.last_on),
+            passed: std::mem::take(&mut self.passed),
             replies: std::mem::take(&mut self.replies),
             fills: std::mem::take(&mut self.fills),
             saw: std::mem::take(&mut self.saw),

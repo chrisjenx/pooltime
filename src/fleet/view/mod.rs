@@ -17,6 +17,7 @@ mod machines;
 pub mod marks;
 mod mirror;
 pub mod model;
+mod newest;
 pub mod pool;
 pub mod presence;
 pub mod relay;
@@ -52,7 +53,7 @@ use self::client::{Client, ViewConfig};
 use self::model::RowId;
 use crate::config::{Care, Level, Paths};
 use crate::fleet::agent::AgentConfig;
-use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo, Snapshot};
+use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo};
 use crate::util::now_ms;
 
 pub use client::join;
@@ -62,7 +63,10 @@ const FRAME: Duration = Duration::from_millis(150);
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
 enum Msg {
-    Snapshot(Option<Snapshot>),
+    /// The fleet's list came, and waits in [`newest`].
+    Listed(newest::Arrived),
+    /// The fleet's stream is down.
+    Unlisted,
     /// `claude --version` on this machine.
     CcVersion(String),
     /// A newer pooltime release is out.
@@ -77,10 +81,7 @@ enum Msg {
         error: Option<String>,
     },
     /// A change to this session was refused.
-    Failed {
-        session_id: String,
-        text: String,
-    },
+    Failed { session_id: String, text: String },
     /// The server has the dismissal of this session's flag that began at `since`; `error` says
     /// why it was refused.
     Dismissed {
@@ -110,19 +111,11 @@ enum Msg {
         in_front: Option<String>,
     },
     /// It said "later" once more of a job that was put off: that stays, and nothing was sent.
-    AssistantKept {
-        id: i64,
-    },
+    AssistantKept { id: i64 },
     /// The same, with its several answers in one message.
-    AssistantSentAsOne {
-        id: i64,
-        in_front: Option<String>,
-    },
+    AssistantSentAsOne { id: i64, in_front: Option<String> },
     /// What came of asking an item's session for what its question lacks.
-    AssistantAsked {
-        id: i64,
-        end: assistant::AskEnd,
-    },
+    AssistantAsked { id: i64, end: assistant::AskEnd },
     /// An answer did not go through, or (`unconfirmed`) nobody can say whether it did: the
     /// words go back to their decision, with why.
     AssistantRestore {
@@ -133,18 +126,11 @@ enum Msg {
     },
     /// The machine has the owner's words for this item's session and could not wake it: they go when
     /// it next starts.
-    AssistantQueued {
-        id: i64,
-    },
+    AssistantQueued { id: i64 },
     /// The server has an answer to the item and keeps no text to tell whose.
-    AssistantCantSay {
-        id: i64,
-    },
+    AssistantCantSay { id: i64 },
     /// Whether the server has an answer nobody confirmed (`None`: it can't say yet).
-    AssistantSettled {
-        id: i64,
-        arrived: Option<bool>,
-    },
+    AssistantSettled { id: i64, arrived: Option<bool> },
     /// What an open item card asked for.
     AssistantCard(Box<assistant::CardFetched>),
     /// What came of opening what an item has to look at.
@@ -185,10 +171,7 @@ enum Msg {
         reason: String,
     },
     /// The server's word on whether the owner now drives a session.
-    AssistantDriving {
-        session_id: String,
-        on: bool,
-    },
+    AssistantDriving { session_id: String, on: bool },
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -298,12 +281,17 @@ pub async fn run(
             let _ = tx.send(Msg::Pool(p));
         }))
     });
+    let mut incoming = newest::Incoming::default();
+    let newest = incoming.newest();
     let follower = {
         let (client, tx) = (client.clone(), tx.clone());
         tokio::spawn(async move {
             client
                 .follow(|snap| {
-                    let _ = tx.send(Msg::Snapshot(snap));
+                    let _ = tx.send(match snap {
+                        Some(snap) => Msg::Listed(incoming.arrived(snap)),
+                        None => Msg::Unlisted,
+                    });
                 })
                 .await
         })
@@ -344,7 +332,8 @@ pub async fn run(
     ending::watch()?;
     crash::watch(&paths.logs);
     let handle = tokio::runtime::Handle::current();
-    let res = tokio::task::spawn_blocking(move || ui_loop(app, client, handle, tx, rx)).await;
+    let res =
+        tokio::task::spawn_blocking(move || ui_loop(app, client, handle, tx, (rx, newest))).await;
     relay::drop_spares();
     let (end, res) = crash::explain(&paths.logs, res)?;
     // The screen is as it was before the view: what the server did not confirm is said here.
@@ -481,7 +470,7 @@ fn ui_loop(
     client: Client,
     rt: tokio::runtime::Handle,
     tx: Sender<Msg>,
-    rx: Receiver<Msg>,
+    rx: Inbox,
 ) -> (End, anyhow::Result<()>) {
     let mut places = coalesce::Coalescer::default();
     // The owner's answers and dismissed flags on their way: the end waits for them.
@@ -524,7 +513,7 @@ fn ui_turns(
     client: &Client,
     rt: &tokio::runtime::Handle,
     tx: &Sender<Msg>,
-    rx: &Receiver<Msg>,
+    rx: &Inbox,
     places: &mut coalesce::Coalescer,
     answers: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> anyhow::Result<()> {
@@ -1530,15 +1519,22 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
     out.flush()
 }
 
-fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, now: Instant) {
+/// What waits for the view's loop, and the list that [`Msg::Listed`] announces.
+type Inbox = (Receiver<Msg>, newest::Newest);
+
+fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Instant) {
+    let (rx, newest) = rx;
     while let Ok(m) = rx.try_recv() {
         match m {
-            Msg::Snapshot(Some(s)) => {
+            Msg::Listed(mut arrived) => {
                 app.connected = true;
-                app.set_snapshot(s);
-                warm_machines(app);
+                app.sessions_passed(std::mem::take(&mut arrived.passed), now);
+                if let Some(s) = newest.take(&arrived) {
+                    app.set_snapshot(s);
+                    warm_machines(app);
+                }
             }
-            Msg::Snapshot(None) => app.connected = false,
+            Msg::Unlisted => app.connected = false,
             Msg::CcVersion(v) => app.local_cc = Some(v),
             Msg::Pool(p) => app.pool = Some(p),
             Msg::Release(v) => app.set_status(
