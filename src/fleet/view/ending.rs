@@ -9,8 +9,8 @@ use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
 
 static ENDING: AtomicBool = AtomicBool::new(false);
-/// Whether keys come from standard input: a terminal when the view started. (Else crossterm
-/// reads `/dev/tty`, which can't be polled everywhere.)
+/// Whether keys come from standard input: a terminal when the view started, that can be polled.
+/// (Else crossterm reads `/dev/tty`, which can't be everywhere.)
 static ON_STDIN: AtomicBool = AtomicBool::new(false);
 
 /// How long the view has to end by itself after a signal: longer than it waits for the server.
@@ -25,7 +25,8 @@ pub(super) fn flag() -> &'static AtomicBool {
 /// second one, or a view that hasn't ended in time, still does.
 pub(super) fn watch() -> io::Result<()> {
     // SAFETY: isatty has no preconditions.
-    ON_STDIN.store(unsafe { libc::isatty(0) } == 1, Ordering::Relaxed);
+    let tty = unsafe { libc::isatty(0) } == 1;
+    ON_STDIN.store(tty && !hung(Duration::ZERO), Ordering::Relaxed);
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
     tokio::spawn(async move {
@@ -117,7 +118,8 @@ fn gone(wait: Duration) -> bool {
 }
 
 /// Whether the terminal on standard input is gone, waiting up to `wait` for that or for something
-/// typed.
+/// typed. macOS takes it from the view once the shell it runs in has ended, and then says the
+/// descriptor is no good rather than hung up.
 fn hung(wait: Duration) -> bool {
     let mut fd = libc::pollfd {
         fd: 0,
@@ -126,5 +128,5 @@ fn hung(wait: Duration) -> bool {
     };
     // SAFETY: one pollfd, and its count.
     let n = unsafe { libc::poll(&mut fd, 1, wait.as_millis() as libc::c_int) };
-    n > 0 && fd.revents & libc::POLLHUP != 0
+    n > 0 && fd.revents & (libc::POLLHUP | libc::POLLNVAL | libc::POLLERR) != 0
 }
