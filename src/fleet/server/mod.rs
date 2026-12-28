@@ -606,7 +606,7 @@ impl FleetState {
             auth,
             pool,
             uploads,
-            push: push::Push::from_cfg(&settings.push),
+            push: push::Push::from_cfg(&settings.push).keep_news_in(settings.fleet_db.as_deref()),
             presence: Default::default(),
             registry: Mutex::new(registry),
             assistant: Assistant::from_settings(&settings).map(Arc::new),

@@ -7130,7 +7130,8 @@ An agent sends the server, and the server passes to every view:
 - for each session: name, folder, project, state, the row summary and the question it asks, what it
   [needs you for](#sessions-that-need-you-while-they-work), the title and number of open questions of
   its [board](#a-sessions-board) and that file's path, PR numbers, links and check status, colour, branch and times;
-- the message of a session's `PushNotification` call, for your phone.
+- the message of a session's `PushNotification` call, for your phone; the server keeps it in `fleet.db` until
+  it has gone there.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names
   of the files left out of the pack (never their contents).
 
