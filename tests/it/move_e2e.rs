@@ -7,7 +7,9 @@
 //! Runs only with `POOLTIME_MOVE_E2E=1` (the Claude Code compat CI job, and before a release):
 //! it needs `claude` on `PATH` and starts Claude Code's background service for each temporary
 //! profile (stopped at the end). The files go as a pack through the server: rsync over fleet
-//! SSH needs a real sshd, so the agents run without `[shell]`. The tests run one at a time.
+//! SSH needs a real sshd, so the agents run without `[shell]`. At most [`AT_A_TIME`] tests run at
+//! once: each has a folder, server, agents, model and Claude Code services of its own, and is
+//! mostly waiting.
 //!
 //! The matrix (the session-move v2 spec, PR 2), one test each: a linked worktree, the main
 //! checkout, a detached HEAD, a branch with no upstream, a dirty main checkout on the target, a
@@ -26,12 +28,14 @@ use std::path::{Path, PathBuf};
 
 use rig::{git, read, write, Rig, Session, Setup};
 
-/// Whether these tests run (`POOLTIME_MOVE_E2E` set), and the lock that makes them run one at
-/// a time.
-async fn gate() -> Option<tokio::sync::MutexGuard<'static, ()>> {
-    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// How many of these tests run at once, on any machine (each runs two Claude Code services).
+const AT_A_TIME: usize = 4;
+
+/// Whether these tests run (`POOLTIME_MOVE_E2E` set), and this one's turn among them.
+async fn gate() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(AT_A_TIME);
     std::env::var_os("POOLTIME_MOVE_E2E")?;
-    Some(ONE_AT_A_TIME.lock().await)
+    Some(TURNS.acquire().await.unwrap())
 }
 
 /// A worktree `.claude/worktrees/<name>` of the laptop's repo on a new branch `name`.
@@ -91,7 +95,7 @@ fn laptop_worktree_gone(rig: &Rig, s: &Session, wt: &Path) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_linked_worktree() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let wt = worktree(&rig, "feat");
     git(&wt, &["push", "-qu", "origin", "feat"]);
@@ -118,7 +122,7 @@ async fn e2e_linked_worktree() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_main_checkout() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let repo = rig.laptop.repo().to_path_buf();
     let s = rig.start_session(&repo).await;
@@ -139,7 +143,7 @@ async fn e2e_main_checkout() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_detached_head() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let wt = worktree(&rig, "feat");
     let head = commit(&wt, "local.txt");
@@ -169,7 +173,7 @@ async fn e2e_detached_head() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_no_upstream() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     // A branch never pushed, with a commit of its own.
     let wt = worktree(&rig, "feat");
@@ -189,7 +193,7 @@ async fn e2e_no_upstream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_commits_through_the_remote() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     // Without `[shell]`, and the pack's bundle can't apply on the mini: the laptop's view of
     // the remote's `main` is stale, at an unpushed commit neither the mini nor the remote has,
@@ -241,7 +245,7 @@ async fn e2e_commits_through_the_remote() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_commits_in_the_pack_when_no_git_way_works() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     // The laptop's remote can't be reached, and no ssh: the check says the commits go in the
     // pack, and the mini takes them from its bundle.
@@ -285,7 +289,7 @@ fn tail_of(log: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_dirty_target_main() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let mini_repo = rig.mini.repo().to_path_buf();
     write(&mini_repo.join("README.md"), "the mini's own edit\n");
@@ -313,7 +317,7 @@ async fn e2e_dirty_target_main() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_target_main_ahead() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let mini_repo = rig.mini.repo().to_path_buf();
     let mini_head = commit(&mini_repo, "mini.txt");
@@ -342,7 +346,7 @@ async fn e2e_target_main_ahead() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_repo_missing_on_the_target() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup {
         mini_has_repo: false,
     })
@@ -354,7 +358,8 @@ async fn e2e_repo_missing_on_the_target() {
         .laptop
         .transcript(&s.sid)
         .expect("the session's transcript");
-    let before = read(&transcript);
+    let before = rig::told(&read(&transcript));
+    assert_eq!(before.len(), 1, "{before:?}");
 
     // Refused before the session is told anything: the origin is no project the mini could
     // clone. The server refuses it from the mini's report (409); were the mini's report behind,
@@ -377,14 +382,18 @@ async fn e2e_repo_missing_on_the_target() {
     let row = row.expect("the session on the laptop");
     assert!(row["pid"].is_number(), "the session was stopped: {row}");
     assert!(rig.mini.row(&s.sid).await.unwrap().is_none());
-    assert_eq!(read(&transcript), before, "the session was told something");
+    assert_eq!(
+        rig::told(&read(&transcript)),
+        before,
+        "the session was told something"
+    );
     rig.has_wip_unmoved(&wt);
     assert!(moved_refs(rig.laptop.repo(), &s.sid).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_round_trip_home() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let wt = worktree(&rig, "feat");
     git(&wt, &["push", "-qu", "origin", "feat"]);
@@ -407,7 +416,7 @@ async fn e2e_round_trip_home() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_handover_waits_for_instructions() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     // A handover that reads as waiting on the user: Claude Code may label the idle session
     // blocked, which must still count as wound down.
@@ -430,7 +439,7 @@ async fn e2e_handover_waits_for_instructions() {
 /// is wound down first, and what it copies into `.scratch/` comes along.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_idle_session_with_job_tmp_files() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let wt = worktree(&rig, "feat");
     git(&wt, &["push", "-qu", "origin", "feat"]);
@@ -469,7 +478,7 @@ async fn e2e_idle_session_with_job_tmp_files() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_whole_tree() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let wt = worktree(&rig, "feat");
     git(&wt, &["push", "-qu", "origin", "feat"]);
@@ -544,7 +553,7 @@ async fn e2e_whole_tree() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_whole_tree_round_trip_keeps_an_untracked_secret_home() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let repo = rig.laptop.repo().to_path_buf();
     let s = rig.start_session(&repo).await;
@@ -608,7 +617,7 @@ async fn clear(rig: &Rig, m: &rig::Machine, s: &Session, prompt: &str) -> String
 /// moves, asked for by the id the session knows itself by; again after another clear, home.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_cleared_session_moves_and_comes_home() {
-    let Some(_one) = gate().await else { return };
+    let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let repo = rig.laptop.repo().to_path_buf();
     let s = rig.start_session(&repo).await;
