@@ -406,6 +406,12 @@ On a wide window the list stands beside the question (or the chat), over the who
 takes the list's place, so the answers stay beside it. While the session has a question or plan of
 its own open, that comes first.
 
+A session with open questions on its board is listed under **Needs input**, once, while someone keeps
+the board. A session whose own question stands on another one's board isn't: it is under Idle, isn't
+counted and gives no alert, and its row says "on shop lead's list" before the question ("shop lead sees
+its question first" while that is on its way there). It can still be answered in its own chat. The
+fleet server decides which those are.
+
 The app fetches the file when the version on the session changes, and never polls. What you typed and
 answered belongs to the session's job, so it stays when the session gets another id.
 

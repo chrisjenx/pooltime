@@ -205,6 +205,15 @@ data class NeedsYou(
     val since: Long = 0,
 )
 
+/** The session whose board has what another one waits for: the server's to say. */
+@Serializable
+data class With(
+    val name: String = "",
+    val session: String = "",
+    /** Not on its board yet: a question that just came up in a session it looks after. */
+    val pending: Boolean = false,
+)
+
 /** A session as the server lists it: the machine holding it plus `SessionInfo` (flattened). */
 @Serializable
 data class FleetSession(
@@ -221,6 +230,8 @@ data class FleetSession(
     @SerialName("waiting_for") val waitingFor: String? = null,
     /** The question dialog open in it that takes an answer from here (its call's id); null from older agents. */
     @SerialName("dialog_hook") val dialogHook: String? = null,
+    /** Another session has what this one waits for on its board; null from older servers. */
+    val with: With? = null,
     @SerialName("started_at") val startedAt: Long? = null,
     val detail: String? = null,
     val needs: String? = null,

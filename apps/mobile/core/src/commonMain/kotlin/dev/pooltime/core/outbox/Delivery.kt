@@ -5,7 +5,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.sessions.OfflineMark
-import dev.pooltime.core.sessions.needsInput
+import dev.pooltime.core.sessions.asks
 import dev.pooltime.core.sessions.runningTurn
 
 /** Where a message the conversation doesn't show yet is, as its bubble says it. */
@@ -137,10 +137,10 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
             at.gone -> Delivery.Ended
             s == null || at.offline != null -> Delivery.Held(HeldBy.Start)
             // An approval is in front of everything, a question too.
-            needsInput(s) && approval(s) -> Delivery.Held(HeldBy.Approval(s.needs))
+            asks(s) && approval(s) -> Delivery.Held(HeldBy.Approval(s.needs))
             // The answer to the very question that is open can't wait for that question.
-            m.card != null && (m.card == at.open || needsInput(s)) -> if (late) Delivery.NotSeen else Delivery.Held(HeldBy.Start)
-            at.question || needsInput(s) -> Delivery.Held(HeldBy.Question)
+            m.card != null && (m.card == at.open || asks(s)) -> if (late) Delivery.NotSeen else Delivery.Held(HeldBy.Start)
+            at.question || asks(s) -> Delivery.Held(HeldBy.Question)
             runningTurn(s) -> Delivery.Held(HeldBy.Work)
             m.note != null -> Delivery.Held(HeldBy.Machine(m.note))
             late -> Delivery.NotSeen
@@ -162,7 +162,7 @@ private const val JUST_MS = 10_000L
 fun answerTooLate(m: OutMessage, session: FleetSession): Boolean {
     if (m.card == null) return false
     session.dialogHook?.let { return it != m.card }
-    return !needsInput(session) && session.state != SessionState.Working && session.state != SessionState.Unknown
+    return !asks(session) && session.state != SessionState.Working && session.state != SessionState.Unknown
 }
 
 /**
@@ -170,7 +170,7 @@ fun answerTooLate(m: OutMessage, session: FleetSession): Boolean {
  * Code keeps the message for later then.
  */
 fun asksOwner(s: FleetSession): Boolean =
-    s.dialogHook != null || (needsInput(s) && s.status == SessionStatus.Waiting && !approval(s))
+    s.dialogHook != null || (asks(s) && s.status == SessionStatus.Waiting && !approval(s))
 
 private fun approval(s: FleetSession): Boolean {
     val what = listOfNotNull(s.waitingFor, s.needs).joinToString(" ").lowercase()

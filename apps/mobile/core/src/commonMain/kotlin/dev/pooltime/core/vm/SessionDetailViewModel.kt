@@ -61,7 +61,7 @@ import dev.pooltime.core.transcript.openPlan
 import dev.pooltime.core.transcript.Picks
 import dev.pooltime.core.transcript.openQuestion
 import dev.pooltime.core.transcript.closingChoices
-import dev.pooltime.core.sessions.needsInput
+import dev.pooltime.core.sessions.asks
 import dev.pooltime.core.sessions.OfflineMark
 import dev.pooltime.core.sessions.offlineMark
 import dev.pooltime.core.sessions.offlineMessage
@@ -325,7 +325,7 @@ class SessionDetailViewModel(
         val done = kept.filter { it.state != OutState.Refused }.mapNotNullTo(HashSet()) { it.card }
         // A pending question holds Claude Code's turn, but its job file often still says
         // "working" (not "blocked"), so a running session counts too; a finished one does not.
-        val live = session?.let { needsInput(it) || it.state == SessionState.Working || it.state == SessionState.Unknown } ?: !offline
+        val live = session?.let { asks(it) || it.state == SessionState.Working || it.state == SessionState.Unknown } ?: !offline
         // Choices in plain text: only once the turn ended (the session waits, idles or is done). A
         // flag says nothing of the turn.
         val idle = session?.let { workGroup(it) != Group.Working } ?: false

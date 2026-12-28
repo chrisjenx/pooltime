@@ -32,6 +32,26 @@ class WaitingTest {
         w.reset()
         assertEquals(0, w.next(Snapshot(sessions = listOf(s("b", SessionState.Blocked), s("c", SessionState.Blocked)))).first.size)
     }
+
+    @Test
+    fun a_question_on_another_sessions_board_alerts_only_once_that_lets_go_of_it() {
+        val lead = dev.pooltime.core.proto.With("shop lead", "lead")
+        val w = WaitingWatcher()
+        fun next(s: FleetSession) = w.next(Snapshot(sessions = listOf(s))).let { (a, ended) -> a.size to ended }
+        val asks = s("a", SessionState.Blocked, "Which database?")
+        next(s("a", SessionState.Working))
+        assertEquals(0 to emptyList(), next(asks.copy(with = lead.copy(pending = true))))
+        assertEquals(0 to emptyList(), next(asks.copy(with = lead)))
+        assertEquals(emptySet(), w.waiting)
+        assertEquals(1 to emptyList(), next(asks))
+        // Covered after its owner was told: the notification goes, and the same question is no news.
+        assertEquals(0 to listOf("a"), next(asks.copy(with = lead)))
+        assertEquals(0 to emptyList(), next(asks))
+        assertEquals(setOf("a"), w.waiting)
+        // Its next one is.
+        next(asks.copy(with = lead))
+        assertEquals(1 to emptyList(), next(asks.copy(needs = "Which table?")))
+    }
 }
 
 class WaitingAutomatedTest {

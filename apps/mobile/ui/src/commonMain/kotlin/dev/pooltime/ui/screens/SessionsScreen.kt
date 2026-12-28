@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.pooltime.core.board.boardAsks
 import dev.pooltime.core.board.boardLine
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.repo.Link
@@ -579,7 +580,7 @@ private fun SessionRow(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val blocked = s.state == dev.pooltime.core.proto.SessionState.Blocked
+                val blocked = s.state == dev.pooltime.core.proto.SessionState.Blocked && s.with == null
                 // Questions on its board, in place of what it is doing.
                 val questions = boardLine(s)
                 val sum = if (questions == null) summary(s) else listOf(questions, if (blocked) summary(s) else "").filter { it.isNotEmpty() }.joinToString(" · ")
@@ -612,7 +613,7 @@ private fun SessionRow(
                     Text(
                         line,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = if (blocked) stateColor(s) else if (questions != null) LocalStatusColors.current.needsInput else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (blocked) stateColor(s) else if (boardAsks(s) > 0) LocalStatusColors.current.needsInput else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = if (blocked) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
                     )

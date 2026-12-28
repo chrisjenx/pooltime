@@ -32,6 +32,8 @@ data class BoardInfo(
     @Serializable(with = VersionText::class) val version: String = "",
     /** The file, on the session's machine. */
     val path: String = "",
+    /** It was written lately: whoever keeps it is still at it. */
+    val live: Boolean = false,
 )
 
 /** A version as text, whether it comes as a number or a string. */
@@ -223,10 +225,11 @@ fun boardLine(s: FleetSession): String? = when (val n = boardOf(s)?.waiting ?: 0
     else -> "$n questions for you"
 }
 
+/** How many questions for its owner stand on the board of [s], while someone keeps that: it needs its owner for them, once. */
+fun boardAsks(s: FleetSession): Int = boardOf(s)?.takeIf { it.live }?.waiting ?: 0
+
 /** How many sessions wait for their owner (the badge): each once, however much it wants. */
-fun waitingSessions(snap: Snapshot): Int = snap.sessions.count { s ->
-    groupOf(s) != Group.Automated && (stateGroup(s) == Group.NeedsInput || boardLine(s) != null)
-}
+fun waitingSessions(snap: Snapshot): Int = snap.sessions.count { groupOf(it) != Group.Automated && stateGroup(it) == Group.NeedsInput }
 
 /**
  * What there is to look at before answering, as a few words on the question's row: its pictures, or

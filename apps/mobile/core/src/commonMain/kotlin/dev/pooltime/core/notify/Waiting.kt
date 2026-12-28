@@ -82,15 +82,18 @@ interface Notifier {
  * once are one alert, the flag's. The first snapshot after a (re)connect only sets the baseline, so
  * reconnecting never re-alerts sessions that were already waiting, and a session that waits for
  * neither any more clears its notification. An automated session never alerts (its answer comes
- * from elsewhere), and untagging one that waits is no news.
+ * from elsewhere), and untagging one that waits is no news. Nor does one whose question another
+ * session has on its board ([FleetSession.with]); when that lets go of it, it alerts, unless its
+ * owner was told of that very question before.
  */
 class WaitingWatcher {
     /**
      * Each session's wait: whether it is blocked, the flag it shows, last, after a shell's that the
      * agent's own covers (that one shows again once the agent's is settled, which is no news), and
-     * whether any of it is the owner's to hear of.
+     * whether any of it is the owner's to hear of; and the question they were told of last, while
+     * the session still asks it.
      */
-    private class Wait(val blocked: Boolean, val flags: List<NeedsYou>, val alerts: Boolean) {
+    private class Wait(val blocked: Boolean, val flags: List<NeedsYou>, val alerts: Boolean, val told: String? = null) {
         val waits get() = alerts && (blocked || flags.isNotEmpty())
     }
 
@@ -103,11 +106,14 @@ class WaitingWatcher {
         val started = mutableListOf<WaitingAlert>()
         for (s in snap.sessions) {
             val was = before?.get(s.sessionId)
-            val w = Wait(s.state == SessionState.Blocked, flagsOf(s, was), s.automated == null)
+            val blocked = s.state == SessionState.Blocked && s.with == null
+            val question = listOf(s.dialogHook, s.needs).joinToString(" ")
+            val told = if (blocked && s.automated == null) question else was?.told?.takeIf { s.state == SessionState.Blocked && it == question }
+            val w = Wait(blocked, flagsOf(s, was), s.automated == null, told)
             now[s.sessionId] = w
             if (before == null || !w.alerts) continue
             val flag = w.flags.lastOrNull()?.takeIf { f -> was?.flags.orEmpty().none { sameAsk(it, f) } }
-            if (flag != null || (w.blocked && was?.blocked != true)) started += alertOf(s, snap, flag)
+            if (flag != null || (w.blocked && was?.blocked != true && was?.told != question)) started += alertOf(s, snap, flag)
         }
         // A flag stands while its session's machine is away; what it asked is not known then.
         for (s in snap.offlineSessions) {

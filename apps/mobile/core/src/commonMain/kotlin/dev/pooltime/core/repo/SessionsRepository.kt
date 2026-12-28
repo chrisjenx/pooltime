@@ -247,7 +247,7 @@ class SessionsRepository(
         dialog: String? = null,
         answers: List<DialogAnswer>? = null,
     ): CommandOutcome =
-        optimistic(id, { it.copy(state = SessionState.Working, status = SessionStatus.Busy, needs = null, waitingFor = null, activity = Activity(ActivityKind.Active)) }) {
+        optimistic(id, { it.copy(state = SessionState.Working, status = SessionStatus.Busy, needs = null, waitingFor = null, with = null, activity = Activity(ActivityKind.Active)) }) {
             it.reply(id, text, images, sendId, triedMsAgo, dialog, answers)
         }
 

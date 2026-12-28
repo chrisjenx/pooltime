@@ -1,5 +1,6 @@
 package dev.pooltime.core.sessions
 
+import dev.pooltime.core.board.boardAsks
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
@@ -39,9 +40,21 @@ enum class ViewMode { State, Folder }
  */
 fun activityOf(s: FleetSession): ActivityKind? = s.activity?.kind?.takeIf { it != ActivityKind.Unknown }
 
-/** Waiting for an answer: blocked, or working with status `waiting` (as the server's "needs input" push). */
-fun needsInput(s: FleetSession): Boolean =
+/** Waiting for an answer, whoever is to give it: blocked, or working with status `waiting`. */
+fun asks(s: FleetSession): Boolean =
     s.state == SessionState.Blocked || (s.state == SessionState.Working && s.status == SessionStatus.Waiting)
+
+/**
+ * Waiting for an answer from its owner (as the server's "needs input" push). One whose question
+ * another session has on its board isn't ([FleetSession.with]): it is asked there.
+ */
+fun needsInput(s: FleetSession): Boolean = asks(s) && s.with == null
+
+/** What a row says of a session whose wait another one has; null without one. */
+fun withLine(s: FleetSession): String? = s.with?.let {
+    val name = oneLine(it.name).ifEmpty { "another session" }
+    if (it.pending) "$name sees its question first" else "on $name's list"
+}
 
 /** Waiting for its owner: for an answer, or with a flag up ([FleetSession.needsYou]), which it may have while it works. */
 fun needsOwner(s: FleetSession): Boolean = needsInput(s) || s.needsYou != null
@@ -62,7 +75,7 @@ fun flagBlocks(s: FleetSession): Boolean {
 }
 
 /** It has a flag up and goes on with other work meanwhile. One at a question doesn't. */
-fun stillWorking(s: FleetSession): Boolean = s.needsYou != null && !needsInput(s) && !flagBlocks(s)
+fun stillWorking(s: FleetSession): Boolean = s.needsYou != null && !asks(s) && !flagBlocks(s)
 
 /** Whether [a] and [b] are one flag, which may have come to block its session meanwhile. */
 fun sameFlag(a: NeedsYou, b: NeedsYou): Boolean = a.copy(blocked = false) == b.copy(blocked = false)
@@ -74,12 +87,14 @@ fun sameFlag(a: NeedsYou, b: NeedsYou): Boolean = a.copy(blocked = false) == b.c
 fun doneButWorking(s: FleetSession): Boolean =
     s.state == SessionState.Done && activityOf(s) == ActivityKind.Background
 
-/** The group a session's flag, state and activity put it in, pins aside. */
-fun stateGroup(s: FleetSession): Group = if (needsOwner(s)) Group.NeedsInput else workGroup(s)
+/** The group a session's flag, the questions on its board, its state and activity put it in, pins aside. */
+fun stateGroup(s: FleetSession): Group = if (needsOwner(s) || boardAsks(s) > 0) Group.NeedsInput else workGroup(s)
 
-/** The same with its flag aside: how its own work stands. */
+/** The same with its flag and board aside: how its own work stands. */
 fun workGroup(s: FleetSession): Group {
     if (needsInput(s)) return Group.NeedsInput
+    // Another session has its question: nothing runs until that is answered.
+    if (asks(s)) return Group.Idle
     val activity = activityOf(s)
     return when (s.state) {
         SessionState.Blocked -> Group.NeedsInput
@@ -211,10 +226,10 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
  * not simply working when it is not (`waiting on 2 subagents · Running the tests`).
  */
 fun summary(s: FleetSession): String {
-    val raw = if (needsInput(s)) s.needs ?: s.detail else s.detail
+    val raw = if (asks(s)) s.needs ?: s.detail else s.detail
     val text = oneLine(raw ?: "")
     val held = s.automated?.let { t -> t.waitingOn?.let { "waiting on $it" } ?: t.kept?.let { "not removed: $it" } }
-    return listOfNotNull(held, activityLabel(s), text).filter { it.isNotEmpty() }.joinToString(" · ")
+    return listOfNotNull(held, withLine(s), activityLabel(s), text).filter { it.isNotEmpty() }.joinToString(" · ")
 }
 
 private fun oneLine(text: String): String = text.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
@@ -243,7 +258,7 @@ data class FlagLine(
 fun flagLine(s: FleetSession, underNeedsInput: Boolean): FlagLine? {
     val flag = s.needsYou ?: return null
     val lead = if (underNeedsInput) "" else NEEDS_YOU
-    val asks = if (needsInput(s)) summary(s) else ""
+    val asks = if (asks(s)) summary(s) else ""
     val what = listOf(oneLine(flag.what), asks).filter { it.isNotEmpty() }.joinToString(" · ")
     return FlagLine(lead + what, if (stillWorking(s)) STILL_WORKING else "", lead.length + WHAT_LEAST)
 }
@@ -419,9 +434,10 @@ fun offlineMessage(m: OfflineMark, nowMs: Long, offset: (Long) -> Long = ::local
 /** The state word shown before a summary, and on the session's own screen, where a flag has its bar. */
 fun stateLabel(s: FleetSession): String = when {
     stillWorking(s) -> "Working"
-    stateGroup(s) == Group.NeedsInput -> "Needs input"
-    stateGroup(s) == Group.Idle -> "Idle"
-    stateGroup(s) == Group.Scheduled -> "Scheduled"
+    needsOwner(s) -> "Needs input"
+    // One with questions on its board goes on meanwhile.
+    workGroup(s) == Group.Idle -> "Idle"
+    workGroup(s) == Group.Scheduled -> "Scheduled"
     doneButWorking(s) -> "Working"
     else -> stateWord(s.state)
 }
@@ -499,7 +515,7 @@ fun pulses(s: FleetSession): Boolean = if (s.needsYou != null) stillWorking(s) e
  * Older agents report no activity: then a busy status (or a working state with a live process) counts.
  */
 fun atWork(s: FleetSession): Boolean {
-    if (needsInput(s)) return false
+    if (asks(s)) return false
     if (doneButWorking(s)) return true
     if (s.state != SessionState.Working && s.state != SessionState.Unknown) return false
     return when (activityOf(s)) {
@@ -511,7 +527,7 @@ fun atWork(s: FleetSession): Boolean {
 
 /** Whether [s] is running a turn right now (the transcript shows "working…" at its end). */
 fun runningTurn(s: FleetSession): Boolean {
-    if (needsInput(s)) return false
+    if (asks(s)) return false
     if (s.state != SessionState.Working && s.state != SessionState.Unknown) return false
     return when (activityOf(s)) {
         // Stalled: the turn runs, retrying the model API.

@@ -21,6 +21,7 @@ import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.With
 import dev.pooltime.core.vm.BoardItem
 import dev.pooltime.core.vm.Stand
 import kotlin.test.Test
@@ -143,7 +144,7 @@ class BoardTest {
 
     @Test
     fun theBadgeCountsASessionOnce() {
-        val board = BoardInfo("shop", 7, "1", "/b")
+        val board = BoardInfo("shop", 7, "1", "/b", live = true)
         val working = FleetSession(sessionId = "a", state = SessionState.Working)
         val blocked = FleetSession(sessionId = "b", state = SessionState.Blocked)
         fun n(vararg s: FleetSession) = waitingSessions(Snapshot(sessions = s.toList()))
@@ -152,6 +153,7 @@ class BoardTest {
         assertEquals(1, n(blocked.copy(board = board)))
         assertEquals(2, n(blocked, working.copy(board = board)))
         assertEquals(0, n(working.copy(board = board.copy(waiting = 0))))
+        assertEquals(1, n(blocked.copy(with = With("shop", "a")), working.copy(board = board)), "asked there, not twice")
         assertEquals(0, n(working.copy(board = board, automated = Automated())))
     }
 

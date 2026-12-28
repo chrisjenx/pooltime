@@ -416,7 +416,9 @@ class OutboxTest {
         advanceTimeBy(60_000)
         assertEquals(1, sent.size)
         // A question opened meanwhile, on a machine with a hook or without one.
-        for (asks in listOf(s1.copy(state = SessionState.Blocked, dialogHook = "t9"), s1.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, needs = "Which color?"))) {
+        for (asks in listOf(s1.copy(state = SessionState.Blocked, dialogHook = "t9"), s1.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, needs = "Which color?"),
+            // Asked on another session's board: it would take the message as the answer all the same.
+            s1.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, needs = "Which color?", with = dev.pooltime.core.proto.With("shop lead", "lead")))) {
             state.value = fleet(sessions = listOf(asks))
             advanceTimeBy(60_000)
             assertEquals(1, sent.size)

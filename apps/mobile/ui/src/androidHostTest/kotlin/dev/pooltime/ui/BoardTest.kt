@@ -13,6 +13,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
@@ -32,6 +33,7 @@ import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.With
 import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.ui.components.COMPOSER_ACTIONS
@@ -102,7 +104,7 @@ class BoardTest {
         val shop = FleetSession(
             machine = "mini-1", sessionId = "shop", jobId = "shop", name = "shop assistant", cwd = folder, projectDir = folder,
             state = SessionState.Working, detail = "Reading the cart code", createdAt = now - 3_600_000, order = 9,
-            board = if (board) BoardInfo("shop", waiting, "$version", "$folder/board.json") else null,
+            board = if (board) BoardInfo("shop", waiting, "$version", "$folder/board.json", live = true) else null,
         )
         val other = shop.copy(sessionId = "cards", jobId = "cards", name = "Shop: cards", detail = "Drawing the cart", board = null, order = 5)
         return Snapshot(
@@ -182,6 +184,25 @@ class BoardTest {
         // Once in the badge, however many questions there are.
         rule.onNodeWithContentDescription("1 need", substring = true, useUnmergedTree = true).assertExists()
         shot("row")
+    }
+
+    @Test
+    fun whatAnotherSessionHasOnItsListSaysSo() {
+        val all = snapshot()
+        val (shop, asker) = all.sessions
+        server.snapshot = all.copy(sessions = listOf(shop, asker.copy(state = SessionState.Blocked, needs = "Which bundle id?", with = With("shop assistant", "shop"))))
+        show(open = false)
+        rule.onNodeWithText("on shop assistant's list · Which bundle id?").assertIsDisplayed()
+        rule.onNodeWithText("3 questions for you").assertIsDisplayed()
+        // The question counts where it is asked, and only there.
+        rule.onNodeWithContentDescription("1 need", substring = true, useUnmergedTree = true).assertExists()
+        shot("covered-row")
+        DeepLinks.handle("pooltime://session/cards")
+        until("its details") { rule.onAllNodesWithContentDescription("Details").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithContentDescription("Details").performClick()
+        shown("On shop assistant's list")
+        rule.onNodeWithText("Waiting for you").assertDoesNotExist()
+        shot("covered-details")
     }
 
     @Test
