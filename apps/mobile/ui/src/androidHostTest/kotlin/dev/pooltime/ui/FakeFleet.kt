@@ -29,7 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import org.koin.core.module.Module
-import org.koin.core.module.dsl.viewModelOf
+import org.koin.core.module.dsl.viewModel
 import org.koin.dsl.module
 
 /**
@@ -143,6 +143,6 @@ object FakeFleet {
             val connection = ConnectionRepository(CredentialStore(store), FleetApiFactory { _, _, _ -> error("no network in tests") })
             SessionsRepository(connection, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined), cache = cache)
         }
-        viewModelOf(::SessionsViewModel)
+        viewModel { SessionsViewModel(get(), get(), get()) }
     }
 }

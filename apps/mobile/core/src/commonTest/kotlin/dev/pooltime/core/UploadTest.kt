@@ -289,9 +289,10 @@ class UploadTest {
             val conn = dev.pooltime.core.repo.ConnectionRepository(store) { srv, _, t -> FleetApi(testEngine(testScheduler, server.handler), srv, t) }
             val d = StandardTestDispatcher(testScheduler)
             val uploads = dev.pooltime.core.upload.Uploads(backgroundScope, { conn.api() }, null, d, d, sleep = { kotlinx.coroutines.delay(it) }, liveProgress = false)
+            val repo = dev.pooltime.core.repo.SessionsRepository(conn, backgroundScope)
             val vm = dev.pooltime.core.vm.SessionDetailViewModel(
-                "s1", dev.pooltime.core.repo.SessionsRepository(conn, backgroundScope), conn, DraftStore(testDriver(), backgroundScope),
-                compute = d, uploads = uploads,
+                "s1", repo, conn, DraftStore(testDriver(), backgroundScope),
+                compute = d, outbox = liveOutbox(repo, backgroundScope), uploads = uploads,
             )
             vm.onComposer("see this\nthanks", 8)
             vm.uploadFile(Mem(data))
@@ -326,9 +327,10 @@ class UploadTest {
             val d = StandardTestDispatcher(testScheduler)
             // Never comes back from the network, so it is still going when the grace ends.
             val uploads = dev.pooltime.core.upload.Uploads(backgroundScope, { conn.api() }, null, d, d, sleep = { kotlinx.coroutines.delay(10 * 60_000L) }, liveProgress = false)
+            val repo = dev.pooltime.core.repo.SessionsRepository(conn, backgroundScope)
             val vm = dev.pooltime.core.vm.SessionDetailViewModel(
-                "s1", dev.pooltime.core.repo.SessionsRepository(conn, backgroundScope), conn, DraftStore(testDriver(), backgroundScope),
-                compute = d, uploads = uploads,
+                "s1", repo, conn, DraftStore(testDriver(), backgroundScope),
+                compute = d, outbox = liveOutbox(repo, backgroundScope), uploads = uploads,
             )
             vm.onComposer("see ", 4)
             vm.uploadFile(Mem(data))

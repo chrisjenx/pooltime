@@ -3,6 +3,7 @@ package dev.pooltime.core.repo
 import dev.pooltime.core.model.withModelChange
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.Automated
@@ -16,6 +17,7 @@ import dev.pooltime.core.proto.Moving
 import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.sessions.MovePhase
 import dev.pooltime.core.sessions.movePhase
@@ -236,8 +238,18 @@ class SessionsRepository(
     }
 
     /** A reply moves a waiting session back to work at once (what Claude Code does with it). */
-    suspend fun reply(id: String, text: String, images: List<PastedImage> = emptyList()) =
-        optimistic(id, { it.copy(state = SessionState.Working, needs = null, waitingFor = null, activity = Activity(ActivityKind.Active)) }) { it.reply(id, text, images) }
+    suspend fun reply(
+        id: String,
+        text: String,
+        images: List<PastedImage> = emptyList(),
+        sendId: String? = null,
+        triedMsAgo: Long? = null,
+        dialog: String? = null,
+        answers: List<DialogAnswer>? = null,
+    ): CommandOutcome =
+        optimistic(id, { it.copy(state = SessionState.Working, status = SessionStatus.Busy, needs = null, waitingFor = null, activity = Activity(ActivityKind.Active)) }) {
+            it.reply(id, text, images, sendId, triedMsAgo, dialog, answers)
+        }
 
     /**
      * Move the session to [to] (a machine, `@remote` or `@local`): shown as requested at once, until

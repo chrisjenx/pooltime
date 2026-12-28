@@ -287,15 +287,18 @@ const val UPDATE_BAR = "update-bar"
  */
 @Composable
 fun UpdateBar(p: UpdateProblem, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
-    val color = LocalStatusColors.current.needsInput
-    val said = @Composable { m: Modifier ->
-        Column(m) {
-            Text(p.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-            Text(p.body, style = MaterialTheme.typography.bodySmall)
-        }
+    ActionBar(LocalStatusColors.current.needsInput, modifier.testTag(UPDATE_BAR), action = "Dismiss", onAction = onDismiss) {
+        Text(p.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        Text(p.body, style = MaterialTheme.typography.bodySmall)
     }
-    val dismiss = @Composable { m: Modifier -> TextButton(onClick = onDismiss, m) { Text("Dismiss", maxLines = 1) } }
-    Surface(color = color.copy(alpha = 0.12f), contentColor = color, modifier = modifier.fillMaxWidth().testTag(UPDATE_BAR)) {
+}
+
+/** A bar over a list, in [color], with one button: beside the text, or under it where a large font leaves few words to a line. */
+@Composable
+fun ActionBar(color: Color, modifier: Modifier = Modifier, action: String, onAction: () -> Unit, text: @Composable () -> Unit) {
+    val said = @Composable { m: Modifier -> Column(m) { text() } }
+    val dismiss = @Composable { m: Modifier -> TextButton(onClick = onAction, m) { Text(action, maxLines = 1) } }
+    Surface(color = color.copy(alpha = 0.12f), contentColor = color, modifier = modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.padding(start = Spacing.edge, end = Spacing.xs).padding(vertical = Spacing.xs)) {
             if (maxWidth / LocalDensity.current.fontScale < 260.dp) {
                 Column {

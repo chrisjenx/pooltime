@@ -115,7 +115,7 @@ class Subagents(val load: (String) -> Unit) {
 @Composable
 fun ItemRow(item: Item, onLink: LinkHandler, subagents: Subagents, depth: Int = 0) {
     when (item) {
-        is Item.UserText -> UserBubble(item, onLink, mainThread = depth == 0)
+        is Item.UserText -> item.kept?.let { KeptBubble(item, it, onLink) } ?: UserBubble(item, onLink, mainThread = depth == 0)
         is Item.AssistantText -> MarkdownText(item.text, onLink, Modifier.fillMaxWidth().padding(vertical = 4.dp))
         is Item.Thinking -> ThinkingRow(item.text)
         is Item.Tool -> ToolCard(item.call, onLink, subagents, depth)
@@ -167,19 +167,8 @@ fun CompactedRow(item: Item.Compacted, onLink: LinkHandler) {
 /** Whether the session (or work it started) runs now: open calls spin only then. */
 val LocalTranscriptLive = compositionLocalOf { false }
 
-/** Whether the session runs a turn now: a reply sent from here waits in Claude Code's queue. */
-val LocalTranscriptWorking = compositionLocalOf { false }
-
-/**
- * The small note under a prompt that did not start a turn of its own: "queued" for one Claude
- * Code handed over mid-turn; for one sent from here and not in the transcript yet, "queued" while
- * Claude works (it waits for the next step) and "sending…" otherwise.
- */
-fun queuedLabel(item: Item.UserText, working: Boolean): String? = when {
-    item.pending -> if (working) "queued · waiting for Claude" else "sending…"
-    item.queued -> "queued"
-    else -> null
-}
+/** The small note under a prompt that did not start a turn of its own: Claude Code handed it over mid-turn. */
+fun queuedLabel(item: Item.UserText): String? = if (item.queued) "queued" else null
 
 /**
  * What the harness wrote in the user's turn, never as the user's words: a reminder is a dim chip
@@ -307,11 +296,8 @@ private fun UserBubble(item: Item.UserText, onLink: LinkHandler, mainThread: Boo
     Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.CenterEnd) {
         Surface(
             shape = MaterialTheme.shapes.large,
-            // Not in the transcript yet: a lighter bubble with a dashed feel, until Claude takes it.
-            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = if (item.pending) 0.55f else 1f),
+            color = MaterialTheme.colorScheme.primaryContainer,
             modifier = Modifier.widthIn(max = 340.dp).then(
-                if (item.pending) Modifier.border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), MaterialTheme.shapes.large) else Modifier,
-            ).then(
                 if (actions == null) {
                     Modifier
                 } else {
@@ -349,7 +335,7 @@ private fun UserBubble(item: Item.UserText, onLink: LinkHandler, mainThread: Boo
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
                     )
                 }
-                queuedLabel(item, LocalTranscriptWorking.current)?.let { label ->
+                queuedLabel(item)?.let { label ->
                     Text(
                         label,
                         style = MaterialTheme.typography.labelSmall,
