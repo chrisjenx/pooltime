@@ -21,13 +21,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use anyhow::Context;
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat};
 
 use super::live::{self, Snapshot};
 use super::log::{Action, Decision};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use super::open_files;
 use super::open_files::{timed, Id, OpenFiles};
 use super::registry::{Candidate, Cleaner, Outcome, Pass};
@@ -402,10 +402,16 @@ pub fn mounts_seen<'a>(
 /// it also has the mounts of other processes ([`mounts_seen`]): a container's show only to them.
 #[cfg(target_os = "linux")]
 fn mounts(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let own = std::fs::read_to_string("/proc/self/mountinfo")?;
+    mounts_in(Path::new("/proc"), root, open_files::ENDING)
+}
+
+/// [`mounts`] by `proc`, looking again for `limit` at processes that can't be read.
+#[cfg(any(target_os = "linux", test))]
+fn mounts_in(proc: &Path, root: &Path, limit: Duration) -> anyhow::Result<Vec<PathBuf>> {
+    let own = std::fs::read_to_string(proc.join("self/mountinfo"))?;
     // Most processes share one.
     let mut all: HashSet<String> = HashSet::new();
-    open_files::read_all(open_files::process_dirs()?, open_files::ENDING, |dir| {
+    open_files::read_all(open_files::process_dirs(proc)?, limit, |dir| {
         all.extend(mountinfo(dir).with_context(|| format!("{}/mountinfo", dir.display()))?);
         Ok(())
     })?;

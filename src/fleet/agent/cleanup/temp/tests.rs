@@ -739,7 +739,7 @@ fn a_pass_reports_by_default_and_deletes_only_when_told_to() {
     assert!(text.contains("raw1") && text.contains("raw2"), "{text}");
     assert_eq!(f.names().len(), 3);
     let r = pass(CleanupMode::On, false);
-    assert_eq!(f.names(), [".hidden"]);
+    assert_eq!(f.names(), [".hidden"], "{:?}", describe(&r, true));
     assert_eq!(r.removed.len(), 1, "one line for all of them");
     assert!(r.removed[0].bytes >= 8192);
     assert!(describe(&r, false).join("\n").contains("removed 2"));
@@ -1060,6 +1060,18 @@ fn a_mount_only_a_sandbox_sees_counts() {
     let seen = mounts_seen(own, [&sandbox.to_owned()], Path::new("/tmp")).unwrap();
     assert!(in_mounts(&seen, Path::new("/tmp"), OsStr::new("foo")));
     assert!(!in_mounts(&seen, Path::new("/tmp"), OsStr::new("bar")));
+}
+
+/// It has no mounts to read any more, and doesn't say yet that it ended (#487).
+#[test]
+fn a_process_that_is_just_ending_does_not_make_the_mounts_unknown() {
+    let proc = open_files::tests::proc_with_one_ending(1);
+    let seen = mounts_in(proc.path(), Path::new("/tmp"), open_files::ENDING).unwrap();
+    assert_eq!(seen, [Path::new("/")]);
+    // One that still runs when the time is up may have any.
+    let proc = open_files::tests::proc_with_one_ending(1);
+    let e = mounts_in(proc.path(), Path::new("/tmp"), Duration::ZERO).unwrap_err();
+    assert!(format!("{e:#}").contains("12/mountinfo"), "{e:#}");
 }
 
 #[test]
