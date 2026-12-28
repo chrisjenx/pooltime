@@ -67,3 +67,6 @@ actual fun platformNetworkError(e: Throwable): ApiError? {
     if (chain.any { it is SSLException }) return ApiError.Unreachable(e)
     return null
 }
+
+actual fun platformNeverConnected(e: Throwable): Boolean =
+    e.causes().any { it is ConnectException || it is UnknownHostException || it is NoRouteToHostException }

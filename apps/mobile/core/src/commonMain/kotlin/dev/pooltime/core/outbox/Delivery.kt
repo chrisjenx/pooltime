@@ -1,0 +1,106 @@
+package dev.pooltime.core.outbox
+
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.repo.Link
+import dev.pooltime.core.sessions.OfflineMark
+import dev.pooltime.core.sessions.needsInput
+import dev.pooltime.core.sessions.runningTurn
+
+/** Where a message the conversation doesn't show yet is, as its bubble says it. */
+sealed interface Delivery {
+    data object Sending : Delivery
+
+    /** Not sent yet; it goes by itself. */
+    data class Waiting(val on: WaitsOn) : Delivery
+
+    /** The session has it and reads it once it gets to it. */
+    data class Held(val by: HeldBy) : Delivery
+
+    /** Not delivered: it needs the owner. */
+    data class Refused(val why: Why) : Delivery
+
+    /** Nothing can say whether it arrived. */
+    data object Unsure : Delivery
+
+    /** The session took it, and its conversation doesn't show it. */
+    data object NotSeen : Delivery
+}
+
+/** Whether the owner has to do something about it. */
+val Delivery.stuck: Boolean get() = this is Delivery.Refused || this == Delivery.Unsure || this == Delivery.NotSeen
+
+sealed interface WaitsOn {
+    data object Connection : WaitsOn
+    data class Machine(val name: String) : WaitsOn
+
+    /** The last try failed; [why] in the server's words. */
+    data class Another(val why: String?) : WaitsOn
+}
+
+sealed interface HeldBy {
+    /** It works, and reads it at its next step. */
+    data object Work : HeldBy
+
+    /** Its open question comes first. */
+    data object Question : HeldBy
+
+    /** An approval comes first, which only a terminal gives; [needs] in the session's words (`approve Bash`). */
+    data class Approval(val needs: String?) : HeldBy
+
+    /** It was just handed over. */
+    data object Start : HeldBy
+}
+
+sealed interface Why {
+    data object Gone : Why
+    data object QuestionOver : Why
+    data class Said(val text: String) : Why
+}
+
+/** What the screen knows of the session when it says where a message is. */
+class Surroundings(
+    val session: FleetSession?,
+    val offline: OfflineMark?,
+    val link: Link,
+    /** A question card is open. */
+    val question: Boolean,
+    /** The conversation is the server's and reaches back to when the message was sent. */
+    val reaches: Boolean,
+    val now: Long,
+)
+
+/** How long a session may take to show a message it took while it did nothing else. */
+const val SHOWS_WITHIN_MS = 30_000L
+
+fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
+    OutState.Sending -> Delivery.Sending
+    OutState.Unsure -> Delivery.Unsure
+    OutState.Refused -> Delivery.Refused(
+        when (m.why) {
+            Outbox.GONE -> Why.Gone
+            Outbox.OVER -> Why.QuestionOver
+            else -> Why.Said(m.why ?: "the server refused it")
+        },
+    )
+    OutState.Waiting -> when {
+        at.offline != null -> Delivery.Waiting(WaitsOn.Machine(at.offline.machine))
+        m.tries == 0 -> Delivery.Sending
+        at.link != Link.Live -> Delivery.Waiting(WaitsOn.Connection)
+        else -> Delivery.Waiting(WaitsOn.Another(m.why))
+    }
+    OutState.Taken -> {
+        val s = at.session
+        when {
+            s == null || at.offline != null -> Delivery.Held(HeldBy.Start)
+            // An approval is in front of everything, a question too.
+            needsInput(s) && approval(s) -> Delivery.Held(HeldBy.Approval(s.needs))
+            at.question || needsInput(s) -> Delivery.Held(HeldBy.Question)
+            runningTurn(s) -> Delivery.Held(HeldBy.Work)
+            at.reaches && at.now - (m.takenAt ?: m.createdAt) >= SHOWS_WITHIN_MS -> Delivery.NotSeen
+            else -> Delivery.Held(HeldBy.Start)
+        }
+    }
+}
+
+private fun approval(s: FleetSession): Boolean =
+    s.waitingFor?.contains("permission", ignoreCase = true) == true || s.needs?.trim()?.startsWith("approve", ignoreCase = true) == true

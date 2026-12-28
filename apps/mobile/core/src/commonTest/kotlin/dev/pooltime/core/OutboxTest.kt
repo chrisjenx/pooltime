@@ -1,0 +1,265 @@
+package dev.pooltime.core
+
+import app.cash.sqldelight.db.SqlDriver
+import dev.pooltime.core.net.ApiError
+import dev.pooltime.core.outbox.OutMessage
+import dev.pooltime.core.outbox.OutState
+import dev.pooltime.core.outbox.Outbox
+import dev.pooltime.core.proto.CommandOutcome
+import dev.pooltime.core.proto.CommandResult
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.repo.Link
+import dev.pooltime.core.repo.SessionsState
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** A message stays on the device until its session has it, goes again by itself, and never twice. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class OutboxTest {
+    private data class Sent(val id: String, val session: String, val text: String, val images: Int, val ago: Long?)
+
+    private val s1 = FleetSession(sessionId = "s1", jobId = "j1", machine = "mini-1")
+
+    private fun fleet(once: Boolean = true, sessions: List<FleetSession> = listOf(s1), offline: List<FleetSession> = emptyList(), link: Link = Link.Live): SessionsState {
+        val caps = if (once) listOf("reply", "reply_once") else listOf("reply")
+        return SessionsState(Snapshot(listOf(MachineInfo("mini-1", online = offline.isEmpty(), capabilities = caps)), sessions, caps, offline), link)
+    }
+
+    private val state = MutableStateFlow(fleet())
+    private val sent = ArrayList<Sent>()
+    private var answer: suspend () -> CommandOutcome = { ok }
+    private val ok = CommandOutcome("mini-1", CommandResult(ok = true))
+    private var ids = 0
+
+    private fun TestScope.outbox(driver: SqlDriver = testDriver(), scope: CoroutineScope = backgroundScope) =
+        Outbox(driver, state, scope, clock = { testScheduler.currentTime }, newId = { "m${++ids}" }) { m, images, ago ->
+            sent += Sent(m.id, m.session, m.text, images.size, ago)
+            answer()
+        }
+
+    private fun Outbox.put(text: String, images: List<PastedImage> = emptyList()) = add(OutMessage(id(), "s1", "j1", text, createdAt = 0), images)
+    private val Outbox.states get() = messages.value.map { it.state }
+
+    private val timeout = ApiError.Server(504, "machine mini-1 did not answer in time")
+    private val offlineError = ApiError.Server(404, "machine mini-1 is offline (or still reconnecting)")
+
+    @Test
+    fun aMessageStaysUntilTheConversationShowsIt() = runTest {
+        val box = outbox()
+        box.put("Hello", listOf(PastedImage(1, "jpg", "AAAA")))
+        // Kept before anything is sent.
+        assertEquals(listOf(OutState.Waiting), box.states)
+        assertEquals(0, sent.size)
+        runCurrent()
+        assertEquals(listOf(Sent("m1", "s1", "Hello", 1, null)), sent)
+        assertEquals(listOf(OutState.Taken), box.states)
+        // However long that takes.
+        advanceTimeBy(24 * 3_600_000)
+        assertEquals(listOf(OutState.Taken), box.states)
+        assertEquals(1, sent.size)
+        box.arrived("s1", mapOf("m1" to "u1"))
+        assertEquals(emptyList(), box.states)
+        assertEquals(emptyList(), box.imagesOf("m1"))
+    }
+
+    @Test
+    fun aFailedOneGoesAgainByItselfUnderTheSameId() = runTest {
+        val box = outbox()
+        answer = { throw timeout }
+        box.put("Hello")
+        runCurrent()
+        assertEquals(OutState.Waiting, box.messages.value.single().state)
+        assertEquals(timeout.message, box.messages.value.single().why)
+        answer = { ok }
+        advanceTimeBy(1_500)
+        runCurrent()
+        assertEquals(listOf("m1", "m1"), sent.map { it.id })
+        // It may have arrived the first time: the machine is told since when to look.
+        assertEquals(listOf(null, 1_000L), sent.map { it.ago })
+        assertEquals(listOf(OutState.Taken), box.states)
+    }
+
+    @Test
+    fun whereNothingMakesSureOfOnceItIsNotSentAgainByItself() = runTest {
+        state.value = fleet(once = false)
+        val box = outbox()
+        answer = { throw timeout }
+        box.put("Hello")
+        advanceTimeBy(600_000)
+        assertEquals(1, sent.size)
+        assertEquals(listOf(OutState.Unsure), box.states)
+        // The owner's own wish sends it, as a new message.
+        answer = { ok }
+        box.again("m1")
+        runCurrent()
+        assertEquals(listOf("m1", "m2"), sent.map { it.id })
+        assertEquals(listOf(OutState.Taken), box.states)
+    }
+
+    @Test
+    fun oneThatSurelyWentNowhereGoesAgainAlsoThere() = runTest {
+        state.value = fleet(once = false)
+        val box = outbox()
+        answer = { throw offlineError }
+        box.put("Hello")
+        runCurrent()
+        assertEquals(listOf(OutState.Waiting), box.states)
+        answer = { ok }
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(listOf(OutState.Taken), box.states)
+    }
+
+    @Test
+    fun itWaitsForAnOfflineMachineAndGoesOnceItIsBack() = runTest {
+        state.value = fleet(sessions = emptyList(), offline = listOf(s1))
+        val box = outbox()
+        box.put("Hello")
+        advanceTimeBy(3_600_000)
+        assertEquals(0, sent.size)
+        assertEquals(listOf(OutState.Waiting), box.states)
+        state.value = fleet()
+        runCurrent()
+        assertEquals(1, sent.size)
+    }
+
+    @Test
+    fun aRestoredConnectionCutsTheWaitShort() = runTest {
+        val box = outbox()
+        answer = { throw ApiError.Unreachable(Exception("no route")) }
+        box.put("Hello")
+        runCurrent()
+        state.value = fleet(link = Link.Reconnecting(null))
+        advanceTimeBy(300_000)
+        val before = sent.size
+        answer = { ok }
+        state.value = fleet()
+        runCurrent()
+        assertEquals(before + 1, sent.size)
+        assertEquals(listOf(OutState.Taken), box.states)
+    }
+
+    @Test
+    fun itOutlivesTheAppBeingKilledWhileItWasSent() = runTest {
+        val driver = testDriver()
+        val app = CoroutineScope(backgroundScope.coroutineContext + Job())
+        val never = CompletableDeferred<CommandOutcome>()
+        answer = { never.await() }
+        outbox(driver, app).put("Hello", listOf(PastedImage(1, "jpg", "AAAA")))
+        advanceTimeBy(500)
+        app.cancel()
+        answer = { ok }
+        val again = outbox(driver)
+        runCurrent()
+        // The same message, said to have been tried.
+        assertEquals(listOf(Sent("m1", "s1", "Hello", 1, null), Sent("m1", "s1", "Hello", 1, 500)), sent)
+        assertEquals(listOf(OutState.Taken), again.states)
+    }
+
+    @Test
+    fun messagesGoOneAtATimeInOrder() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        answer = { gate.await(); ok }
+        val box = outbox()
+        box.put("One")
+        box.put("Two")
+        runCurrent()
+        assertEquals(listOf("One"), sent.map { it.text })
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("One", "Two"), sent.map { it.text })
+    }
+
+    @Test
+    fun aRefusedOneStaysAndHoldsNoOtherBack() = runTest {
+        val box = outbox()
+        answer = { throw ApiError.Server(400, "a reply can't be that long") }
+        box.put("One")
+        runCurrent()
+        answer = { ok }
+        box.put("Two")
+        advanceTimeBy(600_000)
+        assertEquals(listOf("One", "Two"), sent.map { it.text })
+        assertEquals(listOf(OutState.Refused, OutState.Taken), box.states)
+        assertEquals("a reply can't be that long", box.messages.value.first().why)
+    }
+
+    @Test
+    fun itsSessionGoneSaysSoButAMovedOneKeepsItsMessages() = runTest {
+        answer = { throw offlineError }
+        val box = outbox()
+        box.put("Hello")
+        runCurrent()
+        // Missing for a moment, then back under another id.
+        state.value = fleet(sessions = emptyList())
+        advanceTimeBy(2_000)
+        assertEquals(listOf(OutState.Waiting), box.states)
+        state.value = fleet(sessions = listOf(s1.copy(sessionId = "s2")))
+        answer = { ok }
+        advanceTimeBy(60_000)
+        assertEquals("s2", sent.last().session)
+        assertEquals(listOf(OutState.Taken), box.states)
+        // One for a session that is gone for good.
+        state.value = fleet(sessions = emptyList())
+        box.put("Hello again")
+        advanceTimeBy(10_000)
+        val last = box.messages.value.last()
+        assertEquals(OutState.Refused to Outbox.GONE, last.state to last.why)
+    }
+
+    @Test
+    fun oneThatArrivedWhileItsAnswerWasLostIsNotSentAgain() = runTest {
+        val box = outbox()
+        answer = { throw timeout }
+        box.put("Hello")
+        runCurrent()
+        box.arrived("s1", mapOf("m1" to "u1"))
+        advanceTimeBy(600_000)
+        assertEquals(1, sent.size)
+        assertTrue(box.messages.value.isEmpty())
+    }
+
+    @Test
+    fun aRowIsOneMessagesOnly() = runTest {
+        val box = outbox()
+        box.put("Yes")
+        box.put("Yes")
+        runCurrent()
+        box.arrived("s1", mapOf("m1" to "u1"))
+        assertEquals(setOf("u1"), box.messages.value.single().known)
+    }
+
+    @Test
+    fun anAnswerSentAgainIsWordsForTheSession() = runTest {
+        val box = outbox()
+        answer = { throw ApiError.Server(409, "moved on", "moved_on") }
+        box.add(OutMessage(box.id(), "s1", "j1", "Red", createdAt = 0, card = "t1", dialog = "t1"))
+        runCurrent()
+        val m = box.messages.value.single()
+        assertEquals(OutState.Refused to Outbox.OVER, m.state to m.why)
+        answer = { ok }
+        box.again(m.id)
+        runCurrent()
+        val fresh = box.messages.value.single()
+        assertNotEquals(m.id, fresh.id)
+        assertNull(fresh.dialog)
+        assertNull(fresh.card)
+        assertEquals(OutState.Taken, fresh.state)
+    }
+}

@@ -1,6 +1,7 @@
 package dev.pooltime.core.net
 
 import io.ktor.http.fromHttpToGmtDate
+import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.ErrorBody
 import dev.pooltime.core.proto.FleetJson
@@ -56,6 +57,7 @@ import io.ktor.utils.io.readUTF8Line
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -282,11 +284,25 @@ class FleetApi(
         return command("/sessions/${seg(sessionId)}/rename", buildJsonObject { put("name", name.trim()) }.toString())
     }
 
-    suspend fun reply(sessionId: String, text: String, images: List<PastedImage> = emptyList()): CommandOutcome {
+    /**
+     * Send [text] as the session's next message. With [sendId], a server and machine that list
+     * [dev.pooltime.core.proto.Capability.REPLY_ONCE] deliver it once however often it is sent;
+     * [triedMsAgo] says how long ago it was first tried. [dialog] and [answers]: the open question
+     * it is for, and the answer to each of its questions ([text] is what older ones go by).
+     */
+    suspend fun reply(
+        sessionId: String,
+        text: String,
+        images: List<PastedImage> = emptyList(),
+        sendId: String? = null,
+        triedMsAgo: Long? = null,
+        dialog: String? = null,
+        answers: List<DialogAnswer>? = null,
+    ): CommandOutcome {
         require(text.isNotBlank()) { "a reply cannot be empty" }
         return command(
             "/sessions/${seg(sessionId)}/reply",
-            FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images)),
+            FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images, sendId, triedMsAgo, dialog, answers)),
         )
     }
 
@@ -606,7 +622,7 @@ class FleetApi(
 
     private suspend fun checked(resp: HttpResponse): HttpResponse {
         if (resp.status.isSuccess()) return resp
-        throw statusError(resp.status.value, errorText(resp))
+        throw statusError(resp.status.value, errorText(resp), errorCode(resp))
     }
 
     companion object {
@@ -680,11 +696,15 @@ class FleetApi(
             return parsed ?: anthropic ?: text.take(200).ifBlank { "HTTP ${resp.status.value}" }
         }
 
-        internal fun statusError(status: Int, msg: String): ApiError = when (status) {
+        /** The error's `code`, which stays the same whatever its text says. */
+        private suspend fun errorCode(resp: HttpResponse): String? =
+            runCatching { FleetJson.decodeFromString(ErrorBody.serializer(), resp.bodyAsText()).code }.getOrNull()
+
+        internal fun statusError(status: Int, msg: String, code: String? = null): ApiError = when (status) {
             401 -> ApiError.Unauthorized(msg)
             403 -> ApiError.Forbidden(msg)
             426 -> ApiError.VersionMismatch(msg)
-            else -> ApiError.Server(status, msg)
+            else -> ApiError.Server(status, msg, code)
         }
 
         internal fun <T> decode(text: String, s: kotlinx.serialization.KSerializer<T>): T = try {
@@ -726,7 +746,15 @@ private data class DispatchRequest(
 )
 
 @Serializable
-private data class ReplyRequest(val text: String, val images: List<PastedImage>)
+private data class ReplyRequest(
+    val text: String,
+    val images: List<PastedImage>,
+    // Left out when null; older servers ignore them.
+    @SerialName("send_id") val sendId: String? = null,
+    @SerialName("tried_ms_ago") val triedMsAgo: Long? = null,
+    val dialog: String? = null,
+    val answers: List<DialogAnswer>? = null,
+)
 
 sealed interface TranscriptEvent {
     data class History(val page: TranscriptPage) : TranscriptEvent
