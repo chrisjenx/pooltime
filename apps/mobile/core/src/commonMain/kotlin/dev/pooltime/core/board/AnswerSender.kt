@@ -55,7 +55,7 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
         val s = fleet.value
         val at = Surroundings(
             s.snapshot?.sessions?.firstOrNull { it.sessionId == m.session }, offlineMark(s.snapshot, m.session), s.link,
-            question = false, reaches = false, now = clock(),
+            question = false, open = null, reaches = false, now = clock(),
         )
         return when (val d = deliveryOf(m, at)) {
             Delivery.Sending -> AnswerStep.Sending to null

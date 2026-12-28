@@ -368,6 +368,38 @@ stops following it and a button jumps back to the latest.
 |---|---|---|
 | ![](img/mobile/android-chat-list.png) | ![](img/mobile/android-chat-search.png) | ![](img/mobile/android-chat.png) |
 
+## Questions a session keeps for you
+
+A session can publish a board: a `board.json` with the questions it keeps for you, each with its
+options, pictures, detail and what you said before. Its row then says "3 questions for you" in
+place of what it is doing (the Sessions badge counts the session once), and it opens on **For you**;
+**Chat**, one tap away, is the session as always. A session without a board looks as before.
+
+- One question at a time, with **‹ ›** for its neighbours and **1 of 7** for the whole list, where
+  each question says what there is to look at ("6 pictures", "12 tickets"). Questions another
+  session asks by itself come last and say so.
+- The answers stand where the message field is: the session's pick as the filled button with its
+  reason, the other options, and **In my own words**, whose text is kept per question.
+- One tap answers. The next question shows at once, and for 5 seconds a bar says "“Yes” goes to shop
+  in 4 s" with **Undo**. Answering the next one, or leaving the questions, sends it at once.
+- An answer is a message to the session and goes
+  [as every message does](#messages-the-session-doesnt-show-yet): kept on the phone until the session
+  has it. "On its way" means sent and not taken; only a newer board without the question says that it
+  was taken. After 2 minutes **Open chat** and **Send again** stand beside it. One that didn't go
+  brings its question back with the reason, **Try again** and your words.
+- Words typed for a question that is no longer asked stay in the list as "Not sent", to put in the
+  chat or discard.
+- Pictures open full screen, to swipe and zoom, with the answers under them.
+- When nothing waits, the message field is back under "Nothing waits for you".
+- Offline, the last list shows with its time, the answers are off and what you type is kept. Pictures
+  need the connection.
+
+On a wide window the list stands beside the question (or the chat), over the whole window; a picture
+takes the list's place, so the answers stay beside it. While the session has a question or plan of
+its own open, that comes first.
+
+The app fetches the file when the version on the session changes, and never polls.
+
 ## Sessions that need you
 
 A session can need something only you can do while it works on
