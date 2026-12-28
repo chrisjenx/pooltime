@@ -7,6 +7,7 @@
 pub mod actions;
 pub mod activity;
 pub mod api_stall;
+pub mod board;
 pub mod chain;
 pub mod commands;
 pub mod jobfiles;
@@ -52,6 +53,8 @@ pub struct ClaudeCli {
     pub env: HashMap<String, String>,
     /// Transcript scans, shared by every clone so each tick only reads what was appended.
     pub(crate) prs: Arc<prs::PrScanner>,
+    /// The sessions' boards as last read, shared by every clone.
+    pub(crate) boards: Arc<board::Boards>,
     /// Every session the last listing held, those tied to a terminal too, which
     /// [`ClaudeCli::list`] leaves out. Shared by every clone.
     pub(crate) everyone: Arc<std::sync::Mutex<Vec<list::Listed>>>,
@@ -68,6 +71,7 @@ impl ClaudeCli {
             config_dir: None,
             env: HashMap::new(),
             prs: Arc::default(),
+            boards: Arc::default(),
             everyone: Arc::default(),
             #[cfg(test)]
             control_socket: None,
