@@ -250,6 +250,23 @@ class Collect(unittest.TestCase):
         self.took(session(**{**stuck, "written": 2000}))  # the same again later is news
         self.assertEqual(len([e for e in self.events() if "permission prompt" in e]), 2)
 
+    def test_whether_a_dialog_takes_an_answer_here(self):
+        home = os.path.join(self.tmp.name, "profile")
+        os.makedirs(home + "/sessions")
+        with open(home + "/sessions/50.json", "w") as f:
+            json.dump({"sessionId": "s", "pid": 50}, f)
+        hook = {50: (1, "claude"), 60: (50, "sh -c x"), 61: (60, "/opt/bin/pooltime agent dialog-hook")}
+        self.assertTrue(remote_read.takes_answers(home, "s", hook))
+        self.assertFalse(remote_read.takes_answers(home, "s", {**hook, 60: (1, "sh")}))
+        self.assertIsNone(remote_read.takes_answers(home, "s", None))
+        self.assertIsNone(remote_read.takes_answers(home, "other", hook))
+        dialog = {"dialogs": [{"key": "t1", "questions": [{"question": "Q?", "options": [{"label": "A"}]}]}]}
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.took(session(takes=False, **dialog))
+        self.assertFalse(self.s.answerable(self.s.asked()[0]))
+        self.took(session(takes=True, **dialog))
+        self.assertTrue(self.s.answerable(self.s.asked()[0]))
+
     def test_the_flag_a_session_raised(self):
         path = os.path.join(self.tmp.name, "f.jsonl")
         raised = lambda **what: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "f", "name": "mcp__pooltime-fleet__fleet_needs_you", "input": what}]}}

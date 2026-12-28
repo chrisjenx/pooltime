@@ -417,9 +417,12 @@ class Store:
                     if more and "about_it" not in q:
                         q.update(more)
                         self.write("questions.json", asked)
+                    elif "stuck" in (more or {}) and more["stuck"] != bool(q.get("stuck")) and not q.get("failed"):
+                        q["stuck"] = more["stuck"]
+                        self.write("questions.json", asked)
                     return q["id"], False
             if key and in_dialog({"who": who, "key": key}) and any(q.get("key") == key and q.get("given") for q in asked):
-                more = {**(more or {}), "stuck": True}  # answered here before, and still open there: it can't be handed over
+                more = {**(more or {}), "stuck": True, "failed": True}  # answered here before, and still open there: it can't be handed over
             qid = f"Q{len(asked) + 1}"
             asked.append({"id": qid, "text": text, "options": list(options)[:4], "pick": pick, "why": why, "for": about,
                           "who": who, "key": key, "detail": detail, "open": True, "at": now(), "answer": None, **(more or {})})

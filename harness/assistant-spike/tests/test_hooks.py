@@ -140,9 +140,14 @@ class Hooks(unittest.TestCase):
             self.assertIsNone(send(to), to)
         for to in ("someone else", "a [3fa9c1]", "uds:/tmp/x"):
             self.assertTrue(send(to), to)
-        self.assertIsNone(begin(project="O/Shop", name="new", automated=True))
-        self.assertIsNone(begin(project="shop", name="new", automated=False))
-        self.assertIn("automated", begin(project="shop", name="new"))  # it has to decide each time
+        self.assertIsNone(begin(project="O/Shop", name="new", automated=True, model="sonnet"))
+        self.assertIsNone(begin(project="shop", name="new", automated=False, model="opus"))
+        self.assertIn("automated", begin(project="shop", name="new", model="opus"))  # it has to decide each time
+        self.assertIn("`model`", begin(project="shop", name="new", automated=True))
+        self.assertIn("`model`", begin(project="shop", name="new", automated=True, model="fable"))
+        self.s.write("settings.json", {**self.s.settings(), "effort": True})
+        self.assertIn("`effort`", begin(project="shop", name="new", automated=True, model="opus"))
+        self.assertIsNone(begin(project="shop", name="new", automated=True, model="opus", effort="medium"))
         for given in ({"project": "o/other", "name": "n"}, {"folder": True, "name": "n"}, {"project": "shop", "name": "a"}):
             self.assertTrue(begin(**given), given)
 

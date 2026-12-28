@@ -36,8 +36,8 @@ def covers(q):
 
 def board(store):
     asked, now = store.read("questions.json", []), time.time()
-    top = [q for q in store.asked()]
-    waiting = {q["id"] for q in top}
+    waiting = {q["id"] for q in store.asked()}
+    top = [q for q in store.asked() if not q.get("stuck")]  # one that only its session can take shows there
     kept = [q for q in asked if q["open"] and q["id"] not in waiting]
     shown = [question(q, None) for q in top] + [question(q, q.get("held") or q["pressed"]["answer"]) for q in kept]
     handed = [q for q in asked if not q["open"] and q.get("given") and now - q["answered_at"] < TRIED]

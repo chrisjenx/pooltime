@@ -25,7 +25,7 @@ def call_for(q, at, of):
 def ask_next(store, fresh=False):
     """What the assistant is told to ask now, or None when no question is left in this round."""
     before = {"later": [], "done": 0} if fresh else store.read("cards.json", {"later": [], "done": 0})
-    left = [q for q in store.asked() if q["id"] not in before["later"]]
+    left = [q for q in store.asked() if q["id"] not in before["later"] and store.answerable(q)]
     if not left:
         store.write("cards.json", {})
         return None

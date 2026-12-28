@@ -199,6 +199,36 @@ def new_from_owner(path, before, since):
         return out, {"offset": offset, "mark": mark_at(f, offset)}
 
 
+def processes():
+    """{pid: (parent, command)}, or None when that can't be told."""
+    try:
+        said = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {int(a[0]): (int(a[1]), a[2]) for a in (line.split(None, 2) for line in said.splitlines()) if len(a) == 3}
+
+
+def takes_answers(home, sid, running):
+    """Whether pooltime's hook waits beside the session's open dialog: without it an answer can only be given there. None: can't be told."""
+    top = None
+    for path in glob.glob(os.path.join(home, "sessions", "*.json")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                one = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if one.get("sessionId") == sid and one.get("pid") in (running or {}):
+            top = one["pid"]
+    if top is None:
+        return None
+    for pid in [p for p, (_, command) in running.items() if "agent dialog-hook" in command]:
+        for _ in range(12):
+            if pid == top:
+                return True
+            pid = running.get(pid, (0, ""))[0]
+    return False
+
+
 def read(ask):
     home, out, known = os.path.expanduser(ask["profile"]), [], {}
     if not os.path.isdir(os.path.join(home, "projects")):
@@ -232,6 +262,9 @@ def read(ask):
             found["written"] = int(os.path.getmtime(path))
             found["said"], found["dialogs"], found["shown"], found["answered"], found["flag"] = tail_of(path)
             found["said"] = found["said"][-3000:]
+            if found["dialogs"]:
+                known["ps"] = known.get("ps") or processes()
+                found["takes"] = takes_answers(home, sid, known["ps"])
             if ask.get("pictures"):
                 found["messages"] = pictures(path)
             if not ask.get("name"):

@@ -250,7 +250,7 @@ class Pane:
         if who:
             out.append(self.door(who, "    ", "asked by "))
             if not self.store.answerable(q):
-                out += [line(p("    " + r, dim=True)) for r in wrap("Your answer couldn't be handed over: that session started before pooltime could do that. Answer it there." if q.get("stuck") else
+                out += [line(p("    " + r, dim=True)) for r in wrap("Answer it there: that session runs since before pooltime could take answers here." if q.get("stuck") else
                                                                     "Pick again to change it." if q.get("held") else
                                                                     "Your pick is kept here until pooltime can hand it over. Quicker: answer it there.", c - 5, 3)]
         return out + [line()]

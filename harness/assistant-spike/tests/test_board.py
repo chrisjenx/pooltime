@@ -61,7 +61,7 @@ class Board(unittest.TestCase):
         self.assertEqual(self.file()["covers"], [])
         again, new = self.s.ask("Colour?", ["Red"], who="Shop: cards", key="one:toolu_1:0")
         self.assertTrue(new)
-        self.assertEqual(self.file()["covers"], [])
+        self.assertEqual((self.file()["covers"], self.file()["questions"]), ([], []))
         self.s.hold(again, "Red")
         self.assertIsNone(self.s.hand_over(again))  # not tried over and over
 

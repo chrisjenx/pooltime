@@ -163,6 +163,12 @@ def starting(given, store):
         return f"Only in this project: {project}."
     if any(s["name"] == given.get("name") for s in known(store)):
         return "A session has that name already. Give it work, or take another name."
+    if str(given.get("model", "")).lower() not in ("haiku", "sonnet", "opus"):
+        return ("Choose the `model` for this job. sonnet: the usual for watching CI, merges and deploys, scheduled looks, clean-ups, docs and small clear fixes. "
+                "opus: features, bugs whose cause isn't known, looks, anything with judgement in it. haiku: only copying and counting.")
+    if store.settings().get("effort") and given.get("effort") not in ("low", "medium", "high", "xhigh"):
+        return ("Choose the `effort` too. medium: nearly always. low: watching and looking things up. high: only where opus at medium has failed or would, "
+                "an exceedingly difficult job; say why in the request's state.")
     if not isinstance(given.get("automated"), bool):
         return ("Say with `automated` whether the owner needs to be in it. true: scheduled looks, quick fixes, clean-ups, research, anything they only want the result of; "
                 "it folds away under Automated, on a remote machine. false: work they will want to look at and steer, like a new look or a feature still to be shaped.")
