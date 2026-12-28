@@ -358,7 +358,8 @@ async fn e2e_repo_missing_on_the_target() {
         .laptop
         .transcript(&s.sid)
         .expect("the session's transcript");
-    let before = read(&transcript);
+    let before = rig::told(&read(&transcript));
+    assert_eq!(before.len(), 1, "{before:?}");
 
     // Refused before the session is told anything: the origin is no project the mini could
     // clone. The server refuses it from the mini's report (409); were the mini's report behind,
@@ -381,7 +382,11 @@ async fn e2e_repo_missing_on_the_target() {
     let row = row.expect("the session on the laptop");
     assert!(row["pid"].is_number(), "the session was stopped: {row}");
     assert!(rig.mini.row(&s.sid).await.unwrap().is_none());
-    assert_eq!(read(&transcript), before, "the session was told something");
+    assert_eq!(
+        rig::told(&read(&transcript)),
+        before,
+        "the session was told something"
+    );
     rig.has_wip_unmoved(&wt);
     assert!(moved_refs(rig.laptop.repo(), &s.sid).is_empty());
 }
