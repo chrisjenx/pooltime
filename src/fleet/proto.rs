@@ -1059,10 +1059,12 @@ pub mod model_change {
     pub const AFTER_TURN: &str = "after_turn";
 }
 
-/// An effort level a session can be set to ([`Command::SetModel`], a dispatch's `effort`), or
-/// `default` (the profile's).
+/// The effort levels a session can be set to ([`Command::SetModel`], a dispatch's `effort`).
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// One of [`EFFORTS`], or `default` (the profile's).
 pub fn valid_effort(e: &str) -> bool {
-    matches!(e, "low" | "medium" | "high" | "xhigh" | "max" | "default")
+    e == "default" || EFFORTS.contains(&e)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

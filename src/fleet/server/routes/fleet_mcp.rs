@@ -30,7 +30,7 @@ use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
 use crate::fleet::ask::Refusal;
 use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::proto::{
-    capability, effective_location, placement_rule, Automated, Command, StallKind,
+    capability, effective_location, placement_rule, Automated, Command, StallKind, EFFORTS,
 };
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::peers;
@@ -453,9 +453,6 @@ fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 /// The placement target of an automated session: the user's own machine may go offline.
 pub(super) const REMOTE: &str = "@remote";
 
-/// The efforts a tool takes (the levels of [`crate::fleet::proto::valid_effort`]).
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
 /// The `effort` a tool was given, if any; anything but one of [`EFFORTS`] is refused.
 fn effort_arg(args: &Value) -> Result<Option<String>, String> {
     match args.get("effort") {
@@ -557,6 +554,16 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         if !peers::serves(r, profile) {
             return tool_error(format!(
                 "machine {m} doesn't serve the Claude Code profile {profile:?}: pick another machine or leave `machine` out"
+            ));
+        }
+        if effort.is_some()
+            && !r
+                .capabilities
+                .iter()
+                .any(|c| c == capability::SESSION_MODEL)
+        {
+            return tool_error(format!(
+                "machine {m} can't start a session at a given effort (its pooltime is older): leave `effort` out, or pick another machine"
             ));
         }
     }
@@ -2199,33 +2206,47 @@ mod tests {
                 "{r}"
             );
         }
-        // mini-1 is too old to take one: refused rather than started at its default.
-        let r = start(json!("low")).await;
-        assert_eq!(r["isError"], true, "{r}");
-        assert!(state.registry().take_commands("mini-1").is_empty());
-        let caps = [STARTS, &[capability::MODEL, capability::SESSION_MODEL]].concat();
+        // A machine that starts sessions on a model but is too old for efforts isn't picked, and
+        // says so when it is named.
+        let old = [STARTS, &[capability::MODEL]].concat();
         state
             .registry()
-            .report("mini-1", machine(&caps, true), Instant::now());
-        let (task, seen) = answer(&state, "mini-1");
-        for e in [json!("max"), Value::Null] {
+            .report("mini-1", machine(&old, true), Instant::now());
+        let r = start(json!("low")).await;
+        assert_eq!(r["isError"], true, "{r}");
+        let named =
+            json!({"project": "acme/app", "prompt": "go", "effort": "low", "machine": "mini-1"});
+        let r = call(&state, "personal", &laptop, named).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(result_text(&r).contains("leave `effort` out"), "{r}");
+        assert!(state.registry().take_commands("mini-1").is_empty());
+        // One that takes them gets the start, though it is the busier one.
+        let new = [old.as_slice(), &[capability::SESSION_MODEL]].concat();
+        let mut busier = machine(&new, true);
+        busier.sessions = vec![SessionInfo {
+            state: crate::fleet::proto::SessionState::Working,
+            ..row("s-9999", "99999999", "busy", Some("personal"))
+        }];
+        state.registry().report("mini-2", busier, Instant::now());
+        let (old_task, on_old) = answer(&state, "mini-1");
+        let (new_task, on_new) = answer(&state, "mini-2");
+        for e in [json!("low"), Value::Null] {
             let r = start(e).await;
             assert_eq!(r["isError"], false, "{r}");
         }
-        task.abort();
-        let sent: Vec<_> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|c| match c {
-                Command::Dispatch { model, effort, .. } => (model.clone(), effort.clone()),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        let sonnet = Some("sonnet".to_owned());
-        let want = [(sonnet.clone(), Some("max".to_owned())), (sonnet, None)];
-        assert!(EFFORTS.iter().all(|e| crate::fleet::proto::valid_effort(e)));
-        assert_eq!(sent, want);
+        old_task.abort();
+        new_task.abort();
+        let [with_effort @ Command::Dispatch { model, effort, .. }] = &on_new.lock().unwrap()[..]
+        else {
+            panic!("{on_new:?}");
+        };
+        assert_eq!(model.as_deref(), Some("sonnet"));
+        assert_eq!(effort.as_deref(), Some("low"));
+        // Also what keeps it from an older machine that a view names.
+        assert_eq!(with_effort.capability(), Some(capability::SESSION_MODEL));
+        let [Command::Dispatch { effort: None, .. }] = &on_old.lock().unwrap()[..] else {
+            panic!("{on_old:?}");
+        };
     }
 
     #[tokio::test]
