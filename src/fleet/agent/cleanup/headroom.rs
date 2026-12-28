@@ -176,7 +176,7 @@ fn older_than(written: SystemTime, now: SystemTime, age: Duration) -> bool {
 }
 
 /// A process has `path`, or something in it, open.
-fn is_open(path: &Path, open: &OpenFiles) -> bool {
+pub(super) fn is_open(path: &Path, open: &OpenFiles) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => {
             open.ids.contains(&(m.dev(), m.ino())) || open.paths.iter().any(|p| p.starts_with(path))

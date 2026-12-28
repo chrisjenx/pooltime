@@ -349,6 +349,15 @@ fn default_ref(repo: &Path) -> Option<String> {
 
 /// The linked worktrees of the repo checked out at `repo_path`.
 pub fn discover(repo: &str, repo_path: &Path) -> anyhow::Result<Vec<Worktree>> {
+    discover_only(repo, repo_path, None)
+}
+
+/// [`discover`], or just the one at `only`.
+fn discover_only(
+    repo: &str,
+    repo_path: &Path,
+    only: Option<&Path>,
+) -> anyhow::Result<Vec<Worktree>> {
     let out = git(repo_path, &["worktree", "list", "--porcelain"])
         .with_context(|| format!("run git in {}", repo_path.display()))?;
     if !out.status.success() {
@@ -367,6 +376,7 @@ pub fn discover(repo: &str, repo_path: &Path) -> anyhow::Result<Vec<Worktree>> {
     Ok(entries
         .into_iter()
         .skip(1)
+        .filter(|e| only.is_none_or(|p| e.path == p))
         .filter(|e| !e.bare && !e.prunable && e.path.is_dir())
         .map(|e| {
             inspect(
@@ -467,6 +477,7 @@ fn dirty_or_local(status: &str) -> bool {
 /// Keep reasons for work `git status` doesn't show.
 pub const HALFWAY: &str = "in the middle of a rebase, merge or bisect";
 pub const OVERLOOKED: &str = "git overlooks changes to some of its files";
+pub const SUBMODULE: &str = "holds a submodule's checkout";
 pub const HIDDEN_UNKNOWN: &str = "whether git hides changes in it is unknown";
 
 /// See [`Worktree::hidden_work`]. A paused rebase has a clean tree with its HEAD detached,
@@ -493,15 +504,63 @@ fn hidden_work(wt: &Path) -> Option<&'static str> {
     }
     // `S`: skip-worktree, lower case: assume-unchanged. A sparse checkout marks the files it
     // leaves out too; those aren't there.
-    let Some(files) = git_out(wt, &["ls-files", "-v", "-z"]) else {
+    // `<tag> <mode> <object> <stage>\t<path>`; mode 160000 is a submodule, which git never
+    // removes a worktree with, once it is checked out.
+    let Some(files) = git_out(wt, &["ls-files", "-v", "-s", "-z"]) else {
         return Some(HIDDEN_UNKNOWN);
     };
-    files
-        .split('\0')
-        .filter_map(|l| l.split_once(' '))
+    let files = || {
+        files.split('\0').filter_map(|l| {
+            let (about, path) = l.split_once('\t')?;
+            Some((about, path))
+        })
+    };
+    if files().any(|(about, f)| about.contains(" 160000 ") && wt.join(f).join(".git").exists()) {
+        return Some(SUBMODULE);
+    }
+    files()
+        .filter_map(|(about, f)| Some((about.split_once(' ')?.0, f)))
         .filter(|(tag, _)| *tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()))
         .any(|(_, f)| std::fs::symlink_metadata(wt.join(f)).is_ok())
         .then_some(OVERLOOKED)
+}
+
+/// The newest of the commits made here that nothing else has (made on a detached HEAD, say, or on
+/// a branch deleted since): only the worktree's own HEAD log still names them, and it goes with
+/// the worktree.
+fn stray_commits(wt: &Path) -> anyhow::Result<Vec<String>> {
+    let gitdir = git_out(wt, &["rev-parse", "--absolute-git-dir"]).context("no git folder")?;
+    let log = match std::fs::read(Path::new(gitdir.trim_end_matches('\n')).join("logs/HEAD")) {
+        Ok(l) => String::from_utf8_lossy(&l).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("read its HEAD log"),
+    };
+    // `<old> <new> <who> <when>\t<subject>`. An amend or rebase leaves old commits behind on
+    // purpose.
+    let made: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(_, s)| s.starts_with("commit:") || s.starts_with("cherry-pick:"))
+        .filter_map(|(ids, _)| ids.split(' ').nth(1))
+        .collect();
+    let mut left: Vec<String> = Vec::new();
+    let mut parents = std::collections::HashSet::new();
+    // An argument list has its limits.
+    for some in made.chunks(500) {
+        let mut args = vec!["rev-list", "--parents", "--ignore-missing"];
+        args.extend(some);
+        args.extend(["--not", "--all"]);
+        let out = git_out(wt, &args).context("look for commits nothing else has")?;
+        for line in out.lines() {
+            let mut ids = line.split(' ').map(str::to_owned);
+            left.extend(ids.next().filter(|c| made.contains(&c.as_str())));
+            parents.extend(ids);
+        }
+    }
+    left.retain(|c| !parents.contains(c));
+    left.sort();
+    left.dedup();
+    Ok(left)
 }
 
 /// How many entries the search of a worktree's ignored folders looks at before it gives up
@@ -649,7 +708,7 @@ fn last_touched(wt: &Path) -> Option<SystemTime> {
 
 /// The worktree's state right now, for a last check before removing it.
 pub fn recheck(wt: &Worktree) -> Option<Worktree> {
-    discover(&wt.repo, &wt.repo_path)
+    discover_only(&wt.repo, &wt.repo_path, Some(&wt.path))
         .ok()?
         .into_iter()
         .find(|w| w.path == wt.path)
@@ -677,7 +736,11 @@ pub const KEPT_REFS: &str = "refs/pooltime/kept/";
 /// existing ref (a second one gets the commit's short id appended), and read it back. Any
 /// failure is an error: the worktree is then kept.
 pub fn write_backup_ref(wt: &Worktree) -> anyhow::Result<String> {
-    let head = wt.head.as_deref().context("HEAD unknown")?;
+    keep_commit(wt, wt.head.as_deref().context("HEAD unknown")?)
+}
+
+/// [`write_backup_ref`] for the commit `head`.
+fn keep_commit(wt: &Worktree, head: &str) -> anyhow::Result<String> {
     let name = wt
         .branch
         .clone()
@@ -688,9 +751,12 @@ pub fn write_backup_ref(wt: &Worktree) -> anyhow::Result<String> {
         })
         .context("no name for the backup ref")?;
     let short = &head[..head.len().min(12)];
+    // A ref `fix` and one `fix/a` can't both exist: the last name has no folders.
+    let mut failed = None;
     for candidate in [
         format!("{KEPT_REFS}{name}"),
         format!("{KEPT_REFS}{name}-{short}"),
+        format!("{KEPT_REFS}{}-{short}", name.replace('/', "-")),
     ] {
         if let Some(existing) = git_out(&wt.repo_path, &["rev-parse", "--verify", "-q", &candidate])
         {
@@ -702,10 +768,11 @@ pub fn write_backup_ref(wt: &Worktree) -> anyhow::Result<String> {
         // The empty old value: create only, never overwrite.
         let out = git(&wt.repo_path, &["update-ref", &candidate, head, ""]).context("run git")?;
         if !out.status.success() {
-            bail!(
+            failed = Some(format!(
                 "git update-ref {candidate}: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            );
+            ));
+            continue;
         }
         let back = git_out(&wt.repo_path, &["rev-parse", "--verify", "-q", &candidate]);
         if back.as_deref().map(str::trim) != Some(head) {
@@ -713,10 +780,14 @@ pub fn write_backup_ref(wt: &Worktree) -> anyhow::Result<String> {
         }
         return Ok(candidate);
     }
-    bail!("backup refs for {name} already point elsewhere")
+    match failed {
+        Some(why) => bail!("{why}"),
+        None => bail!("backup refs for {name} already point elsewhere"),
+    }
 }
 
-/// Remove the worktree: its backup ref first when its tier needs one (no ref, no removal); a
+/// Remove the worktree: its backup ref first when its tier needs one, and one for each line of
+/// commits only its own history has (no ref, no removal); a
 /// stale lock lifted; `git worktree remove` (which itself refuses a dirty tree); then a safe
 /// `git branch -d` of its branch unless that is the default branch (refused for unmerged
 /// work, which then keeps its branch too). A failed branch delete is not an error.
@@ -724,6 +795,10 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
     let mut done = Removal::default();
     if tier(wt).is_some_and(Tier::needs_backup) {
         done.backup = Some(write_backup_ref(wt).context("write a backup ref")?);
+    }
+    for commit in stray_commits(&wt.path)? {
+        let kept = keep_commit(wt, &commit).context("write a backup ref")?;
+        tracing::info!(path = %wt.path.display(), "commits only this worktree had are kept in {kept}");
     }
     let path = wt.path.to_string_lossy();
     if wt.locked {

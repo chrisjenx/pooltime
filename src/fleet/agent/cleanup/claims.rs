@@ -1,13 +1,17 @@
 //! Which worktrees some session still has, also when it works from another folder: a session in
-//! the main checkout that made one and uses it by its path, and sessions of a Claude Code
-//! profile this agent doesn't serve. A worktree no session has goes without its long idle wait,
-//! so whatever can't be read makes every worktree count as claimed.
+//! the main checkout that made one and uses it by its path, its subagents, and sessions of a
+//! Claude Code profile this agent doesn't serve. A worktree no session has goes without its long
+//! idle wait, so whatever can't be read makes every worktree count as claimed.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+
+use serde_json::Value;
+
+use super::live;
 
 /// Where Claude Code makes worktrees, as a path in a transcript names it.
 const FOLDER: &[u8] = b".claude/worktrees/";
@@ -58,6 +62,40 @@ fn named_in(text: &[u8], out: &mut BTreeSet<String>) {
     }
 }
 
+/// The worktrees a line of a transcript shows its session working with: where it was, what it
+/// was told and what it told its tools. Not what a tool answered: one `git worktree list` would
+/// claim them all.
+fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
+    if memchr::memmem::find(line, FOLDER).is_none() {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        return named_in(line, out);
+    };
+    let mut named = |v: &Value| named_in(v.to_string().as_bytes(), out);
+    let kind = v["type"].as_str().unwrap_or_default();
+    match kind {
+        "assistant" | "user" => {
+            named(&v["cwd"]);
+            match &v["message"]["content"] {
+                Value::Array(parts) => {
+                    let said = |p: &&Value| match p["type"].as_str() {
+                        Some("tool_result" | "thinking") => false,
+                        Some("text") => kind == "user",
+                        _ => true,
+                    };
+                    parts.iter().filter(said).for_each(named);
+                }
+                text => named(text),
+            }
+        }
+        "attachment" => named(&v["cwd"]),
+        // Copies of whole requests, tool answers and all.
+        k if k.starts_with("api-request") => {}
+        _ => named(&v),
+    }
+}
+
 /// What was read of a transcript so far.
 #[derive(Clone, Default)]
 struct Read {
@@ -92,11 +130,13 @@ fn names_in(path: &Path) -> std::io::Result<BTreeSet<String>> {
         if n == 0 {
             break;
         }
-        named_in(&line, &mut names);
+        worked_with(&line, &mut names);
         // A line still being written is read again.
         if line.ends_with(b"\n") {
             read.upto += n as u64;
-            read.names.clone_from(&names);
+            if read.names.len() != names.len() {
+                read.names.clone_from(&names);
+            }
         }
     }
     READ.lock()
@@ -122,17 +162,16 @@ pub fn find(
         for job in &jobs {
             named_in(job.as_bytes(), &mut names);
         }
-        for (path, _) in transcripts(dir)? {
-            let id = path.file_stem()?.to_string_lossy();
-            if listed.contains(id.as_ref()) || jobs.iter().any(|j| j.contains(id.as_ref())) {
-                names.extend(names_in(&path).ok()?);
+        for t in live::transcripts(dir)? {
+            if listed.contains(&t.session_id) || jobs.iter().any(|j| j.contains(&t.session_id)) {
+                names.extend(names_in(&t.path).ok()?);
             }
         }
     }
     for dir in unserved {
-        for (path, written) in transcripts(dir)? {
-            if now.duration_since(written).unwrap_or_default() <= UNSERVED_FOR {
-                names.extend(names_in(&path).ok()?);
+        for t in live::transcripts(dir)? {
+            if now.duration_since(t.written).unwrap_or_default() <= UNSERVED_FOR {
+                names.extend(names_in(&t.path).ok()?);
             }
         }
         for job in jobs(dir)? {
@@ -142,44 +181,14 @@ pub fn find(
     Some(Claims(names))
 }
 
-/// What is in `dir`; nothing when it doesn't exist, `None` when it can't be read.
-fn entries(dir: &Path) -> Option<Vec<PathBuf>> {
-    match std::fs::read_dir(dir) {
-        Ok(rd) => rd.map(|e| Some(e.ok()?.path())).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
-        Err(_) => None,
-    }
-}
-
 /// The state files of a profile's background sessions.
 fn jobs(profile: &Path) -> Option<Vec<String>> {
     let mut out = Vec::new();
-    for job in entries(&profile.join("jobs"))? {
+    for job in live::entries(&profile.join("jobs"))? {
         match std::fs::read(job.join("state.json")) {
             Ok(text) => out.push(String::from_utf8_lossy(&text).into_owned()),
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
             Err(_) => return None,
-        }
-    }
-    Some(out)
-}
-
-/// The conversations under a profile's `projects/`, with when each was last written.
-fn transcripts(profile: &Path) -> Option<Vec<(PathBuf, SystemTime)>> {
-    let mut out = Vec::new();
-    for project in entries(&profile.join("projects"))? {
-        if !project.is_dir() {
-            continue;
-        }
-        for f in entries(&project)? {
-            if f.extension().is_some_and(|e| e == "jsonl") {
-                // One deleted just now holds nothing.
-                match std::fs::metadata(&f) {
-                    Ok(m) => out.push((f, m.modified().ok()?)),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return None,
-                }
-            }
         }
     }
     Some(out)
@@ -190,7 +199,7 @@ fn transcripts(profile: &Path) -> Option<Vec<(PathBuf, SystemTime)>> {
 pub fn unserved(home: &Path, served: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let real = |p: &PathBuf| p.canonicalize().unwrap_or_else(|_| p.clone());
     let served: Vec<PathBuf> = served.iter().map(real).collect();
-    let mut out = entries(home)?;
+    let mut out = live::entries(home)?;
     out.retain(|p| {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         (name == ".claude" || name.starts_with(".claude-"))
@@ -221,8 +230,13 @@ mod tests {
         let t = p.join("projects/-r-app/s1.jsonl");
         put(
             &t,
-            "{\"cwd\":\"/r/app\",\"command\":\"git -C /r/app/.claude/worktrees/one status\"}\n\
-             {\"text\":\"see .claude/worktrees/two.\"}\n",
+            "{\"type\":\"assistant\",\"cwd\":\"/r/app\",\"message\":{\"content\":[{\"type\":\"tool_use\",\
+             \"input\":{\"command\":\"git -C /r/app/.claude/worktrees/one status\"}}]}}\n\
+             {\"type\":\"user\",\"message\":{\"content\":\"see .claude/worktrees/two.\"}}\n\
+             {\"type\":\"user\",\"cwd\":\"/r/app\",\"toolUseResult\":\"/r/app/.claude/worktrees/only-listed\",\
+             \"message\":{\"content\":[{\"type\":\"tool_result\",\
+             \"content\":\"/r/app/.claude/worktrees/only-listed\"}]}}\n\
+             {\"type\":\"api-request-blob\",\"content\":\"/r/app/.claude/worktrees/only-listed\"}\n",
         );
         put(
             &p.join("projects/-r-app/old.jsonl"),
@@ -232,6 +246,13 @@ mod tests {
         let look = || find(std::slice::from_ref(&p), &listed, &[], SystemTime::now()).unwrap();
         let c = look();
         assert!(c.has(&wt("one")) && c.has(&wt("one/sub")) && c.has(&wt("two")));
+        assert!(!c.has(&wt("only-listed")), "a tool's answer named it");
+        // Its subagent works in one that its own conversation never names.
+        put(
+            &p.join("projects/-r-app/s1/subagents/deep/agent-1.jsonl"),
+            "{\"type\":\"user\",\"cwd\":\"/r/app/.claude/worktrees/helper\"}\n",
+        );
+        assert!(look().has(&wt("helper")));
         // Only a session that is gone named it. Once a job says it was its session, it counts.
         assert!(!c.has(&wt("left")) && !c.has(&wt("on")));
         put(

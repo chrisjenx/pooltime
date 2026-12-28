@@ -232,6 +232,10 @@ pub(crate) mod tests {
         for i in 0..MAX_CALLS_PER_PASS + 3 {
             gh.merged(tmp.path(), &format!("b{i}"));
         }
+        // Those left out go first the next time.
+        assert!(gh.last_asked(tmp.path(), "b0").is_some());
+        let left_out = format!("b{MAX_CALLS_PER_PASS}");
+        assert_eq!(gh.last_asked(tmp.path(), &left_out), None);
         let count = || {
             std::fs::read_to_string(tmp.path().join("calls"))
                 .unwrap()

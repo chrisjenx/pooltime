@@ -48,6 +48,8 @@ const MAX_NOTES: usize = 200;
 #[derive(Default)]
 pub struct Tracker {
     session_folders: Vec<PathBuf>,
+    /// As the last cleanup pass found them; `None`: each counts as claimed.
+    claims: Option<claims::Claims>,
     commands: Vec<crate::fleet::proto::CommandInfo>,
     share: Option<crate::fleet::proto::ShareStatus>,
     secrets_login: Option<crate::fleet::proto::SecretsLoginStatus>,
@@ -161,7 +163,14 @@ impl Tracker {
         &self.profile_commands
     }
 
-    pub fn set_worktrees(&mut self, wts: Vec<Worktree>) {
+    pub fn set_claims(&mut self, c: Option<claims::Claims>) {
+        self.claims = c;
+    }
+
+    pub fn set_worktrees(&mut self, mut wts: Vec<Worktree>) {
+        for w in &mut wts {
+            w.claimed = self.claims.as_ref().is_none_or(|c| c.has(&w.path));
+        }
         self.sizes.retain(|p, _| wts.iter().any(|w| &w.path == p));
         self.worktrees = wts;
         self.scanned = true;
@@ -271,7 +280,7 @@ pub fn scan(repos: &BTreeMap<String, String>) -> Vec<Worktree> {
 
 /// The linked worktrees of `more` ([`projects::find`]), checkouts outside the list: what lies
 /// outside a `.claude/worktrees/` is marked [`Worktree::by_hand`].
-fn scan_more(more: &[(String, PathBuf)]) -> Vec<Worktree> {
+pub fn scan_more(more: &[(String, PathBuf)]) -> Vec<Worktree> {
     let mut out = Vec::new();
     for (name, path) in more {
         match worktrees::discover(name, path) {
@@ -409,6 +418,8 @@ pub struct CacheReport {
 #[derive(Debug, Default)]
 pub struct PassReport {
     pub worktrees: Vec<Verdict>,
+    /// The worktrees sessions have, as the pass found them ([`claims`]).
+    pub claims: Option<claims::Claims>,
     /// Build output of merged worktrees deleted (or, on a dry run, that would be).
     pub builds: Vec<Cleanup>,
     pub caches: Vec<CacheReport>,
@@ -750,6 +761,7 @@ pub fn run_pass_with(
         // A worktree made from inside another goes first.
         wts.sort_by_key(|w| std::cmp::Reverse(w.path.components().count()));
         let all: Vec<PathBuf> = wts.iter().map(|w| w.path.clone()).collect();
+        let mut open = None;
         fill_merged_prs(&mut wts, extras.prs);
         let claims = wts
             .iter()
@@ -759,6 +771,7 @@ pub fn run_pass_with(
         for w in &mut wts {
             w.claimed = claims.as_ref().is_none_or(|c| c.has(&w.path));
         }
+        report.claims = claims;
         for wt in wts {
             let idle = wt.idle(now);
             let in_use = cwds.is_none_or(|c| wt.contains_any(c));
@@ -774,6 +787,10 @@ pub fn run_pass_with(
                 if let Some(why) = snap.why_live(&wt.path, None, now) {
                     keep.push(why);
                 }
+            }
+            if keep.is_empty() {
+                let open = open.get_or_insert_with(|| live.open());
+                keep.extend(why_open(&wt, open.as_ref(), idle, &limits));
             }
             let report_only = wt_mode != CleanupMode::On;
             // A dry run is someone reading the list: every size, kept worktrees' too.
@@ -1019,7 +1036,7 @@ fn clean_temp(
 }
 
 /// The repos in `more` that aren't one of `repos` under another name.
-fn other_repos(
+pub fn other_repos(
     repos: &BTreeMap<String, String>,
     more: &[(String, PathBuf)],
 ) -> Vec<(String, PathBuf)> {
@@ -1377,6 +1394,29 @@ pub fn builtin_caches(home: Option<&Path>) -> Vec<CacheConfig> {
     out
 }
 
+/// A program (an editor, say) has something in the worktree open. When that can't be told, it is
+/// only kept if it goes early because no session has it.
+fn why_open(
+    wt: &Worktree,
+    open: Option<&open_files::OpenFiles>,
+    idle: Option<Duration>,
+    limits: &worktrees::Limits,
+) -> Option<String> {
+    let Some(open) = open else {
+        let claimed = Worktree {
+            claimed: true,
+            ..wt.clone()
+        };
+        let early = !keep_reasons(&claimed, false, idle, limits).is_empty();
+        return early.then(|| "whether a program has it open is unknown".to_owned());
+    };
+    let real = wt.path.canonicalize().ok();
+    std::iter::once(&wt.path)
+        .chain(&real)
+        .any(|p| headroom::is_open(p, open))
+        .then(|| "a program has it open".to_owned())
+}
+
 /// Judge the worktree again from fresh git state, and the machine as it is now, just before
 /// removing it. `owner` is the session an event pass removes it for (see [`live::Owner`]); a
 /// scheduled pass has none and every session counts.
@@ -1403,8 +1443,11 @@ fn remove_worktree(
         now.merged_pr = wt.merged_pr;
         now.merged = true;
     }
+    // A session may have taken it up since.
+    now.claimed = wt.claimed || live.claims().is_none_or(|c| c.has(&now.path));
     let at = SystemTime::now();
     let mut keep = keep_reasons(&now, in_use, now.idle(at), limits);
+    keep.extend(why_open(&now, live.open().as_ref(), now.idle(at), limits));
     if let Some(why) = live.last_look().why_live(&now.path, owner, at) {
         keep.push(why);
     }
@@ -1421,6 +1464,7 @@ const TRANSCRIPT_TTL: Duration = Duration::from_secs(120);
 /// process command lines. Called on a blocking thread.
 struct Fresh {
     clis: Vec<ClaudeCli>,
+    home: Option<PathBuf>,
     rt: tokio::runtime::Handle,
     transcripts: std::sync::Mutex<Option<(std::time::Instant, Vec<live::TranscriptHit>)>>,
 }
@@ -1429,6 +1473,7 @@ impl Fresh {
     fn new(clis: &[ClaudeCli]) -> Self {
         Fresh {
             clis: clis.to_vec(),
+            home: crate::config::home_dir(),
             rt: tokio::runtime::Handle::current(),
             transcripts: std::sync::Mutex::new(None),
         }
@@ -1479,8 +1524,17 @@ impl Live for Fresh {
 
     fn claims(&self) -> Option<claims::Claims> {
         let served: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
-        let unserved = claims::unserved(&crate::config::home_dir()?, &served)?;
-        let listed = self.sessions()?.into_iter().map(|s| s.session_id).collect();
+        let unserved = claims::unserved(self.home.as_deref()?, &served)?;
+        // Every id of theirs: the conversation goes on under another one after a `/clear`.
+        let mut listed: std::collections::HashSet<String> = self
+            .sessions()?
+            .into_iter()
+            .flat_map(|s| s.other_ids.into_iter().chain([s.session_id]))
+            .collect();
+        // Those open in a terminal too, which `sessions` leaves out.
+        for cli in &self.clis {
+            listed.extend(cli.listed().into_iter().map(|l| l.id));
+        }
         claims::find(&served, &listed, &unserved, SystemTime::now())
     }
 
@@ -3552,6 +3606,9 @@ mod tests {
                 self.0.iter().map(|n| (*n).to_owned()).collect(),
             ))
         }
+        fn open(&self) -> Option<open_files::OpenFiles> {
+            Some(Default::default())
+        }
     }
 
     #[test]
@@ -3704,49 +3761,199 @@ mod tests {
         let pass = unlisted_pass(&f, &CleanupConfig::default(), &nobody());
         assert!(pass.removed.is_empty(), "{:?}", pass.removed);
         assert!(wt.join("sub/only-here").is_file());
-    }
-
-    /// Answers about at most `per_pass` branches in a pass, like [`prs::Gh`].
-    struct Few {
-        per_pass: usize,
-        left: std::cell::Cell<usize>,
+        assert_eq!(
+            by_name(&f, &pass, "w").keep,
+            ["holds a submodule's checkout"]
+        );
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
 
     #[test]
     fn every_branch_is_asked_about_in_turn() {
+        /// Answers about two branches in a pass, like [`prs::Gh`] about more.
+        #[derive(Default)]
+        struct Turns(std::sync::Mutex<(usize, HashMap<String, std::time::Instant>)>);
+        impl prs::PrLookup for Turns {
+            fn merged(&self, _: &Path, branch: &str) -> Option<Vec<prs::MergedPr>> {
+                let mut t = self.0.lock().unwrap();
+                t.0 = t.0.checked_sub(1)?;
+                t.1.insert(branch.into(), std::time::Instant::now());
+                Some(vec![])
+            }
+            fn last_asked(&self, _: &Path, branch: &str) -> Option<std::time::Instant> {
+                self.0.lock().unwrap().1.get(branch).copied()
+            }
+        }
         let names = ["a", "b", "c", "d", "e"];
         let f = tier_fixture(&names);
         for p in f.wt.values() {
             sh_git(p, &["push", "-q", "-u", "origin", "HEAD"]);
         }
-        struct Turns(
-            std::sync::Mutex<Few>,
-            std::sync::Mutex<HashMap<String, std::time::Instant>>,
-        );
-        impl prs::PrLookup for Turns {
-            fn merged(&self, _: &Path, branch: &str) -> Option<Vec<prs::MergedPr>> {
-                let few = self.0.lock().unwrap();
-                few.left.set(few.left.get().checked_sub(1)?);
-                let now = std::time::Instant::now();
-                self.1.lock().unwrap().insert(branch.into(), now);
-                Some(vec![])
-            }
-            fn last_asked(&self, _: &Path, branch: &str) -> Option<std::time::Instant> {
-                self.1.lock().unwrap().get(branch).copied()
-            }
-        }
-        let few = Few {
-            per_pass: 2,
-            left: std::cell::Cell::new(0),
-        };
-        let turns = Turns(few.into(), HashMap::new().into());
+        let turns = Turns::default();
         for _ in 0..3 {
-            let few = turns.0.lock().unwrap();
-            few.left.set(few.per_pass);
-            drop(few);
+            turns.0.lock().unwrap().0 = 2;
             pass_with_prs(&f, &CleanupConfig::default(), &turns);
         }
-        assert_eq!(turns.1.lock().unwrap().len(), names.len());
+        assert_eq!(turns.0.lock().unwrap().1.len(), names.len());
+    }
+
+    fn git_says(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output();
+        String::from_utf8_lossy(&out.unwrap().stdout).into_owned()
+    }
+
+    #[test]
+    fn commits_only_the_worktrees_own_history_has_are_kept_too() {
+        let f = unlisted(&["w"]);
+        let wt = f.wt["w"].clone();
+        sh_git(&wt, &["checkout", "-q", "--detach"]);
+        commit(&wt, "stray-1");
+        commit(&wt, "stray-2");
+        let stray = head(&wt);
+        sh_git(&wt, &["checkout", "-q", "w"]);
+        // What a branch has is no loss.
+        sh_git(&wt, &["checkout", "-q", "-b", "other"]);
+        commit(&wt, "kept-by-its-branch");
+        sh_git(&wt, &["commit", "-q", "--amend", "-m", "amended"]);
+        sh_git(&wt, &["checkout", "-q", "w"]);
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(!wt.exists(), "{:?}", pass.errors);
+        let kept = git_says(
+            &f.repo,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/pooltime/kept",
+            ],
+        );
+        assert_eq!(kept.lines().collect::<Vec<_>>(), [stray]);
+    }
+
+    #[test]
+    fn a_backup_ref_finds_a_name_beside_one_that_is_in_its_way() {
+        let f = tier_fixture(&["fix"]);
+        sh_git(
+            &f.repo,
+            &["update-ref", "refs/pooltime/kept/fix", &head(&f.repo)],
+        );
+        sh_git(&f.wt["fix"], &["branch", "-q", "-m", "fix", "old-fix"]);
+        sh_git(&f.wt["fix"], &["checkout", "-q", "-b", "fix/a"]);
+        let sha = head(&f.wt["fix"]);
+        age(&f.wt["fix"], 31 * DAY);
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(!f.wt["fix"].exists(), "{:?}", pass.errors);
+        let name = format!("refs/pooltime/kept/fix-a-{}", &sha[..12]);
+        assert_eq!(git_says(&f.repo, &["rev-parse", &name]).trim(), sha);
+    }
+
+    /// The machine at rest with no session on it, but for what `open` says, and a session that
+    /// takes up `taken` once the pass has judged.
+    struct Program {
+        open: Option<open_files::OpenFiles>,
+        taken: Option<&'static str>,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl Live for Program {
+        fn cwds(&self) -> Option<Vec<PathBuf>> {
+            Some(vec![])
+        }
+        fn commands(&self) -> Option<Vec<String>> {
+            Some(vec![])
+        }
+        fn snapshot(&self) -> live::Snapshot {
+            nobody().snapshot()
+        }
+        fn claims(&self) -> Option<claims::Claims> {
+            let n = self.asked.replace(self.asked.get() + 1);
+            let taken = self.taken.filter(|_| n > 0);
+            Some(claims::Claims(
+                taken.into_iter().map(str::to_owned).collect(),
+            ))
+        }
+        fn open(&self) -> Option<open_files::OpenFiles> {
+            self.open.clone()
+        }
+    }
+
+    #[test]
+    fn one_open_in_a_program_or_taken_up_meanwhile_stays() {
+        let f = unlisted(&["w"]);
+        let wt = f.wt["w"].clone();
+        let pass = |open, taken, idle| {
+            age(&wt, idle);
+            let live = Program {
+                open,
+                taken,
+                asked: Default::default(),
+            };
+            let r = run_pass_with(
+                &f.repos(),
+                &CleanupConfig::default(),
+                Some(&[]),
+                &HashMap::new(),
+                false,
+                SystemTime::now(),
+                None,
+                &live,
+                &Extras::default(),
+            );
+            r.worktrees[0].keep.join(", ")
+        };
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        let has_open = open_files::OpenFiles {
+            ids: Default::default(),
+            paths: [wt.join("base")].into(),
+        };
+        let nothing = Some(open_files::OpenFiles::default());
+        assert_eq!(
+            pass(Some(has_open), None, 400 * DAY),
+            "a program has it open"
+        );
+        // Unknown keeps only one that would go early.
+        assert_eq!(
+            pass(None, None, hours(5)),
+            "whether a program has it open is unknown"
+        );
+        let why = pass(nothing.clone(), Some("w"), hours(5));
+        assert!(why.contains("after a last check: idle 5h (< 1d)"), "{why}");
+        assert!(wt.is_dir());
+        assert_eq!(pass(nothing, None, hours(5)), "");
+        assert!(!wt.exists());
+    }
+
+    /// From Claude Code's own listing on: a session open in a terminal has its worktrees too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_in_a_terminal_and_former_ids_claim_worktrees() {
+        let d = tempfile::tempdir().unwrap();
+        let profile = d.path().join(".claude");
+        let project = profile.join("projects/-r-app");
+        std::fs::create_dir_all(&project).unwrap();
+        for id in ["term", "bg", "gone"] {
+            std::fs::write(
+                project.join(format!("{id}.jsonl")),
+                format!("{{\"cwd\":\"/r/app/.claude/worktrees/of-{id}\"}}\n"),
+            )
+            .unwrap();
+        }
+        let list = r#"[{"sessionId":"term","kind":"interactive","cwd":"/r/app"},{"sessionId":"bg","id":"abc","cwd":"/r/app"}]"#;
+        let mut cli = ClaudeCli::new(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("echo '{list}'"),
+        ]);
+        cli.config_dir = Some(profile);
+        let home = d.path().to_path_buf();
+        let claims = tokio::task::spawn_blocking(move || {
+            let mut fresh = Fresh::new(&[cli]);
+            fresh.home = Some(home);
+            fresh.claims()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let has = |n: &str| claims.has(&Path::new("/r/app/.claude/worktrees").join(n));
+        assert!(has("of-term") && has("of-bg") && !has("of-gone"));
     }
 
     #[test]

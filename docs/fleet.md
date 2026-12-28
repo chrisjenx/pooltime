@@ -4658,12 +4658,14 @@ The agent removes linked git worktrees, never a repo's main checkout, of every p
 How long one must sit untouched first depends on whether a session still has it.
 
 **No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
-not. A session has a worktree when it is listed (sleeping, done or stopped ones too) and works in it or
-its conversation names it, by whatever way; so does a background session of a Claude Code profile the
-agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7 days.
-When any of that can't be read, every worktree counts as had. A terminal session that was closed is not
-listed any more. Two kinds keep the limits below all the same: a subagent's never-pushed worktree,
-whose session may still take the work over, and one with a detached HEAD.
+not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
+terminal) and it, or a subagent of it, works in it or named it in a tool call; being in the output of a
+command, as in `git worktree list`, doesn't count. So does a background session of a Claude Code profile
+the agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7
+days. When any of that, or what programs have open, can't be read, no worktree goes early. A terminal
+session that was closed is not listed any more, and its worktree goes. A subagent's never-pushed
+worktree keeps its limit below, as its session may still take the work over; commits on a detached
+HEAD that nothing else has never go.
 
 **A session has it, or it was made by hand:** by removal tiers. The worktree falls under the first that fits:
 
@@ -4678,10 +4680,11 @@ whose session may still take the work over, and one with a detached HEAD.
 
 For every tier but merged and upstream gone the agent first writes a backup ref (a branch "on a
 remote" may only be on a stale remote-tracking ref, which the next `git fetch --prune` drops),
-`refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken; never moved),
+`refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken, with `-` for `/` if need be; never moved),
 in the repo, and reads it back; if it can't, the worktree stays. These refs are outside
 `refs/heads/`, so branch listings and `[gone]`-branch cleaners don't see or drop them:
-`git log refs/pooltime/kept/<branch>` shows the commits, `git branch <name> refs/pooltime/kept/<branch>`
+Commits made here that only the worktree's own history has (on a detached HEAD, say) get such a ref
+each, whatever the tier. `git log refs/pooltime/kept/<branch>` shows the commits, `git branch <name> refs/pooltime/kept/<branch>`
 brings one back, `git update-ref -d` drops one.
 
 Whatever the tier, a worktree is removed only when all of these hold:
@@ -4698,6 +4701,7 @@ Whatever the tier, a worktree is removed only when all of these hold:
   failing to say whether the branch was ever pushed;
 - it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
   then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
+- it holds no checked-out submodule (git doesn't remove such a worktree);
 - it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
@@ -4706,9 +4710,9 @@ Whatever the tier, a worktree is removed only when all of these hold:
   listed session (of any served profile) works in it, and no transcript under a served profile's
   `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
   session that started in the main checkout and moved into the worktree; a transcript that only
-  mentions the path in text doesn't count; a transcript that can't be read, or whose end is one
+  mentions the path in text doesn't count; subagents' transcripts do; a transcript that can't be read, or whose end is one
   line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
-  hashed folder name by its first 200 characters);
+  hashed folder name by its first 200 characters), and no process of this user has a file in it open;
 - it has been untouched for its limit (above).
 
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before
