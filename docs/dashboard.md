@@ -34,7 +34,9 @@ only from loopback (or, with remote admin on, from addresses its allow list admi
 
 To end every dashboard session (e.g. on a shared machine), delete `~/.pooltime/run/mgmt.key` and
 run `pooltime service restart`: the new worker makes a fresh key, and old cookies stop working. Requests whose `Host`/`Origin` is not `127.0.0.1:<port>` or `localhost:<port>` are
-refused.
+refused. The one exception is a management API call with no `Origin` that carries the pool's
+[remote admin key](remote-access.md#manage-a-pool-on-another-machine) from an allowed source: that
+is `pooltime` on another machine, not a browser.
 
 ![Overview](img/dashboard-overview.png)
 
