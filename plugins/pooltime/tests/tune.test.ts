@@ -72,6 +72,8 @@ function session(on: any, tune: object | string | undefined, world: World = {}) 
 }
 
 const set = (value: string, own: string | undefined, at = 900) => ({ value, at, own })
+// Ten minutes: how long a pick can't be tuned over.
+const HOLD = 600_000
 const BOTH = { model: set('sonnet', 'opus'), effort: set('low', 'high') }
 
 const start = ($: any) => $.session.start({ cwd: '/r', surface: 'terminal', isInteractive: true })
@@ -416,6 +418,13 @@ for (const [what, tune] of [
   })
 }
 
+test('a model that was never set here is the session\'s own', async ($, on) => {
+  const says = { ...KEPT, failed: { at: 950 } }
+  const { sent } = session(on, NOFLAG, { flags: [], says, model: 'fable-1' })
+  await step($, { model: 'fable-1' })
+  expect(sent).toEqual(['fable-1 high'])
+})
+
 test('a restored model that was set before the last one is not its own either', async ($, on) => {
   const world = { flags: [], model: OWN }
   const { files, sent } = session(on, NOFLAG, world)
@@ -477,8 +486,15 @@ for (const [text, runs] of PICKS) {
     await prints($, text, text.includes('auto') ? 'system' : 'user')
     await step($)
     expect(sent).toEqual([runs])
-    // What the fleet sets after that holds again.
-    files[TUNE] = JSON.stringify({ model: set('haiku', 'opus', 1001), effort: set('max', 'high', 1001) })
+    // What the fleet set before it knew of the pick doesn't.
+    const later = (at: number) =>
+      JSON.stringify({ model: set('haiku', 'opus', at), effort: set('max', 'high', at) })
+    files[TUNE] = later(1000 + HOLD)
+    await step($)
+    if (!runs.startsWith('sonnet')) expect(sent.at(-1)).toStartWith('opus-own')
+    if (!runs.endsWith('low')) expect(sent.at(-1)).toEndWith('high')
+    // What it sets ten minutes later holds again.
+    files[TUNE] = later(1001 + HOLD)
     await step($)
     expect(sent.at(-1)).toBe('haiku max')
   })

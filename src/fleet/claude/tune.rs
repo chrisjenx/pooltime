@@ -26,6 +26,8 @@ use crate::util::now_ms;
 
 const FILE: &str = "pooltime-tune.json";
 const HOOK_FILE: &str = "pooltime-tune.hook.json";
+/// How long what the owner picked can't be tuned over (ms). `HOLD` in tune.js is the same.
+pub(super) const HOLD_MS: u64 = 10 * 60_000;
 /// How long after its start a session without the hook may still be loading it (ms).
 const STARTING_MS: u64 = 60_000;
 
@@ -105,6 +107,11 @@ fn flag_changed(flag: &str, then: Option<&str>, now: &[String]) -> bool {
     !(flag == "--model" && then.is_none()) && flag_value(now, flag).as_deref() != then
 }
 
+/// Whether what was set `at` came before a pick, or within [`HOLD_MS`] of it.
+fn within(picked: u64, at: u64) -> bool {
+    picked > 0 && at <= picked + HOLD_MS
+}
+
 /// What a job's files say together.
 struct Files {
     tune: Tune,
@@ -121,10 +128,11 @@ impl Files {
         }
     }
 
-    /// What was set and not picked over by the owner since.
+    /// What was set and not picked over by the owner since. What was set within [`HOLD_MS`] of a
+    /// pick crossed with it: this side didn't know of the pick yet.
     fn standing(&self) -> [Option<&Set>; 2] {
         let holds = |s: &&Set, flag, picked: u64| {
-            s.at > picked && !flag_changed(flag, s.own.as_deref(), &self.flags)
+            !within(picked, s.at) && !flag_changed(flag, s.own.as_deref(), &self.flags)
         };
         let (t, picked) = (&self.tune, self.said.picked);
         [
@@ -155,6 +163,35 @@ impl Files {
         })
     }
 
+    /// When the owner last picked each, in the session or in a view.
+    fn picked(&self) -> Picked {
+        let (hook, view) = (self.said.picked, self.tune.picked);
+        Picked {
+            model: hook.model.max(view.model),
+            effort: hook.effort.max(view.effort),
+        }
+    }
+
+    /// Why nothing can be set at `now`: the owner picked a model or an effort less than
+    /// [`HOLD_MS`] ago.
+    fn held(&self, now: u64) -> Option<String> {
+        let picked = self.picked();
+        // One further ahead than that is from before the clock was set back.
+        let fresh = |at: u64| at > 0 && now < at + HOLD_MS && at < now + HOLD_MS;
+        let own = self.said.own.clone().unwrap_or_default().model;
+        let model = flag_value(&self.flags, "--model").or(own);
+        let effort = flag_value(&self.flags, "--effort");
+        let what = pick_words(
+            fresh(picked.model).then_some(model),
+            fresh(picked.effort).then_some(effort),
+        )?;
+        let at = picked.model.max(picked.effort);
+        Some(format!(
+            "the user picked {what} themselves, which took effect {}: {LEAVE_IT}",
+            ago(now.saturating_sub(at))
+        ))
+    }
+
     /// What came of earlier choices, for who sets a `model` and/or an `effort` now.
     fn earlier(&self, model: bool, effort: bool) -> Option<String> {
         let mut said = Vec::new();
@@ -165,28 +202,16 @@ impl Files {
             ));
         }
         let own = self.said.own.clone().unwrap_or_default();
-        let (t, hook) = (&self.tune, self.said.picked);
+        let (t, picks) = (&self.tune, self.picked());
         for (flag, set, picked, own, replaces) in [
-            (
-                "--model",
-                &t.model,
-                hook.model.max(t.picked.model),
-                own.model,
-                model,
-            ),
-            (
-                "--effort",
-                &t.effort,
-                hook.effort.max(t.picked.effort),
-                own.effort,
-                effort,
-            ),
+            ("--model", &t.model, picks.model, own.model, model),
+            ("--effort", &t.effort, picks.effort, own.effort, effort),
         ] {
             let since = set.as_ref().map_or(0, |s| s.at);
             let changed = set
                 .as_ref()
                 .is_some_and(|s| flag_changed(flag, s.own.as_deref(), &self.flags));
-            if picked <= since && !changed {
+            if !within(picked, since) && !changed {
                 continue;
             }
             let what = &flag[2..];
@@ -203,6 +228,31 @@ impl Files {
             });
         }
         (!said.is_empty()).then(|| said.join(" "))
+    }
+}
+
+const LEAVE_IT: &str = "leave it unless they ask for a change. fleet_tune can't change it for 10 \
+     minutes after that";
+
+/// `its model (opus) and its effort (max)`: what the owner picked, `Some(None)` for a default.
+fn pick_words(model: Option<Option<String>>, effort: Option<Option<String>>) -> Option<String> {
+    let said = |what, v: Option<Option<String>>| {
+        v.map(|v| format!("its {what} ({})", v.as_deref().unwrap_or("default")))
+    };
+    let both: Vec<String> = [said("model", model), said("effort", effort)]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!both.is_empty()).then(|| both.join(" and "))
+}
+
+/// `less than a minute ago`, `3 minutes ago`.
+fn ago(ms: u64) -> String {
+    match ms / 60_000 {
+        0 => "less than a minute ago".into(),
+        1 => "a minute ago".into(),
+        m if m < 120 => format!("{m} minutes ago"),
+        m => format!("{} hours ago", m / 60),
     }
 }
 
@@ -246,7 +296,8 @@ pub fn own_model(config_dir: &Path, job: &str) -> Option<String> {
         .filter(|m| !m.is_empty())
 }
 
-/// Set the model and/or effort of job `state` (`None` keeps); what came of earlier choices.
+/// Set the model and/or effort of job `state` (`None` keeps); what came of earlier choices. Refused
+/// for [`HOLD_MS`] after the owner's own pick.
 fn set(
     config_dir: &Path,
     job: &str,
@@ -255,21 +306,28 @@ fn set(
     effort: Option<&str>,
     by: &str,
 ) -> Result<Option<String>> {
-    let files = Files::read(config_dir, job, &state.respawn_flags);
-    let (picked, app) = (files.said.picked, files.tune.picked);
+    let mut files = Files::read(config_dir, job, &state.respawn_flags);
+    if files.held(now_ms()).is_some() {
+        // Picked after `state` was read, maybe: the flag is there before the hook's note.
+        if let Some(s) = super::state::read(config_dir, job) {
+            files.flags = s.respawn_flags;
+        }
+        bail!("{}", files.held(now_ms()).unwrap_or_default());
+    }
     let new = |value: Option<&str>, flag, picked: u64| {
         value.map(|v| Set {
             value: v.to_owned(),
             // Later than what it is to win over, also when the clock was set back.
-            at: now_ms().max(picked.max(files.failed_at()) + 1),
+            at: now_ms().max((picked + HOLD_MS).max(files.failed_at()) + 1),
             own: match flag {
                 "--model" => model::model_flag(&files.flags),
                 f => flag_value(&files.flags, f),
             },
         })
     };
-    let model_set = new(model, "--model", picked.model.max(app.model));
-    let effort_set = new(effort, "--effort", picked.effort.max(app.effort));
+    let picked = files.picked();
+    let model_set = new(model, "--model", picked.model);
+    let effort_set = new(effort, "--effort", picked.effort);
     // Before the first of them, the last answer is still on the session's own.
     let from = files.said.own.clone().unwrap_or_else(|| {
         if files.tune.model.is_some() || files.tune.effort.is_some() {
@@ -323,14 +381,15 @@ pub struct Carried {
     pub hook: Value,
 }
 
-/// What a move takes along of job `job`; `None` when nothing was ever set for it.
+/// What a move takes along of job `job`; `None` when nothing was ever set for it or picked in it.
 pub fn carry(config_dir: &Path, job: &str) -> Option<Carried> {
     let tune: Value = load(config_dir, job, FILE);
     let mut hook: Value = load(config_dir, job, HOOK_FILE);
     if let Some(h) = hook.as_object_mut() {
         h.remove("pid");
     }
-    tune.is_object().then_some(Carried { tune, hook })
+    let is_picked = hook.get("picked").is_some();
+    (tune.is_object() || is_picked).then_some(Carried { tune, hook })
 }
 
 /// Put what a move brought into the folder of job `job`, before its process starts there; without
@@ -410,9 +469,15 @@ impl ClaudeCli {
                  the model you want"
             );
         }
-        let (m, e) = model::waiting(&row.session_id);
-        if (m && model.is_some()) || (e && effort.is_some()) {
-            bail!("the user just picked another one for it, which applies once its work has ended");
+        // However long ago: it was never in force.
+        if let Some(p) = model::waiting(&row.session_id) {
+            let named = |v: Option<String>| v.map(|v| Some(v).filter(|v| v != "default"));
+            let what = pick_words(named(p.model), named(p.effort)).unwrap_or_default();
+            bail!(
+                "the user picked {what} themselves {}, which applies once its work has ended: \
+                 {LEAVE_IT}",
+                ago(now_ms().saturating_sub(p.since))
+            );
         }
         let (m, e, b) = (
             model.map(str::to_owned),

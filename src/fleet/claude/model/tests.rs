@@ -169,6 +169,12 @@ fn info_reads_flags_env_and_answer() {
         }
     );
     assert_eq!(info("sid-none", None, None, None), ModelInfo::default());
+    let flags = ["--launch-model-request", "default", "--model", "claude-x"];
+    let job = JobState {
+        respawn_flags: flags.map(str::to_owned).to_vec(),
+        ..Default::default()
+    };
+    assert_eq!(info("sid-none", Some(&job), None, None).model_flag, None);
 }
 
 /// A fake `claude`: logs its argv, serves `agents.json`, fails `stop` of job `boom`.
@@ -649,9 +655,11 @@ async fn a_choice_in_a_view_wins_over_a_tune() {
     let got = cli.set_model(&f.sid, Some("haiku"), None).await;
     assert_eq!(got.unwrap(), model_change::AFTER_TURN);
     let e = tune(Some("opus"), None).await.unwrap_err();
-    assert!(e.to_string().contains("the user just picked"), "{e}");
-    // The other one is free.
-    tune(None, Some("max")).await.unwrap();
+    let said =
+        "the user picked its model (haiku) themselves less than a minute ago, which applies \
+                once its work has ended: leave it unless they ask for a change.";
+    assert!(e.to_string().starts_with(said), "{e}");
+    assert!(tune(None, Some("max")).await.is_err());
 
     f.set_state("done", true);
     cli.apply_pending(&cli.list().await.unwrap());
@@ -660,5 +668,10 @@ async fn a_choice_in_a_view_wins_over_a_tune() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     f.set_state("done", false);
-    assert_eq!(tuned().await, Some((None, Some("max".into()))));
+    assert_eq!(tuned().await, Some((None, Some("low".into()))));
+    let e = tune(Some("opus"), None).await.unwrap_err().to_string();
+    assert!(
+        e.contains("its model (haiku) themselves, which took"),
+        "{e}"
+    );
 }

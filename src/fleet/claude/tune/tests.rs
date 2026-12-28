@@ -79,6 +79,37 @@ impl Job {
         (t.model, t.effort)
     }
 
+    /// As if all that happened to it had been an hour earlier.
+    fn an_hour_later(&self) {
+        let back = |v: &mut Value| {
+            if let Some(at) = v.as_u64() {
+                *v = json!(at.saturating_sub(3_600_000));
+            }
+        };
+        let (mut tune, mut hook) = (self.file(FILE), self.file(HOOK_FILE));
+        for f in [&mut tune, &mut hook] {
+            for key in ["/model/at", "/effort/at", "/failed/at"] {
+                f.pointer_mut(key).map(back);
+            }
+            for key in ["/picked/model", "/picked/effort"] {
+                f.pointer_mut(key).map(back);
+            }
+        }
+        for (name, v) in [(FILE, tune), (HOOK_FILE, hook)] {
+            if v.is_object() {
+                self.put(name, v);
+            }
+        }
+    }
+
+    /// Why nothing can be set for it now.
+    fn refuses(&self) -> String {
+        let before = self.file(FILE);
+        let e = super::set(self.cfg(), "abc", &self.state(), Some("sonnet"), None, "x");
+        assert_eq!(self.file(FILE), before);
+        e.unwrap_err().to_string()
+    }
+
     fn file(&self, name: &str) -> Value {
         load(self.cfg(), "abc", name)
     }
@@ -103,6 +134,8 @@ fn the_plugin_loads_a_hook_that_uses_these_files() {
     for name in [FILE, HOOK_FILE] {
         assert!(js.contains(&format!("\"{name}\"")), "{name}");
     }
+    assert!(js.contains("const HOLD = 10 * 60_000;"));
+    assert_eq!(HOLD_MS, 10 * 60_000);
 }
 
 #[test]
@@ -150,6 +183,7 @@ fn a_later_pick_wins_and_a_still_later_tune_wins_over_that() {
         json!({"pid": 7, "picked": {"model": later()}, "own": {"model": "claude-opus-5-5"}}),
     );
     assert_eq!(job.on(), (None, some("low")));
+    job.an_hour_later();
     // The caller hears of it, whether it stays or not.
     let stays = job.set(None, Some("max")).unwrap();
     assert_eq!(
@@ -192,12 +226,92 @@ fn a_pick_in_a_view_takes_back_what_was_set() {
     // The same model as before: the flags don't tell.
     picked(job.cfg(), "abc", true, false).unwrap();
     assert_eq!(job.on(), (None, some("low")));
+    job.an_hour_later();
     let over = job.set(Some("sonnet"), None).unwrap();
     assert_eq!(
         over,
         "The user had picked its model (opus) themselves: this replaces it."
     );
     assert_eq!(job.on(), (some("sonnet"), some("low")));
+}
+
+#[test]
+fn what_the_owner_picked_cant_be_tuned_over_for_ten_minutes() {
+    const MIN: u64 = 60_000;
+    let job = Job::new(json!(["--model", "opus", "--effort", "max"]));
+    let typed = |ago: u64| {
+        let at = now_ms() - ago;
+        job.put(HOOK_FILE, json!({"pid": 7, "picked": {"model": at}}));
+    };
+    typed(0);
+    assert_eq!(
+        job.refuses(),
+        "the user picked its model (opus) themselves, which took effect less than a minute ago: \
+         leave it unless they ask for a change. fleet_tune can't change it for 10 minutes after that"
+    );
+    typed(9 * MIN);
+    assert!(job.refuses().contains("took effect 9 minutes ago"));
+    // The effort alone neither: the pick was for the session.
+    assert!(super::set(job.cfg(), "abc", &job.state(), None, Some("low"), "x").is_err());
+    // In a view.
+    typed(20 * MIN);
+    picked(job.cfg(), "abc", false, true).unwrap();
+    assert!(job.refuses().contains("picked its effort (max) themselves"));
+    picked(job.cfg(), "abc", true, true).unwrap();
+    assert!(job
+        .refuses()
+        .contains("its model (opus) and its effort (max)"));
+    job.flags(json!([]));
+    assert!(job
+        .refuses()
+        .contains("its model (default) and its effort (default)"));
+    // After that it works, and says so.
+    let job = Job::new(json!(["--model", "opus"]));
+    let at = now_ms() - 10 * MIN - 1;
+    job.put(HOOK_FILE, json!({"pid": 7, "picked": {"model": at}}));
+    assert_eq!(
+        job.set(Some("sonnet"), None).unwrap(),
+        "The user had picked its model (opus) themselves: this replaces it."
+    );
+    assert_eq!(job.on().0, some("sonnet"));
+}
+
+/// The hook notes a pick a moment after it is made.
+#[test]
+fn a_tune_that_crossed_with_a_pick_does_not_hold() {
+    let job = Job::new(json!(["--model", "opus"]));
+    job.set(Some("sonnet"), Some("low"));
+    let at = job.file(FILE)["model"]["at"].as_u64().unwrap();
+    let hook = |picked: u64| json!({"pid": 7, "picked": {"model": picked}});
+    job.put(HOOK_FILE, hook(at - 12));
+    assert_eq!(job.on(), (None, some("low")));
+    // The next one hears of the pick.
+    job.an_hour_later();
+    let note = job.set(Some("sonnet"), None).unwrap();
+    assert!(note.contains("picked its model (opus)"), "{note}");
+    job.put(HOOK_FILE, hook(at - HOLD_MS - 3_600_000));
+    assert_eq!(job.on().0, some("sonnet"));
+}
+
+#[test]
+fn a_clock_that_was_set_back_blocks_nothing() {
+    let job = Job::new(json!(["--model", "opus"]));
+    let ahead = now_ms() + 24 * 3_600_000;
+    job.put(HOOK_FILE, json!({"pid": 7, "picked": {"model": ahead}}));
+    job.set(Some("sonnet"), None);
+    assert_eq!(job.on().0, some("sonnet"));
+}
+
+#[test]
+fn a_pick_goes_along_with_a_move() {
+    let (from, to) = (Job::new(json!([])), Job::new(json!([])));
+    from.put(HOOK_FILE, json!({"pid": 7}));
+    assert_eq!(carry(from.cfg(), "abc"), None);
+    let hook = json!({"pid": 7, "picked": {"model": now_ms()}});
+    from.put(HOOK_FILE, hook);
+    let carried = carry(from.cfg(), "abc").unwrap();
+    restore(to.cfg(), "abc", Some(&carried)).unwrap();
+    assert!(to.refuses().contains("the user picked its model"));
 }
 
 #[test]

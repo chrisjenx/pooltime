@@ -15,6 +15,9 @@ const TUNE = "pooltime-tune.json";
 const HOOK = "pooltime-tune.hook.json";
 // Requests in a row that go unanswered while the session's own choice answers.
 const MISSES = 2;
+// How long what the owner picked can't be tuned over (ms). What was set within it crossed with the
+// pick: the agent refuses it once it knows. `HOLD_MS` in tune.rs is the same.
+const HOLD = 10 * 60_000;
 
 // This process's job folder and what HOOK says; null when the process isn't the job's own: one
 // that a session starts (`claude -p` in Bash) has its $CLAUDE_JOB_DIR, and may have its id.
@@ -92,7 +95,8 @@ function effective(tune, says, flags) {
   for (const key of ["model", "effort"]) {
     const { value, at, own = null } = tune[key] ?? {};
     if (typeof value !== "string") continue;
-    if (at <= Math.max(says.picked?.[key] ?? 0, says.failed?.at ?? 0)) continue;
+    const picked = says.picked?.[key];
+    if ((picked && at <= picked + HOLD) || at <= (says.failed?.at ?? 0)) continue;
     // Picked while this hook was off: Claude Code keeps picks in these flags. It adds a
     // `--model` by itself to a session that had none.
     const unknown = !flags || (key === "model" && own === null);

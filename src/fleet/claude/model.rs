@@ -228,11 +228,9 @@ pub fn info(
     }
 }
 
-/// Which of model and effort the user set in a view for the session, still waiting for its work
-/// to end.
-pub(super) fn waiting(session_id: &str) -> (bool, bool) {
-    let waits = pending_of(session_id).filter(|p| p.error.is_none());
-    waits.map_or((false, false), |p| (p.model.is_some(), p.effort.is_some()))
+/// What the user set in a view for the session, still waiting for its work to end.
+pub(super) fn waiting(session_id: &str) -> Option<PendingModel> {
+    pending_of(session_id).filter(|p| p.error.is_none())
 }
 
 fn pending_of(session_id: &str) -> Option<PendingModel> {

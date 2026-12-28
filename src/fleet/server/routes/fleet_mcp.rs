@@ -281,7 +281,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_tune",
-            "description": "Change the model and/or effort of a running Claude Code session in this profile, on any fleet machine, for the work it has left: down to a smaller model or a lower effort once the hard part is over (watching CI, merging), or up. Nothing restarts: a model applies from its next request, an effort from its next turn (a turn under way keeps its effort), and its subagents and background commands go on as they are. Only this session changes, never the profile's defaults, and what the user picks in it later wins. It answers what the session ran on, when the change applies and how large its conversation is: another model reads all of that anew once, so for a long conversation with little left to do, a small new session may be cheaper. Refused for a model too small for the conversation, and for a session that has run since before pooltime could do this.",
+            "description": "Change the model and/or effort of a running Claude Code session in this profile, on any fleet machine, for the work it has left: down to a smaller model or a lower effort once the hard part is over (watching CI, merging), or up. Nothing restarts: a model applies from its next request, an effort from its next turn (a turn under way keeps its effort), and its subagents and background commands go on as they are. Only this session changes, never the profile's defaults, and what the user picks for it themselves wins: for 10 minutes after that it refuses, so leave their pick alone unless they ask. It answers what the session ran on, when the change applies and how large its conversation is: another model reads all of that anew once, so for a long conversation with little left to do, a small new session may be cheaper. Refused for a model too small for the conversation, and for a session that has run since before pooltime could do this.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3496,7 +3496,9 @@ mod tests {
         );
         m1.capabilities = all;
         m2.capabilities.retain(|c| c != capability::MOVE_RESUMED);
-        state.registry().report("mini-1", m1, Instant::now());
+        state
+            .registry()
+            .report("mini-1", m1.clone(), Instant::now());
         state
             .registry()
             .report("mini-2", m2.clone(), Instant::now());
@@ -3524,9 +3526,18 @@ mod tests {
         able.capabilities.push(capability::TUNE.into());
         state.registry().report("mini-2", able, Instant::now());
         let dry = json!({"to": "mini-2", "session": "s-now", "check": true});
-        let r = move_call(&state, &laptop, dry).await;
+        let r = move_call(&state, &laptop, dry.clone()).await;
         assert!(!result_text(&r).contains("fleet_tune"), "{r}");
         state.registry().report("mini-2", m2, Instant::now());
+        // Nor of a tune that went unanswered: it is over already.
+        let mut over = m1.clone();
+        let info = over.sessions[0].model_info.as_mut().unwrap();
+        info.tuned.as_mut().unwrap().failed = Some(1);
+        state.registry().report("mini-1", over, Instant::now());
+        let r = move_call(&state, &laptop, dry).await;
+        assert!(result_text(&r).contains("can move"), "{r}");
+        assert!(!result_text(&r).contains("fleet_tune"), "{r}");
+        state.registry().report("mini-1", m1, Instant::now());
         let r = move_call(&state, &laptop, json!({"to": "mini-2", "session": "s-now"})).await;
         assert_eq!(r["isError"], false, "{r}");
         let moved: Vec<String> = state
@@ -3535,8 +3546,8 @@ mod tests {
             .iter()
             .map(|m| m.session_id.clone())
             .collect();
-        // (Its two dry runs above, and this one.)
-        assert_eq!(moved.len(), 3, "the move goes by the session's first id");
+        // (Its three dry runs above, and this one.)
+        assert_eq!(moved.len(), 4, "the move goes by the session's first id");
         let t = result_text(&r);
         assert!(
             t.starts_with("Moving \"watch slack\" from mini-1 to mini-2 (move m"),

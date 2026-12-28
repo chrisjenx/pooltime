@@ -1751,9 +1751,12 @@ job's folder
   check say so.
 - A session that has no `--model` stays on the tuned model if the plugin is off when it wakes up:
   Claude Code takes the model of its last answer.
-- What you pick later wins, in the session (`/model`, `/effort`) and in the app; a choice made in the
-  app that still waits for the turn's end can't be tuned over. The next `fleet_tune` says what you had
-  picked.
+- What you pick later wins, in the session (`/model`, `/effort`) and in a view, and stays: for 10
+  minutes after it took effect, `fleet_tune` refuses to change that session's model or effort, says
+  what you picked and how long ago, and tells its caller to leave it unless you ask. The same while a
+  choice made in a view still waits for the session's work to end. After that it works, and its answer
+  says that it replaced your pick. A pick made while the plugin's hook was off shows only in the
+  session's flags, with no time: that one doesn't hold it back.
 - A request that goes unanswered goes out again on the session's own model and effort. After two in a
   row the session stays on its own, and the next `fleet_tune` says so.
 - Claude Code's own fallback model stands. Compaction goes by the window of the model Claude Code
