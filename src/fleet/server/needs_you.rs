@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::Context;
 use rusqlite::{params, Connection};
 
+use super::told_news::Told;
 use super::FleetState;
 use crate::fleet::proto::{FlagSource, NeedsYou};
 
@@ -26,8 +27,13 @@ const DELAY: Duration = Duration::from_secs(120);
 /// How long what is known of a session no machine lists is kept.
 const KEEP: Duration = Duration::from_secs(90 * 24 * 3600);
 
-/// The tables of `fleet.db` that say something of a session's flags.
-const TABLES: [&str; 3] = ["needs_you", "needs_you_dismissed", "needs_you_told"];
+/// The tables of `fleet.db` that say something of a session's flags, or its news.
+const TABLES: [&str; 4] = [
+    "needs_you",
+    "needs_you_dismissed",
+    "needs_you_told",
+    "session_news",
+];
 
 /// The agent's flag among those the owner was told of, which are else named by their shell.
 pub(super) const AGENTS: &str = "";
@@ -71,6 +77,11 @@ impl NeedsYouStore {
                  shell_id TEXT NOT NULL,
                  at INTEGER NOT NULL,
                  PRIMARY KEY (session_id, shell_id)
+             );
+             CREATE TABLE IF NOT EXISTS session_news (
+                 session_id TEXT PRIMARY KEY,
+                 told TEXT NOT NULL,
+                 at INTEGER NOT NULL
              );",
         )?;
         let cutoff = crate::util::now_ms().saturating_sub(KEEP.as_millis() as u64);
@@ -170,6 +181,27 @@ impl NeedsYouStore {
             tx.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [id])?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// What the sessions told their owner, by session id.
+    pub fn news(&self) -> anyhow::Result<HashMap<String, Told>> {
+        let told = self.pairs("SELECT session_id, told FROM session_news")?;
+        // One this build can't read is left out.
+        let read = |(id, t): (String, String)| Some((id, serde_json::from_str(&t).ok()?));
+        Ok(told.into_iter().filter_map(read).collect())
+    }
+
+    /// Keep what session `id` told its owner; `None`: nothing of it shows any more.
+    pub fn put_news(&self, id: &str, told: Option<&Told>) -> anyhow::Result<()> {
+        let conn = self.conn();
+        match told {
+            Some(t) => conn.execute(
+                "INSERT OR REPLACE INTO session_news (session_id, told, at) VALUES (?1, ?2, ?3)",
+                params![id, serde_json::to_string(t)?, crate::util::now_ms() as i64],
+            )?,
+            None => conn.execute("DELETE FROM session_news WHERE session_id = ?1", [id])?,
+        };
         Ok(())
     }
 

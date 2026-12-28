@@ -26,6 +26,8 @@ use super::covers;
 use super::needs_you::AGENTS;
 use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
+use super::push::watch::info_busy;
+use super::told_news::Told;
 use crate::fleet::proto::{
     capability, server_capability, Automated, Command, CommandResult, FlagSource, FleetSession,
     MachineInfo, MachineReport, Moving, NeedsYou, Placement, QueuedCommand, SessionInfo, ShellWait,
@@ -293,6 +295,10 @@ pub struct Registry {
     automated: HashMap<String, Automated>,
     /// The flags agents raised for their sessions, by session id.
     needs_you: HashMap<String, NeedsYou>,
+    /// What the sessions told their owner, by session id.
+    news: HashMap<String, Told>,
+    /// Those whose news is another than was last written down ([`Registry::news_changed`]).
+    news_changed: HashSet<String>,
     /// The shells whose flags the owner dismissed, by session id.
     dismissed_shells: HashMap<String, HashSet<String>>,
     /// The flags the owner was told of, by session id: shell ids, and [`AGENTS`].
@@ -385,6 +391,11 @@ pub fn named<'a>(
     })
 }
 
+/// Whether `s` waits for an answer from its owner, to a question of its own or on its board.
+fn asks_owner(s: &SessionInfo) -> bool {
+    covers::asks(s) || (s.board.as_ref()).is_some_and(|b| b.live && b.waiting > 0)
+}
+
 impl Registry {
     pub fn new(stale_after: Duration) -> Registry {
         Registry {
@@ -417,6 +428,8 @@ impl Registry {
             placements: HashMap::new(),
             automated: HashMap::new(),
             needs_you: HashMap::new(),
+            news: HashMap::new(),
+            news_changed: HashSet::new(),
             dismissed_shells: HashMap::new(),
             told_flags: HashMap::new(),
             delayed_shells: HashMap::new(),
@@ -499,10 +512,87 @@ impl Registry {
     /// `session_id`'s agent needs the owner, or (`None`) no longer does.
     pub fn set_needs_you(&mut self, session_id: &str, flag: Option<NeedsYou>) {
         match flag {
-            Some(f) => self.needs_you.insert(session_id.to_owned(), f),
+            Some(f) => {
+                self.outdate_news(session_id);
+                self.needs_you.insert(session_id.to_owned(), f)
+            }
             None => self.needs_you.remove(session_id),
         };
         self.version = self.version.wrapping_add(1);
+    }
+
+    /// What the sessions had told when the server stopped.
+    pub fn set_news(&mut self, news: HashMap<String, Told>) {
+        self.news = news;
+    }
+
+    /// `session_id` tells its owner `text`. When.
+    pub fn tell_news(&mut self, session_id: &str, text: &str) -> u64 {
+        let row = self.session_named(session_id, Instant::now());
+        let asks = row.is_some_and(|s| asks_owner(&s.info));
+        let told = Told::new(self.news.get(session_id), text, asks);
+        let at = told.at();
+        self.news.insert(session_id.to_owned(), told);
+        self.note_news(session_id);
+        at
+    }
+
+    /// The owner saw the news of `session_id` up to that of `at`. Whether that changes anything.
+    pub fn see_news(&mut self, session_id: &str, at: u64) -> bool {
+        let seen = self.news.get_mut(session_id).is_some_and(|t| t.see(at));
+        if seen {
+            self.note_news(session_id);
+        }
+        seen
+    }
+
+    /// Whether the owner has still to see the news `session_id` told at `at`.
+    pub fn news_unseen(&self, session_id: &str, at: u64) -> bool {
+        self.news.get(session_id).is_some_and(|t| t.has_unseen(at))
+    }
+
+    /// `session_id` has something newer to show than its news.
+    fn outdate_news(&mut self, session_id: &str) {
+        if self.news.get_mut(session_id).is_some_and(Told::outdate) {
+            self.note_news(session_id);
+        }
+    }
+
+    /// The news of `session_id` changed: the views hear of it, and it is to be written down.
+    fn note_news(&mut self, session_id: &str) {
+        if self.news.get(session_id).is_some_and(Told::is_done) {
+            self.news.remove(session_id);
+        }
+        self.news_changed.insert(session_id.to_owned());
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// The news that changed since this was last asked; `None`: nothing of it shows any more.
+    pub fn news_changed(&mut self) -> Vec<(String, Option<Told>)> {
+        let ids = std::mem::take(&mut self.news_changed);
+        let with = |id: String| (id.clone(), self.news.get(&id).cloned());
+        ids.into_iter().map(with).collect()
+    }
+
+    /// Go by `machine`'s report what the sessions it holds have to show that is newer than their
+    /// news.
+    fn follow_news(&mut self, machine: &str, now: Instant) {
+        let held = |r: &Row| r.machine == machine && !r.handed;
+        let rows: Vec<_> = (self.rows(now).into_iter())
+            .filter(|r| held(r) && self.news.contains_key(&r.info.session_id))
+            .map(|r| {
+                let text = r.info.detail.as_deref().unwrap_or_default();
+                let has_text = !text.trim().is_empty();
+                let id = r.info.session_id.clone();
+                (id, info_busy(r.info), asks_owner(r.info), has_text)
+            })
+            .collect();
+        for (id, busy, asks, has_text) in rows {
+            let told = self.news.get_mut(&id);
+            if told.is_some_and(|t| t.reported(busy, asks, has_text)) {
+                self.note_news(&id);
+            }
+        }
     }
 
     /// The flag `session_id`'s agent raised.
@@ -591,6 +681,8 @@ impl Registry {
     /// last reported of it, or a dismissed one would show until the next report.
     pub fn forget_needs_you(&mut self, session_id: &str) {
         self.needs_you.remove(session_id);
+        self.news.remove(session_id);
+        self.news_changed.remove(session_id);
         self.dismissed_shells.remove(session_id);
         self.told_flags.remove(session_id);
         self.shown_shells.remove(session_id);
@@ -626,6 +718,10 @@ impl Registry {
             b.covers = Vec::new();
         }
         info.automated = self.automated(&info.session_id).cloned();
+        let told = self.news.get(&info.session_id);
+        info.news = told
+            .filter(|_| info.automated.is_none())
+            .and_then(Told::shown);
         // The agent's flag blocks the session too once all that runs is a shell that waits on the
         // owner, or any one shell: nobody may have looked yet what that does.
         let only = |w: &ShellWait| w.only_work && !w.ended;
@@ -701,7 +797,12 @@ impl Registry {
             .collect();
         for (id, shell) in shown {
             match shell {
-                Some(shell) => self.shown_shells.insert(id, shell),
+                Some(shell) => {
+                    if self.shown_shells.get(&id) != Some(&shell) {
+                        self.outdate_news(&id);
+                    }
+                    self.shown_shells.insert(id, shell)
+                }
                 None => self.shown_shells.remove(&id),
             };
         }
@@ -847,6 +948,7 @@ impl Registry {
         }
         self.note_dialogs(name, known.then_some(now), now);
         self.note_shown(now);
+        self.follow_news(name, now);
         let machines = &self.machines;
         let listed = |id: &String| {
             let mut all = machines.values().flat_map(|e| &e.report.sessions);

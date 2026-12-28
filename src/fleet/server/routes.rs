@@ -644,6 +644,7 @@ async fn report(
     if let Err(e) = state.settle_pins() {
         tracing::warn!("a new pin's place: {e:#}");
     }
+    state.keep_news();
     state.bump();
     // Every report, even one listing none: a kept old copy no longer listed is gone.
     state.feed_moves(&p.name, moves);
@@ -1323,6 +1324,28 @@ fn dismiss_flag(
     })
 }
 
+/// `POST /fleet/v1/sessions/{id}/news`: the owner saw the session's news, up to the one told at
+/// `seen`. The server's own, as for a flag; fine when that was seen already.
+async fn see_news(
+    state: &FleetState,
+    session_id: &str,
+    body: &[u8],
+) -> Result<CommandOutcome, ApiError> {
+    let req: crate::fleet::proto::NewsSeen = json_body(body, r#"{"seen": 1766966400000000}"#)?;
+    let row = state.registry().listed(session_id, Instant::now());
+    let row =
+        row.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no machine has that session"))?;
+    state.see_news(&row.info.session_id, req.seen).await;
+    Ok(CommandOutcome {
+        machine: row.machine,
+        result: crate::fleet::proto::CommandResult {
+            ok: true,
+            ..Default::default()
+        },
+        placement: None,
+    })
+}
+
 /// Move a pinned session in the fleet's order, and in its own machine's pin list to match (what
 /// `claude agents` there shows; the fleet's order holds even when that fails).
 async fn move_pin(
@@ -1402,6 +1425,9 @@ async fn session_action(
     }
     if action == "needs-you" {
         return dismiss_flag(&state, &session_id, &body).map(Json);
+    }
+    if action == "news" {
+        return see_news(&state, &session_id, &body).await.map(Json);
     }
     if action == "pin_order" {
         return move_pin(&state, &session_id, &body).await.map(Json);
