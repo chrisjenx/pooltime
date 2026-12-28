@@ -111,6 +111,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::CLONE,
         capability::HOME_FOLDER,
         capability::SESSION_MODEL,
+        capability::TUNE,
         capability::RESPAWN,
         capability::REMOVE_FINISHED,
     ]
@@ -170,6 +171,14 @@ pub fn add_moves(
 pub fn add_dialogs(report: &mut MachineReport, listening: bool) {
     if listening {
         report.capabilities.push(capability::DIALOG_ANSWERS.into());
+    }
+}
+
+/// The prompts part of a report: whether a view can allow or deny one (`listening`, as for
+/// [`add_dialogs`]).
+pub fn add_prompts(report: &mut MachineReport, listening: bool) {
+    if listening {
+        report.capabilities.push(capability::PROMPT_ANSWERS.into());
     }
 }
 
@@ -464,6 +473,7 @@ mod tests {
             "clone",
             "home_folder",
             "session_model",
+            "tune",
             "respawn",
             "remove_finished",
             "tunnel",

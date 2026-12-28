@@ -539,6 +539,7 @@ answers = true                    # false: an answer from a view goes as one tex
 [prompts]                         # see "Entering a worktree without asking"
 own_worktrees = false             # true: entering a worktree of the same project needs no yes, in
                                   # any project; ["owner/repo"]: in these GitHub projects
+answers = false                   # true: a view can allow or deny a prompt, see "Allow and Deny from a view"
 
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
@@ -810,8 +811,9 @@ The pooltime plugin's hook gives the answer, for that one time, and only when al
   `.claude/worktrees/` of the main checkout or of another such worktree.
 - The folder the session was started in is the top of one of these. A session started in a subfolder, or in a worktree
   somewhere else, keeps its prompt, and so does one started in another project that is checked out inside this one.
-  The exception is a clone right in this project's `.claude/worktrees/` that has git list it as a worktree here (a
-  session in it can do that): it can't be told from one.
+  One exception is a clone right in this project's `.claude/worktrees/` that has git list it as a worktree here (a
+  session in it can do that): it can't be told from one. Another is a session that moves this project's whole checkout
+  to where it was started itself, and repairs git's list.
 
 In any other case the prompt stays as it is, for you: also when git is missing, fails or takes over 5 s, when the
 settings can't be read, and in the `dontAsk` mode, where Claude Code refuses instead of asking.
@@ -821,6 +823,97 @@ turn this on, as they could bring a hook of their own that says yes.
 
 It needs the pooltime plugin in the profile. A session that runs already gets the hook once it is restarted or you type
 `/reload-plugins` there.
+
+### Allow and Deny from a view
+
+A session that asks for a permission stands still until somebody answers. With this in the `agent.toml` of its
+machine, and the agent restarted, the owner's views can answer without opening the session:
+
+```toml
+[prompts]
+answers = true
+```
+
+It is off until you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
+once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far this is the agent's and the server's part: `pooltime view` and the phone app
+don't have the two buttons yet, and only name the session as one that needs input, as always.
+
+As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
+prompt. A session has `prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
+ask. That a view gets when it asks (`prompt_answers` in `server_capabilities`):
+
+```
+GET /fleet/v1/sessions/{id}/prompt
+{"prompts": [{"id": "p3f…", "digest": "9c1…", "tool": "Bash",
+              "input": [{"name": "command", "type": "string", "text": "git push", "length": 8, "lines": 1},
+                        {"name": "timeout", "type": "number", "text": "5", "length": 1, "lines": 1}],
+              "cwd": "/home/me/shop", "agent": "general-purpose", "asked_at": 1798421486885, "allowable": true}]}
+```
+
+- `input` is the whole call, field by field: a text as it is, anything else as JSON. Show all of it, line ends and runs
+  of spaces too. `type` tells a text `5` from the number, and a text with JSON in it from an object: `string`, `number`,
+  `boolean`, `null`, `array` or `object`. `length` (in characters) and `lines` are those of the `text`, so that a view
+  can say how much there is to read. `agent` is the kind of subagent that asks, left out for the session itself.
+- Claude Code's reason for asking isn't there: it tells the hook none.
+- `allowable: false` means that this is not all of it, and `gap` says why: `hidden` (something looks like a credential
+  and is masked), `unseen` (it has characters that don't show, or not as what they are) or `cut` (over 32 KB). Then it
+  can only be denied, or answered in the session.
+- `hints`, left out when there are none, names what is easily overlooked in a call that is all there: `blank_run` (three
+  blank lines or 40 columns of blanks in a row, so the rest may be out of sight) and `odd_characters` (one that isn't
+  ASCII in a word, path or option with ones that are). Say so beside the prompt, also for one you don't know.
+- `odd`, in a field that has such characters, names the first 200, for a view to mark: `{"at": 5, "char": "а"}`, where
+  `at` counts the characters (Unicode scalar values, not UTF-16 units) before it in `text`. Many are harmless, as the
+  `ü` in `für` is. And it is no proof that the rest is what it looks like: a whole word in look-alike letters isn't
+  named, nor is a look-alike within ASCII, such as `l` for `1`.
+- A call that not everybody reads the same, with a key twice in an object, say, isn't offered here at all.
+
+The answer names the prompt and its digest, and nothing else is taken:
+
+```
+POST /fleet/v1/sessions/{id}/prompt
+{"id": "p3f…", "digest": "9c1…", "decision": "allow"}
+```
+
+Allow is for this one call: no rule is kept and no mode changes. Deny tells Claude `The user denied this in pooltime.`,
+and it goes on without. The first answer counts, here or in the session.
+
+`200` means that the session took the answer. For a denied call, Claude was told so. For an allowed one, it has a result, or
+the session no longer stands at a permission prompt; for a subagent's, which the session didn't show before, that is
+looked at after 2 s. It doesn't mean that the call is done, or that it worked.
+
+| Refused with | When |
+|---|---|
+| `400` | the body has more or less than those three |
+| `403` | it isn't a view's own token: a machine's, or a plugin's |
+| `409`, `code: "moved_on"` | no such prompt waits there now, or it is another one than you were shown |
+| `409`, `code: "answered_first"` | it was answered before; yours was not used |
+| `409`, `code: "not_whole"` | Allow for one with `allowable: false` |
+| `409`, `code: "no_hook"`, `"moving"` or `"unsupported"` | the hook ended, the session is moving, or its machine doesn't take answers |
+| `504`, `code: "unsure"` | it was handed over, and the session didn't show that it took it: look there first |
+
+**A subagent's prompt.** Claude Code shows the prompt of a subagent in the background only once the hooks beside it are
+done, so a hook that waits hides it in the session. The hook therefore waits only while the owner sees the prompt
+elsewhere: the fleet server lists it (the agent asks every 3 s), and nobody has the session open. Meanwhile the session
+is reported as one at a permission prompt, with push and reminders as for any other. The hook lets go, and the prompt
+comes up in the session, when somebody opens it, from a view or on the machine, when the server or the agent is gone,
+when the agent hangs (it has to say every 3 s that it is there, and the hook goes after 10 s without), on any error, and
+when the session is stopped, restarted or moved. `claude agents` on the machine itself lists such a
+session as working until you open it.
+
+**Who can answer.** Only the owner's own views and apps. There is no tool for sessions, a machine's token is refused,
+and so are the plugins'. So pooltime gives no session a way to allow what another one asks. It is no wall between
+programs of one user: on a machine where you use `pooltime view`, a program that runs as you can read the view's token,
+which the [guard rules](secrets.md) keep sessions from; one can take the place of the agent's socket
+(`~/.pooltime/fleet/hook.sock`) and say yes there; and a project whose settings you trusted can bring a hook of its own
+that says yes.
+
+**Where it goes.** What a prompt says is only in memory, on its machine and on the way to a view, and pooltime logs none
+of it. The exception is a subagent's prompt: the tool and up to 200 characters of the call, credentials masked, are what
+its session `needs`, as Claude Code says it itself of a prompt it shows. That is in the agent's report, so every view gets
+it in its list.
+
+**Not answered from here:** question dialogs (they have their own way), plans (they come with a choice of mode), and
+sessions in the `dontAsk` mode, where nothing is asked.
 
 ### Keys
 
@@ -1682,10 +1775,11 @@ runs at most four page or file-list reads at a time.
 ## Model and effort
 
 Each session row carries `model_info`: the model and effort of its last answer (read from the end of
-its transcript), the `--model`/`--effort` it restarts with (its job's `respawnFlags`, where Claude
-Code also keeps a `/model` or `/effort` picked in a terminal), an effort fixed by
-`CLAUDE_CODE_EFFORT_LEVEL`, and a change still waiting for its turn to end. Agents and servers with
-the `session_model` capability serve:
+its transcript) and how many tokens the conversation had with it, the `--model`/`--effort` it
+restarts with (its job's `respawnFlags`, where Claude Code also keeps a `/model` or `/effort` picked
+in a terminal), an effort fixed by `CLAUDE_CODE_EFFORT_LEVEL`, a change still waiting for its turn to
+end, and what `fleet_tune` set (`tuned`, [below](#changing-it-while-the-session-works-fleet_tune)).
+Agents and servers with the `session_model` capability serve:
 
 - `POST /fleet/v1/sessions/{id}/model` `{"model": "sonnet", "effort": "low"}` (either may be left
   out; `"default"` goes back to the profile's): the agent sets the job's restart flags and restarts
@@ -1699,9 +1793,64 @@ the `session_model` capability serve:
 - `effort` on `POST /fleet/v1/dispatch` (`claude --bg --effort=`), placed only on agents that list
   `session_model`.
 
+A model of `"default"` is written out as the profile's `model` setting, else as `--model default`,
+which `claude respawn` resolves: without a `--model`, a session starts on the model of its last answer.
+
 It does not send `/model` through the reply path: with a warm prompt cache that opens Claude Code's
 "Switch model?" dialog, which nothing outside a terminal can answer, and it saves the profile's
 default. A restart costs the session's MCP connections and monitors, like a rewind's.
+
+### Changing it while the session works: `fleet_tune`
+
+A session can change another one's model and effort (or its own) with the fleet's MCP tool
+`fleet_tune {session, model?, effort?}`, such as down to a smaller model once the hard part is done
+and only CI is left to watch. Nothing restarts and the session's own flags stay: the pooltime plugin
+has a hook in the session that sends its requests on the model and effort its agent wrote to the
+job's folder
+([the spike](spikes.md#changing-a-running-sessions-model-and-effort-claude-code-21358-2026-12-27)).
+
+- The model changes with the next request, also in the middle of a turn. The effort changes with the
+  next turn: Claude Code keeps a turn on the effort it began with. A sleeping session takes both with
+  its next message.
+- Its subagents and background commands go on as they are. A subagent started later without a
+  model of its own gets the session's own model, not the tuned one.
+- It holds after a respawn, a wake-up, `/clear` and a move, and never changes the profile's defaults.
+  A move to a machine whose agent lacks the `tune` capability ends it: `fleet_move` and the move's
+  check say so.
+- A session that has no `--model` stays on the tuned model if the plugin is off when it wakes up:
+  Claude Code takes the model of its last answer.
+- What you pick later wins, in the session (`/model`, `/effort`) and in a view, and stays: for 10
+  minutes after it took effect, `fleet_tune` refuses to change that session's model or effort, says
+  what you picked and how long ago, and tells its caller to leave it unless you ask. The same while a
+  choice made in a view still waits for the session's work to end. After that it works, and its answer
+  says that it replaced your pick. A pick made while the plugin's hook was off shows only in the
+  session's flags, with no time: that one doesn't hold it back.
+- A request that goes unanswered goes out again on the session's own model and effort. After two in a
+  row the session stays on its own, and the next `fleet_tune` says so.
+- Claude Code's own fallback model stands. Compaction goes by the window of the model Claude Code
+  takes for the session's own, so a conversation can outgrow a smaller tuned model.
+- The answer says what the session last ran on, when the change applies and how many tokens its
+  conversation has: another model reads all of them anew once, so for a long conversation with little
+  left to do, a small new session may be cheaper.
+
+It is refused, with the reason:
+
+- for a session whose process runs without the hook: started before the plugin had it, on a Claude Code
+  without function hooks, or with the plugin off. Start a new session on the model you want instead;
+- on a machine whose agent lacks the `tune` capability;
+- for a model that is neither an alias (`opus`, `sonnet`, `haiku`, `fable`) nor an id the pool lists,
+  one whose window has less than a fifth to spare for the conversation, and an effort the model
+  doesn't have, where the pool lists its levels (`supported_efforts`);
+- for a session on `opusplan`, which changes models by itself.
+
+Loading a hooks module costs each Claude Code process of the profile some 15 MB to 40 MB of memory,
+and in fleet sessions Claude Code spends about 0.1 ms of CPU on each streamed piece of an answer to
+hand it through the hook, tuned or not
+([measured](spikes.md#changing-a-running-sessions-model-and-effort-claude-code-21358-2026-12-27)).
+
+`model_info.tuned` says what was set (`model`, `effort`), what the session ran on before (`from`), who
+set it (`by`: a session's name, or its machine), when (`at`), and since when it is off because it went
+unanswered (`failed`). The agent and the server log each change.
 
 ## Rewinding a session
 
@@ -6269,8 +6418,9 @@ sleeping ones and ones that run without prompts included. See the trust note bel
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, `fleet_move`, `fleet_tag` and `fleet_answer` (below), and `fleet_needs_you`
-([Sessions that need you while they work](#sessions-that-need-you-while-they-work)). Files and apps go between machines over SSH
+tools, `fleet_move`, `fleet_tag` and `fleet_answer` (below), `fleet_needs_you`
+([Sessions that need you while they work](#sessions-that-need-you-while-they-work)) and `fleet_tune`
+([Model and effort](#changing-it-while-the-session-works-fleet_tune)). Files and apps go between machines over SSH
 ([Fetching files and showing apps over SSH](#fetching-files-and-showing-apps-over-ssh)): the
 `fleet_fetch`, `fleet_show_app` and `fleet_action_status` tools of earlier versions are gone, and
 a call to one answers with that pointer.

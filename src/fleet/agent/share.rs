@@ -92,6 +92,7 @@ login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh
 fleet (`fleet_start`), never an agent; it starts where their setting says (a remote machine unless
 they changed it), so name a machine or `@local` only when they ask for one. A subagent, subworker or background agent or worker is an
 agent inside this session (your Agent tool), never a fleet session.
+Fit a session's model and effort to its job (`fleet_tune` changes them).
 The `pooltime-fleet` tools (when this profile has them) start, move
 (`/pooltime:move`) and end sessions on any machine. `ListAgents` shows the sessions of every
 machine, sleeping ones too (those without a state), and `SendMessage` reaches any of them and wakes
@@ -154,6 +155,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "c4af4d25ae133a2d94f414664abb29590a34b52cc7f581e3a8dde101df119a3f",
     // Before it said to call `fleet_needs_you` before waiting for the user.
     "877d0ac2a81de8bad055050ec5199d3d0a213d46ccb5482a3c940864dd1bc2b6",
+    // Before it said to choose a session's model and effort.
+    "60b0a36d7a52ef8837ee1848234b3bb43ca145cd910269d960e501b661331815",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1147,7 +1150,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "60b0a36d7a52ef8837ee1848234b3bb43ca145cd910269d960e501b661331815"
+            "41b391981f8c09d83f7cbfdef7b2a9598928a15ebeacdce10e95e496f20f3558"
         );
     }
 

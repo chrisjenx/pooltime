@@ -71,6 +71,15 @@ jobs:
         if: runner.os == 'Linux'
         run: shellcheck scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
 
+  # The plugin's hooks module, run by the Claude Code version it was checked with (docs/spikes.md).
+  plugin-hooks:
+    name: plugin hooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: npx --yes @anthropic-ai/claude-code@2.1.358 plugin test plugins/pooltime
+
   # The background service under a real systemd user manager: install, a stream in flight across
   # `service restart` and `systemctl --user reload`, no refused connection or 503, uninstall.
   linux-systemd:

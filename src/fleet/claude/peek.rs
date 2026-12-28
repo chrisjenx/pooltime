@@ -268,6 +268,74 @@ fn dialogs_of(path: &Path, tool: &str) -> Option<DialogRows> {
     Some(out)
 }
 
+/// The rows of one call in a transcript's end: the same tool with the same input.
+#[derive(Debug, Default)]
+pub struct CallRows {
+    /// How many have no result yet.
+    pub open: usize,
+    pub done: Vec<CallDone>,
+}
+
+/// A call with its result.
+#[derive(Debug)]
+pub struct CallDone {
+    pub id: String,
+    pub failed: bool,
+    /// The result's text.
+    pub text: String,
+}
+
+impl CallDone {
+    /// Whether the owner turned it down in the session: what Claude Code (2.1.358) writes then.
+    pub fn refused(&self) -> bool {
+        self.failed && self.text.starts_with("The user doesn't want to ")
+    }
+}
+
+/// The calls of `tool` with `input` in the transcript at `path`. Claude Code may write a call only
+/// once it is over.
+pub fn calls(path: &Path, tool: &str, input: &Value) -> Option<CallRows> {
+    let text = read_tail(path)?;
+    let mut open: Vec<String> = Vec::new();
+    let mut done = Vec::new();
+    for line in text.lines() {
+        if !line.contains("\"tool_use\"") && !line.contains("\"tool_result\"") {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let content = row.pointer("/message/content").and_then(Value::as_array);
+        for c in content.into_iter().flatten() {
+            let of = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
+            match of("type") {
+                "tool_use" if of("name") == tool && c.get("input") == Some(input) => {
+                    open.push(of("id").to_owned());
+                }
+                "tool_result" => {
+                    let Some(at) = open.iter().position(|id| id == of("tool_use_id")) else {
+                        continue;
+                    };
+                    let said = c.get("content");
+                    let parts = said.and_then(Value::as_array).into_iter().flatten();
+                    let parts = parts.filter_map(|p| p.get("text")?.as_str());
+                    let text = said.and_then(Value::as_str).into_iter().chain(parts);
+                    done.push(CallDone {
+                        id: open.remove(at),
+                        failed: c.get("is_error").and_then(Value::as_bool) == Some(true),
+                        text: text.collect(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(CallRows {
+        open: open.len(),
+        done,
+    })
+}
+
 pub(super) fn read_state(config_dir: &Path, job_id: &str) -> Option<Value> {
     let job = super::jobfiles::job_path(config_dir, job_id)?;
     serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).ok()?).ok()

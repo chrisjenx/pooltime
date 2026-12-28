@@ -127,7 +127,7 @@ pub struct AgentConfig {
     /// `[dialogs]`: answers to each question of a session's dialog ([`super::dialogs`]).
     #[serde(default, skip_serializing_if = "DialogsConfig::is_default")]
     pub dialogs: DialogsConfig,
-    /// `[prompts]`: Claude Code's permission prompts ([`super::own_worktree`]).
+    /// `[prompts]`: Claude Code's permission prompts ([`super::prompts`], [`super::own_worktree`]).
     #[serde(default, skip_serializing_if = "PromptsConfig::is_default")]
     pub prompts: PromptsConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
@@ -390,14 +390,15 @@ impl DialogsConfig {
 }
 
 /// `[prompts]`: what the pooltime plugin's hook may do with Claude Code's permission prompts
-/// (`docs/fleet.md`, "Entering a worktree without asking"). Read by the hook each time, so a change
-/// counts at once.
+/// (`docs/fleet.md`, "Entering a worktree without asking" and "Allow and Deny from a view").
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PromptsConfig {
     /// In which projects entering a worktree of the session's own is answered yes
-    /// ([`super::own_worktree`]).
+    /// ([`super::own_worktree`]). Read by the hook each time, so a change counts at once.
     pub own_worktrees: OwnWorktrees,
+    /// A view can allow or deny a prompt ([`super::prompts`]). Off: the hook ends at once.
+    pub answers: bool,
 }
 
 /// `[prompts] own_worktrees`: `true` for every project on the machine, or a list of GitHub projects.

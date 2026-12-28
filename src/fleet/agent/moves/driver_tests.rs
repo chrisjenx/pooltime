@@ -21,7 +21,7 @@ const CHUNK: u64 = 1024;
 
 /// A fake `claude`: logs `cwd|args`, lists the session as `agents.json` says (without a process
 /// once stopped), answers a reply's restart with `answer` (then lists it idle), refuses `rm` once
-/// when `refuse-rm` exists, keeps a dirty worktree named in `rm-worktree` as Claude Code does, and resumes as `$FAKE_JOB` (else the session's own job).
+/// when `refuse-rm` exists, keeps a dirty worktree named in `rm-worktree` as Claude Code does, and resumes as `$FAKE_JOB` (else the session's own job), or not at all when `fail-bg` exists.
 const SCRIPT: &str = r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"
 case "$1" in
   --version) echo "2.1.353 (Claude Code)" ;;
@@ -69,6 +69,7 @@ case "$1" in
     rm -rf "$FAKE_CFG/jobs/$2"
     echo "removed $2" ;;
   --bg)
+    [ -f "$FAKE_DIR/fail-bg" ] && { echo "Error: the background service is busy" >&2; exit 1; }
     job="${FAKE_JOB:-$(echo "$3" | cut -c1-8)}"
     mkdir -p "$FAKE_CFG/jobs/$job"
     if [ -n "$FAKE_CRON" ]; then
@@ -1040,6 +1041,51 @@ async fn go_removes_stale_job_record_first() {
         .filter(|c| c.starts_with("--bg"))
         .count();
     assert_eq!(resumes, 1);
+    lock::clear_moving(&w.sid);
+}
+
+/// What `fleet_tune` set goes along, and is there before the session's first request. The model it
+/// starts with is its own, not the one it last answered on.
+#[tokio::test]
+async fn what_fleet_tune_set_is_there_before_the_session_starts() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let job = w.src.cfg.join("jobs").join(&w.job);
+    write(
+        &job.join("pooltime-tune.json"),
+        r#"{"model": {"value": "sonnet", "at": 5}, "by": "lead"}"#,
+    );
+    write(
+        &job.join("pooltime-tune.hook.json"),
+        r#"{"pid": 7, "own": {"model": "claude-own-1", "effort": "high", "flag": null}}"#,
+    );
+    let state = job.join("state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    v["respawnFlags"] = json!([]);
+    std::fs::write(&state, v.to_string()).unwrap();
+    let up = w.uploaded().await;
+    // As the server sends it.
+    let unpack = UnpackCmd {
+        model: None,
+        ..w.unpack_cmd(up.pack.unwrap())
+    };
+    target::unpack(&w.tgt.ctx, unpack).unwrap();
+    assert_eq!(w.tgt.settle(&w.move_id()).await.step, MoveStep::Prepared);
+    let id = w.move_id();
+    // The resume fails before it starts anything: what was put there is no job.
+    std::fs::write(w.tgt.fake.join("fail-bg"), "").unwrap();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Failed);
+    std::fs::remove_file(w.tgt.fake.join("fail-bg")).unwrap();
+    let there = w.tgt.cfg.join("jobs").join(&w.job);
+    assert!(there.join("pooltime-tune.json").exists());
+    assert!(!there.join("state.json").exists());
+    let calls = w.tgt.calls();
+    let line = &calls[index_of(&calls, "--bg --resume")];
+    assert!(line.contains("--model=claude-own-1"), "{line}");
+    let flags = ["--model".to_owned(), "claude-own-1".to_owned()];
+    let tuned = crate::fleet::claude::tune::current(&w.tgt.cfg, &w.job, &flags, None).unwrap();
+    assert_eq!(tuned.model.as_deref(), Some("sonnet"));
+    assert_eq!(tuned.from.model.as_deref(), Some("claude-own-1"));
     lock::clear_moving(&w.sid);
 }
 
