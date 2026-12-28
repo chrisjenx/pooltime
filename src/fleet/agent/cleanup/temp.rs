@@ -21,11 +21,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(any(target_os = "linux", test))]
+use anyhow::Context;
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat};
 
 use super::live::{self, Snapshot};
 use super::log::{Action, Decision};
 use super::open_files::{timed, Id, OpenFiles};
+#[cfg(any(target_os = "linux", test))]
+use super::proc_fs;
 use super::registry::{Candidate, Cleaner, Outcome, Pass};
 use super::CacheTool;
 use crate::fleet::agent::config::{AgentConfig, CleanupMode};
@@ -397,39 +401,33 @@ pub fn mounts_seen<'a>(
 /// shows by its device number too; on Linux a bind mount of the same one shows only here. There
 /// it also has the mounts of other processes ([`mounts_seen`]): a container's show only to them.
 #[cfg(target_os = "linux")]
-fn mounts(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let own = std::fs::read_to_string("/proc/self/mountinfo")?;
+fn mounts(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    proc_fs::again(proc_fs::LIMIT, || mounts_in(Path::new("/proc"), root))
+}
+
+/// One look at the mount points of all processes in `proc` (`/proc`).
+#[cfg(any(target_os = "linux", test))]
+fn mounts_in(proc: &Path, root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let own = std::fs::read_to_string(proc.join("self/mountinfo"))?;
     let mut all: HashSet<String> = HashSet::new();
-    for e in std::fs::read_dir("/proc")? {
+    for e in std::fs::read_dir(proc)? {
         let dir = e?.path();
         let is_pid = |n: &OsStr| n.as_bytes().iter().all(u8::is_ascii_digit);
         if !dir.file_name().is_some_and(is_pid) {
             continue;
         }
-        match std::fs::read_to_string(dir.join("mountinfo")) {
+        proc_fs::read_live(&dir, |d| {
             // Most processes share one.
-            Ok(text) => {
-                all.insert(text);
-            }
-            Err(e) => {
-                // One that ended has none.
-                let ended = std::fs::read_to_string(dir.join("status")).map_or(true, |s| {
-                    s.lines()
-                        .filter_map(|l| l.strip_prefix("State:"))
-                        .any(|s| s.trim_start().starts_with(['Z', 'X']))
-                });
-                if !ended {
-                    return Err(e);
-                }
-            }
-        }
+            all.insert(std::fs::read_to_string(d.join("mountinfo"))?);
+            Ok(())
+        })
+        .with_context(|| format!("the mounts of {}", dir.display()))?;
     }
-    mounts_seen(&own, &all, root)
-        .ok_or_else(|| std::io::Error::other("the folder's own volume isn't listed"))
+    mounts_seen(&own, &all, root).context("the folder's own volume isn't listed")
 }
 
 #[cfg(target_os = "macos")]
-fn mounts(_: &Path) -> std::io::Result<Vec<PathBuf>> {
+fn mounts(_: &Path) -> anyhow::Result<Vec<PathBuf>> {
     // Room for mounts that appear meanwhile; a full buffer means it may miss some.
     const SPARE: usize = 16;
     // SAFETY: a null buffer only asks for the number of mounts.
@@ -442,7 +440,7 @@ fn mounts(_: &Path) -> std::io::Result<Vec<PathBuf>> {
     let got = unsafe { libc::getfsstat(buf.as_mut_ptr(), size, libc::MNT_NOWAIT) };
     let got = usize::try_from(got).map_err(|_| std::io::Error::last_os_error())?;
     if got == 0 || got >= room {
-        return Err(std::io::Error::other("the list of mounts is incomplete"));
+        anyhow::bail!("the list of mounts is incomplete");
     }
     // SAFETY: getfsstat wrote `got` whole entries, no more than `room`.
     unsafe { buf.set_len(got) };
@@ -860,7 +858,7 @@ impl InUse {
                 OpenFiles::default()
             }
         };
-        let mounts = mounts(root);
+        let mounts = mounts(root).inspect_err(|e| tracing::debug!("listing mount points: {e:#}"));
         need(mounts.is_ok(), "mount points");
         need(snap.processes.is_some(), "running processes");
         need(snap.commands.is_some(), "process command lines");

@@ -84,7 +84,7 @@ Scenarios with interchangeable accounts (`sticky_session`) rename accounts by fi
 
 Every difference is triaged as either
 
-- **a pooltime bug** - fixed in pooltime with a regression test in the relevant `tests/*.rs`, and
+- **a pooltime bug** - fixed in pooltime with a regression test in the relevant `tests/it/*.rs`, and
   recorded in `harness/fixed.toml` (`[[fixed]]` with `scenario`, `summary`, `commit`, `test`; the
   report lists them), or
 - **intended** - an entry in `harness/allowlist.toml`: anchored regexes for `scenario`, `field`,
