@@ -387,8 +387,51 @@ impl DialogsConfig {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PromptsConfig {
-    /// Entering a worktree of the session's own project is answered yes ([`super::own_worktree`]).
-    pub own_worktrees: bool,
+    /// In which projects entering a worktree of the session's own is answered yes
+    /// ([`super::own_worktree`]).
+    pub own_worktrees: OwnWorktrees,
+}
+
+/// `[prompts] own_worktrees`: `true` for every project on the machine, or a list of GitHub projects.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OwnWorktrees {
+    All(bool),
+    /// `owner/repo`, as the project's `origin` has it.
+    Of(Vec<String>),
+}
+
+impl Default for OwnWorktrees {
+    fn default() -> Self {
+        OwnWorktrees::All(false)
+    }
+}
+
+impl From<bool> for OwnWorktrees {
+    fn from(on: bool) -> Self {
+        OwnWorktrees::All(on)
+    }
+}
+
+impl OwnWorktrees {
+    pub fn is_off(&self) -> bool {
+        match self {
+            OwnWorktrees::All(on) => !on,
+            OwnWorktrees::Of(projects) => projects.is_empty(),
+        }
+    }
+
+    /// Whether it is on for the project whose `origin` is `host/owner/repo` in lower case (`None`: it
+    /// has none that can be told). Only asked for where there is a list.
+    pub fn covers(&self, origin: impl FnOnce() -> Option<String>) -> bool {
+        match self {
+            OwnWorktrees::All(on) => *on,
+            OwnWorktrees::Of(projects) => origin().is_some_and(|o| {
+                let named = |p: &String| o == format!("github.com/{}", p.to_ascii_lowercase());
+                projects.iter().any(named)
+            }),
+        }
+    }
 }
 
 impl PromptsConfig {

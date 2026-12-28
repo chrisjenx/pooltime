@@ -6,6 +6,10 @@
 //! folder that lies in `.claude/worktrees/` of the repository the session works in and was started
 //! in, and git lists it as a worktree of that same repository. Anything else, and any doubt, is
 //! `None`: nothing is printed, and the prompt stays as it is.
+//!
+//! The session can write in the folder it works in, so nothing in there is taken for the truth: in a
+//! worktree `.git` is a plain file, and one that names another repository makes git answer for that.
+//! The repository named must know the folder too, which it says in its own git folder.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
@@ -17,8 +21,10 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::config::AgentConfig;
+use super::sync::normalize_remote;
 use super::worktrees::parse_porcelain;
 use crate::fleet::dialog::EVENT;
+use crate::fleet::looks::unseen;
 
 /// The tool whose prompt this answers.
 pub const TOOL: &str = "EnterWorktree";
@@ -39,7 +45,11 @@ pub fn answer(hook: &Value, fleet_dir: &Path, project: Option<OsString>) -> Opti
 
 fn answer_with(hook: &Value, fleet_dir: &Path, project: &Path, git: &Git) -> Option<String> {
     let on = AgentConfig::load(fleet_dir).ok()?.prompts.own_worktrees;
-    if !on || !own(hook, project, git)? {
+    if on.is_off() {
+        return None;
+    }
+    let main = own(hook, project, git)?;
+    if !on.covers(|| origin(&main, git)) {
         return None;
     }
     let yes = json!({"hookSpecificOutput": {
@@ -49,59 +59,99 @@ fn answer_with(hook: &Value, fleet_dir: &Path, project: &Path, git: &Git) -> Opt
     Some(yes.to_string())
 }
 
-/// Whether the prompt is for entering a worktree of the session's own repository. `None` where that
-/// can't be told.
-fn own(hook: &Value, project: &Path, git: &Git) -> Option<bool> {
+/// The main checkout of the session's own repository, when the prompt is for entering a worktree of
+/// that. `None` for anything else, and where that can't be told.
+fn own(hook: &Value, project: &Path, git: &Git) -> Option<PathBuf> {
     let text = |k: &str| hook.get(k).and_then(Value::as_str);
     if text("hook_event_name")? != EVENT || text("tool_name")? != TOOL {
-        return Some(false);
+        return None;
     }
     // There Claude Code refuses what would ask, and a yes would undo that.
     if text("permission_mode")? == "dontAsk" {
-        return Some(false);
+        return None;
     }
     let input = hook.get("tool_input")?.as_object()?;
     let target = named(input.get("path")?.as_str()?)?;
     // Anything beside the path is something this doesn't know.
     if input.len() != 1 {
-        return Some(false);
+        return None;
     }
 
     let cwd = Path::new(text("cwd")?);
     let listed = parse_porcelain(&git.ask(cwd, &["worktree", "list", "--porcelain"])?);
     let (main, linked) = listed.split_first()?;
     if main.bare {
-        return Some(false);
+        return None;
     }
-    // Joined after the links are resolved: a link on the way from here is no such folder.
-    let folder = main.path.canonicalize().ok()?.join(FOLDER);
-    if target == folder || !target.starts_with(&folder) {
-        return Some(false);
-    }
-    let is_target = |p: &Path| p.canonicalize().is_ok_and(|p| p == target);
-    if !(linked.iter()).any(|e| !e.bare && !e.prunable && is_target(&e.path)) {
-        return Some(false);
+    let main = main.path.canonicalize().ok()?;
+    // Its worktrees, by its own word: links resolved, and none that is gone.
+    let there = linked.iter().filter(|e| !e.bare && !e.prunable);
+    let linked: Vec<PathBuf> = there.filter_map(|e| e.path.canonicalize().ok()).collect();
+    let folder = main.join(FOLDER);
+    if target == folder || !target.starts_with(&folder) || !linked.contains(&target) {
+        return None;
     }
     // Git lists what was there once: the folder may hold another repository by now.
     let (top, its) = git.whose(&target)?;
-    let (_, here) = git.whose(cwd)?;
-    let (_, started) = git.whose(project)?;
-    Some(top == target && its == here && its == started)
+    if top != target {
+        return None;
+    }
+    for at in [cwd, project] {
+        let (top, repository) = git.whose(at)?;
+        if repository != its || !(top == main || is_in(&top, &main, &linked)) {
+            return None;
+        }
+    }
+    Some(main)
 }
 
-/// The folder the call names, with its links resolved. `None` for a path that Claude Code may read
-/// in another way than the file system does: a relative one, one with `..` (which may follow a
-/// link), and one with something unseen in it or around it.
+/// Whether the checkout `top`, which git took for one of the repository's by the `.git` in it, really
+/// is: the repository lists it, and it lies in the `main` checkout with no other repository around
+/// it. (Its list alone is not enough: git writes a folder into it by itself, when it runs in one whose
+/// `.git` names a worktree that wasn't used for a day.)
+fn is_in(top: &Path, main: &Path, linked: &[PathBuf]) -> bool {
+    let mut within = top.ancestors().skip(1).take_while(|a| *a != main);
+    top.starts_with(main)
+        && linked.iter().any(|l| l == top)
+        && within.all(|a| linked.iter().any(|l| l == a) || !has_git(a))
+}
+
+/// Whether there is a `.git` of any kind in `dir`, or that can't be told.
+fn has_git(dir: &Path) -> bool {
+    let git = std::fs::symlink_metadata(dir.join(".git"));
+    !git.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The project that the checkout `main` has as its `origin`, as `host/owner/repo` in lower case.
+fn origin(main: &Path, git: &Git) -> Option<String> {
+    // The repository's own word, of which there is one.
+    let of = [
+        "config",
+        "--local",
+        "--no-includes",
+        "--get-all",
+        "remote.origin.url",
+    ];
+    let said = git.ask(main, &of)?;
+    let mut urls = said.lines();
+    let url = urls.next()?;
+    urls.next().is_none().then(|| normalize_remote(url))?
+}
+
+/// The folder the call names. `None` for a path that may mean another folder to Claude Code, or a
+/// moment later: one that isn't spelled out from the root, with something unseen in it, or that goes
+/// through a link, which could be pointed elsewhere by then.
 fn named(path: &str) -> Option<PathBuf> {
     let p = Path::new(path);
     let odd = path.trim() != path
-        || path.chars().any(char::is_control)
+        || path.chars().any(|c| c.is_control() || unseen(c))
         || !p.is_absolute()
         || p.components().any(|c| c == Component::ParentDir);
     if odd {
         return None;
     }
-    p.canonicalize().ok().filter(|p| p.is_dir())
+    let real = p.canonicalize().ok()?;
+    (real == p && real.is_dir()).then_some(real)
 }
 
 /// Git, which gets until then for everything.
@@ -112,7 +162,8 @@ struct Git {
 
 impl Git {
     /// The top folder of the checkout `dir` is in and the git folder its repository's worktrees
-    /// share, links resolved.
+    /// share, links resolved. `None` when the top is not the first folder from `dir` up that has a
+    /// `.git`: that can have git name any other (`core.worktree`).
     fn whose(&self, dir: &Path) -> Option<(PathBuf, PathBuf)> {
         let args = [
             "rev-parse",
@@ -122,8 +173,10 @@ impl Git {
         ];
         let said = self.ask(dir, &args)?;
         let mut lines = said.lines().map(|l| Path::new(l).canonicalize().ok());
-        let both = (lines.next()??, lines.next()??);
-        lines.next().is_none().then_some(both)
+        let (top, common) = (lines.next()??, lines.next()??);
+        let dir = dir.canonicalize().ok()?;
+        let first = dir.ancestors().find(|a| has_git(a))?;
+        (lines.next().is_none() && first == top).then_some((top, common))
     }
 
     /// What git says in `dir`. `None` when it fails, or is not done in time: it is stopped then.
@@ -175,6 +228,7 @@ fn about_git(name: &OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::config::OwnWorktrees;
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -189,6 +243,8 @@ mod tests {
         for (k, _) in std::env::vars_os().filter(|(k, _)| about_git(k)) {
             c.env_remove(k);
         }
+        // Never a repository around the temporary folder.
+        c.env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap());
         c.arg("-C").arg(dir);
         c.args(["-c", "user.name=T", "-c", "user.email=user@example.com"]);
         let out = c.args(args).output().unwrap();
@@ -210,7 +266,7 @@ mod tests {
     }
 
     impl Rig {
-        fn new(own_worktrees: bool) -> Rig {
+        fn new(own_worktrees: impl Into<OwnWorktrees>) -> Rig {
             let root = tempfile::tempdir().unwrap();
             let r = root.path().canonicalize().unwrap().join("shop");
             repo(&r);
@@ -222,7 +278,7 @@ mod tests {
                 "mini".into(),
                 "cert.pem".into(),
             );
-            cfg.prompts.own_worktrees = own_worktrees;
+            cfg.prompts.own_worktrees = own_worktrees.into();
             cfg.save(&rig.fleet()).unwrap();
             rig
         }
@@ -285,8 +341,6 @@ mod tests {
             "decision": {"behavior": "allow"}}});
         assert_eq!(said, yes);
         assert!(rig.yes(&other), "beside the session's own");
-        symlink(&other, rig.at("link")).unwrap();
-        assert!(rig.yes(&rig.at("link")), "a link that stays inside");
         // A session at the main checkout, or in a folder of its worktree.
         let sub = rig.at("here").join("src");
         std::fs::create_dir(&sub).unwrap();
@@ -312,6 +366,12 @@ mod tests {
 
         symlink(&outside, rig.at("out")).unwrap();
         assert!(!rig.yes(&rig.at("out")), "a link out of it");
+        // It could lead elsewhere by the time it is followed.
+        symlink(&other, rig.at("in")).unwrap();
+        assert!(!rig.yes(&rig.at("in")), "a link that stays inside");
+        let shop = rig.root.path().canonicalize().unwrap().join("shop-link");
+        symlink(&rig.repo, &shop).unwrap();
+        assert!(!rig.yes(&shop.join(FOLDER).join("other")), "a link above");
         assert!(!rig.yes(&rig.at("none")), "no such folder");
         std::fs::write(rig.at("file"), "").unwrap();
         assert!(!rig.yes(&rig.at("file")), "a file");
@@ -327,6 +387,9 @@ mod tests {
     #[test]
     fn a_path_that_can_be_read_in_two_ways_leaves_the_prompt() {
         let rig = Rig::new(true);
+        for unseen in ["o\u{200b}", "o\u{2066}", "\u{feff}o"] {
+            assert!(!rig.yes(&rig.tree(unseen)), "{unseen:?}");
+        }
         let other = rig.tree("other");
         let there = other.to_str().unwrap();
         for path in [
@@ -339,6 +402,9 @@ mod tests {
             format!(" {there}"),
             format!("{there}\n"),
             format!("{there}\0"),
+            format!("{there}\u{200b}"),
+            format!("{there}\u{202e}"),
+            format!("{there}\u{feff}"),
             String::new(),
         ] {
             assert!(!rig.yes(Path::new(&path)), "{path:?}");
@@ -363,6 +429,12 @@ mod tests {
         let gone = rig.tree("gone");
         std::fs::remove_file(gone.join(".git")).unwrap();
         assert!(!rig.yes(&gone), "one that lost its .git");
+        // Git keeps one that is locked, and says for the folder what holds around it.
+        let locked = rig.tree("locked");
+        git(&rig.repo, &["worktree", "lock", locked.to_str().unwrap()]);
+        assert!(rig.yes(&locked));
+        std::fs::remove_file(locked.join(".git")).unwrap();
+        assert!(!rig.yes(&locked), "a locked one that lost its .git");
 
         // The session was started in one project and went to another.
         let mut hook = rig.asks(&its);
@@ -373,6 +445,184 @@ mod tests {
         assert!(there.is_none(), "started in no project");
         let there = answer_with(&hook, &rig.fleet(), &shop2, &real_git());
         assert!(there.is_some(), "the one it was started in");
+    }
+
+    /// `.git` in a worktree is a plain file, in the folder that the session writes to.
+    #[test]
+    fn a_git_file_that_names_another_repository_leaves_the_prompt() {
+        let each = |around: bool, whole: bool, unused: bool| {
+            let what = format!("around: {around}, whole: {whole}, unused: {unused}");
+            let rig = Rig::new(true);
+            // Beside the session's project, or around it: then the session is in its folder.
+            let other = match around {
+                false => rig.repo.with_file_name("other"),
+                true => rig.repo.parent().unwrap().to_owned(),
+            };
+            repo(&other);
+            let its = add(&other, &other.join(FOLDER).join("its"));
+            add(&other, &other.join(FOLDER).join("foo"));
+            let foo = other.join(".git/worktrees/foo");
+            if unused {
+                // Git then writes the folder it is asked in into the other repository's list.
+                let list = std::fs::File::options()
+                    .write(true)
+                    .open(foo.join("gitdir"));
+                let days = Duration::from_secs(3 * 24 * 3600);
+                let long_ago = std::time::SystemTime::now() - days;
+                list.unwrap().set_modified(long_ago).unwrap();
+            }
+            let names = if whole { other.join(".git") } else { foo };
+            let here = rig.at("here");
+            std::fs::write(here.join(".git"), format!("gitdir: {}\n", names.display())).unwrap();
+            let (_, whose) = real_git().whose(&here).unwrap();
+            assert_eq!(whose, other.join(".git"), "{what}: git is taken in");
+            let listed = real_git().ask(&other, &["worktree", "list", "--porcelain"]);
+            let known = listed.unwrap().contains(here.to_str().unwrap());
+            assert_eq!(known, unused && !whole, "{what}");
+
+            let mut hook = rig.asks(&its);
+            for project in [&here, &rig.repo, &other] {
+                let said = answer_with(&hook, &rig.fleet(), project, &real_git());
+                assert_eq!(said, None, "{what}: started in {project:?}");
+            }
+            // It went to the other one since.
+            hook["cwd"] = json!(other);
+            let said = answer_with(&hook, &rig.fleet(), &here, &real_git());
+            assert_eq!(said, None, "{what}: only started there");
+            let said = answer_with(&hook, &rig.fleet(), &other, &real_git());
+            assert!(said.is_some(), "{what}: the other one's own session");
+        };
+        for around in [false, true] {
+            each(around, true, false);
+            each(around, false, false);
+            each(around, false, true);
+        }
+    }
+
+    /// A `.git` folder of the session's making can name another checkout as its own top, where the
+    /// other repository lets each worktree have settings (as `git sparse-checkout` does).
+    #[test]
+    fn a_git_folder_that_names_another_checkout_leaves_the_prompt() {
+        for around in [false, true] {
+            let rig = Rig::new(true);
+            let other = match around {
+                false => rig.repo.with_file_name("other"),
+                true => rig.repo.parent().unwrap().to_owned(),
+            };
+            repo(&other);
+            git(&other, &["config", "extensions.worktreeConfig", "true"]);
+            let its = add(&other, &other.join(FOLDER).join("its"));
+            let here = rig.at("here");
+            let made = here.join(".git");
+            std::fs::remove_file(&made).unwrap();
+            std::fs::create_dir(&made).unwrap();
+            let theirs = other.join(".git");
+            std::fs::copy(theirs.join("HEAD"), made.join("HEAD")).unwrap();
+            std::fs::write(made.join("commondir"), format!("{}\n", theirs.display())).unwrap();
+            let config = format!("[core]\n\tworktree = {}\n", other.display());
+            std::fs::write(made.join("config.worktree"), config).unwrap();
+            let args = [
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+            ];
+            let said = real_git().ask(&here, &args).unwrap();
+            let taken_in = format!("{}\n{}\n", other.display(), theirs.display());
+            assert_eq!(said, taken_in, "around: {around}: git is taken in");
+
+            let hook = rig.asks(&its);
+            for project in [&here, &rig.repo, &other] {
+                let said = answer_with(&hook, &rig.fleet(), project, &real_git());
+                assert_eq!(said, None, "around: {around}, started in {project:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_in_a_worktree_elsewhere_keeps_its_prompt() {
+        let rig = Rig::new(true);
+        let mut hook = rig.asks(&rig.tree("other"));
+        let outside = add(
+            &rig.repo,
+            &rig.root.path().canonicalize().unwrap().join("out"),
+        );
+        assert!(rig.said(&hook).is_some());
+        let there = answer_with(&hook, &rig.fleet(), &outside, &real_git());
+        assert_eq!(there, None, "started there");
+        hook["cwd"] = json!(outside);
+        assert_eq!(rig.said(&hook), None, "gone there");
+    }
+
+    #[test]
+    fn a_repository_without_a_checkout_leaves_the_prompt() {
+        let rig = Rig::new(true);
+        let bare = rig.root.path().canonicalize().unwrap().join("shop.git");
+        std::fs::create_dir(&bare).unwrap();
+        git(&bare, &["init", "-q", "--bare"]);
+        let url = rig.repo.to_str().unwrap();
+        git(&bare, &["fetch", "-q", url, "HEAD:refs/heads/main"]);
+        let tree = |name: &str| {
+            let at = bare.join(FOLDER).join(name);
+            git(
+                &bare,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    at.to_str().unwrap(),
+                    "main",
+                ],
+            );
+            at
+        };
+        let (here, other) = (tree("here"), tree("other"));
+        let mut hook = rig.asks(&other);
+        hook["cwd"] = json!(here);
+        let said = answer_with(&hook, &rig.fleet(), &here, &real_git());
+        assert_eq!(said, None);
+    }
+
+    #[test]
+    fn a_list_of_projects_covers_those_alone() {
+        let list = |names: &[&str]| -> OwnWorktrees {
+            OwnWorktrees::Of(names.iter().map(|n| (*n).into()).collect())
+        };
+        let yes = |on: OwnWorktrees, urls: &[&str]| {
+            let rig = Rig::new(on);
+            for url in urls {
+                git(&rig.repo, &["config", "--add", "remote.origin.url", url]);
+            }
+            rig.yes(&rig.tree("other"))
+        };
+        let shop = || list(&["acme/tools", "Acme/Shop"]);
+        for url in [
+            "https://github.com/acme/shop.git",
+            "git@github.com:ACME/shop.git",
+            "ssh://git@github.com/acme/shop",
+        ] {
+            assert!(yes(shop(), &[url]), "{url}");
+        }
+        for url in [
+            "https://github.com/acme/shop2",
+            "https://github.com/evil/shop",
+            "https://example.com/acme/shop",
+            "https://example.com/github.com/acme/shop",
+            "/srv/acme/shop",
+        ] {
+            assert!(!yes(shop(), &[url]), "{url}");
+            assert!(yes(true.into(), &[url]), "every project: {url}");
+        }
+        assert!(!yes(shop(), &[]), "no origin");
+        assert!(yes(true.into(), &[]), "every project, no origin");
+        let two = ["https://github.com/evil/x", "https://github.com/acme/shop"];
+        assert!(!yes(shop(), &two), "two of them");
+        assert!(!yes(list(&[]), &["https://github.com/acme/shop"]), "none");
+        assert!(!yes(
+            list(&["shop", "", "*"]),
+            &["https://github.com/acme/shop"]
+        ));
     }
 
     #[test]
@@ -436,6 +686,24 @@ mod tests {
         assert_eq!(rig.said(&hook), None);
         std::fs::remove_file(&toml).unwrap();
         assert_eq!(rig.said(&hook), None);
+        // A list, as it is written.
+        git(
+            &rig.repo,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/acme/shop",
+            ],
+        );
+        for (list, yes) in [
+            ("[\"acme/shop\"]", true),
+            ("[\"acme/x\"]", false),
+            ("[]", false),
+        ] {
+            let on = format!("{off}\n[prompts]\nown_worktrees = {list}\n");
+            std::fs::write(&toml, on).unwrap();
+            assert_eq!(rig.said(&hook).is_some(), yes, "{list}");
+        }
     }
 
     #[test]

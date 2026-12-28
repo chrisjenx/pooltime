@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::config::AgentConfig;
+use super::config::{AgentConfig, OwnWorktrees};
 use super::trust;
 use crate::claude_code::Profile;
 use crate::fleet::proto::{FleetUpdate, MachineUpdate, PROTOCOL_VERSION, VERSION_HEADER};
@@ -85,20 +85,34 @@ impl Report {
     }
 }
 
-/// Whether the prompt to enter a worktree of the same project is answered here (`[prompts]`).
-pub fn check_own_worktrees(on: bool) -> Check {
-    if on {
-        return Check::ok(
-            "entering a worktree of the same project: yes without asking you \
-             ([prompts] own_worktrees)",
-        );
-    }
-    Check {
-        mark: Mark::Info,
-        text: "entering a worktree of the same project: asks you when Claude Code does \
-               ([prompts] own_worktrees = true answers yes)"
-            .into(),
-    }
+/// Where the prompt to enter a worktree of the same project is answered here (`[prompts]`).
+pub fn check_own_worktrees(on: &OwnWorktrees) -> Check {
+    let what = "entering a worktree of the same project";
+    let of = match on {
+        on if on.is_off() => {
+            return Check {
+                mark: Mark::Info,
+                text: format!(
+                    "{what}: asks you when Claude Code does ([prompts] own_worktrees is off)"
+                ),
+            }
+        }
+        OwnWorktrees::All(_) => "in every project on this machine".to_owned(),
+        OwnWorktrees::Of(projects) => {
+            let odd = |p: &&String| !crate::fleet::proto::valid_github_project(p);
+            if let Some(p) = projects.iter().find(odd) {
+                return Check::warn(format!(
+                    "{what}: [prompts] own_worktrees has {p:?}, which is no owner/repo and \
+                     covers nothing"
+                ));
+            }
+            format!("in {}", projects.join(", "))
+        }
+    };
+    Check::ok(format!(
+        "{what}: yes without asking you {of}, also one with somebody else's pull request, whose \
+         CLAUDE.md, settings and hooks are then loaded ([prompts] own_worktrees)"
+    ))
 }
 
 /// Every check, the network ones included (the fleet server, the inference endpoint).
@@ -152,7 +166,7 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     }
     lines.extend(check_assistant(cfg, &cc, &home).await);
     lines.extend(check_repos(cfg, &dirs, &home));
-    lines.push(check_own_worktrees(cfg.prompts.own_worktrees));
+    lines.push(check_own_worktrees(&cfg.prompts.own_worktrees));
     let default_dir = dirs
         .first()
         .cloned()
@@ -822,6 +836,24 @@ pub fn check_processes(pids: &[u32]) -> Option<Check> {
 mod tests {
     use super::*;
     use crate::fleet::agent::profiles::fake::FakeProfiles;
+
+    #[test]
+    fn it_says_where_a_worktree_is_entered_without_asking() {
+        let of = |p: &[&str]| OwnWorktrees::Of(p.iter().map(|p| (*p).into()).collect());
+        for (on, mark, says) in [
+            (OwnWorktrees::default(), Mark::Info, "asks you"),
+            (of(&[]), Mark::Info, "asks you"),
+            (true.into(), Mark::Ok, "in every project on this machine"),
+            (of(&["acme/app", "acme/x"]), Mark::Ok, "in acme/app, acme/x"),
+            (of(&["acme/app", "app"]), Mark::Warn, "\"app\""),
+        ] {
+            let c = check_own_worktrees(&on);
+            assert_eq!(c.mark, mark, "{on:?}");
+            assert!(c.text.contains(says), "{on:?}: {}", c.text);
+            let named = c.text.contains("somebody else's pull request");
+            assert_eq!(named, mark == Mark::Ok, "{on:?}");
+        }
+    }
 
     #[test]
     fn the_service_and_extra_agents_are_checked() {

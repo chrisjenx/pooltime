@@ -535,7 +535,8 @@ enabled = true                    # false: not offered here; views then use ssh 
 answers = true                    # false: an answer from a view goes as one text, for all questions
 
 [prompts]                         # see "Entering a worktree without asking"
-own_worktrees = false             # true: entering a worktree of the same project needs no yes
+own_worktrees = false             # true: entering a worktree of the same project needs no yes, in
+                                  # any project; ["owner/repo"]: in these GitHub projects
 
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
@@ -774,23 +775,32 @@ answered with yes on a machine, set this in its `agent.toml`:
 
 ```toml
 [prompts]
-own_worktrees = true
+own_worktrees = ["acme/shop"]     # in these GitHub projects; true: in every project on the machine
 ```
 
-It is off until you do, and a change counts from the next prompt on, without a restart. `pooltime agent doctor` says
-how it stands. The pooltime plugin's hook gives the answer, for that one time, and only when all of this holds:
+A project is the one that `origin` of its main checkout names. It is off until you set it, and a change counts from
+the next prompt on, without a restart. `pooltime agent doctor` says what it covers.
+
+**What you give up.** Entering a worktree gives the session write access there and loads that folder's `CLAUDE.md`,
+settings and hooks. A stranger's pull request that somebody checked out is a worktree of your project, too: with this
+on, a session enters it, and takes its files for the project's own, without a word to you. So name only projects whose
+worktrees hold code you trust.
+
+The pooltime plugin's hook gives the answer, for that one time, and only when all of this holds:
 
 - The call names an existing folder by its full path, and nothing else. (A call without a path makes a new worktree.)
-- With its links resolved, the folder lies in `.claude/worktrees/` of the project's main checkout, or in another
-  worktree there. A path with `..` in it, or a `.claude/worktrees` that is itself a link, doesn't count.
-- Git lists it as a worktree of the same repository that the session works in and was started in, and the folder
-  still belongs to that repository.
+  A path through a link doesn't count, nor one with `..` or with characters that don't show.
+- The folder lies in `.claude/worktrees/` of the project's main checkout, or in another worktree there.
+- Git lists it as a worktree of the repository that the session works in and was started in, and the folder still
+  belongs to that repository.
+- Both folders of the session are the main checkout or a worktree in it that the repository itself knows. A session in
+  a worktree somewhere else keeps its prompt.
 
 In any other case the prompt stays as it is, for you: also when git is missing, fails or takes over 5 s, when the
 settings can't be read, and in the `dontAsk` mode, where Claude Code refuses instead of asking.
 
-Entering a worktree gives the session write access there and loads that folder's `CLAUDE.md` and settings. Leave this
-off where a project's worktrees hold code you don't trust.
+It is no guard against a project you trusted: the settings of one can set `POOLTIME_HOME` or `PATH` for the hook, and so
+turn this on, as they could bring a hook of their own that says yes.
 
 It needs the pooltime plugin in the profile. A session that runs already gets the hook once it is restarted or you type
 `/reload-plugins` there.

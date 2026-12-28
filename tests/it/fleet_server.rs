@@ -4113,20 +4113,29 @@ fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
         std::fs::create_dir(dir).unwrap();
     }
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pooltime"), bin.join("pooltime")).unwrap();
-    let git = |args: &[&str]| {
+    let other = root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let git = |repo: &Path, args: &[&str]| {
         let mut c = Command::new("git");
-        c.arg("-C").arg(&repo);
+        c.arg("-C").arg(repo);
+        c.env("GIT_CEILING_DIRECTORIES", &root);
         c.args(["-c", "user.name=T", "-c", "user.email=user@example.com"]);
         let out = procs::output(c.args(args));
         assert!(out.status.success(), "{args:?}: {out:?}");
     };
-    git(&["init", "-q"]);
-    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
     let own = repo.join(".claude/worktrees/own");
     let outside = root.join("outside");
-    for at in [&own, &outside] {
-        git(&["worktree", "add", "-q", "--detach", at.to_str().unwrap()]);
+    let others = other.join(".claude/worktrees/x");
+    for (repo, at) in [(&repo, &own), (&repo, &outside), (&other, &others)] {
+        if !repo.join(".git").exists() {
+            git(repo, &["init", "-q"]);
+            git(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        }
+        let at = at.to_str().unwrap();
+        git(repo, &["worktree", "add", "-q", "--detach", at]);
     }
+    // What the session's own environment says of git.
+    let env = std::cell::RefCell::new(Vec::new());
     let said = |path: &Path| {
         let input = json!({"session_id": "s", "cwd": repo, "permission_mode": "auto",
             "agent_id": "a1", "hook_event_name": "PermissionRequest",
@@ -4138,6 +4147,7 @@ fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
             .env("HOME", &root)
             .env("POOLTIME_HOME", &root)
             .env("CLAUDE_PROJECT_DIR", &repo)
+            .envs(env.borrow().iter().cloned())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -4160,6 +4170,19 @@ fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
     let decision = &yes["hookSpecificOutput"]["decision"];
     assert_eq!(decision, &json!({"behavior": "allow"}));
     assert_eq!(said(&outside), "", "a worktree somewhere else");
+    // It counts for nothing: git would answer for the repository named there.
+    for vars in [
+        vec![("GIT_DIR", other.join(".git"))],
+        vec![
+            ("GIT_DIR", other.join(".git")),
+            ("GIT_WORK_TREE", other.clone()),
+        ],
+        vec![("GIT_COMMON_DIR", other.join(".git"))],
+    ] {
+        *env.borrow_mut() = vars.clone();
+        assert_ne!(said(&own), "", "its own all the same, with {vars:?}");
+        assert_eq!(said(&others), "", "the other one's, with {vars:?}");
+    }
 }
 
 /// Claude Code went away without a word to the hook, which waits on an agent that says nothing: it
