@@ -1526,16 +1526,19 @@ has sent no report for 2 minutes.
 **The board pushes once.** When its open questions go from none to some, that is one needs-input
 push for the session, whatever it does: held while you are at a view, reminded of as set, and taken
 off the phone when no question is open any more. More questions on a board that already waits don't
-push, but the time to the next reminder starts over. The end of a turn meanwhile doesn't push
+push, but once a reminder went out they bring new ones. The end of a turn meanwhile doesn't push
 either, finished or not. A dialog or permission prompt of the session itself does, and so does a
 flag its agent raises. Only a flag raised within 2 minutes of the board's first question, before or
 after it, is the same news: whichever comes first tells of both, and that stays on the phone while
 either stands.
 
-A stale board asks nothing: its push goes from the phone, and the session pushes as one without a
-board. When it is live again, or back within 5 minutes after its file was gone (after a move, say),
-its questions are no news if you were told of them, and what is there when the server starts counts
-as known.
+A board that is stale or gone asks nothing, and the session pushes as one without a board. For the
+first 5 minutes (it is being written, the session moved, or its machine just woke) its push stays on
+the phone, and whatever is on the board when it is live again goes on with that. After that the push
+goes from the phone, and the board pushes when it is back only if it is another one than you were
+told of. What is there when the server starts counts as known. A question that Claude Code read in
+the session's last message pushes once until the session's next turn, however often its board goes
+stale.
 
 **Questions of other sessions.** A session that looks after others may put their questions on its own
 board. It names them there, so that they don't ask for you a second time:

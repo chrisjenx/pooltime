@@ -49,7 +49,7 @@ pub fn guessed(s: &SessionInfo) -> bool {
 
 /// Whether nothing but Claude Code's reading of its text says that the session waits. Not where
 /// that may be about a sign-in or a limit: a session stopped by one can't tell of it on its board.
-pub fn read_in_text(s: &SessionInfo) -> bool {
+fn read_in_text(s: &SessionInfo) -> bool {
     !(s.dialogs || s.dialog.is_some() || s.dialog_hook.is_some())
         && !is_shut_out(s.needs.as_deref(), s.detail.as_deref())
         && matches!(kind(s), Some(Wait::Text(_)))

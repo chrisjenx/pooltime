@@ -1226,7 +1226,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                 // The presence gate: while the owner is at a view nothing goes, and what still
                 // matters goes once they have been away `idle_after`.
                 let active = state.presence.active(now, cfg.idle_after);
-                let needs = Needs::of(&snap).keep(&snap, detector.boards_gone());
+                let needs = Needs::of(&snap).keep(&snap, detector.boards_away());
                 {
                     let mut sender = sender.lock().await;
                     let Sender {
@@ -2193,7 +2193,7 @@ async fn remind_round(
     };
     let tally = remind(&state.auth, &state.push.cfg, waits, c, profile_count(snap)).await;
     for id in dispatcher.told_questions.drain(..) {
-        detector.told_question(&id);
+        detector.reminded(&id);
     }
     tally
 }
@@ -4827,17 +4827,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_board_gone_for_a_moment_stays_on_the_phone() {
+    async fn a_board_away_for_a_moment_stays_on_the_phone() {
         let fake = fake::fake_fcm().await;
         let d = tempfile::tempdir().unwrap();
         let state = flag_fleet_every(d.path(), &fake, false, Duration::ZERO).await;
         board_of(&state, 1);
         told(&fake, 1).await;
+        // Gone, then stale.
         s0(&state, SessionState::Working);
         a_tick().await;
         board_of(&state, 1);
         a_tick().await;
+        let stale = crate::fleet::proto::SessionBoard {
+            waiting: 1,
+            ..Default::default()
+        };
+        let s = SessionInfo {
+            board: Some(stale),
+            ..info("s0", SessionState::Working, "claude-work", "Work")
+        };
+        report(&state, vec![s]);
+        a_tick().await;
+        board_of(&state, 1);
+        a_tick().await;
         assert_eq!(bodies(&fake), ["Needs your input"]);
+    }
+
+    /// A question every 10 minutes for 4 hours, with a reminder every 30.
+    #[tokio::test]
+    async fn a_board_that_keeps_growing_is_reminded_of() {
+        let t0 = Instant::now();
+        let device = PushToken {
+            token: "t".into(),
+            name: "phone".into(),
+            platform: crate::fleet::server::auth::Platform::Android,
+            prefs: Some(PushPrefs {
+                reminder_minutes: 30,
+                ..PushPrefs::default()
+            }),
+        };
+        let mut detector = Detector::default();
+        let mut reminders = Reminders::default();
+        let (mut pushes, mut reminded) = (0, Vec::new());
+        for minute in 0..=240u32 {
+            let now = t0 + Duration::from_secs(60 * u64::from(minute));
+            let mut s = info("s0", SessionState::Working, "claude-work", "Work");
+            s.board = Some(crate::fleet::proto::SessionBoard {
+                live: true,
+                waiting: minute / 10,
+                ..Default::default()
+            });
+            pushes += detector.next(&snap_of(vec![s]), now).len();
+            let waits: Vec<Wait> = detector.waits().iter().map(|(w, _)| w.clone()).collect();
+            for due in reminders.due(now, &waits, std::slice::from_ref(&device)) {
+                reminders.sent(&due);
+                detector.reminded(&due.session_id);
+                reminded.push(minute);
+            }
+        }
+        assert_eq!(pushes, 1);
+        assert_eq!(reminded, [40, 80, 120, 160, 200, 240]);
     }
 
     /// What the phone shows of a flag and a board by one push stays while either stands.
