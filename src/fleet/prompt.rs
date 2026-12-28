@@ -143,7 +143,10 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
         }
         let (text, why) = whole(text, left);
         left = left.saturating_sub(text.len());
-        gap = gap
+        // One that is cut counts most: what a view says of the rest is only of what is there.
+        let cut = why.filter(|w| *w == PromptGap::Cut);
+        gap = cut
+            .or(gap)
             .or(why)
             .or((name && !one_line(&text)).then_some(PromptGap::Unseen));
         (text, count)
@@ -203,7 +206,7 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
         });
     }
     if fields.len() > MAX_FIELDS {
-        gap = gap.or(Some(PromptGap::Cut));
+        gap = Some(PromptGap::Cut);
     }
     Some(PermissionPrompt {
         id: id.to_owned(),

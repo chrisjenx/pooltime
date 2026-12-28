@@ -396,7 +396,10 @@ fn body(p: &PermissionPrompt) -> Body {
         all.push(Para::own("…"));
     }
     if all.is_empty() {
-        all.push(Para::own("(nothing more)"));
+        all.push(Para::own(match says {
+            None => "No input",
+            Some(_) => "(nothing more)",
+        }));
     }
     Body { all, says, parts }
 }
@@ -724,7 +727,7 @@ impl Call {
     fn why_not(&self) -> Option<&'static str> {
         (!self.prompt.allowable).then_some(match self.prompt.gap {
             Some(PromptGap::Cut) => {
-                "Too long to show whole here, so it can't be allowed from here."
+                "Too long to show or check whole here, so it can't be allowed from here."
             }
             Some(PromptGap::Hidden) => {
                 "Something in it looks like a password or key and is hidden, so it can't be allowed \
@@ -841,17 +844,17 @@ impl Ask {
                 all.join(", ")
             };
             let one = p.input.iter().all(|f| f.deletes.is_empty() || f.lines < 2);
+            // They were looked for only in what is there of it.
+            let least = if call.cut() { "At least " } else { "" };
             let text = match deletes.len() {
                 1 if one => "this deletes".to_owned(),
-                1 => format!("1 line deletes: {}", deletes[0]),
+                1 => format!("{least}1 line deletes: {}", deletes[0]),
                 n if n > NAMED => {
                     let some = numbers(&deletes[..NAMED]);
-                    format!("{n} lines delete: {some} and {} more", n - NAMED)
+                    format!("{least}{n} lines delete: {some} and {} more", n - NAMED)
                 }
-                n => format!("{n} lines delete: {}", numbers(&deletes)),
+                n => format!("{least}{n} lines delete: {}", numbers(&deletes)),
             };
-            let more = if call.cut() { ", maybe more" } else { "" };
-            let text = format!("{text}{more}");
             add(text, Style::new().fg(RED));
         }
         if !under.is_empty() {

@@ -935,8 +935,9 @@ What isn't there is left out: `agent`, `gap`, `hints`, `odd`, `odd_more`, `odd_n
 - Claude Code's reason for asking isn't there: it tells the hook none.
 - `allowable: false` means that this is not all of it, and `gap` says why: `hidden` (something looks like a credential
   and is masked), `unseen` (it has characters that don't show, or not as what they are, or a
-  name in it has a line end, a tab, or a blank at its edge) or `cut` (over 32 KB). Then it
-  can only be denied, or answered in the session.
+  name in it has a line end, a tab, or a blank at its edge) or `cut` (over 32 KB), which
+  counts before the other two. Then it can only be denied, or answered in the session. Of one that is cut, `lines` and
+  `deletes` are only about the part that is there: say `At least`.
 - `hints`, left out when there are none, names what is easily overlooked in a call that is all there: `blank_run` (three
   blank lines or 40 columns of blanks in a row, so the rest may be out of sight) and `odd_characters` (one that isn't
   ASCII in a word, path or option with ones that are). Say so beside the prompt, also for one you don't know.

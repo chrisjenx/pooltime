@@ -431,7 +431,7 @@ fn a_window_that_is_too_small_answers_nothing() {
 fn a_call_that_cant_be_shown_whole_has_no_allow() {
     let long = format!("python3 - <<'EOF'\n{}", "x = 1\n".repeat(8000));
     for (command, why) in [
-        (long.as_str(), "Too long to show whole here"),
+        (long.as_str(), "Too long to show or check whole"),
         ("rm a\u{200b}b", "It has characters that don't show"),
         ("API_KEY=FAKE123456 x", "is hidden"),
     ] {
@@ -447,8 +447,8 @@ fn a_call_that_cant_be_shown_whole_has_no_allow() {
     let mut r = Rig::asks(&bash(&long), (49, 60));
     let want = r.boxed().join("\n");
     assert!(want.contains(" 8 x = 1\nlines 1-8 of "), "{want}");
-    assert!(want.contains("+\n\nToo long to show whole here, so it can't be\n"));
-    assert!(want.contains("allowed from here.\n→ to open the session\n\n  Deny"));
+    assert!(want.contains("+\n\nToo long to show or check whole here, so it\n"));
+    assert!(want.contains("can't be allowed from here.\n→ to open the session\n\n  Deny"));
     assert_eq!(r.footer(), "↓ deny · → open the session · esc");
     r.key(KeyCode::PageDown);
     r.key(KeyCode::Char(' '));
@@ -484,7 +484,7 @@ fn the_start_of_a_call_doesnt_look_like_all_of_it() {
     for size in [(100, 60), (49, 60), (49, 24)] {
         let r = Rig::asks(&hook, size);
         assert!(r.has(" of 60"), "{}", r.screen());
-        assert!(r.has("1 line deletes: 50") && !r.has("maybe more"));
+        assert!(r.has("1 line deletes: 50") && !r.has("At least"));
         assert!(r.has("subagent") && r.has("general-purpose") && r.has("in ~/shop/app"));
         assert!(r.has("also in it: timeout, run_in_background"));
         assert!(r.has("It says: Clean up") && r.has("is hidden"));
@@ -496,12 +496,16 @@ fn the_start_of_a_call_doesnt_look_like_all_of_it() {
     let long = format!("rm -rf dist\n{}", "x = 1\n".repeat(8000));
     let input = json!({"command": long, "timeout": 5, "description": "Clean up"});
     let r = Rig::asks(&call("Bash", input), (49, 40));
-    assert!(r.has("1 line deletes: 1, maybe more"), "{}", r.screen());
+    assert!(r.has("At least 1 line deletes: 1"), "{}", r.screen());
     let row = r
         .boxed()
         .into_iter()
         .find(|l| l.starts_with("lines 1-8 of "));
     assert!(row.unwrap().ends_with('+'));
+    // Also with something hidden before that, and with no line that deletes in what is there.
+    let input = json!({"a": "API_KEY=FAKE123456", "command": "ls\n".repeat(20_000)});
+    let r = Rig::asks(&call("Bash", input), (100, 40));
+    assert!(r.has("Too long to show or check whole here") && r.has("+"));
     let r = Rig::asks(&bash(&"x".repeat(40_000)), (49, 40));
     assert!(r.has("only the start of it"), "{}", r.screen());
 
@@ -597,6 +601,23 @@ fn only_its_own_home_is_shortened() {
         hook
     });
     assert!(r.has("in /home/me/other"), "{}", r.screen());
+}
+
+#[test]
+fn a_call_with_no_input_can_be_allowed() {
+    let hook = call("mcp__shop__list", json!({}));
+    let mut r = beside(&hook, (49, 40));
+    r.rest();
+    assert_eq!(
+        r.boxed()[1..].join("\n"),
+        "\nNo input\n\n  Allow once\n  Deny"
+    );
+    assert!(r.has("wants to use mcp__shop__list"));
+    r.key(KeyCode::Tab);
+    assert_eq!(r.picked().as_deref(), Some("Allow once"));
+    assert!(r.sent(KeyCode::Enter).allow);
+    // An input that is no object isn't a call that a view is asked about.
+    assert!(prompt::shown(&call("mcp__shop__list", json!([])), "p", NOW).is_none());
 }
 
 #[test]
