@@ -2,8 +2,8 @@
 //! session's open question while a subagent's permission prompt stands in front of it, and a reply
 //! sent again under its `send_id` arrives once.
 
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -35,13 +35,26 @@ fn ask_first(m: &Machine, question_hook: bool) {
         hooks.push(hook("AskUserQuestion", command));
     }
     v["permissions"] = json!({"defaultMode": "default"});
-    v["hooks"] = json!({ "PermissionRequest": hooks });
+    // As in the plugin: with this one an open question is in the transcript.
+    let open = hook("AskUserQuestion", "exit 0".to_owned());
+    v["hooks"] = json!({ "PermissionRequest": hooks, "PreToolUse": [open] });
     std::fs::write(&file, v.to_string()).unwrap();
 }
 
-/// Whether a session of `m` has asked for a yes to a command.
-fn prompted(m: &Machine) -> bool {
-    m.fleet.with_file_name("prompted").exists()
+/// The file that is there once a session of `m` has asked for a yes to a command.
+fn prompted(m: &Machine) -> PathBuf {
+    m.fleet.with_file_name("prompted")
+}
+
+/// Wait for `file` (within a model's answer, which is made off the async workers' way), for as long
+/// as a session may take.
+fn wait_for(file: &Path) {
+    tokio::task::block_in_place(|| {
+        let until = Instant::now() + rig::SESSION_WAIT;
+        while !file.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
 }
 
 /// Everything the user's messages of a request hold as text (no tool results).
@@ -66,8 +79,8 @@ fn has_tool(body: &Value, name: &str) -> bool {
 }
 
 /// The scripted model: the session starts a subagent, which wants to run a command that needs a yes,
-/// and asks its question a while later, behind that prompt. "ok" to anything else.
-fn model(r: &Recorded) -> Reply {
+/// and asks its question once that prompt is open (`prompted`), behind it. "ok" to anything else.
+fn model(r: &Recorded, prompted: &Path) -> Reply {
     let body = r.json();
     let stream = body["stream"].as_bool().unwrap_or(false);
     let (said, all) = (user_text(&body), body["messages"].to_string());
@@ -82,12 +95,13 @@ fn model(r: &Recorded) -> Reply {
             return rig::tool_call("toolu_agent", "Agent", &input, stream);
         }
         if !all.contains(DIALOG) {
+            wait_for(prompted);
             let input = json!({"questions": [{"question": QUESTION, "header": "Color",
                 "multiSelect": false, "options": [
                     {"label": "Red", "description": "Warm"},
                     {"label": "Blue", "description": "Cold"}]}]});
             return rig::tool_call(DIALOG, "AskUserQuestion", &input, stream)
-                .delay_headers(Duration::from_secs(8));
+                .delay_headers(Duration::from_secs(2));
         }
     }
     rig::answer("ok", stream)
@@ -132,8 +146,9 @@ fn typed(transcript: &Path, text: &str) -> usize {
         .count()
 }
 
-/// A session with a question open and, in front of it, its subagent's permission prompt.
-async fn at_a_prompt(rig: &Rig) -> rig::Session {
+/// A session with a question open and, in front of it, its subagent's permission prompt. With
+/// `question_hook`, the hook beside the question waits for its answer.
+async fn at_a_prompt(rig: &Rig, question_hook: bool) -> rig::Session {
     let s = rig.start_session(&worktree(rig, "ask")).await;
     let (code, out) = reply(rig, &s.sid, json!({ "text": BEGIN })).await;
     assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
@@ -142,12 +157,21 @@ async fn at_a_prompt(rig: &Rig) -> rig::Session {
         rig::SESSION_WAIT,
         async |r| {
             let t = rig::read(&r.laptop.transcript(&s.sid)?);
-            (t.contains(DIALOG) && prompted(&r.laptop)).then_some(())
+            (t.contains(DIALOG) && prompted(&r.laptop).exists()).then_some(())
         },
     )
     .await;
-    // Let the question open behind it.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    if question_hook {
+        rig.wait("the hook beside it", rig::SESSION_WAIT, async |r| {
+            let snap = r.view.snapshot().await?;
+            let its = snap.sessions.iter().find(|x| x.info.session_id == s.sid)?;
+            (its.info.dialog_hook.as_deref() == Some(DIALOG)).then_some(())
+        })
+        .await;
+    } else {
+        // Let the question open behind it.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
     assert!(!s.folder.join("made-by-the-subagent").exists());
     assert_eq!(answered(rig), None);
     s
@@ -157,9 +181,11 @@ async fn at_a_prompt(rig: &Rig) -> rig::Session {
 async fn e2e_an_answer_gets_past_a_permission_prompt_once() {
     let Some(_one) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
-    rig.fake.route("/v1/messages", |r: &Recorded, _| model(r));
+    let file = prompted(&rig.laptop);
+    rig.fake
+        .route("/v1/messages", move |r: &Recorded, _| model(r, &file));
     ask_first(&rig.laptop, true);
-    let s = at_a_prompt(&rig).await;
+    let s = at_a_prompt(&rig, true).await;
 
     let mut body = json!({"text": "Blue", "send_id": "answer-1", "dialog": DIALOG,
                           "answers": [{"question": QUESTION, "picked": ["Blue"]}]});
@@ -193,9 +219,11 @@ async fn e2e_an_answer_gets_past_a_permission_prompt_once() {
 async fn e2e_without_the_hook_an_answer_waits_behind_the_prompt() {
     let Some(_one) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
-    rig.fake.route("/v1/messages", |r: &Recorded, _| model(r));
+    let file = prompted(&rig.laptop);
+    rig.fake
+        .route("/v1/messages", move |r: &Recorded, _| model(r, &file));
     ask_first(&rig.laptop, false);
-    let s = at_a_prompt(&rig).await;
+    let s = at_a_prompt(&rig, false).await;
     let (code, _) = reply(&rig, &s.sid, json!({"text": "Blue"})).await;
     assert_eq!(code, 200);
     tokio::time::sleep(Duration::from_secs(20)).await;
