@@ -66,6 +66,9 @@ pub const SILENT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
+/// What a hook beside a permission prompt says, on a line, right before it gives Claude Code the
+/// answer it was handed. One that ends without it used none.
+pub const PRINTS: &str = "prints\n";
 /// How long an answer that a hook has is waited for before the dialog counts as having no hook: a
 /// second answer meanwhile would be one too many.
 const HANDED: Duration = Duration::from_secs(30);
@@ -96,11 +99,15 @@ fn private(fleet_dir: &Path) -> bool {
 
 /// What a hook says first, on one line. The answer is one line too: a [`Given`], or a
 /// [`prompt::Verdict`] beside a permission prompt. There an empty line comes at once, and again every
-/// [`BEAT`], until then.
+/// [`BEAT`], until then, and the hook says [`PRINTS`] before it uses the answer.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Hello {
     /// Claude Code's input to the hook, as it is.
     pub hook: Value,
+    /// It is beside a permission prompt and says [`PRINTS`]. One of an older pooltime doesn't, so what it
+    /// does with an answer couldn't be told, and it drops the owner's words: it is let go at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub says: bool,
 }
 
 /// A hook that waits beside a dialog.
@@ -445,13 +452,13 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
     if !matches!(hello, Ok(Ok(n)) if n > 0) {
         return;
     }
-    let Ok(Hello { hook }) = serde_json::from_str(&line) else {
+    let Ok(Hello { hook, says }) = serde_json::from_str(&line) else {
         return;
     };
     let dirs = profiles.all().iter().map(|p| p.dir.clone()).collect();
     if prompt::call(&hook).is_some() {
         let Some(reach) = on.prompts else { return };
-        if !prompt::plain(&line) {
+        if !says || !prompt::plain(&line) {
             return;
         }
         let write = tokio::sync::Mutex::new(write);
@@ -459,8 +466,8 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
             let whose = move || whose(&hook, dirs).map(|asked| (hook, asked));
             if let Some((hook, asked)) = super::prompts::in_time(whose).await {
                 let prompts = profiles.prompts().clone();
-                let (gone, ways) = (gone(&mut read), (&reach, changed));
-                super::prompts::serve(&prompts, asked, &hook, &write, gone, ways).await;
+                let ways = (&reach, changed);
+                super::prompts::serve(&prompts, asked, &hook, &write, &mut read, ways).await;
             }
         };
         // In the same task: an agent that hangs is silent.
@@ -572,7 +579,7 @@ impl Drop for Release<'_> {
 }
 
 /// Resolves when the hook's end of the connection closes (it says nothing after its first line).
-async fn gone(read: &mut BufReader<tokio::io::Take<OwnedReadHalf>>) {
+pub(super) async fn gone(read: &mut BufReader<tokio::io::Take<OwnedReadHalf>>) {
     let mut rest = Vec::new();
     let _ = read.read_to_end(&mut rest).await;
 }

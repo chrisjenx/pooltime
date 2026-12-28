@@ -6,8 +6,8 @@ on:
   pull_request:
 
 # A newer push to the same pull request cancels its older run: macOS runners are few, and a
-# superseded run only holds the queue. Every other run (each push to main) is its own group, so it
-# is never cancelled or held back.
+# superseded run only holds the queue. Every other run (each push to main) is its own group; only
+# its macOS job can give way to a newer one (see `check`).
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -16,17 +16,56 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Whether this change needs macOS at all (scripts/ci-needs-macos.sh says what doesn't, and where
+  # that is tested instead).
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      os: ${{ steps.os.outputs.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request's merge commit and its base, or the push's commits.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          persist-credentials: false
+      - name: systems to check on
+        id: os
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          macos=$(sh scripts/ci-needs-macos.sh "$BASE" HEAD)
+          echo "macOS needed: $macos"
+          if [ "$macos" = false ]; then
+            echo 'os=["ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'os=["macos-latest","ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
+          fi
+
   check:
     name: check (${{ matrix.os }})
+    needs: plan
     runs-on: ${{ matrix.os }}
+    # On main, one macOS job runs and only the last one queued waits: with several merges in a row
+    # it tests them all, and the ones between show as cancelled (AGENTS.md, "macOS in CI").
+    # Everything else is a group of its own.
+    concurrency:
+      group: ${{ github.ref == 'refs/heads/main' && matrix.os == 'macos-latest' && 'ci-main-macos' || format('ci-{0}-{1}', github.run_id, matrix.os) }}
+      cancel-in-progress: false
     # A hung step fails the job instead of holding a runner for hours.
     timeout-minutes: 45
+    env:
+      # A pull request's macOS job leaves out what is the same on Linux (`.config/nextest.toml`).
+      NEXTEST_PROFILE: ${{ github.event_name == 'pull_request' && matrix.os == 'macos-latest' && 'ci-macos' || 'ci' }}
     strategy:
       fail-fast: false
       # No Intel Mac: pooltime has no Intel Mac build. macos-latest is Apple silicon and moves to
       # new macOS versions on GitHub's schedule.
       matrix:
-        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
+        os: ${{ fromJSON(needs.plan.outputs.os) }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -37,12 +76,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Compiling pooltime takes up to 10 GB (#444) and the macOS runners have 7: without line
+      # tables it takes a minute less. A panic still says where it happened; only backtraces lose
+      # their lines. Set after the cache, whose key holds these variables.
+      - name: no debug info
+        if: runner.os == 'macOS'
+        run: echo CARGO_PROFILE_DEV_DEBUG=none >> "$GITHUB_ENV"
       - name: fmt
+        if: runner.os == 'Linux'
         run: cargo fmt --check
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - uses: taiki-e/install-action@nextest
-      # The library takes 5 GB to compile, and its unit tests more: side by side they made the 7 GB
+      # The library takes 5 GB to compile, and its unit tests 10: side by side they made the 7 GB
       # macOS runners swap for up to 17 minutes. This builds the library and what uses it; the unit
       # tests are left for the test step.
       - name: build the library first
@@ -50,26 +96,32 @@ jobs:
         run: cargo test --no-run --test it
       # Each test in its own process; a hung one is killed and named (`.config/nextest.toml`).
       - name: test
-        run: cargo nextest run --profile ci
+        run: cargo nextest run
       - name: doc tests
         run: cargo test --doc
       - name: failed tests
         if: failure()
-        run: sh scripts/name-failed-tests.sh target/nextest/ci/junit.xml
+        run: sh scripts/name-failed-tests.sh target/nextest/$NEXTEST_PROFILE/junit.xml
       - name: slow tests
         if: always()
-        run: sh scripts/check-slow-tests.sh target/nextest/ci/junit.xml
+        run: sh scripts/check-slow-tests.sh target/nextest/$NEXTEST_PROFILE/junit.xml
       - name: docs
         run: sh scripts/check-docs.sh
         env:
           POOLTIME_BIN: target/debug/pooltime
       - name: homebrew formula
         run: bash scripts/tests/homebrew-formula-test.sh
+      - name: when macOS is needed
+        if: runner.os == 'Linux'
+        run: |
+          sh scripts/tests/ci-needs-macos-test.sh
+          python3 scripts/check-macos-skips.py
       - name: assistant backtest scripts
+        if: runner.os == 'Linux'
         run: python3 -m unittest discover -s scripts/assistant-backtest
       - name: shellcheck
         if: runner.os == 'Linux'
-        run: shellcheck scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
+        run: shellcheck scripts/ci-needs-macos.sh scripts/tests/ci-needs-macos-test.sh scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
 
   # Known security advisories for the crates in Cargo.lock (RustSec). Linux only: the lock file is
   # the same on every platform.

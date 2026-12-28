@@ -865,8 +865,8 @@ async fn notify_hook(dir: &std::path::Path) -> Option<String> {
     }
     let out = serde_json::json!({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
-        "additionalContext": "pooltime delivers this to the user's phone (when they are away \
-            from it, at once); ignore \"Mobile push not sent\".",
+        "additionalContext": "pooltime sends this to the user's phone: at once, or, while they \
+            use a pooltime view, when they leave it. Ignore \"not sent\".",
     }});
     Some(out.to_string())
 }
@@ -2543,7 +2543,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     profiles.all().iter().map(|p| p.dir.clone()).collect(),
                     &agent::runner::state_dir(&cfg),
                 ),
-                more_repos: cfg.all_repos(),
+                roots: cfg.project_roots(),
                 log: Some(log_path),
             };
             let pass = agent::cleanup::run_once(

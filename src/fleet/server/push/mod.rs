@@ -5,6 +5,7 @@
 
 pub mod fcm;
 pub mod gate;
+mod news_store;
 pub mod presence;
 pub mod remind;
 pub mod watch;
@@ -57,7 +58,12 @@ const NEWS_MAX: usize = 200;
 /// know it show it as any "Needs you".
 const NEWS: &str = "news";
 
-/// How long a session's news on a device keeps the session's finish from taking its place: the news
+/// What [`Limiter`] knows the tries of session `id`'s news by: apart from its flag's.
+fn news_key(id: &str) -> String {
+    format!("news {id}")
+}
+
+/// How long a session's news on a device keeps the session's finish and reminders from taking its place: the news
 /// is what the owner should read, and usually says the same.
 const NEWS_FRESH: Duration = Duration::from_secs(600);
 
@@ -111,6 +117,23 @@ impl Push {
             None
         };
         Push { cfg, sender }
+    }
+
+    /// Keep the news that waits in `db`, and take up what waited there when the server stopped.
+    /// Without pushes of news, forget it.
+    pub fn keep_news_in(mut self, db: Option<&std::path::Path>) -> Push {
+        let Some(db) = db else { return self };
+        let tells = self.cfg.enabled && self.cfg.events.contains(&PushEvent::NeedsInput);
+        let kept = news_store::NewsStore::open(db).and_then(|s| match self.sender.as_mut() {
+            _ if !tells => s.clear(),
+            Some(sender) => sender.get_mut().held.keep_news_in(s),
+            // The service account can't be read: it waits until that is put right.
+            None => Ok(()),
+        });
+        if let Err(e) = kept {
+            tracing::warn!(error = %format!("{e:#}"), "news won't outlast a restart: fleet.db");
+        }
+        self
     }
 
     pub fn active(&self) -> bool {
@@ -636,9 +659,9 @@ pub struct Dispatcher {
     /// What each device's shade shows of each session, as far as this server sent it:
     /// (device token, session) → the kind of the last push that reached it.
     shown: HashMap<(String, String), Shown>,
-    /// Where the text shown is the session's news, and since when: until another push or a clear
-    /// takes it away. Kept for [`NEWS_FRESH`].
-    news: HashMap<(String, String), Instant>,
+    /// Where the text shown is the session's news: when the first since any other push came, and
+    /// the last. Until another push takes it away; kept for [`NEWS_FRESH`] after the last.
+    news: HashMap<(String, String), (Instant, Instant)>,
     /// The sessions whose question, asked and not answered yet, was pushed to some device. Not
     /// those the assistant took over, nor those whose push was lost.
     asked: HashSet<String>,
@@ -671,7 +694,7 @@ pub enum Shown {
     Item,
     /// Finished: removed when the owner comes to a view.
     Finished,
-    /// A move, or news: removed only with its session.
+    /// A move: removed only with its session.
     Other,
 }
 
@@ -680,19 +703,11 @@ impl Shown {
         if n.event == PushEvent::Held.as_str() {
             return Shown::Item;
         }
-        if n.event == NEWS {
-            return Shown::Other;
-        }
         match n.category {
             Category::NeedsInput | Category::Reminder => Shown::Waiting,
             Category::Finished => Shown::Finished,
             Category::System => Shown::Other,
         }
-    }
-
-    /// Whether it goes when what it tells of ends.
-    fn is_wait(self) -> bool {
-        matches!(self, Shown::Waiting | Shown::Flag | Shown::Item)
     }
 }
 
@@ -763,22 +778,16 @@ impl Dispatcher {
 
     /// Whether `t` is a finish that would take the place of recent news on device `token`.
     fn covers_news(&self, t: &Transition, token: &str) -> bool {
-        t.event == PushEvent::Finished
-            && self
-                .news
-                .get(&(token.to_owned(), t.session_id.clone()))
-                .is_some_and(|at| at.elapsed() < NEWS_FRESH)
+        let key = (token.to_owned(), t.session_id.clone());
+        let last = self.news.get(&key).map(|(_, at)| at);
+        t.event == PushEvent::Finished && last.is_some_and(|at| at.elapsed() < NEWS_FRESH)
     }
 
-    /// The clears `due` go this tick: news they take from a device keeps no finish away.
-    fn uncover(&mut self, auth: &FleetAuth, due: &[(String, String)]) {
-        if !due.iter().any(|key| self.news.contains_key(key)) {
-            return;
-        }
-        let devices = clear_devices(auth);
-        for key in due.iter().filter(|(token, _)| devices.contains(token)) {
-            self.news.remove(key);
-        }
+    /// Whether a reminder of `session` waits, as device `token` shows news of it. Not for longer
+    /// than [`NEWS_FRESH`], however much news keeps coming.
+    fn news_stands(&self, session: &str, token: &str) -> bool {
+        let first = self.news.get(&(token.to_owned(), session.to_owned()));
+        first.is_some_and(|(at, _)| at.elapsed() < NEWS_FRESH)
     }
 
     /// Forget the questions told of that were answered. Offline, one may still stand.
@@ -815,22 +824,19 @@ impl Dispatcher {
                 if let Some(id) = &notice.session {
                     let (key, now) = ((device.token.clone(), id.clone()), Instant::now());
                     self.news
-                        .retain(|_, at| now.saturating_duration_since(*at) < NEWS_FRESH);
+                        .retain(|_, (_, at)| now.saturating_duration_since(*at) < NEWS_FRESH);
                     if notice.event == NEWS {
-                        self.news.insert(key, now);
+                        self.news.entry(key).or_insert((now, now)).1 = now;
                     } else {
                         self.news.remove(&key);
                     }
                 }
                 match (&notice.session, notice.clear) {
+                    // It stays, whatever becomes of the session or of a wait it took the place of.
+                    (Some(id), false) if notice.event == NEWS => self.forget(&device.token, id),
                     (Some(id), false) => {
                         let key = (device.token.clone(), id.clone());
-                        let mut kind = Shown::of(notice);
-                        if notice.event == NEWS {
-                            // In place of a wait's, it goes when that ends.
-                            let before = self.shown.get(&key).copied();
-                            kind = before.filter(|k| k.is_wait()).unwrap_or(kind);
-                        }
+                        let kind = Shown::of(notice);
                         if kind == Shown::Finished {
                             // A clear of the finished still owed would remove this new one.
                             self.owed_finished.remove(&device.token);
@@ -1238,8 +1244,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                     dispatcher
                         .asked
                         .extend(detector.told_by_flag().iter().cloned());
-                    let due = dispatcher.ended(&state, &snap, &needs);
-                    dispatcher.uncover(&state.auth, &due);
+                    held.retain_news(|id| state.registry().automated(id).is_none());
                     // A flag raised during a wait goes too, unless the owner was told of the wait.
                     if cfg.events.contains(&PushEvent::NeedsInput) {
                         for t in detector.late_flags() {
@@ -1268,12 +1273,12 @@ pub fn spawn(state: &Arc<FleetState>) {
                         }
                         false
                     });
-                    // Older news must not go later in place of a wait told of now.
+                    // Older news must not take the place of a wait told of now.
                     for t in transitions
                         .iter()
                         .filter(|t| t.event == PushEvent::NeedsInput)
                     {
-                        held.drop_news(&t.session_id);
+                        held.news_behind_wait(&t.session_id, now);
                     }
                     if !transitions.is_empty() {
                         let tally = deliver(
@@ -1315,7 +1320,11 @@ pub fn spawn(state: &Arc<FleetState>) {
                             |id| finished_now(&snap, id),
                             seen,
                         );
-                        let news = held.release_news(|id| may_tell(&state, &snap, id), seen);
+                        let news = held.due_news(now, |id| {
+                            // Offline, nobody knows.
+                            let away = needs.away.contains(id);
+                            away || needs.owner.contains(id) || item_open(id)
+                        });
                         let count = due.len() + moves.len() + news.len();
                         // Waits first: the cap is theirs before the rest's. Finishes after the
                         // news, which they must not cover.
@@ -1340,7 +1349,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                             dispatcher,
                             sounded: &mut sounded,
                         };
-                        tally.add(send_news(&state, &snap, news, out).await);
+                        tally.add(send_news(&state, &snap, &news, out).await);
                         let c = CatchUp {
                             held,
                             reminders: &mut reminders,
@@ -1478,7 +1487,7 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
     }) else {
         return;
     };
-    held.drop_news(session_id);
+    held.news_behind_wait(session_id, Instant::now());
     let tally = deliver(
         &state.auth,
         cfg,
@@ -1499,8 +1508,8 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
 
 /// The agent of session `session_id` (the id it is reported under) has news for its owner, in its
 /// own words: one push with `message`, in place of what the phone shows of that session. It raises
-/// no flag and gets no reminders. It waits in [`Held`] while the owner is at a view, and for the
-/// limits. As the flags do, it follows the `needs_input` event.
+/// no flag and gets no reminders. It waits in [`Held`] while the owner is at a view, for the
+/// limits and after a failure, and goes once they left. As the flags do, it follows the `needs_input` event.
 pub async fn news(state: &FleetState, session_id: &str, message: &str) -> NewsOutcome {
     let cfg = &state.push.cfg;
     let Some(sender) = state.push.sender.as_ref() else {
@@ -1524,7 +1533,8 @@ pub async fn news(state: &FleetState, session_id: &str, message: &str) -> NewsOu
         return NewsOutcome::Off;
     };
     match state.auth.push_tokens(None) {
-        Ok(d) if d.iter().any(|d| d.wants(Category::NeedsInput)) => {}
+        // Without any, a phone may be about to register again.
+        Ok(d) if d.is_empty() || d.iter().any(|d| d.wants(Category::NeedsInput)) => {}
         Ok(_) => return NewsOutcome::Off,
         Err(e) => {
             tracing::warn!(error = %e, "cannot read push tokens");
@@ -1536,21 +1546,20 @@ pub async fn news(state: &FleetState, session_id: &str, message: &str) -> NewsOu
         name: watch::display_name(session),
         profile_label: watch::profile_label_of(session),
         message,
-        at: Instant::now(),
-        done: HashSet::new(),
+        at: News::now(),
     };
+    held.hold_news(n);
     if state.owner_active() {
-        held.hold_news(n);
         return NewsOutcome::Held;
     }
-    held.drop_news(session_id);
+    let due = [session_id.to_owned()];
     let out = NewsRound {
         held: &mut *held,
         limiter,
         dispatcher,
         sounded: &mut HashSet::new(),
     };
-    let tally = send_news(state, &snap, vec![n], out).await;
+    let tally = send_news(state, &snap, &due, out).await;
     tracing::info!(
         sent = tally.sent,
         dropped = tally.dropped,
@@ -1587,12 +1596,13 @@ struct NewsRound<'a> {
     sounded: &'a mut HashSet<String>,
 }
 
-/// Send `news` now. What `min_interval`, a device's cap or a backoff holds back for a device is
-/// held for it and goes on a later tick; a push that fails is not tried again.
+/// Send each device what it has not got of the news of `sessions`. What `min_interval`, a device's
+/// cap or a backoff holds back goes on a later tick, and so does what failed, at longer and longer
+/// intervals.
 async fn send_news(
     state: &FleetState,
     snap: &Snapshot,
-    news: Vec<News>,
+    sessions: &[String],
     out: NewsRound<'_>,
 ) -> Tally {
     let NewsRound {
@@ -1602,65 +1612,61 @@ async fn send_news(
         sounded,
     } = out;
     let mut tally = Tally::default();
-    if news.is_empty() {
+    if sessions.is_empty() {
         return tally;
     }
-    let devices = match state.auth.push_tokens(None) {
+    let mut devices = match state.auth.push_tokens(None) {
         Ok(d) => d,
         Err(e) => {
             tracing::warn!(error = %e, "cannot read push tokens");
             return tally;
         }
     };
-    // A wait that ended just now is not one the news stands in for.
-    let needs = Needs::of(snap);
-    dispatcher.forget_answered(&needs);
-    let ended = dispatcher.ended(state, snap, &needs);
+    devices.retain(|d| d.wants(Category::NeedsInput));
     let profiles = profile_count(snap);
-    for mut n in news {
-        let notice = Notice::news(&n, state.push.cfg.include_names, profiles);
-        let mut short = false;
-        for device in devices.iter().filter(|d| d.wants(notice.category)) {
+    for id in sessions {
+        let tries = news_key(id);
+        let mut gone = Vec::new();
+        for device in &devices {
             let now = Instant::now();
-            if n.done.contains(&device.token) {
+            let Some(n) = held.news_for(id, &device.token) else {
                 continue;
-            }
-            if limiter.news_waits(&device.token, &n.session_id, now) {
-                short = true;
+            };
+            if limiter.news_waits(&device.token, id, now)
+                || limiter.retry_waits(&device.token, &tries, now)
+            {
                 continue;
             }
             if dispatcher.backing_off() || !limiter.allow_catch_up(&device.token, now) {
                 tally.skipped += 1;
-                short = true;
                 continue;
             }
             let notice = Notice {
                 silent: !sounded.insert(device.token.clone()),
-                ..notice.clone()
+                ..Notice::news(&n, state.push.cfg.include_names, profiles)
             };
             let o = dispatcher.send(&state.auth, &notice, device).await;
             count(&mut tally, &o);
             match o {
                 Outcome::Sent => {
                     limiter.reached(&device.token);
-                    limiter.news_sent(&device.token, &n.session_id, now);
-                    let key = (device.token.clone(), n.session_id.clone());
-                    if ended.contains(&key) {
-                        dispatcher.shown.insert(key, Shown::Other);
-                    }
+                    limiter.news_sent(&device.token, id, now);
+                    held.news_reached(id, &device.token, n.at);
                 }
-                Outcome::RetryLater(_) => {
-                    short = true;
-                    continue;
+                Outcome::RetryLater(_) => {}
+                Outcome::Failed(_) => {
+                    limiter.give_back(&device.token);
+                    limiter.flag_failed(&device.token, &tries, now);
                 }
-                Outcome::Failed(_) => limiter.give_back(&device.token),
-                Outcome::Unregistered => limiter.forget(&device.token),
+                Outcome::Unregistered => {
+                    limiter.forget(&device.token);
+                    gone.push(device.token.clone());
+                }
             }
-            n.done.insert(device.token.clone());
         }
-        if short {
-            held.hold_news(n);
-        }
+        devices.retain(|d| !gone.contains(&d.token));
+        let left: Vec<&str> = devices.iter().map(|d| d.token.as_str()).collect();
+        held.settle_news(id, &left);
     }
     tally
 }
@@ -2232,6 +2238,10 @@ async fn remind(
         // it stays for new questions. Held back, a reminder is due again on the next tick.
         if dispatcher.backing_off() || limiter.full(&due.token, Instant::now()) {
             tally.skipped += 1;
+            continue;
+        }
+        // Nor does one take the place of news that just came: it is due again once that has stood.
+        if dispatcher.news_stands(&t.session_id, &device.token) {
             continue;
         }
         let notice = Notice::of(t, cfg.include_names, profiles);
@@ -5259,7 +5269,7 @@ mod tests {
         let now = Instant::now();
         {
             let mut sender = state.push.sender.as_ref().unwrap().lock().await;
-            sender.dispatcher.news.insert(key.clone(), now);
+            sender.dispatcher.news.insert(key.clone(), (now, now));
             while sender.limiter.allow_catch_up("other", now) {}
         }
         let finish = async |now: Instant| {
@@ -6443,8 +6453,7 @@ mod tests {
             name: "fix-login".into(),
             profile_label: Some("Work".into()),
             message: "PR 12 is ready".into(),
-            at: Instant::now(),
-            done: HashSet::new(),
+            at: 1,
         };
         let classic = |profiles| Notice::news(&n, true, profiles).classic_body();
         assert_eq!(classic(1), "fix-login: PR 12 is ready");
@@ -6463,14 +6472,156 @@ mod tests {
         assert!(bodies(&fake).is_empty(), "held: {:?}", bodies(&fake));
         told(&fake, 1).await;
         a_tick().await;
-        assert_eq!(bodies(&fake), ["two"]);
-        // Input at a view after it: the owner saw it there.
+        assert_eq!(bodies(&fake), ["two · one"], "both, in one push");
+        // Input at a view after it doesn't say that they saw it: it goes when they leave.
         typing(&state);
         assert_eq!(news(&state, "s0", "three").await, NewsOutcome::Held);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        typing(&state);
+        for _ in 0..4 {
+            a_look().await;
+            typing(&state);
+        }
+        assert_eq!(bodies(&fake).len(), 1, "they are still there");
+        told(&fake, 2).await;
         nothing_held(&state).await;
-        assert_eq!(bodies(&fake), ["two"]);
+        a_tick().await;
+        assert_eq!(bodies(&fake)[1..], ["three"], "once");
+    }
+
+    #[tokio::test]
+    async fn news_of_a_session_that_is_gone_goes_and_stays() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        typing(&state);
+        assert_eq!(news(&state, "s0", "All merged").await, NewsOutcome::Held);
+        report(&state, vec![]);
+        told(&fake, 1).await;
+        nothing_held(&state).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["All merged"], "not cleared either");
+    }
+
+    #[tokio::test]
+    async fn held_news_outlasts_a_restart() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("fleet.db");
+        let start = |events: &[PushEvent]| {
+            let cfg = PushCfg {
+                events: events.to_vec(),
+                ..fake.cfg(d.path())
+            };
+            let push = Push::from_cfg(&cfg).keep_news_in(Some(&db));
+            push.sender.unwrap().into_inner().held
+        };
+        let all = [PushEvent::NeedsInput];
+        let tell = |held: &mut gate::Held, id: &str, message: &str| {
+            held.hold_news(News {
+                session_id: id.into(),
+                name: "fix-login".into(),
+                profile_label: Some("Work".into()),
+                message: message.into(),
+                at: News::now(),
+            })
+        };
+        let mut held = start(&all);
+        assert!(held.is_empty());
+        tell(&mut held, "s0", "one");
+        let one = held.news_for("s0", "a").unwrap().at;
+        held.news_reached("s0", "a", one);
+        for m in ["two", "three", "two"] {
+            tell(&mut held, "s0", m);
+        }
+        tell(&mut held, "s1", "tagged");
+        tell(&mut held, "s2", "sent");
+        held.news_reached("s2", "a", u64::MAX);
+        held.settle_news("s2", &["a"]);
+        held.retain_news(|id| id != "s1");
+        let mut held = start(&all);
+        assert!(!held.has_news("s1") && !held.has_news("s2"));
+        let now = Instant::now();
+        assert!(held.due_news(now, |_| false).is_empty(), "views come first");
+        let soon = now + Duration::from_secs(61);
+        assert!(held.due_news(soon, |_| true).is_empty(), "behind a wait");
+        assert_eq!(held.due_news(soon, |_| false), ["s0"]);
+        let a = held.news_for("s0", "a").unwrap();
+        assert_eq!(a.message, "two · three", "it has the first");
+        assert_eq!(a.profile_label.as_deref(), Some("Work"));
+        let b = held.news_for("s0", "b").unwrap();
+        assert_eq!(b.message, "two · three · one");
+        // A key that can't be read for now loses nothing.
+        let broken = PushCfg {
+            service_account: Some(d.path().join("gone.json")),
+            events: all.to_vec(),
+            ..fake.cfg(d.path())
+        };
+        let push = Push::from_cfg(&broken).keep_news_in(Some(&db));
+        assert!(!push.active());
+        assert!(start(&all).has_news("s0"));
+        // Without news among the events, it is forgotten.
+        assert!(start(&[PushEvent::Finished]).is_empty());
+        assert!(start(&all).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_fails_doesn_t_make_the_other_repeat_news() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        add_device(&state, "other", Platform::Ios, Some(PushPrefs::default()));
+        fake.refuse(&["other"]);
+        for m in ["one", "two", "three"] {
+            assert_eq!(news(&state, "s0", m).await, NewsOutcome::Sent);
+        }
+        let got = to(&fake, "live-token").into_iter();
+        let got: Vec<_> = got.map(|m| m["data"]["body"].clone()).collect();
+        assert_eq!(got, ["one", "two", "three"]);
+        let sender = state.push.sender.as_ref().unwrap().lock().await;
+        let left = sender.held.news_for("s0", "other").unwrap().message;
+        assert_eq!(left, "three · two · one");
+    }
+
+    #[tokio::test]
+    async fn news_waits_for_a_phone_to_register_again() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        typing(&state);
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Held);
+        // Its token changed, and the app has not told the new one yet.
+        state.auth.push_drop("live-token").unwrap();
+        assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Held);
+        told_nothing_for_a_while(&fake).await;
+        let draws = PushPrefs {
+            draws: true,
+            ..PushPrefs::default()
+        };
+        add_device(&state, "anew", Platform::Android, Some(draws));
+        told(&fake, 1).await;
+        nothing_held(&state).await;
+        assert_eq!(bodies(&fake), ["two · one"]);
+    }
+
+    async fn told_nothing_for_a_while(fake: &fake::FakeFcm) {
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert!(bodies(fake).is_empty(), "{:?}", bodies(fake));
+    }
+
+    #[tokio::test]
+    async fn a_reminder_waits_until_the_news_has_stood() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Sent);
+        let mut reminders = Reminders::default();
+        remind_of_flag(&state, &mut reminders).await;
+        assert_eq!(bodies(&fake), ["one"]);
+        let key = ("live-token".to_string(), "s0".to_string());
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        sender.dispatcher.news.get_mut(&key).unwrap().0 -= NEWS_FRESH;
+        drop(sender);
+        remind_of_flag(&state, &mut reminders).await;
+        assert_eq!(bodies(&fake)[1..], ["Still needs you: Plug in your iPhone"]);
     }
 
     #[tokio::test]
@@ -6552,13 +6703,17 @@ mod tests {
         told(&fake, 2).await;
         assert!(first.elapsed() > every - Duration::from_millis(500));
         a_tick().await;
-        assert_eq!(bodies(&fake), ["one", "three"]);
-        // A question that comes meanwhile is not covered by the older news.
+        assert_eq!(bodies(&fake), ["one", "three · two"]);
+        // A question that comes meanwhile is not covered by the older news, which goes after it.
         assert_eq!(news(&state, "s0", "four").await, NewsOutcome::Held);
         s0(&state, SessionState::Blocked);
         told(&fake, 3).await;
         tokio::time::sleep(every + Duration::from_millis(500)).await;
         assert_eq!(bodies(&fake)[2..], ["Needs your input"]);
+        s0(&state, SessionState::Working);
+        told(&fake, 4).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake)[3..], ["four"], "in its place, not cleared");
     }
 
     #[tokio::test]
@@ -6582,7 +6737,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn news_past_the_cap_goes_later_and_a_failed_one_does_not() {
+    async fn news_past_the_cap_or_that_failed_goes_later() {
         let fake = fake::fake_fcm().await;
         let d = tempfile::tempdir().unwrap();
         let state = flag_fleet(d.path(), &fake, false).await;
@@ -6595,14 +6750,18 @@ mod tests {
         told(&fake, 1).await;
         assert_eq!(bodies(&fake), ["one"]);
         fake.refuse(&["live-token"]);
-        assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Off);
+        assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Held);
         fake.refuse(&[]);
         a_tick().await;
-        assert_eq!(bodies(&fake), ["one"]);
+        assert_eq!(bodies(&fake), ["one"], "not at once");
+        sender().await.limiter.retry_now(&news_key("s0"));
+        told(&fake, 2).await;
+        nothing_held(&state).await;
+        assert_eq!(bodies(&fake), ["one", "two"]);
     }
 
     #[tokio::test]
-    async fn news_in_place_of_a_wait_s_notification_goes_when_the_wait_ends() {
+    async fn news_in_place_of_a_wait_s_notification_stays_when_the_wait_ends() {
         use crate::fleet::server::assistant::store::{tests::held as an_item, Resolution};
         let fake = fake::fake_fcm().await;
         let d = tempfile::tempdir().unwrap();
@@ -6614,14 +6773,14 @@ mod tests {
         a_tick().await;
         assert_eq!(bodies(&fake).len(), 2, "no clear: {:?}", bodies(&fake));
         state.settle_flag("s0").unwrap();
-        told(&fake, 3).await;
+        a_tick().await;
         // A question.
         s0(&state, SessionState::Blocked);
-        told(&fake, 4).await;
+        told(&fake, 3).await;
         assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Sent);
         a_tick().await;
         s0(&state, SessionState::Working);
-        told(&fake, 6).await;
+        a_tick().await;
         // The assistant's item.
         let store = state.assistant.as_ref().unwrap().store();
         let id = store.insert_item(&an_item("s0", "fp")).unwrap();
@@ -6630,19 +6789,19 @@ mod tests {
         a_tick().await;
         store.resolve(id, Resolution::Answered, 1).unwrap();
         state.bump();
-        told(&fake, 9).await;
+        a_tick().await;
+        // Nor with the session.
+        report(&state, vec![]);
+        a_tick().await;
         assert_eq!(
             bodies(&fake),
             [
                 "Needs you: Plug in your iPhone",
                 "one",
-                "clear",
                 "Needs your input",
                 "two",
-                "clear",
                 "Needs you",
-                "three",
-                "clear"
+                "three"
             ]
         );
     }
@@ -6681,6 +6840,8 @@ mod tests {
         assert_eq!(bodies(&fake), ["Needs your input"]);
         s0(&state, SessionState::Working);
         told(&fake, 2).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake)[1..], ["one"], "after it, in its place");
         // It says more than the "Finished" that follows it.
         typing(&state);
         assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Held);
@@ -6736,7 +6897,7 @@ mod tests {
         a_tick().await;
         let mut sender = state.push.sender.as_ref().unwrap().lock().await;
         let shown = ("live-token".to_string(), "s0".to_string());
-        *sender.dispatcher.news.get_mut(&shown).unwrap() -= NEWS_FRESH;
+        sender.dispatcher.news.get_mut(&shown).unwrap().1 -= NEWS_FRESH;
         drop(sender);
         let before = fake.messages().len();
         report(&state, vec![of("s0", done), of("s1", done)]);
@@ -6763,36 +6924,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_finish_goes_once_the_news_was_cleared_with_a_flag() {
+    async fn a_finish_does_not_replace_news_that_took_a_flag_s_place() {
         let fake = fake::fake_fcm().await;
         let d = tempfile::tempdir().unwrap();
         let state = flag_fleet(d.path(), &fake, false).await;
         state.raise_flag("s0", PLUG, false).unwrap();
         told(&fake, 1).await;
         assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Sent);
-        state.settle_flag("s0").unwrap();
-        told(&fake, 3).await;
-        s0(&state, SessionState::Done);
-        told(&fake, 4).await;
-        assert_eq!(
-            bodies(&fake)[1..],
-            ["one", "clear", "Finished"].map(String::from)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_finish_goes_when_the_clear_of_the_news_is_due_with_it() {
-        let fake = fake::fake_fcm().await;
-        let d = tempfile::tempdir().unwrap();
-        let state = flag_fleet(d.path(), &fake, false).await;
-        state.raise_flag("s0", PLUG, false).unwrap();
-        told(&fake, 1).await;
-        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Sent);
-        // One look of the push loop sees both.
         state.settle_flag("s0").unwrap();
         s0(&state, SessionState::Done);
         a_tick().await;
-        assert_eq!(bodies(&fake).last().unwrap(), "Finished");
+        assert_eq!(bodies(&fake)[1..], ["one"]);
     }
 
     #[tokio::test]

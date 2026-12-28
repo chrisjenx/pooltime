@@ -502,7 +502,9 @@ mode = "on"                       # on | report (plan and log only, delete nothi
 off = []                          # cleaners turned off here: worktrees, build-output, caches,
                                   # session-folders, temp-folders, processes
 report_only = []                  # cleaners that only plan and log here
-worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
+every_repo = true                 # worktrees of every project here, not only the --repo ones
+unclaimed_hours = 3               # how long a worktree that no session has sits untouched before removal
+worktree_idle_hours = 24          # ... a merged one that a session still has
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
 local_days = 30                   # ... one with commits only on its local branch (backup ref first)
 subagent_days = 2                 # ... a subagent's never-pushed worktree (backup ref first)
@@ -669,7 +671,8 @@ all profiles, then each profile the fleet knows, then all again.
 - **Machines**: each machine's load, available memory (cached files count as free), "memory pressure"
   in amber while the machine is short of memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
-  the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
+  the state of its shared Claude files. With less than half of the disk free it also says what takes
+  the space: what pooltime clears by itself, and what it keeps and only you can delete. `Esc` goes back to the list. You can still type a task here.
 
 Sessions tagged [automated](#automated-sessions-fleet_tag) list in one Automated group, after the
 others and folded at first, in the State and Folder screens. They stay there while they wait for an
@@ -836,20 +839,28 @@ answers = true
 ```
 
 It is off until you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
-once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far this is the agent's and the server's part: `pooltime view` and the phone app
-don't have the two buttons yet, and only name the session as one that needs input, as always.
+once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far
+this is the agent's and the server's part: `pooltime view` and the phone app don't have the two buttons yet, and only name
+the session as one that needs input, as always.
 
 As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
-prompt. A session has `prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
-ask. That a view gets when it asks (`prompt_answers` in `server_capabilities`):
+prompt. (An older pooltime's is let go at once: it couldn't say whether it used an answer.) A session has
+`prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
+ask. That a view gets when it asks. Do so, and show Allow and Deny, only with `prompt_answers_2` in both the
+`server_capabilities` and the `capabilities` of the session's machine. Without it, offer the way to the session as ever.
+(1.77 has `prompt_answers`, an earlier form that lacks part of this. Take no notice of it.)
 
 ```
 GET /fleet/v1/sessions/{id}/prompt
 {"prompts": [{"id": "p3f…", "digest": "9c1…", "tool": "Bash",
               "input": [{"name": "command", "type": "string", "text": "git push", "length": 8, "lines": 1},
                         {"name": "timeout", "type": "number", "text": "5", "length": 1, "lines": 1}],
-              "cwd": "/home/me/shop", "agent": "general-purpose", "asked_at": 1798421486885, "allowable": true}]}
+              "cwd": "/home/me/shop", "agent": "general-purpose", "asked_at": 1798421486885, "allowable": true,
+              "asked_before": {"times": 2, "allowed_at": 1798421246885}}]}
 ```
+
+What isn't there is left out: `agent`, `gap`, `hints`, `odd`, `odd_more`, `odd_name`, `odd_in`, `deletes` and
+`asked_before`. Leave alone what you don't know.
 
 - `input` is the whole call, field by field: a text as it is, anything else as JSON. Show all of it, line ends and runs
   of spaces too. `type` tells a text `5` from the number, and a text with JSON in it from an object: `string`, `number`,
@@ -857,40 +868,63 @@ GET /fleet/v1/sessions/{id}/prompt
   can say how much there is to read. `agent` is the kind of subagent that asks, left out for the session itself.
 - Claude Code's reason for asking isn't there: it tells the hook none.
 - `allowable: false` means that this is not all of it, and `gap` says why: `hidden` (something looks like a credential
-  and is masked), `unseen` (it has characters that don't show, or not as what they are) or `cut` (over 32 KB). Then it
+  and is masked), `unseen` (it has characters that don't show, or not as what they are, or a
+  name in it has a line end, a tab, or a blank at its edge) or `cut` (over 32 KB). Then it
   can only be denied, or answered in the session.
 - `hints`, left out when there are none, names what is easily overlooked in a call that is all there: `blank_run` (three
   blank lines or 40 columns of blanks in a row, so the rest may be out of sight) and `odd_characters` (one that isn't
   ASCII in a word, path or option with ones that are). Say so beside the prompt, also for one you don't know.
 - `odd`, in a field that has such characters, names the first 200, for a view to mark: `{"at": 5, "char": "а"}`, where
-  `at` counts the characters (Unicode scalar values, not UTF-16 units) before it in `text`. Many are harmless, as the
-  `ü` in `für` is. And it is no proof that the rest is what it looks like: a whole word in look-alike letters isn't
-  named, nor is a look-alike within ASCII, such as `l` for `1`.
+  `at` counts the characters (Unicode scalar values, not UTF-16 units) before it in `text`. `odd_more: true` says that
+  there are more than those, further on or in what is masked or cut off: say `and more, not marked`.
+  One with no width, or that is drawn on the one before it, is named too when that is ASCII, a blank or nothing, in a
+  word or not: an accent of its own (U+0301), say, or a Hangul vowel. A view may show it on something else, or not at all.
+- Such a character may stand outside the texts, and then it is said which part has one: `odd_name: true` in a field for
+  its `name`, and `odd_in` in the prompt, a list of `tool`, `cwd` and `agent`. Mark that part as a whole.
+- Many odd characters are harmless, as the `ü` in `für` is. And it is no proof that the rest is what it looks like: a
+  word all in look-alike letters isn't named, nor is a look-alike within ASCII, such as `l` for `1`.
+- `deletes`, in the `command` of a shell, has the numbers of the lines (from 1) that seem to delete
+  something for good: `rm`, `git clean`, `git reset --hard`, a forced push and the like. It is a help for the eye and no
+  judgement: a line that isn't named may still delete, by a script it starts, say. Never call a command safe because
+  it has none.
+- `asked_before` says that the session asked for the very same call (tool, input and folder) in the last 10 minutes:
+  how many `times` before this one, and when it was last allowed from a view (`allowed_at`, left out if it wasn't).
+  The agent keeps only a checksum of the call for it, in memory, and starts over when it restarts.
 - A call that not everybody reads the same, with a key twice in an object, say, isn't offered here at all.
 
-The answer names the prompt and its digest, and nothing else is taken:
+The answer names the prompt and its digest, both as they were shown:
 
 ```
 POST /fleet/v1/sessions/{id}/prompt
 {"id": "p3f…", "digest": "9c1…", "decision": "allow"}
+{"id": "p3f…", "digest": "9c1…", "decision": "deny", "words": "line 23 deletes today's build too"}
 ```
 
-Allow is for this one call: no rule is kept and no mode changes. Deny tells Claude `The user denied this in pooltime.`,
-and it goes on without. The first answer counts, here or in the session.
+`words` may only go with a Deny, are at most 2000 characters, and can be left out. Nothing else is taken.
 
-`200` means that the session took the answer. For a denied call, Claude was told so. For an allowed one, it has a result, or
-the session no longer stands at a permission prompt; for a subagent's, which the session didn't show before, that is
-looked at after 2 s. It doesn't mean that the call is done, or that it worked.
+Allow is for this one call: no rule is kept and no mode changes. Deny tells Claude `The user denied this in pooltime.`,
+followed by your words if there are any, and it goes on without. The first answer counts, here or in the session.
+
+`200` with `{"ok": true}` means that the hook gave Claude Code the answer and the session went on with it. For a denied
+call, Claude was told so. For an allowed one, it has a result, or the session has worked on for 2 s, at no permission
+prompt and with no refusal in its transcript, in case somebody said no there at the same moment. It doesn't mean that the
+call is done, or that it worked.
 
 | Refused with | When |
 |---|---|
-| `400` | the body has more or less than those three |
+| `400` | the body has something else than those, `words` with an Allow, or too many of them |
 | `403` | it isn't a view's own token: a machine's, or a plugin's |
 | `409`, `code: "moved_on"` | no such prompt waits there now, or it is another one than you were shown |
-| `409`, `code: "answered_first"` | it was answered before; yours was not used |
+| `409`, `code: "answered_first"` | another answer came before it, in the session or from a view; this one was not used |
 | `409`, `code: "not_whole"` | Allow for one with `allowable: false` |
-| `409`, `code: "no_hook"`, `"moving"` or `"unsupported"` | the hook ended, the session is moving, or its machine doesn't take answers |
-| `504`, `code: "unsure"` | it was handed over, and the session didn't show that it took it: look there first |
+| `409`, `code: "no_hook"` | the hook ended, or threw the answer away (this was turned off meanwhile); it was not used, and the prompt may still stand in the session |
+| `409`, `code: "moving"` or `"unsupported"` | the session is moving, or its machine doesn't take answers |
+| `409`, `code: "offline"` | the session's machine can't be reached; nothing was sent |
+| `404` | no machine has that session; with `code: "offline"` it is on one that is away |
+| `504`, `code: "unsure"` | it was sent, and nothing showed that the session took it: look there first |
+
+No answer to the `POST` at all, because the connection broke, is as `unsure`: the session may have taken it. Don't send it
+again, ask what stands there now. Sent twice, the second one is `answered_first` or `moved_on` though the first was yours.
 
 **A subagent's prompt.** Claude Code shows the prompt of a subagent in the background only once the hooks beside it are
 done, so a hook that waits hides it in the session. The hook therefore waits only while the owner sees the prompt
@@ -2689,8 +2723,9 @@ Claude Code changes:
 POOLTIME_MOVE_E2E=1 cargo test --test it move_e2e -- --nocapture
 ```
 
-They need `claude` on `PATH` and take about 15 minutes, one test at a time. They start Claude Code's
-background service for each temporary profile and stop it at the end. Each agent also has a
+They need `claude` on `PATH`, run four at a time (add `--test-threads 4` on a machine with fewer
+cores) and take about 8 minutes. They start Claude Code's background service for each temporary
+profile and stop it at the end. Each agent also has a
 temporary home folder for everything pooltime derives from it (Deploy's login, for
 one), and each move is checked to have restored no env keys and written
 nothing there; only the `claude` and `git` processes see your real `HOME` (Claude Code's own files
@@ -4644,8 +4679,28 @@ nothing else from a process's environment. macOS hides the environment of its ow
 
 ### Safe worktree auto-clean
 
-The agent removes linked git worktrees of its `--repo` repos (never `--repo-root` repos, never a
-repo's main checkout) by removal tiers. Each worktree falls under the first tier that fits:
+The agent removes linked git worktrees, never a repo's main checkout, of every project on the machine:
+
+- its `--repo` repos: all their worktrees, wherever they are;
+- any other checkout up to four folders below a `--repo-root` or the clone folder (`~/git`), or that
+  a session of the machine works in: only those in a `.claude/worktrees/`, where Claude Code makes
+  them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
+  worktrees alone.
+
+How long one must sit untouched first depends on whether a session still has it.
+
+**No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
+not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
+terminal) and it, or a subagent of it, works in it or named it in a tool call; being in the output of a
+command, as in `git worktree list`, doesn't count, and a subagent's use counts for 2 days after it last
+worked. So does a background session of a Claude Code profile
+the agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7
+days. When any of that, or what programs have open, can't be read, no worktree goes early. A terminal
+session that was closed is not listed any more, and its worktree goes. A subagent's never-pushed
+worktree keeps its limit below, as its session may still take the work over; commits on a detached
+HEAD that nothing else has never go.
+
+**A session has it, or it was made by hand:** by removal tiers. The worktree falls under the first that fits:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
@@ -4658,11 +4713,13 @@ repo's main checkout) by removal tiers. Each worktree falls under the first tier
 
 For every tier but merged and upstream gone the agent first writes a backup ref (a branch "on a
 remote" may only be on a stale remote-tracking ref, which the next `git fetch --prune` drops),
-`refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken; never moved),
+`refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken, with `-` for `/` if need be; never moved),
 in the repo, and reads it back; if it can't, the worktree stays. These refs are outside
 `refs/heads/`, so branch listings and `[gone]`-branch cleaners don't see or drop them:
 `git log refs/pooltime/kept/<branch>` shows the commits, `git branch <name> refs/pooltime/kept/<branch>`
-brings one back, `git update-ref -d` drops one.
+brings one back, `git update-ref -d` drops one. Commits
+that only the worktree's own history has (made on a detached HEAD, say) get one too, whatever the tier:
+`refs/pooltime/kept/<branch>-stray`.
 
 Whatever the tier, a worktree is removed only when all of these hold:
 
@@ -4676,6 +4733,9 @@ Whatever the tier, a worktree is removed only when all of these hold:
   folders too big to search, over a million entries, keep the worktree); other ignored files,
   such as build output, go with it. `git status` failing counts as changes, and so does git
   failing to say whether the branch was ever pushed;
+- it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
+  then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
+- it holds no checked-out submodule (git doesn't remove such a worktree);
 - it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
@@ -4684,24 +4744,27 @@ Whatever the tier, a worktree is removed only when all of these hold:
   listed session (of any served profile) works in it, and no transcript under a served profile's
   `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
   session that started in the main checkout and moved into the worktree; a transcript that only
-  mentions the path in text doesn't count; a transcript that can't be read, or whose end is one
+  mentions the path in text doesn't count; subagents' transcripts do; a transcript that can't be read, or whose end is one
   line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
-  hashed folder name by its first 200 characters);
-- it has been untouched for its tier's limit.
+  hashed folder name by its first 200 characters), and no process of this user has a file in it open
+  (an editor that has read a file and closed it again can't be seen: a clean worktree shown in one can go);
+- it has been untouched for its limit (above).
 
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before
 removal. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
 it), then `git branch -d` for its branch unless that is the default branch (git refuses it for
-unmerged work, so that branch stays too).
+unmerged work, so that branch stays too, and so does one whose log names commits nothing else has,
+amended or dropped by a reset, as the log goes with the branch).
 
 **When a session is done with it.** The agent also removes a session's worktree at once, without
 the idle wait, when its work is merged (the first two tiers): when the session's pull request has
 merged and the session has been finished (done, failed or stopped) and quiet for
 `merged_settle_minutes` (30); when the session is stopped; and when it is removed. The session's
 own row counts as using the worktree only while it is working, waiting for input or pinned, or its
-transcript was written within the settle time; every other rule above still applies. A pinned
+transcript was written within the settle time; every other rule above still applies, and one that another session has too waits for its
+limit. A pinned
 session keeps its worktree. The session stays listed, and its row says
-`worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their tier's limit.
+`worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their limit.
 
 **No-project folders** (`@home`): only direct children of `sessions_root` that carry a
 `.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a
@@ -4862,7 +4925,8 @@ and `build-output`.
 
 Every three hours the agent also measures what takes the space (Gradle, Android emulators and SDK, iOS
 simulators, worktrees, conversations, ...), including what it never deletes, and reports it to the
-fleet server (`disk_use` in the machine's resources).
+fleet server (`disk_use` in the machine's resources). The machines screen and the phone app show it
+while less than half of the disk is free.
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of
@@ -7047,7 +7111,8 @@ An agent sends the server, and the server passes to every view:
 - for each session: name, folder, project, state, the row summary and the question it asks, what it
   [needs you for](#sessions-that-need-you-while-they-work), the title and number of open questions of
   its [board](#a-sessions-board) and that file's path, PR numbers, links and check status, colour, branch and times;
-- the message of a session's `PushNotification` call, for your phone.
+- the message of a session's `PushNotification` call, for your phone; the server keeps it in `fleet.db` until
+  it has gone there.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names
   of the files left out of the pack (never their contents).
 
