@@ -405,6 +405,83 @@ Sleeping sessions, checked against Claude Code 2.1.358 (2026-12-24), same setup:
 19. An entry whose `status` Claude Code doesn't know (`asleep`) is listed without a state and is
     messageable.
 
+## Changing a running session's model and effort: Claude Code 2.1.358 (2026-12-27)
+
+For `fleet_tune` (docs/fleet.md, "Model and effort"): can a plugin's `turn.step` hook send a
+session's requests on another model and effort, with no restart? Yes. Checked with background
+sessions on a throwaway `CLAUDE_CONFIG_DIR`, reading the model and effort of each request in the
+transcripts. The hook is `plugins/pooltime/hooks/tune.js`; it reads a file in the job's folder
+(`$CLAUDE_JOB_DIR`) at each step.
+
+1. `next({ ...e, model, effort })` changes the next request, also in the middle of a turn. Aliases
+   work, so do ids with `[1m]`. `respawnFlags`, `/model` and the profile's settings keep what they
+   had.
+2. **An effort changes only with a turn's first request.** On the requests after tool results the
+   effort the turn began with stays in force, whatever the hook asks for and also when the model
+   changes there (as the types say of models that take an effort per message: all three tried). A
+   row added with `$.session.append` doesn't help.
+3. Subagents' steps carry `agentId`; left alone, they ran on the model they were given. One given no
+   model runs on the session's own, not on the tuned one.
+4. A background shell ran on through every change. The file, and with it the choice, holds after
+   `claude respawn` (same job folder) and `/clear`.
+5. Thinking blocks of one model in a conversation that goes on with another are no problem: one turn
+   went Sonnet, Haiku, Opus between its tool calls. The first request on another model reads the
+   conversation without its cache; back on the earlier one, its cache was still used.
+6. When the hook throws, the request goes out as Claude Code made it. When it takes too long, the
+   same after 40 s; when it hangs its worker, after 20 s, and it is off until the session's process
+   restarts.
+7. **A model that can't answer ends the turn**: one that doesn't exist, and one whose window the
+   conversation outgrew. The step's result then has `stopReason: null` and nothing but `engine`
+   chunks came. Calling `next(e)` again from the hook gets the answer from the session's own model,
+   and the error isn't recorded when its chunks weren't passed on (a conversation of 317k tokens,
+   tuned to a model of 200k).
+8. **Compaction knows nothing of the hook.** The window it goes by is that of the model Claude Code
+   takes for the session's own (`$.session.usage({ breakdown })` names it), so a conversation can
+   outgrow a smaller tuned model without being compacted. That model writes the summary too.
+9. Claude Code's own fallback (`--fallback-model`) is a step of its own whose `e.model` differs from
+   `$.session.model()`.
+10. **`$CLAUDE_JOB_DIR` doesn't say whose process it is**: a `claude -p` in a session's Bash has it
+    too. Claude Code's record of the process does (`sessions/<pid>.json` in the config folder, there
+    at `session.start`): `jobId` names the job, and is missing for such a `claude -p`.
+    `sh -c 'echo $PPID'` from the hook gives the pid, the one that `claude agents` lists.
+11. What the owner picks: `/model`, `/effort` and their pickers print `Set model to …`, `Set effort
+    level to …`, `Effort level set to auto` or `Effort set to auto for this session` through the
+    `session.append` door `command`, also when the pick is what the session had. The row is a `user` one,
+    or a `system` one while a turn runs or a dialog is open. Without a pick they print something else
+    (`Kept model as …`, `Usage: …`, `… not found`). `classic.PostModelSwitch` fires only when the
+    model differs. The pick is in `respawnFlags` right after; `auto` and `default` take the flag out.
+12. An installed plugin's hooks module loads in background sessions (`modules` in `hooks.json`),
+    behind a switch Anthropic can turn off (`tengu_plugin_hooks_modules` in the debug log). So the
+    hook leaves its pid in the job's folder, and the agent refuses a session whose process didn't.
+13. Claude Code 2.0.76, which has no function hooks, loads the plugin as before: its four shell hooks
+    and its skills, no error. 2.1.353 loads the module too.
+14. **A session without `--model` in its `respawnFlags` can wake up on the tuned model as its own.**
+    Claude Code takes the model of the transcript's last answer: `$.session.model()` at
+    `session.start` is then the tuned one, from the second wake after the tune, and calling `next(e)`
+    again goes to the same dead model. Seen with an endpoint of our own and an API key; not in six
+    wakes through the pool. So the hook writes down what the session had before, and the models it was
+    set to, ahead of the first tuned request: a session that wakes up on one of those, with no flag
+    that names it, goes on with what it had before.
+    Checked: tuned asleep, two wakes, then the model dead for two wakes: each time the session's own
+    model answered, the tune ended after the second, and the next wake was on its own model again.
+    With `model` in the profile's settings, Claude Code puts `--model` into the flags by itself; a
+    session that had none still runs on its last answer's model at that wake, on the flag's at the next.
+15. `claude --bg --resume <id>` starts the job in a folder that is there already and leaves the files
+    in it, so a move can bring the tune's files before the process starts.
+16. **`default` is no model for the hook**: `next({ ...e, model: "default" })` sends the word as it is.
+    As a flag it works: a start or `claude respawn` with `--model default` turns it into
+    `--launch-model-request default --model <id>`, Claude Code's default, passing over the profile's
+    `model` setting. Taking the flag out does not give the default: the session wakes up on its last
+    answer's model. After `/model default` in the session, `$.session.model()` is the resolved one, and
+    the flag is gone.
+17. **What the hook costs.** Loading any hooks module, an empty one too: 15 MB more memory in `claude -p`,
+    35 MB in a background session. A `turn.step` hook: about 0.1 ms of CPU for each streamed piece
+    (3000 pieces: 250 ms, against 70 ms without), also when it only passes the stream on, throws or
+    returns at once. It must be an async generator (a function that returns `next(e)` isn't loaded),
+    and `on` works only in `register` and during `session.start`. So the hook asks for `turn.step` at
+    `session.start`, and only in a process that is a job's own: other processes pay nothing per piece.
+    A job pays it always, else a running session couldn't be tuned.
+
 ## The PermissionRequest hook: Claude Code 2.1.358 (2026-12-27)
 
 Recorded for answers to permission prompts (`docs/fleet.md`, "Entering a worktree without asking" and "Allow and Deny

@@ -78,7 +78,10 @@ fn assistant(model: &str, effort: Option<&str>, sidechain: bool) -> String {
     let mut row = json!({
         "type": "assistant",
         "isSidechain": sidechain,
-        "message": {"role": "assistant", "model": model, "content": []},
+        "message": {"role": "assistant", "model": model, "content": [], "usage": {
+            "input_tokens": 1, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 300,
+            "output_tokens": 4000, "service_tier": "standard",
+        }},
     });
     if let Some(e) = effort {
         row["effort"] = json!(e);
@@ -104,6 +107,7 @@ fn the_last_answer_skips_subagents_and_placeholders() {
         Answer {
             model: Some("claude-sonnet-5-5".into()),
             effort: Some("high".into()),
+            context: Some(4321),
         }
     );
     // A new answer is seen (the cache keys on length and mtime).
@@ -116,6 +120,7 @@ fn the_last_answer_skips_subagents_and_placeholders() {
         Answer {
             model: Some("claude-opus-5-5".into()),
             effort: None,
+            context: Some(4321),
         }
     );
     assert_eq!(last_answer(&dir.path().join("none")), Answer::default());
@@ -149,7 +154,7 @@ fn info_reads_flags_env_and_answer() {
         .to_string(),
     )
     .unwrap();
-    let got = info("sid-info", Some(&job), Some(&t));
+    let got = info("sid-info", Some(&job), Some(&t), None);
     assert_eq!(
         got,
         ModelInfo {
@@ -159,9 +164,17 @@ fn info_reads_flags_env_and_answer() {
             effort_flag: Some("high".into()),
             effort_fixed_by: Some("CLAUDE_CODE_EFFORT_LEVEL".into()),
             pending: None,
+            context_tokens: Some(4321),
+            tuned: None,
         }
     );
-    assert_eq!(info("sid-none", None, None), ModelInfo::default());
+    assert_eq!(info("sid-none", None, None, None), ModelInfo::default());
+    let flags = ["--launch-model-request", "default", "--model", "claude-x"];
+    let job = JobState {
+        respawn_flags: flags.map(str::to_owned).to_vec(),
+        ..Default::default()
+    };
+    assert_eq!(info("sid-none", Some(&job), None, None).model_flag, None);
 }
 
 /// A fake `claude`: logs its argv, serves `agents.json`, fails `stop` of job `boom`.
@@ -310,6 +323,15 @@ async fn a_stopped_session_only_gets_new_flags() {
     assert!(f.calls().is_empty(), "{:?}", f.calls());
 }
 
+#[test]
+fn claude_codes_default_written_out_is_no_flag() {
+    let of = |flags: &[&str]| model_flag(&flags.iter().map(|f| f.to_string()).collect::<Vec<_>>());
+    assert_eq!(of(&["--model", "opus"]).as_deref(), Some("opus"));
+    assert_eq!(of(&["--model", "default"]), None);
+    let written = ["--launch-model-request", "default", "--model", "claude-x"];
+    assert_eq!(of(&written), None);
+}
+
 #[tokio::test]
 async fn an_idle_running_session_is_stopped_patched_and_restarted() {
     let f = Fake::new(
@@ -323,9 +345,17 @@ async fn an_idle_running_session_is_stopped_patched_and_restarted() {
         .set_model(&f.sid, Some("default"), Some("max"))
         .await;
     assert_eq!(got.unwrap(), model_change::APPLIED);
+    // Named: without a `--model` it would start on the model of its last answer.
     assert_eq!(
         f.flags(),
-        ["--name=n", "--effort", "max", APPROVE_PROJECT_MCP]
+        [
+            "--name=n",
+            "--model",
+            "default",
+            "--effort",
+            "max",
+            APPROVE_PROJECT_MCP
+        ]
     );
     assert_eq!(
         f.calls_after(2).await,
@@ -599,4 +629,49 @@ async fn a_change_while_the_session_starts_waits_for_it() {
     drop(marked);
     let got = f.cli().set_model(&f.sid, Some("opus"), None).await;
     assert_eq!(got.unwrap(), model_change::NEXT_START);
+}
+
+/// `fleet_tune` gives way to what the user picks in a view: while that waits, and once it applies.
+#[tokio::test]
+async fn a_choice_in_a_view_wins_over_a_tune() {
+    let f = Fake::new(
+        "f7b2c3d4",
+        "f7b2c3d4-0000-0000-0000-0000000000f7",
+        "working",
+        true,
+    );
+    let hook = f
+        .dir
+        .path()
+        .join("cfg/jobs/f7b2c3d4/pooltime-tune.hook.json");
+    std::fs::write(&hook, r#"{"pid": 4000000}"#).unwrap();
+    let cli = f.cli();
+    let tune = |m, e| cli.tune(&f.sid, m, e, "lead");
+    let tuned = || async {
+        let info = cli.list().await.unwrap()[0].model_info.clone().unwrap();
+        info.tuned.map(|t| (t.model, t.effort))
+    };
+    tune(Some("sonnet"), Some("low")).await.unwrap();
+    let got = cli.set_model(&f.sid, Some("haiku"), None).await;
+    assert_eq!(got.unwrap(), model_change::AFTER_TURN);
+    let e = tune(Some("opus"), None).await.unwrap_err();
+    let said =
+        "the user picked its model (haiku) themselves less than a minute ago, which applies \
+                once its work has ended: leave it unless they ask for a change.";
+    assert!(e.to_string().starts_with(said), "{e}");
+    assert!(tune(None, Some("max")).await.is_err());
+
+    f.set_state("done", true);
+    cli.apply_pending(&cli.list().await.unwrap());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while pending_of(&f.sid).is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    f.set_state("done", false);
+    assert_eq!(tuned().await, Some((None, Some("low".into()))));
+    let e = tune(Some("opus"), None).await.unwrap_err().to_string();
+    assert!(
+        e.contains("its model (haiku) themselves, which took"),
+        "{e}"
+    );
 }

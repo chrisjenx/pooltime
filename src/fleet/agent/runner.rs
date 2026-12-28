@@ -3456,6 +3456,7 @@ async fn execute(
             | Command::Answer { .. }
             | Command::AnswerPrompt { .. }
             | Command::SetModel { .. }
+            | Command::Tune { .. }
             | Command::Respawn { .. }
             | Command::Rewind { dry_run: false, .. }
             | Command::FetchUpload { .. }
@@ -4374,6 +4375,21 @@ async fn handle(
                 ..done(session_id)
             })
         }
+        Command::Tune {
+            session_id,
+            model,
+            effort,
+            by,
+        } => {
+            let (change, note) = cli
+                .tune(session_id, model.as_deref(), effort.as_deref(), by)
+                .await?;
+            Ok(CommandResult {
+                model_change: Some(change.to_owned()),
+                note,
+                ..done(session_id)
+            })
+        }
         Command::Respawn { session_id } => {
             let change = cli.respawn_session(session_id).await?;
             Ok(CommandResult {
@@ -4675,6 +4691,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
@@ -4724,6 +4741,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
@@ -4802,6 +4820,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Prompts { .. } => "prompts",
         Command::AnswerPrompt { .. } => "answer_prompt",
         Command::SetModel { .. } => "set_model",
+        Command::Tune { .. } => "tune",
         Command::Respawn { .. } => "respawn",
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
@@ -4875,6 +4894,7 @@ fn target_of(command: &Command) -> &str {
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }

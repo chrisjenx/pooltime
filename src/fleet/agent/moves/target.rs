@@ -1291,6 +1291,11 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 .await
                 .unwrap_or_default();
             let note = resume_note(&ctx.machine, &manifest, rec, &new_cwd, upstream.as_deref());
+            // Before its first request. Without it, the session runs on its own model.
+            let tuned = manifest.extra.tune.as_ref();
+            if let Err(e) = crate::fleet::claude::tune::restore(&prof.dir, &job, tuned) {
+                tracing::warn!(move_id = %rec.id, "keeping what fleet_tune set: {e:#}");
+            }
             let resumed = prof
                 .cli
                 .resume_bg(
@@ -1380,7 +1385,7 @@ fn keep_looks(cfg: &Path, job: &str, extra: &pack::Extra) -> Result<()> {
 /// by hand there): only a record from outside it is stale.
 fn started_in(cfg: &Path, job: &str, folder: &Path, wt: &Path, attempted: bool) -> Option<bool> {
     let path = crate::fleet::claude::jobfiles::job_path(cfg, job)?;
-    if !path.is_dir() {
+    if !path.is_dir() || crate::fleet::claude::tune::alone_in(&path) {
         return None;
     }
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());

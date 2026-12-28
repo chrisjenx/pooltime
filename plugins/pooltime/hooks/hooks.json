@@ -1,5 +1,6 @@
 {
-  "description": "Marks the iOS simulators a session boots as its own, so that pooltime can show whose they are and shut down forgotten ones. Lets pooltime answer each question of an open question dialog, which stays usable meanwhile. Lets pooltime allow or deny a permission prompt, where you turned that on. Says yes to entering a worktree of the same project, where you turned that on. Hands what Claude tells you with PushNotification to pooltime, which sends it to your phone.",
+  "description": "Marks the iOS simulators a session boots as its own, so that pooltime can show whose they are and shut down forgotten ones. Lets pooltime answer each question of an open question dialog, which stays usable meanwhile. Lets pooltime allow or deny a permission prompt, where you turned that on. Says yes to entering a worktree of the same project, where you turned that on. Hands what Claude tells you with PushNotification to pooltime, which sends it to your phone. Runs a session on the model and effort that fleet_tune set for it.",
+  "modules": ["./tune.js"],
   "hooks": {
     "SessionStart": [
       {
