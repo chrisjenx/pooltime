@@ -2566,8 +2566,8 @@ Claude Code changes:
 POOLTIME_MOVE_E2E=1 cargo test --test it move_e2e -- --nocapture
 ```
 
-They need `claude` on `PATH` and take about 15 minutes, one test at a time. They start Claude Code's
-background service for each temporary profile and stop it at the end. Each agent also has a
+They need `claude` on `PATH`, run four at a time (add `--test-threads 4` on a machine with fewer
+cores) and take about 8 minutes. They start Claude Code's background service for each temporary profile and stop it at the end. Each agent also has a
 temporary home folder for everything pooltime derives from it (Deploy's login, for
 one), and each move is checked to have restored no env keys and written
 nothing there; only the `claude` and `git` processes see your real `HOME` (Claude Code's own files
