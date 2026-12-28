@@ -342,6 +342,8 @@ class BoardTest {
         show()
         shown("Build the cart card like this?")
         rule.onNodeWithTag(OWN_WORDS).performTextInput("Only with the price on top")
+        // Faster than anyone types.
+        Thread.sleep(550)
         rule.onNodeWithContentDescription("Send").performClick()
         rule.onNodeWithTag(CHAT_TAB).performClick()
         until("tried") { replies.isNotEmpty() }
@@ -766,6 +768,29 @@ class BoardTest {
         rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
         tagged(QUESTION_CARD)
         rule.onNodeWithText("shop’s own question comes first, then these").assertIsDisplayed()
+    }
+
+    /** A tap on the session's own question that lands when that has just gone answers nothing. */
+    @Test
+    fun aTapAsItsOwnQuestionGoesIsNoAnswerToTheBoards() {
+        server = asking().with(cards, tickets)
+        show()
+        tagged(QUESTION_CARD)
+        // It was answered in a terminal.
+        val all = snapshot(waiting = 2)
+        Thread.sleep(550)
+        server.push(all.copy(sessions = all.sessions.map { if (it.sessionId == "shop") it.copy(state = SessionState.Done) else it }))
+        tagged(ANSWERS)
+        rule.onNodeWithText("Yes, build it").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag(HOLD_BAR).assertDoesNotExist()
+        tap("Yes, build it")
+        tagged(HOLD_BAR)
+        // Their own step back needs no wait.
+        rule.onNodeWithText("Undo").performClick()
+        shown("Build the cart card like this?")
+        rule.onNodeWithText("Yes, build it").performClick()
+        tagged(HOLD_BAR)
     }
 
     @Test
