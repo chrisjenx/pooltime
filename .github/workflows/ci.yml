@@ -72,12 +72,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Compiling pooltime takes up to 10 GB (#444) and the macOS runners have 7: without line tables
+      # it takes a minute less. A panic still says where it happened; only backtraces lose their lines. Set
+      # after the cache, whose key holds these variables.
+      - name: no debug info
+        if: runner.os == 'macOS'
+        run: echo CARGO_PROFILE_DEV_DEBUG=none >> "$GITHUB_ENV"
       - name: fmt
         run: cargo fmt --check
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - uses: taiki-e/install-action@nextest
-      # The library takes 5 GB to compile, and its unit tests more: side by side they made the 7 GB
+      # The library takes 5 GB to compile, and its unit tests 10: side by side they made the 7 GB
       # macOS runners swap for up to 17 minutes. This builds the library and what uses it; the unit
       # tests are left for the test step.
       - name: build the library first
