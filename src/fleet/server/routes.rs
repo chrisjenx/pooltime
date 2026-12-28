@@ -1340,9 +1340,18 @@ async fn session_action(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path((session_id, action)): Path<(String, String)>,
-    body: Bytes,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    let body = body.map_err(|e| {
+        let large = action == "reply" && e.status() == StatusCode::PAYLOAD_TOO_LARGE;
+        let e = ApiError::new(e.status(), e.body_text());
+        if large {
+            e.coded(assistant::REFUSED)
+        } else {
+            e
+        }
+    })?;
     // Named by another of its ids: the one it is reported under, which all of this goes by.
     let session_id = state
         .registry()
@@ -1527,7 +1536,7 @@ async fn session_action(
 
 /// A view's reply: `answers` to the dialog it names, each to its question, or else the text.
 /// Refused with a code where a view that keeps the reply can tell what to do with it: the dialog
-/// is over, or [`assistant::TRY_AGAIN`]. `504`: nobody knows whether the session has it.
+/// is over, [`assistant::REFUSED`] or [`assistant::TRY_AGAIN`]. `504`: nobody knows whether the session has it.
 async fn view_reply(
     state: &Shared,
     machine: String,
@@ -1536,12 +1545,14 @@ async fn view_reply(
     answers: &[crate::fleet::dialog::DialogAnswer],
     wait: Duration,
 ) -> Result<Json<CommandOutcome>, ApiError> {
+    use crate::fleet::proto::IMAGE_REFUSED;
     use crate::fleet::server::assistant::run;
     let Command::Reply {
         images,
         dialog,
         send_id,
         tried_ms_ago,
+        text,
         ..
     } = &command
     else {
@@ -1553,8 +1564,13 @@ async fn view_reply(
         dialog.as_deref().filter(|d| !d.is_empty()),
         answers.is_empty(),
     ) {
-        let to = (dialog, send_id.as_deref());
-        match assistant::give_answers(state, &machine, session_id, (answers, images), to).await {
+        let its = assistant::Its {
+            dialog,
+            send_id: send_id.as_deref(),
+            tried_ms_ago: *tried_ms_ago,
+            text: Some(text),
+        };
+        match assistant::give_answers(state, &machine, session_id, (answers, images), its).await {
             Ok(true) => {
                 return Ok(Json(CommandOutcome {
                     machine,
@@ -1569,7 +1585,12 @@ async fn view_reply(
             Ok(false) => {}
             // Unless it was their text that answered it: the machine knows.
             Err(e) if again && assistant::is_over(&e) => over = Some(e),
-            Err(e) if again => return Err(unsure(e.message())),
+            // It says nothing of an earlier try.
+            Err(e) if again && e.code() == Some(assistant::TRY_AGAIN) => {
+                return Err(unsure(e.message()))
+            }
+            // The machine did not say what became of them.
+            Err(e) if once && e.0 == StatusCode::BAD_GATEWAY => return Err(unsure(e.message())),
             Err(e) => return Err(e),
         }
     }
@@ -1584,7 +1605,6 @@ async fn view_reply(
                 false => passing(e.to_string()),
             })
         }
-        Err(CallError::Enqueue(e)) if again => return Err(unsure(&e.to_string())),
         Err(CallError::Enqueue(e)) => return Err(e.into()),
         Err(CallError::Timeout) => {
             return Err(ApiError::new(
@@ -1600,6 +1620,9 @@ async fn view_reply(
         Some(_) if once && run::unsure(&result) => Err(unsure("it did not say")),
         // Also for one sent before: its machine looked for it first.
         Some(why) if once && !result.ok && passes(why) => Err(passing(why.to_owned())),
+        Some(why) if once && !result.ok && why.contains(IMAGE_REFUSED) => {
+            Err(ApiError::new(StatusCode::CONFLICT, why).coded(assistant::REFUSED))
+        }
         _ => Ok(Json(CommandOutcome {
             machine,
             result,

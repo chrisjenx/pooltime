@@ -2525,6 +2525,8 @@ mod tests {
                 answers: serde_json::from_value(answers).unwrap(),
                 images: Vec::new(),
                 send_id: None,
+                tried_ms_ago: None,
+                text: None,
             };
             assert_eq!(*seen.lock().unwrap(), [want]);
         }

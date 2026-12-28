@@ -4107,6 +4107,9 @@ pub fn valid_move_id(s: &str) -> bool {
 }
 
 /// How an agent's answer begins to a command it was running when it stopped: it may have run.
+/// What an agent says of an image that it takes from nobody, whenever it comes. Nothing was sent.
+pub const IMAGE_REFUSED: &str = "an image can't be taken";
+
 pub const INTERRUPTED: &str = "it was interrupted";
 
 /// An agent's refusal of a [`Command::Reply`] whose dialog is not the one that is open: nothing was
@@ -4225,6 +4228,13 @@ pub enum Command {
         /// As a [`Command::Reply`]'s. [`NO_HOOK`] when it went as one of those already.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         send_id: Option<String>,
+        /// As a [`Command::Reply`]'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tried_ms_ago: Option<u64>,
+        /// The answers as the one text that goes in their place, and that another machine may
+        /// have sent before: it is looked for where there is a `tried_ms_ago`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn

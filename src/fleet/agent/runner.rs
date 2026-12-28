@@ -4212,9 +4212,13 @@ async fn handle(
             answers,
             images,
             send_id,
+            tried_ms_ago,
+            text,
         } => {
             let path = cli.transcript_file(session_id, None).await?;
             let answers = super::replies::Answers {
+                cli,
+                text: text.as_deref(),
                 dialogs: profiles.dialogs(),
                 session: session_id,
                 transcript: &path,
@@ -4223,7 +4227,9 @@ async fn handle(
                 images,
                 image_dir: super::images::dir(),
             };
-            let r = answers.deliver(&state_dir(cfg), send_id.as_deref()).await;
+            let r = answers
+                .deliver(&state_dir(cfg), send_id.as_deref(), *tried_ms_ago)
+                .await;
             tracing::info!(
                 session = %session_id,
                 outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },

@@ -244,7 +244,37 @@ pub async fn present_at(sock: &Path, config_dir: &Path, job_id: &str) -> Option<
     }
 }
 
+/// Whether the service at `sock` answers a request that changes nothing, or none is there to
+/// take one.
+async fn answers_at(sock: &Path, config_dir: &Path, job_id: &str) -> bool {
+    let body = json!({
+        "proto": PROTO, "op": "has", "short": job_id, "auth": control_key(config_dir)
+    });
+    let silent = |a| {
+        matches!(
+            a,
+            Answer::NoAnswer {
+                connected: true,
+                ..
+            }
+        )
+    };
+    !silent(request(sock, &body, REQUEST_TIMEOUT).await)
+}
+
 impl super::ClaudeCli {
+    /// [`answers_at`] for this CLI's service, before a reply that it may have goes again.
+    pub(crate) async fn service_answers(&self, session_id: &str) -> bool {
+        let dir = self.resolved_config_dir();
+        let Ok(sock) = self.service_socket(&dir) else {
+            return true;
+        };
+        let (d, sid) = (dir.clone(), session_id.to_owned());
+        let job = tokio::task::spawn_blocking(move || super::peek::job_for_session(&d, &sid));
+        let job = job.await.ok().flatten().unwrap_or_default();
+        answers_at(&sock, &dir, &job).await
+    }
+
     /// The service socket to talk to: Claude Code's own for the config dir (or a test's).
     fn service_socket(&self, config_dir: &Path) -> Result<PathBuf, String> {
         #[cfg(test)]

@@ -1351,13 +1351,27 @@ Where both the server (`server_capabilities`) and the session's machine (`capabi
 - One that may have arrived (the agent stopped while it sent it, Claude Code never answered, the
   session has moved here since) is looked for in the session's transcript and its queued prompt, by the
   same words from then on. It is sent when it isn't there, 15 s after the last try ended: until then it
-  could still show. When the same words were sent more than once, each reply has a row of its own.
+  could still show. When the same words were sent more than once, each reply has a row of its own. It
+  isn't sent while the background service leaves a request that changes nothing without an answer:
+  each copy that a stuck one takes would reach the session later.
+- An answered dialog counts as having the reply only when the reply names that dialog, or when its answer
+  (or what you told Claude in place of approving a plan) is the whole reply, word for word. A plan's
+  approval says nothing of the words that gave it: it counts for a reply that names the plan and says yes
+  and nothing else (`Yes, go ahead`). For any other reply to it, but a no, the answer is `504` for up to 10
+  minutes, unless this machine knows that the session was never given it, and then `moved_on`. A bare yes
+  that names no plan stays at `504` once a plan was approved since: sent again, it could approve something else.
+- **What it can't tell apart:** a reply that this machine has no note of (the first request never got
+  here, or the session was on another machine) is looked for from 2 minutes before its first try. The
+  same words are taken for it when they were typed in the session since then, or sent through a view
+  while the session was on the other machine, whose notes stay there. It is then answered `ok` and not sent.
 
 | Answer | What it means for a reply with a `send_id` |
 |---|---|
 | `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a move, a rewind, a machine that is away |
+| `409`, `code: "refused"` (`413` for a request over 64 MB) | not delivered, and the same again would be refused again: an image of a kind that isn't taken, broken or too large |
 | `409`, any other | not delivered, and it won't be |
 | `504` | nobody knows yet whether the session has it: send it again with the same id. Also in place of `try_again` for one with `tried_ms_ago` that its machine can't look for now |
+| `200`, with `ok: false` in the result | not delivered, for the reason in `error`, which may pass or not |
 
 With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
 that as a note in the result's `error`: it goes when the session next starts.

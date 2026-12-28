@@ -42,8 +42,10 @@ pub struct Other {
     /// Whether it says the same, and the same but for what isn't a letter or digit.
     pub same_words: bool,
     pub same_letters: bool,
-    /// The dialog it answered.
+    /// The dialog whose hook took it.
     pub dialog: Option<String>,
+    /// The dialog it was for, which may have it, or else the session as a message.
+    pub named: Option<String>,
 }
 
 /// The reply that is looked for.
@@ -51,6 +53,11 @@ pub struct Sought<'a> {
     pub text: &'a str,
     /// The dialog it names.
     pub dialog: Option<&'a str>,
+    /// Whether the session may have been given it: a try whose end nobody knows, or one that was
+    /// made on another machine.
+    pub given: bool,
+    /// Whether that is so lately that word of it may still come.
+    pub doubt: bool,
     /// Since when (Unix ms).
     pub since: u64,
     pub others: Vec<Other>,
@@ -63,10 +70,13 @@ impl ClaudeCli {
         let (dir, sid) = (self.resolved_config_dir(), session_id.to_owned());
         let (text, dialog) = (sought.text.to_owned(), sought.dialog.map(str::to_owned));
         let (since, others) = (sought.since, sought.others);
+        let (given, doubt) = (sought.given, sought.doubt);
         tokio::task::spawn_blocking(move || {
             let sought = Sought {
                 text: &text,
                 dialog: dialog.as_deref(),
+                given,
+                doubt,
                 since,
                 others,
             };
@@ -116,6 +126,8 @@ struct Rows {
     taken: Vec<u64>,
     /// In the result of a dialog, with its id.
     dialogs: Vec<(u64, String)>,
+    /// They may have approved a plan, whose result does not say so.
+    approved: bool,
 }
 
 impl Sought<'_> {
@@ -144,10 +156,16 @@ impl Sought<'_> {
                 continue;
             }
             // One that Claude Code's background service gave the dialog.
-            let its = |o: &&Other| o.same_letters && during(o, *at);
+            let its = |o: &&Other| {
+                o.same_letters
+                    && match &o.named {
+                        Some(named) => named == id,
+                        None => during(o, *at),
+                    }
+            };
             match others.iter().position(its) {
                 Some(i) => drop(others.remove(i)),
-                None if *at >= self.since => return Ok(Some(*at)),
+                None if self.dialog.is_none() && *at >= self.since => return Ok(Some(*at)),
                 None => {}
             }
         }
@@ -179,7 +197,13 @@ impl Sought<'_> {
         }
         // What waits for a session that does not run may be one of the others too.
         let waits = queued.is_some_and(|q| Words::of(self.text).within(q));
-        Ok((waits && others.is_empty()).then(crate::util::now_ms))
+        if waits && others.is_empty() {
+            return Ok(Some(crate::util::now_ms()));
+        }
+        if found.approved {
+            bail!("a plan was approved, perhaps by this reply; {REPLY_UNSURE}");
+        }
+        Ok(None)
     }
 
     fn rows(&self, rows: &str) -> Result<Rows> {
@@ -238,9 +262,10 @@ impl Sought<'_> {
                         let Some(plan) = asked.get(id) else {
                             continue;
                         };
-                        let named = self.dialog == Some(id);
-                        if want.answered(&row, r, *plan, named)? {
-                            out.dialogs.push((at, id.to_owned()));
+                        match self.answered(&want, &row, r, (id, *plan)) {
+                            Its::Yes => out.dialogs.push((at, id.to_owned())),
+                            Its::Perhaps => out.approved |= at >= self.since,
+                            Its::No => {}
                         }
                     } else if theirs(&row["origin"]) {
                         // Those queued for a session that did not run are one message.
@@ -254,6 +279,55 @@ impl Sought<'_> {
             }
         }
         Ok(out)
+    }
+}
+
+/// Whether a dialog's result is the reply's.
+enum Its {
+    Yes,
+    No,
+    Perhaps,
+}
+
+impl Sought<'_> {
+    /// Whether the dialog `id`, a `plan` or a question, was answered with the words `want`. For a
+    /// reply that does not name it they have to be all that its result says.
+    fn answered(&self, want: &Words, row: &Value, result: &Value, (id, plan): (&str, bool)) -> Its {
+        let is = |yes: bool| if yes { Its::Yes } else { Its::No };
+        let named = self.dialog == Some(id);
+        let text = said(&result["content"]);
+        if let Some((_, theirs)) = text.split_once(REFUSED) {
+            return is(if named {
+                want.within(theirs)
+            } else {
+                want.are(theirs)
+            });
+        }
+        if plan {
+            // An approval has none of the words that gave it.
+            if !text.trim_start().starts_with(APPROVED) || !self.given {
+                return Its::No;
+            }
+            return match self.dialog {
+                Some(_) if !named => Its::No,
+                Some(_) if want.approve() => Its::Yes,
+                Some(_) if self.doubt && !want.decline() => Its::Perhaps,
+                // To send it now could approve something else.
+                None if want.approve() => Its::Perhaps,
+                _ => Its::No,
+            };
+        }
+        let given = row.pointer("/toolUseResult/answers");
+        let given = given.and_then(Value::as_object).into_iter().flatten();
+        let given: Vec<&str> = given.filter_map(|(_, v)| v.as_str()).collect();
+        if named {
+            let mine = letters(self.text);
+            return is(!mine.is_empty() && given.iter().any(|v| letters(v) == mine));
+        }
+        // Several picks are written in quotes.
+        let bare = |t: &str| even(&t.replace('"', ""));
+        let mine = bare(self.text);
+        is(!mine.is_empty() && matches!(given[..], [v] if bare(v) == mine))
     }
 }
 
@@ -345,39 +419,30 @@ impl Words {
         self.are(format!("{name} {args}").trim())
     }
 
-    /// Whether they are what the dialog with this `result` was answered: a `plan`, or a question.
-    /// `named`: they are for that very dialog.
-    fn answered(&self, row: &Value, result: &Value, plan: bool, named: bool) -> Result<bool> {
-        let text = said(&result["content"]);
-        if let Some((_, theirs)) = text.split_once(REFUSED) {
-            return Ok(self.within(theirs));
-        }
-        if plan {
-            if !text.trim_start().starts_with(APPROVED) {
-                return Ok(false);
-            }
-            let first = self.lines.first().map(String::as_str).unwrap_or_default();
-            let word = first
-                .split(|c: char| !c.is_alphanumeric())
-                .next()
-                .unwrap_or_default()
-                .to_lowercase();
-            let is = |words: &[&str]| words.contains(&word.as_str());
-            if is(&[
-                "yes", "y", "ok", "okay", "approve", "approved", "go", "sure", "lgtm",
-            ]) {
-                return Ok(true);
-            }
-            if named && !is(&["no", "n", "not", "don", "stop", "wait", "keep"]) {
-                bail!("the plan was approved, perhaps by this reply; {REPLY_UNSURE}");
-            }
-            return Ok(false);
-        }
-        let mine = letters(&self.lines.join("\n"));
-        let answers = row.pointer("/toolUseResult/answers");
-        let given = answers.and_then(Value::as_object).into_iter().flatten();
-        let mut given = given.filter_map(|(_, v)| v.as_str());
-        Ok(!mine.is_empty() && given.any(|v| letters(v) == mine))
+    /// Whether they say yes to a plan and nothing else.
+    fn approve(&self) -> bool {
+        const YES: &[&str] = &[
+            "yes", "y", "yep", "ok", "okay", "approve", "approved", "go", "sure", "lgtm",
+        ];
+        const BESIDE: &[&str] = &[
+            "ahead", "with", "the", "this", "that", "plan", "please", "do", "it", "and", "start",
+            "proceed", "continue", "thanks", "looks", "good", "to", "me", "now",
+        ];
+        let words = self.words();
+        words.iter().any(|w| YES.contains(&w.as_str()))
+            && (words.iter()).all(|w| YES.contains(&w.as_str()) || BESIDE.contains(&w.as_str()))
+    }
+
+    /// Whether they start with a no, which approves nothing.
+    fn decline(&self) -> bool {
+        const NO: &[&str] = &["no", "n", "nope", "not", "don", "stop", "wait", "keep"];
+        (self.words().first()).is_some_and(|w| NO.contains(&w.as_str()))
+    }
+
+    fn words(&self) -> Vec<String> {
+        let all = self.lines.join(" ").to_lowercase();
+        let words = all.split(|c: char| !c.is_alphanumeric());
+        words.filter(|w| !w.is_empty()).map(str::to_owned).collect()
     }
 }
 
@@ -413,6 +478,8 @@ mod tests {
         Sought {
             text,
             dialog: None,
+            given: true,
+            doubt: true,
             since: T0,
             others: others.to_vec(),
         }
@@ -430,6 +497,7 @@ mod tests {
             same_words: true,
             same_letters: true,
             dialog: None,
+            named: None,
         }
     }
 
@@ -565,36 +633,121 @@ mod tests {
         assert_eq!(seek(&rows, named).unwrap(), Some(9_000));
     }
 
-    #[test]
-    fn a_plans_result_has_the_owners_words_or_an_approval() {
-        let plan = json!({"type": "assistant", "message": {"content": [
-            {"type": "tool_use", "id": "p1", "name": "ExitPlanMode", "input": {}}]}});
-        let end = |text: &str| {
-            let end = json!({"type": "user", "timestamp": at(9), "message": {"content": [
-                {"type": "tool_result", "tool_use_id": "p1", "content": text}]}});
-            [plan.clone(), end]
-        };
-        let no =
-            "The user doesn't want to proceed with this tool use. To tell you how to proceed, \
-                  the user said:\nNo, keep planning: smaller steps";
-        let yes = "User has approved your plan. You can now start coding.";
-        for (result, text, is) in [
-            (no, "No, keep planning: smaller steps", true),
-            (no, "smaller steps", false),
-            (no, "no", false),
-            (yes, "no", false),
-            (yes, "now", false),
-            (yes, "Yes, go ahead with the plan.", true),
-        ] {
-            assert_eq!(found(&end(result), text), is, "{text}");
+    fn ended(tool: &str, id: &str, result: Value) -> [Value; 2] {
+        let ask = json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": id, "name": tool, "input": {}}]}});
+        let mut end = json!({"type": "user", "timestamp": at(9), "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "content": "Answered."}]}});
+        match result {
+            Value::String(text) => end["message"]["content"][0]["content"] = json!(text),
+            answers => end["toolUseResult"] = json!({ "answers": answers }),
         }
-        let named = |text| Sought {
-            dialog: Some("p1"),
+        [ask, end]
+    }
+
+    const NO: &str = "The user doesn't want to proceed with this tool use. To tell you how to \
+                      proceed, the user said:\nNo, keep planning: smaller steps";
+    const YES: &str = "User has approved your plan. You can now start coding.";
+
+    fn named<'a>(text: &'a str, dialog: &'a str) -> Sought<'a> {
+        Sought {
+            dialog: Some(dialog),
             ..sought(text, &[])
+        }
+    }
+
+    #[test]
+    fn a_plans_result_is_a_reply_that_names_it_or_has_its_very_words() {
+        for (result, text, is) in [
+            (NO, "No, keep planning: smaller steps", true),
+            (NO, "smaller steps", false),
+            (NO, "no", false),
+            (YES, "Go through the tests too", false),
+            (YES, "Sure thing, but later", false),
+            (YES, "no", false),
+            (YES, "now", false),
+        ] {
+            let rows = ended(PLAN, "p1", json!(result));
+            assert_eq!(found(&rows, text), is, "{text}");
+        }
+        // One that names no plan may still have approved it: never taken for it, nor sent again.
+        let yes = ended(PLAN, "p1", json!(YES));
+        let unsure = |sought| {
+            let e = seek(&yes, sought).unwrap_err();
+            assert!(e.to_string().contains(REPLY_UNSURE), "{e}");
         };
-        assert_eq!(seek(&end(yes), named("No, wait.")).unwrap(), None);
-        let e = seek(&end(yes), named("Looks right to me.")).unwrap_err();
-        assert!(e.to_string().contains(REPLY_UNSURE), "{e}");
+        unsure(sought("Yes, go ahead.", &[]));
+        let ask = |text| seek(&yes, named(text, "p1"));
+        assert_eq!(ask("Yes, go ahead with the plan.").unwrap(), Some(9));
+        assert_eq!(ask("No, wait.").unwrap(), None);
+        unsure(named("Looks right to me.", "p1"));
+        unsure(named("Yes, but in smaller steps", "p1"));
+        unsure(named("Go through the tests too", "p1"));
+        // Not for ever, and not where the session was never given it.
+        for (given, doubt) in [(true, false), (false, false), (false, true)] {
+            let sought = Sought {
+                given,
+                doubt,
+                ..named("Looks right to me.", "p1")
+            };
+            assert_eq!(seek(&yes, sought).unwrap(), None);
+        }
+        let never = Sought {
+            given: false,
+            ..named("Yes, go ahead.", "p1")
+        };
+        assert_eq!(seek(&yes, never).unwrap(), None);
+        // What was queued behind it says more than the plan.
+        let [ask, end] = yes.clone();
+        let rows = [ask, end, queued(12, "Looks right to me.")];
+        let at = seek(&rows, named("Looks right to me.", "p1"));
+        assert_eq!(at.unwrap(), Some(12));
+    }
+
+    #[test]
+    fn another_dialogs_result_is_not_the_reply_that_names_one() {
+        let question = |answers| ended(crate::fleet::dialog::TOOL, "t1", answers);
+        let blue = question(json!({"Which color?": "Blue"}));
+        assert_eq!(seek(&blue, named("Blue", "t1")).unwrap(), Some(9));
+        for other in ["t2", ""] {
+            assert_eq!(seek(&blue, named("Blue", other)).unwrap(), None, "{other}");
+            let no = ended(PLAN, "p1", json!(NO));
+            let text = "No, keep planning: smaller steps";
+            assert_eq!(seek(&no, named(text, other)).unwrap(), None, "{other}");
+            let yes = ended(PLAN, "p1", json!(YES));
+            assert_eq!(seek(&yes, named("Yes.", other)).unwrap(), None, "{other}");
+        }
+        // Without a name, the answer has to be all of it.
+        let one_of = question(json!({"Which color?": "Blue", "Which size?": "Wide"}));
+        assert!(!found(&one_of, "Blue"));
+        assert_eq!(seek(&one_of, named("Blue", "t1")).unwrap(), Some(9));
+        assert!(!found(&question(json!({"Go on?": "Yes!"})), "Yes"));
+    }
+
+    /// A reply that was for a dialog is in its result or, where Claude Code queued it, a message.
+    #[test]
+    fn a_reply_to_a_dialog_has_one_row_too() {
+        let its = Other {
+            named: Some("t1".into()),
+            ..other(0, 2)
+        };
+        let answered = ended(
+            crate::fleet::dialog::TOOL,
+            "t1",
+            json!({"Which color?": "Blue"}),
+        );
+        let late = |mut rows: Vec<Value>| {
+            for r in rows.iter_mut().filter(|r| r["type"] == "user") {
+                r["timestamp"] = json!(at(9_000));
+            }
+            rows
+        };
+        let blue = |rows: &[Value]| seek(rows, sought("Blue", std::slice::from_ref(&its)));
+        assert_eq!(blue(&late(answered.to_vec())).unwrap(), None);
+        assert_eq!(blue(&[queued(1, "Blue")]).unwrap(), None);
+        let mut both = late(answered.to_vec());
+        both.push(queued(9_500, "Blue"));
+        assert_eq!(blue(&both).unwrap(), Some(9_500));
     }
 
     #[test]

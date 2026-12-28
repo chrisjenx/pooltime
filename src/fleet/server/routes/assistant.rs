@@ -300,6 +300,9 @@ pub(super) const FIRST: &str = "answered_first";
 /// The code of a refusal that passes by itself. Nothing was delivered.
 pub(super) const TRY_AGAIN: &str = "try_again";
 
+/// The code of a reply that would be refused every time. Nothing was delivered.
+pub(super) const REFUSED: &str = "refused";
+
 /// The code of a refused answer that picks an option with a hidden part.
 const HIDDEN_LABEL: &str = "hidden_label";
 
@@ -342,6 +345,25 @@ pub(super) fn dialog_over() -> ApiError {
     ApiError::new(StatusCode::CONFLICT, said).coded(Refusal::MovedOn.as_str())
 }
 
+/// What answers are for, and the reply that says the same.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Its<'a> {
+    pub dialog: &'a str,
+    /// As the [`Command::Answer`]'s.
+    pub send_id: Option<&'a str>,
+    pub tried_ms_ago: Option<u64>,
+    pub text: Option<&'a str>,
+}
+
+impl<'a> Its<'a> {
+    fn only(dialog: &'a str) -> Its<'a> {
+        Its {
+            dialog,
+            ..Its::default()
+        }
+    }
+}
+
 /// [`send_answers`], for a view that sends the same as one text too, under its own `send_id`.
 /// `false` also when they don't fit the dialog, which that view may show in other words than the
 /// session has: the text goes. Not where it would say a label with a hidden part.
@@ -350,10 +372,9 @@ pub(super) async fn give_answers(
     machine: &str,
     session_id: &str,
     answers: (&[DialogAnswer], &[PastedImage]),
-    (dialog, send_id): (&str, Option<&str>),
+    its: Its<'_>,
 ) -> Result<bool, ApiError> {
-    let for_dialog = (dialog, send_id);
-    let given = match send_answers(state, machine, session_id, answers, for_dialog).await {
+    let given = match send_answers(state, machine, session_id, answers, its).await {
         Err(e) if e.code() == Some(Refusal::MovedOn.as_str()) => Err(dialog_over()),
         Err(e) if e.0 == StatusCode::BAD_REQUEST => Ok(false),
         given => given,
@@ -376,14 +397,16 @@ async fn send_answers(
     machine: &str,
     session_id: &str,
     (answers, images): (&[DialogAnswer], &[PastedImage]),
-    (dialog, send_id): (&str, Option<&str>),
+    its: Its<'_>,
 ) -> Result<bool, ApiError> {
     let command = Command::Answer {
         session_id: session_id.to_string(),
-        dialog: dialog.to_string(),
+        dialog: its.dialog.to_string(),
         answers: answers.to_vec(),
         images: images.to_vec(),
-        send_id: send_id.map(str::to_owned),
+        send_id: its.send_id.map(str::to_owned),
+        tried_ms_ago: its.tried_ms_ago,
+        text: (its.tried_ms_ago.and(its.text)).map(str::to_owned),
     };
     let sent = state.call(machine, command, state.settings.command_wait);
     let r = match sent.await {
@@ -1308,7 +1331,7 @@ pub(super) async fn answer_dialog(
             &s.machine,
             &sid,
             (answers, &[]),
-            (id, None),
+            Its::only(id),
         )
         .await
         {
@@ -1387,7 +1410,7 @@ async fn deliver_answer(
     let sid = &item.session_id;
     let by_question = match &dialog {
         Some(d) if in_dialog => {
-            send_answers(&state, &machine, sid, (&answers, &images), (d, None)).await
+            send_answers(&state, &machine, sid, (&answers, &images), Its::only(d)).await
         }
         _ => Ok(false),
     };
@@ -1700,7 +1723,7 @@ async fn deliver_ask(
                 words: Some(text),
                 ..DialogAnswer::default()
             }];
-            match send_answers(&state, &machine, sid, (&words, &[]), (d, None)).await {
+            match send_answers(&state, &machine, sid, (&words, &[]), Its::only(d)).await {
                 Ok(true) => Ok(()),
                 Ok(false) => {
                     let of = sid.clone();
@@ -7107,7 +7130,7 @@ mod tests {
     #[tokio::test]
     async fn a_view_is_told_when_to_send_a_reply_again() {
         use crate::fleet::claude::{lock, reply::REPLY_UNSURE};
-        use crate::fleet::proto::INTERRUPTED;
+        use crate::fleet::proto::{IMAGE_REFUSED, INTERRUPTED};
         lock::set_moving("try-again-test", "mini-1");
         lock::set_move_stopped("try-again-test");
         let moving = lock::refuse_reply_if_stopped(&["try-again-test"]).unwrap_err();
@@ -7127,8 +7150,14 @@ mod tests {
                 504,
                 Value::Null,
             ),
+            // For good: the same again would be refused again.
+            (
+                format!("{IMAGE_REFUSED}: image #1 is a .sh"),
+                409,
+                json!("refused"),
+            ),
             // For good, as far as anyone knows.
-            ("image #1 is a .sh".into(), 200, Value::Null),
+            ("the service refused it".into(), 200, Value::Null),
         ] {
             let (got, v, _) = replied(text.clone(), true, ok(), err(&why)).await;
             assert_eq!((got.as_u16(), &v["code"]), (status, &code), "{why}: {v}");
@@ -7151,6 +7180,59 @@ mod tests {
             (StatusCode::CONFLICT, &json!("try_again"))
         );
         assert_eq!(sent.len(), 1);
+    }
+
+    /// What would be refused every time is not unsure because it was tried before.
+    #[tokio::test]
+    async fn a_view_that_sends_a_reply_again_hears_what_is_refused_for_good() {
+        let mut hidden = with_answers();
+        hidden["answers"][0]["picked"] = json!(["Use •••"]);
+        hidden["tried_ms_ago"] = json!(5);
+        let no = CommandResult::err(NO_HOOK);
+        let (status, v, sent) = replied(hidden, true, no, ok()).await;
+        assert_eq!(
+            (status, &v["code"], sent.len()),
+            (StatusCode::CONFLICT, &json!("hidden_label"), 1)
+        );
+        // An agent that takes no replies.
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        let s = blocked("s1", "default", "o/homelab");
+        let r = machine_report("m1", &[], vec![profile("default", true)], vec![s]);
+        state.registry().report("m1", r, Instant::now());
+        let view = token(&state, Role::View, "phone");
+        let body = json!({"text": "Go on.", "send_id": "a-1", "tried_ms_ago": 5});
+        let path = "/fleet/v1/sessions/s1/reply";
+        let (status, v) = send(&state, "POST", path, &view, Some(body)).await;
+        assert_eq!((status, &v["code"]), (StatusCode::CONFLICT, &Value::Null));
+        // The machine never said: that stays unsure, also the first time.
+        let gone = || CommandResult::err(crate::fleet::proto::INTERRUPTED);
+        let (status, _, _) = replied(with_answers(), true, gone(), ok()).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    /// The machine the session is on now looks for the text that the one before it may have sent.
+    #[tokio::test]
+    async fn answers_sent_again_say_since_when_and_what_as_text() {
+        let mut body = with_answers();
+        body["tried_ms_ago"] = json!(700);
+        let (_, _, sent) = replied(body, true, ok(), ok()).await;
+        assert!(
+            matches!(&sent[..], [Command::Answer { tried_ms_ago: Some(700), text: Some(t), .. }]
+                if t == AS_ONE),
+            "{sent:?}"
+        );
+    }
+
+    /// A body that is refused before it is read would be refused again.
+    #[tokio::test]
+    async fn a_reply_that_is_too_large_is_refused_for_good() {
+        let big = "a".repeat((64 << 20) + 1);
+        let (status, v, _) = replied(json!({"text": big}), true, ok(), ok()).await;
+        assert_eq!(
+            (status, &v["code"]),
+            (StatusCode::PAYLOAD_TOO_LARGE, &json!("refused"))
+        );
     }
 
     #[tokio::test]
