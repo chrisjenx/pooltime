@@ -27,9 +27,9 @@ use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, S
 
 use super::live::{self, Snapshot};
 use super::log::{Action, Decision};
-#[cfg(any(target_os = "linux", test))]
-use super::open_files;
 use super::open_files::{timed, Id, OpenFiles};
+#[cfg(any(target_os = "linux", test))]
+use super::proc_list;
 use super::registry::{Candidate, Cleaner, Outcome, Pass};
 use super::CacheTool;
 use crate::fleet::agent::config::{AgentConfig, CleanupMode};
@@ -402,43 +402,22 @@ pub fn mounts_seen<'a>(
 /// it also has the mounts of other processes ([`mounts_seen`]): a container's show only to them.
 #[cfg(target_os = "linux")]
 fn mounts(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    mounts_in(Path::new("/proc"), root, open_files::ENDING)
+    mounts_in(Path::new("/proc"), root, proc_list::LIMIT)
 }
 
-/// [`mounts`] by `proc`, looking again for `limit` at processes that can't be read.
+/// [`mounts`] by `proc`, looking again for `limit` ([`proc_list::read_all`]).
 #[cfg(any(target_os = "linux", test))]
 fn mounts_in(proc: &Path, root: &Path, limit: Duration) -> anyhow::Result<Vec<PathBuf>> {
     let own = std::fs::read_to_string(proc.join("self/mountinfo"))?;
     // Most processes share one.
     let mut all: HashSet<String> = HashSet::new();
-    open_files::read_all(open_files::process_dirs(proc)?, limit, |dir| {
-        all.extend(mountinfo(dir).with_context(|| format!("{}/mountinfo", dir.display()))?);
-        Ok(())
+    proc_list::read_all(proc, limit, |dir| {
+        let file = dir.join("mountinfo");
+        let text = std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
+        all.insert(text);
+        Ok(true)
     })?;
     mounts_seen(&own, &all, root).context("the folder's own volume isn't listed")
-}
-
-/// The `mountinfo` of the process at `dir`, a folder in `/proc`; `None` when it has ended. One
-/// that is just ending can't be read either, but doesn't say so yet: that is an error like any
-/// other, and passes ([`open_files::read_all`]).
-#[cfg(any(target_os = "linux", test))]
-fn mountinfo(dir: &Path) -> std::io::Result<Option<String>> {
-    let e = match std::fs::read_to_string(dir.join("mountinfo")) {
-        Ok(text) => return Ok(Some(text)),
-        Err(e) => e,
-    };
-    let ended = match std::fs::read_to_string(dir.join("status")) {
-        Ok(s) => s
-            .lines()
-            .filter_map(|l| l.strip_prefix("State:"))
-            .any(|s| s.trim_start().starts_with(['Z', 'X'])),
-        Err(e) => matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
-    };
-    if ended {
-        Ok(None)
-    } else {
-        Err(e)
-    }
 }
 
 #[cfg(target_os = "macos")]

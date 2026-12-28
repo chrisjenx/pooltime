@@ -4,13 +4,11 @@
 //! an error, and nothing may be taken as unused. Other users' processes can't be seen.
 
 use std::collections::HashSet;
-#[cfg(any(target_os = "linux", test))]
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::bail;
 
@@ -90,58 +88,11 @@ pub(super) fn timed<T: Send + 'static>(
     }
 }
 
-/// How long processes that can't be read are looked at again: ending takes milliseconds.
-#[cfg(any(target_os = "linux", test))]
-pub(super) const ENDING: Duration = Duration::from_secs(2);
-
-/// `read` each of the processes `left` (their folders in `/proc`). On its way out a process has
-/// already given up what `/proc` shows of it, while its state still says that it runs. So those
-/// that can't be read are read again, all of them, for `limit` at most after the first round.
-/// One that still can't be read then is an error: what it uses is unknown.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn read_all(
-    mut left: Vec<PathBuf>,
-    limit: Duration,
-    mut read: impl FnMut(&Path) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let mut since = None;
-    loop {
-        let mut failed = None;
-        left.retain(|dir| match read(dir) {
-            Ok(()) => false,
-            Err(e) => {
-                failed = Some(e);
-                true
-            }
-        });
-        let Some(e) = failed else {
-            return Ok(());
-        };
-        if since.get_or_insert_with(Instant::now).elapsed() >= limit {
-            return Err(e);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// The folders of all processes in `proc` (`/proc`).
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn process_dirs(proc: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut dirs = Vec::new();
-    for e in std::fs::read_dir(proc)? {
-        let e = e?;
-        let name = e.file_name();
-        if name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
-            dirs.push(e.path());
-        }
-    }
-    Ok(dirs)
-}
-
 #[cfg(not(target_os = "linux"))]
 mod platform {
     use std::io::Read;
     use std::process::{Command, Stdio};
+    use std::time::Instant;
 
     use anyhow::Context;
 
@@ -296,9 +247,11 @@ mod platform {
 mod platform {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
 
     use anyhow::Context;
 
+    use super::super::proc_list::{self, read_all};
     use super::*;
 
     /// Processes the kernel hides from their own user (they were root, or asked for it), and that
@@ -307,7 +260,7 @@ mod platform {
     const HIDDEN_OK: [&str; 5] = ["ssh-agent", "sshd", "sshd-session", "sshd-auth", "(sd-pam)"];
 
     pub fn sample() -> anyhow::Result<OpenFiles> {
-        sample_in(Path::new("/proc"), ENDING)
+        sample_in(Path::new("/proc"), proc_list::LIMIT)
     }
 
     pub(super) fn sample_in(proc: &Path, limit: Duration) -> anyhow::Result<OpenFiles> {
@@ -317,52 +270,32 @@ mod platform {
         // root's, is left out too.
         std::fs::read_to_string(proc.join("1/status")).context("/proc hides processes")?;
         let mut open = OpenFiles::default();
-        read_all(process_dirs(proc)?, limit, |dir| {
-            read_if_ours(dir, uid, &mut open)
-        })?;
+        read_all(proc, limit, |dir| read_if_ours(dir, uid, &mut open))?;
         Ok(open)
     }
 
-    /// Add what the process at `dir` holds open, if it is this user's.
-    fn read_if_ours(dir: &Path, uid: u32, open: &mut OpenFiles) -> anyhow::Result<()> {
-        // Unreadable: it ended meanwhile.
-        let Ok(status) = std::fs::read_to_string(dir.join("status")) else {
-            if dir.exists() {
-                bail!("{} can't be read", dir.display());
-            }
-            return Ok(());
-        };
+    /// Add what the process at `dir` holds open. `false` when it isn't this user's, or is one
+    /// that may stay hidden.
+    fn read_if_ours(dir: &Path, uid: u32, open: &mut OpenFiles) -> anyhow::Result<bool> {
+        let what = || format!("{}/status", dir.display());
+        let status = std::fs::read_to_string(dir.join("status")).with_context(what)?;
         let Some(st) = parse_status(&status, uid) else {
-            bail!("{}/status is unlike any known one", dir.display());
+            bail!("{} is unlike any known one", what());
         };
         if !st.ours {
-            return Ok(());
+            return Ok(false);
         }
-        // The first thread may have ended while others run on: they hold the files then.
-        let dirs = if st.dead {
-            live_threads(dir, uid)
-        } else {
-            vec![dir.to_owned()]
-        };
-        for d in dirs {
-            let Err(e) = read_process(&d, open) else {
-                continue;
-            };
-            // It ended meanwhile. One that is just ending doesn't say so yet: `read_all`.
-            let gone = std::fs::read_to_string(d.join("status"))
-                .ok()
-                .and_then(|s| parse_status(&s, uid))
-                .is_none_or(|s| s.dead);
-            let gone = gone && live_threads(dir, uid).is_empty();
-            if !gone
-                && st.runs_as
-                && !HIDDEN_OK.contains(&st.name.as_str())
-                && !user_manager(dir, &st, uid)
+        match read_process(dir, open) {
+            Ok(()) => Ok(true),
+            Err(_)
+                if !st.runs_as
+                    || HIDDEN_OK.contains(&st.name.as_str())
+                    || user_manager(dir, &st, uid) =>
             {
-                return Err(e).with_context(|| format!("process {:?} can't be read", st.name));
+                Ok(false)
             }
+            Err(e) => Err(e).with_context(|| format!("process {:?} can't be read", st.name)),
         }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -383,8 +316,6 @@ mod platform {
         /// It runs as this user. One this user only started (`sudo`) runs as another, whose
         /// processes can't be seen; it is read when that works.
         pub runs_as: bool,
-        /// Only a zombie.
-        pub dead: bool,
         pub parent: u32,
     }
 
@@ -404,25 +335,8 @@ mod platform {
             name: field("Name")?.to_owned(),
             ours: ids.contains(&uid),
             runs_as: ids.get(1) == Some(&uid),
-            dead: field("State")?.starts_with(['Z', 'X']),
             parent: field("PPid")?.parse().ok()?,
         })
-    }
-
-    /// The threads of the process at `dir` that still run.
-    fn live_threads(dir: &Path, uid: u32) -> Vec<PathBuf> {
-        std::fs::read_dir(dir.join("task"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|t| t.path())
-            .filter(|t| {
-                std::fs::read_to_string(t.join("status"))
-                    .ok()
-                    .and_then(|s| parse_status(&s, uid))
-                    .is_some_and(|s| !s.dead)
-            })
-            .collect()
     }
 
     /// systemd's manager for this user, which systemd gives a capability that hides it. It runs
@@ -489,63 +403,28 @@ mod platform {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
-    /// A folder like `/proc` with process 12 of this user, of which nothing but its state can be
-    /// read. The first `running` looks at its state say that it runs, the later ones that it has
-    /// ended: each look is a pipe's reader, and the next state is in place before it gets this one.
-    pub fn proc_with_one_ending(running: usize) -> tempfile::TempDir {
-        let proc = tempfile::tempdir().unwrap();
-        let dir = proc.path().join("12");
-        let uid = crate::fsutil::uid();
-        let text = move |state, uid| {
-            format!("Name:\tx\nState:\t{state}\nPPid:\t7\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
-        };
-        for p in ["1", "12", "self"] {
-            std::fs::create_dir(proc.path().join(p)).unwrap();
-        }
-        std::fs::write(proc.path().join("1/status"), text("S (sleeping)", uid + 1)).unwrap();
-        std::fs::write(proc.path().join("1/mountinfo"), "30 1 8:1 / / rw\n").unwrap();
-        std::fs::write(proc.path().join("self/mountinfo"), "30 1 8:1 / / rw\n").unwrap();
-        let nth = move |dir: &Path, i: usize| match i {
-            0 => dir.join("status"),
-            i => dir.join(format!("status-{i}")),
-        };
-        for i in 0..running {
-            assert!(std::process::Command::new("mkfifo")
-                .arg(nth(&dir, i))
-                .status()
-                .unwrap()
-                .success());
-        }
-        std::fs::write(nth(&dir, running), text("Z (zombie)", uid)).unwrap();
-        // Never waited for: with too few looks it stays at one of the pipes.
-        std::thread::spawn(move || {
-            use std::io::Write;
-            for i in 0..running {
-                let status = nth(&dir, 0);
-                let Ok(mut to) = std::fs::File::options().write(true).open(&status) else {
-                    return;
-                };
-                let _ = std::fs::rename(nth(&dir, i + 1), &status);
-                let _ = to.write_all(text("R (running)", uid).as_bytes());
-            }
-        });
-        proc
-    }
-
-    /// What such a process holds open is unknown until it has ended (#487).
+    /// Also when its holder appears while others end, and never without a word (#487).
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_process_that_is_just_ending_does_not_make_the_open_files_unknown() {
-        // Each look reads the state twice, before and after the files.
-        let proc = proc_with_one_ending(2);
-        platform::sample_in(proc.path(), ENDING).unwrap();
-        let proc = proc_with_one_ending(2);
+    fn processes_that_end_during_the_look_hide_no_open_file() {
+        use super::super::proc_list::tests::{check, fake, HELD};
+        use std::path::Path;
+        check(|proc, limit| {
+            Ok(platform::sample_in(proc, limit)?
+                .paths
+                .contains(Path::new(HELD)))
+        });
+        // It is there and runs, but whose it is can't be told.
+        let proc = fake();
+        let dir = proc.path().join("12");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::copy(proc.path().join("1/stat"), dir.join("stat")).unwrap();
         let e = platform::sample_in(proc.path(), Duration::ZERO).unwrap_err();
-        assert!(format!("{e:#}").contains("can't be read"), "{e:#}");
+        assert!(format!("{e:#}").contains("12/status"), "{e:#}");
     }
 
     #[test]
@@ -586,46 +465,6 @@ pub(super) mod tests {
         assert!(timed(&STUCK, LIMIT, || Ok(())).is_ok());
     }
 
-    /// Folders of processes, by number.
-    fn dirs(pids: &[u32]) -> Vec<PathBuf> {
-        pids.iter().map(|p| PathBuf::from(p.to_string())).collect()
-    }
-
-    #[test]
-    fn a_process_that_is_ending_is_read_again_until_it_has_ended() {
-        let mut looks = Vec::new();
-        let hour = Duration::from_secs(3600);
-        read_all(dirs(&[1, 2, 3]), hour, |dir| {
-            looks.push(dir.to_owned());
-            let nth = looks.iter().filter(|d| *d == dir).count();
-            match dir.to_str() {
-                Some("2") if nth <= 3 => bail!("EINVAL"),
-                Some("3") if nth <= 1 => bail!("EINVAL"),
-                _ => Ok(()),
-            }
-        })
-        .unwrap();
-        assert_eq!(looks, dirs(&[1, 2, 3, 2, 3, 2, 2]), "only those that fail");
-    }
-
-    #[test]
-    fn a_process_that_stays_unreadable_is_an_error() {
-        let limit = Duration::from_millis(30);
-        for limit in [Duration::ZERO, limit] {
-            let mut good = 0;
-            let e = read_all(dirs(&[1, 2, 3]), limit, |dir| {
-                if dir == Path::new("2") {
-                    bail!("process 2 can't be read");
-                }
-                good += 1;
-                Ok(())
-            })
-            .unwrap_err();
-            assert!(e.to_string().contains("process 2"), "{e:#}");
-            assert_eq!(good, 2, "the others are read, once each");
-        }
-    }
-
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_process_lsof_leaves_out_is_noticed() {
@@ -659,7 +498,7 @@ pub(super) mod tests {
     fn proc_lines() {
         let status = "Name:\tsleep\nState:\tS (sleeping)\nPPid:\t7\nUid:\t1000\t1000\t1000\t1000\n";
         let st = platform::parse_status(status, 1000).unwrap();
-        assert!(st.ours && !st.dead && st.name == "sleep" && st.parent == 7);
+        assert!(st.ours && st.name == "sleep" && st.parent == 7);
         assert!(st.runs_as);
         assert!(!platform::parse_status(status, 5).unwrap().ours);
         let sudo = status.replace("Uid:\t1000\t1000", "Uid:\t1000\t0");
