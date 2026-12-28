@@ -5969,8 +5969,9 @@ a call to one answers with that pointer.
 - `fleet_start`: starts a session. The tool and the fleet rule tell sessions that when you say a
   new, different or separate session you mean this, and that a subagent, subworker or background
   agent is one inside the session you are talking to. `prompt` is required, and `project` or `folder: true`; `name`,
-  `machine`, `model`, `automated` and `started_by` are optional (the last two:
-  [Automated sessions](#automated-sessions-fleet_tag)). `project` is `owner/repo[/subdir]`, as in the session's
+  `machine`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`), `automated` and
+  `started_by` are optional (the last two: [Automated sessions](#automated-sessions-fleet_tag)).
+  Without `model` or `effort` the session runs on the profile's. `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions (on a remote machine, unless [`start_on`](#where-new-sessions-start) says otherwise), among the machines that accept starts; `machine` may also be `@remote` or `@local`,
