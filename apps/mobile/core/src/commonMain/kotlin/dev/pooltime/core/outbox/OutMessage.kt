@@ -281,7 +281,7 @@ private fun answerRow(m: OutMessage, items: List<Item>): String? {
     // A plan's result doesn't repeat an approval.
     if (m.plan) {
         val words = m.text.removePrefix(PLAN_REFUSED).trim()
-        return row.key.takeIf { if (m.text == PLAN_APPROVED) m.state == OutState.Taken || result.text.contains("approved your plan", ignoreCase = true) else norm(words) in norm(result.text) }
+        return row.key.takeIf { if (m.text == PLAN_APPROVED) m.state == OutState.Taken || (!result.isError && result.text.contains("approved your plan", ignoreCase = true)) else norm(words) in norm(result.text) }
     }
     if (result.truncated && m.state == OutState.Taken) return row.key
     val given = answersIn(norm(result.text), questionsOf(row.call.input).map { norm(it.question) })

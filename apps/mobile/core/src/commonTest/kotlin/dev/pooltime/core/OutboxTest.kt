@@ -2,9 +2,11 @@ package dev.pooltime.core
 
 import app.cash.sqldelight.db.SqlDriver
 import dev.pooltime.core.net.ApiError
+import dev.pooltime.core.outbox.KeptNote
 import dev.pooltime.core.outbox.OutMessage
 import dev.pooltime.core.outbox.OutState
 import dev.pooltime.core.outbox.Outbox
+import dev.pooltime.core.outbox.keptNotes
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.CommandResult
 import dev.pooltime.core.proto.FleetSession
@@ -344,6 +346,18 @@ class OutboxTest {
         advanceTimeBy(60_000)
         assertEquals(listOf("m1", "m1"), sent.map { it.id })
         assertEquals(listOf(OutState.Taken), box.states)
+    }
+
+    @Test
+    fun oneThatMayHaveArrivedBeforeItsSessionWentIsNotCalledUndelivered() = runTest {
+        val box = outbox()
+        answer = { throw timeout }
+        box.put("Hello")
+        runCurrent()
+        state.value = fleet(sessions = emptyList())
+        advanceTimeBy(60_000)
+        assertEquals(Outbox.GONE, box.messages.value.single().why)
+        assertEquals(KeptNote.Kind.Unsure, keptNotes(box.messages.value).values.single().kind)
     }
 
     @Test

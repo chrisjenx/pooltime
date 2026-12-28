@@ -141,7 +141,7 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
             Why.QuestionOver -> "that question was already answered"
             is Why.Said -> why.text.trim().trimEnd('.').ifEmpty { "this session can't take it" }
         }
-        is Delivery.Unsure -> "Can't tell if it arrived" to (d.why?.let { w -> "$w; " }.orEmpty() + "not sent again, so Claude doesn't get it twice")
+        is Delivery.Unsure -> "Can't tell if it arrived" to if (d.gone) "this session was removed" else (d.why?.let { w -> "$w; " }.orEmpty() + "not sent again, so Claude doesn't get it twice")
         Delivery.NotSeen -> "Sent, but it never showed up here" to if (k.command) "a command may leave nothing to show" else "Claude may have missed it"
         Delivery.Ended -> "Sent" to "this session was removed before it showed up here"
     }
@@ -184,7 +184,7 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
     fun again(label: String) = Act(label) { actions?.onAgain?.invoke(k.id) }
     val buttons = when {
         actions == null || !d.stuck -> emptyList()
-        d == Delivery.Ended || (d is Delivery.Refused && d.why == Why.Gone) -> listOf(delete, copy)
+        d == Delivery.Ended || (d is Delivery.Unsure && d.gone) || (d is Delivery.Refused && d.why == Why.Gone) -> listOf(delete, copy)
         d is Delivery.Refused && d.why == Why.QuestionOver -> listOf(delete, edit, again("Send as a message"))
         d is Delivery.Refused -> listOf(delete, edit, again("Send again"))
         else -> listOf(delete, again("Send again"))

@@ -68,6 +68,9 @@ class Outbox(
     val messages: StateFlow<List<OutMessage>> = _messages.asStateFlow()
 
     private val senders = HashMap<String, Job>()
+
+    /** Those deleted here whose rows the disk didn't let go of yet. */
+    private val unerased = HashSet<String>()
     private val wake = HashMap<String, Channel<Unit>>()
 
     /** When each may go again (ms); at once when it isn't here. */
@@ -150,8 +153,6 @@ class Outbox(
         _messages.value = _messages.value.filterNot { it.id == id }
     }
 
-    private val unerased = HashSet<String>()
-
     private fun erase(id: String): Boolean = runCatching {
         db.transaction {
             q.deleteImages(id)
@@ -173,7 +174,7 @@ class Outbox(
     /** Put back what [takeBack] took, as it was. */
     fun putBack(kept: Kept) {
         if (find(kept.message.id) != null) return
-        unerased.remove(kept.message.id)
+        if (unerased.remove(kept.message.id)) erase(kept.message.id)
         store(kept.message, kept.images)
         _messages.value = (_messages.value + kept.message).sortedBy { it.createdAt }
         kick(kept.message.session)

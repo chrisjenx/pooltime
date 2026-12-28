@@ -21,8 +21,8 @@ sealed interface Delivery {
     /** Not delivered: it needs the owner. */
     data class Refused(val why: Why) : Delivery
 
-    /** Nothing can say whether it arrived; [why] in the server's words, when it said something. */
-    data class Unsure(val why: String? = null) : Delivery
+    /** Nothing can say whether it arrived; [why] in the server's words, when it said something. [gone]: its session was removed since. */
+    data class Unsure(val why: String? = null, val gone: Boolean = false) : Delivery
 
     /** The session took it, and its conversation doesn't show it. */
     data object NotSeen : Delivery
@@ -101,7 +101,7 @@ const val SHOWS_WITHIN_MS = 30_000L
 fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
     OutState.Sending -> Delivery.Sending
     OutState.Unsure -> Delivery.Unsure(m.why)
-    OutState.Refused -> if (m.why == Outbox.GONE && m.maybe) Delivery.Unsure("this session was removed") else Delivery.Refused(
+    OutState.Refused -> if (m.why == Outbox.GONE && m.maybe) Delivery.Unsure(gone = true) else Delivery.Refused(
         when (m.why) {
             Outbox.GONE -> Why.Gone
             Outbox.OVER -> Why.QuestionOver

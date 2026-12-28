@@ -34,8 +34,8 @@ fun keptNotes(messages: List<OutMessage>): Map<String, KeptNote> = messages.grou
     fun note(kind: KeptNote.Kind, which: (OutMessage) -> Boolean) =
         of.count(which).takeIf { it > 0 }?.let { KeptNote(kind, it, session, of.last().name) }
     (
-        note(KeptNote.Kind.NotDelivered) { it.state == OutState.Refused }
-            ?: note(KeptNote.Kind.Unsure) { it.state == OutState.Unsure || (it.state == OutState.Taken && it.why == Outbox.UNSEEN) }
+        note(KeptNote.Kind.NotDelivered) { it.state == OutState.Refused && !(it.why == Outbox.GONE && it.maybe) }
+            ?: note(KeptNote.Kind.Unsure) { it.state == OutState.Unsure || it.state == OutState.Refused || (it.state == OutState.Taken && it.why == Outbox.UNSEEN) }
             ?: note(KeptNote.Kind.Answer) { it.state == OutState.Waiting && it.card != null }
             ?: note(KeptNote.Kind.Waiting) { it.state == OutState.Waiting }
         )?.let { session to it }
