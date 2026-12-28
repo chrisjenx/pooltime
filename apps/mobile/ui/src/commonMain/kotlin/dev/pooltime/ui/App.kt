@@ -49,7 +49,8 @@ import dev.pooltime.core.Shared
 import dev.pooltime.core.chat.ChatRepository
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.withShared
-import dev.pooltime.core.sessions.counts
+import dev.pooltime.core.board.boardOf
+import dev.pooltime.core.board.waitingSessions
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.nav.NavState
 import dev.pooltime.core.nav.Route
@@ -109,10 +110,14 @@ private fun Main() {
     // killed in the background.
     val sessions = koinInject<SessionsRepository>()
     val drafts = koinInject<DraftStore>()
-    LifecycleStartEffect(sessions) {
-        sessions.start()
+    // Answers on boards go, or don't, whatever screen is open. What was just sent when the app is
+    // left still goes: the stream stays until then.
+    val presence = koinInject<dev.pooltime.core.repo.Presence>()
+    val remade = dev.pooltime.ui.platform.rememberBeingRemade()
+    LifecycleStartEffect(presence) {
+        presence.opened()
         onStopOrDispose {
-            sessions.stop()
+            presence.left(returning = remade())
             drafts.flush()
         }
     }
@@ -221,7 +226,15 @@ private fun Main() {
 
     // The switcher's badge: how many sessions wait for you.
     val sessionsState by sessions.state.collectAsStateWithLifecycle()
-    val needsInput = remember(sessionsState.snapshot) { sessionsState.snapshot?.let(::counts)?.blocked ?: 0 }
+    val needsInput = remember(sessionsState.snapshot) { sessionsState.snapshot?.let(::waitingSessions) ?: 0 }
+    // Sessions with a board have the whole window: their list and question stand side by side there.
+    // One a snapshot doesn't have (its machine is away) stays as it was.
+    val lastBoards = remember { arrayOf(emptySet<String>()) }
+    val boards = remember(sessionsState.snapshot) {
+        val all = sessionsState.snapshot?.let { it.sessions + it.offlineSessions }.orEmpty()
+        val ids = all.mapTo(HashSet()) { it.sessionId }
+        (lastBoards[0].filter { it !in ids } + all.filter { boardOf(it) != null }.map { it.sessionId }).toSet().also { lastBoards[0] = it }
+    }
     fun select(t: Tab) {
         nav = nav.select(t)
     }
@@ -237,17 +250,18 @@ private fun Main() {
                 )
             }
         }
-        entry<Route.Session>(metadata = Panes.session) { r ->
+        entry<Route.Session>(metadata = { r -> if (r.id in boards) emptyMap() else Panes.session }) { r ->
             SessionDetailScreen(
                 r.id,
                 onBack = ::back,
                 onOpenFile = { machine, path -> go(Route.File(machine, path, r.id)) },
                 onOpenPort = { machine, port -> go(Route.Browser(machine, r.id, port)) },
+                onOpenSession = { nav = nav.openSessionFrom(it) },
             )
         }
         // Full screen: a page wants the whole width.
         entry<Route.Browser> { r -> BrowserScreen(r.machine, r.session, r.port, onBack = ::back) }
-        entry<Route.File>(metadata = Panes.file) { r ->
+        entry<Route.File>(metadata = { r -> if (r.session in boards) emptyMap() else Panes.file }) { r ->
             FileViewerScreen(r.machine, r.path, r.session, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it, r.session)) })
         }
         entry<Route.NewSession> {

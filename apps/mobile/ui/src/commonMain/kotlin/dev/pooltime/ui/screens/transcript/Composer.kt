@@ -322,7 +322,7 @@ fun QuestionCard(
  * accent rule along its top, so the card reads as part of the bottom bar rather than a box in it.
  */
 @Composable
-private fun AskPanel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+internal fun AskPanel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     val accent = LocalStatusColors.current.needsInput
     Column(
         modifier.fillMaxWidth().drawBehind { drawRect(accent, size = Size(size.width, 3.dp.toPx())) }.padding(top = 3.dp),
@@ -332,7 +332,7 @@ private fun AskPanel(modifier: Modifier = Modifier, content: @Composable ColumnS
 
 /** A folded card: one line, the whole row a touch target that opens it. */
 @Composable
-private fun FoldedRow(label: String, preview: String, openLabel: String, enabled: Boolean = true, onOpen: () -> Unit) {
+internal fun FoldedRow(label: String, preview: String, openLabel: String, enabled: Boolean = true, onOpen: () -> Unit) {
     val accent = LocalStatusColors.current.needsInput
     Row(
         Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled, onClickLabel = openLabel, onClick = onOpen).padding(start = 16.dp, end = 12.dp),

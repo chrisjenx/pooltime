@@ -79,6 +79,15 @@ data class NavState(
         return copy(tab = home, stacks = stacks + (home to next))
     }
 
+    /** Go to session [id] from another one that names it: back returns there. */
+    fun openSessionFrom(id: String): NavState {
+        val r = Route.Session(id)
+        val cur = stack(Tab.Sessions)
+        // Already under this one: back to it.
+        val at = cur.indexOf(r)
+        return copy(tab = Tab.Sessions, stacks = stacks + (Tab.Sessions to if (at >= 0) cur.take(at + 1) else cur + r))
+    }
+
     /** Tap on a tab: switch to it, or pop it to its root when it is already shown. */
     fun select(t: Tab): NavState =
         if (t == tab) copy(stacks = stacks + (t to listOf(t.root))) else copy(tab = t)

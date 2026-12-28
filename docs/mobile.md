@@ -368,6 +368,58 @@ stops following it and a button jumps back to the latest.
 |---|---|---|
 | ![](img/mobile/android-chat-list.png) | ![](img/mobile/android-chat-search.png) | ![](img/mobile/android-chat.png) |
 
+## Questions a session keeps for you
+
+A session can publish a board: a `board.json` with the questions it keeps for you, each with its
+options, pictures, detail and what you said before. Its row then says "3 questions for you" in
+place of what it is doing (the Sessions badge counts the session once), and it opens on **For you**;
+**Chat**, one tap away, is the session as always. A session without a board looks as before.
+
+- One question at a time, with **‹ ›** for its neighbours and **1 of 7** for the whole list, where
+  each question says what there is to look at ("6 pictures", "12 tickets"). Questions another
+  session asks by itself come last and say so.
+- The answers stand where the message field is: the session's pick as the filled button with its
+  reason, the other options, and **In my own words**, whose text is kept per question. An option that
+  sends anything but its label or number says what it sends.
+- One tap answers. The next question shows at once, and for 5 seconds a bar says "“Yes” goes to shop
+  in 4 s" with **Undo**. Answering the next one, or leaving the questions, sends it at once; leaving the
+  app too, which stays connected for up to 9 seconds for that. What can't go by then goes when you
+  open the app again, and the questions say so. For half a second after a question came to stand
+  there by itself, taps on its answers don't count: they were meant for what stood there before.
+- An answer is a message to the session and goes [as every message
+  does](#messages-the-session-doesnt-show-yet): kept on the phone until the session has it. Then its
+  question says "shop has “Yes” since 17:00" until a newer list comes without the question, and
+  "reads it at its next step" while the session is in a turn (or after its own question, or an
+  approval) and hasn't read it. What its machine keeps until the session runs says so. The session
+  has read an answer once the app saw it quiet for 15 seconds since (in no turn, with no question of
+  its own). When it has read it, has had it for 5 minutes and its newest list still asks, the
+  question is shown again with what you answered, and stays, whatever the session does then.
+  **Send again** is there only for an answer that may not have arrived, and one that didn't go
+  brings its question back with the reason, **Try again** and your words. Both have their 5 seconds
+  to take back. When the app is closed in those, an answer given before that may have arrived stands
+  there again, and a line says that the new one wasn't sent.
+- An answer goes only to the question you read: the app holds it until the newest list is read (also
+  after a lost connection, and with the screen closed) and still has that question, word for word, with
+  that answer. Otherwise nothing is sent, and a line says so until you close it. When only the
+  detail or the pictures have changed, the question comes back with what you chose, to look again.
+  When the session takes its whole list back, the answer stays in the chat as not delivered.
+- Words typed for a question that is no longer asked, or that changed, stay in the list as "Not sent",
+  to put in the chat or discard.
+- A question the app can't read is counted under the list ("1 question can't be shown here"), with
+  **Open chat**.
+- Pictures open full screen, to swipe and zoom, with the answers under them. One that can't be opened
+  (its session ended, say) says so in its place and offers the session it comes from.
+- When nothing waits, the message field is back under "Nothing waits for you".
+- Offline, the last list shows with its time, the answers are off and what you type is kept. Pictures
+  need the connection.
+
+On a wide window the list stands beside the question (or the chat), over the whole window; a picture
+takes the list's place, so the answers stay beside it. While the session has a question or plan of
+its own open, that comes first; a tap on a question of the list opens it all the same.
+
+The app fetches the file when the version on the session changes, and never polls. What you typed and
+answered belongs to the session's job, so it stays when the session gets another id.
+
 ## Sessions that need you
 
 A session can need something only you can do while it works on

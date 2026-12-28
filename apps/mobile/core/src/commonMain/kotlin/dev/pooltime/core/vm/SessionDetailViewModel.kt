@@ -336,11 +336,11 @@ class SessionDetailViewModel(
         val now = clock()
         val offlineAt = offlineMark(sessions.snapshot, follower.id)
         val first = kept.firstOrNull { m ->
-            m.state == OutState.Sending || (m.state == OutState.Waiting && (m.card != null || session?.let { heldByQuestion(m, it, now) } != true))
+            m.state == OutState.Sending || (m.state == OutState.Waiting && !outbox.held(m) && (m.card != null || session?.let { heldByQuestion(m, it, now) } != true))
         }?.id
         val waiting = keptItems(kept, session?.machine ?: follower.last?.machine.orEmpty()) { m ->
             val reaches = t.loaded && !t.cached && (t.before == null || reaches(m, items))
-            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now, goneNow, first))
+            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now, goneNow, first, outbox.held(m)))
         }
         run {
             val subs = b.subagents
