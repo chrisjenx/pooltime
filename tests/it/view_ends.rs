@@ -67,7 +67,7 @@ async fn fake_server() -> (String, Answers) {
 /// The built `pooltime view` on a terminal of its own.
 pub(crate) struct View {
     child: std::process::Child,
-    terminal: Option<std::fs::File>,
+    pub(crate) terminal: Option<std::fs::File>,
     screen: vt100::Parser,
     pub(crate) home: tempfile::TempDir,
 }

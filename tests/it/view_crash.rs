@@ -73,8 +73,8 @@ fn offline(n: u64, seed: u64) -> Vec<FleetSession> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leaving_a_session_after_a_machine_was_offline_keeps_the_view_up() {
+/// The view with a session of its own machine open, what its lists are sent on, and the first.
+async fn in_a_session() -> (View, broadcast::Sender<Snapshot>, Snapshot) {
     let home = tempfile::tempdir().unwrap();
     // Stands in for `claude attach`: a prompt, until it is asked out.
     let claude = home.path().join("claude");
@@ -111,7 +111,12 @@ async fn leaving_a_session_after_a_machine_was_offline_keeps_the_view_up() {
     v.shows("the job").await;
     v.keys(b"\r");
     v.shows("THE SESSION").await;
+    (v, lists, up)
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_a_session_after_a_machine_was_offline_keeps_the_view_up() {
+    let (mut v, lists, up) = in_a_session().await;
     for seed in 0..100 {
         let mut down = up.clone();
         down.machines[1].online = false;
@@ -121,13 +126,28 @@ async fn leaving_a_session_after_a_machine_was_offline_keeps_the_view_up() {
     let mut back = up;
     back.sessions[0].info.name = "the job, later".into();
     lists.send(back).unwrap();
-    // They reach the view behind the session.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // They go out to the view behind the session.
+    for _ in 0..500 {
+        if lists.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(lists.is_empty(), "all sent");
 
     v.keys(b"\x1d");
     v.shows("the job, later").await;
     v.keys(b"\x1a");
     assert!(v.ends().await, "it quit when asked to");
+    let log = v.home.path().join("logs/view.log");
+    assert!(!log.exists(), "{:?}", std::fs::read_to_string(&log));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_terminal_on_an_open_session_is_no_crash() {
+    let (mut v, _lists, _) = in_a_session().await;
+    drop(v.terminal.take());
+    assert!(v.ends().await, "it ends as when it is quit");
     let log = v.home.path().join("logs/view.log");
     assert!(!log.exists(), "{:?}", std::fs::read_to_string(&log));
 }

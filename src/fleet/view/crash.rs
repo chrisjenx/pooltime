@@ -3,38 +3,52 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The file, under the pooltime home's `logs/`.
 const FILE: &str = "view.log";
 
+/// Whether a panic of this view is in the log.
+static PANICKED: AtomicBool = AtomicBool::new(false);
+
 /// From here on a panic is written to the log instead of the terminal, where it would land on
-/// the view's own screen and go with it. [`explain`] says it once the screen is restored.
+/// the view's own screen and go with it. [`explain`] and [`behind`] say it once the screen is
+/// restored.
 pub(super) fn watch(logs: &Path) {
     let logs = logs.to_path_buf();
     std::panic::set_hook(Box::new(move |info| {
         let (location, message) = crate::logging::panic_text(info);
-        // Its frames only with RUST_BACKTRACE set.
-        let trace = std::backtrace::Backtrace::capture();
-        let trace = match trace.status() {
-            std::backtrace::BacktraceStatus::Captured => format!("\n{trace}"),
-            _ => String::new(),
-        };
-        let _ = record(&logs, &format!("panic at {location}: {message}{trace}"));
+        if record(&logs, &format!("panic at {location}: {message}")).is_ok() {
+            PANICKED.store(true, Ordering::Relaxed);
+        }
     }));
 }
 
-/// `ended`, as what the owner is told when the view's own task panicked, or ended on an error
-/// (which is logged here; a panic already is).
+/// `ended`, with what the owner is told when the view's own task panicked.
 pub(super) fn explain<T>(
     logs: &Path,
     ended: Result<T, tokio::task::JoinError>,
 ) -> anyhow::Result<T> {
-    ended.map_err(|e| {
-        let said = format!("the view crashed: {e}");
-        match file(logs) {
-            f if f.exists() => anyhow::anyhow!("{said}\nwritten to {}", f.display()),
-            _ => anyhow::anyhow!(said),
-        }
+    ended.map_err(|e| told(logs, &e, PANICKED.load(Ordering::Relaxed)))
+}
+
+fn told(logs: &Path, e: &tokio::task::JoinError, written: bool) -> anyhow::Error {
+    let said = format!("the view crashed: {e}");
+    if written {
+        anyhow::anyhow!("{said}\nwritten to {}", file(logs).display())
+    } else {
+        anyhow::anyhow!(said)
+    }
+}
+
+/// What to say when something beside the view's own task panicked while it ran on.
+pub(super) fn behind(logs: &Path) -> Option<String> {
+    let at = file(logs);
+    PANICKED.load(Ordering::Relaxed).then(|| {
+        format!(
+            "pooltime: a part of the view crashed while it ran: see {}",
+            at.display()
+        )
     })
 }
 
@@ -65,15 +79,15 @@ mod tests {
     async fn a_crash_is_kept_and_the_owner_is_told_where() {
         let home = tempfile::tempdir().unwrap();
         let logs = home.path().join("logs");
-        let ended = || async { tokio::spawn(async { panic!("boom") }).await };
-        let e = explain::<()>(&logs, ended().await).unwrap_err().to_string();
-        assert!(e.contains("the view crashed") && e.contains("boom"), "{e}");
-        assert!(!e.contains("written to"), "nothing was: {e}");
+        let e = tokio::spawn(async { panic!("boom") }).await.unwrap_err();
+        let said = told(&logs, &e, false).to_string();
+        assert!(said.contains("the view crashed") && said.contains("boom"));
+        assert!(!said.contains("written to"), "nothing was: {said}");
+        let said = told(&logs, &e, true).to_string();
+        assert!(said.contains(&file(&logs).display().to_string()), "{said}");
 
         record(&logs, "panic at a.rs:1: boom").unwrap();
         failed(&logs, &anyhow::anyhow!("no terminal"));
-        let e = explain::<()>(&logs, ended().await).unwrap_err().to_string();
-        assert!(e.contains(&file(&logs).display().to_string()), "{e}");
         let log = std::fs::read_to_string(file(&logs)).unwrap();
         let lines: Vec<&str> = log.lines().collect();
         assert!(lines[0].ends_with("panic at a.rs:1: boom"), "{log}");

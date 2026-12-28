@@ -357,7 +357,11 @@ pub async fn run(
     if let Some(t) = pool_task {
         t.abort();
     }
-    if let Err(e) = res {
+    if let Some(line) = crash::behind(&paths.logs) {
+        let _ = writeln!(io::stderr(), "{line}");
+    }
+    // Its terminal closed under an open session ends like one closed under the list.
+    if let Err(e) = res.or_else(|e| if ending::ended() { Ok(()) } else { Err(e) }) {
         crash::failed(&paths.logs, &e);
         return Err(e);
     }
