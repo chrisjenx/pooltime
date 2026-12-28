@@ -13,11 +13,9 @@ pub const LIMIT: Duration = Duration::from_secs(2);
 ///
 /// Even one that succeeds is no snapshot, as `/proc` is read bit by bit while processes start,
 /// hand files over and end. So whoever deletes must look more than once.
-pub static TRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub fn again<T>(limit: Duration, mut look: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let mut since = None;
     loop {
-        TRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match look() {
             Err(e) if since.get_or_insert_with(Instant::now).elapsed() < limit => {
                 tracing::debug!("looking at all processes again: {e:#}");

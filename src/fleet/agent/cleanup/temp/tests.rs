@@ -1231,36 +1231,3 @@ fn every_sign_of_a_remote_or_a_dependent_keeps_a_repository() {
     assert!(gone.target.ends_with("plain-repo"));
     assert_eq!(gone.why, ["unchanged for 30 days, unused"]);
 }
-
-/// Temporary (#487): how often a look gives up, and how many tries it takes.
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore]
-fn tmp_487() {
-    use crate::fleet::agent::cleanup::proc_fs::TRIES;
-    use std::sync::atomic::Ordering;
-    for what in ["mounts", "open files"] {
-        let (mut tries, mut gave_up, mut took) = (vec![], 0, vec![]);
-        let until = Instant::now() + Duration::from_secs(45);
-        while Instant::now() < until {
-            let (t, before) = (Instant::now(), TRIES.load(Ordering::SeqCst));
-            let ok = match what {
-                "mounts" => mounts(Path::new("/tmp")).is_ok(),
-                _ => open_files::sample().is_ok(),
-            };
-            gave_up += usize::from(!ok);
-            took.push(t.elapsed());
-            tries.push(TRIES.load(Ordering::SeqCst) - before);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let all = tries.len();
-        let mean = tries.iter().sum::<usize>() as f64 / all as f64;
-        tries.sort();
-        took.sort();
-        let at = |p: usize| (all - 1) * p / 100;
-        eprintln!(
-            "LOOKS {what}: {gave_up} of {all} gave up; tries mean {mean:.2} median {} p99 {} most {}; time median {:?} p99 {:?} longest {:?}",
-            tries[at(50)], tries[at(99)], tries[at(100)], took[at(50)], took[at(99)], took[at(100)]
-        );
-    }
-}
