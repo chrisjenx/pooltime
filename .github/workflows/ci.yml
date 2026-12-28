@@ -71,6 +71,19 @@ jobs:
         if: runner.os == 'Linux'
         run: shellcheck scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
 
+  # Known security advisories for the crates in Cargo.lock (RustSec). Linux only: the lock file is
+  # the same on every platform.
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+
   # The plugin's hooks module, run by the Claude Code version it was checked with (docs/spikes.md).
   plugin-hooks:
     name: plugin hooks

@@ -941,6 +941,26 @@ mod tests {
         ));
     }
 
+    /// An export written with age 0.12 (pooltime up to 1.76) still opens: the files outlive the
+    /// version that wrote them.
+    #[test]
+    fn opens_an_export_written_by_an_older_age() {
+        const OLD: &str = "\
+        6167652d656e6372797074696f6e2e6f72672f76310a2d3e20736372797074206c4f4f345a556a6c70326e4f\
+        6176364f6a787630686720320a5839557149457a515843317050542f46306c425068494f3462426731536754\
+        3757324f4d6159316b364b550a2d2d2d2065344c6e686131634337464a52417a797a4177456c545a7a707564\
+        7356374e6849565359414e753944436f0aa333c373a8c4537317fe95deb9675db56327af616c17014eb36f0f\
+        bb516a2f30685ea1e0015c7dadabd0ff9002305433c848f963b7dd9bffab8d05242453ceffcac16e4a535463\
+        bafca2d587c8564f482cbe59580e571bf9a7ae661594fdc7badcb05fc89a1a752aaad5d355846c53d3b91ab9\
+        ee48c3b739f156a317fd3c755976a939c6bf5449468f4af0568fb93b21a0841f5f607328d1ece929167a03a8";
+        let bytes: Vec<u8> = (0..OLD.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&OLD[i..i + 2], 16).unwrap())
+            .collect();
+        let b = open(&bytes, pw("fixture")).unwrap();
+        assert_eq!(b.pooltime_version, "1.76.0");
+    }
+
     #[test]
     fn version_and_format_are_checked() {
         let seal_json = |v: serde_json::Value| {
