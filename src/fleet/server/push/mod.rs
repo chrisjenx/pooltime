@@ -1231,6 +1231,9 @@ pub fn spawn(state: &Arc<FleetState>) {
                         held,
                     } = &mut *sender;
                     dispatcher.forget_answered(&needs);
+                    dispatcher
+                        .asked
+                        .extend(detector.told_by_flag().iter().cloned());
                     let due = dispatcher.ended(&state, &snap, &needs);
                     dispatcher.uncover(&state.auth, &due);
                     // A flag raised during a wait goes too, unless the owner was told of the wait.
@@ -4732,6 +4735,36 @@ mod tests {
         board_of(&state, 0);
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(bodies(&fake).len(), 4, "{:?}", bodies(&fake));
+    }
+
+    /// What the phone shows of a flag and a board by one push stays while either stands.
+    #[tokio::test]
+    async fn a_flag_that_shared_its_boards_push_leaves_it_there_when_settled() {
+        for flag_first in [true, false] {
+            let fake = fake::fake_fcm().await;
+            let d = tempfile::tempdir().unwrap();
+            let state = flag_fleet_every(d.path(), &fake, false, Duration::ZERO).await;
+            let raise = || state.raise_flag("s0", PLUG, false).unwrap();
+            if flag_first {
+                raise();
+            } else {
+                board_of(&state, 1);
+            }
+            told(&fake, 1).await;
+            a_tick().await;
+            if flag_first {
+                board_of(&state, 1);
+            } else {
+                raise();
+            }
+            a_tick().await;
+            state.settle_flag("s0").unwrap();
+            a_tick().await;
+            assert_eq!(bodies(&fake).len(), 1, "{:?}", bodies(&fake));
+            board_of(&state, 0);
+            told(&fake, 2).await;
+            assert_eq!(bodies(&fake)[1], "clear");
+        }
     }
 
     #[tokio::test]

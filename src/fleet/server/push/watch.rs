@@ -29,6 +29,10 @@ pub struct Transition {
 /// coming back unchanged is no news.
 pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(3600);
 
+/// A flag its agent raised this shortly before or after the first question came on its board is the
+/// same news: one push tells of both.
+const SAME_NEWS: Duration = Duration::from_secs(2 * 60);
+
 /// Waiting for an answer from its owner: blocked, or working with Claude Code's status `waiting`
 /// ([`covers::asks`]), and no other session has the question on its board
 /// ([`SessionInfo::with`]). Mirrors the phone app's `WaitingWatcher` (which looks at `blocked`).
@@ -117,6 +121,8 @@ fn same_flag(a: &NeedsYou, b: &NeedsYou) -> bool {
 #[derive(Clone)]
 struct Known {
     flag: NeedsYou,
+    /// When it came up, where that was seen.
+    up: Option<Instant>,
     /// The owner was told of it: a push with it reached a device ([`Detector::told`], also before
     /// this server started), or it needs none (on an automated session). Kept per flag, not per
     /// device: a device that missed a shell's flag before the agent's covered it hears of it only
@@ -158,6 +164,9 @@ struct Seen {
     own: bool,
     /// Questions are open on its board: one wait, however many join.
     board: bool,
+    /// When the first of those came, where that was seen, until a flag shared the push for it
+    /// ([`SAME_NEWS`]).
+    board_new: Option<Instant>,
     /// The question it waits on, whoever has that, and whether a push told the owner of it
     /// ([`Detector::told_question`]): one that comes back from another session's board is no news
     /// then.
@@ -194,6 +203,8 @@ pub struct Detector {
     waits: Vec<(Wait, Transition)>,
     /// [`Detector::late_flags`].
     late_flags: Vec<Transition>,
+    /// [`Detector::told_by_flag`].
+    told_by_flag: Vec<String>,
 }
 
 impl Detector {
@@ -208,6 +219,7 @@ impl Detector {
         let mut out = Vec::new();
         self.waits.clear();
         self.late_flags.clear();
+        self.told_by_flag.clear();
         for s in &snap.sessions {
             let known_machine = self.machines.contains_key(&s.machine);
             let before = self.known.get(&s.info.session_id).cloned();
@@ -265,6 +277,7 @@ impl Detector {
                         });
                         Known {
                             flag: f.clone(),
+                            up: known_machine.then_some(now),
                             told: false,
                             given: false,
                         }
@@ -281,9 +294,21 @@ impl Detector {
                 k.given = (k.given || news) && !f.ended;
                 flags.push(k);
             }
-            // Its agent's own flag told the owner to look: that push is for the board too.
-            let flag_told = (flags.last())
-                .is_some_and(|k| k.told && !k.flag.ended && k.flag.source == FlagSource::Agent);
+            // One that had to wait came up while its session worked: the question's push said
+            // nothing of it.
+            let had_to_wait = (s.info.needs_you.as_ref()).is_some_and(|f| f.not_before.is_some());
+            let recent = |at: Option<Instant>| {
+                at.is_some_and(|at| now.saturating_duration_since(at) <= SAME_NEWS)
+            };
+            let agents = flags.last().filter(|k| k.flag.source == FlagSource::Agent);
+            // Its agent's flag just told the owner to look: that push was for the board too.
+            let flag_told = board && !had_board && agents.is_some_and(|k| k.told && recent(k.up));
+            let board_new = match before {
+                Some(b) if had_board => b.board_new,
+                _ => known_machine.then_some(now),
+            };
+            // The other way round.
+            let board_told = had_board && agents.is_some() && !had_to_wait && recent(board_new);
             // Counted afresh for another flag, and after a question: its own reminders ran
             // meanwhile, and the flag's would all be overdue at once.
             let blocks_now = flag_blocks(&s.info);
@@ -295,6 +320,7 @@ impl Detector {
                 waiting,
                 own,
                 board,
+                board_new: board_new.filter(|_| board && !news && !flag_told),
                 question: question.map(|q| (q, told)),
                 since,
                 baseline,
@@ -338,11 +364,12 @@ impl Detector {
                 }
                 continue;
             }
+            if flag_told {
+                self.told_by_flag.push(s.info.session_id.clone());
+            }
             let asks = own_new || board && !had_board && !flag_told;
-            // One that had to wait came up while its session worked: the question's push said
-            // nothing of it.
-            let had_to_wait = (s.info.needs_you.as_ref()).is_some_and(|f| f.not_before.is_some());
-            if news && !asks && waiting && waited && !had_to_wait {
+            let own_told = own && before.is_some_and(|b| b.own) && !had_to_wait;
+            if news && !asks && (own_told || board && board_told) {
                 self.late_flags
                     .push(flag_transition(s, PushEvent::NeedsInput));
             } else if news {
@@ -405,9 +432,16 @@ impl Detector {
     }
 
     /// The flags that came up since the snapshot before on sessions that were waiting for input
-    /// already. One gets no push of its own if the owner was told of that wait.
+    /// already (one with only its board waiting: since just before). One gets no push of its own if
+    /// the owner was told of that wait.
     pub fn late_flags(&self) -> &[Transition] {
         &self.late_flags
+    }
+
+    /// The sessions with a first question on their board in the last snapshot that gets no push of
+    /// its own, as their flag's just told the owner.
+    pub fn told_by_flag(&self) -> &[String] {
+        &self.told_by_flag
     }
 }
 
@@ -783,6 +817,7 @@ mod tests {
     }
 
     const GUESS: &str = "answer the question in that session";
+    const PLUG: &str = "Plug in your iPhone";
 
     /// A detector that has seen `s`, and that this pushed nothing.
     fn seen(s: FleetSession, now: Instant) -> Detector {
@@ -854,35 +889,64 @@ mod tests {
     }
 
     #[test]
-    fn a_flag_and_a_board_are_one_push() {
-        let now = Instant::now();
-        let up = |waiting| {
+    fn a_flag_and_a_board_are_one_push_only_shortly_after_each_other() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let plain = |waiting| snap(vec![with_board(SessionState::Working, "", true, waiting)]);
+        let up = |what: &str, waiting| {
             let s = with_board(SessionState::Working, "", true, waiting);
-            flagged(s, "Plug in your iPhone", 1)
+            snap(vec![flagged(s, what, 1)])
         };
-        let mut start = || seen(with_board(SessionState::Working, "", true, 0), now);
+        let start = || {
+            let d = seen(with_board(SessionState::Working, "", true, 0), t0);
+            assert!(d.told_by_flag().is_empty());
+            d
+        };
         // Together.
         let mut d = start();
-        let t = d.next(&snap(vec![up(1)]), now);
-        assert_eq!(tells(&t), [(Some("Plug in your iPhone"), true)]);
-        assert!(d.next(&snap(vec![up(2)]), now).is_empty());
-        // The flag first: its push told the owner to look, if it reached them.
-        for told in [true, false] {
-            let mut d = start();
-            assert_eq!(d.next(&snap(vec![up(0)]), now).len(), 1);
-            if told {
-                d.told("a", "Plug in your iPhone");
+        let t = d.next(&up(PLUG, 1), at(1));
+        assert_eq!(tells(&t), [(Some(PLUG), true)]);
+        assert!(d.next(&up(PLUG, 2), at(2)).is_empty());
+        for (gap, one) in [(30, true), (120, true), (121, false), (600, false)] {
+            // The flag first: its push told the owner to look, if it reached them.
+            for told in [true, false] {
+                let mut d = start();
+                assert_eq!(d.next(&up(PLUG, 0), at(1)).len(), 1);
+                if told {
+                    d.told("a", PLUG);
+                }
+                let t = d.next(&up(PLUG, 1), at(1 + gap));
+                assert_eq!(t.is_empty(), told && one, "{gap}");
+                assert_eq!(d.told_by_flag().len(), usize::from(told && one), "{gap}");
             }
-            assert_eq!(d.next(&snap(vec![up(1)]), now).len(), usize::from(!told));
+            // The board first: the flag is a late one, which goes only if the board's push did
+            // not, or one of its own.
+            let mut d = start();
+            assert_eq!(d.next(&plain(1), at(1)).len(), 1);
+            let t = d.next(&up(PLUG, 2), at(1 + gap));
+            assert_eq!(d.late_flags().len(), usize::from(one), "{gap}");
+            let own = [(Some(PLUG), false)];
+            assert_eq!(tells(&t), if one { &own[..0] } else { &own }, "{gap}");
         }
-        // The board first: the flag is a late one, which goes only if the board's push did not.
+        // One flag shares the push. The next one, right after it, is news.
         let mut d = start();
-        d.next(
-            &snap(vec![with_board(SessionState::Working, "", true, 1)]),
-            now,
-        );
-        assert!(d.next(&snap(vec![up(1)]), now).is_empty());
-        assert_eq!(d.late_flags().len(), 1);
+        d.next(&plain(1), at(1));
+        d.next(&up(PLUG, 1), at(10));
+        assert_eq!(d.next(&up("Unlock it", 1), at(20)).len(), 1);
+        let mut d = start();
+        d.next(&up(PLUG, 0), at(1));
+        d.told("a", PLUG);
+        assert!(d.next(&up(PLUG, 1), at(10)).is_empty());
+        assert_eq!(d.next(&up("Unlock it", 1), at(20)).len(), 1);
+    }
+
+    #[test]
+    fn a_flag_beside_a_board_there_at_the_start_pushes() {
+        let now = Instant::now();
+        let mut d = seen(with_board(SessionState::Working, "", true, 1), now);
+        let s = with_board(SessionState::Working, "", true, 1);
+        let t = d.next(&snap(vec![flagged(s, PLUG, 1)]), now);
+        assert_eq!(tells(&t), [(Some(PLUG), false)]);
     }
 
     #[test]

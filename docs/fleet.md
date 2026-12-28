@@ -1458,8 +1458,9 @@ push for the session, whatever it does: held while you are at a view, reminded o
 off the phone when no question is open any more. Questions that join a board that already waits
 don't push, nor does the end of a turn meanwhile, finished or not. A board that goes stale and comes
 back is no news and gets no reminders in between, and what is there when the server starts counts as
-known. A dialog or permission prompt of the session itself still pushes. With a flag of the
-session's agent, there is one push for both: whichever comes first tells.
+known. A dialog or permission prompt of the session itself still pushes, and so does a flag its agent
+raises. Only a flag raised within 2 minutes of the board's first question, before or after it, is the
+same news: whichever comes first tells of both, and that stays on the phone while either stands.
 
 **Questions of other sessions.** A session that looks after others may put their questions on its own
 board. It names them there, so that they don't ask for you a second time:
