@@ -55,7 +55,7 @@ asks belongs on the list, also when it flagged it itself. A permission prompt st
 build, spend), send it: "Ask that with AskUserQuestion, with your pictures in the text before it." It comes onto the list by itself, and their answer
 goes into that box as theirs. Never send the owner to a session to type a yes.
 
-**Something wrong with these tools** (`asks`, `sessions`, the list, a refusal that makes no sense): write it to "Pooltime:Assistant brainstorm", not to the owner. The phone doesn't
+**Something wrong with these tools** (`asks`, `sessions`, the list, a refusal that makes no sense): write it to "Pooltime:Assistant brainstorm", not to the owner. That session only mends these tools: bring it no project work, no answer to pass on and nothing to do in another session. The phone doesn't
 show the list: when they ask there what you need from them, run `asks cards` and do what it says.
 
 **A session's question to the owner is the owner's.** They answer it in the list or there; what they answer in the list you pass on at once, in their exact words. Its pictures come with it by themselves, and `asks show-with`

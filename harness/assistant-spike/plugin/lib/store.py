@@ -465,12 +465,12 @@ class Store:
 
     def asked(self):
         """The open questions without an answer, those whose answer gets there at once first: `1` is for the first of these."""
-        return sorted((q for q in self.read("questions.json", []) if q["open"] and not q.get("held") and not self.on_its_way(q)), key=lambda q: not self.answerable(q))
+        return sorted((q for q in self.read("questions.json", []) if q["open"] and (q.get("stuck") or not q.get("held") and not self.on_its_way(q))), key=lambda q: not self.answerable(q))
 
     @staticmethod
     def on_its_way(q):
         """Answered while the assistant was busy: the answer is in its queue. One that never arrives shows again."""
-        return bool(q["open"] and q.get("pressed")) and now() - q["pressed"]["at"] < QUEUED
+        return bool(q["open"] and q.get("pressed") and not q.get("stuck")) and now() - q["pressed"]["at"] < QUEUED
 
     def pressed(self):
         return [q for q in self.read("questions.json", []) if self.on_its_way(q)]
@@ -488,7 +488,7 @@ class Store:
         with self.lock():
             asked = self.read("questions.json", [])
             q = next((q for q in asked if q["open"] and q["id"].lower() == found[1].lower()), None)
-            if q:
+            if q and not q.get("stuck"):  # one that only its session can take is not answered by this
                 said = found[2].strip()
                 q["pressed"] = {"at": now(), "answer": q["options"][int(said) - 1] if re.fullmatch("[1-9]", said) and int(said) <= len(q["options"]) else said,
                                 "bare": bare if re.fullmatch("[1-9]", bare) else None}
@@ -496,7 +496,7 @@ class Store:
 
     def held(self):
         """Answered here, but not with the session that asked yet."""
-        return [q for q in self.read("questions.json", []) if q["open"] and q.get("held")]
+        return [q for q in self.read("questions.json", []) if q["open"] and q.get("held") and not q.get("stuck")]
 
     def answerable(self, q):
         """Whether an answer given here reaches who asked. An open dialog in another session takes one only through `fleet_answer`."""

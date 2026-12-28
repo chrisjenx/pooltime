@@ -54,6 +54,9 @@ def about_rules(word, store):
 
 def hold(store, q, answer):
     """For an open dialog: kept until it can be handed over, with the answers to the dialog's other questions."""
+    if q.get("stuck"):
+        return (f"The owner answered {q['id']} here ({answer}), but {q['who']} can take an answer only in its own window: it runs since before pooltime could pass one on. Nothing has reached it. "
+                f"Tell them in one line, now: open {q['who']} from the list and answer there. Don't pass the answer on in any other way, don't ask anyone else to, and don't say it is answered.")
     store.hold(q["id"], answer)
     return store.hand_over(q["id"]) or (
         f"The owner answered {q['id']}, which {q['who']} asked ({q['text']}): {answer}. It is kept in the list. That session is at an open dialog, which takes no message: "

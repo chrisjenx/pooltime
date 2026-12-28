@@ -225,16 +225,23 @@ class Pane:
         ask, rest = (text[:text.index("?") + 1], text[text.index("?") + 1:].strip()) if "?" in text else (text, "")
         there = f"in {cut(who, 20)} " if who and self.wide and not whole else ""
         rows = wrap(ask, c - 9 - width(there), 6 if whole else 1 if self.wide else 2)
-        out = [line(*between([p("  ✓ ", GREEN) if q.get("held") else p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **({} if first else {"open": f"held:{q['id']}" if q.get("held") else q["id"]}))]  # the first is always open
+        out = [line(*between([p("  ✓ ", GREEN) if q.get("held") and not q.get("stuck") else p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **({} if first else {"open": f"held:{q['id']}" if q.get("held") and not q.get("stuck") else q["id"]}))]  # the first is always open
         out += [line(p("    " + r, bold=whole)) for r in rows[1:]]
         if not whole:
             return out
-        if q.get("held"):  # what they said, before what it was about
+        if q.get("held") and not q.get("stuck"):  # what they said, before what it was about
             out += [line(p("    " + r, GREEN)) for r in wrap(f"You: {self.plain(q['held'])}", c - 5, 8)]
         out += [line(p("    " + r, dim=True)) for r in wrap(rest, c - 5, 4)]
         if q.get("page"):
             n = q["page"]["pictures"]
             out.append(line(p("    ▣ " + (f"See {n} picture{'s' * (n > 1)}, and what was said" if n else "Read what was said")), link="file://" + quote(q["page"]["path"])))
+        if q.get("stuck"):  # nothing to press here: it would get nowhere
+            out.append(self.door(who, "    ", "answer it in "))
+            for n, option in enumerate(q["options"], 1):
+                out.append(line(p(cut(f"    {n}. {self.plain(option)}", c - 13), dim=True), p("  ✦ my pick" if q.get("pick") == n else "", GREEN)))
+            if q.get("why"):
+                out += [line(p("    " + r, dim=True)) for r in wrap("✦ " + q["why"], c - 5, 3)]
+            return out + [line(p("    " + r, dim=True)) for r in wrap("That session runs since before pooltime could take answers here.", c - 5, 3)] + [line()]
         for n, option in enumerate(q["options"], 1):
             pick = q.get("pick") == n
             keyed = first and n < 10  # its key is drawn before it; a bare number typed answers the first one too
@@ -250,8 +257,7 @@ class Pane:
         if who:
             out.append(self.door(who, "    ", "asked by "))
             if not self.store.answerable(q):
-                out += [line(p("    " + r, dim=True)) for r in wrap("Answer it there: that session runs since before pooltime could take answers here." if q.get("stuck") else
-                                                                    "Pick again to change it." if q.get("held") else
+                out += [line(p("    " + r, dim=True)) for r in wrap("Pick again to change it." if q.get("held") else
                                                                     "Your pick is kept here until pooltime can hand it over. Quicker: answer it there.", c - 5, 3)]
         return out + [line()]
 

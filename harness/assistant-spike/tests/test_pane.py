@@ -105,6 +105,26 @@ class Pane(unittest.TestCase):
         self.assertIn("Q2: 1", [x["press"].get("answer") for x in again if x.get("press")])
         self.assertNotIn("\n\n\n", text(again))
 
+    def test_a_question_only_its_session_can_take_offers_no_press(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True, "doors": True})
+        self.s.write("sessions.json", {"sessions": [{"id": "c3", "name": "check", "active": True, "last": now()}]})
+        q, _ = self.s.ask("Where does it run?", ["Here", "There"], 2, "it is quiet", who="check", key="c3:toolu_1:0", more={"stuck": True})
+        for press in ("1", "Q1: 1", "Q1: my own words"):
+            self.s.press(press)
+        self.assertEqual((self.s.pressed(), self.s.held(), [x["id"] for x in self.s.asked()]), ([], [], ["Q1"]))
+        for columns in (30, 80):
+            seen = screen(self.s, columns, ["Q1"])
+            self.assertFalse([x for x in seen if {"answer", "fill", "key"} & set(x.get("press") or {})], text(seen))
+            self.assertIn("pooltime://session/c3", json.dumps(seen))
+            self.assertTrue(all(width("".join(x["t"] for x in r["p"])) <= columns for r in seen), text(seen))
+        for words in ("answer it in check", "1. Here", "2. There  ✦ my pick", "it is quiet"):
+            self.assertIn(words, text(seen))
+        self.s.hold("Q1", "There")  # given before anyone knew: it got nowhere, so it doesn't count as answered
+        seen = text(screen(self.s, 80))
+        self.assertIn("1 question waiting", seen)
+        self.assertNotIn("answered", seen)
+        self.assertNotIn("You:", seen)
+
     def test_a_session_at_a_prompt_stands_on_top(self):
         self.s.write("settings.json", {**self.s.settings(), "doors": True})
         self.s.write("sessions.json", {"sessions": [{"id": "x1", "name": "Shop: cards", "active": False, "prompt": {"what": "Entering worktree", "since": now() - 7200}}]})

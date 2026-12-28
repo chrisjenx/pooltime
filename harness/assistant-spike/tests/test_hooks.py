@@ -243,6 +243,18 @@ class Hooks(unittest.TestCase):
         self.assertEqual([(q["id"], q["answer"]) for q in self.s.read("questions.json", [])], [("Q1", "Graph (Recommended)"), ("Q2", None), ("Q3", "Homelab, short")])
         self.assertEqual(json.loads(json.dumps(self.s.asked()))[0]["id"], "Q2")
 
+    def test_an_answer_that_cant_be_passed_on_is_said_so(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.s.ask("Which colour?", ["Red", "Blue"], who="check", key="c3:toolu_1:0", more={"stuck": True})
+        for words in ("1", "Q1: 1", "Q1: a warm red"):
+            self.s.press(words)
+            told = hear.hear(words, self.s)
+            self.assertIn("Nothing has reached it", told)
+            self.assertIn("answer there", told)
+        self.assertIn("kept as M", told)
+        self.assertIn("a warm red", [m["text"].partition(": ")[2] for m in self.s.messages()])
+        self.assertEqual((self.s.held(), [q["open"] for q in self.s.read("questions.json", [])]), ([], [True]))
+
     def test_a_dialog_of_two_questions_goes_as_one(self):
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
         self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": "."}]})
