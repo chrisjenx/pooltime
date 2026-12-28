@@ -62,9 +62,10 @@ can find something:
   checks on Linux only; `scripts/ci-needs-macos.sh` has the list, and everything not on it runs on
   macOS too.
 - For a pull request, macOS leaves out the tests of parts that are the same on every system (the
-  view's screens, the Assistant, push and the API translation, among others); Linux runs them. The list is
-  `profile.ci-macos` in `.config/nextest.toml`. On `main`, macOS runs every test, so a failure only
-  macOS shows in a listed part comes up there, before the release.
+  view's screens, the Assistant, push and the API translation, among others); Linux runs them. The
+  list is `profile.ci-macos` in `.config/nextest.toml`. Clippy leaves out the test code there. On
+  `main`, macOS runs every test and lints everything, so what only macOS shows in those parts comes
+  up there, before the release.
 - On `main`, a macOS check that still waits gives way to a newer merge's, and shows as cancelled;
   the newer one tests both. Before merging the release pull request, see that the macOS check of the
   newest commit on `main` that has one is green (a release or docs commit has none), and that the
