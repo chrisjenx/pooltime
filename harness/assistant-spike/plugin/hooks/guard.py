@@ -1,5 +1,5 @@
 """Keeps the assistant to delegating. Against drift, not against malice: a check script can do what a shell can."""
-import os, re, shlex, sys, time
+import calendar, glob, json, os, re, shlex, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 from store import settled_here, squash  # noqa: E402
@@ -223,7 +223,48 @@ def tagging(given, store):
         return "Only a session you started. The owner's own stay as they are."
 
 
-def writing(given, store):
+def owed(to, hook):
+    """Whether `to` is the address of a session of this profile that wrote here in the last day and has had no answer since: it gets one.
+    Who wrote is what Claude Code itself noted beside the message, never what the message says."""
+    path, wrote, sent, failed = hook.get("transcript_path") or "", None, [], set()
+    if not to.startswith("uds:") or not path:
+        return False
+    home = os.path.dirname(os.path.dirname(os.path.dirname(path)))
+    there = []
+    for one in glob.glob(os.path.join(home, "sessions", "*.json")):
+        try:
+            with open(one, encoding="utf-8") as f:
+                there.append(json.load(f).get("messagingSocketPath"))
+        except (OSError, ValueError):
+            continue
+    if to[len("uds:"):] not in there:
+        return False  # gone, or another profile's
+    with open(path, "rb") as f:
+        f.seek(max(0, os.path.getsize(path) - (8 << 20)))
+        lines = f.read().decode("utf-8", "replace").splitlines()
+    for text in lines:
+        if to not in text and '"is_error":true' not in text.replace(" ", ""):
+            continue
+        try:
+            row = json.loads(text)
+        except ValueError:
+            continue
+        origin = row.get("origin") or (row.get("attachment") or {}).get("origin") or {}
+        if row.get("type") in ("user", "attachment") and isinstance(origin, dict) and origin.get("kind") == "peer" and origin.get("from") == to:
+            wrote, sent = row.get("timestamp") or "", []
+            continue
+        parts = (row.get("message") or {}).get("content")
+        for x in parts if isinstance(parts, list) else []:
+            if x.get("type") == "tool_use" and x.get("name") == "SendMessage" and (x.get("input") or {}).get("to") == to and x.get("id") != hook.get("tool_use_id"):
+                sent.append(x["id"])
+            elif x.get("type") == "tool_result" and x.get("is_error"):
+                failed.add(x.get("tool_use_id"))
+    if not wrote or set(sent) - failed:
+        return False
+    return time.time() - calendar.timegm(time.strptime(wrote[:19], "%Y-%m-%dT%H:%M:%S")) < 86400
+
+
+def writing(given, store, hook):
     to = str(given.get("to", ""))
     if to and re.sub(r" \[[0-9a-f]+\]$", "", to) == store.settings().get("maker"):
         return None  # who mends these tools
@@ -231,7 +272,10 @@ def writing(given, store):
         return None
     if len(to) > 5 and any(squash(to) in squash(m["text"]) for m in store.messages()[-8:] if m["source"] == "owner" and time.time() - m["at"] < 1800):
         return None  # the owner named it themselves, just now
-    return "Only this project's sessions, by the name alone: `sessions list` has them. Another only when the owner names it in a message."
+    if owed(to, hook):
+        return None
+    return ("Only this project's sessions, by the name alone: `sessions list` has them. Another only when the owner names it in a message, or as the one answer to what it wrote you: "
+            "to the address its message came from (`uds:…`).")
 
 
 def answering(given, store):
@@ -253,7 +297,7 @@ def answering(given, store):
         return "That dialog has a question the owner has not answered yet, and sending closes it. You are told when all are answered."
 
 
-def verdict(tool, given, store, cwd):
+def verdict(tool, given, store, cwd, hook=None):
     if tool in store.settings().get("refuse", []):
         return "Not in this try-out. Go on without it."
     if tool == "Bash":
@@ -263,7 +307,7 @@ def verdict(tool, given, store, cwd):
             return "That may hold a secret."
         return may_read(given.get("file_path") or given.get("path") or cwd, store, cwd)
     if tool == "SendMessage":
-        return writing(given, store)
+        return writing(given, store, hook or {})
     if tool in ("Write", "Edit"):
         ok = inside(given.get("file_path", ""), [store.path("checks"), store.path("drafts")], cwd)
         return None if ok else ONLY + f" You write only in {store.path('drafts')} and {store.path('checks')}."
@@ -297,7 +341,7 @@ if __name__ == "__main__":
     from common import say, start
     given, store = start()
     try:
-        no = verdict(given["tool_name"], given.get("tool_input") or {}, store, given.get("cwd") or os.getcwd())
+        no = verdict(given["tool_name"], given.get("tool_input") or {}, store, given.get("cwd") or os.getcwd(), given)
     except Exception as why:  # noqa: BLE001 - whatever goes wrong here refuses
         no = f"The guard failed: {why}"
     if no:

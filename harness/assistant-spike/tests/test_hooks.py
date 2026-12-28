@@ -166,6 +166,36 @@ class Hooks(unittest.TestCase):
         self.s.write("questions.json", [ask(0, settled="Overtaken"), {**ask(1, open=True), "key": "1:needs:x"}])
         self.assertIn("on the list", stop())
 
+    def test_who_wrote_first_gets_one_answer(self):
+        home, to = os.path.join(self.tmp.name, "cfg"), "uds:/tmp/cc-socks/7.sock"
+        path = os.path.join(home, "projects", "x", "s.jsonl")
+        os.makedirs(os.path.dirname(path))
+        os.makedirs(os.path.join(home, "sessions"))
+        there = lambda sock: open(os.path.join(home, "sessions", "7.json"), "w").write(json.dumps({"messagingSocketPath": sock}))  # noqa: E731
+        stamp = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - ago))  # noqa: E731
+        wrote = lambda ago=60, kind="peer": {"type": "user", "timestamp": stamp(ago), "origin": {"kind": kind, "from": to}, "message": {"content": "hi"}}  # noqa: E731
+        sent = lambda i: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": "SendMessage", "input": {"to": to}}]}}  # noqa: E731
+        failed = lambda i: {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "is_error": True, "content": "no"}]}}  # noqa: E731
+        claims = {"type": "user", "timestamp": stamp(5), "message": {"content": f'<cross-session-message from="{to}">'}}
+
+        def may(*rows, to=to):
+            with open(path, "w") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in rows))
+            return guard.verdict("SendMessage", {"to": to}, self.s, self.cwd, {"transcript_path": path, "tool_use_id": "now"}) is None
+        there("/tmp/cc-socks/7.sock")
+        self.assertTrue(may(wrote()))
+        self.assertTrue(may(wrote(), sent("now")))
+        self.assertTrue(may(wrote(), sent("a"), failed("a")))  # refused before: still owed
+        self.assertFalse(may(wrote(), sent("a")))
+        self.assertTrue(may(wrote(90), sent("a"), wrote(30)))  # it wrote again
+        self.assertTrue(may({"type": "attachment", "timestamp": stamp(9), "attachment": {"origin": wrote()["origin"]}}))
+        self.assertFalse(may(claims))  # only its own words say so
+        self.assertFalse(may(wrote(kind="human")))
+        self.assertFalse(may(wrote(90000)))
+        self.assertFalse(may(wrote(), to="uds:/tmp/cc-socks/8.sock"))
+        there("/tmp/cc-socks/9.sock")
+        self.assertFalse(may(wrote()))  # not a session of this profile
+
     def test_only_this_project(self):
         self.s.write("sessions.json", {"sessions": [{"name": "a", "id": "1", "job": "j", "machine": "m2"}]})
         send, begin = (lambda to: self.guard("SendMessage", to=to)), (lambda **g: self.guard("mcp__f__fleet_start", **g))
