@@ -4072,6 +4072,59 @@ mod tests {
     }
 
     #[test]
+    fn an_abandoned_worktree_says_that_it_holds_an_ignored_env_file() {
+        let f = unlisted(&["env", "both", "gone"]);
+        for repo in f.repos().values() {
+            std::fs::write(
+                Path::new(repo).join(".git/info/exclude"),
+                ".claude/\n.env\n",
+            )
+            .unwrap();
+        }
+        let old = SystemTime::now() - 5 * DAY;
+        let put = |wt: &str, file: &str| {
+            let p = f.wt[wt].join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+            filetime::set_file_mtime(&p, old.into()).unwrap();
+            p
+        };
+        let env = put("env", "app/.env");
+        put("both", "app/.env");
+        put("both", "app/new.rs");
+        // A tracked file deleted from a folder deep in it.
+        let tracked = put("gone", "app/a.rs");
+        sh_git(&f.wt["gone"], &["add", "app/a.rs"]);
+        sh_git(&f.wt["gone"], &["commit", "-q", "-m", "a"]);
+        std::fs::remove_file(&tracked).unwrap();
+        std::fs::write(f.wt["gone"].join("app/keep"), "").unwrap();
+        std::fs::remove_file(f.wt["gone"].join("app/keep")).unwrap();
+        let app = |n: &str| f.wt[n].join("app");
+        for wt in f.wt.values() {
+            age(wt, 9 * DAY);
+        }
+        let mut t = Tracker::default();
+        let mut look = |n: &str| {
+            t.set_claims(Some(claims::Claims::default()));
+            t.set_worktrees(scan(&f.repos()));
+            let r = t.resources(&[], &CleanupConfig::default(), SystemTime::now());
+            let path = f.wt[n].to_string_lossy();
+            let w = r.worktrees.iter().find(|w| w.path == path).unwrap();
+            w.abandoned.clone()
+        };
+        assert_eq!(look("env"), [worktrees::LOCAL_FILES]);
+        assert_eq!(
+            look("both"),
+            [worktrees::LOCAL_FILES, "uncommitted changes"]
+        );
+        assert!(look("gone").is_empty(), "deleted just now");
+        filetime::set_file_mtime(app("gone"), old.into()).unwrap();
+        assert_eq!(look("gone"), ["uncommitted changes"]);
+        std::fs::write(&env, "y").unwrap();
+        assert!(look("env").is_empty(), "somebody changed it");
+    }
+
+    #[test]
     fn a_sessions_end_leaves_a_worktree_another_session_has() {
         let f = unlisted(&["w"]);
         let wt = f.wt["w"].clone();

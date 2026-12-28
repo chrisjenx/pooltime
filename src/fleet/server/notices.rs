@@ -3,21 +3,20 @@
 //! ([`crate::fleet::proto::WorktreeInfo::abandoned`]). What was told is kept, so that a restart
 //! of the server doesn't say it again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::covers::Board;
-use super::{CallError, FleetState};
+use super::{covers, FleetState};
 use crate::fleet::peers::line;
 use crate::fleet::proto::{
-    capability, ActivityKind, Command, FleetSession, SessionState, SessionStatus, Snapshot,
-    WorktreeInfo,
+    capability, ActivityKind, Command, FleetSession, SessionInfo, SessionState, SessionStatus,
+    Snapshot, WorktreeInfo,
 };
 
 const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -29,6 +28,8 @@ const KEEP: Duration = Duration::from_secs(90 * 24 * 3600);
 const WAIT: Duration = Duration::from_secs(90);
 /// Worktrees named in one notice.
 const MAX_NAMED: usize = 10;
+/// Characters of a path, branch or other name in a notice.
+const MAX_CHARS: usize = 300;
 /// What the sender of pooltime's own notices goes by (the agents know it).
 const FROM: &str = "pooltime-notices";
 
@@ -97,6 +98,15 @@ impl Told {
         tx.commit()?;
         Ok(())
     }
+
+    /// It wasn't told after all.
+    fn forget(&self, all: &[(String, String)]) -> anyhow::Result<()> {
+        let conn = self.conn();
+        for (about, _) in all {
+            conn.execute("DELETE FROM notices_told WHERE about = ?1", [about])?;
+        }
+        Ok(())
+    }
 }
 
 /// An abandoned worktree on a machine.
@@ -124,10 +134,10 @@ impl Left {
             .map_or("?".into(), crate::util::human_duration);
         format!(
             "- `{}` on {} ({}): {}; last changed {ago} ago",
-            self.wt.path,
-            self.machine,
-            self.wt.branch.as_deref().unwrap_or("no branch"),
-            self.wt.abandoned.join(", "),
+            plain(&self.wt.path),
+            plain(&self.machine),
+            plain(self.wt.branch.as_deref().unwrap_or("no branch")),
+            plain(&self.wt.abandoned.join(", ")),
         )
     }
 }
@@ -159,39 +169,24 @@ fn abandoned(snap: &Snapshot) -> BTreeMap<String, Vec<Left>> {
     out
 }
 
-/// The assistant of `repo`: the one session whose live board looks after sessions of that repo in
-/// its own profile, or, when none does, the one with a live board that works in it. `None` when
-/// there is none, or more than one.
-fn assistant<'a>(snap: &'a Snapshot, repo: &str) -> Option<&'a FleetSession> {
-    let is_in = |s: &FleetSession| repo_of(&s.info.project).as_deref() == Some(repo);
-    let boards: Vec<(&FleetSession, Board)> = snap
-        .sessions
-        .iter()
-        .filter(|s| s.offline_since.is_none())
-        .filter_map(|s| Some((s, Board::of(&s.info)?)))
-        .collect();
-    let only = |of: &dyn Fn(&(&'a FleetSession, Board)) -> bool| {
-        let mut found = boards.iter().filter(|b| of(b)).map(|(s, _)| *s);
-        (found.next(), found.next())
-    };
-    let leads = |(_, b): &(&'a FleetSession, Board)| {
-        snap.sessions.iter().any(|s| is_in(s) && b.manages(&s.info))
-    };
-    match only(&leads) {
-        (Some(s), None) => Some(s),
-        (None, _) => match only(&|(s, _)| is_in(s)) {
-            (Some(s), None) => Some(s),
-            _ => None,
-        },
-        _ => None,
-    }
+/// The assistant of `repo`, if a notice interrupts nothing in it: no turn runs, and it waits for
+/// nobody. One that its user stopped stays so.
+fn free_assistant(state: &FleetState, repo: &str) -> Option<FleetSession> {
+    let of_repo = |s: &SessionInfo| repo_of(&s.project).as_deref() == Some(repo);
+    let id = state.registry().looks_after(of_repo, Instant::now())?;
+    let snap = state.snapshot();
+    let mut found = snap.sessions.iter().filter(|s| s.info.session_id == id);
+    found
+        .find(|s| s.offline_since.is_none() && idle(s))
+        .cloned()
 }
 
-/// No turn runs in it and it waits for nobody: a notice interrupts nothing.
 fn idle(s: &FleetSession) -> bool {
     let i = &s.info;
     i.moving.is_none()
-        && !matches!(i.state, SessionState::Blocked | SessionState::Failed)
+        && i.needs_you.is_none()
+        && !covers::asks(i)
+        && !matches!(i.state, SessionState::Failed | SessionState::Stopped)
         && !matches!(i.status, Some(SessionStatus::Busy | SessionStatus::Waiting))
         && !i
             .activity
@@ -199,12 +194,27 @@ fn idle(s: &FleetSession) -> bool {
             .is_some_and(|a| a.kind == ActivityKind::Active)
 }
 
+/// `text` from a machine's report (a folder's or branch's name can hold anything), so that it can
+/// neither end the message or its code span nor start a line of its own.
+fn plain(text: &str) -> String {
+    let safe = |c: char| match c {
+        '<' | '>' | '&' | '`' => '?',
+        c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => '?',
+        c => c,
+    };
+    let mut out: String = text.chars().take(MAX_CHARS).map(safe).collect();
+    if text.chars().nth(MAX_CHARS).is_some() {
+        out.push('…');
+    }
+    out
+}
+
 /// The words about `left`, which are all of `repo`.
 fn about_worktrees(repo: &str, left: &[Left], now_ms: u64) -> String {
-    let n = left.len();
+    let (n, repo) = (left.len(), plain(repo));
     let mut text = format!(
         "[pooltime] This automatic notice is from pooltime, not from your user. {} of {repo} {} \
-         work that isn't saved elsewhere, and no session has {} any more:\n",
+         something that may be saved nowhere else, and no session has {} any more:\n",
         if n == 1 {
             "A worktree".to_owned()
         } else {
@@ -219,17 +229,19 @@ fn about_worktrees(repo: &str, left: &[Left], now_ms: u64) -> String {
     }
     if n > MAX_NAMED {
         text.push_str(&format!(
-            "- and {} more: `pooltime agent cleanup --dry-run` on the machine lists them\n",
+            "- and {} more, which you hear of another day\n",
             n - MAX_NAMED
         ));
     }
     text.push_str(
-        "Find out what each one is (`git status`, `git log`, `git diff`; `pooltime ssh <machine> --` \
-         reaches the others) and clean up what you can. Work worth keeping: save it on a pushed \
-         branch or in a draft pull request, after reading it for anything private. Remove a \
-         worktree (`git worktree remove`, without --force) only once all of it is on the remote. \
-         Never throw away unsaved work by yourself: ask your user. You hear of each worktree once, \
-         unless it changes. No reply needed.",
+        "Find out what each one is (`git status --ignored`, `git log HEAD --not --remotes`, `git \
+         diff HEAD`; `pooltime ssh <machine> --` reaches the others) and clean up what you can. Work \
+         worth keeping: save it on a pushed branch or in a draft pull request, after reading it for \
+         anything private. Remove a worktree (`git worktree remove`, without --force) only once all \
+         of it is on the remote and nothing runs in it. Git itself doesn't stop you from losing \
+         ignored files such as a `.env`, or commits on a detached HEAD: it deletes them without a \
+         word. Never throw away unsaved work or such a file by yourself: ask your user. You hear of \
+         each worktree once, unless it changes. No reply needed.",
     );
     text
 }
@@ -244,8 +256,9 @@ impl Teller {
     /// Tell the assistants of the worktrees they haven't heard of. A project without exactly one
     /// assistant is left alone, and so is an assistant at work: the next look tries again.
     async fn look(&self, state: &FleetState, now_ms: u64) -> anyhow::Result<()> {
-        let snap = state.snapshot();
-        for (repo, left) in abandoned(&snap) {
+        // One notice each: whoever got one is at work now, though its machine hasn't said so yet.
+        let mut had_one = HashSet::new();
+        for (repo, left) in abandoned(&state.snapshot()) {
             let scope = format!("project:{repo}");
             let lately = |at: u64| now_ms.saturating_sub(at) < DAY.as_millis() as u64;
             if self.told.get(&scope)?.is_some_and(|(_, at)| lately(at)) {
@@ -258,17 +271,27 @@ impl Teller {
                     new.push(l);
                 }
             }
-            let Some(to) = assistant(&snap, &repo).filter(|s| idle(s) && !new.is_empty()) else {
+            if new.is_empty() {
+                continue;
+            }
+            // As it is now: telling the one before may have taken a while.
+            let Some(to) = free_assistant(state, &repo) else {
                 continue;
             };
-            if self
-                .tell(state, to, &about_worktrees(&repo, &new, now_ms))
-                .await
-            {
-                let mut told: Vec<_> = new.iter().map(|l| (l.about(), l.version())).collect();
-                told.push((scope, String::new()));
-                self.told.put(&told, now_ms)?;
+            if !had_one.insert(to.info.session_id.clone()) {
+                continue;
+            }
+            // Kept before it goes, so that a database that takes no writes never means the same
+            // notice every few minutes. The ones only counted come another day.
+            let named = new.iter().take(MAX_NAMED);
+            let mut told: Vec<_> = named.map(|l| (l.about(), l.version())).collect();
+            told.push((scope, String::new()));
+            self.told.put(&told, now_ms)?;
+            let text = about_worktrees(&repo, &new, now_ms);
+            if self.tell(state, &to, &text).await {
                 tracing::info!(session = %to.info.session_id, worktrees = new.len(), "told an assistant of abandoned worktrees");
+            } else {
+                self.told.forget(&told)?;
             }
         }
         Ok(())
@@ -295,18 +318,23 @@ impl Teller {
             // The machine's agent fills in its own socket.
             line: line::notice(Path::new("/pooltime"), "pooltime", "bypass", text),
         };
-        match state.call(&to.machine, command, self.wait).await {
-            Ok(r) if r.ok => true,
-            Ok(r) => {
+        let queued = (state.registry()).enqueue(&to.machine, command, Instant::now());
+        let (id, answer) = match queued {
+            Ok(q) => q,
+            Err(e) => {
+                tracing::debug!(session = %to.info.session_id, "a notice can't be sent now: {e}");
+                return false;
+            }
+        };
+        match tokio::time::timeout(self.wait, answer).await {
+            Ok(Ok(r)) if r.ok => true,
+            Ok(Ok(r)) => {
                 let why = r.error.unwrap_or_default();
                 tracing::debug!(session = %to.info.session_id, "a notice didn't arrive: {why}");
                 why.contains("may still arrive")
             }
-            Err(CallError::Timeout) => true,
-            Err(CallError::Enqueue(e)) => {
-                tracing::debug!(session = %to.info.session_id, "a notice can't be sent now: {e}");
-                false
-            }
+            // Its machine never fetched it, or has it and may still pass it on.
+            _ => !state.registry().cancel(&id),
         }
     }
 }

@@ -116,6 +116,11 @@ impl<'a> Board<'a> {
         self.may_have(s) && (self.board.covers.iter()).any(|c| s.is(&c.session) && named(c))
     }
 
+    /// The id of the session that keeps it.
+    pub fn keeper(&self) -> &'a str {
+        &self.session.session_id
+    }
+
     /// Whether its session looks after `s`.
     pub fn manages(&self, s: &SessionInfo) -> bool {
         self.may_have(s) && self.board.manages.iter().any(|id| s.is(id))

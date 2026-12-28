@@ -4772,13 +4772,16 @@ a detached HEAD, a paused rebase, a `.env`) needs someone to look. The fleet ser
 assistant session of it: what each one is, where, and what it holds. The assistant finds out what it is,
 saves what is worth keeping and removes the rest; unsaved work it never throws away without asking you.
 
-- A project's assistant is the one session with a live board ([`manages`](#a-sessions-board)) that looks
-  after sessions of that GitHub repo in its own profile, or, when none does, the one with a live board
-  that works in it. With none, or more than one, nobody is told: `pooltime agent cleanup --dry-run` on
-  the machine lists them.
-- It hears of a project's worktrees at most once a day, of each one once unless something in it
-  changed, and only while it isn't busy or waiting for you. The notice is marked as pooltime's, never
-  as yours. What was told is kept in `fleet.db`.
+- A project's assistant is the one session whose live board ([`manages`](#a-sessions-board)) looks
+  after sessions of that GitHub repo in its own profile, wherever it works itself. With none (its board
+  is older than 10 minutes, or it looks after nobody there now), or more than one, nobody is told:
+  `pooltime agent cleanup --dry-run` on the machine lists them.
+- It hears of a project's worktrees at most once a day, of ten at a time, and of each one once unless
+  something in it changed. Only while it runs and neither works nor waits for you: a notice never wakes
+  or restarts a session. The notice is marked as pooltime's, never as yours, and being told of a worktree
+  doesn't make it the assistant's. What was told is kept in `fleet.db`.
+- A process that works in one (an editor, a dev server) doesn't count as somebody using it here; the
+  notice asks the assistant to check for that before it removes one.
 
 **No-project folders** (`@home`): only direct children of `sessions_root` that carry a
 `.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a

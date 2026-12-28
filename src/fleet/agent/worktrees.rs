@@ -28,7 +28,11 @@ pub struct Worktree {
     pub merged: bool,
     /// Newest mtime of the worktree root and its git HEAD files.
     pub touched: Option<SystemTime>,
-    /// Newest mtime of its changed and untracked files.
+    /// It holds git-ignored files of this machine's own (`.env*`, ...); then it is `dirty` too.
+    pub local_files: bool,
+    /// It has changes or untracked files that git doesn't ignore, or git couldn't say.
+    pub uncommitted: bool,
+    /// Newest mtime of its changed, untracked and [`Self::local_files`].
     pub edited: Option<SystemTime>,
     /// Short name of the remote default branch (`main`), never deleted locally.
     pub default_branch: Option<String>,
@@ -230,7 +234,10 @@ pub fn keep_reasons(
     if wt.locked && !stale_lock(wt) {
         why.push("locked".to_owned());
     }
-    if wt.dirty {
+    if wt.local_files {
+        why.push(LOCAL_FILES.to_owned());
+    }
+    if wt.uncommitted || (wt.dirty && !wt.local_files) {
         why.push("uncommitted changes".to_owned());
     }
     if wt.has_upstream.is_none() {
@@ -461,7 +468,11 @@ fn inspect(
         repo: repo.to_owned(),
         repo_path: repo_path.to_path_buf(),
         touched: last_touched(wt),
-        edited: dirty.then(|| last_edited(wt)).flatten(),
+        edited: dirty
+            .then(|| last_edited(wt, status.as_deref().unwrap_or_default()))
+            .flatten(),
+        local_files: (status.as_deref()).is_some_and(|s| local_files(s).next().is_some()),
+        uncommitted: status.as_deref().is_none_or(uncommitted),
         path: e.path.clone(),
         branch: e.branch,
         locked: e.locked,
@@ -482,7 +493,20 @@ fn dirty_or_local(status: &str) -> bool {
         .any(|l| l.strip_prefix("!! ").is_none_or(is_local_file))
 }
 
+/// Whether `git status --porcelain --ignored=matching` output lists a change or untracked file.
+fn uncommitted(status: &str) -> bool {
+    let mut lines = status.lines().filter(|l| !l.trim().is_empty());
+    lines.any(|l| !l.starts_with("!! "))
+}
+
+/// The files of this machine's own that git ignores, in that output.
+fn local_files(status: &str) -> impl Iterator<Item = &str> {
+    let ignored = status.lines().filter_map(|l| l.strip_prefix("!! "));
+    ignored.filter(|p| is_local_file(p))
+}
+
 /// Keep reasons for work `git status` doesn't show.
+pub const LOCAL_FILES: &str = "ignored files of this machine's own (.env or the like)";
 pub const HALFWAY: &str = "in the middle of a rebase, merge or bisect";
 pub const OVERLOOKED: &str = "git overlooks changes to some of its files";
 pub const SUBMODULE: &str = "holds a submodule's checkout";
@@ -723,8 +747,9 @@ fn last_touched(wt: &Path) -> Option<SystemTime> {
         .max()
 }
 
-/// The newest mtime of its changed and untracked files (not the ignored ones).
-fn last_edited(wt: &Path) -> Option<SystemTime> {
+/// The newest mtime of its changed and untracked files, and of the ignored ones of this machine's
+/// own that `status` names. Of a deleted one that of the folder it was in.
+fn last_edited(wt: &Path, status: &str) -> Option<SystemTime> {
     // Not `git diff`: it writes the index, whose time says when the worktree was last used.
     let changed = git_out(wt, &["diff-index", "--name-only", "-z", "HEAD"]);
     let new = git_out(wt, &["ls-files", "-o", "--exclude-standard", "-z"]);
@@ -732,7 +757,13 @@ fn last_edited(wt: &Path) -> Option<SystemTime> {
         .iter()
         .flatten()
         .flat_map(|l| l.split('\0').filter(|f| !f.is_empty()))
-        .filter_map(|f| std::fs::symlink_metadata(wt.join(f)).ok()?.modified().ok())
+        .chain(local_files(status))
+        .filter_map(|f| {
+            let path = wt.join(f);
+            let there = path.ancestors().take_while(|p| p.starts_with(wt));
+            let meta = there.map(std::fs::symlink_metadata).find_map(Result::ok)?;
+            meta.modified().ok()
+        })
         .max()
 }
 
@@ -748,7 +779,8 @@ pub fn abandoned(wt: &Worktree, in_use: bool, now: SystemTime) -> Vec<String> {
             .changed()
             .is_some_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= ABANDONED_AFTER);
     let left = !wt.claimed && !in_use && quiet;
-    if !left || wt.by_hand || (wt.locked && !stale_lock(wt)) {
+    // Without a `.git` of its own, git would answer whoever looks for the main checkout.
+    if !left || wt.by_hand || !wt.has_git || (wt.locked && !stale_lock(wt)) {
         return Vec::new();
     }
     // Without its idle time, what is left are the reasons that don't pass by waiting.
@@ -1022,6 +1054,8 @@ pub(crate) mod tests {
             unpushed: false,
             merged: true,
             touched: None,
+            local_files: false,
+            uncommitted: false,
             edited: None,
             default_branch: Some("main".into()),
             tracked_changes: false,
@@ -1280,6 +1314,10 @@ pub(crate) mod tests {
             },
             Worktree {
                 by_hand: true,
+                ..dirty.clone()
+            },
+            Worktree {
+                has_git: false,
                 ..dirty.clone()
             },
             Worktree {
