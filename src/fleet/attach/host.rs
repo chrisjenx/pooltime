@@ -246,6 +246,8 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
         anyhow::bail!("that is not a session id");
     }
     let session = profiles.canonical(&start.session).await;
+    // Whoever opens it is to see what it asks.
+    profiles.prompts().let_go(&session, true);
     refuse_moving(&[&start.session, &session])?;
     let (info, p) = profiles.session(&session).await?;
     // A view may name it by its job; the move marks it by its session id.

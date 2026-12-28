@@ -142,6 +142,10 @@ pub mod capability {
     /// Code's hook waits beside it ([`super::SessionInfo::dialog_hook`]); listed while the agent
     /// listens for the hooks.
     pub const DIALOG_ANSWERS: &str = "dialog_answers";
+    /// Takes Allow or Deny for a permission prompt ([`super::Command::AnswerPrompt`]) where Claude
+    /// Code's hook waits beside it ([`super::SessionInfo::prompt_hooks`]), and says what it asks
+    /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks.
+    pub const PROMPT_ANSWERS: &str = "prompt_answers";
     /// Runs an SSH server for shells another fleet machine or the admin view opens through the
     /// fleet server ([`super::Command::OpenShell`], `pooltime ssh`); listed unless the owner set
     /// `[shell] enabled = false`. A machine asking for a shell must list it too.
@@ -787,6 +791,11 @@ pub struct SessionInfo {
     /// question ([`Command::Answer`]). `None`: no hook waits, or an older agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialog_hook: Option<String>,
+    /// The permission prompts that a hook waits beside, to allow or deny them
+    /// ([`Command::AnswerPrompt`]), the oldest first: their ids alone. What they ask only a view is
+    /// told, when it asks ([`Command::Prompts`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prompt_hooks: Vec<String>,
     /// What the session needs from its owner, though it may still be working. The server's to
     /// say: what an agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -879,6 +888,7 @@ impl Default for SessionInfo {
             claude: None,
             automated: None,
             dialog_hook: None,
+            prompt_hooks: Vec::new(),
             needs_you: None,
             shell_waits: Vec::new(),
             only_shell: false,
@@ -1488,6 +1498,9 @@ pub mod server_capability {
     /// it was `answered` in its session (listed under `answered`); keeps a job the owner put off
     /// (`later`, listed under `jobs`); takes `POST /fleet/v1/assistant/items/{id}/looked`.
     pub const ASSISTANT_DIALOG: &str = "assistant_dialog";
+    /// Shows a session's permission prompts to the owner's views and takes Allow or Deny for one
+    /// (`/fleet/v1/sessions/{id}/prompt`), on machines with [`super::capability::PROMPT_ANSWERS`].
+    pub const PROMPT_ANSWERS: &str = "prompt_answers";
     /// Pages a transcript from a given time (`GET …/transcript_page?at=`), on machines with
     /// [`super::capability::TRANSCRIPT_AT`].
     pub const TRANSCRIPT_AT: &str = "transcript_at";
@@ -4205,6 +4218,21 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PastedImage>,
     },
+    /// What the session's permission prompts ask that a hook waits beside ([`PermissionPrompt`]).
+    /// Only sent for a view, to agents listing [`capability::PROMPT_ANSWERS`].
+    Prompts {
+        session_id: String,
+    },
+    /// Allow or deny the open permission prompt `prompt` ([`PermissionPrompt::id`]) this once,
+    /// through the hook that waits beside it; `digest` is the one of what the owner was shown.
+    /// Refused with [`MOVED_ON`], [`ANSWERED_FIRST`], [`NO_HOOK`], [`STOPPED_FOR_MOVE`] or
+    /// [`BAD_ANSWER`]. Only sent for a view, to agents listing [`capability::PROMPT_ANSWERS`].
+    AnswerPrompt {
+        session_id: String,
+        prompt: String,
+        digest: String,
+        allow: bool,
+    },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
     /// ends); a stopped session starts on them with its next message.
@@ -4571,6 +4599,9 @@ impl Command {
             Command::SetOrder { .. } => Some(capability::ORDER),
             Command::Reply { .. } => Some(capability::REPLY),
             Command::Answer { .. } => Some(capability::DIALOG_ANSWERS),
+            Command::Prompts { .. } | Command::AnswerPrompt { .. } => {
+                Some(capability::PROMPT_ANSWERS)
+            }
             Command::SetModel { .. } => Some(capability::SESSION_MODEL),
             Command::Respawn { .. } => Some(capability::RESPAWN),
             Command::MovePin { .. } => Some(capability::PIN),
@@ -4653,6 +4684,9 @@ pub struct CommandResult {
     /// [`Command::Peek`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peek: Option<pooltime_plugin::Peek>,
+    /// [`Command::Prompts`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<Vec<PermissionPrompt>>,
     /// [`Command::Transcript`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<super::transcript::TranscriptPage>,
@@ -4702,6 +4736,73 @@ pub struct CommandResult {
     /// one that couldn't be tried.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+}
+
+/// A permission prompt that a hook waits beside, as a view is shown it.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PermissionPrompt {
+    pub id: String,
+    /// Which call it is for, to send back with the answer.
+    pub digest: String,
+    /// The tool, as Claude Code names it (`Bash`, `mcp__server__tool`).
+    pub tool: String,
+    /// The whole call, field by field.
+    pub input: Vec<PromptField>,
+    /// The folder it is made in.
+    pub cwd: String,
+    /// The kind of subagent that asks (`general-purpose`); `None` for the session itself. The session
+    /// shows a subagent's prompt only once somebody opens it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// When it was asked (unix ms).
+    pub asked_at: u64,
+    /// Whether it can be allowed from a view: only when all of it is shown. Deny always works.
+    pub allowable: bool,
+    /// Why it can't be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<PromptGap>,
+}
+
+/// What it asks stays out of logs.
+impl std::fmt::Debug for PermissionPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PermissionPrompt")
+            .field("id", &self.id)
+            .field("allowable", &self.allowable)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One field of a call that asks for permission.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptField {
+    pub name: String,
+    /// A text as it is, anything else as JSON.
+    pub text: String,
+}
+
+/// What a [`PermissionPrompt`] lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptGap {
+    /// Something in it looks like a credential and is masked.
+    Hidden,
+    /// It has characters that don't show, or not as what they are.
+    Unseen,
+    /// It is too long.
+    Cut,
+    /// Said by a newer agent.
+    #[serde(other)]
+    Other,
+}
+
+/// `GET /fleet/v1/prompts`'s answer to a machine: the prompts of its sessions
+/// ([`SessionInfo::prompt_hooks`]) that the server lists for the owner's views now.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptsListed {
+    pub ids: Vec<String>,
 }
 
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.

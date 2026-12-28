@@ -16,6 +16,7 @@ pub mod launcher;
 pub mod looks;
 pub mod onboard;
 pub mod peers;
+pub mod prompt;
 pub mod proto;
 pub mod retry;
 pub mod rewind;

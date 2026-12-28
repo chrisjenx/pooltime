@@ -4047,10 +4047,14 @@ fn dialog_hook() -> String {
 
 /// [`dialog_hook`] as Claude Code runs it, with `pooltime` found in `bin` and its home at `home`.
 fn run_dialog_hook(bin: &Path, home: &Path, input: &Value) -> std::process::Child {
+    run_hook(&dialog_hook(), bin, home, input)
+}
+
+fn run_hook(command: &str, bin: &Path, home: &Path, input: &Value) -> std::process::Child {
     use std::io::Write;
     use std::process::Stdio;
     let mut c = Command::new("/bin/sh");
-    c.args(["-c", &dialog_hook()])
+    c.args(["-c", command])
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", home)
@@ -4103,7 +4107,8 @@ fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let entry = &v["hooks"]["PermissionRequest"][1];
-    assert_eq!(entry["matcher"], "EnterWorktree");
+    // Every tool but the two whose prompt takes more than a yes.
+    assert_eq!(entry["matcher"], "^(?!AskUserQuestion$|ExitPlanMode$)");
     let command = entry["hooks"][0]["command"].as_str().unwrap();
 
     let d = tempfile::tempdir().unwrap();
@@ -4358,6 +4363,118 @@ async fn a_dialogs_questions_are_answered_one_by_one_end_to_end() {
     let out = tokio::task::spawn_blocking(move || hook.wait_with_output().unwrap());
     let out = tokio::time::timeout(E2E_WAIT, out).await.unwrap().unwrap();
     assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    agent.stop().await;
+}
+
+/// A prompt that the session shows is allowed, and a subagent's, which it doesn't while the hook waits,
+/// denied: from a view, through the server and the agent, by what the hook prints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_prompt_is_allowed_or_denied_end_to_end() {
+    use std::io::Write;
+    let f = start(Settings::default()).await;
+    let view = f.join(Role::View, "laptop").await;
+    let m = Machine::new(&[".claude-personal"]);
+    m.pooled(".claude-personal");
+    let repo = m.repo("o/shop-app");
+    m.session(".claude-personal", "aaaa1111", "cart", &repo, true);
+    let sid = session_id("aaaa1111");
+    let profile = m.profile(".claude-personal");
+    let transcript = profile.join(format!("projects/shop/{sid}.jsonl"));
+    let agents = transcript.with_extension("").join("subagents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(&transcript, "").unwrap();
+    std::fs::create_dir_all(profile.join("sessions")).unwrap();
+    // What Claude Code's process says of the session.
+    let status = |v: Value| {
+        let mut all = json!({"sessionId": sid, "unwatched": true});
+        for (k, v) in v.as_object().unwrap() {
+            all[k] = v.clone();
+        }
+        let at = profile.join("sessions/4242.json");
+        std::fs::write(at, all.to_string()).unwrap();
+    };
+    let mut cfg = m.join(&f, "mini", &[".claude-personal"]).await;
+    cfg.prompts.answers = true;
+    let agent = crate::fleet_agent::spawn_agent_with(cfg, m.cli());
+    let socket = m.fleet_dir().join("hook.sock");
+    soon("the agent listening", async || socket.exists()).await;
+    let bin = m.root.path().join("tools");
+    std::fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pooltime"), bin.join("pooltime")).unwrap();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let entry = &v["hooks"]["PermissionRequest"][1];
+    assert!(entry["hooks"][0]["timeout"].as_u64().unwrap() > 24 * 3600);
+    let command = entry["hooks"][0]["command"].as_str().unwrap();
+
+    for (subagent, decision, behavior) in [(false, "allow", "allow"), (true, "deny", "deny")] {
+        let mut input = json!({"session_id": sid, "transcript_path": transcript, "cwd": repo,
+            "permission_mode": "auto", "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash", "tool_input": {"command": "git push"}});
+        if subagent {
+            input["agent_id"] = json!("a1");
+            input["agent_type"] = json!("general-purpose");
+            status(json!({"status": "busy"}));
+        } else {
+            status(json!({"status": "waiting", "waitingFor": "permission prompt"}));
+        }
+        let hook = run_hook(command, &bin, m.root.path(), &input);
+        let mut row = Value::Null;
+        soon("the prompt on its session", async || {
+            let snap = get_json(&f, "/fleet/v1/sessions", &view).await;
+            row = snap["sessions"][0].clone();
+            row["prompt_hooks"]
+                .as_array()
+                .is_some_and(|p| !p.is_empty())
+        })
+        .await;
+        assert!(!row.to_string().contains("\"tool\""), "only its id: {row}");
+        if subagent {
+            assert_eq!(row["state"], "blocked");
+            assert_eq!(row["needs"], "approve Bash: git push");
+        }
+        let at = format!("/fleet/v1/sessions/{sid}/prompt");
+        let p = get_json(&f, &at, &view).await["prompts"][0].clone();
+        assert_eq!(p["id"], row["prompt_hooks"][0]);
+        let whole = json!([{"name": "command", "text": "git push"}]);
+        assert_eq!((&p["input"], &p["allowable"]), (&whole, &json!(true)));
+        // Claude Code: it goes on, or tells Claude that it may not.
+        let session = tokio::task::spawn_blocking({
+            let (transcript, agents) = (transcript.clone(), agents.clone());
+            let at = profile.join("sessions/4242.json");
+            let busy = json!({"sessionId": sid, "status": "busy", "unwatched": true});
+            move || {
+                let out = hook.wait_with_output().unwrap();
+                assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+                let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+                let said = v["hookSpecificOutput"]["decision"].clone();
+                std::fs::write(at, busy.to_string()).unwrap();
+                if said["behavior"] == "deny" {
+                    assert!(subagent && transcript.exists());
+                    let file = std::fs::File::create(agents.join("agent-a1.jsonl"));
+                    let mut file = file.unwrap();
+                    for row in [
+                        json!({"message": {"content": [{"type": "tool_use", "id": "t1",
+                            "name": "Bash", "input": {"command": "git push"}}]}}),
+                        json!({"message": {"content": [{"type": "tool_result",
+                            "tool_use_id": "t1", "is_error": true,
+                            "content": said["message"]}]}}),
+                    ] {
+                        writeln!(file, "{row}").unwrap();
+                    }
+                }
+                said
+            }
+        });
+        let body = json!({"id": p["id"], "digest": p["digest"], "decision": decision});
+        let r = f.req("POST", &at, Some(&view), Some(body.clone())).await;
+        let status = r.status();
+        assert_eq!(status, 200, "{}", r.text().await.unwrap());
+        assert_eq!(session.await.unwrap()["behavior"], behavior);
+        // A second one comes too late.
+        let r = f.req("POST", &at, Some(&view), Some(body)).await;
+        assert_eq!(r.status(), 409);
+    }
     agent.stop().await;
 }
 

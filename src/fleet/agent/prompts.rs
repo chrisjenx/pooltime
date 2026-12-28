@@ -1,0 +1,956 @@
+//! Allow and Deny for a session's permission prompt, from a view.
+//!
+//! Claude Code runs the pooltime plugin's hook (`pooltime agent dialog-hook`) when it asks for a
+//! permission. As with a question dialog ([`super::dialogs`]), the hook hands over its input and
+//! waits, the prompt stays usable, and the hook goes with nothing said once the prompt was answered
+//! elsewhere.
+//!
+//! What a hook prints reaches the one prompt it was started for and no other: Claude Code matches
+//! the two. So an answer goes to a hook by the id made for it here, and only with the
+//! [`PermissionPrompt::digest`] of the very call the view was shown.
+//!
+//! Three things about Claude Code (2.1.358, `docs/spikes.md`):
+//! - It doesn't tell a hook that its prompt was answered. The session's own status does, and the
+//!   call's result in the transcript ([`Watch`]).
+//! - It shows the prompt of a subagent in the background only when its hooks are done: a hook that
+//!   waits hides it. Such a hook is kept only while the owner sees the prompt elsewhere, and could not
+//!   see it in the session: the fleet server lists it ([`Reach`]), which is asked again and again, and
+//!   nobody has the session open ([`Watch::unwatched`]). Until then, the session is reported as one
+//!   that stands at the prompt ([`Prompts::mark`]). On any doubt the hook goes, and Claude Code shows
+//!   the prompt.
+//! - Hooks run too where nothing can be asked, and what waits for them then is the session: a hook of
+//!   the session itself is kept only once the session shows a prompt ([`SHOWS`]).
+//!
+//! What a prompt says is only in memory, and is never logged.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::sync::oneshot;
+
+use super::dialogs::{Changes, CONFIRM, LOOK};
+use crate::fleet::claude::peek::{self, CallRows};
+use crate::fleet::prompt::{self, Verdict, DENIED};
+use crate::fleet::proto::{
+    CommandResult, PermissionPrompt, SessionInfo, SessionState, SessionStatus, ANSWERED_FIRST,
+    ANSWER_UNSURE, BAD_ANSWER, MOVED_ON, NO_HOOK, STOPPED_FOR_MOVE,
+};
+
+/// How long the session may take to show the prompt a hook was started for.
+const SHOWS: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(10)
+};
+/// How long the fleet server may take to list a prompt that the session doesn't show meanwhile.
+const LISTED: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(15)
+};
+/// How often it is asked whether it still does.
+const ASK: Duration = if cfg!(test) {
+    Duration::from_millis(40)
+} else {
+    Duration::from_secs(3)
+};
+/// How long an allowed call of a subagent is watched for the prompt coming up after all.
+const SETTLE: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(2)
+};
+/// What a session at a permission prompt waits for, as Claude Code says it.
+const AT_A_PROMPT: &str = "permission prompt";
+
+/// Asks the fleet server which prompts of this machine it lists for the owner's views. `None` when it
+/// can't be reached, or doesn't know the question.
+pub type Reach = Arc<dyn Fn() -> BoxFuture<'static, Option<Vec<String>>> + Send + Sync>;
+
+/// A hook that waits beside a prompt.
+struct Held {
+    /// As the fleet names the session.
+    session: String,
+    shown: PermissionPrompt,
+    watch: Watch,
+    /// The session doesn't show it while the hook waits.
+    unseen: bool,
+    /// Gone once an answer was taken: the first one counts.
+    give: Option<oneshot::Sender<Taken>>,
+}
+
+/// An answer on its way to a hook, and where to say that the hook has it.
+type Taken = (Verdict, oneshot::Sender<()>);
+
+/// The hooks waiting on this machine, by their prompt's id.
+#[derive(Default)]
+pub struct Prompts(Mutex<HashMap<String, Held>>);
+
+impl std::fmt::Debug for Prompts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Prompts({} waiting)", self.held().len())
+    }
+}
+
+impl Prompts {
+    fn held(&self) -> MutexGuard<'_, HashMap<String, Held>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Say on each session which prompts of it take an answer, the oldest first: their ids alone. One
+    /// that the session doesn't show makes it a session at a permission prompt all the same.
+    pub fn mark(&self, sessions: &mut [SessionInfo]) {
+        for s in sessions {
+            let its = self.of(&|id| s.is(id));
+            s.prompt_hooks = its.iter().map(|p| p.id.clone()).collect();
+            let unseen = |p: &&PermissionPrompt| self.held().get(&p.id).is_some_and(|h| h.unseen);
+            let Some(p) = its.iter().find(unseen) else {
+                continue;
+            };
+            // It may stand at something it does show.
+            if s.status != Some(SessionStatus::Waiting) {
+                s.state = SessionState::Blocked;
+                s.status = Some(SessionStatus::Waiting);
+                s.waiting_for = Some(AT_A_PROMPT.into());
+                s.needs = Some(prompt::needs(p));
+                s.activity = None;
+            }
+        }
+    }
+
+    /// Let the hooks of `session` go, with nothing said: what is done with it next cuts them off, or
+    /// (`unseen`: only those) shows it to somebody.
+    pub fn let_go(&self, session: &str, unseen: bool) {
+        // A dropped sender is what they hear.
+        (self.held()).retain(|_, h| h.session != session || (unseen && !h.unseen));
+    }
+
+    /// The prompts of `session` that take an answer, the oldest first.
+    pub fn list(&self, session: &str) -> Vec<PermissionPrompt> {
+        self.of(&|id| id == session)
+    }
+
+    fn of(&self, session: &dyn Fn(&str) -> bool) -> Vec<PermissionPrompt> {
+        let held = self.held();
+        let its = held
+            .values()
+            .filter(|h| h.give.is_some() && session(&h.session));
+        let mut all: Vec<PermissionPrompt> = its.map(|h| h.shown.clone()).collect();
+        all.sort_by(|a, b| (a.asked_at, &a.id).cmp(&(b.asked_at, &b.id)));
+        all
+    }
+
+    /// Give the prompt `id` of `session` the owner's answer, which was made on what `digest` says.
+    pub async fn answer(
+        &self,
+        session: &str,
+        id: &str,
+        digest: &str,
+        allow: bool,
+    ) -> CommandResult {
+        if crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]).is_err() {
+            return CommandResult::err(STOPPED_FOR_MOVE);
+        }
+        let watch = match self.held().get(id) {
+            Some(h) if h.session == session && h.shown.digest == digest => {
+                if allow && !h.shown.allowable {
+                    let why = "not all of that prompt can be shown";
+                    return CommandResult::err(format!("{BAD_ANSWER}: {why}"));
+                }
+                h.watch.clone()
+            }
+            _ => return CommandResult::err(MOVED_ON),
+        };
+        // Now, not at the last look.
+        if watch.over().await {
+            return CommandResult::err(ANSWERED_FIRST);
+        }
+        let give = self.held().get_mut(id).and_then(|h| h.give.take());
+        let Some(give) = give else {
+            return CommandResult::err(ANSWERED_FIRST);
+        };
+        let verdict = Verdict {
+            allow,
+            digest: digest.to_owned(),
+        };
+        let (told, has) = oneshot::channel();
+        if give.send((verdict, told)).is_err() || has.await.is_err() {
+            // It ended meanwhile, with nothing printed.
+            return CommandResult::err(NO_HOOK);
+        }
+        watch.confirmed(allow, CONFIRM).await
+    }
+}
+
+/// Where to see whether a prompt is still open.
+#[derive(Clone)]
+struct Watch {
+    /// Claude Code's `sessions` folder, with a file for each of its processes.
+    sessions: PathBuf,
+    /// The session as Claude Code names it now.
+    runs: String,
+    transcript: PathBuf,
+    tool: String,
+    input: Value,
+    /// The same call from before: over and done with when the prompt came.
+    before: HashSet<String>,
+    /// It is a subagent's: the session's own status says nothing of it.
+    unseen: bool,
+}
+
+impl Watch {
+    async fn process(&self) -> Option<Process> {
+        let (dir, runs) = (self.sessions.clone(), self.runs.clone());
+        tokio::task::spawn_blocking(move || process(&dir, &runs))
+            .await
+            .ok()?
+    }
+
+    /// Whether the session stands at a permission prompt. `None` when nothing says so.
+    async fn waits(&self) -> Option<bool> {
+        self.process().await.map(|p| p.waits)
+    }
+
+    /// Whether Claude Code says that nobody has the session open.
+    async fn unwatched(&self) -> bool {
+        self.process().await.is_some_and(|p| p.unwatched)
+    }
+
+    /// The call's row with a result, when one came since.
+    async fn done(&self) -> Option<peek::CallDone> {
+        let rows = calls(&self.transcript, &self.tool, &self.input).await?;
+        let new = |d: &peek::CallDone| !self.before.contains(&d.id);
+        // One of two alike that is still open could be this one.
+        rows.done.into_iter().find(new).filter(|_| rows.open == 0)
+    }
+
+    async fn over(&self) -> bool {
+        (!self.unseen && self.waits().await == Some(false)) || self.done().await.is_some()
+    }
+
+    /// Resolves when a prompt that the session doesn't show has to be shown there: the owner doesn't
+    /// see it elsewhere soon, or no more, or somebody has the session open, or it is about to move.
+    async fn until_shown_there(&self, session: &str, id: &str, reach: &Reach) {
+        let listed = async {
+            let until = Instant::now() + LISTED;
+            let mut seen = false;
+            loop {
+                match reach().await {
+                    // Gone, or it knows nothing of this.
+                    None => return,
+                    Some(ids) if ids.iter().any(|i| i == id) => seen = true,
+                    // The next report has it.
+                    Some(_) if !seen && Instant::now() < until => {}
+                    Some(_) => return,
+                }
+                tokio::time::sleep(if seen { ASK } else { LOOK.min(ASK) }).await;
+            }
+        };
+        // Beside it, as the server may take long to say nothing.
+        let opened = async {
+            while self.unwatched().await && crate::fleet::claude::lock::moving_to(session).is_none()
+            {
+                tokio::time::sleep(LOOK).await;
+            }
+        };
+        tokio::select! {
+            () = listed => {}
+            () = opened => {}
+        }
+    }
+
+    /// Resolves when the prompt is open no more.
+    async fn until_over(&self) {
+        let (mut watch, mut idle) = (Changes::default(), 0);
+        loop {
+            tokio::time::sleep(LOOK).await;
+            // It may be between two prompts for a moment.
+            idle = match !self.unseen && self.waits().await == Some(false) {
+                true => idle + 1,
+                false => 0,
+            };
+            if idle > 1 || (watch.changed(&self.transcript) && self.done().await.is_some()) {
+                return;
+            }
+        }
+    }
+
+    /// Whether the session shows the prompt, soon enough.
+    async fn shows(&self) -> bool {
+        let until = Instant::now() + SHOWS;
+        while Instant::now() < until {
+            if self.waits().await == Some(true) {
+                return true;
+            }
+            tokio::time::sleep(LOOK.min(Duration::from_millis(200))).await;
+        }
+        false
+    }
+
+    /// What became of an answer that the hook printed.
+    async fn confirmed(&self, allow: bool, within: Duration) -> CommandResult {
+        let start = Instant::now();
+        let until = start + within;
+        let ok = || CommandResult {
+            ok: true,
+            ..CommandResult::default()
+        };
+        while Instant::now() < until {
+            if let Some(d) = self.done().await {
+                // The owner may have been faster in the session: Claude Code takes theirs then.
+                let ours = match allow {
+                    true => !d.refused(),
+                    false => d.failed && d.text.contains(DENIED),
+                };
+                return if ours {
+                    ok()
+                } else {
+                    CommandResult::err(ANSWERED_FIRST)
+                };
+            }
+            // It went on; what runs now has no result yet. Nobody else could answer one that the
+            // session didn't show, unless that shows it now.
+            let settled = !self.unseen || start.elapsed() >= SETTLE;
+            if allow && settled && self.waits().await == Some(false) {
+                return ok();
+            }
+            tokio::time::sleep(LOOK.min(Duration::from_millis(200))).await;
+        }
+        CommandResult::err(ANSWER_UNSURE)
+    }
+}
+
+/// What Claude Code's process that runs a session says of itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Process {
+    /// It waits at a permission prompt.
+    waits: bool,
+    /// Nobody has it open. (It says nothing once somebody has.)
+    unwatched: bool,
+}
+
+/// The process that runs the session `runs`, by Claude Code's own `sessions/<pid>.json`. Of several,
+/// one that waits counts, and one that is open.
+fn process(sessions: &Path, runs: &str) -> Option<Process> {
+    let mut seen: Option<Process> = None;
+    for file in std::fs::read_dir(sessions).ok()?.flatten() {
+        if file.path().extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let read = std::fs::read(file.path()).ok();
+        let Some(v) = read.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+            continue;
+        };
+        let text = |k: &str| v.get(k).and_then(Value::as_str);
+        if text("sessionId") == Some(runs) {
+            let p = Process {
+                waits: text("status") == Some("waiting") && text("waitingFor") == Some(AT_A_PROMPT),
+                unwatched: v.get("unwatched") == Some(&Value::Bool(true)),
+            };
+            seen = Some(seen.map_or(p, |q| Process {
+                waits: p.waits || q.waits,
+                unwatched: p.unwatched && q.unwatched,
+            }));
+        }
+    }
+    seen
+}
+
+/// Where a subagent's conversation is written, beside its session's.
+fn subagent(transcript: &Path, agent: &str) -> Option<PathBuf> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let named = !agent.is_empty() && agent.chars().all(plain);
+    named.then(|| {
+        let folder = transcript.with_extension("").join("subagents");
+        folder.join(format!("agent-{agent}.jsonl"))
+    })
+}
+
+async fn calls(transcript: &Path, tool: &str, input: &Value) -> Option<CallRows> {
+    let (path, tool, input) = (transcript.to_owned(), tool.to_owned(), input.clone());
+    tokio::task::spawn_blocking(move || peek::calls(&path, &tool, &input))
+        .await
+        .ok()?
+}
+
+/// What a hook was started for, in a session of the fleet.
+pub(super) struct Asked {
+    pub session: String,
+    /// The profile's folder.
+    pub dir: PathBuf,
+    pub transcript: PathBuf,
+}
+
+/// Serve one hook whose input is `hook`, until it is answered, let go or `gone`.
+pub(super) async fn serve(
+    prompts: &Prompts,
+    asked: Asked,
+    hook: &Value,
+    write: &mut OwnedWriteHalf,
+    gone: impl std::future::Future<Output = ()>,
+    (reach, changed): (&Reach, &tokio::sync::Notify),
+) {
+    let id = format!("p{}", crate::util::random_hex(8));
+    let Some(shown) = prompt::shown(hook, &id, crate::util::now_ms()) else {
+        return;
+    };
+    let Some((tool, input)) = prompt::call(hook) else {
+        return;
+    };
+    let runs = hook.get("session_id").and_then(Value::as_str);
+    let agent = hook.get("agent_id").filter(|a| !a.is_null());
+    let transcript = match agent {
+        None => asked.transcript,
+        Some(a) => {
+            let Some(its) = a.as_str().and_then(|a| subagent(&asked.transcript, a)) else {
+                return;
+            };
+            its
+        }
+    };
+    let before = calls(&transcript, tool, input).await;
+    let watch = Watch {
+        sessions: asked.dir.join("sessions"),
+        runs: runs.unwrap_or_default().to_owned(),
+        tool: tool.to_owned(),
+        input: input.clone(),
+        before: (before.into_iter().flat_map(|r| r.done))
+            .map(|d| d.id)
+            .collect(),
+        transcript,
+        unseen: agent.is_some(),
+    };
+    tokio::pin!(gone);
+    let holds = async {
+        match watch.unseen {
+            true => watch.unwatched().await,
+            false => watch.shows().await,
+        }
+    };
+    let holds = tokio::select! {
+        yes = holds => yes,
+        () = &mut gone => false,
+    };
+    if !holds {
+        return;
+    }
+    let (give, mut taken) = oneshot::channel();
+    let held = Held {
+        session: asked.session.clone(),
+        shown,
+        watch: watch.clone(),
+        unseen: watch.unseen,
+        give: Some(give),
+    };
+    prompts.held().insert(id.clone(), held);
+    let _held = Release {
+        prompts,
+        id: &id,
+        changed,
+    };
+    changed.notify_one();
+    let session = asked.session;
+    tracing::debug!(%session, "a hook waits beside a permission prompt");
+    let shown_there = async {
+        match watch.unseen {
+            true => watch.until_shown_there(&session, &id, reach).await,
+            false => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        t = &mut taken => {
+            if let Ok((verdict, told)) = t {
+                if hand(write, &verdict).await.is_ok() {
+                    let _ = told.send(());
+                }
+            }
+        }
+        () = &mut gone => {}
+        () = shown_there => {
+            tracing::debug!(%session, "a permission prompt goes to its session; its hook ends");
+        }
+        () = watch.until_over() => {
+            tracing::debug!(%session, "a permission prompt was answered elsewhere; its hook ends");
+        }
+    }
+}
+
+async fn hand(write: &mut OwnedWriteHalf, verdict: &Verdict) -> anyhow::Result<()> {
+    let mut line = serde_json::to_vec(verdict)?;
+    line.push(b'\n');
+    write.write_all(&line).await?;
+    write.shutdown().await?;
+    Ok(())
+}
+
+/// Takes the hook off the list when it is done with, however that ends.
+struct Release<'a> {
+    prompts: &'a Prompts,
+    id: &'a str,
+    changed: &'a tokio::sync::Notify,
+}
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.prompts.held().remove(self.id);
+        self.changed.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::dialogs::{listen, socket, Serves};
+    use super::super::profiles::{fake::FakeProfiles, ProfileSet};
+    use super::*;
+    use crate::fleet::claude::lock;
+    use serde_json::json;
+    use std::io::Write;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixStream;
+    use tokio::sync::Notify;
+
+    /// What the made-up fleet server says when it is asked for the prompts it lists.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Server {
+        /// All that the agent would report.
+        Lists,
+        /// It has no report with them.
+        Behind,
+        Gone,
+        /// It never answers.
+        Hangs,
+    }
+
+    /// An agent's listener over a made-up profile with one session.
+    struct Rig {
+        f: FakeProfiles,
+        sid: String,
+        fleet: PathBuf,
+        profiles: Arc<ProfileSet>,
+        transcript: PathBuf,
+        server: Arc<Mutex<Server>>,
+        listener: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.listener.abort();
+            lock::clear_moving(&self.sid);
+        }
+    }
+
+    const AGENT: &str = "a5f0d2814a92c335a";
+
+    impl Rig {
+        async fn new() -> Rig {
+            let f = FakeProfiles::new(&["a", "b"]);
+            // Moves are marked for the whole process, so each test has a session of its own.
+            let sid = format!("aaaaaaaa-0000-4000-8000-{}", crate::util::random_hex(6));
+            let dir = f.dir(1);
+            let job = dir.join("jobs/job1");
+            std::fs::create_dir_all(&job).unwrap();
+            std::fs::create_dir_all(dir.join("sessions")).unwrap();
+            let state = json!({"sessionId": sid, "state": "working"});
+            std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+            let transcript = dir.join(format!("projects/-w-shop/{sid}.jsonl"));
+            let agents = transcript.with_extension("").join("subagents");
+            std::fs::create_dir_all(agents).unwrap();
+            std::fs::write(&transcript, "").unwrap();
+            let profiles = Arc::new(f.set());
+            let fleet = f.root().join("private/fleet");
+            let server = Arc::new(Mutex::new(Server::Lists));
+            let reach: Reach = {
+                let (server, prompts) = (server.clone(), profiles.prompts().clone());
+                Arc::new(move || {
+                    let now = *server.lock().unwrap();
+                    let ids = prompts.of(&|_| true).into_iter().map(|p| p.id).collect();
+                    Box::pin(async move {
+                        match now {
+                            Server::Lists => Some(ids),
+                            Server::Behind => Some(Vec::new()),
+                            Server::Gone => None,
+                            Server::Hangs => std::future::pending().await,
+                        }
+                    })
+                })
+            };
+            let on = Serves {
+                dialogs: false,
+                prompts: Some(reach),
+            };
+            let listener = tokio::spawn(listen(
+                profiles.clone(),
+                fleet.clone(),
+                on,
+                Arc::new(Notify::new()),
+            ));
+            let rig = Rig {
+                f,
+                sid,
+                fleet,
+                profiles,
+                transcript,
+                server,
+                listener,
+            };
+            rig.status("busy", true);
+            until(|| rig.profiles.dialogs().listening()).await;
+            rig
+        }
+
+        /// What Claude Code's process says of the session.
+        fn status(&self, status: &str, unwatched: bool) {
+            let mut v = json!({"pid": 7, "sessionId": self.sid, "status": status});
+            if status == "waiting" {
+                v["waitingFor"] = json!("permission prompt");
+            }
+            if unwatched {
+                v["unwatched"] = json!(true);
+            }
+            let dir = self.f.dir(1).join("sessions");
+            // As a whole, as Claude Code does.
+            std::fs::write(dir.join("7.tmp"), v.to_string()).unwrap();
+            std::fs::rename(dir.join("7.tmp"), dir.join("7.json")).unwrap();
+        }
+
+        fn server(&self, s: Server) {
+            *self.server.lock().unwrap() = s;
+        }
+
+        fn input(&self, command: &str, subagent: bool) -> Value {
+            let mut v = json!({"session_id": self.sid, "transcript_path": self.transcript,
+                "cwd": "/w/shop", "permission_mode": "auto",
+                "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                "tool_input": {"command": command}});
+            if subagent {
+                v["agent_id"] = json!(AGENT);
+                v["agent_type"] = json!("general-purpose");
+            }
+            v
+        }
+
+        /// The call and, if it is over, its result.
+        fn ran(&self, command: &str, id: &str, subagent: bool, result: Option<(bool, &str)>) {
+            let path = match subagent {
+                true => super::subagent(&self.transcript, AGENT).unwrap(),
+                false => self.transcript.clone(),
+            };
+            let mut f = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            let call = json!({"type": "assistant", "message": {"content": [{"type": "tool_use",
+                "id": id, "name": "Bash", "input": {"command": command}}]}});
+            writeln!(f, "{call}").unwrap();
+            if let Some((failed, text)) = result {
+                let r = json!({"type": "user", "message": {"content": [{"type": "tool_result",
+                    "tool_use_id": id, "is_error": failed, "content": text}]}});
+                writeln!(f, "{r}").unwrap();
+            }
+        }
+
+        async fn hook(&self, input: &Value) -> UnixStream {
+            let mut c = UnixStream::connect(socket(&self.fleet)).await.unwrap();
+            let line = format!("{}\n", json!({"hook": input}));
+            c.write_all(line.as_bytes()).await.unwrap();
+            c
+        }
+
+        /// A hook that is kept, with what a view is shown of it.
+        async fn waiting(&self, subagent: bool) -> (UnixStream, PermissionPrompt) {
+            let c = self.hook(&self.input("git push", subagent)).await;
+            until(|| !self.list().is_empty()).await;
+            (c, self.list().remove(0))
+        }
+
+        fn list(&self) -> Vec<PermissionPrompt> {
+            self.profiles.prompts().list(&self.sid)
+        }
+
+        fn reported(&self) -> SessionInfo {
+            let mut all = [SessionInfo {
+                session_id: self.sid.clone(),
+                state: SessionState::Working,
+                status: Some(SessionStatus::Busy),
+                ..SessionInfo::default()
+            }];
+            self.profiles.prompts().mark(&mut all);
+            all[0].clone()
+        }
+
+        async fn answer(&self, p: &PermissionPrompt, allow: bool) -> CommandResult {
+            let prompts = self.profiles.prompts();
+            prompts.answer(&self.sid, &p.id, &p.digest, allow).await
+        }
+    }
+
+    async fn until(f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(Instant::now() < end, "never came");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// All the agent said before it let the hook go.
+    async fn heard(mut c: UnixStream) -> String {
+        let mut out = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(20), c.read_to_string(&mut out));
+        let _ = read.await.expect("let go");
+        out
+    }
+
+    fn error(r: &CommandResult) -> &str {
+        r.error.as_deref().unwrap_or("none")
+    }
+
+    #[tokio::test]
+    async fn a_prompt_the_session_shows_is_allowed_from_a_view() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (c, p) = rig.waiting(false).await;
+        assert_eq!((p.tool.as_str(), p.allowable), ("Bash", true));
+        assert_eq!(rig.reported().prompt_hooks, std::slice::from_ref(&p.id));
+        assert_eq!(rig.reported().needs, None, "Claude Code says that itself");
+        let session = async {
+            let said: Verdict = serde_json::from_str(&heard(c).await).unwrap();
+            assert_eq!((said.allow, &said.digest), (true, &p.digest));
+            // It runs, with no result yet.
+            rig.status("busy", true);
+        };
+        let (r, ()) = tokio::join!(rig.answer(&p, true), session);
+        assert!(r.ok, "{r:?}");
+        until(|| rig.list().is_empty()).await;
+        assert_eq!(error(&rig.answer(&p, true).await), MOVED_ON, "once");
+    }
+
+    #[tokio::test]
+    async fn a_no_counts_once_claude_was_told_it() {
+        for (text, want) in [
+            (DENIED, "none"),
+            (
+                "The user doesn't want to proceed with this tool use.",
+                ANSWERED_FIRST,
+            ),
+            ("pushed", ANSWERED_FIRST),
+        ] {
+            let rig = Rig::new().await;
+            rig.status("waiting", true);
+            let (c, p) = rig.waiting(false).await;
+            let session = async {
+                let said: Verdict = serde_json::from_str(&heard(c).await).unwrap();
+                assert!(!said.allow);
+                rig.ran("git push", "t1", false, Some((text != "pushed", text)));
+            };
+            let (r, ()) = tokio::join!(rig.answer(&p, false), session);
+            assert_eq!(error(&r), want, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_anything_else_goes_nowhere() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (_c, p) = rig.waiting(false).await;
+        let prompts = rig.profiles.prompts();
+        for (session, id, digest) in [
+            ("another", p.id.as_str(), p.digest.as_str()),
+            (rig.sid.as_str(), "p0", p.digest.as_str()),
+            (rig.sid.as_str(), p.id.as_str(), "0"),
+            (rig.sid.as_str(), p.id.as_str(), ""),
+        ] {
+            for allow in [true, false] {
+                let r = prompts.answer(session, id, digest, allow).await;
+                assert_eq!(error(&r), MOVED_ON, "{session} {id} {digest}");
+            }
+        }
+        assert_eq!(rig.list(), [p], "it still waits");
+    }
+
+    #[tokio::test]
+    async fn what_is_not_all_shown_can_only_be_denied() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let c = rig.hook(&rig.input("rm a\u{200b}b", false)).await;
+        until(|| !rig.list().is_empty()).await;
+        let p = rig.list().remove(0);
+        let r = rig.answer(&p, true).await;
+        assert!(error(&r).starts_with(BAD_ANSWER), "{r:?}");
+        let session = async {
+            assert!(heard(c).await.contains("\"allow\":false"));
+            rig.ran("rm a\u{200b}b", "t1", false, Some((true, DENIED)));
+        };
+        let (r, ()) = tokio::join!(rig.answer(&p, false), session);
+        assert!(r.ok, "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_answered_in_the_session_lets_its_hook_go() {
+        // The session goes on.
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (c, _) = rig.waiting(false).await;
+        rig.status("busy", true);
+        assert_eq!(heard(c).await, "");
+        // It stands at the next prompt already; the same call ran before, and says nothing.
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        rig.ran("git push", "t0", false, Some((false, "ok")));
+        let (c, p) = rig.waiting(false).await;
+        tokio::time::sleep(LOOK * 10).await;
+        assert_eq!(rig.list(), [p], "still open");
+        rig.ran("git push", "t1", false, Some((false, "ok")));
+        assert_eq!(heard(c).await, "");
+    }
+
+    /// Right after it was answered there, before the hook is let go.
+    #[tokio::test]
+    async fn an_answer_that_comes_too_late_is_not_handed_over() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (c, p) = rig.waiting(false).await;
+        rig.status("busy", true);
+        let r = rig.answer(&p, true).await;
+        assert!([ANSWERED_FIRST, MOVED_ON].contains(&error(&r)), "{r:?}");
+        assert_eq!(heard(c).await, "");
+    }
+
+    /// Hooks run where nothing can be asked too, and the session waits for them.
+    #[tokio::test]
+    async fn a_hook_whose_prompt_never_shows_is_let_go() {
+        let rig = Rig::new().await;
+        let c = rig.hook(&rig.input("git push", false)).await;
+        assert_eq!(heard(c).await, "");
+        assert!(rig.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_subagents_prompt_makes_its_session_one_that_needs_input() {
+        let rig = Rig::new().await;
+        let (c, p) = rig.waiting(true).await;
+        assert_eq!(p.agent.as_deref(), Some("general-purpose"));
+        let s = rig.reported();
+        assert_eq!(s.state, SessionState::Blocked);
+        assert_eq!(s.status, Some(SessionStatus::Waiting));
+        assert_eq!(s.waiting_for.as_deref(), Some("permission prompt"));
+        assert_eq!(s.needs.as_deref(), Some("approve Bash: git push"));
+        assert_eq!(s.prompt_hooks, std::slice::from_ref(&p.id));
+        // Many looks at the server and the session later it still waits.
+        tokio::time::sleep(ASK * 10).await;
+        assert_eq!(rig.list(), std::slice::from_ref(&p));
+        let session = async {
+            assert!(heard(c).await.contains("\"allow\":true"));
+        };
+        let (r, ()) = tokio::join!(rig.answer(&p, true), session);
+        assert!(r.ok, "{r:?}");
+        until(|| rig.list().is_empty()).await;
+        assert_eq!(rig.reported().needs, None);
+    }
+
+    /// The hook hides a subagent's prompt, so it goes as soon as the owner could miss it.
+    #[tokio::test]
+    async fn a_subagents_prompt_is_back_in_its_session_in_any_doubt() {
+        type Event = fn(&Rig);
+        let events: [(&str, Event); 9] = [
+            ("the server is gone", |r| r.server(Server::Gone)),
+            ("it lost the prompt", |r| r.server(Server::Behind)),
+            ("somebody opens the session", |r| r.status("busy", false)),
+            ("a view is about to", |r| {
+                r.profiles.prompts().let_go(&r.sid, true)
+            }),
+            ("it is stopped or restarted", |r| {
+                r.profiles.prompts().let_go(&r.sid, false)
+            }),
+            ("it moves", |r| lock::set_moving(&r.sid, "mini-1")),
+            ("its process is gone", |r| {
+                std::fs::remove_file(r.f.dir(1).join("sessions/7.json")).unwrap();
+            }),
+            ("the call is over", |r| {
+                r.ran("git push", "t1", true, Some((true, "stopped")))
+            }),
+            ("the agent stops", |r| r.listener.abort()),
+        ];
+        for (what, happens) in events {
+            let rig = Rig::new().await;
+            let (c, p) = rig.waiting(true).await;
+            tokio::time::sleep(ASK * 3).await;
+            assert_eq!(rig.list().len(), 1, "{what}: before");
+            happens(&rig);
+            assert_eq!(heard(c).await, "", "{what}");
+            until(|| rig.list().is_empty()).await;
+            assert_eq!(rig.reported().needs, None, "{what}");
+            let r = rig.answer(&p, true).await;
+            assert!(
+                [MOVED_ON, STOPPED_FOR_MOVE].contains(&error(&r)),
+                "{what}: {r:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subagents_prompt_nobody_would_see_is_not_kept_at_all() {
+        for (what, server, unwatched) in [
+            ("open already", Server::Lists, false),
+            ("no server", Server::Gone, true),
+            ("a server that never lists it", Server::Behind, true),
+        ] {
+            let rig = Rig::new().await;
+            rig.server(server);
+            rig.status("busy", unwatched);
+            let c = rig.hook(&rig.input("git push", true)).await;
+            assert_eq!(heard(c).await, "", "{what}");
+        }
+        // Opened while the server takes its time.
+        let rig = Rig::new().await;
+        rig.server(Server::Hangs);
+        let (c, _) = rig.waiting(true).await;
+        rig.status("busy", false);
+        assert_eq!(heard(c).await, "", "opened meanwhile");
+    }
+
+    /// Opening the session leaves a prompt alone that it shows anyway; a stop does not.
+    #[tokio::test]
+    async fn a_shown_prompt_stays_answerable_while_the_session_is_open() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (c, p) = rig.waiting(false).await;
+        rig.status("waiting", false);
+        rig.profiles.prompts().let_go(&rig.sid, true);
+        rig.server(Server::Gone);
+        tokio::time::sleep(ASK * 5).await;
+        assert_eq!(rig.list(), [p]);
+        rig.profiles.prompts().let_go(&rig.sid, false);
+        assert_eq!(heard(c).await, "");
+    }
+
+    #[tokio::test]
+    async fn an_allowed_call_whose_prompt_comes_up_after_all_is_unsure() {
+        let rig = Rig::new().await;
+        let (_c, _) = rig.waiting(true).await;
+        let watch = {
+            let held = rig.profiles.prompts().held();
+            held.values().next().unwrap().watch.clone()
+        };
+        rig.status("waiting", true);
+        let r = watch.confirmed(true, SETTLE * 3).await;
+        assert_eq!(error(&r), ANSWER_UNSURE);
+    }
+
+    #[test]
+    fn a_subagents_file_is_beside_its_sessions() {
+        let t = Path::new("/p/s1.jsonl");
+        let at = Path::new("/p/s1/subagents/agent-a1.jsonl");
+        assert_eq!(subagent(t, "a1").as_deref(), Some(at));
+        for odd in ["", "../x", "a/b", "a.b"] {
+            assert_eq!(subagent(t, odd), None, "{odd}");
+        }
+    }
+}

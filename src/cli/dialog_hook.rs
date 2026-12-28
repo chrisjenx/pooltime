@@ -1,8 +1,9 @@
 //! `pooltime agent dialog-hook`: what Claude Code runs beside an open question dialog (the
 //! pooltime plugin's `PermissionRequest` hook). It hands its input to this machine's agent and
-//! waits for the owner's answers from there ([`crate::fleet::agent::dialogs`]). Beside a prompt to
-//! enter a worktree it needs no agent and doesn't wait: it says yes, where that is turned on and the
-//! worktree is the project's own ([`own_worktree`]), or nothing.
+//! waits for the owner's answers from there ([`crate::fleet::agent::dialogs`]). So it does beside a
+//! permission prompt, for Allow or Deny ([`crate::fleet::agent::prompts`]). One to enter a worktree it
+//! first answers itself, without the agent: yes, where that is turned on and the worktree is the
+//! project's own ([`own_worktree`]).
 //!
 //! Whatever goes wrong, it ends with no output and no error: the dialog is then as it is without
 //! pooltime. (An error would show in the session's row, and some exit codes refuse the dialog.)
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 use crate::fleet::agent::dialogs::{socket, Hello, MAX_LINE};
 use crate::fleet::agent::own_worktree;
 use crate::fleet::dialog::{self, Given};
+use crate::fleet::prompt::{self, Verdict};
 
 /// How often it looks whether Claude Code is still there. It is started through a shell, and a
 /// signal to that may not reach it.
@@ -73,9 +75,17 @@ fn respond(input: impl Read, fleet_dir: &Path, there: &AtomicBool) -> Option<Str
     let mut text = String::new();
     input.take(MAX_LINE).read_to_string(&mut text).ok()?;
     let hook: serde_json::Value = serde_json::from_str(&text).ok()?;
-    if hook.get("tool_name").and_then(|t| t.as_str()) == Some(own_worktree::TOOL) {
+    let tool = hook.get("tool_name").and_then(|t| t.as_str());
+    if tool == Some(own_worktree::TOOL) {
         let project = std::env::var_os("CLAUDE_PROJECT_DIR");
-        return own_worktree::answer(&hook, fleet_dir, project);
+        let yes = own_worktree::answer(&hook, fleet_dir, project);
+        if yes.is_some() {
+            return yes;
+        }
+    }
+    // Claude Code may show the prompt only once this is done: no wait for one nothing can answer.
+    if tool != Some(dialog::TOOL) && prompt::call(&hook).is_none() {
+        return None;
     }
     answer(text.as_bytes(), &socket(fleet_dir), there)
 }
@@ -96,6 +106,10 @@ fn answer(input: impl Read, socket: &Path, there: &AtomicBool) -> Option<String>
     conn.take(MAX_LINE).read_to_end(&mut said).ok()?;
     // Whole, or not at all.
     let line = said.strip_suffix(b"\n")?;
+    if prompt::call(&hook).is_some() {
+        let verdict: Verdict = serde_json::from_slice(line).ok()?;
+        return Some(prompt::output(&hook, &verdict)?.to_string());
+    }
     let given: Given = serde_json::from_slice(line).ok()?;
     Some(dialog::output(hook.get("tool_input")?, &given)?.to_string())
 }
@@ -172,15 +186,58 @@ mod tests {
         );
     }
 
-    /// Beside another tool's prompt the agent isn't told of it, and broken input is nobody's.
+    fn bash() -> Value {
+        json!({"session_id": "s", "cwd": "/w", "permission_mode": "default",
+            "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+            "tool_input": {"command": "git push"}})
+    }
+
     #[test]
-    fn a_worktree_prompt_and_broken_input_never_reach_the_agent() {
+    fn a_verdict_is_printed_for_the_very_call_it_is_for() {
+        let own = prompt::digest(&bash()).unwrap();
+        let said = |allow: bool, digest: &str| -> &'static str {
+            let line = json!({"allow": allow, "digest": digest});
+            Box::leak(format!("{line}\n").into_boxed_str())
+        };
+        let printed = |reply| against(reply, &bash().to_string()).0;
+        for (allow, behavior) in [(true, "allow"), (false, "deny")] {
+            let out: Value = serde_json::from_str(&printed(said(allow, &own)).unwrap()).unwrap();
+            let decision = &out["hookSpecificOutput"]["decision"];
+            assert_eq!(decision["behavior"], behavior);
+        }
+        for reply in [
+            said(true, "another"),
+            "{\"allow\":true}\n",
+            "{\"answers\":{\"Which color?\":\"Red\"}}\n",
+            "true\n",
+            "",
+        ] {
+            assert_eq!(printed(reply), None, "{reply}");
+        }
+        // Cut short.
+        assert_eq!(printed(said(true, &own).trim_end()), None);
+    }
+
+    /// The agent is asked about nothing that it can't answer, which would only hold the prompt up.
+    #[test]
+    fn what_nothing_can_answer_never_reaches_the_agent() {
         let d = tempfile::tempdir().unwrap();
         let l = UnixListener::bind(socket(d.path())).unwrap();
         l.set_nonblocking(true).unwrap();
-        let worktree = json!({"tool_name": "EnterWorktree", "tool_input": {"path": "/w"}});
-        let worktree = worktree.to_string();
-        for input in ["", "{", "{\"tool_name\": \"EnterWorktree\",", &worktree] {
+        let with = |k: &str, v: Value| {
+            let mut hook = bash();
+            hook[k] = v;
+            hook.to_string()
+        };
+        for input in [
+            String::new(),
+            "{".into(),
+            "{\"tool_name\": \"EnterWorktree\",".into(),
+            with("tool_name", json!("ExitPlanMode")),
+            with("permission_mode", json!("dontAsk")),
+            with("hook_event_name", json!("PreToolUse")),
+            with("tool_input", Value::Null),
+        ] {
             let there = AtomicBool::default();
             assert_eq!(respond(input.as_bytes(), d.path(), &there), None, "{input}");
             assert!(l.accept().is_err(), "{input}");

@@ -592,6 +592,7 @@ impl FleetState {
         registry.set_moves(moves.overlay(std::time::SystemTime::now()));
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
         registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
+        registry.advertise(crate::fleet::proto::server_capability::PROMPT_ANSWERS);
         Arc::new(FleetState {
             rollout: Mutex::new(rollout),
             started: Instant::now(),
@@ -1118,6 +1119,7 @@ impl FleetState {
                 | Command::ListFiles { .. }
                 | Command::ReadFile { .. }
                 | Command::RewindPoints { .. }
+                | Command::Prompts { .. }
                 | Command::Rewind { dry_run: true, .. }
                 | Command::Judge { .. }
                 | Command::Compare { .. }

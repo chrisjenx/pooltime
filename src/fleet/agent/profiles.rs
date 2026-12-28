@@ -69,6 +69,8 @@ pub struct ProfileSet {
     hidden: HiddenPids,
     /// The hooks that wait beside their sessions' question dialogs.
     dialogs: Arc<super::dialogs::Dialogs>,
+    /// The hooks that wait beside their sessions' permission prompts.
+    prompts: Arc<super::prompts::Prompts>,
 }
 
 /// Where [`ProfileSet::list`] gets the pids it leaves out.
@@ -158,7 +160,12 @@ impl ProfileSet {
             aliases: Mutex::default(),
             hidden: HiddenPids::default(),
             dialogs: Arc::default(),
+            prompts: Arc::default(),
         })
+    }
+
+    pub fn prompts(&self) -> &Arc<super::prompts::Prompts> {
+        &self.prompts
     }
 
     pub fn dialogs(&self) -> &Arc<super::dialogs::Dialogs> {

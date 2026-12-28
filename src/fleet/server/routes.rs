@@ -32,6 +32,7 @@ pub(crate) mod inference;
 mod mcp;
 mod moves;
 mod peers;
+mod prompt;
 mod sync;
 mod transcript;
 mod uploads;
@@ -150,6 +151,11 @@ pub fn router(state: Shared) -> Router {
             post(uploads::create),
         )
         .route("/fleet/v1/sessions/{session_id}/move", post(moves::request))
+        .route(
+            "/fleet/v1/sessions/{session_id}/prompt",
+            get(prompt::list).post(prompt::answer),
+        )
+        .route("/fleet/v1/prompts", get(prompt::listed))
         .route("/fleet/v1/moves/{move_id}", get(moves::get))
         .route("/fleet/v1/moves/{move_id}/abort", post(moves::abort))
         .route(
