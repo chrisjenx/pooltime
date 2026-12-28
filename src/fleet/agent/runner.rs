@@ -2966,7 +2966,7 @@ async fn resource_loop(
             profiles.all().iter().map(|p| p.dir.clone()).collect(),
             &state_dir(cfg),
         ),
-        more_repos: cfg.all_repos(),
+        roots: cfg.project_roots(),
         log: Some(cleanup::log::Log::path(&state_dir(cfg))),
     };
     let mut next_measure = start + FIRST_CLEANUP_AFTER;
@@ -3034,14 +3034,18 @@ async fn resource_loop(
                     .collect::<Vec<_>>(),
                 cfg.all_repos(),
             );
-            let repos = cfg.repos.clone();
+            let (repos, policy) = (cfg.repos.clone(), cfg.cleanup.clone());
+            let (roots, at) = (opts.roots.clone(), lock(tracker).session_folders());
             let (commands, wts) = tokio::join!(
                 tokio::task::spawn_blocking(move || {
                     dirs.into_iter()
                         .map(|(id, dir)| (id, crate::fleet::claude::commands::scan(&dir, &all)))
                         .collect::<HashMap<_, _>>()
                 }),
-                tokio::task::spawn_blocking(move || cleanup::scan(&repos)),
+                tokio::task::spawn_blocking(move || {
+                    let more = cleanup::projects::find(&roots, &at);
+                    cleanup::scan_all(&repos, &more, &policy)
+                }),
             );
             if let Ok(c) = commands {
                 let mut t = lock(tracker);

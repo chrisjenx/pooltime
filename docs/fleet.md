@@ -502,7 +502,9 @@ mode = "on"                       # on | report (plan and log only, delete nothi
 off = []                          # cleaners turned off here: worktrees, build-output, caches,
                                   # session-folders, temp-folders, processes
 report_only = []                  # cleaners that only plan and log here
-worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
+every_repo = true                 # worktrees of every project here, not only the --repo ones
+unclaimed_hours = 3               # how long a worktree that no session has sits untouched before removal
+worktree_idle_hours = 24          # ... a merged one that a session still has
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
 local_days = 30                   # ... one with commits only on its local branch (backup ref first)
 subagent_days = 2                 # ... a subagent's never-pushed worktree (backup ref first)
@@ -4645,8 +4647,25 @@ nothing else from a process's environment. macOS hides the environment of its ow
 
 ### Safe worktree auto-clean
 
-The agent removes linked git worktrees of its `--repo` repos (never `--repo-root` repos, never a
-repo's main checkout) by removal tiers. Each worktree falls under the first tier that fits:
+The agent removes linked git worktrees, never a repo's main checkout, of every project on the machine:
+
+- its `--repo` repos: all their worktrees, wherever they are;
+- any other checkout up to four folders below a `--repo-root` or the clone folder (`~/git`), or that
+  a session of the machine works in: only those in a `.claude/worktrees/`, where Claude Code makes
+  them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
+  worktrees alone.
+
+How long one must sit untouched first depends on whether a session still has it.
+
+**No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
+not. A session has a worktree when it is listed (sleeping, done or stopped ones too) and works in it or
+its conversation names it, by whatever way; so does a background session of a Claude Code profile the
+agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7 days.
+When any of that can't be read, every worktree counts as had. A terminal session that was closed is not
+listed any more. Two kinds keep the limits below all the same: a subagent's never-pushed worktree,
+whose session may still take the work over, and one with a detached HEAD.
+
+**A session has it, or it was made by hand:** by removal tiers. The worktree falls under the first that fits:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
@@ -4677,6 +4696,8 @@ Whatever the tier, a worktree is removed only when all of these hold:
   folders too big to search, over a million entries, keep the worktree); other ignored files,
   such as build output, go with it. `git status` failing counts as changes, and so does git
   failing to say whether the branch was ever pushed;
+- it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
+  then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
 - it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
@@ -4688,7 +4709,7 @@ Whatever the tier, a worktree is removed only when all of these hold:
   mentions the path in text doesn't count; a transcript that can't be read, or whose end is one
   line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
   hashed folder name by its first 200 characters);
-- it has been untouched for its tier's limit.
+- it has been untouched for its limit (above).
 
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before
 removal. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
@@ -4702,7 +4723,7 @@ merged and the session has been finished (done, failed or stopped) and quiet for
 own row counts as using the worktree only while it is working, waiting for input or pinned, or its
 transcript was written within the settle time; every other rule above still applies. A pinned
 session keeps its worktree. The session stays listed, and its row says
-`worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their tier's limit.
+`worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their limit.
 
 **No-project folders** (`@home`): only direct children of `sessions_root` that carry a
 `.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a

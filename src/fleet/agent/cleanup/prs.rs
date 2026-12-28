@@ -23,6 +23,11 @@ pub struct MergedPr {
 /// `None` when it can't tell.
 pub trait PrLookup: Send + Sync {
     fn merged(&self, repo: &Path, branch: &str) -> Option<Vec<MergedPr>>;
+
+    /// When it last asked about `branch`; `None`: never.
+    fn last_asked(&self, _repo: &Path, _branch: &str) -> Option<Instant> {
+        None
+    }
 }
 
 /// No lookups: only git ancestry decides.
@@ -148,6 +153,13 @@ impl PrLookup for Gh {
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, (Instant::now(), v.clone()));
         v
+    }
+
+    fn last_asked(&self, repo: &Path, branch: &str) -> Option<Instant> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(&(repo.to_path_buf(), branch.to_owned()))
+            .map(|(at, _)| *at)
     }
 }
 

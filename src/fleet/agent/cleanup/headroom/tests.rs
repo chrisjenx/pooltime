@@ -475,7 +475,7 @@ fn unmerged_worktrees_of_every_repo_lose_old_build_output_only() {
         ..quiet()
     };
     let disk = || Some((0, ALL));
-    let more = BTreeMap::from([("app".to_owned(), repo.to_string_lossy().into_owned())]);
+    let more = vec![("app".to_owned(), repo.clone())];
     let go = |disk: Option<&dyn Fn() -> Option<Disk>>| {
         run_pass_with(
             &BTreeMap::new(),

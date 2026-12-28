@@ -10,6 +10,7 @@
 //! a squash merge counts through `gh` ([`prs`]), session events queue a pass at once
 //! ([`events`]), and every pass is logged ([`log`]).
 
+pub mod claims;
 pub mod events;
 pub mod folders;
 pub mod headroom;
@@ -19,6 +20,7 @@ pub mod open_files;
 #[cfg(any(target_os = "linux", test))]
 mod proc_fs;
 pub mod processes;
+pub mod projects;
 pub mod prs;
 pub mod registry;
 pub mod temp;
@@ -45,6 +47,7 @@ const MAX_NOTES: usize = 200;
 /// What the agent last learned about its worktrees and what it removed; read on every report.
 #[derive(Default)]
 pub struct Tracker {
+    session_folders: Vec<PathBuf>,
     commands: Vec<crate::fleet::proto::CommandInfo>,
     share: Option<crate::fleet::proto::ShareStatus>,
     secrets_login: Option<crate::fleet::proto::SecretsLoginStatus>,
@@ -102,8 +105,14 @@ impl Tracker {
         now: SystemTime,
         settle: Duration,
     ) {
+        self.session_folders = sessions.iter().map(|s| PathBuf::from(&s.cwd)).collect();
         let ev = self.events.observe(sessions, complete, now, settle);
         self.pending.extend(ev);
+    }
+
+    /// Where the sessions of the last listing work.
+    pub fn session_folders(&self) -> Vec<PathBuf> {
+        self.session_folders.clone()
     }
 
     pub fn take_events(&mut self) -> Vec<events::Event> {
@@ -260,6 +269,36 @@ pub fn scan(repos: &BTreeMap<String, String>) -> Vec<Worktree> {
     out
 }
 
+/// The linked worktrees of `more` ([`projects::find`]), checkouts outside the list: what lies
+/// outside a `.claude/worktrees/` is marked [`Worktree::by_hand`].
+fn scan_more(more: &[(String, PathBuf)]) -> Vec<Worktree> {
+    let mut out = Vec::new();
+    for (name, path) in more {
+        match worktrees::discover(name, path) {
+            Ok(wts) => out.extend(wts.into_iter().map(|w| Worktree {
+                by_hand: !worktrees::made_by_claude(&w.path),
+                ..w
+            })),
+            Err(e) => tracing::debug!(repo = %name, "worktree scan failed: {e:#}"),
+        }
+    }
+    out
+}
+
+/// The worktrees a pass judges: the listed repos', and with `[cleanup] every_repo` those of
+/// `more` too.
+pub fn scan_all(
+    repos: &BTreeMap<String, String>,
+    more: &[(String, PathBuf)],
+    policy: &CleanupConfig,
+) -> Vec<Worktree> {
+    let mut wts = scan(repos);
+    if policy.every_repo {
+        wts.extend(scan_more(&other_repos(repos, more)));
+    }
+    wts
+}
+
 /// Working directories of this user's running processes. An error means they could not be
 /// listed, so nothing may be treated as unused.
 /// Limited in time: a dead network volume may never answer.
@@ -395,6 +434,10 @@ pub trait Live {
     fn commands(&self) -> Option<Vec<String>>;
     /// Everything the shared liveness check reads, sampled now ([`live::Snapshot`]).
     fn snapshot(&self) -> live::Snapshot;
+    /// The worktrees sessions have ([`claims`]); `None` when unknown (each counts as claimed).
+    fn claims(&self) -> Option<claims::Claims> {
+        None
+    }
     /// The same for the last look just before a delete: nothing reused from earlier samples.
     fn last_look(&self) -> live::Snapshot {
         self.snapshot()
@@ -579,9 +622,9 @@ pub struct Extras<'a> {
     pub sessions_root: Option<PathBuf>,
     /// The system's temporary folders; `None` skips their cleaner.
     pub temp: Option<temp::Setup>,
-    /// Repos beside the configured ones: their worktrees stay, but lose old build output when
-    /// the disk fills up.
-    pub more_repos: BTreeMap<String, String>,
+    /// Checkouts beside the configured ones ([`projects::find`]). Without `[cleanup]
+    /// every_repo` their worktrees stay, and only lose old build output when the disk fills up.
+    pub more_repos: Vec<(String, PathBuf)>,
     /// The disk now; `None` doesn't look at it.
     pub disk: Option<&'a dyn Fn() -> Option<headroom::Disk>>,
 }
@@ -592,7 +635,7 @@ impl Default for Extras<'_> {
             prs: &prs::NoPrs,
             sessions_root: None,
             temp: None,
-            more_repos: BTreeMap::new(),
+            more_repos: Vec::new(),
             disk: None,
         }
     }
@@ -644,6 +687,20 @@ fn fill_merged_pr(wt: &mut Worktree, prs: &dyn prs::PrLookup) {
     }
 }
 
+/// [`fill_merged_pr`] for all, those asked about longest ago first: a pass asks about only so
+/// many, and the same ones must not always be left out.
+fn fill_merged_prs(wts: &mut [Worktree], prs: &dyn prs::PrLookup) {
+    let mut order: Vec<&mut Worktree> = wts.iter_mut().collect();
+    order.sort_by_cached_key(|w| {
+        w.branch
+            .as_deref()
+            .and_then(|b| prs.last_asked(&w.repo_path, b))
+    });
+    for wt in order {
+        fill_merged_pr(wt, prs);
+    }
+}
+
 /// Another listed worktree lies inside `wt` (made from inside it): it goes first.
 fn holds_worktree(wt: &Worktree, all: &[PathBuf]) -> bool {
     all.iter().any(|p| p != &wt.path && p.starts_with(&wt.path))
@@ -689,12 +746,20 @@ pub fn run_pass_with(
     let snap = live.snapshot();
     let mut staying: Vec<Worktree> = Vec::new();
     if wt_mode != CleanupMode::Off || build_mode != CleanupMode::Off {
-        let mut wts = scan(repos);
+        let mut wts = scan_all(repos, &extras.more_repos, policy);
         // A worktree made from inside another goes first.
         wts.sort_by_key(|w| std::cmp::Reverse(w.path.components().count()));
         let all: Vec<PathBuf> = wts.iter().map(|w| w.path.clone()).collect();
-        for mut wt in wts {
-            fill_merged_pr(&mut wt, extras.prs);
+        fill_merged_prs(&mut wts, extras.prs);
+        let claims = wts
+            .iter()
+            .any(|w| worktrees::made_by_claude(&w.path))
+            .then(|| live.claims())
+            .flatten();
+        for w in &mut wts {
+            w.claimed = claims.as_ref().is_none_or(|c| c.has(&w.path));
+        }
+        for wt in wts {
             let idle = wt.idle(now);
             let in_use = cwds.is_none_or(|c| wt.contains_any(c));
             let mut keep = keep_reasons(&wt, in_use, idle, &limits);
@@ -796,7 +861,8 @@ pub fn run_pass_with(
             // and it sits idle, clean and unused. One about to be removed takes its build
             // output along.
             let stays = !keep.is_empty() || report_only;
-            if policy.build_output && build_mode != CleanupMode::Off && stays {
+            let builds = policy.build_output && build_mode != CleanupMode::Off;
+            if builds && stays && !wt.by_hand {
                 let dry = dry_run || build_mode == CleanupMode::Report;
                 clean_build_output(&wt, cwds, live, dry, now, &mut report);
             }
@@ -863,8 +929,8 @@ pub fn run_pass_with(
         .and_then(|d| d())
         .filter(|d| headroom::missing(*d, policy.keep_free_percent) > 0)
     {
-        if build_mode != CleanupMode::Off {
-            staying.extend(scan(&other_repos(repos, &extras.more_repos)));
+        if build_mode != CleanupMode::Off && !policy.every_repo {
+            staying.extend(scan_more(&other_repos(repos, &extras.more_repos)));
         }
         let cx = headroom::Setup {
             home,
@@ -955,13 +1021,18 @@ fn clean_temp(
 /// The repos in `more` that aren't one of `repos` under another name.
 fn other_repos(
     repos: &BTreeMap<String, String>,
-    more: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    let real = |p: &String| Path::new(p).canonicalize().ok();
-    let known: Vec<PathBuf> = repos.values().filter_map(real).collect();
+    more: &[(String, PathBuf)],
+) -> Vec<(String, PathBuf)> {
+    let known: Vec<PathBuf> = repos
+        .values()
+        .filter_map(|p| Path::new(p).canonicalize().ok())
+        .collect();
     more.iter()
-        .filter(|(_, p)| real(p).is_some_and(|r| !known.contains(&r) && r.join(".git").is_dir()))
-        .map(|(n, p)| (n.clone(), p.clone()))
+        .filter(|(_, p)| {
+            p.canonicalize()
+                .is_ok_and(|r| !known.contains(&r) && r.join(".git").is_dir())
+        })
+        .cloned()
         .collect()
 }
 
@@ -1040,6 +1111,7 @@ fn trim_caches(
 /// written within the settle time. Anything else waits for the scheduled pass. Blocking.
 pub fn run_event_pass(
     repos: &BTreeMap<String, String>,
+    more: &[(String, PathBuf)],
     policy: &CleanupConfig,
     evs: &[events::Event],
     live: &dyn Live,
@@ -1054,7 +1126,7 @@ pub fn run_event_pass(
     let now = SystemTime::now();
     let settle = Duration::from_secs(policy.merged_settle_minutes.saturating_mul(60));
     let snap = live.snapshot();
-    let wts = scan(repos);
+    let wts = scan_all(repos, more, policy);
     let all: Vec<PathBuf> = wts.iter().map(|w| w.path.clone()).collect();
     let no_wait = worktrees::Limits::all(Duration::ZERO);
     let mut done: Vec<PathBuf> = Vec::new();
@@ -1405,6 +1477,13 @@ impl Live for Fresh {
         self.sample(true)
     }
 
+    fn claims(&self) -> Option<claims::Claims> {
+        let served: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
+        let unserved = claims::unserved(&crate::config::home_dir()?, &served)?;
+        let listed = self.sessions()?.into_iter().map(|s| s.session_id).collect();
+        claims::find(&served, &listed, &unserved, SystemTime::now())
+    }
+
     fn open(&self) -> Option<open_files::OpenFiles> {
         open_files::sample()
             .map_err(|e| tracing::debug!("cleanup: open files unknown: {e:#}"))
@@ -1429,8 +1508,9 @@ pub struct Options {
     pub prs: Option<std::sync::Arc<dyn prs::PrLookup>>,
     pub sessions_root: Option<PathBuf>,
     pub temp: Option<temp::Setup>,
-    /// See [`Extras::more_repos`].
-    pub more_repos: BTreeMap<String, String>,
+    /// Folders to look for checkouts in ([`projects::find`]); those the sessions work in are
+    /// found without.
+    pub roots: Vec<PathBuf>,
     /// Where the cleanup log is written (never on a dry run).
     pub log: Option<PathBuf>,
 }
@@ -1452,6 +1532,10 @@ pub async fn run_once(
             (Err(e), Ok(_)) => sessions = Err(e),
             (_, Err(_)) => {}
         }
+    }
+    let mut at: Vec<PathBuf> = Vec::new();
+    if let Ok(s) = &sessions {
+        at.extend(s.iter().map(|s| PathBuf::from(&s.cwd)));
     }
     let procs = tokio::task::spawn_blocking(process_cwds).await;
     let cwds = match (sessions, procs) {
@@ -1481,7 +1565,7 @@ pub async fn run_once(
             prs: opts.prs.as_deref().unwrap_or(&no),
             sessions_root: opts.sessions_root.clone(),
             temp: opts.temp.clone(),
-            more_repos: opts.more_repos.clone(),
+            more_repos: projects::find(&opts.roots, &at),
             disk: Some(&disk),
         };
         let report = run_pass_with(
@@ -1518,8 +1602,11 @@ pub async fn run_events(
     let live = Fresh::new(clis);
     tokio::task::spawn_blocking(move || {
         let no = prs::NoPrs;
+        // The session itself may be gone from the list: its event still says where it was.
+        let at: Vec<PathBuf> = evs.iter().map(|e| e.cwd.clone()).collect();
         let report = run_event_pass(
             &repos,
+            &projects::find(&[], &at),
             &policy,
             &evs,
             &live,
@@ -3219,6 +3306,449 @@ mod tests {
         sh_git(&f.repo, &["cat-file", "-e", &sha]);
     }
 
+    /// A project outside the list, with a worktree per name in its `.claude/worktrees/`: each
+    /// has a commit of its own that is merged into the remote default branch.
+    fn unlisted(names: &[&'static str]) -> Fixture {
+        let mut f = tier_fixture(&[]);
+        std::fs::write(f.repo.join(".git/info/exclude"), ".claude/\nbuild/\n").unwrap();
+        for name in names {
+            let p = f.repo.join(".claude/worktrees").join(name);
+            sh_git(
+                &f.repo,
+                &["worktree", "add", "-q", "-b", name, p.to_str().unwrap()],
+            );
+            commit(&p, name);
+            sh_git(&f.repo, &["merge", "-q", "--no-edit", name]);
+            f.wt.insert(name, p);
+        }
+        sh_git(&f.repo, &["push", "-q", "origin", "main"]);
+        f
+    }
+
+    /// A pass over `f`'s project, which is not in the list.
+    fn unlisted_pass(f: &Fixture, policy: &CleanupConfig, live: &dyn Live) -> PassReport {
+        for p in f.wt.values() {
+            age(p, 400 * DAY);
+        }
+        run_pass_with(
+            &BTreeMap::new(),
+            policy,
+            live.cwds().as_deref(),
+            &HashMap::new(),
+            false,
+            SystemTime::now(),
+            None,
+            live,
+            &Extras {
+                more_repos: vec![("app".into(), f.repo.clone())],
+                ..Extras::default()
+            },
+        )
+    }
+
+    #[test]
+    fn finished_worktrees_of_a_project_outside_the_list_go_too() {
+        let mut f = unlisted(&["done", "built"]);
+        std::fs::create_dir(f.wt["built"].join("build")).unwrap();
+        std::fs::write(f.wt["built"].join("build/app.bin"), "bin").unwrap();
+        // Merged too, but someone made it by hand beside the project.
+        let by_hand = f.repo.parent().unwrap().join("app-2");
+        sh_git(
+            &f.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "by-hand",
+                by_hand.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir(by_hand.join("build")).unwrap();
+        std::fs::write(by_hand.join("build/app.bin"), "bin").unwrap();
+        f.wt.insert("by-hand", by_hand.clone());
+        // Turned off: nothing goes.
+        let off = CleanupConfig {
+            every_repo: false,
+            ..CleanupConfig::default()
+        };
+        let pass = unlisted_pass(&f, &off, &nobody());
+        assert!(pass.removed.is_empty() && pass.worktrees.is_empty());
+        assert!(f.wt.values().all(|p| p.is_dir()));
+
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &nobody());
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(!f.wt["done"].exists() && !f.wt["built"].exists());
+        assert_eq!(
+            by_name(&f, &pass, "by-hand").keep,
+            ["outside .claude/worktrees, in a project not in the repos list"]
+        );
+        assert!(by_hand.join("build/app.bin").is_file());
+        assert!(f.repo.join("base").is_file(), "the main checkout stays");
+        // In the list, it goes like any other.
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(!by_hand.exists(), "{:?}", pass.worktrees);
+    }
+
+    /// The part that can't be undone: merged into the default branch and untouched for a year,
+    /// yet each still holds something nobody else has.
+    #[test]
+    fn a_worktree_with_work_of_its_own_always_stays() {
+        type Do = fn(&Path);
+        let cases: [(&'static str, Do, &str); 12] = [
+            (
+                "edited",
+                |p| std::fs::write(p.join("base"), "x").unwrap(),
+                "uncommitted changes",
+            ),
+            (
+                "staged",
+                |p| {
+                    std::fs::write(p.join("base"), "x").unwrap();
+                    sh_git(p, &["add", "base"]);
+                },
+                "uncommitted changes",
+            ),
+            (
+                "untracked",
+                |p| std::fs::write(p.join("n.txt"), "x").unwrap(),
+                "uncommitted changes",
+            ),
+            (
+                "untracked-hidden",
+                |p| {
+                    sh_git(p, &["config", "status.showUntrackedFiles", "no"]);
+                    std::fs::write(p.join("n.txt"), "x").unwrap();
+                },
+                "uncommitted changes",
+            ),
+            (
+                "deleted",
+                |p| std::fs::remove_file(p.join("base")).unwrap(),
+                "uncommitted changes",
+            ),
+            (
+                "detached",
+                |p| {
+                    sh_git(p, &["checkout", "-q", "--detach"]);
+                    commit(p, "more");
+                },
+                "detached, with commits on no branch or remote",
+            ),
+            (
+                "paused-rebase",
+                |p| {
+                    commit(p, "more");
+                    // Stops right away, on the default branch's own commit, with a clean tree.
+                    sh_git(
+                        p,
+                        &[
+                            "-c",
+                            "sequence.editor=printf 'break\\n' >",
+                            "rebase",
+                            "-q",
+                            "-i",
+                            "origin/main",
+                        ],
+                    );
+                },
+                "in the middle of a rebase, merge or bisect",
+            ),
+            (
+                "bisecting",
+                |p| sh_git(p, &["bisect", "start"]),
+                "in the middle of a rebase, merge or bisect",
+            ),
+            (
+                "skip-worktree",
+                |p| {
+                    sh_git(p, &["update-index", "--skip-worktree", "base"]);
+                    std::fs::write(p.join("base"), "x").unwrap();
+                },
+                "git overlooks changes to some of its files",
+            ),
+            (
+                "assume-unchanged",
+                |p| {
+                    sh_git(p, &["update-index", "--assume-unchanged", "base"]);
+                    std::fs::write(p.join("base"), "x").unwrap();
+                },
+                "git overlooks changes to some of its files",
+            ),
+            (
+                "secrets",
+                |p| {
+                    std::fs::create_dir(p.join("build")).unwrap();
+                    std::fs::write(p.join("build/.env"), "x").unwrap();
+                },
+                "a git-ignored folder holds a repo or local files",
+            ),
+            (
+                "broken",
+                |p| std::fs::write(p.join(".git"), "gitdir: /gone").unwrap(),
+                "",
+            ),
+        ];
+        // `broken` comes first by itself: the idle clock can't be set back once `.git` is gone.
+        let names: Vec<&'static str> = cases.iter().map(|c| c.0).collect();
+        let f = unlisted(&names);
+        for (name, change, _) in cases.iter().filter(|c| c.0 != "broken") {
+            eprintln!("{name}");
+            change(&f.wt[name]);
+        }
+        let mut f = f;
+        let broken = f.wt.remove("broken").unwrap();
+        age(&broken, 400 * DAY);
+        std::fs::write(broken.join(".git"), "gitdir: /gone").unwrap();
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(pass.removed.is_empty(), "{:?}", pass.removed);
+        assert!(broken.join("broken").is_file());
+        for (name, _, why) in cases.iter().filter(|c| c.0 != "broken") {
+            let keep = &by_name(&f, &pass, name).keep;
+            assert!(keep.iter().any(|k| k == why), "{name}: {keep:?}");
+            assert!(f.wt[name].is_dir(), "{name} was removed");
+        }
+        // The same worktrees of a listed project, and on a session's end, without idle waits.
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(pass.removed.is_empty(), "{:?}", pass.removed);
+        let evs: Vec<events::Event> =
+            f.wt.values()
+                .map(|p| events::Event {
+                    session_id: "s1".into(),
+                    cwd: p.clone(),
+                    cause: events::Cause::Removed,
+                    pr: Some(1),
+                })
+                .collect();
+        let pass = run_event_pass(
+            &BTreeMap::new(),
+            &[("app".into(), f.repo.clone())],
+            &CleanupConfig::default(),
+            &evs,
+            &nobody(),
+            &prs::NoPrs,
+            false,
+        );
+        assert_eq!(pass.decisions.len(), evs.len());
+        assert!(pass.removed.is_empty(), "{:?}", pass.removed);
+        assert!(f.wt.values().all(|p| p.is_dir()));
+    }
+
+    /// The machine at rest, where the sessions have the worktrees `named`.
+    struct Has(&'static [&'static str]);
+
+    impl Live for Has {
+        fn cwds(&self) -> Option<Vec<PathBuf>> {
+            Some(vec![])
+        }
+        fn commands(&self) -> Option<Vec<String>> {
+            Some(vec![])
+        }
+        fn snapshot(&self) -> live::Snapshot {
+            nobody().snapshot()
+        }
+        fn claims(&self) -> Option<claims::Claims> {
+            Some(claims::Claims(
+                self.0.iter().map(|n| (*n).to_owned()).collect(),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_worktree_no_session_has_goes_at_once_and_its_commits_are_kept() {
+        const NAMES: [&str; 4] = ["merged", "pushed", "local", "pushed-then-more"];
+        let f = unlisted(&NAMES);
+        commit(&f.wt["pushed"], "more");
+        sh_git(&f.wt["pushed"], &["push", "-q", "-u", "origin", "HEAD"]);
+        commit(&f.wt["local"], "more");
+        let p = &f.wt["pushed-then-more"];
+        commit(p, "more");
+        sh_git(p, &["push", "-q", "-u", "origin", "HEAD"]);
+        commit(p, "yet-more");
+        let heads: Vec<String> = NAMES.iter().map(|n| head(&f.wt[n])).collect();
+        let pass = |live: &dyn Live, idle: Duration| {
+            for p in f.wt.values().filter(|p| p.is_dir()) {
+                age(p, idle);
+            }
+            run_pass_with(
+                &f.repos(),
+                &CleanupConfig::default(),
+                Some(&[]),
+                &HashMap::new(),
+                false,
+                SystemTime::now(),
+                None,
+                live,
+                &Extras::default(),
+            )
+        };
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        // Some session has them, nobody can tell, or they were just worked in.
+        for (live, idle) in [
+            (&Has(&NAMES) as &dyn Live, hours(5)),
+            (&nobody(), hours(5)),
+            (&Has(&[]), hours(2)),
+        ] {
+            let r = pass(live, idle);
+            assert!(r.removed.is_empty(), "{:?}", r.removed);
+        }
+        let r = pass(&Has(&["pushed"]), hours(5));
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        for (name, sha) in NAMES.iter().zip(&heads) {
+            let kept = Command::new("git")
+                .arg("-C")
+                .arg(&f.repo)
+                .args(["rev-parse", "-q", "--verify"])
+                .arg(format!("refs/pooltime/kept/{name}"))
+                .output()
+                .unwrap();
+            let kept = String::from_utf8_lossy(&kept.stdout).trim().to_owned();
+            match *name {
+                "pushed" => assert!(f.wt[name].is_dir(), "a session has it"),
+                "merged" => assert!(!f.wt[name].exists() && kept.is_empty()),
+                _ => assert!(!f.wt[name].exists() && kept == *sha, "{name}"),
+            }
+        }
+    }
+
+    /// Merged, clean and old, but a session or process uses it, or nobody can tell.
+    #[test]
+    fn a_worktree_in_use_always_stays() {
+        let f = unlisted(&["w"]);
+        let wt = f.wt["w"].clone();
+        let session = SessionInfo {
+            session_id: "s1".into(),
+            cwd: wt.join("src").to_string_lossy().into_owned(),
+            state: crate::fleet::proto::SessionState::Done,
+            ..SessionInfo::default()
+        };
+        let quiet = live::Snapshot {
+            processes: Some(vec![]),
+            commands: Some(vec![]),
+            sessions: Some(vec![]),
+            transcripts: Some(vec![]),
+        };
+        let with = |change: fn(&mut live::Snapshot, &Path, &SessionInfo)| {
+            let mut s = quiet.clone();
+            change(&mut s, &wt, &session);
+            Sampled(s)
+        };
+        let uses = [
+            with(|s, wt, _| s.processes = Some(vec![wt.join("src")])),
+            with(|s, wt, _| s.commands = Some(vec![format!("cargo -C {}", wt.display())])),
+            with(|s, _, session| s.sessions = Some(vec![session.clone()])),
+            with(|s, wt, _| {
+                s.transcripts = Some(vec![live::TranscriptHit {
+                    session_id: "s2".into(),
+                    project_dir: "-elsewhere".into(),
+                    cwds: Some(vec![wt.to_path_buf()]),
+                    written: SystemTime::now(),
+                }])
+            }),
+            with(|s, _, _| s.processes = None),
+            with(|s, _, _| s.commands = None),
+            with(|s, _, _| s.sessions = None),
+            with(|s, _, _| s.transcripts = None),
+        ];
+        for (i, live) in uses.iter().enumerate() {
+            let pass = unlisted_pass(&f, &CleanupConfig::default(), live);
+            assert!(wt.is_dir() && pass.removed.is_empty(), "case {i}");
+            assert!(!by_name(&f, &pass, "w").keep.is_empty(), "case {i}");
+        }
+        // Nobody uses it: it goes.
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &with(|_, _, _| {}));
+        assert!(!wt.exists(), "{:?}", pass.worktrees);
+    }
+
+    /// The machine exactly as sampled.
+    struct Sampled(live::Snapshot);
+
+    impl Live for Sampled {
+        fn cwds(&self) -> Option<Vec<PathBuf>> {
+            self.0.processes.clone()
+        }
+        fn commands(&self) -> Option<Vec<String>> {
+            self.0.commands.clone()
+        }
+        fn snapshot(&self) -> live::Snapshot {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn a_worktree_with_a_submodule_stays() {
+        let mut f = unlisted(&["w"]);
+        let wt = f.wt["w"].clone();
+        let lib = f.repo.parent().unwrap().join("lib");
+        sh_git(f.repo.parent().unwrap(), &["init", "-q", "lib"]);
+        commit(&lib, "lib");
+        sh_git(
+            &wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                lib.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        sh_git(&wt, &["commit", "-qm", "sub"]);
+        sh_git(&f.repo, &["merge", "-q", "--no-edit", "w"]);
+        sh_git(&f.repo, &["push", "-q", "origin", "main"]);
+        // A commit only the submodule has, which the project is told not to look at.
+        commit(&wt.join("sub"), "only-here");
+        sh_git(&wt, &["config", "submodule.sub.ignore", "all"]);
+        f.wt.insert("w", wt.clone());
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &nobody());
+        assert!(pass.removed.is_empty(), "{:?}", pass.removed);
+        assert!(wt.join("sub/only-here").is_file());
+    }
+
+    /// Answers about at most `per_pass` branches in a pass, like [`prs::Gh`].
+    struct Few {
+        per_pass: usize,
+        left: std::cell::Cell<usize>,
+    }
+
+    #[test]
+    fn every_branch_is_asked_about_in_turn() {
+        let names = ["a", "b", "c", "d", "e"];
+        let f = tier_fixture(&names);
+        for p in f.wt.values() {
+            sh_git(p, &["push", "-q", "-u", "origin", "HEAD"]);
+        }
+        struct Turns(
+            std::sync::Mutex<Few>,
+            std::sync::Mutex<HashMap<String, std::time::Instant>>,
+        );
+        impl prs::PrLookup for Turns {
+            fn merged(&self, _: &Path, branch: &str) -> Option<Vec<prs::MergedPr>> {
+                let few = self.0.lock().unwrap();
+                few.left.set(few.left.get().checked_sub(1)?);
+                let now = std::time::Instant::now();
+                self.1.lock().unwrap().insert(branch.into(), now);
+                Some(vec![])
+            }
+            fn last_asked(&self, _: &Path, branch: &str) -> Option<std::time::Instant> {
+                self.1.lock().unwrap().get(branch).copied()
+            }
+        }
+        let few = Few {
+            per_pass: 2,
+            left: std::cell::Cell::new(0),
+        };
+        let turns = Turns(few.into(), HashMap::new().into());
+        for _ in 0..3 {
+            let few = turns.0.lock().unwrap();
+            few.left.set(few.per_pass);
+            drop(few);
+            pass_with_prs(&f, &CleanupConfig::default(), &turns);
+        }
+        assert_eq!(turns.1.lock().unwrap().len(), names.len());
+    }
+
     #[test]
     fn a_nested_worktree_pins_its_parent_and_goes_first() {
         let f = tier_fixture(&[]);
@@ -3390,6 +3920,7 @@ mod tests {
         ] {
             let pass = run_event_pass(
                 &f.repos(),
+                &[],
                 &policy,
                 std::slice::from_ref(&ev),
                 &Listed(vec![s]),
@@ -3404,6 +3935,7 @@ mod tests {
         other.session_id = "s2".into();
         let pass = run_event_pass(
             &f.repos(),
+            &[],
             &policy,
             std::slice::from_ref(&ev),
             &Listed(vec![other]),
@@ -3418,6 +3950,7 @@ mod tests {
         };
         let pass = run_event_pass(
             &f.repos(),
+            &[],
             &policy,
             &[unpushed],
             &Listed(vec![]),
@@ -3428,6 +3961,7 @@ mod tests {
         // Done and quiet: gone at once, without the 24 h idle wait; the session gets a note.
         let pass = run_event_pass(
             &f.repos(),
+            &[],
             &policy,
             std::slice::from_ref(&ev),
             &Listed(vec![session(

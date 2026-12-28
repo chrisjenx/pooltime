@@ -55,6 +55,15 @@ pub struct Worktree {
     /// or a machine-local file (`.env*`, ...), which `git worktree remove` would delete with
     /// it, or one couldn't be searched, or they were too big to search. `None`: nothing found.
     pub ignored_local: Option<&'static str>,
+    /// Work `git status` doesn't show: a rebase, merge, cherry-pick, revert or bisect in the
+    /// middle, or a file git was told to overlook changes to. Or neither could be told.
+    pub hidden_work: Option<&'static str>,
+    /// Some session on this machine has it, or nobody could tell ([`super::cleanup::claims`],
+    /// filled in by a cleanup pass).
+    pub claimed: bool,
+    /// In a project outside the agent's list, and not in a `.claude/worktrees/`: someone may
+    /// have made it by hand for good, so it is never removed.
+    pub by_hand: bool,
 }
 
 impl Worktree {
@@ -119,6 +128,8 @@ pub struct Limits {
     pub on_remote: Duration,
     pub local: Duration,
     pub subagent: Duration,
+    /// One in Claude's worktree folder that no session has ([`Worktree::claimed`]).
+    pub unclaimed: Duration,
 }
 
 impl Limits {
@@ -131,6 +142,17 @@ impl Limits {
         }
     }
 
+    /// How long `wt` must sit untouched. One of Claude's that no session has needs no long wait;
+    /// a subagent's always does: its session may yet take the work over.
+    fn for_worktree(self, wt: &Worktree, tier: Tier) -> Duration {
+        let limit = self.of(tier);
+        if wt.claimed || !made_by_claude(&wt.path) || subagent_unpushed(wt) {
+            limit
+        } else {
+            limit.min(self.unclaimed)
+        }
+    }
+
     /// Every tier at `d` (tests, and event passes with no idle wait).
     pub fn all(d: Duration) -> Self {
         Limits {
@@ -138,8 +160,17 @@ impl Limits {
             on_remote: d,
             local: d,
             subagent: d,
+            unclaimed: d,
         }
     }
+}
+
+/// It lies in a `.claude/worktrees/`, where Claude Code makes them for sessions and subagents.
+pub fn made_by_claude(path: &Path) -> bool {
+    let parts: Vec<_> = path.iter().collect();
+    parts
+        .windows(3)
+        .any(|w| w[0] == ".claude" && w[1] == "worktrees")
 }
 
 /// `agent-` and 17 lowercase hex digits: the folder Claude Code makes for a subagent's worktree.
@@ -150,6 +181,11 @@ pub fn subagent_name(path: &Path) -> bool {
         .is_some_and(|h| h.len() == 17 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// A subagent's worktree that was never pushed.
+fn subagent_unpushed(wt: &Worktree) -> bool {
+    subagent_name(&wt.path) && wt.has_upstream == Some(false)
+}
+
 /// The worktree's removal tier; `None` for a detached HEAD whose commits nothing else holds.
 pub fn tier(wt: &Worktree) -> Option<Tier> {
     if wt.in_default || wt.merged_pr.is_some() {
@@ -158,7 +194,7 @@ pub fn tier(wt: &Worktree) -> Option<Tier> {
         Some(Tier::UpstreamGone)
     } else if !wt.unpushed {
         Some(Tier::OnRemote)
-    } else if subagent_name(&wt.path) && wt.has_upstream == Some(false) {
+    } else if subagent_unpushed(wt) {
         Some(Tier::Subagent)
     } else if wt.branch.is_some() {
         Some(Tier::LocalBranch)
@@ -196,6 +232,12 @@ pub fn keep_reasons(
     if let Some(why_ignored) = wt.ignored_local {
         why.push(why_ignored.to_owned());
     }
+    if let Some(hidden) = wt.hidden_work {
+        why.push(hidden.to_owned());
+    }
+    if wt.by_hand {
+        why.push("outside .claude/worktrees, in a project not in the repos list".to_owned());
+    }
     if !wt.has_git {
         why.push("no .git of its own".to_owned());
     }
@@ -206,7 +248,7 @@ pub fn keep_reasons(
     if in_use {
         why.push("in use".to_owned());
     }
-    let limit = tier.map(|t| limits.of(t)).unwrap_or(limits.merged);
+    let limit = tier.map_or(limits.merged, |t| limits.for_worktree(wt, t));
     match idle {
         None => why.push("idle time unknown".to_owned()),
         Some(d) if d < limit => why.push(match tier {
@@ -387,6 +429,9 @@ fn inspect(
     };
     Worktree {
         ignored_local,
+        hidden_work: hidden_work(wt),
+        by_hand: false,
+        claimed: true,
         has_git: std::fs::symlink_metadata(wt.join(".git")).is_ok(),
         has_upstream,
         head: e.head.clone(),
@@ -417,6 +462,46 @@ fn dirty_or_local(status: &str) -> bool {
         .lines()
         .filter(|l| !l.trim().is_empty())
         .any(|l| l.strip_prefix("!! ").is_none_or(is_local_file))
+}
+
+/// Keep reasons for work `git status` doesn't show.
+pub const HALFWAY: &str = "in the middle of a rebase, merge or bisect";
+pub const OVERLOOKED: &str = "git overlooks changes to some of its files";
+pub const HIDDEN_UNKNOWN: &str = "whether git hides changes in it is unknown";
+
+/// See [`Worktree::hidden_work`]. A paused rebase has a clean tree with its HEAD detached,
+/// maybe on the default branch: it would count as merged.
+fn hidden_work(wt: &Path) -> Option<&'static str> {
+    let Some(gitdir) = git_out(wt, &["rev-parse", "--absolute-git-dir"]) else {
+        return Some(HIDDEN_UNKNOWN);
+    };
+    let gitdir = Path::new(gitdir.trim_end_matches('\n'));
+    let halfway = [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "sequencer",
+    ];
+    if halfway
+        .iter()
+        .any(|f| std::fs::symlink_metadata(gitdir.join(f)).is_ok())
+    {
+        return Some(HALFWAY);
+    }
+    // `S`: skip-worktree, lower case: assume-unchanged. A sparse checkout marks the files it
+    // leaves out too; those aren't there.
+    let Some(files) = git_out(wt, &["ls-files", "-v", "-z"]) else {
+        return Some(HIDDEN_UNKNOWN);
+    };
+    files
+        .split('\0')
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(tag, _)| *tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()))
+        .any(|(_, f)| std::fs::symlink_metadata(wt.join(f)).is_ok())
+        .then_some(OVERLOOKED)
 }
 
 /// How many entries the search of a worktree's ignored folders looks at before it gives up
@@ -568,6 +653,11 @@ pub fn recheck(wt: &Worktree) -> Option<Worktree> {
         .ok()?
         .into_iter()
         .find(|w| w.path == wt.path)
+        .map(|w| Worktree {
+            by_hand: wt.by_hand,
+            claimed: wt.claimed,
+            ..w
+        })
 }
 
 /// What [`remove`] did besides removing the worktree.
@@ -802,6 +892,9 @@ pub(crate) mod tests {
             has_upstream: Some(true),
             merged_pr: None,
             ignored_local: None,
+            hidden_work: None,
+            by_hand: false,
+            claimed: true,
         }
     }
 
@@ -813,6 +906,7 @@ pub(crate) mod tests {
             on_remote: 30 * DAY,
             local: 30 * DAY,
             subagent: 2 * DAY,
+            unclaimed: DAY / 8,
         }
     }
 
@@ -943,6 +1037,74 @@ pub(crate) mod tests {
         }
         assert!(!subagent_name(Path::new("/x/agent-a834c138fe4670dd")));
         assert!(!subagent_name(Path::new("/x/agent-a834c138fe4670ddz")));
+    }
+
+    #[test]
+    fn a_worktree_no_session_has_goes_after_hours() {
+        let own = |name: &str| Worktree {
+            path: Path::new("/r/app/.claude/worktrees").join(name),
+            claimed: false,
+            ..safe()
+        };
+        let pushed = Worktree {
+            in_default: false,
+            merged: false,
+            ..own("w")
+        };
+        let local = Worktree {
+            unpushed: true,
+            ..pushed.clone()
+        };
+        let hours = |h: u64| Some(Duration::from_secs(h * 3600));
+        for wt in [own("w"), pushed.clone(), local.clone()] {
+            assert!(keep_reasons(&wt, false, hours(4), &limits()).is_empty());
+            assert_eq!(keep_reasons(&wt, false, hours(2), &limits()).len(), 1);
+            // A session has it, or it was made by hand: the wait of its tier.
+            let claimed = Worktree {
+                claimed: true,
+                ..wt.clone()
+            };
+            let by_hand = Worktree {
+                path: "/r/app-2".into(),
+                ..wt
+            };
+            assert_eq!(keep_reasons(&claimed, false, hours(4), &limits()).len(), 1);
+            assert_eq!(keep_reasons(&by_hand, false, hours(4), &limits()).len(), 1);
+        }
+        // A subagent's keeps its two days, merged or not.
+        let sub = Worktree {
+            path: own("agent-a834c138fe4670dd8").path,
+            has_upstream: Some(false),
+            ..local.clone()
+        };
+        assert_eq!(keep_reasons(&sub, false, hours(40), &limits()).len(), 1);
+        assert!(keep_reasons(&sub, false, hours(49), &limits()).is_empty());
+        // Nothing else about it changes: detached work and changes stay.
+        let detached = Worktree {
+            branch: None,
+            ..local.clone()
+        };
+        let dirty = Worktree {
+            dirty: true,
+            ..local
+        };
+        for wt in [detached, dirty] {
+            assert_eq!(keep_reasons(&wt, false, hours(9999), &limits()).len(), 1);
+        }
+    }
+
+    #[test]
+    fn only_claudes_worktree_folder_counts_as_made_by_claude() {
+        for (path, yes) in [
+            ("/r/app/.claude/worktrees/x", true),
+            ("/r/app/.claude/worktrees/feat/x", true),
+            ("/r/app/.claude/worktrees", false),
+            ("/r/app/.claude/x", false),
+            ("/r/app/worktrees/x", false),
+            ("/r/app-2", false),
+        ] {
+            assert_eq!(made_by_claude(Path::new(path)), yes, "{path}");
+        }
     }
 
     #[test]
