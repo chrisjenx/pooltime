@@ -24,15 +24,20 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
     return when (item.stand) {
         Stand.Asks -> when (a?.step) {
             AnswerStep.Failed -> "Not sent: ${a.why}"
-            AnswerStep.Unsure -> "The connection dropped while ${quoted(a.label)} was sent. It may have arrived."
+            AnswerStep.Unsure -> if (a.why == null) "The connection dropped while ${quoted(a.label)} was sent. It may have arrived." else "${quoted(a.label)} may have arrived. The last try did not: ${a.why}"
+            AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)} and still asks this"
+            AnswerStep.AtMachine -> "$name doesn't have ${quoted(a.label)} yet: ${a.why}"
+            AnswerStep.NotSeen -> "$name took ${quoted(a.label)}, but its chat doesn't show it"
             else -> if (item.question?.prepared == false) "Asked by ${askerOf(item.question)} itself, not prepared by $name" else null
         }
         Stand.OnItsWay -> when (a?.step) {
             AnswerStep.Holding -> "${quoted(a.label)} goes to $name in ${secondsLeft(a.at, now)} s"
             // That it was read shows only once the question is off the list.
-            AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)} and reads it at its next step"
+            AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)} and reads it ${a.why ?: "at its next step"}"
+            AnswerStep.AtMachine -> "Its machine keeps ${quoted(a.label)} for $name: ${a.why}"
             AnswerStep.NotSeen -> "$name took ${quoted(a.label)}, but its chat doesn't show it"
-            AnswerStep.Waiting -> "${quoted(a.label)} is kept on this phone and goes to $name ${a.why}"
+            AnswerStep.Waiting -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and goes to $name again ${a.why}" else "${quoted(a.label)} is kept on this phone and goes to $name ${a.why}"
+            AnswerStep.Sending -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and is on its way to $name again" else "${quoted(a.label)} is on its way to $name"
             else -> "${quoted(a?.label.orEmpty())} is on its way to $name"
         }
         Stand.Kept -> {
@@ -41,6 +46,19 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
         }
         Stand.Unsent -> "No longer asked. What you typed was not sent."
     }
+}
+
+/** The same in a word or two, where the whole line stands beside it; null when there is nothing to say. */
+fun standWord(item: BoardItem): String? = when (item.stand) {
+    Stand.Asks -> when (item.answer?.step) {
+        null -> null
+        AnswerStep.Failed -> "Not sent"
+        AnswerStep.Unsure -> "Not confirmed"
+        else -> "Sent"
+    }
+    Stand.OnItsWay -> if (item.answer?.maybe == true) "Not confirmed" else if (item.answer?.step == AnswerStep.Sent) "Sent" else "On its way"
+    Stand.Kept -> "Kept"
+    Stand.Unsent -> "Not sent"
 }
 
 /** What became of an answer that was not sent, for its owner. */

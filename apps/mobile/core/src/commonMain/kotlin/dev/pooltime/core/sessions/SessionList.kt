@@ -1,5 +1,6 @@
 package dev.pooltime.core.sessions
 
+import dev.pooltime.core.board.boardAsks
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
@@ -74,10 +75,10 @@ fun sameFlag(a: NeedsYou, b: NeedsYou): Boolean = a.copy(blocked = false) == b.c
 fun doneButWorking(s: FleetSession): Boolean =
     s.state == SessionState.Done && activityOf(s) == ActivityKind.Background
 
-/** The group a session's flag, state and activity put it in, pins aside. */
-fun stateGroup(s: FleetSession): Group = if (needsOwner(s)) Group.NeedsInput else workGroup(s)
+/** The group a session's flag, the questions on its board, its state and activity put it in, pins aside. */
+fun stateGroup(s: FleetSession): Group = if (needsOwner(s) || boardAsks(s) > 0) Group.NeedsInput else workGroup(s)
 
-/** The same with its flag aside: how its own work stands. */
+/** The same with its flag and board aside: how its own work stands. */
 fun workGroup(s: FleetSession): Group {
     if (needsInput(s)) return Group.NeedsInput
     val activity = activityOf(s)
@@ -419,9 +420,10 @@ fun offlineMessage(m: OfflineMark, nowMs: Long, offset: (Long) -> Long = ::local
 /** The state word shown before a summary, and on the session's own screen, where a flag has its bar. */
 fun stateLabel(s: FleetSession): String = when {
     stillWorking(s) -> "Working"
-    stateGroup(s) == Group.NeedsInput -> "Needs input"
-    stateGroup(s) == Group.Idle -> "Idle"
-    stateGroup(s) == Group.Scheduled -> "Scheduled"
+    needsOwner(s) -> "Needs input"
+    // One with questions on its board goes on meanwhile.
+    workGroup(s) == Group.Idle -> "Idle"
+    workGroup(s) == Group.Scheduled -> "Scheduled"
     doneButWorking(s) -> "Working"
     else -> stateWord(s.state)
 }

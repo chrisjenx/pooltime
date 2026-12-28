@@ -44,6 +44,10 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     @Volatile
     var refusal: String? = null
 
+    /** What the machine says of a command it took. */
+    @Volatile
+    var note: String? = null
+
     @Volatile
     var refusalStatus = HttpStatusCode.InternalServerError
 
@@ -84,7 +88,7 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
             req.method == HttpMethod.Post && "/sessions/" in path -> {
                 sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
                 refusal?.let { respond("""{"error":"$it"}""", refusalStatus, json) }
-                    ?: respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, json)
+                    ?: respond("""{"machine":"mini-1","result":{"ok":true${note?.let { ""","error":"$it"""" }.orEmpty()}}}""", HttpStatusCode.OK, json)
             }
             else -> respond("""{"error":"not here"}""", HttpStatusCode.NotFound, json)
         }

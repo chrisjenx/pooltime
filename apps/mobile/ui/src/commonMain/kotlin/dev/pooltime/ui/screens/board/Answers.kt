@@ -44,6 +44,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -96,12 +98,17 @@ const val OWN_WORDS = "board-own-words"
 const val HOLD_BAR = "board-hold"
 const val FAILED_BAR = "board-failed"
 const val NOTICE_BAR = "board-notice"
+const val WAITING_BAR = "board-waiting"
 const val STAND = "board-stand"
+
+/** An answer that waits on this phone for longer than this is said to. */
+private const val WAITS_MS = 1_500L
 
 /** What the answers' buttons do. */
 class AnswerActions(
     val onPick: (BoardQuestion, BoardOption) -> Unit,
-    val onSay: (BoardQuestion, String) -> Unit,
+    /** False when it wasn't taken. */
+    val onSay: (BoardQuestion, String) -> Boolean,
     val words: (BoardQuestion) -> String,
     val onType: (BoardQuestion, words: String) -> Unit,
     val onUndo: () -> Unit,
@@ -141,7 +148,7 @@ fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocus, typing
         Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
             AskPanel(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).testTag(ANSWERS)) {
                 val q = item.question
-                if (item.stand == Stand.Asks && q != null) Answers(ui, item, q, actions, focus, typing, viewer) else StandPanel(ui, item, actions)
+                if (item.stand == Stand.Asks && q != null) key(questionKey(item)) { Answers(ui, item, q, actions, focus, typing, viewer) } else StandPanel(ui, item, actions)
             }
         }
     }
@@ -149,9 +156,9 @@ fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocus, typing
 
 @Composable
 private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, viewer: Boolean) {
-    var hidden by rememberSaveable(q.id, viewer) { mutableStateOf(false) }
+    var hidden by key(viewer) { rememberSaveable { mutableStateOf(false) } }
     // Under a picture the field shows once asked for: the picture needs the room.
-    var writing by rememberSaveable(q.id, viewer) { mutableStateOf(!viewer) }
+    var writing by key(viewer) { rememberSaveable { mutableStateOf(!viewer) } }
     if (viewer && hidden) {
         FoldedRow("${ui.name} is asking", q.text, "Show the answers") { hidden = false }
         return
@@ -188,20 +195,22 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
             Text(q.text, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = Spacing.xxs))
         }
         if (given != null) {
-            // It came back: why, and the same answer again. Nothing typed is gone.
+            // It came back, or is asked for still: why, and the same answer again. Nothing typed is gone.
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     standLine(item, ui.name, nowMs()).orEmpty(),
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
+                    color = if (given.underWay) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                     modifier = Modifier.weight(1f).padding(horizontal = Spacing.xs).testTag(STAND),
                 )
-                TextButton(onClick = { actions.onAgain(q.id) }, enabled = on) { Text(if (given.step == AnswerStep.Unsure) "Send again" else "Try again", maxLines = 1) }
+                if (given.mayGoAgain) TextButton(onClick = { actions.onAgain(q.id) }, enabled = on) { Text(if (given.step == AnswerStep.Failed) "Try again" else "Send again", maxLines = 1) }
+                else TextButton(onClick = actions.onOpenChat) { Text("Open chat", maxLines = 1) }
             }
         }
         if (!on) {
             Text(
-                "No connection: answers are off, what you type is kept.",
+                // Why stands under the bar already.
+                "Answers are off for now. What you type is kept.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = Spacing.xs),
@@ -212,7 +221,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
             if (picked != null) {
                 // Not at its intrinsic height: that leaves out the line its tag wraps to.
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s), verticalAlignment = Alignment.CenterVertically) {
-                    Option(picked, on, filled = true, marked = given?.to?.option == picked.label, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.weight(1f), showDescription = !viewer, sends = q.sends(picked)) { actions.onPick(q, picked) }
+                    Option(picked, on, filled = true, marked = given?.to?.option == picked.label, went = given?.underWay == true, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.weight(1f), showDescription = !viewer, sends = q.sends(picked)) { actions.onPick(q, picked) }
                     if (!writing) Pencil { writing = true }
                 }
             }
@@ -221,7 +230,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
             }
             if (others.isNotEmpty() || (picked == null && !writing)) {
                 Others(q, others, pencil = picked == null && !writing, showDescription = !viewer, onWrite = { writing = true }) { o, m ->
-                    Option(o, on, filled = false, marked = given?.to?.option == o.label, modifier = m, showDescription = !viewer, sends = q.sends(o)) { actions.onPick(q, o) }
+                    Option(o, on, filled = false, marked = given?.to?.option == o.label, went = given?.underWay == true, modifier = m, showDescription = !viewer, sends = q.sends(o)) { actions.onPick(q, o) }
                 }
             }
         }
@@ -290,8 +299,10 @@ private fun Option(
     o: BoardOption,
     enabled: Boolean,
     filled: Boolean,
+    /** It is what they answered; [went]: and the session has that. */
     marked: Boolean,
     modifier: Modifier = Modifier,
+    went: Boolean = false,
     tag: String? = null,
     showDescription: Boolean = true,
     /** What it sends, when the label doesn't tell. */
@@ -305,7 +316,7 @@ private fun Option(
         shape = OptionShape,
         color = if (!filled) Color.Transparent else if (enabled) c.primary else c.surfaceContainerHighest,
         contentColor = (if (filled && enabled) c.onPrimary else c.onSurface).copy(alpha = if (enabled) 1f else 0.5f),
-        border = if (marked) BorderStroke(2.dp, c.error) else if (filled) null else BorderStroke(1.dp, c.outline),
+        border = if (marked) BorderStroke(2.dp, if (went) c.onSurface else c.error) else if (filled) null else BorderStroke(1.dp, c.outline),
         modifier = modifier.heightIn(min = 48.dp),
     ) {
         val centred = tag == null && sends == null && (!showDescription || o.description.isBlank())
@@ -335,11 +346,11 @@ private fun Option(
 /** The owner's own answer: kept as it is typed, and until the session is known to have it. */
 @Composable
 private fun OwnWords(q: BoardQuestion, on: Boolean, actions: AnswerActions, focus: ComposerFocus, takeFocus: Boolean) {
-    // Another question under the same id starts with an empty field.
-    var text by rememberSaveable(q.id, q.text, q.at, stateSaver = TextFieldValue.Saver) {
+    // Each question's own ([questionKey]), also after the app was stopped: never another one's words.
+    var text by rememberSaveable(stateSaver = TextFieldValue.Saver) {
         mutableStateOf(actions.words(q).let { TextFieldValue(it, TextRange(it.length)) })
     }
-    if (takeFocus) LaunchedEffect(q.id) { focus.request() }
+    if (takeFocus) LaunchedEffect(Unit) { focus.request() }
     Column {
         Row(verticalAlignment = Alignment.Bottom) {
             Icon(Icons.Default.Edit, null, Modifier.padding(start = Spacing.xs, bottom = 14.dp).size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -363,8 +374,7 @@ private fun OwnWords(q: BoardQuestion, on: Boolean, actions: AnswerActions, focu
             if (text.text.isNotBlank()) {
                 FilledIconButton(
                     onClick = {
-                        focus.release()
-                        actions.onSay(q, text.text)
+                        if (actions.onSay(q, text.text)) focus.release()
                     },
                     enabled = on,
                     modifier = Modifier.padding(vertical = Spacing.xs).size(40.dp),
@@ -397,7 +407,7 @@ private fun StandPanel(ui: BoardUi, item: BoardItem, actions: AnswerActions) {
         (a?.to?.words ?: item.unsent?.words ?: item.question?.answer?.takeIf { it.length > 48 })?.let { Quote(it) }
         when {
             a?.step == AnswerStep.Holding -> TextButton(onClick = actions.onUndo, modifier = Modifier.align(Alignment.End)) { Text("Undo") }
-            a?.step == AnswerStep.NotSeen || slow(a, now) -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End)) {
+            a?.step == AnswerStep.NotSeen || a?.step == AnswerStep.AtMachine || slow(a, now) -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End)) {
                 TextButton(onClick = actions.onOpenChat) { Text("Open chat") }
                 // Never for one that the session has: it would get it twice.
                 if (a?.mayGoAgain == true) OutlinedButton(onClick = { actions.onAgain(item.id) }, enabled = !ui.offline) { Text("Send again") }
@@ -436,6 +446,13 @@ fun NewsBars(ui: BoardUi, actions: AnswerActions, modifier: Modifier = Modifier,
     val held = ui.holding?.takeIf { it.id != ui.current?.id }
     val failed = ui.failedElsewhere.takeIf { !heldOnly }
     val notice = ui.notice.takeIf { !heldOnly }
+    // Not for the moment in which it goes.
+    val waiting = ui.waitingElsewhere.takeIf { !heldOnly }
+    val stays by produceState(false, waiting?.id) {
+        value = false
+        delay(WAITS_MS)
+        value = true
+    }
     when {
         held != null -> {
             val a = held.answer!!
@@ -455,6 +472,10 @@ fun NewsBars(ui: BoardUi, actions: AnswerActions, modifier: Modifier = Modifier,
         failed != null -> Bar(modifier.testTag(FAILED_BAR)) {
             BarText(standLine(failed, ui.name, nowMs()).orEmpty(), MaterialTheme.colorScheme.error)
             TextButton(onClick = { actions.onSelect(failed.id) }) { Text("Show", maxLines = 1) }
+        }
+        waiting != null && stays -> Bar(modifier.testTag(WAITING_BAR)) {
+            BarText(standLine(waiting, ui.name, nowMs()).orEmpty())
+            TextButton(onClick = { actions.onSelect(waiting.id) }) { Text("Show", maxLines = 1) }
         }
         notice != null -> Bar(modifier.testTag(NOTICE_BAR)) {
             BarText(notice)

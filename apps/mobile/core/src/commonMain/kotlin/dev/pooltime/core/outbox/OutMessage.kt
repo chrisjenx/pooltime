@@ -51,6 +51,8 @@ data class BoardRef(
     /** The question's text, and when it was asked. */
     val asked: String,
     val at: Long? = null,
+    /** What stood under it to look at ([dev.pooltime.core.board.BoardQuestion.look]). */
+    val look: String? = null,
     /** The label of the option picked, or null when [words] were typed. */
     val option: String? = null,
     val words: String? = null,

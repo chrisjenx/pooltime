@@ -74,6 +74,7 @@ import dev.pooltime.core.sessions.startDir
 import dev.pooltime.core.sessions.stateLabel
 import dev.pooltime.core.sessions.tilde
 import dev.pooltime.core.util.nowMs
+import dev.pooltime.core.vm.BoardUi
 import dev.pooltime.core.vm.BoardViewModel
 import dev.pooltime.core.vm.SessionDetailUi
 import dev.pooltime.core.vm.SessionDetailViewModel
@@ -226,11 +227,11 @@ fun SessionDetailScreen(
     // The questions it keeps for its owner, when it has a board: they come first, its chat is beside.
     val boardVm: BoardViewModel = koinViewModel(key = "board:$sessionId") { parametersOf(sessionId) }
     val board by boardVm.ui.collectAsStateWithLifecycle()
-    val forYou = rememberForYou(board, boardVm, focus)
+    val forYou = rememberForYou(board, boardVm, focus, dialog = transcript.question?.id ?: transcript.plan?.id)
     val hasBoard = board.info != null
-    // Its own open question takes the place of the board's, unless they are writing there.
+    // Its own open question takes the place of the board's, unless they are writing there or opened one.
     val asking = transcript.question != null || transcript.plan != null
-    val dialog = asking && !forYou.focus.focused
+    val dialog = asking && !forYou.focus.focused && !forYou.past
     // A file reference opens on the session's machine: absolute, `~/…` (the machine's home) or
     // relative to the session's folder.
     val links = remember(s?.machine, s?.cwd, s?.projectDir) {
@@ -413,6 +414,8 @@ fun SessionDetailScreen(
     }
     val screen: @Composable (Boolean, SessionPart) -> Unit = { withComposer, part ->
     val questions = part == SessionPart.Questions
+    // This bar is the session's only one: on a wide window over the questions too.
+    val whole = !questions || forYou.wide
     Scaffold(
         topBar = {
             Column bar@{
@@ -525,13 +528,13 @@ fun SessionDetailScreen(
                     LinkBanner(if (transcript.unsupported) ui.link else transcript.link) { if (!transcript.unsupported) vm.retryTranscript() }
                 }
                 // The ports its processes listen on, opened in the in-app browser through the fleet.
-                if (!typing && !questions && s != null && ui.tunnels) {
+                if (!typing && whole && s != null && ui.tunnels) {
                     PortsRow(s.ports, ui.anyPort, onOpen = { onOpenPort(s.machine, it) }, Modifier.padding(bottom = Spacing.xs))
                 }
                 // A move runs for minutes: where it is, under the bar.
                 if (!typing) s?.moving?.let { MoveBanner(it) }
                 // A rewind runs for minutes: a line under the bar, and the session stays usable.
-                if (!questions) rewind.running?.let { RewindProgress(it) }
+                if (whole) rewind.running?.let { RewindProgress(it) }
                     ?: rewind.done?.let { d ->
                         RewindDoneBanner(d, onCopy = { ref ->
                             clipboard.setText(AnnotatedString(ref))
@@ -546,7 +549,11 @@ fun SessionDetailScreen(
         },
         // Side by side, one for both panes ([BoardPanes]).
         snackbarHost = { if (!(hasBoard && forYou.wide)) SnackbarHost(snackbar) },
-        bottomBar = { if (withComposer) { if (questions) answersBox(false, false) else if (part == SessionPart.Chat) composerForYou(Modifier) else composerBox(Modifier) } },
+        bottomBar = { if (withComposer) { if (questions) answersBox(false, false) else if (part == SessionPart.Chat) composerForYou(Modifier) else Column {
+            // What became of an answer is said also once the board is gone.
+            if (!hasBoard && board.notice != null) NewsBars(BoardUi(name = board.name, notice = board.notice), answerActions, heldOnly = typing)
+            composerBox(Modifier)
+        } } },
     ) { pad ->
         if (questions && s != null) {
             if (forYou.wide) QuestionsPane(board, boardVm, forYou, Modifier.padding(pad))

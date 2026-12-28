@@ -382,16 +382,22 @@ place of what it is doing (the Sessions badge counts the session once), and it o
   reason, the other options, and **In my own words**, whose text is kept per question. An option that
   sends anything but its label or number says what it sends.
 - One tap answers. The next question shows at once, and for 5 seconds a bar says "“Yes” goes to shop
-  in 4 s" with **Undo**. Answering the next one, or leaving the questions, sends it at once.
+  in 4 s" with **Undo**. Answering the next one, or leaving the questions, sends it at once; leaving the
+  app too, which stays connected for up to 9 seconds for that. What can't go by then goes when you
+  open the app again, and the questions say so. For half a second after another question took the
+  place of the one shown, taps on answers don't count: they were meant for the one before.
 - An answer is a message to the session and goes
   [as every message does](#messages-the-session-doesnt-show-yet): kept on the phone until the session
-  has it. Then its question says "shop has “Yes” and reads it at its next step", until a newer list
-  comes without the question. **Send again** is there only for an answer that may not have arrived, and
+  has it. Then its question says "shop has “Yes” and reads it at its next step" (or that its machine
+  keeps it until the session runs), until a newer list comes without the question. When the list still
+  asks after 5 minutes, the question is shown again with what you answered. **Send again** is there only for an answer that may not have arrived, and
   one that didn't go brings its question back with the reason, **Try again** and your words. Both have
   their 5 seconds to take back.
 - An answer goes only to the question you read: the app holds it until the newest list is read (also
   after a lost connection, and with the screen closed) and still has that question, word for word, with
-  that answer. Otherwise nothing is sent, and a line says so until you close it.
+  that answer. Otherwise nothing is sent, and a line says so until you close it. When only the
+  detail or the pictures have changed, the question comes back with what you chose, to look again.
+  When the session takes its whole list back, the answer stays in the chat as not delivered.
 - Words typed for a question that is no longer asked, or that changed, stay in the list as "Not sent",
   to put in the chat or discard.
 - A question the app can't read is counted under the list ("1 question can't be shown here"), with
@@ -404,7 +410,7 @@ place of what it is doing (the Sessions badge counts the session once), and it o
 
 On a wide window the list stands beside the question (or the chat), over the whole window; a picture
 takes the list's place, so the answers stay beside it. While the session has a question or plan of
-its own open, that comes first.
+its own open, that comes first; a tap on a question of the list opens it all the same.
 
 The app fetches the file when the version on the session changes, and never polls. What you typed and
 answered belongs to the session's job, so it stays when the session gets another id.

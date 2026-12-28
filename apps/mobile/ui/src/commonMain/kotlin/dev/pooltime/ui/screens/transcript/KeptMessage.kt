@@ -140,6 +140,7 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
         is Delivery.Refused -> "Not delivered" to when (val why = d.why) {
             Why.Gone -> "this session was removed"
             Why.QuestionOver -> "that question was already answered"
+            Why.NotAsked -> "that question is no longer asked"
             is Why.Said -> why.text.trim().trimEnd('.').ifEmpty { "this session can't take it" }
         }
         is Delivery.Unsure -> "Can't tell if it arrived" to if (d.gone) "this session was removed" else (d.why?.let { w -> "$w; " }.orEmpty() + "not sent again, so Claude doesn't get it twice")
@@ -187,6 +188,8 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
         actions == null || !d.stuck -> emptyList()
         d == Delivery.Ended || (d is Delivery.Unsure && d.gone) || (d is Delivery.Refused && d.why == Why.Gone) -> listOf(delete, copy)
         d is Delivery.Refused && d.why == Why.QuestionOver -> listOf(delete, edit, again("Send as a message"))
+        // Sent as it is, it could be taken as the answer to another question by now.
+        d is Delivery.Refused && d.why == Why.NotAsked -> listOf(delete, edit)
         d is Delivery.Refused -> listOf(delete, edit, again("Send again"))
         else -> listOf(delete, again("Send again"))
     }

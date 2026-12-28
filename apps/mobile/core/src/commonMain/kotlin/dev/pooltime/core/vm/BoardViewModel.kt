@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.board.AnswerStep
 import dev.pooltime.core.board.Board
 import dev.pooltime.core.board.BoardAnswer
+import dev.pooltime.core.board.BoardAnswers
 import dev.pooltime.core.board.BoardInfo
 import dev.pooltime.core.board.BoardOption
 import dev.pooltime.core.board.BoardPicture
@@ -31,7 +32,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.time.TimeSource
 
 /** Where a question stands for its owner. */
 enum class Stand {
@@ -94,7 +97,10 @@ data class BoardUi(
     val holding: BoardItem? get() = items.firstOrNull { it.answer?.step == AnswerStep.Holding }
 
     /** An answer to another question than the one shown that did not (surely) go. */
-    val failedElsewhere: BoardItem? get() = asks.firstOrNull { it.answer != null && it.id != current?.id }
+    val failedElsewhere: BoardItem? get() = asks.firstOrNull { it.answer?.underWay == false && it.id != current?.id }
+
+    /** An answer to another question that is still on this phone: it goes by itself, but hasn't yet. */
+    val waitingElsewhere: BoardItem? get() = items.firstOrNull { it.stand == Stand.OnItsWay && it.answer?.step == AnswerStep.Waiting && it.id != current?.id }
 
     /** There is nothing to answer here (but perhaps in the chat, see [unread]). */
     val calm: Boolean get() = loaded && current == null
@@ -110,6 +116,8 @@ class BoardViewModel(
     private val repo: SessionsRepository,
     boards: Boards,
     private val clock: () -> Long = ::nowMs,
+    /** Counts ms, whatever the wall clock does. */
+    private val ticks: () -> Long = TimeSource.Monotonic.markNow().let { { it.elapsedNow().inWholeMilliseconds } },
 ) : ViewModel() {
     private val answers = boards.answers
     private val reader = boards.reader
@@ -132,6 +140,12 @@ class BoardViewModel(
     /** The question shown, by id: a list that changes doesn't move its owner to another one. */
     private var selected: String? = null
     private var live = false
+
+    /** What [BoardUi.current] shows, and when ([ticks]) it took the place of something else. */
+    private var showing: List<Any?>? = null
+    private var changed: Long? = null
+    private var restored = false
+    private var later: Job? = null
 
     init {
         find(repo.state.value)
@@ -177,7 +191,7 @@ class BoardViewModel(
         val first = board == null
         board = next
         if (first) return
-        val gone = shown?.takeIf { it.stand == Stand.Asks && it.answer?.step != AnswerStep.Unsure && next.questions.none { q -> q.id == it.id } && !next.mayHide(it.id) }
+        val gone = shown?.takeIf { it.stand == Stand.Asks && (it.answer == null || it.answer.step == AnswerStep.Failed) && next.questions.none { q -> q.id == it.id } && !next.mayHide(it.id) }
         val now = items()
         // The one shown went: its words when some were typed, else the next one in line (not the first).
         val left = shown?.takeIf { now.none { i -> i.id == it.id } }?.let { s -> now.firstOrNull { it.unsent?.question == s.id } }
@@ -197,7 +211,7 @@ class BoardViewModel(
         val way = mutableListOf<BoardItem>()
         for (q in questions) if (q.open) {
             val a = given.of(q.id)
-            if (a?.underWay == true) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a)
+            if (a?.underWay == true && !a.askedStill(clock())) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a)
         }
         return asks.sortedBy { !it.question!!.prepared } +
             // The same words may have been typed for two questions of one id.
@@ -220,7 +234,12 @@ class BoardViewModel(
         val current = items.firstOrNull { it.id == selected }
             ?: items.firstOrNull { it.stand == Stand.Asks }
             ?: items.firstOrNull { it.stand == Stand.Unsent }
-        selected = current?.id
+        // Until the list is there, the one to show is only remembered.
+        if (board != null) selected = current?.id
+        val shows = current?.let { listOf(it.id, it.asked, it.question?.at, it.question?.look) }
+        if (shows != showing && showing != null) changed = ticks()
+        if (shows != null) showing = shows
+        askLater(items)
         val info = boardOf(session)
         val snap = repo.state.value.snapshot
         val link = repo.state.value.link
@@ -241,6 +260,26 @@ class BoardViewModel(
         )
     }
 
+    /** Look again when the session has had an answer for so long that its owner is asked again. */
+    private fun askLater(items: List<BoardItem>) {
+        later?.cancel()
+        val next = items.filter { it.stand == Stand.OnItsWay }.mapNotNull { it.answer }
+            .filter { it.step == AnswerStep.Sent || it.step == AnswerStep.AtMachine || it.step == AnswerStep.NotSeen }.minOfOrNull { it.at } ?: return
+        // One whose time has come is among the questions already.
+        val wait = (next + BoardAnswers.ASKED_STILL_MS - clock()).takeIf { it > 0 } ?: return
+        later = viewModelScope.launch {
+            delay(wait)
+            refresh()
+        }
+    }
+
+    /** Show [id], the item this screen showed when the app was stopped; only once, for a screen made anew. */
+    fun restore(id: String?) {
+        if (restored) return
+        restored = true
+        if (id != null) select(id)
+    }
+
     /** Show the item [id]; null for whatever needs its owner first. */
     fun select(id: String?) {
         selected = id
@@ -254,22 +293,25 @@ class BoardViewModel(
         items.getOrNull(at + by)?.let { select(it.id) }
     }
 
-    fun pick(q: BoardQuestion, option: BoardOption) = answered(q.id) { answers.pick(key, q, option) }
+    /** Answer [q] with [option]; false when that wasn't taken ([answered]). */
+    fun pick(q: BoardQuestion, option: BoardOption): Boolean = answered(q.id) { answers.pick(key, q, option) }
 
-    fun say(q: BoardQuestion, words: String) {
-        if (words.isNotBlank()) answered(q.id) { answers.say(key, q, words) }
-    }
+    fun say(q: BoardQuestion, words: String): Boolean = words.isNotBlank() && answered(q.id) { answers.say(key, q, words) }
 
-    /** The next question shows at once, while this answer can still be taken back. */
-    private fun answered(question: String, give: () -> Unit) {
-        // Nothing can go now (the screen has its buttons off).
-        if (_ui.value.offline) return
+    /**
+     * The next question shows at once, while this answer can still be taken back. False when it
+     * wasn't taken: nothing can go now, or another question took the place of the one they were
+     * tapping on this very moment.
+     */
+    private fun answered(question: String, give: () -> Unit): Boolean {
+        if (_ui.value.offline || changed?.let { ticks() - it < SETTLE_MS } == true) return false
         val order = _ui.value.items
         notice = null
         give()
         // Not when it came back at once.
         if (answers.of(key).value.of(question)?.underWay == true) selected = after(question, order)
         refresh()
+        return true
     }
 
     /** Take back the answer that has not gone yet, and show its question. */
@@ -281,13 +323,13 @@ class BoardViewModel(
     fun leave() = answers.sendNow(key)
 
     /** Send the answer to [question] again; words changed since are what goes. */
-    fun again(question: String) {
+    fun again(question: String): Boolean {
         val item = _ui.value.items.firstOrNull { it.id == question }
-        val q = item?.question ?: return
+        val q = item?.question ?: return false
         val typed = words(q).trim()
         val said = item.answer?.to?.words
-        if (item.stand == Stand.Asks && said != null && typed.isNotEmpty() && typed != said) say(q, typed)
-        else answered(question) { answers.again(key, question) }
+        return if (item.stand == Stand.Asks && said != null && typed.isNotEmpty() && typed != said) say(q, typed)
+        else answered(question) { answers.again(key, q) }
     }
 
     fun words(q: BoardQuestion): String = answers.words(key, q)
@@ -311,4 +353,9 @@ class BoardViewModel(
     private fun source() = PictureSource(session?.machine.orEmpty(), follower.id)
 
     private fun key(q: BoardQuestion, p: BoardPicture) = PictureKey(key, p.path, "${q.id}@${q.at}:${q.text}")
+
+    companion object {
+        /** So long after another question took the place of the one shown, a tap was still meant for that. */
+        const val SETTLE_MS = 500L
+    }
 }

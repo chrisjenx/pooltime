@@ -137,10 +137,11 @@ class Outbox(
      * Send message [id] again because the owner says so. One that may have arrived keeps its id
      * where that makes sure it is delivered once; any other is a new message, for words that are not
      * yet in the conversation ([known], and [after] its last row). It stays the answer to question
-     * [open] when that is still the one it was for.
+     * [open] when that is still the one it was for. [board]: what it answers on a board, as its owner
+     * reads that now.
      */
-    fun again(id: String, known: Set<String> = emptySet(), after: String? = null, open: String? = null) {
-        val m = find(id) ?: return
+    fun again(id: String, known: Set<String> = emptySet(), after: String? = null, open: String? = null, board: BoardRef? = null) {
+        val m = find(id)?.let { if (board == null) it else it.copy(board = board) } ?: return
         if (m.state == OutState.Sending) return
         due.remove(id)
         // Not known (its machine is away): it waits under its own id until it is.
@@ -289,6 +290,19 @@ class Outbox(
                 m.goneAt == null -> save(m.copy(goneAt = clock()))
                 clock() - m.goneAt >= FORGET_MS -> delete(m.id)
             }
+        }
+    }
+
+    /**
+     * Whether something here is being sent, or goes by itself in a moment: not what waits for a
+     * machine that is away or for a question of its session.
+     */
+    fun going(): Boolean = _messages.value.any { m ->
+        when (m.state) {
+            OutState.Sending -> true
+            OutState.Waiting -> offlineMark(fleet.value.snapshot, m.session) == null && fleet.value.link !is Link.Failed &&
+                (m.card != null || session(m.session)?.let { heldByQuestion(m, it, clock()) } != true)
+            else -> false
         }
     }
 

@@ -77,6 +77,9 @@ sealed interface HeldBy {
 sealed interface Why {
     data object Gone : Why
     data object QuestionOver : Why
+
+    /** The board it answers doesn't ask that any more. */
+    data object NotAsked : Why
     data class Said(val text: String) : Why
 }
 
@@ -109,7 +112,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
     OutState.Refused -> if (m.why == Outbox.GONE && m.maybe) Delivery.Unsure(gone = true) else Delivery.Refused(
         when (m.why) {
             Outbox.GONE -> Why.Gone
-            Outbox.OVER -> Why.QuestionOver
+            Outbox.OVER -> if (m.board != null) Why.NotAsked else Why.QuestionOver
             else -> Why.Said(m.why ?: "the server refused it")
         },
     )

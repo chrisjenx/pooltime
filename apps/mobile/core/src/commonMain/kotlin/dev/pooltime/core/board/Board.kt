@@ -55,13 +55,16 @@ data class Board(val title: String, val questions: List<BoardQuestion>, val unre
 
     /** Whether this board asks exactly what [ref] answers, and would take that answer; null when nothing can tell. */
     fun asks(ref: BoardRef): Boolean? = when {
-        questions.any { it.id == ref.question } -> open(ref.question)?.let { ref.fits(it) } == true
+        questions.any { it.id == ref.question } -> open(ref.question)?.let { ref.fits(it) && ref.sawAll(it) } == true
         else -> if (mayHide(ref.question)) null else false
     }
 }
 
 /** Whether [q] is the question this answers: not another one, nor the same one changed, under its id. */
 fun BoardRef.sameAs(q: BoardQuestion): Boolean = q.id == question && q.text == asked && q.at == at
+
+/** Whether [q] shows what its owner looked at when they answered: its detail and its pictures. */
+fun BoardRef.sawAll(q: BoardQuestion): Boolean = look == null || look == q.look
 
 /** Whether this is still an answer to [q]: the same question, with this option or these words sent the same way. */
 fun BoardRef.fits(q: BoardQuestion): Boolean =
@@ -94,6 +97,21 @@ data class BoardQuestion(
 
     /** Answered, but the session that asked doesn't have the answer yet. */
     val kept: Boolean get() = state == KEPT
+
+    /** Stands for all there is to look at before answering: another detail or other pictures make another one. */
+    val look: String by lazy {
+        val parts = listOf(detail) + pictures.flatMap { listOf(it.path, it.caption) }
+        // FNV-1a, each part with its length: the same on every device and after every start.
+        var h = -0x340d631b7bdddcdbL
+        fun add(n: Int) {
+            h = (h xor n.toLong()) * 0x100000001b3L
+        }
+        for (p in parts) {
+            add(p.length)
+            p.forEach { add(it.code) }
+        }
+        h.toULong().toString(16)
+    }
 
     /** The reply that picks [option]. */
     fun reply(option: BoardOption): String = option.send?.takeIf { it.isNotBlank() } ?: reply(option.label)
@@ -223,10 +241,11 @@ fun boardLine(s: FleetSession): String? = when (val n = boardOf(s)?.waiting ?: 0
     else -> "$n questions for you"
 }
 
+/** How many questions for its owner stand on the board of [s]: it needs its owner for them, once. */
+fun boardAsks(s: FleetSession): Int = boardOf(s)?.waiting ?: 0
+
 /** How many sessions wait for their owner (the badge): each once, however much it wants. */
-fun waitingSessions(snap: Snapshot): Int = snap.sessions.count { s ->
-    groupOf(s) != Group.Automated && (stateGroup(s) == Group.NeedsInput || boardLine(s) != null)
-}
+fun waitingSessions(snap: Snapshot): Int = snap.sessions.count { groupOf(it) != Group.Automated && stateGroup(it) == Group.NeedsInput }
 
 /**
  * What there is to look at before answering, as a few words on the question's row: its pictures, or

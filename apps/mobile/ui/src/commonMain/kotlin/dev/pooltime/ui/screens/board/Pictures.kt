@@ -160,7 +160,9 @@ fun PictureViewer(
             Column(Modifier.weight(1f).padding(vertical = Spacing.xs)) {
                 val place = "${pager.currentPage + 1} of ${q.pictures.size}"
                 Text(if (shown.caption.isBlank()) place else "$place · ${shown.caption}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                q.from?.name?.takeIf { it.isNotBlank() }?.let {
+                // One that can't be opened names it where it says so.
+                val state by remember(q.id, q.at, shown.path) { picture(q, shown) }.collectAsStateWithLifecycle()
+                q.from?.name?.takeIf { it.isNotBlank() && state !is PictureState.Failed }?.let {
                     Text("from $it", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -191,7 +193,7 @@ fun PictureViewer(
                     val retry = { onRetry(q, p) }
                     CenteredMessage(
                         "This picture can’t be opened now",
-                        s.why ?: from?.let { "It comes from ${it.name}." },
+                        s.why ?: from?.takeIf { open == null }?.let { "It comes from ${it.name}." },
                         if (open != null) "Open ${from!!.name}" else "Try again", open ?: retry,
                         other = "Try again".takeIf { open != null }, onOther = retry,
                     )

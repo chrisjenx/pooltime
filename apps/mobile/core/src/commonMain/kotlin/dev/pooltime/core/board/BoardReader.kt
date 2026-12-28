@@ -52,6 +52,9 @@ class BoardReader(
         var tries = 0
         var live = false
 
+        /** The session is there and has published no board since then. */
+        var noneSince: Long? = null
+
         /** It isn't tried again by itself. */
         var gaveUp = false
         var loading: Job? = null
@@ -106,8 +109,28 @@ class BoardReader(
 
     /** The board of [key] when it is known to be the newest; null while that isn't known. */
     fun current(key: String): Board? {
+        if (withdrawn(key)) return Board("", emptyList())
         val version = boardOf(live(key))?.version ?: return null
         return place(key).newest.takeIf { it.version == version }?.board
+    }
+
+    /**
+     * The session of [key] has had no board for a while: it took its questions back. Not at once, as
+     * a session that was moved or started again writes its board a moment later.
+     */
+    fun withdrawn(key: String): Boolean = live(key).let { s -> s != null && boardOf(s) == null } && places[key]?.noneSince?.let { clock() - it >= WITHDRAWN_MS } == true
+
+    private fun lookForNone(key: String, p: Place, s: FleetSession?) {
+        if (s == null || boardOf(s) != null) {
+            p.noneSince = null
+        } else if (p.noneSince == null) {
+            val since = clock()
+            p.noneSince = since
+            scope.launch {
+                delay(WITHDRAWN_MS)
+                if (p.noneSince == since) onRead(key)
+            }
+        }
     }
 
     /** Fetch what is missing: the fleet changed, or what is [needed] did. */
@@ -120,6 +143,7 @@ class BoardReader(
         val s = live(key)
         val was = p.live
         p.live = s != null
+        lookForNone(key, p, s)
         if (s != null && (!was || boardOf(s)?.version != p.tried || (p.gaveUp && key in needed()))) {
             p.tries = 0
             fetch(key)
@@ -207,11 +231,14 @@ class BoardReader(
         cache.clearAll()
     }
 
-    private companion object {
+    companion object {
+        /** So long a session may be without its board before its questions count as taken back. */
+        const val WITHDRAWN_MS = 60_000L
+
         /** A board is at most 256 KiB. */
-        const val FETCH_MS = 30_000L
+        private const val FETCH_MS = 30_000L
 
         /** Waits before a list that could not be fetched is tried again by itself; the last one again and again while an answer waits for it. */
-        val RETRIES = listOf(2_000L, 5_000L, 15_000L, 30_000L)
+        private val RETRIES = listOf(2_000L, 5_000L, 15_000L, 30_000L)
     }
 }
