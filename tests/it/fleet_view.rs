@@ -9,7 +9,7 @@ use pooltime::fleet::proto::{
 };
 use pooltime::fleet::server::auth::{CodeTrust, Role};
 use pooltime::fleet::server::Settings;
-use pooltime::fleet::view::client::Client;
+use pooltime::fleet::view::client::{Client, ViewConfig};
 
 use super::fleet_server::{machine, start};
 use crate::support::procs;
@@ -154,6 +154,117 @@ async fn the_client_pins_through_the_server_to_the_machine() {
     let (machine_name, result) = pin.await.unwrap().unwrap();
     assert_eq!(machine_name, "mini");
     assert!(result.ok);
+}
+
+/// The view follows the lists of this server, which come compressed, and of an older one, which
+/// knows nothing of that and sends them plain. Where something on the way spoils the compressed
+/// ones, it asks for plain ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_client_follows_compressed_lists_and_an_older_servers_plain_ones() {
+    use axum::body::Body;
+    use axum::extract::{Path, RawQuery};
+    use futures_util::StreamExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let home = joined_view(&f);
+    let cfg = ViewConfig::load(&home.path().join("fleet")).unwrap();
+
+    // Passes the stream on: as asked (`new`), as an older server would send it (`old`), or as a
+    // bad proxy does, without its encoding (`mute`), with another one (`gzip`) or with a broken
+    // body (`broken`). `split` is an older server too, with a piece in its first list that starts
+    // like zstd; `cut` ends its first stream after a list, as a restart does. Notes what the server
+    // sent: its encoding, by which kind.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let http =
+        pooltime::fleet::tls::pinned_client(&std::fs::read_to_string(&cfg.cert).unwrap()).unwrap();
+    let pass = {
+        let (seen, base, token) = (seen.clone(), f.base.clone(), cfg.token.clone());
+        async move |Path(kind): Path<String>, RawQuery(q): RawQuery| {
+            let q = q.filter(|_| !["old", "split"].contains(&kind.as_str()));
+            let q = q.unwrap_or_default();
+            let got = http
+                .get(format!("{base}/fleet/v1/events?{q}"))
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            let encoding = got.headers().get("content-encoding").cloned();
+            let again = {
+                let mut seen = seen.lock().unwrap();
+                let again = seen.iter().any(|(k, _)| *k == kind);
+                seen.push((kind.clone(), encoding.clone()));
+                again
+            };
+            let spoil = kind == "broken" && encoding.is_some();
+            let body = got.bytes_stream().map(move |b| match spoil {
+                true => b.map(|_| "not zstd".into()),
+                false => b,
+            });
+            let before = futures_util::stream::iter([": ", "(a comment)\n\n"])
+                .take(if kind == "split" { 2 } else { 0 })
+                .then(async |piece| {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(piece.into())
+                });
+            let most = if kind == "cut" && !again {
+                1
+            } else {
+                usize::MAX
+            };
+            let body = Body::from_stream(before.chain(body.take(most)));
+            let mut resp = axum::response::Response::new(body);
+            let encoding = encoding.map(|e| match kind.as_str() {
+                "gzip" => "gzip".parse().unwrap(),
+                _ => e,
+            });
+            if let Some(e) = encoding.filter(|_| kind != "mute") {
+                resp.headers_mut().insert("content-encoding", e);
+            }
+            resp
+        }
+    };
+    let app = axum::Router::new().route("/{kind}/fleet/v1/events", axum::routing::get(pass));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for kind in ["new", "old", "split", "cut", "mute", "gzip", "broken"] {
+        let client = Client::new(&ViewConfig {
+            server: format!("http://{at}/{kind}"),
+            ..cfg.clone()
+        })
+        .unwrap();
+        let (tx, mut lists) = tokio::sync::mpsc::unbounded_channel();
+        let follower = tokio::spawn(async move { client.follow(|s| drop(tx.send(s))).await });
+        for n in 1..4 {
+            f.report(&m, &machine("mini", &["app"], n)).await;
+            let listed = async {
+                // `None`: the stream is down, and comes back.
+                while (lists.recv().await.unwrap()).is_none_or(|s| s.sessions.len() != n) {}
+            };
+            let listed = tokio::time::timeout(Duration::from_secs(10), listed).await;
+            listed.unwrap_or_else(|_| panic!("{kind}: no list with {n} sessions"));
+        }
+        follower.abort();
+    }
+    server.abort();
+    let seen = seen.lock().unwrap();
+    let kinds: Vec<_> = seen
+        .iter()
+        .map(|(k, e)| (k.as_str(), e.as_ref().map(|e| e.as_bytes())))
+        .collect();
+    let zstd = Some(&b"zstd"[..]);
+    let mut expected = vec![("new", zstd), ("old", None), ("split", None)];
+    // A stream that just ended is asked for compressed again.
+    expected.extend([("cut", zstd), ("cut", zstd)]);
+    for kind in ["mute", "gzip", "broken"] {
+        // Once compressed, then plain.
+        expected.extend([(kind, zstd), (kind, None)]);
+    }
+    assert_eq!(kinds, expected);
 }
 
 /// Join a view into `f` with the CLI; returns its `POOLTIME_HOME`.

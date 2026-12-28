@@ -69,6 +69,8 @@ pub struct ProfileSet {
     hidden: HiddenPids,
     /// The hooks that wait beside their sessions' question dialogs.
     dialogs: Arc<super::dialogs::Dialogs>,
+    /// The hooks that wait beside their sessions' permission prompts.
+    prompts: Arc<super::prompts::Prompts>,
 }
 
 /// Where [`ProfileSet::list`] gets the pids it leaves out.
@@ -140,6 +142,9 @@ impl ProfileSet {
             cli.env
                 .insert(CONFIG_DIR_VAR.into(), dir.to_string_lossy().into_owned());
             cli.prs = Arc::default();
+            // Each forgets what its own listing doesn't name.
+            cli.boards = Arc::default();
+            cli.dialogs = Arc::default();
             profiles.push(ProfileCli {
                 label: Self::label_for(&id, &cfg.profile_labels),
                 attach_cmd: super::config::attach_cmd_for(&argv, &dir),
@@ -158,7 +163,12 @@ impl ProfileSet {
             aliases: Mutex::default(),
             hidden: HiddenPids::default(),
             dialogs: Arc::default(),
+            prompts: Arc::default(),
         })
+    }
+
+    pub fn prompts(&self) -> &Arc<super::prompts::Prompts> {
+        &self.prompts
     }
 
     pub fn dialogs(&self) -> &Arc<super::dialogs::Dialogs> {
@@ -182,7 +192,11 @@ impl ProfileSet {
             if !p.dir.is_dir() {
                 return (p, None);
             }
-            (p, Some(p.cli.list().await))
+            let res = match p.cli.list().await {
+                Ok(list) => Ok(list),
+                Err(e) => Err((e, self.last_rows(p).await)),
+            };
+            (p, Some(res))
         });
         let results = futures_util::future::join_all(runs).await;
         let mut out = Listing::default();
@@ -206,10 +220,10 @@ impl ProfileSet {
                         }
                         rows.extend(list);
                     }
-                    Some(Err(e)) => {
+                    Some(Err((e, old))) => {
                         tracing::warn!(profile = %p.id, "claude agents failed: {e:#}");
                         out.failed.push(p.id.clone());
-                        rows.extend(last.get(&p.id).map(|(_, l)| l.clone()).unwrap_or_default());
+                        rows.extend(old);
                     }
                 }
             }
@@ -245,6 +259,25 @@ impl ProfileSet {
         }
         out.sessions = rows;
         out
+    }
+
+    /// The last good listing of `p`, but what a board says, and whether it is live, is as its file
+    /// is now.
+    async fn last_rows(&self, p: &ProfileCli) -> Vec<SessionInfo> {
+        let last = || {
+            let all = locked(&self.last_good);
+            all.get(&p.id).map(|(_, l)| l.clone()).unwrap_or_default()
+        };
+        let (mut rows, boards, dir) = (last(), p.cli.boards.clone(), p.dir.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            boards.apply(&dir, &mut rows);
+            rows
+        });
+        read.await.unwrap_or_else(|_| {
+            let mut rows = last();
+            rows.iter_mut().for_each(|s| s.board = None);
+            rows
+        })
     }
 
     /// The profile `session_id` is in: per the latest listing (or a dispatch's record), else
@@ -1122,6 +1155,35 @@ mod tests {
             dirs,
             [f.dir(0).to_str().unwrap(), f.dir(1).to_str().unwrap()]
         );
+    }
+
+    /// The last good listing stands in then, but a board is as live as its file is now.
+    #[tokio::test]
+    async fn a_board_goes_stale_while_the_listing_fails() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        let set = f.set();
+        let all = set.all();
+        assert!(!Arc::ptr_eq(&all[0].cli.boards, &all[1].cli.boards));
+        f.sessions(0, &[("aaaa1111", SA, "/tmp")]);
+        let tmp = f.dir(0).join("jobs/aaaa1111/tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("board.json");
+        let text = serde_json::json!({"v": 1, "questions": [{"id": "Q1", "text": "a"}],
+            "manages": ["s1"], "covers": [{"session": "s1", "dialog": "d1"}]});
+        std::fs::write(&file, text.to_string()).unwrap();
+        let seen = async || {
+            let l = set.list().await;
+            let b = l.sessions[0].board.clone().unwrap();
+            let named = (b.manages.len(), b.covers.len());
+            (l.failed.len(), b.live, named)
+        };
+        assert_eq!(seen().await, (0, true, (1, 1)));
+        std::fs::write(f.dir(0).join("agents.json"), "junk").unwrap();
+        assert_eq!(seen().await, (1, true, (1, 1)));
+        let then = std::time::SystemTime::now() - crate::fleet::proto::BOARD_LIVE;
+        let file = std::fs::File::options().append(true).open(&file).unwrap();
+        file.set_modified(then).unwrap();
+        assert_eq!(seen().await, (1, false, (0, 0)));
     }
 
     #[tokio::test]

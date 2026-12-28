@@ -22,13 +22,14 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify};
 
+use super::covers;
 use super::needs_you::AGENTS;
 use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
     capability, server_capability, Automated, Command, CommandResult, FlagSource, FleetSession,
     MachineInfo, MachineReport, Moving, NeedsYou, Placement, QueuedCommand, SessionInfo, ShellWait,
-    Snapshot, StartOn,
+    Snapshot, StartOn, With,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -60,6 +61,8 @@ struct InFlight {
 
 struct Entry {
     report: MachineReport,
+    /// When it sent `report`. A poll for commands says nothing of its sessions.
+    reported_at: Instant,
     last_seen: Instant,
     queue: VecDeque<QueuedCommand>,
     /// Handed out to an acking agent, not yet acked or answered.
@@ -108,6 +111,7 @@ impl Entry {
     fn new(report: MachineReport, now: Instant) -> Entry {
         Entry {
             report,
+            reported_at: now,
             last_seen: now,
             queue: VecDeque::new(),
             in_flight: Vec::new(),
@@ -299,6 +303,8 @@ pub struct Registry {
     /// The shell whose flag a session showed at its machine's last report, by session id: only
     /// that one's goes on showing once the shell has ended.
     shown_shells: HashMap<String, String>,
+    /// The dialogs open in sessions, by session id.
+    dialogs: HashMap<String, OpenDialog>,
     /// The fleet's order of pinned sessions ([`super::pin_order`]).
     pin_order: Vec<String>,
     /// Sessions' moves, by session id.
@@ -311,10 +317,34 @@ pub struct Registry {
     peers_online: Vec<String>,
 }
 
-/// The last snapshot as JSON, valid while `version` and each machine's [`Registry::phase`] hold.
+/// A dialog a session is at, and when it came up; `None` for one that was there at its machine's
+/// first report since the server started or the machine was away: it may be old.
+struct OpenDialog {
+    id: Option<String>,
+    needs: Option<String>,
+    since: Option<Instant>,
+}
+
+/// A session's row in the report of an online machine.
+struct Row<'a> {
+    /// The machine that holds the session.
+    machine: &'a str,
+    info: &'a SessionInfo,
+    /// Another machine reports it, and `machine`, where it moved to, doesn't list it yet.
+    handed: bool,
+}
+
+/// A machine's boards count this long after its last report, which comes every few seconds
+/// ([`crate::fleet::agent::report::HEARTBEAT`]): without one nobody knows whether they are live.
+const BOARDS_REPORTED: Duration = Duration::from_secs(2 * 60);
+
+/// The last snapshot as JSON, valid while `version`, each machine's [`Registry::phase`],
+/// [`Registry::new_dialogs`] and the number of [`Registry::fresh`] machines hold.
 struct CachedSnapshot {
     version: u64,
     online: Vec<u8>,
+    new_dialogs: usize,
+    fresh: usize,
     json: Arc<str>,
 }
 
@@ -391,6 +421,7 @@ impl Registry {
             told_flags: HashMap::new(),
             delayed_shells: HashMap::new(),
             shown_shells: HashMap::new(),
+            dialogs: HashMap::new(),
             pin_order: Vec::new(),
             moves: HashMap::new(),
             recent: Recent::default(),
@@ -574,13 +605,27 @@ impl Registry {
         self.version = self.version.wrapping_add(1);
     }
 
-    /// Make a reported session the one views see: with the server's tag and flag, and without
-    /// what the flag is made of.
-    fn mark(&self, info: &mut SessionInfo) {
-        let id = &info.session_id;
+    /// Make a reported session the one views see: with the server's tag and flag and who has what
+    /// it waits for on its board (of `boards`), and without what those are made of.
+    /// `fresh`: whether its machine reported lately ([`Registry::fresh`]); without that nobody knows
+    /// whether its own board is live.
+    fn mark(&self, info: &mut SessionInfo, boards: &[covers::Board], fresh: bool, now: Instant) {
+        if let Some(b) = &mut info.board {
+            b.live &= fresh;
+        }
         let waits = std::mem::take(&mut info.shell_waits);
-        info.automated = self.automated(id).cloned();
-        info.needs_you = self.flag(id, &waits);
+        let (flag, has_flag) = self.flag(info, &waits, boards);
+        info.needs_you = flag;
+        info.with = match covers::asks(info) {
+            true => covers::question(info, boards, self.dialog_age(&info.session_id, now)),
+            false => has_flag,
+        };
+        info.guessed = covers::guessed(info);
+        if let Some(b) = &mut info.board {
+            b.manages = Vec::new();
+            b.covers = Vec::new();
+        }
+        info.automated = self.automated(&info.session_id).cloned();
         // The agent's flag blocks the session too once all that runs is a shell that waits on the
         // owner, or any one shell: nobody may have looked yet what that does.
         let only = |w: &ShellWait| w.only_work && !w.ended;
@@ -591,16 +636,33 @@ impl Registry {
         }
     }
 
-    /// The flag `session_id` shows with these shell waits: its agent's, or else the oldest wait
-    /// the owner didn't dismiss. One whose shell has ended doesn't come up now, but stays if it
-    /// showed.
-    fn flag(&self, session_id: &str, waits: &[ShellWait]) -> Option<NeedsYou> {
-        if let Some(f) = self.needs_you(session_id) {
-            return Some(NeedsYou {
-                told: self.told_of(session_id, AGENTS),
-                ..f.clone()
-            });
-        }
+    /// The flag `s` shows with these shell waits: its agent's, or else its shells'. One of its
+    /// agent that another session has on its board (of `boards`) doesn't show: whose that is.
+    fn flag(
+        &self,
+        s: &SessionInfo,
+        waits: &[ShellWait],
+        boards: &[covers::Board],
+    ) -> (Option<NeedsYou>, Option<With>) {
+        let raised = self.agents_flag(&s.session_id);
+        let with = (raised.as_ref()).and_then(|f| covers::flag(s, f, boards));
+        let shows = raised
+            .filter(|_| with.is_none())
+            .or_else(|| self.shells_flag(&s.session_id, waits));
+        (shows, with)
+    }
+
+    fn agents_flag(&self, session_id: &str) -> Option<NeedsYou> {
+        let flag = self.needs_you(session_id)?;
+        Some(NeedsYou {
+            told: self.told_of(session_id, AGENTS),
+            ..flag.clone()
+        })
+    }
+
+    /// The oldest of these shell waits of `session_id` that the owner didn't dismiss. One whose
+    /// shell has ended doesn't come up now, but stays if it showed.
+    fn shells_flag(&self, session_id: &str, waits: &[ShellWait]) -> Option<NeedsYou> {
         let dismissed = self.dismissed_shells.get(session_id);
         let shown = self.shown_shells.get(session_id);
         let delayed = self.delayed_shells.get(session_id);
@@ -625,15 +687,17 @@ impl Registry {
             .min_by(|a, b| (a.since, &a.shell_id).cmp(&(b.since, &b.shell_id)))
     }
 
-    /// Note which shells' flags the sessions `machine` just reported show.
-    fn note_shown(&mut self, machine: &str) {
-        let sessions = self.report_of(machine).map_or(&[][..], |r| &r.sessions);
-        let shown: Vec<(String, Option<String>)> = sessions
-            .iter()
-            .map(|s| &s.session_id)
-            .zip(sessions.iter().map(|s| &s.shell_waits))
-            .filter(|(id, waits)| !waits.is_empty() || self.shown_shells.contains_key(*id))
-            .map(|(id, waits)| (id.clone(), self.flag(id, waits).and_then(|f| f.shell_id)))
+    /// Note which shells' flags the sessions show. Those of every machine: a report may bring the
+    /// board that takes another flag from before a shell's.
+    fn note_shown(&mut self, now: Instant) {
+        let boards = self.boards(now);
+        let shown: Vec<(String, Option<String>)> = (self.rows(now).into_iter())
+            .map(|r| r.info)
+            .filter(|s| !s.shell_waits.is_empty() || self.shown_shells.contains_key(&s.session_id))
+            .map(|s| {
+                let (flag, _) = self.flag(s, &s.shell_waits, &boards);
+                (s.session_id.clone(), flag.and_then(|f| f.shell_id))
+            })
             .collect();
         for (id, shell) in shown {
             match shell {
@@ -737,6 +801,8 @@ impl Registry {
             plain_ref(s);
         }
         let stale = self.stale_after;
+        let known = (self.machines.get(name))
+            .is_some_and(|e| !e.restored && now.saturating_duration_since(e.last_seen) < stale);
         match self.machines.get_mut(name) {
             Some(e) => {
                 let was_offline = e.restored || now.saturating_duration_since(e.last_seen) >= stale;
@@ -753,6 +819,7 @@ impl Registry {
                             .is_some_and(|id| report.sessions.iter().any(|s| &s.session_id == id))
                 });
                 e.report = report;
+                e.reported_at = now;
                 e.last_seen = now;
                 e.seen_ms = crate::util::unix_ms(std::time::SystemTime::now());
                 let listed = &e.report.sessions;
@@ -778,11 +845,79 @@ impl Registry {
                 self.machines.insert(name.to_string(), e);
             }
         }
-        self.note_shown(name);
+        self.note_dialogs(name, known.then_some(now), now);
+        self.note_shown(now);
+        let machines = &self.machines;
+        let listed = |id: &String| {
+            let mut all = machines.values().flat_map(|e| &e.report.sessions);
+            all.any(|s| s.session_id == *id)
+        };
+        self.dialogs.retain(|id, _| listed(id));
         if let Some(e) = self.machines.get(name) {
             self.recent.note(name, &e.report.peers, now);
         }
         self.peers_online = super::peers::sync(self, Some(name), now);
+    }
+
+    /// Note which of the sessions `machine` holds are at a dialog by the report it just sent, and
+    /// since when: `since`, or (`None`) nobody knows. Another machine that lists one of them too has
+    /// no say.
+    fn note_dialogs(&mut self, machine: &str, since: Option<Instant>, now: Instant) {
+        let mine = |r: &Row| r.machine == machine && !r.handed;
+        let seen: Vec<_> = (self.rows(now).into_iter())
+            .filter(mine)
+            .map(|r| {
+                let wait = covers::wait(r.info);
+                (r.info.session_id.clone(), wait, r.info.needs.clone())
+            })
+            .collect();
+        for (session, wait, needs) in seen {
+            let Some(covers::Wait::Dialog(id)) = wait else {
+                self.dialogs.remove(&session);
+                continue;
+            };
+            let same = |d: &&mut OpenDialog| match (&d.id, &id) {
+                (Some(a), Some(b)) => a == b,
+                // Its id shows a little after the dialog does.
+                _ => d.needs == needs,
+            };
+            match self.dialogs.get_mut(&session).filter(same) {
+                Some(d) => d.id = id.or(d.id.take()),
+                None => {
+                    self.dialogs
+                        .insert(session, OpenDialog { id, needs, since });
+                }
+            }
+        }
+    }
+
+    /// How long ago the dialog of `session_id` came up, where that was seen.
+    fn dialog_age(&self, session_id: &str, now: Instant) -> Option<Duration> {
+        let since = self.dialogs.get(session_id)?.since?;
+        Some(now.saturating_duration_since(since))
+    }
+
+    /// How many dialogs came up less than [`covers::GRACE`] ago: time alone changes what a
+    /// snapshot shows of them.
+    fn new_dialogs(&self, now: Instant) -> usize {
+        let new = |id: &&String| self.dialog_age(id, now).is_some_and(|d| d < covers::GRACE);
+        self.dialogs.keys().filter(new).count()
+    }
+
+    /// The live boards of the sessions there now, by the word of the machine that holds each. Not
+    /// those of automated sessions: nobody looks at them.
+    fn boards(&self, now: Instant) -> Vec<covers::Board<'_>> {
+        (self.rows(now).into_iter())
+            .filter(|r| !r.handed && self.fresh(r.machine, now))
+            .filter(|r| self.automated(&r.info.session_id).is_none())
+            .filter_map(|r| covers::Board::of(r.info))
+            .collect()
+    }
+
+    /// Whether `machine` reported within [`BOARDS_REPORTED`]: a poll is no report.
+    fn fresh(&self, machine: &str, now: Instant) -> bool {
+        let at = self.machines.get(machine).map(|e| e.reported_at);
+        at.is_some_and(|at| now.saturating_duration_since(at) < BOARDS_REPORTED)
     }
 
     /// An agent polling for commands: counts as a heartbeat. `None` until it has reported.
@@ -905,8 +1040,13 @@ impl Registry {
     /// machine goes on- or offline.
     pub fn snapshot_json(&mut self, now: Instant) -> Arc<str> {
         let online: Vec<u8> = self.machines.values().map(|e| self.phase(e, now)).collect();
+        let new_dialogs = self.new_dialogs(now);
+        let fresh = (self.machines.keys())
+            .filter(|m| self.fresh(m, now))
+            .count();
         if let Some(c) = &self.cached {
-            if c.version == self.version && c.online == online {
+            let timed = (c.new_dialogs, c.fresh) == (new_dialogs, fresh);
+            if c.version == self.version && c.online == online && timed {
                 return c.json.clone();
             }
         }
@@ -916,6 +1056,8 @@ impl Registry {
         self.cached = Some(CachedSnapshot {
             version: self.version,
             online,
+            new_dialogs,
+            fresh,
             json: json.clone(),
         });
         json
@@ -938,6 +1080,7 @@ impl Registry {
     fn offline_sessions(&self, now: Instant) -> Vec<FleetSession> {
         let live = self.sessions(now);
         let held = |id: &str| live.iter().any(|s| s.info.session_id == id);
+        let boards = self.boards(now);
         let mut out: Vec<FleetSession> = Vec::new();
         for (name, e) in &self.machines {
             let (rows, since): (Vec<&SessionInfo>, u64) = match self.phase(e, now) {
@@ -953,7 +1096,7 @@ impl Registry {
                     continue;
                 }
                 let mut info = s.clone();
-                self.mark(&mut info);
+                self.mark(&mut info, &boards, self.fresh(name, now), now);
                 out.push(FleetSession {
                     machine: name.clone(),
                     info,
@@ -1065,9 +1208,9 @@ impl Registry {
         out
     }
 
-    /// [`Self::sessions`] with each pin's place in its own machine's list.
-    pub fn reported_sessions(&self, now: Instant) -> Vec<FleetSession> {
-        let mut by_id: BTreeMap<&str, (Instant, FleetSession)> = BTreeMap::new();
+    /// The rows of [`Self::sessions`] as reported, by session id.
+    fn rows(&self, now: Instant) -> Vec<Row<'_>> {
+        let mut by_id: BTreeMap<&str, (Instant, Row)> = BTreeMap::new();
         let mut handed: Vec<(&str, &SessionInfo)> = Vec::new();
         for (name, e) in self.machines.iter().filter(|(_, e)| self.online(e, now)) {
             let reported = e
@@ -1087,58 +1230,57 @@ impl Registry {
                             .any(|r| r.session_id == s.session_id)
                 })
                 .map(|(s, at)| (s, *at));
-            for (s, claimed) in reported.chain(provisional) {
+            for (info, claimed) in reported.chain(provisional) {
                 if let Some(holder) = self
                     .moves
-                    .get(&s.session_id)
+                    .get(&info.session_id)
                     .and_then(|m| m.holder.as_deref())
                     .filter(|h| *h != name)
                 {
-                    handed.push((holder, s));
+                    handed.push((holder, info));
                     continue;
                 }
                 let earlier = by_id
-                    .get(s.session_id.as_str())
+                    .get(info.session_id.as_str())
                     .is_none_or(|(at, _)| claimed < *at);
                 if earlier {
-                    by_id.insert(
-                        &s.session_id,
-                        (
-                            claimed,
-                            FleetSession {
-                                machine: name.clone(),
-                                info: s.clone(),
-                                offline_since: None,
-                                placement: self
-                                    .placements
-                                    .get(&s.session_id)
-                                    .filter(|(p, _)| p.machine == *name)
-                                    .map(|(p, _)| p.clone()),
-                            },
-                        ),
-                    );
+                    let row = Row {
+                        machine: name,
+                        info,
+                        handed: false,
+                    };
+                    by_id.insert(&info.session_id, (claimed, row));
                 }
             }
         }
-        for (holder, s) in handed {
-            if !by_id.contains_key(s.session_id.as_str()) && self.is_online(holder, now) {
-                by_id.insert(
-                    &s.session_id,
-                    (
-                        now,
-                        FleetSession {
-                            machine: holder.to_owned(),
-                            info: s.clone(),
-                            offline_since: None,
-                            placement: None,
-                        },
-                    ),
-                );
+        for (machine, info) in handed {
+            if !by_id.contains_key(info.session_id.as_str()) && self.is_online(machine, now) {
+                let row = Row {
+                    machine,
+                    info,
+                    handed: true,
+                };
+                by_id.insert(&info.session_id, (now, row));
             }
         }
-        let mut out: Vec<FleetSession> = by_id.into_values().map(|(_, s)| s).collect();
+        by_id.into_values().map(|(_, r)| r).collect()
+    }
+
+    /// [`Self::sessions`] with each pin's place in its own machine's list.
+    pub fn reported_sessions(&self, now: Instant) -> Vec<FleetSession> {
+        let row = |r: Row| FleetSession {
+            machine: r.machine.to_owned(),
+            info: r.info.clone(),
+            offline_since: None,
+            placement: (self.placements.get(&r.info.session_id))
+                .filter(|(p, _)| !r.handed && p.machine == r.machine)
+                .map(|(p, _)| p.clone()),
+        };
+        let mut out: Vec<FleetSession> = self.rows(now).into_iter().map(row).collect();
+        let boards = self.boards(now);
         for row in &mut out {
-            self.mark(&mut row.info);
+            let fresh = self.fresh(&row.machine, now);
+            self.mark(&mut row.info, &boards, fresh, now);
             let Some(m) = self.moves.get(&row.info.session_id) else {
                 continue;
             };
@@ -1692,7 +1834,7 @@ fn plain_ref(s: &mut SessionInfo) {
 mod tests {
     use super::placement::Target;
     use super::*;
-    use crate::fleet::proto::{Automated, Repo, SessionInfo};
+    use crate::fleet::proto::{Automated, Cover, Repo, SessionBoard, SessionInfo};
 
     fn report(sessions: &[&str]) -> MachineReport {
         MachineReport {
@@ -2241,6 +2383,354 @@ mod tests {
         assert!(tagged.contains(r#""automated":{}"#), "{tagged}");
         r.set_automated("s1", None);
         assert_eq!(*r.snapshot_json(t0), *before);
+    }
+
+    /// `s1` on `a`, at the dialog `d1`.
+    fn at_dialog(id: Option<&str>) -> MachineReport {
+        let mut rep = report(&["s1"]);
+        let s = &mut rep.sessions[0];
+        s.profile = Some("default".into());
+        s.state = crate::fleet::proto::SessionState::Blocked;
+        s.needs = Some("answer: Which one?".into());
+        s.dialog = id.map(str::to_owned);
+        rep
+    }
+
+    /// `lead` on `b`, with a live board that looks after `s1` and has these waits.
+    fn lead(covers: Vec<Cover>) -> MachineReport {
+        let mut rep = report(&["lead"]);
+        let s = &mut rep.sessions[0];
+        s.name = "shop lead".into();
+        s.profile = Some("default".into());
+        s.board = Some(SessionBoard {
+            waiting: 1,
+            live: true,
+            manages: vec!["s1".into()],
+            covers,
+            ..Default::default()
+        });
+        rep
+    }
+
+    fn covers_dialog(id: &str) -> Vec<Cover> {
+        vec![Cover {
+            session: "s1".into(),
+            dialog: Some(id.into()),
+            ..Default::default()
+        }]
+    }
+
+    fn with(r: &Registry, now: Instant) -> Option<With> {
+        let snap = r.snapshot(now);
+        let mut all = snap.sessions.iter().chain(&snap.offline_sessions);
+        all.find(|s| s.info.session_id == "s1")
+            .unwrap()
+            .info
+            .with
+            .clone()
+    }
+
+    #[test]
+    fn a_wait_on_another_sessions_board_says_whose() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", at_dialog(Some("d1")), t0);
+        assert_eq!(with(&r, t0), None);
+        // It has some of its questions, and doesn't look after it.
+        let lead = |covers| {
+            let mut rep = lead(covers);
+            rep.sessions[0].board.as_mut().unwrap().manages.clear();
+            rep
+        };
+        r.report("b", lead(covers_dialog("d1")), t0);
+        let on = With {
+            name: "shop lead".into(),
+            session: "lead".into(),
+            pending: false,
+        };
+        assert_eq!(with(&r, t0), Some(on.clone()));
+        // What it is made of stays here, and what an agent says of it itself counts for nothing.
+        let json = r.snapshot_json(t0);
+        assert!(
+            !json.contains("covers") && !json.contains("manages"),
+            "{json}"
+        );
+        let mut own = at_dialog(Some("d2"));
+        own.sessions[0].with = Some(on.clone());
+        r.report("a", own, t0);
+        assert_eq!(with(&r, t0), None, "the next dialog is another wait");
+        r.report("a", at_dialog(Some("d1")), t0);
+        assert_eq!(with(&r, t0), Some(on));
+        // The board's machine goes offline, its session ends, or its board goes stale.
+        let late = t0 + Duration::from_secs(16);
+        r.report("a", at_dialog(Some("d1")), late);
+        assert_eq!(with(&r, late), None, "offline");
+        r.report("b", lead(covers_dialog("d1")), late);
+        assert!(with(&r, late).is_some());
+        r.report("b", report(&[]), late);
+        assert_eq!(with(&r, late), None, "gone");
+        let mut stale = lead(vec![]);
+        stale.sessions[0].board.as_mut().unwrap().live = false;
+        r.report("b", stale, late);
+        assert_eq!(with(&r, late), None, "stale");
+    }
+
+    /// Its machine polls on, but its reports don't come through: nobody knows whether the board
+    /// is still kept.
+    #[test]
+    fn a_board_is_live_only_while_its_machine_reports() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut r = Registry::new(Duration::from_secs(1000));
+        let mut rep = lead(vec![]);
+        rep.sessions[0].state = crate::fleet::proto::SessionState::Blocked;
+        rep.sessions[0].needs = Some("answer the question in that session".into());
+        r.report("b", rep.clone(), t0);
+        let shown = |r: &Registry, now| {
+            let s = r.snapshot(now).sessions[0].info.clone();
+            (s.board.unwrap().live, s.guessed)
+        };
+        r.touch("b", at(119));
+        assert_eq!(shown(&r, at(119)), (true, true));
+        let early = r.snapshot_json(at(119));
+        r.touch("b", at(121));
+        assert_eq!(shown(&r, at(121)), (false, false));
+        assert_ne!(early, r.snapshot_json(at(121)), "time alone changes it");
+        r.report("b", rep, at(130));
+        assert_eq!(shown(&r, at(130)), (true, true));
+    }
+
+    #[test]
+    fn views_are_told_of_a_wait_that_is_only_guessed() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut guessed = |live, needs: &str| {
+            let mut rep = lead(vec![]);
+            let s = &mut rep.sessions[0];
+            s.state = crate::fleet::proto::SessionState::Blocked;
+            s.needs = Some(needs.into());
+            // By the server's word alone.
+            s.guessed = !live;
+            s.board.as_mut().unwrap().live = live;
+            r.report("b", rep, t0);
+            r.snapshot(t0).sessions[0].info.guessed
+        };
+        assert!(guessed(true, "answer the question in that session"));
+        assert!(!guessed(false, "answer the question in that session"));
+        assert!(!guessed(true, "answer: Which one? (A / B)"));
+    }
+
+    #[test]
+    fn a_new_dialog_waits_a_while_for_the_board_of_who_looks_after_it() {
+        let at = |s| Duration::from_secs(s);
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(1000));
+        r.report("b", lead(vec![]), t0);
+        // One that was there at its machine's first report may be old.
+        r.report("a", at_dialog(Some("d0")), t0);
+        assert_eq!(with(&r, t0), None);
+        let pending = |r: &Registry, t| with(r, t).map(|w| w.pending);
+        // Its id shows a little later; that is no other dialog.
+        r.report("a", report(&["s1"]), t0 + at(10));
+        r.report("a", at_dialog(None), t0 + at(20));
+        assert_eq!(pending(&r, t0 + at(20)), Some(true));
+        r.report("a", at_dialog(Some("d1")), t0 + at(60));
+        r.report("b", lead(vec![]), t0 + at(100));
+        let early = r.snapshot_json(t0 + at(199));
+        assert_eq!(pending(&r, t0 + at(199)), Some(true));
+        assert_eq!(pending(&r, t0 + at(200)), None, "over");
+        // Time alone changes the shared snapshot.
+        assert_ne!(early, r.snapshot_json(t0 + at(200)));
+        // The next one has its own.
+        r.report("b", lead(vec![]), t0 + at(300));
+        r.report("a", at_dialog(Some("d2")), t0 + at(300));
+        assert_eq!(pending(&r, t0 + at(300)), Some(true));
+        r.report("b", lead(covers_dialog("d2")), t0 + at(310));
+        assert_eq!(pending(&r, t0 + at(310)), Some(false));
+        r.report("a", report(&[]), t0 + at(320));
+        assert!(r.dialogs.is_empty());
+    }
+
+    #[test]
+    fn a_covered_flag_goes_and_any_other_shows() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut cover = Cover {
+            session: "s1".into(),
+            flag: Some("Look at the mock".into()),
+            ..Default::default()
+        };
+        let mut rep = waiting(vec![wait("b1", 10)]);
+        rep.sessions[0].profile = Some("default".into());
+        r.report("a", rep.clone(), t0);
+        r.report("b", lead(vec![cover.clone()]), t0);
+        let raised = |what: &str| NeedsYou {
+            what: what.into(),
+            source: FlagSource::Agent,
+            ..Default::default()
+        };
+        r.set_needs_you("s1", Some(raised("Look at the mock")));
+        // Its shell's comes out from behind it, which no board has.
+        assert_eq!(flag(&r, t0).unwrap().shell_id.as_deref(), Some("b1"));
+        rep.sessions[0].shell_waits.clear();
+        r.report("a", rep.clone(), t0);
+        assert_eq!(flag(&r, t0), None);
+        assert_eq!(with(&r, t0).unwrap().session, "lead");
+        r.set_needs_you("s1", Some(raised("Unlock the phone")));
+        assert_eq!(flag(&r, t0).unwrap().what, "Unlock the phone");
+        assert_eq!(with(&r, t0), None);
+        // At a question the board doesn't have, it is the owner's, whatever became of its flag.
+        r.set_needs_you("s1", Some(raised("Look at the mock")));
+        let mut asks = at_dialog(Some("d1"));
+        asks.sessions[0].status = None;
+        r.report("a", asks.clone(), t0);
+        cover.session = "s1".into();
+        r.report(
+            "b",
+            {
+                let mut b = lead(vec![cover]);
+                b.sessions[0].board.as_mut().unwrap().manages.clear();
+                b
+            },
+            t0,
+        );
+        assert_eq!((flag(&r, t0), with(&r, t0)), (None, None));
+    }
+
+    /// Session `id` moved to machine `on`.
+    fn moved(id: &str, on: &str) -> HashMap<String, MoveOverlay> {
+        let to = MoveOverlay {
+            holder: Some(on.into()),
+            moving: None,
+            moved_from: None,
+        };
+        HashMap::from([(id.to_string(), to)])
+    }
+
+    #[test]
+    fn a_board_counts_by_the_word_of_the_machine_that_holds_its_session() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut r = Registry::new(Duration::from_secs(1000));
+        r.report("a", at_dialog(Some("d1")), t0);
+        r.report("b", lead(covers_dialog("d1")), t0);
+        assert!(with(&r, t0).is_some());
+        // It moved, and its new machine lists it without a board: what the old one says is old.
+        r.report("c", report(&["lead"]), s(1));
+        assert!(with(&r, s(1)).is_some(), "the first to list it holds it");
+        r.set_moves(moved("lead", "c"));
+        assert_eq!(with(&r, s(1)), None);
+        // Nor does it count while only the old one lists it.
+        r.report("c", report(&[]), s(2));
+        assert_eq!(with(&r, s(2)), None);
+    }
+
+    #[test]
+    fn an_automated_sessions_board_has_nothing() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(1000));
+        r.report("b", lead(covers_dialog("d1")), t0);
+        r.report("a", report(&["s1"]), t0);
+        for dialog in ["d1", "d2"] {
+            r.set_automated("lead", None);
+            r.report("a", at_dialog(Some(dialog)), t0);
+            assert!(with(&r, t0).is_some(), "{dialog}");
+            r.set_automated("lead", Some(Automated::default()));
+            assert_eq!(with(&r, t0), None, "nobody looks at it: {dialog}");
+        }
+    }
+
+    #[test]
+    fn a_board_is_over_when_its_machine_only_polls() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut r = Registry::new(Duration::from_secs(1000));
+        r.report("a", at_dialog(Some("d1")), t0);
+        r.report("b", lead(covers_dialog("d1")), t0);
+        r.touch("b", s(119));
+        let last = r.snapshot_json(s(119));
+        assert!(with(&r, s(119)).is_some());
+        assert_eq!(with(&r, s(120)), None);
+        assert_ne!(last, r.snapshot_json(s(120)), "time alone changes it");
+        r.touch("b", s(121));
+        assert_eq!(with(&r, s(121)), None);
+        r.report("b", lead(covers_dialog("d1")), s(122));
+        assert!(with(&r, s(122)).is_some());
+    }
+
+    #[test]
+    fn only_the_machine_that_holds_a_session_says_when_its_dialog_came_up() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        for by_a_move in [false, true] {
+            let mut r = Registry::new(Duration::from_secs(1000));
+            r.report("b", lead(vec![]), t0);
+            r.report("a", report(&["s1"]), t0);
+            r.report("c", report(&["s1"]), s(1));
+            // Machine `a` had it first; `c` has it once it moved there.
+            let (holds, other) = match by_a_move {
+                true => ("c", "a"),
+                false => ("a", "c"),
+            };
+            if by_a_move {
+                r.set_moves(moved("s1", "c"));
+            }
+            r.report(holds, at_dialog(Some("d1")), s(10));
+            for n in 1..20 {
+                let old = match n % 2 {
+                    0 => at_dialog(Some("d0")),
+                    _ => report(&["s1"]),
+                };
+                r.report("b", lead(vec![]), s(10 + n * 10));
+                r.report(other, old, s(10 + n * 10));
+                r.report(holds, at_dialog(Some("d1")), s(11 + n * 10));
+                let pending = with(&r, s(11 + n * 10)).is_some();
+                assert_eq!(pending, n < 18, "{n}, moved: {by_a_move}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_row_of_a_moved_session_does_not_end_its_dialog() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut r = Registry::new(Duration::from_secs(1000));
+        r.report("a", report(&["s1"]), t0);
+        r.report("c", report(&["s1"]), t0);
+        r.set_moves(moved("s1", "c"));
+        r.report("c", at_dialog(Some("d1")), s(10));
+        // Not listed for a moment, so the old machine's row stands in.
+        r.report("c", report(&[]), s(20));
+        r.report("c", at_dialog(Some("d1")), s(30));
+        r.report("b", lead(vec![]), s(180));
+        assert!(with(&r, s(189)).is_some());
+        assert_eq!(with(&r, s(190)), None);
+    }
+
+    #[test]
+    fn a_shells_flag_behind_a_covered_one_stays_when_its_shell_ends() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut rep = waiting(vec![wait("b1", 10)]);
+        rep.sessions[0].profile = Some("default".into());
+        let raised = NeedsYou {
+            what: "Look at the mock".into(),
+            source: FlagSource::Agent,
+            ..Default::default()
+        };
+        r.set_needs_you("s1", Some(raised));
+        r.report("a", rep.clone(), t0);
+        let cover = Cover {
+            session: "s1".into(),
+            flag: Some("Look at the mock".into()),
+            ..Default::default()
+        };
+        r.report("b", lead(vec![cover]), t0);
+        assert_eq!(flag(&r, t0).unwrap().shell_id.as_deref(), Some("b1"));
+        rep.sessions[0].shell_waits[0].ended = true;
+        r.report("a", rep, t0);
+        let f = flag(&r, t0).unwrap();
+        assert_eq!((f.shell_id.as_deref(), f.ended), (Some("b1"), true));
     }
 
     fn wait(shell_id: &str, since: u64) -> ShellWait {

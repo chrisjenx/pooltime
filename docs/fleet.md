@@ -292,8 +292,8 @@ one's saves it within a minute, and the setup script installs `bw`. See
 
 | Flag | Meaning |
 |---|---|
-| `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos are cleaned up automatically |
-| `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
+| `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos' worktrees are removed automatically |
+| `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos' worktrees are removed automatically |
 | `--ssh [USER@]HOST` | how a view on another machine reaches this one over ssh. Only needed when this machine runs a pooltime older than the attach relay (see [Opening a session](#opening-a-session)) and for `pooltime fleet onboard`; a current agent opens sessions through the fleet server with no ssh |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (name the folder it uses with `--claude-config-dir` too) |
@@ -510,6 +510,8 @@ gh = true                         # ask gh whether a PR merged at exactly the wo
 interval_minutes = 30             # how often the cleanup runs
 build_output = true               # delete target/ and build/ of merged, clean, idle worktrees
 builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Safe worktree auto-clean)
+keep_free_percent = 50            # with less of the disk free, old builds and caches go (0: off)
+old_days = 3                      # ... once nothing wrote to them this long (at least 1)
 sessions_root = "~/pooltime-sessions"  # folders of sessions with no project (@home)
 folder_finished_days = 7          # a no-project folder goes to the trash this long after its session finished
 folder_trash_days = 2             # and is deleted from the trash this much later
@@ -537,6 +539,7 @@ answers = true                    # false: an answer from a view goes as one tex
 [prompts]                         # see "Entering a worktree without asking"
 own_worktrees = false             # true: entering a worktree of the same project needs no yes, in
                                   # any project; ["owner/repo"]: in these GitHub projects
+answers = false                   # true: a view can allow or deny a prompt, see "Allow and Deny from a view"
 
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
@@ -568,6 +571,16 @@ pooltime view
 
 `pooltime view --json` prints the fleet snapshot (machines and sessions) as JSON and exits. It
 shows the same profile's sessions as the view would (below).
+
+A view follows the fleet over `GET /fleet/v1/events`: Server-Sent Events, each a `snapshot` with the
+whole list, sent on every change (at most every 250 ms). `?encoding=zstd` asks for the stream
+compressed (`Content-Encoding: zstd`): one zstd frame for the whole stream, flushed after each event,
+so a list costs little more than what changed since the one before (about 3 KB instead of 325 KB on
+a busy fleet). Without it, or with an encoding the server doesn't know, the stream is plain, as from
+an older server, so look at the answer's `Content-Encoding`. `Accept-Encoding` alone changes nothing:
+phones and proxies send it on their own. The phone app reads the plain stream. A view that can't read
+the compressed one, because a proxy changed it, asks for the plain one instead. A compressed stream
+takes about 8 MB of memory at each end.
 
 Scripts (smoke tests, an Ansible verify step) can drive sessions without the TUI, through the
 same fleet API:
@@ -798,8 +811,9 @@ The pooltime plugin's hook gives the answer, for that one time, and only when al
   `.claude/worktrees/` of the main checkout or of another such worktree.
 - The folder the session was started in is the top of one of these. A session started in a subfolder, or in a worktree
   somewhere else, keeps its prompt, and so does one started in another project that is checked out inside this one.
-  The exception is a clone right in this project's `.claude/worktrees/` that has git list it as a worktree here (a
-  session in it can do that): it can't be told from one.
+  One exception is a clone right in this project's `.claude/worktrees/` that has git list it as a worktree here (a
+  session in it can do that): it can't be told from one. Another is a session that moves this project's whole checkout
+  to where it was started itself, and repairs git's list.
 
 In any other case the prompt stays as it is, for you: also when git is missing, fails or takes over 5 s, when the
 settings can't be read, and in the `dontAsk` mode, where Claude Code refuses instead of asking.
@@ -809,6 +823,97 @@ turn this on, as they could bring a hook of their own that says yes.
 
 It needs the pooltime plugin in the profile. A session that runs already gets the hook once it is restarted or you type
 `/reload-plugins` there.
+
+### Allow and Deny from a view
+
+A session that asks for a permission stands still until somebody answers. With this in the `agent.toml` of its
+machine, and the agent restarted, the owner's views can answer without opening the session:
+
+```toml
+[prompts]
+answers = true
+```
+
+It is off until you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
+once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far this is the agent's and the server's part: `pooltime view` and the phone app
+don't have the two buttons yet, and only name the session as one that needs input, as always.
+
+As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
+prompt. A session has `prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
+ask. That a view gets when it asks (`prompt_answers` in `server_capabilities`):
+
+```
+GET /fleet/v1/sessions/{id}/prompt
+{"prompts": [{"id": "p3f…", "digest": "9c1…", "tool": "Bash",
+              "input": [{"name": "command", "type": "string", "text": "git push", "length": 8, "lines": 1},
+                        {"name": "timeout", "type": "number", "text": "5", "length": 1, "lines": 1}],
+              "cwd": "/home/me/shop", "agent": "general-purpose", "asked_at": 1798421486885, "allowable": true}]}
+```
+
+- `input` is the whole call, field by field: a text as it is, anything else as JSON. Show all of it, line ends and runs
+  of spaces too. `type` tells a text `5` from the number, and a text with JSON in it from an object: `string`, `number`,
+  `boolean`, `null`, `array` or `object`. `length` (in characters) and `lines` are those of the `text`, so that a view
+  can say how much there is to read. `agent` is the kind of subagent that asks, left out for the session itself.
+- Claude Code's reason for asking isn't there: it tells the hook none.
+- `allowable: false` means that this is not all of it, and `gap` says why: `hidden` (something looks like a credential
+  and is masked), `unseen` (it has characters that don't show, or not as what they are) or `cut` (over 32 KB). Then it
+  can only be denied, or answered in the session.
+- `hints`, left out when there are none, names what is easily overlooked in a call that is all there: `blank_run` (three
+  blank lines or 40 columns of blanks in a row, so the rest may be out of sight) and `odd_characters` (one that isn't
+  ASCII in a word, path or option with ones that are). Say so beside the prompt, also for one you don't know.
+- `odd`, in a field that has such characters, names the first 200, for a view to mark: `{"at": 5, "char": "а"}`, where
+  `at` counts the characters (Unicode scalar values, not UTF-16 units) before it in `text`. Many are harmless, as the
+  `ü` in `für` is. And it is no proof that the rest is what it looks like: a whole word in look-alike letters isn't
+  named, nor is a look-alike within ASCII, such as `l` for `1`.
+- A call that not everybody reads the same, with a key twice in an object, say, isn't offered here at all.
+
+The answer names the prompt and its digest, and nothing else is taken:
+
+```
+POST /fleet/v1/sessions/{id}/prompt
+{"id": "p3f…", "digest": "9c1…", "decision": "allow"}
+```
+
+Allow is for this one call: no rule is kept and no mode changes. Deny tells Claude `The user denied this in pooltime.`,
+and it goes on without. The first answer counts, here or in the session.
+
+`200` means that the session took the answer. For a denied call, Claude was told so. For an allowed one, it has a result, or
+the session no longer stands at a permission prompt; for a subagent's, which the session didn't show before, that is
+looked at after 2 s. It doesn't mean that the call is done, or that it worked.
+
+| Refused with | When |
+|---|---|
+| `400` | the body has more or less than those three |
+| `403` | it isn't a view's own token: a machine's, or a plugin's |
+| `409`, `code: "moved_on"` | no such prompt waits there now, or it is another one than you were shown |
+| `409`, `code: "answered_first"` | it was answered before; yours was not used |
+| `409`, `code: "not_whole"` | Allow for one with `allowable: false` |
+| `409`, `code: "no_hook"`, `"moving"` or `"unsupported"` | the hook ended, the session is moving, or its machine doesn't take answers |
+| `504`, `code: "unsure"` | it was handed over, and the session didn't show that it took it: look there first |
+
+**A subagent's prompt.** Claude Code shows the prompt of a subagent in the background only once the hooks beside it are
+done, so a hook that waits hides it in the session. The hook therefore waits only while the owner sees the prompt
+elsewhere: the fleet server lists it (the agent asks every 3 s), and nobody has the session open. Meanwhile the session
+is reported as one at a permission prompt, with push and reminders as for any other. The hook lets go, and the prompt
+comes up in the session, when somebody opens it, from a view or on the machine, when the server or the agent is gone,
+when the agent hangs (it has to say every 3 s that it is there, and the hook goes after 10 s without), on any error, and
+when the session is stopped, restarted or moved. `claude agents` on the machine itself lists such a
+session as working until you open it.
+
+**Who can answer.** Only the owner's own views and apps. There is no tool for sessions, a machine's token is refused,
+and so are the plugins'. So pooltime gives no session a way to allow what another one asks. It is no wall between
+programs of one user: on a machine where you use `pooltime view`, a program that runs as you can read the view's token,
+which the [guard rules](secrets.md) keep sessions from; one can take the place of the agent's socket
+(`~/.pooltime/fleet/hook.sock`) and say yes there; and a project whose settings you trusted can bring a hook of its own
+that says yes.
+
+**Where it goes.** What a prompt says is only in memory, on its machine and on the way to a view, and pooltime logs none
+of it. The exception is a subagent's prompt: the tool and up to 200 characters of the call, credentials masked, are what
+its session `needs`, as Claude Code says it itself of a prompt it shows. That is in the agent's report, so every view gets
+it in its list.
+
+**Not answered from here:** question dialogs (they have their own way), plans (they come with a choice of mode), and
+sessions in the `dontAsk` mode, where nothing is asked.
 
 ### Keys
 
@@ -1444,8 +1549,9 @@ too.
 
 A session can keep a list of questions for its owner, its **board**, by writing `board.json` in its
 job folder's `tmp` (`$CLAUDE_JOB_DIR/tmp/board.json`). To change it, write a new file beside it and
-rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` does
-not show boards yet.
+rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` lists
+a session with open questions on its board under Needs input (`7 questions`), but does not show the
+questions yet.
 
 ```json
 {
@@ -1493,14 +1599,16 @@ The agent reports only this on the session, and leaves `board` out when there is
   "title": "shop",
   "waiting": 1,
   "version": "5f0c2a9be1d34c77",
-  "path": "/path/to/profile/jobs/<id>/tmp/board.json"
+  "path": "/path/to/profile/jobs/<id>/tmp/board.json",
+  "live": true
 }
 ```
 
 `title` is one line of at most 120 characters without invisible or direction-changing ones (empty when
 nothing is left), `waiting` counts the open questions, and `version` is
-made from the content, so it changes exactly when that does, not when the file is only touched. A
-changed board is reported as soon as a renamed session is (the agent watches the job folders;
+made from the content, so it changes exactly when that does, not when the file is only touched.
+`live` says that the file was written in the last 10 minutes (left out otherwise): whoever keeps a
+board touches it now and then, also when nothing changed. A changed board is reported as soon as a renamed session is (the agent watches the job folders;
 without a watch, at its next look, every 2 s), and read again only when its file changed. A view
 gets the file itself, and the pictures and pages it names, with
 `GET /fleet/v1/files/{machine}?path=PATH&session=ID`: the board lies in the session's job folder, and
@@ -1510,8 +1618,73 @@ working or blocked has its folder in that worktree, and after that only when its
 machine's repos or under a repo root. A picture in the job's own `tmp` opens for as long as the
 session is listed.
 
+**While its board is live, that says what the session asks you.** Claude Code calls a session
+`blocked` too when it only reads a question into its last message, and then it stays so until its
+next turn. With a live board such a guess doesn't count: the session is under Needs input for open
+questions on its board, for a dialog or a permission prompt of its own, and for a
+[flag](#sessions-that-need-you-while-they-work). Otherwise it goes by what it does (its `activity`).
+The server says so with `"guessed": true` on the session, whose `state` stays `blocked`. What names
+a sign-in, a limit, credit or billing always counts, as a session stopped by one can't tell of it on
+its board. Without a live board the guess counts, so also once it is stale or its machine's agent
+has sent no report for 2 minutes.
+
+**The board pushes once.** When its open questions go from none to some, that is one needs-input
+push for the session, whatever it does: held while you are at a view, reminded of as set, and taken
+off the phone when no question is open any more. More questions on a board that already waits, or
+others in their place, don't push, but once a reminder went out they bring new ones. The end of a
+turn meanwhile doesn't push either, finished or not. A dialog or permission prompt of the session
+itself does, and so does a flag its agent raises. Only a flag raised within 2 minutes of the board's
+first question, before or after it, is the same news: whichever comes first tells of both, and that
+stays on the phone while either stands.
+
+A board that is stale or gone asks nothing, and the session pushes as one without a board. For the
+first 5 minutes (it is being written, the session moved, or its machine just woke) its push stays on
+the phone, and whatever is on the board when it is live again goes on with that. After that the push
+goes from the phone, and the board pushes when it is back only if it is another one than you were
+told of. What is there when the server starts counts as known. A question that Claude Code read in
+the session's last message pushes once until the session's next turn, however often its board goes
+stale.
+
+**Questions of other sessions.** A session that looks after others may put their questions on its own
+board. It names them there, so that they don't ask for you a second time:
+
+```json
+"manages": ["<session id>"],
+"covers": [
+  {"session": "<session id>", "dialog": "<id of the dialog's tool call>"},
+  {"session": "<session id>", "needs": "<the line it waits with>"},
+  {"session": "<session id>", "flag": "<what its flag asks for>"}
+]
+```
+
+- A question dialog is covered by the id of its call, a question in a session's text by the line
+  Claude Code gives as what it needs, and a [flag](#sessions-that-need-you-while-they-work) its agent
+  raised by its text. Of the two texts the first 300 characters count, white space squashed. An
+  entry names one wait, in one way. The next question of the same session is another wait.
+- **Always shown:** a permission prompt, or anything that can't be told from one, whatever a board
+  says; the flag of a waiting shell; and a dialog whose id nobody knows (its transcript doesn't show it yet).
+- A board covers nothing once it isn't `live`, its session is gone, its machine is offline or that
+  machine's agent has sent no report for 2 minutes. What it covered then shows again at once.
+- Nor does it cover anything without a question that is `open` or `kept`, as nobody would show it then.
+- An automated session's board covers nothing and looks after nobody: it isn't shown to you either.
+- It speaks only for sessions of its own profile, on any machine, and never for its own.
+- `manages`: a new dialog of these sessions has 3 minutes to get on the board. Until then it doesn't
+  show under Needs input and pushes nothing. After that it does both.
+
+The fleet server decides this, once for every view. A session whose question is covered has `"with":
+{"name": "shop lead", "session": "<session id>"}`, with `"pending": true` during those 3 minutes,
+and a covered flag is left out of `needs_you`. Such a session isn't under Needs input, isn't
+counted, pushes nothing and isn't reminded of. In `pooltime view` it is under Idle when it waits for
+an answer, with `→ shop lead` before its question (`shop lead first` while pending); one whose flag
+alone is covered stays where its work puts it, with the same arrow. A question that comes back
+pushes, unless a push had already reached a phone with it before it was covered: then only the
+reminders go on. A push that was still held back (you were at a view) is dropped when the question
+is covered, and made anew when it comes back. A restart of the server forgets who was told, so a
+covered question that comes back after one may push once more. A view that doesn't know `with` shows
+a covered question as before.
+
 A move does not carry the board (it is in the job's `tmp`), nor counts it among the files the session
-should save first: the session writes it again on the new machine. The text of a board is never logged.
+should save first (another file of that name does count): the session writes it again on the new machine. The text of a board is never logged.
 
 ## Uploads from the phone app
 
@@ -1602,10 +1775,11 @@ runs at most four page or file-list reads at a time.
 ## Model and effort
 
 Each session row carries `model_info`: the model and effort of its last answer (read from the end of
-its transcript), the `--model`/`--effort` it restarts with (its job's `respawnFlags`, where Claude
-Code also keeps a `/model` or `/effort` picked in a terminal), an effort fixed by
-`CLAUDE_CODE_EFFORT_LEVEL`, and a change still waiting for its turn to end. Agents and servers with
-the `session_model` capability serve:
+its transcript) and how many tokens the conversation had with it, the `--model`/`--effort` it
+restarts with (its job's `respawnFlags`, where Claude Code also keeps a `/model` or `/effort` picked
+in a terminal), an effort fixed by `CLAUDE_CODE_EFFORT_LEVEL`, a change still waiting for its turn to
+end, and what `fleet_tune` set (`tuned`, [below](#changing-it-while-the-session-works-fleet_tune)).
+Agents and servers with the `session_model` capability serve:
 
 - `POST /fleet/v1/sessions/{id}/model` `{"model": "sonnet", "effort": "low"}` (either may be left
   out; `"default"` goes back to the profile's): the agent sets the job's restart flags and restarts
@@ -1619,9 +1793,64 @@ the `session_model` capability serve:
 - `effort` on `POST /fleet/v1/dispatch` (`claude --bg --effort=`), placed only on agents that list
   `session_model`.
 
+A model of `"default"` is written out as the profile's `model` setting, else as `--model default`,
+which `claude respawn` resolves: without a `--model`, a session starts on the model of its last answer.
+
 It does not send `/model` through the reply path: with a warm prompt cache that opens Claude Code's
 "Switch model?" dialog, which nothing outside a terminal can answer, and it saves the profile's
 default. A restart costs the session's MCP connections and monitors, like a rewind's.
+
+### Changing it while the session works: `fleet_tune`
+
+A session can change another one's model and effort (or its own) with the fleet's MCP tool
+`fleet_tune {session, model?, effort?}`, such as down to a smaller model once the hard part is done
+and only CI is left to watch. Nothing restarts and the session's own flags stay: the pooltime plugin
+has a hook in the session that sends its requests on the model and effort its agent wrote to the
+job's folder
+([the spike](spikes.md#changing-a-running-sessions-model-and-effort-claude-code-21358-2026-12-27)).
+
+- The model changes with the next request, also in the middle of a turn. The effort changes with the
+  next turn: Claude Code keeps a turn on the effort it began with. A sleeping session takes both with
+  its next message.
+- Its subagents and background commands go on as they are. A subagent started later without a
+  model of its own gets the session's own model, not the tuned one.
+- It holds after a respawn, a wake-up, `/clear` and a move, and never changes the profile's defaults.
+  A move to a machine whose agent lacks the `tune` capability ends it: `fleet_move` and the move's
+  check say so.
+- A session that has no `--model` stays on the tuned model if the plugin is off when it wakes up:
+  Claude Code takes the model of its last answer.
+- What you pick later wins, in the session (`/model`, `/effort`) and in a view, and stays: for 10
+  minutes after it took effect, `fleet_tune` refuses to change that session's model or effort, says
+  what you picked and how long ago, and tells its caller to leave it unless you ask. The same while a
+  choice made in a view still waits for the session's work to end. After that it works, and its answer
+  says that it replaced your pick. A pick made while the plugin's hook was off shows only in the
+  session's flags, with no time: that one doesn't hold it back.
+- A request that goes unanswered goes out again on the session's own model and effort. After two in a
+  row the session stays on its own, and the next `fleet_tune` says so.
+- Claude Code's own fallback model stands. Compaction goes by the window of the model Claude Code
+  takes for the session's own, so a conversation can outgrow a smaller tuned model.
+- The answer says what the session last ran on, when the change applies and how many tokens its
+  conversation has: another model reads all of them anew once, so for a long conversation with little
+  left to do, a small new session may be cheaper.
+
+It is refused, with the reason:
+
+- for a session whose process runs without the hook: started before the plugin had it, on a Claude Code
+  without function hooks, or with the plugin off. Start a new session on the model you want instead;
+- on a machine whose agent lacks the `tune` capability;
+- for a model that is neither an alias (`opus`, `sonnet`, `haiku`, `fable`) nor an id the pool lists,
+  one whose window has less than a fifth to spare for the conversation, and an effort the model
+  doesn't have, where the pool lists its levels (`supported_efforts`);
+- for a session on `opusplan`, which changes models by itself.
+
+Loading a hooks module costs each Claude Code process of the profile some 15 MB to 40 MB of memory,
+and in fleet sessions Claude Code spends about 0.1 ms of CPU on each streamed piece of an answer to
+hand it through the hook, tuned or not
+([measured](spikes.md#changing-a-running-sessions-model-and-effort-claude-code-21358-2026-12-27)).
+
+`model_info.tuned` says what was set (`model`, `effort`), what the session ran on before (`from`), who
+set it (`by`: a session's name, or its machine), when (`at`), and since when it is off because it went
+unanswered (`failed`). The agent and the server log each change.
 
 ## Rewinding a session
 
@@ -4593,7 +4822,7 @@ unless you set `crossSessionInbound` yourself.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
-folders only when all of these hold: its work has landed (commits were made on the branch, per its
+folders, however much of the disk is free, only when all of these hold: its work has landed (commits were made on the branch, per its
 reflog, and they are in the default branch; or its upstream was deleted with nothing unpushed); it
 has no changes to tracked files; nothing changed its tracked files or index for at least an hour;
 and no session or process has its working directory inside it or names it on its command line.
@@ -4613,6 +4842,35 @@ Built in (`[cleanup] builtin_caches`, on by default), each only when it exists: 
 transforms folder (`transforms-*`, `<version>/transforms`; 20 GB each), and cargo's
 `~/.cargo/registry/cache/<registry>` (10 GB). A `[[cleanup.caches]]` entry with the same path sets
 another cap.
+
+Gradle's build cache is the exception to that wait, as on a busy machine some Gradle always runs:
+its entries are single files that never change, so one that goes is only built again. While a Gradle
+runs, the ones over the cap go too, oldest first, but never one less than a day old or one a process
+has open.
+
+**Keeping half of the disk free.** Disks slow down and wear faster as they fill up, so each pass ends
+by looking at the free space. With less than `[cleanup] keep_free_percent` (50) of the disk free, what
+nothing wrote to for `old_days` (3) goes, caches first, until enough is free; if that isn't enough,
+what is older than a day goes too:
+
+- entries of Gradle's build cache; a Gradle version's whole folder in `~/.gradle/caches` that no build
+  used that long, and the logs of Gradle daemons that are gone; Xcode's DerivedData, a project's
+  folder at a time; Homebrew's downloads (installed versions stay). A folder is renamed first and then
+  deleted, so its tool finds all of it or none;
+- the build output of linked worktrees on that disk, merged or not, with changed files or not: a
+  `target/` or `build/` folder that git ignores, with no tracked file or git checkout inside, once no
+  session or process uses the worktree. This covers every repo the machine offers, not only `--repo`
+  ones. Sources, notes and commits stay, and a main checkout keeps its builds.
+
+Nothing goes that a process has open or names, or whose tool runs (Xcode, Homebrew, a Gradle daemon of
+that version), and nothing at all when open files can't be listed. A cache with a `[[cleanup.caches]]`
+entry keeps to its own cap. This only ever deletes: sessions and builds start as before, however full
+the disk is, and with nothing old left it stays that full. The modes below hold it back as `caches`
+and `build-output`.
+
+Every three hours the agent also measures what takes the space (Gradle, Android emulators and SDK, iOS
+simulators, worktrees, conversations, ...), including what it never deletes, and reports it to the
+fleet server (`disk_use` in the machine's resources).
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of
@@ -6160,8 +6418,9 @@ sleeping ones and ones that run without prompts included. See the trust note bel
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, `fleet_move`, `fleet_tag` and `fleet_answer` (below), and `fleet_needs_you`
-([Sessions that need you while they work](#sessions-that-need-you-while-they-work)). Files and apps go between machines over SSH
+tools, `fleet_move`, `fleet_tag` and `fleet_answer` (below), `fleet_needs_you`
+([Sessions that need you while they work](#sessions-that-need-you-while-they-work)) and `fleet_tune`
+([Model and effort](#changing-it-while-the-session-works-fleet_tune)). Files and apps go between machines over SSH
 ([Fetching files and showing apps over SSH](#fetching-files-and-showing-apps-over-ssh)): the
 `fleet_fetch`, `fleet_show_app` and `fleet_action_status` tools of earlier versions are gone, and
 a call to one answers with that pointer.

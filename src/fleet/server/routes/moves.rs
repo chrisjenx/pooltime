@@ -249,6 +249,20 @@ pub(crate) fn start_move(
         );
         rec.rsync = rsync;
         rec.tree = true;
+        let tuned = session.model_info.and_then(|m| m.tuned);
+        if let Some(t) = tuned.filter(|t| t.failed.is_none()) {
+            if !reg.has_capability(&rec.to, capability::TUNE) {
+                rec.findings.push(CheckFinding::note(
+                    CheckKind::Agent,
+                    format!(
+                        "fleet_tune's choice for it ({}) ends with the move: {}'s pooltime is too \
+                         old for it",
+                        crate::fleet::claude::tune::words(t.model.as_deref(), t.effort.as_deref()),
+                        rec.to
+                    ),
+                ));
+            }
+        }
         // The commits go with git. The routes trust allows are what the check probes (the
         // target fetching from the source, the source pushing into the target when it has the
         // repo); the way is what the check found, never trust alone.

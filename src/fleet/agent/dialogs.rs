@@ -29,8 +29,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, Notify};
 
 use super::profiles::ProfileSet;
+use super::prompts::Asked;
 use crate::fleet::claude::peek::{self, DialogRows};
 use crate::fleet::dialog::{self, DialogAnswer, Given};
+use crate::fleet::prompt;
 use crate::fleet::proto::{
     CommandResult, PastedImage, SessionInfo, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON,
     NO_HOOK, STOPPED_FOR_MOVE,
@@ -44,13 +46,26 @@ const HELLO: Duration = Duration::from_secs(5);
 /// How long the transcript may take to show the dialog a hook was started for.
 const FIND: Duration = Duration::from_secs(30);
 /// How often the transcript is looked at while a hook waits (only read when it changed).
-const LOOK: Duration = if cfg!(test) {
+pub(super) const LOOK: Duration = if cfg!(test) {
     Duration::from_millis(20)
 } else {
     Duration::from_millis(700)
 };
 /// How long the session may take to go on once the hook printed its answer.
-const CONFIRM: Duration = Duration::from_secs(10);
+pub(super) const CONFIRM: Duration = Duration::from_secs(10);
+/// How often a hook beside a permission prompt hears that this agent is still at it: it may hide the
+/// prompt, and goes when it hears nothing for [`SILENT`].
+const BEAT: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(3)
+};
+/// How long such a hook waits for the next word.
+pub const SILENT: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(10)
+};
 /// How long an answer that a hook has is waited for before the dialog counts as having no hook: a
 /// second answer meanwhile would be one too many.
 const HANDED: Duration = Duration::from_secs(30);
@@ -62,7 +77,26 @@ pub fn socket(fleet_dir: &Path) -> PathBuf {
     fleet_dir.join("hook.sock")
 }
 
-/// What a hook says first, on one line. The answer is one line too: a [`Given`].
+/// The socket for a hook to connect to: this user's own, in a folder that no other user can put one
+/// in ([`bind`] makes no other).
+pub fn own_socket(fleet_dir: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let path = socket(fleet_dir);
+    let at = std::fs::symlink_metadata(&path).ok()?;
+    let own = at.file_type().is_socket() && at.uid() == crate::fsutil::uid();
+    (own && private(fleet_dir)).then_some(path)
+}
+
+/// Whether only this user gets into the fleet folder: by itself, or as the pooltime home around it
+/// is private, whatever an older version made of this one.
+fn private(fleet_dir: &Path) -> bool {
+    use crate::fsutil::is_private_dir;
+    is_private_dir(fleet_dir) || fleet_dir.parent().is_some_and(is_private_dir)
+}
+
+/// What a hook says first, on one line. The answer is one line too: a [`Given`], or a
+/// [`prompt::Verdict`] beside a permission prompt. There an empty line comes at once, and again every
+/// [`BEAT`], until then.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Hello {
     /// Claude Code's input to the hook, as it is.
@@ -184,12 +218,13 @@ impl Dialogs {
         self.listening.load(Ordering::Relaxed)
     }
 
-    /// Say on each session which dialog of it a hook waits beside.
+    /// Say on each session which dialog of it a hook waits beside: one of them where hooks wait
+    /// beside several, and that there are several.
     pub fn mark(&self, sessions: &mut [SessionInfo]) {
         let held = self.held();
         for (id, h) in held.iter().filter(|(_, h)| h.give.is_some()) {
             if let Some(s) = sessions.iter_mut().find(|s| s.is(&h.session)) {
-                s.dialog_hook = Some(id.clone());
+                s.dialogs |= s.dialog_hook.replace(id.clone()).is_some();
             }
         }
     }
@@ -323,19 +358,36 @@ async fn read(path: &Path) -> Option<DialogRows> {
         .ok()?
 }
 
-/// Listen for the hooks until dropped, which lets all of them go. Off, or where it can't listen
-/// (said once in the log), every dialog works as it does without pooltime.
-pub async fn listen(profiles: Arc<ProfileSet>, fleet_dir: PathBuf, on: bool, changed: Arc<Notify>) {
+/// Which hooks are served: the others are let go at once.
+#[derive(Clone, Default)]
+pub struct Serves {
+    /// Those beside question dialogs (`[dialogs] answers`).
+    pub dialogs: bool,
+    /// Those beside permission prompts (`[prompts] answers`, [`super::prompts`]), with the way to ask
+    /// the fleet server for them.
+    pub prompts: Option<super::prompts::Reach>,
+}
+
+/// Listen for the hooks until dropped, which lets all of them go. With none to serve, or where it
+/// can't listen (said once in the log), every dialog works as it does without pooltime.
+pub async fn listen(
+    profiles: Arc<ProfileSet>,
+    fleet_dir: PathBuf,
+    on: Serves,
+    changed: Arc<Notify>,
+) {
     let path = socket(&fleet_dir);
     // One left by an agent before this one, or from before it was turned off.
     let _ = std::fs::remove_file(&path);
-    if !on {
+    if !on.dialogs && on.prompts.is_none() {
         return std::future::pending().await;
     }
     let listener = match bind(&fleet_dir, &path) {
         Ok(l) => l,
         Err(e) => {
-            tracing::warn!("answers to dialogs by question are off: {e:#}");
+            tracing::warn!(
+                "answers to dialogs by question and to permission prompts are off: {e:#}"
+            );
             return std::future::pending().await;
         }
     };
@@ -347,8 +399,8 @@ pub async fn listen(profiles: Arc<ProfileSet>, fleet_dir: PathBuf, on: bool, cha
         while hooks.try_join_next().is_some() {}
         match listener.accept().await {
             Ok((conn, _)) if hooks.len() < MAX_HOOKS && ours(&conn) => {
-                let (profiles, changed) = (profiles.clone(), changed.clone());
-                hooks.spawn(async move { serve(conn, &profiles, &changed).await });
+                let (profiles, changed, on) = (profiles.clone(), changed.clone(), on.clone());
+                hooks.spawn(async move { serve(conn, on, &profiles, &changed).await });
             }
             Ok(_) => {}
             Err(e) => {
@@ -368,10 +420,9 @@ impl Drop for Off<'_> {
 }
 
 fn bind(fleet_dir: &Path, path: &Path) -> anyhow::Result<UnixListener> {
-    use crate::fsutil::{ensure_private_dir, is_private_dir};
     use std::os::unix::fs::PermissionsExt;
-    // The pooltime home around it is private as well, whatever an older version made of this one.
-    if !ensure_private_dir(fleet_dir) && !fleet_dir.parent().is_some_and(is_private_dir) {
+    crate::fsutil::ensure_private_dir(fleet_dir);
+    if !private(fleet_dir) {
         anyhow::bail!("{} is not private to this user", fleet_dir.display());
     }
     let l = UnixListener::bind(path).with_context(|| format!("listen on {}", path.display()))?;
@@ -386,7 +437,7 @@ fn ours(conn: &UnixStream) -> bool {
 }
 
 /// One hook, from its first line until it is answered, let go or gone.
-async fn serve(conn: UnixStream, profiles: &ProfileSet, changed: &Notify) {
+async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &Notify) {
     let (read, mut write) = conn.into_split();
     let mut read = BufReader::new(read.take(MAX_LINE));
     let mut line = String::new();
@@ -398,6 +449,36 @@ async fn serve(conn: UnixStream, profiles: &ProfileSet, changed: &Notify) {
         return;
     };
     let dirs = profiles.all().iter().map(|p| p.dir.clone()).collect();
+    if prompt::call(&hook).is_some() {
+        let Some(reach) = on.prompts else { return };
+        if !prompt::plain(&line) {
+            return;
+        }
+        let write = tokio::sync::Mutex::new(write);
+        let held = async {
+            let whose = move || whose(&hook, dirs).map(|asked| (hook, asked));
+            if let Some((hook, asked)) = super::prompts::in_time(whose).await {
+                let prompts = profiles.prompts().clone();
+                let (gone, ways) = (gone(&mut read), (&reach, changed));
+                super::prompts::serve(&prompts, asked, &hook, &write, gone, ways).await;
+            }
+        };
+        // In the same task: an agent that hangs is silent.
+        let beats = async {
+            while write.lock().await.write_all(b"\n").await.is_ok() {
+                tokio::time::sleep(BEAT).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = held => {}
+            () = beats => {}
+        }
+        return;
+    }
+    if !on.dialogs {
+        return;
+    }
     let Ok(Some(asks)) = tokio::task::spawn_blocking(move || Asks::of(&hook, dirs)).await else {
         return;
     };
@@ -516,12 +597,11 @@ impl Asks {
         }
         let raw = hook.pointer("/tool_input/questions")?.clone();
         let names = names(&raw)?;
-        let transcript = Path::new(text("transcript_path")?).canonicalize().ok()?;
-        let dir = dirs.into_iter().find(|d| {
-            let projects = d.join("projects").canonicalize();
-            projects.is_ok_and(|p| transcript.starts_with(p))
-        })?;
-        let session = peek::canonical_session(&dir, text("session_id")?)?;
+        let Asked {
+            session,
+            transcript,
+            ..
+        } = whose(hook, dirs)?;
         let shown = peek::questions(&serde_json::json!({"questions": raw}));
         let apart = names.iter().collect::<std::collections::HashSet<_>>().len() == names.len();
         let apart = apart && dialog::distinct(&shown) && dialog::options_apart(&raw, &shown);
@@ -531,6 +611,22 @@ impl Asks {
             raw,
         })
     }
+}
+
+/// Which session of the fleet a hook's input is from: `None` for one of a profile this agent doesn't
+/// serve, and for one no job runs. Blocking.
+fn whose(hook: &Value, dirs: Vec<PathBuf>) -> Option<Asked> {
+    let text = |k: &str| hook.get(k).and_then(Value::as_str);
+    let transcript = Path::new(text("transcript_path")?).canonicalize().ok()?;
+    let dir = dirs.into_iter().find(|d| {
+        let projects = d.join("projects").canonicalize();
+        projects.is_ok_and(|p| transcript.starts_with(p))
+    })?;
+    Some(Asked {
+        session: peek::canonical_session(&dir, text("session_id")?)?,
+        dir,
+        transcript,
+    })
 }
 
 /// The questions' own texts.
@@ -573,10 +669,10 @@ async fn over(transcript: &Path, id: &str) {
 
 /// Whether a file changed since it was last asked about.
 #[derive(Default)]
-struct Changes(Option<(u64, Option<SystemTime>)>);
+pub(super) struct Changes(Option<(u64, Option<SystemTime>)>);
 
 impl Changes {
-    fn changed(&mut self, path: &Path) -> bool {
+    pub(super) fn changed(&mut self, path: &Path) -> bool {
         let now = std::fs::metadata(path)
             .ok()
             .map(|m| (m.len(), m.modified().ok()));
@@ -646,7 +742,10 @@ pub(super) mod tests {
             let listener = tokio::spawn(listen(
                 profiles.clone(),
                 fleet.clone(),
-                on,
+                Serves {
+                    dialogs: on,
+                    ..Serves::default()
+                },
                 Arc::new(Notify::new()),
             ));
             let rig = Rig {
@@ -708,14 +807,20 @@ pub(super) mod tests {
             c
         }
 
-        /// The dialog the session is reported with.
-        pub fn marked(&self) -> Option<String> {
+        /// The session as it is reported.
+        fn reported(&self) -> SessionInfo {
             let mut all = [SessionInfo {
                 session_id: SID.into(),
                 ..SessionInfo::default()
             }];
             self.profiles.dialogs().mark(&mut all);
-            all[0].dialog_hook.clone()
+            let [s] = all;
+            s
+        }
+
+        /// The dialog the session is reported with.
+        pub fn marked(&self) -> Option<String> {
+            self.reported().dialog_hook
         }
 
         async fn answer(&self, id: &str, answers: &[DialogAnswer]) -> CommandResult {
@@ -807,6 +912,25 @@ pub(super) mod tests {
         assert!(late.ok, "{late:?}");
         let other = rig.answer("t1", &color("Blue")).await;
         assert_eq!(other.error.as_deref(), Some(ANSWERED_FIRST));
+    }
+
+    #[tokio::test]
+    async fn a_session_with_hooks_beside_two_dialogs_says_so() {
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        let _first = rig.waiting("t1").await;
+        let mut other = questions();
+        other[0]["question"] = json!("Which size?");
+        rig.asks("t2", other.clone());
+        let mut input = rig.input();
+        input["tool_input"]["questions"] = other;
+        let second = rig.hook(&input).await;
+        until(|| rig.profiles.dialogs().held().len() == 2).await;
+        let s = rig.reported();
+        assert!(s.dialogs && s.dialog_hook.is_some(), "one can be answered");
+        drop(second);
+        until(|| !rig.reported().dialogs).await;
+        assert_eq!(rig.marked().as_deref(), Some("t1"));
     }
 
     #[tokio::test]
@@ -984,7 +1108,7 @@ pub(super) mod tests {
         let off = listen(
             rig.profiles.clone(),
             rig.fleet.clone(),
-            false,
+            Serves::default(),
             Arc::default(),
         );
         let off = tokio::spawn(off);

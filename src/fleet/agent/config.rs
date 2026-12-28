@@ -127,7 +127,7 @@ pub struct AgentConfig {
     /// `[dialogs]`: answers to each question of a session's dialog ([`super::dialogs`]).
     #[serde(default, skip_serializing_if = "DialogsConfig::is_default")]
     pub dialogs: DialogsConfig,
-    /// `[prompts]`: Claude Code's permission prompts ([`super::own_worktree`]).
+    /// `[prompts]`: Claude Code's permission prompts ([`super::prompts`], [`super::own_worktree`]).
     #[serde(default, skip_serializing_if = "PromptsConfig::is_default")]
     pub prompts: PromptsConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
@@ -171,6 +171,12 @@ pub struct CleanupConfig {
     /// Trim the usual build caches when they exist: Xcode DerivedData (40 GB), Gradle's build
     /// cache and transforms (20 GB each), cargo's registry cache (10 GB).
     pub builtin_caches: bool,
+    /// Below this much free disk, old builds and caches go until this much is free again
+    /// ([`super::cleanup::headroom`]). 0 turns it off.
+    pub keep_free_percent: u64,
+    /// A build or cache entry counts as old once nothing wrote to it for this many days (at
+    /// least 1). When those aren't enough, ones older than a day go too.
+    pub old_days: u64,
     /// `on` (the default), `report` (every cleaner plans and logs, nothing is deleted) or `off`.
     pub mode: CleanupMode,
     /// Cleaner ids turned off on this machine (`worktrees`, `build-output`, `caches`,
@@ -227,6 +233,8 @@ impl Default for CleanupConfig {
             caches: Vec::new(),
             build_output: true,
             builtin_caches: true,
+            keep_free_percent: 50,
+            old_days: 3,
             mode: CleanupMode::On,
             off: Vec::new(),
             report_only: Vec::new(),
@@ -382,14 +390,15 @@ impl DialogsConfig {
 }
 
 /// `[prompts]`: what the pooltime plugin's hook may do with Claude Code's permission prompts
-/// (`docs/fleet.md`, "Entering a worktree without asking"). Read by the hook each time, so a change
-/// counts at once.
+/// (`docs/fleet.md`, "Entering a worktree without asking" and "Allow and Deny from a view").
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PromptsConfig {
     /// In which projects entering a worktree of the session's own is answered yes
-    /// ([`super::own_worktree`]).
+    /// ([`super::own_worktree`]). Read by the hook each time, so a change counts at once.
     pub own_worktrees: OwnWorktrees,
+    /// A view can allow or deny a prompt ([`super::prompts`]). Off: the hook ends at once.
+    pub answers: bool,
 }
 
 /// `[prompts] own_worktrees`: `true` for every project on the machine, or a list of GitHub projects.

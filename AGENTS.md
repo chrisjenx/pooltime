@@ -14,6 +14,7 @@ cargo build                                   # debug binary at target/debug/poo
 cargo test                                    # unit + integration tests (also the harness crate's unit tests)
 cargo nextest run                             # the same as CI runs them: a process per test, so none disturbs another
 cargo test --test it proxy_anthropic::        # one integration-test module (tests/it/proxy_anthropic.rs)
+claude plugin test plugins/pooltime           # the plugin's hooks module (needs Claude Code)
 cargo build --profile debugging               # full debug info for a debugger (dev builds keep line tables only)
 cargo run -q -p pooltime --bin pooltime -- --help
 ```

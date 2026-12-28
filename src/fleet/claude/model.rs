@@ -9,6 +9,8 @@
 //! "Task 0 spike"). A stopped session is only patched: it starts on the new flags with its next
 //! message. A session mid-turn keeps the change pending until the turn ends
 //! ([`ClaudeCli::apply_pending`]).
+//!
+//! What `fleet_tune` sets is another thing: no restart, and the flags stay ([`super::tune`]).
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -23,7 +25,7 @@ use super::jobfiles::valid_job_id;
 use super::state::JobState;
 use super::ClaudeCli;
 use crate::fleet::proto::{
-    model_change, valid_effort, ModelInfo, PendingModel, SessionInfo, SessionState,
+    model_change, valid_effort, ModelInfo, PendingModel, SessionInfo, SessionState, Tuned,
 };
 
 /// The end of a transcript read for its last answer; widened once when it holds none.
@@ -77,11 +79,21 @@ pub fn flag_value(flags: &[String], flag: &str) -> Option<String> {
     found.filter(|v| !v.is_empty() && !v.starts_with('-'))
 }
 
+/// The model a session with `flags` was given: `None` also for Claude Code's default, which
+/// `claude respawn` writes out as `--launch-model-request default --model <id>`.
+pub fn model_flag(flags: &[String]) -> Option<String> {
+    let is_default = |f: &str| flag_value(flags, f).as_deref() == Some("default");
+    flag_value(flags, "--model")
+        .filter(|_| !is_default("--launch-model-request") && !is_default("--model"))
+}
+
 /// The model and effort of a transcript's last answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Answer {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The tokens the conversation had with it.
+    pub context: Option<u64>,
 }
 
 type Cache = HashMap<PathBuf, (u64, Option<SystemTime>, Answer)>;
@@ -158,6 +170,17 @@ fn answer_of(line: &str) -> Option<Answer> {
             .and_then(Value::as_str)
             .filter(|e| !e.is_empty())
             .map(str::to_owned),
+        context: row.get("message").and_then(|m| m.get("usage")).map(|u| {
+            [
+                "input_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+                "output_tokens",
+            ]
+            .iter()
+            .filter_map(|k| u.get(*k)?.as_u64())
+            .sum()
+        }),
     })
 }
 
@@ -181,20 +204,33 @@ fn pending() -> std::sync::MutexGuard<'static, HashMap<String, Pending>> {
     PENDING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The session's [`ModelInfo`] from its job file and transcript, with its pending change.
-pub fn info(session_id: &str, job: Option<&JobState>, transcript: Option<&Path>) -> ModelInfo {
+/// The session's [`ModelInfo`] from its job file and transcript, with its pending change and what
+/// `fleet_tune` set ([`super::tune::current`]).
+pub fn info(
+    session_id: &str,
+    job: Option<&JobState>,
+    transcript: Option<&Path>,
+    tuned: Option<Tuned>,
+) -> ModelInfo {
     let answer = transcript.map(last_answer).unwrap_or_default();
     let flags = job.map(|j| j.respawn_flags.as_slice()).unwrap_or_default();
     ModelInfo {
         model: answer.model,
         effort: answer.effort,
-        model_flag: flag_value(flags, "--model"),
+        model_flag: model_flag(flags),
         effort_flag: flag_value(flags, "--effort"),
         effort_fixed_by: job
             .and_then(|j| j.effort_env.as_ref())
             .map(|_| "CLAUDE_CODE_EFFORT_LEVEL".to_owned()),
         pending: pending_of(session_id),
+        context_tokens: answer.context,
+        tuned,
     }
+}
+
+/// What the user set in a view for the session, still waiting for its work to end.
+pub(super) fn waiting(session_id: &str) -> Option<PendingModel> {
+    pending_of(session_id).filter(|p| p.error.is_none())
 }
 
 fn pending_of(session_id: &str) -> Option<PendingModel> {
@@ -394,7 +430,9 @@ impl ClaudeCli {
         let (dir, j) = (self.resolved_config_dir(), job.to_owned());
         let (m, e) = (model.map(str::to_owned), effort.map(str::to_owned));
         let patched = tokio::task::spawn_blocking(move || {
-            super::jobfiles::set_flags(&dir, &j, m.as_deref(), e.as_deref())
+            super::jobfiles::set_flags(&dir, &j, m.as_deref(), e.as_deref())?;
+            // The user's choice ends what a session set.
+            super::tune::picked(&dir, &j, m.is_some(), e.is_some())
         })
         .await
         .map_err(anyhow::Error::from)

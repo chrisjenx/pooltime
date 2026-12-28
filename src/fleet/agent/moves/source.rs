@@ -1154,9 +1154,14 @@ fn make_pack(
         move_id: rec.id.clone(),
         session_id: sid.to_owned(),
         name,
-        // As it was started (`opus[1m]` keeps its context size); else its last answer's.
+        // As it was started (`opus[1m]` keeps its context size); else its last answer's, unless
+        // that was on what `fleet_tune` set.
         model: flags
             .model
+            .or_else(|| {
+                let job = rec.job_id.as_deref()?;
+                crate::fleet::claude::tune::own_model(cfg, job)
+            })
             .or_else(|| conversation::last_model(&transcript)),
         effort: flags.effort,
         from_machine: machine.to_owned(),
@@ -1192,6 +1197,7 @@ fn make_pack(
             git: Some(git_way),
             conversation_id: Some(ids.now.clone()),
             other_ids: ids.others(),
+            tune: (rec.job_id.as_deref()).and_then(|j| crate::fleet::claude::tune::carry(cfg, j)),
             deps: None,
         },
     };

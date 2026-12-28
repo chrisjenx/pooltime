@@ -404,3 +404,117 @@ Sleeping sessions, checked against Claude Code 2.1.358 (2026-12-24), same setup:
     delivered (0.4 s after the send) to the session with its conversation, as fact 13 says.
 19. An entry whose `status` Claude Code doesn't know (`asleep`) is listed without a state and is
     messageable.
+
+## Changing a running session's model and effort: Claude Code 2.1.358 (2026-12-27)
+
+For `fleet_tune` (docs/fleet.md, "Model and effort"): can a plugin's `turn.step` hook send a
+session's requests on another model and effort, with no restart? Yes. Checked with background
+sessions on a throwaway `CLAUDE_CONFIG_DIR`, reading the model and effort of each request in the
+transcripts. The hook is `plugins/pooltime/hooks/tune.js`; it reads a file in the job's folder
+(`$CLAUDE_JOB_DIR`) at each step.
+
+1. `next({ ...e, model, effort })` changes the next request, also in the middle of a turn. Aliases
+   work, so do ids with `[1m]`. `respawnFlags`, `/model` and the profile's settings keep what they
+   had.
+2. **An effort changes only with a turn's first request.** On the requests after tool results the
+   effort the turn began with stays in force, whatever the hook asks for and also when the model
+   changes there (as the types say of models that take an effort per message: all three tried). A
+   row added with `$.session.append` doesn't help.
+3. Subagents' steps carry `agentId`; left alone, they ran on the model they were given. One given no
+   model runs on the session's own, not on the tuned one.
+4. A background shell ran on through every change. The file, and with it the choice, holds after
+   `claude respawn` (same job folder) and `/clear`.
+5. Thinking blocks of one model in a conversation that goes on with another are no problem: one turn
+   went Sonnet, Haiku, Opus between its tool calls. The first request on another model reads the
+   conversation without its cache; back on the earlier one, its cache was still used.
+6. When the hook throws, the request goes out as Claude Code made it. When it takes too long, the
+   same after 40 s; when it hangs its worker, after 20 s, and it is off until the session's process
+   restarts.
+7. **A model that can't answer ends the turn**: one that doesn't exist, and one whose window the
+   conversation outgrew. The step's result then has `stopReason: null` and nothing but `engine`
+   chunks came. Calling `next(e)` again from the hook gets the answer from the session's own model,
+   and the error isn't recorded when its chunks weren't passed on (a conversation of 317k tokens,
+   tuned to a model of 200k).
+8. **Compaction knows nothing of the hook.** The window it goes by is that of the model Claude Code
+   takes for the session's own (`$.session.usage({ breakdown })` names it), so a conversation can
+   outgrow a smaller tuned model without being compacted. That model writes the summary too.
+9. Claude Code's own fallback (`--fallback-model`) is a step of its own whose `e.model` differs from
+   `$.session.model()`.
+10. **`$CLAUDE_JOB_DIR` doesn't say whose process it is**: a `claude -p` in a session's Bash has it
+    too. Claude Code's record of the process does (`sessions/<pid>.json` in the config folder, there
+    at `session.start`): `jobId` names the job, and is missing for such a `claude -p`.
+    `sh -c 'echo $PPID'` from the hook gives the pid, the one that `claude agents` lists.
+11. What the owner picks: `/model`, `/effort` and their pickers print `Set model to …`, `Set effort
+    level to …`, `Effort level set to auto` or `Effort set to auto for this session` through the
+    `session.append` door `command`, also when the pick is what the session had. The row is a `user` one,
+    or a `system` one while a turn runs or a dialog is open. Without a pick they print something else
+    (`Kept model as …`, `Usage: …`, `… not found`). `classic.PostModelSwitch` fires only when the
+    model differs. The pick is in `respawnFlags` right after; `auto` and `default` take the flag out.
+12. An installed plugin's hooks module loads in background sessions (`modules` in `hooks.json`),
+    behind a switch Anthropic can turn off (`tengu_plugin_hooks_modules` in the debug log). So the
+    hook leaves its pid in the job's folder, and the agent refuses a session whose process didn't.
+13. Claude Code 2.0.76, which has no function hooks, loads the plugin as before: its four shell hooks
+    and its skills, no error. 2.1.353 loads the module too.
+14. **A session without `--model` in its `respawnFlags` can wake up on the tuned model as its own.**
+    Claude Code takes the model of the transcript's last answer: `$.session.model()` at
+    `session.start` is then the tuned one, from the second wake after the tune, and calling `next(e)`
+    again goes to the same dead model. Seen with an endpoint of our own and an API key; not in six
+    wakes through the pool. So the hook writes down what the session had before, and the models it was
+    set to, ahead of the first tuned request: a session that wakes up on one of those, with no flag
+    that names it, goes on with what it had before.
+    Checked: tuned asleep, two wakes, then the model dead for two wakes: each time the session's own
+    model answered, the tune ended after the second, and the next wake was on its own model again.
+    With `model` in the profile's settings, Claude Code puts `--model` into the flags by itself; a
+    session that had none still runs on its last answer's model at that wake, on the flag's at the next.
+15. `claude --bg --resume <id>` starts the job in a folder that is there already and leaves the files
+    in it, so a move can bring the tune's files before the process starts.
+16. **`default` is no model for the hook**: `next({ ...e, model: "default" })` sends the word as it is.
+    As a flag it works: a start or `claude respawn` with `--model default` turns it into
+    `--launch-model-request default --model <id>`, Claude Code's default, passing over the profile's
+    `model` setting. Taking the flag out does not give the default: the session wakes up on its last
+    answer's model. After `/model default` in the session, `$.session.model()` is the resolved one, and
+    the flag is gone.
+17. **What the hook costs.** Loading any hooks module, an empty one too: 15 MB more memory in `claude -p`,
+    35 MB in a background session. A `turn.step` hook: about 0.1 ms of CPU for each streamed piece
+    (3000 pieces: 250 ms, against 70 ms without), also when it only passes the stream on, throws or
+    returns at once. It must be an async generator (a function that returns `next(e)` isn't loaded),
+    and `on` works only in `register` and during `session.start`. So the hook asks for `turn.step` at
+    `session.start`, and only in a process that is a job's own: other processes pay nothing per piece.
+    A job pays it always, else a running session couldn't be tuned.
+
+## The PermissionRequest hook: Claude Code 2.1.358 (2026-12-27)
+
+Recorded for answers to permission prompts (`docs/fleet.md`, "Entering a worktree without asking" and "Allow and Deny
+from a view"). Checked on macOS with `claude --bg` sessions of a small model in a scratch repository, with a sandbox
+`CLAUDE_CONFIG_DIR` and test plugins loaded with `--plugin-dir`, never a live profile. These are Claude Code internals
+and may change in a release.
+
+1. The input has `session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode` (`default` for manual, `auto`),
+   `effort`, `model`, `context_window`, `hook_event_name`, `tool_name` and `tool_input` (the whole call, `description`
+   included). Most calls have `permission_suggestions` too (`EnterWorktree` had none).
+2. A subagent's hook has the same, with the session's own `session_id` and `transcript_path`, and `agent_id` and
+   `agent_type` beside them. `cwd` is the folder of whoever asks. The subagent's own rows are in
+   `<transcript without .jsonl>/subagents/agent-<agent_id>.jsonl`.
+3. There is no `tool_use_id`, and nothing of the reason that the prompt shows ("permission-root relocation to … that
+   this session can't confirm as its own"). `prompt_id` is the user's message, the same for every prompt of a turn.
+4. A hook's output goes to the prompt it was started for. `{"behavior": "allow"}` alone is enough for `EnterWorktree`
+   and `Bash`, for a subagent in auto mode too, and after a wait of 50 s.
+5. `EnterWorktree` asks for a worktree nested in another one (`.claude/worktrees/a/.claude/worktrees/b`) when the
+   session was started neither in `a` nor in the main checkout, and for one outside `.claude/worktrees/`. It doesn't
+   ask for one right in the project's `.claude/worktrees/`, nor for one nested in the session's own.
+6. While the hook of the session's own call waits, the prompt is there and usable. The hook hears nothing when it is
+   answered there: no signal, and its input stays as it was.
+7. **While the hooks of a background subagent's call wait, the prompt is not shown.** The session is `busy` all the
+   time, and `claude agents` lists it as `working`. The prompt comes up as soon as the hooks are done with no decision.
+8. Stopping such a subagent ends its waiting hook with SIGTERM.
+9. Two calls that ask at once each start their hooks (two `WebFetch` in one message, two subagents), and the prompts
+   come one after the other (`1 of 2`). Two `Bash` calls in one message asked one by one.
+10. `sessions/<pid>.json` has `status: "waiting"` and `waitingFor: "permission prompt"` while a prompt is shown, also
+    between two of them, and `busy` right after the last answer.
+11. The same file has `unwatched: true` while nobody has the session open. The field is gone within a second of
+    `claude attach`, and of opening it from `claude agents`, which runs no `attach`; the list alone changes nothing.
+12. The call's row is in the transcript while its prompt is open only sometimes (seen for `Bash` and `WebFetch`, not
+    for `Write` or two `Bash` calls at once). A `PreToolUse` hook for the tool makes sure of it (see the note on
+    question dialogs in `docs/fleet.md`).
+13. The matcher is a JavaScript regular expression once it has other characters than letters, digits, `_` and `|`:
+    `^(?!AskUserQuestion$|ExitPlanMode$)` leaves those two out.

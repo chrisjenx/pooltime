@@ -133,6 +133,9 @@ pub mod capability {
     /// Changes a session's model and effort ([`super::Command::SetModel`]), reports
     /// [`super::SessionInfo::model_info`] and takes a dispatch's `effort`.
     pub const SESSION_MODEL: &str = "session_model";
+    /// Sends a session's requests on another model and effort without a restart
+    /// ([`super::Command::Tune`]) and reports [`super::ModelInfo::tuned`].
+    pub const TUNE: &str = "tune";
     /// Respawns sessions on the installed Claude Code ([`super::Command::Respawn`]) and reports
     /// [`super::SessionInfo::claude`].
     pub const RESPAWN: &str = "respawn";
@@ -142,6 +145,10 @@ pub mod capability {
     /// Code's hook waits beside it ([`super::SessionInfo::dialog_hook`]); listed while the agent
     /// listens for the hooks.
     pub const DIALOG_ANSWERS: &str = "dialog_answers";
+    /// Takes Allow or Deny for a permission prompt ([`super::Command::AnswerPrompt`]) where Claude
+    /// Code's hook waits beside it ([`super::SessionInfo::prompt_hooks`]), and says what it asks
+    /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks.
+    pub const PROMPT_ANSWERS: &str = "prompt_answers";
     /// Delivers a reply once however often it is sent ([`super::Command::Reply`]'s `send_id`),
     /// also over a restart of the agent and a move of the session.
     pub const REPLY_ONCE: &str = "reply_once";
@@ -486,6 +493,9 @@ pub struct Resources {
     pub cleaned: Vec<Cleanup>,
     /// Sum of the sizes of the worktrees the cleanup policy would remove.
     pub reclaimable_bytes: Option<u64>,
+    /// What takes the disk's space, largest first; empty until measured, and from older agents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disk_use: Vec<DiskUse>,
     /// Slash commands and skills installed here (user, plugin, and per repo).
     pub commands: Vec<CommandInfo>,
     /// Claude Code files shared with the other machines; `None` when sharing is off.
@@ -495,6 +505,17 @@ pub struct Resources {
     /// `None` off macOS and from older agents. Never a value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secrets_login: Option<SecretsLoginStatus>,
+}
+
+/// The space one tool's files take ([`Resources::disk_use`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskUse {
+    /// `Gradle`, `Android emulators`, `Worktrees`, ...
+    pub name: String,
+    pub bytes: u64,
+    /// The cleanup removes old ones by itself.
+    pub trimmed: bool,
 }
 
 /// Where a machine's Bitwarden login for `pooltime secrets` comes from (`docs/secrets.md`).
@@ -790,10 +811,32 @@ pub struct SessionInfo {
     /// question ([`Command::Answer`]). `None`: no hook waits, or an older agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialog_hook: Option<String>,
+    /// The permission prompts that a hook waits beside, to allow or deny them
+    /// ([`Command::AnswerPrompt`]), the oldest first: their ids alone. What they ask only a view is
+    /// told, when it asks ([`Command::Prompts`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prompt_hooks: Vec<String>,
     /// The board of questions the session published for its owner. `None`: it has none, or an
     /// older agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<SessionBoard>,
+    /// The question dialog it waits at, by the id of its call, where its transcript shows exactly
+    /// one open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
+    /// Several question dialogs of it are open: which of them it waits at, nobody
+    /// knows. A hook may still wait beside one ([`SessionInfo::dialog_hook`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialogs: bool,
+    /// `blocked` only by Claude Code's reading of its text, while its own live board says what it
+    /// asks: no wait, so go by its activity. Set by the server, for views.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guessed: bool,
+    /// Another session has what this one waits for on its board, or may put it there soon
+    /// ([`With::pending`]): it doesn't need its owner for that itself. The server's to say: what an
+    /// agent reports here is ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
     /// What the session needs from its owner, though it may still be working. The server's to
     /// say: what an agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -886,7 +929,12 @@ impl Default for SessionInfo {
             claude: None,
             automated: None,
             dialog_hook: None,
+            prompt_hooks: Vec::new(),
             board: None,
+            dialog: None,
+            dialogs: false,
+            guessed: false,
+            with: None,
             needs_you: None,
             shell_waits: Vec::new(),
             only_shell: false,
@@ -910,9 +958,68 @@ pub struct SessionBoard {
     pub version: String,
     /// The file on the session's machine.
     pub path: String,
+    /// It was written lately ([`BOARD_LIVE`]): whoever keeps it is still at it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
+    /// The sessions it looks after, while it is live. With `covers`, for the server to make
+    /// [`SessionInfo::with`] of; not sent on to views.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manages: Vec<String>,
+    /// The waits of other sessions that it has, while it is live.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<Cover>,
     /// Fields from a newer agent, passed through as [`SessionInfo::extra`].
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// How long after its last write a board is live.
+pub const BOARD_LIVE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// One wait of another session that a board has ([`SessionBoard::covers`]), named by exactly one
+/// of the three.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cover {
+    /// Any id the session goes by ([`SessionInfo::is`]).
+    pub session: String,
+    /// The dialog, by the id of its call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
+    /// The [`start_of`] what the session [`SessionInfo::needs`], for a question in its text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
+    /// The [`start_of`] what its agent's flag asks for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
+}
+
+/// Without what the session asks.
+impl std::fmt::Debug for Cover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cover")
+            .field("session", &self.session)
+            .field("dialog", &self.dialog)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a [`Cover`] names a wait by: `text` with its white space squashed, its first 300
+/// characters.
+pub fn start_of(text: &str) -> String {
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    one.chars().take(300).collect()
+}
+
+/// The session whose board has what another one waits for ([`SessionInfo::with`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct With {
+    pub name: String,
+    pub session: String,
+    /// Not on its board yet: a dialog that just came up in a session it looks after.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// Without the title: a board's text is never logged.
@@ -921,6 +1028,7 @@ impl std::fmt::Debug for SessionBoard {
         f.debug_struct("SessionBoard")
             .field("waiting", &self.waiting)
             .field("version", &self.version)
+            .field("live", &self.live)
             .finish_non_exhaustive()
     }
 }
@@ -1067,6 +1175,44 @@ pub struct ModelInfo {
     /// A change waiting for the session's turn to end, or the last one that failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingModel>,
+    /// How large the conversation was at its last answer, in tokens: what another model has to
+    /// read anew.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// What `fleet_tune` set for it, while that holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tuned: Option<Tuned>,
+}
+
+/// What the session's requests go out on since a `fleet_tune` ([`Command::Tune`]), over its own
+/// model and effort ([`ModelInfo::tuned`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tuned {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// What it ran on before.
+    pub from: ModelEffort,
+    /// Who set it: a session's name, or its machine.
+    pub by: String,
+    /// When (unix ms).
+    pub at: u64,
+    /// Since when it is off, as its requests went unanswered: the session is back on its own
+    /// (unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<u64>,
+}
+
+/// A model and an effort, as far as known.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelEffort {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// A model or effort change the agent applies when the session's turn ends
@@ -1093,6 +1239,9 @@ pub mod model_change {
     pub const NEXT_START: &str = "next_start";
     /// The session is mid-turn; the agent restarts it on the new choice when the turn ends.
     pub const AFTER_TURN: &str = "after_turn";
+    /// The running session's next model request goes out on it, without a restart
+    /// ([`Command::Tune`](super::Command::Tune)).
+    pub const NEXT_REQUEST: &str = "next_request";
 }
 
 /// The effort levels a session can be set to ([`Command::SetModel`], a dispatch's `effort`).
@@ -1526,6 +1675,9 @@ pub mod server_capability {
     /// it was `answered` in its session (listed under `answered`); keeps a job the owner put off
     /// (`later`, listed under `jobs`); takes `POST /fleet/v1/assistant/items/{id}/looked`.
     pub const ASSISTANT_DIALOG: &str = "assistant_dialog";
+    /// Shows a session's permission prompts to the owner's views and takes Allow or Deny for one
+    /// (`/fleet/v1/sessions/{id}/prompt`), on machines with [`super::capability::PROMPT_ANSWERS`].
+    pub const PROMPT_ANSWERS: &str = "prompt_answers";
     /// Pages a transcript from a given time (`GET …/transcript_page?at=`), on machines with
     /// [`super::capability::TRANSCRIPT_AT`].
     pub const TRANSCRIPT_AT: &str = "transcript_at";
@@ -4271,6 +4423,21 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
+    /// What the session's permission prompts ask that a hook waits beside ([`PermissionPrompt`]).
+    /// Only sent for a view, to agents listing [`capability::PROMPT_ANSWERS`].
+    Prompts {
+        session_id: String,
+    },
+    /// Allow or deny the open permission prompt `prompt` ([`PermissionPrompt::id`]) this once,
+    /// through the hook that waits beside it; `digest` is the one of what the owner was shown.
+    /// Refused with [`MOVED_ON`], [`ANSWERED_FIRST`], [`NO_HOOK`], [`STOPPED_FOR_MOVE`] or
+    /// [`BAD_ANSWER`]. Only sent for a view, to agents listing [`capability::PROMPT_ANSWERS`].
+    AnswerPrompt {
+        session_id: String,
+        prompt: String,
+        digest: String,
+        allow: bool,
+    },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
     /// ends); a stopped session starts on them with its next message.
@@ -4280,6 +4447,18 @@ pub enum Command {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+    },
+    /// Send the session's requests on another model and/or effort from the next one on
+    /// (`fleet_tune`), without a restart and with its own flags as they are. Refused where the
+    /// session runs without the pooltime plugin's hook.
+    Tune {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        /// Who asks ([`Tuned::by`]).
+        by: String,
     },
     /// Restart the session on the installed Claude Code (now, or when its work ends).
     Respawn {
@@ -4637,7 +4816,11 @@ impl Command {
             Command::SetOrder { .. } => Some(capability::ORDER),
             Command::Reply { .. } => Some(capability::REPLY),
             Command::Answer { .. } => Some(capability::DIALOG_ANSWERS),
+            Command::Prompts { .. } | Command::AnswerPrompt { .. } => {
+                Some(capability::PROMPT_ANSWERS)
+            }
             Command::SetModel { .. } => Some(capability::SESSION_MODEL),
+            Command::Tune { .. } => Some(capability::TUNE),
             Command::Respawn { .. } => Some(capability::RESPAWN),
             Command::MovePin { .. } => Some(capability::PIN),
             Command::ReadFile { .. } => Some(capability::FILES),
@@ -4719,6 +4902,9 @@ pub struct CommandResult {
     /// [`Command::Peek`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peek: Option<pooltime_plugin::Peek>,
+    /// [`Command::Prompts`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<Vec<PermissionPrompt>>,
     /// [`Command::Transcript`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<super::transcript::TranscriptPage>,
@@ -4754,6 +4940,9 @@ pub struct CommandResult {
     /// [`Command::SetModel`]'s and [`Command::Respawn`]'s answer: a [`model_change`] value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_change: Option<String>,
+    /// [`Command::Tune`]'s answer: what came of earlier choices, in sentences for the caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// [`Command::MoveSurvey`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub move_survey: Option<MoveSurvey>,
@@ -4768,6 +4957,115 @@ pub struct CommandResult {
     /// one that couldn't be tried.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+}
+
+/// A permission prompt that a hook waits beside, as a view is shown it.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PermissionPrompt {
+    pub id: String,
+    /// Which call it is for, to send back with the answer.
+    pub digest: String,
+    /// The tool, as Claude Code names it (`Bash`, `mcp__server__tool`).
+    pub tool: String,
+    /// The whole call, field by field.
+    pub input: Vec<PromptField>,
+    /// The folder it is made in.
+    pub cwd: String,
+    /// The kind of subagent that asks (`general-purpose`); `None` for the session itself. The session
+    /// shows a subagent's prompt only once somebody opens it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// When it was asked (unix ms).
+    pub asked_at: u64,
+    /// Whether it can be allowed from a view: only when all of it is shown. Deny always works.
+    pub allowable: bool,
+    /// Why it can't be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<PromptGap>,
+    /// What is easily overlooked in it, though it is all there: [`HINT_BLANK_RUN`],
+    /// [`HINT_ODD`], or one that a newer agent knows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
+}
+
+/// Three blank lines or 40 columns of blanks in a row: what comes after may be out of sight.
+pub const HINT_BLANK_RUN: &str = "blank_run";
+/// A character that isn't ASCII stands in a word, path or option with ones that are
+/// ([`PromptField::odd`]): it may only look like another.
+pub const HINT_ODD: &str = "odd_characters";
+
+/// What it asks stays out of logs.
+impl std::fmt::Debug for PermissionPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PermissionPrompt")
+            .field("id", &self.id)
+            .field("allowable", &self.allowable)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One field of a call that asks for permission.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptField {
+    pub name: String,
+    /// What it is: a text `5` and the number look the same in `text`.
+    #[serde(rename = "type")]
+    pub kind: PromptType,
+    /// A text as it is, anything else as JSON.
+    pub text: String,
+    /// How long `text` is, in characters (Unicode scalar values).
+    pub length: usize,
+    /// How many lines it has: one more than its line ends.
+    pub lines: usize,
+    /// The characters in `text` that [`HINT_ODD`] is about, 200 at most.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub odd: Vec<OddChar>,
+}
+
+/// One that isn't ASCII among some that are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OddChar {
+    /// How many characters (Unicode scalar values) stand before it.
+    pub at: usize,
+    pub char: char,
+}
+
+/// The JSON type of a [`PromptField`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptType {
+    #[default]
+    String,
+    Number,
+    Boolean,
+    Null,
+    Array,
+    Object,
+}
+
+/// What a [`PermissionPrompt`] lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptGap {
+    /// Something in it looks like a credential and is masked.
+    Hidden,
+    /// It has characters that don't show, or not as what they are.
+    Unseen,
+    /// It is too long.
+    Cut,
+    /// Said by a newer agent.
+    #[serde(other)]
+    Other,
+}
+
+/// `GET /fleet/v1/prompts`'s answer to a machine: the prompts of its sessions
+/// ([`SessionInfo::prompt_hooks`]) that the server lists for the owner's views now.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptsListed {
+    pub ids: Vec<String>,
 }
 
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.
@@ -6622,6 +6920,11 @@ mod tests {
                     reason: "merged, clean, idle 2d".into(),
                 }],
                 reclaimable_bytes: Some(1 << 20),
+                disk_use: vec![DiskUse {
+                    name: "Gradle".into(),
+                    bytes: 20 << 30,
+                    trimmed: true,
+                }],
                 commands: vec![CommandInfo {
                     name: "deploy".into(),
                     kind: "skill".into(),

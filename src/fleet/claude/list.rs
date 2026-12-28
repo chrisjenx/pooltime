@@ -6,7 +6,8 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::{activity, pins, state, ClaudeCli};
-use crate::fleet::proto::{SessionInfo, SessionState, SessionStatus};
+use crate::fleet::proto::{Activity, ActivityKind, SessionInfo, SessionState, SessionStatus};
+use crate::fleet::server::covers;
 
 impl ClaudeCli {
     /// Every session Claude Code knows about, newest information first-class: documented fields
@@ -16,16 +17,16 @@ impl ClaudeCli {
         let config_dir = self.resolved_config_dir();
         let scanner = self.prs.clone();
         let boards = self.boards.clone();
+        let dialogs = self.dialogs.clone();
         *self.everyone.lock().unwrap_or_else(|e| e.into_inner()) = everyone(&out);
         // Job files are read per session and a transcript's first scan can read tens of MB:
         // keep both off the async workers.
         let rows = tokio::task::spawn_blocking(move || {
-            let mut rows: Vec<_> = parse_rows(&out, &config_dir)?
-                .into_iter()
-                .map(|r| (r.info, r.transcript))
-                .collect();
+            let mut rows = parse_rows(&out, &config_dir)?;
+            boards.apply(&config_dir, rows.iter_mut().map(|r| &mut r.info));
+            let mut rows: Vec<_> = rows.into_iter().map(Row::by_its_board).collect();
             scanner.apply(&config_dir, &mut rows);
-            boards.apply(&config_dir, rows.iter_mut().map(|(info, _)| info));
+            dialogs.apply(&mut rows);
             anyhow::Ok(rows)
         })
         .await
@@ -143,9 +144,20 @@ struct Row {
     running: bool,
     /// The id `claude agents` listed it under.
     listed: String,
+    /// What it does while it is blocked, if that is only a guess.
+    otherwise: Option<Activity>,
 }
 
 impl Row {
+    /// The session and its transcript, once its board is known: blocked only by a guess, it says
+    /// what it does otherwise ([`covers::guessed`]).
+    fn by_its_board(mut self) -> (SessionInfo, Option<PathBuf>) {
+        if covers::guessed(&self.info) {
+            self.info.activity = self.otherwise;
+        }
+        (self.info, self.transcript)
+    }
+
     /// Whether `id` is this session's id or one of its aliases.
     fn is(&self, id: &str) -> bool {
         self.info.session_id == id || self.aliases.iter().any(|a| a == id)
@@ -279,19 +291,24 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         .or_else(|| text("name"))
         .unwrap_or_default();
     let started_at = obj.get("startedAt").and_then(Value::as_u64);
-    let activity = activity::derive(activity::Signals {
-        state: Some(state),
-        status,
-        job: job.as_ref(),
-        transcript_ms: transcript.as_deref().and_then(modified_ms),
-        started_ms: started_at,
-        now_ms: now_ms(),
+    let transcript_ms = transcript.as_deref().and_then(modified_ms);
+    let derive = |state| {
+        activity::derive(activity::Signals {
+            state: Some(state),
+            status,
+            job: job.as_ref(),
+            transcript_ms,
+            started_ms: started_at,
+            now_ms: now_ms(),
+        })
+    };
+    let activity = derive(state);
+    let otherwise = (state == SessionState::Blocked).then(|| match status {
+        Some(SessionStatus::Busy) => activity::plain(ActivityKind::Active, "working", None),
+        // Its turn is over.
+        _ => derive(SessionState::Done)
+            .unwrap_or_else(|| activity::plain(ActivityKind::Idle, "idle", transcript_ms)),
     });
-    let model_info = Some(super::model::info(
-        &session_id,
-        job.as_ref(),
-        transcript.as_deref(),
-    ));
     // A pooltime peer stand-in for the session (moved to another machine, its job not yet
     // removed here) shares its ids, so Claude Code may list the stand-in's pid on the job:
     // that is not the session running here.
@@ -300,6 +317,19 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         .and_then(Value::as_u64)
         .and_then(|p| u32::try_from(p).ok())
         .filter(|p| !crate::fleet::peers::entry::is_standin(&config_dir.join("sessions"), *p));
+    let model_info = Some(super::model::info(
+        &session_id,
+        job.as_ref(),
+        transcript.as_deref(),
+        super::tune::current(
+            config_dir,
+            &job_id,
+            job.as_ref()
+                .map(|j| j.respawn_flags.as_slice())
+                .unwrap_or_default(),
+            pid,
+        ),
+    ));
     // A process that has ended leaves its shells in the job file.
     let background = job
         .as_ref()
@@ -311,7 +341,12 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         claude: super::refresh::info(config_dir, pid, &job_id),
         automated: None,
         dialog_hook: None,
+        prompt_hooks: Vec::new(),
         board: None,
+        dialog: None,
+        dialogs: false,
+        guessed: false,
+        with: None,
         needs_you: None,
         shell_waits: Vec::new(),
         only_shell: false,
@@ -366,6 +401,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         transcript,
         aliases,
         listed: listed_id,
+        otherwise,
     })
 }
 
@@ -392,7 +428,6 @@ fn status_of(s: &str) -> SessionStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::proto::ActivityKind;
 
     const REAL: &str = r#"[
       {"pid":65667,"id":"37278fab","cwd":"/Users/x/repo","kind":"background","startedAt":1796073776760,
@@ -722,6 +757,37 @@ mod tests {
         let asks = &list[1];
         assert_eq!(asks.state, SessionState::Blocked);
         assert_eq!(asks.activity, None);
+    }
+
+    #[test]
+    fn a_wait_guessed_beside_a_live_board_says_what_it_does() {
+        use crate::fleet::proto::SessionBoard;
+        let of = |status: &str, kinds: &str, live: bool| {
+            let json = format!(
+                r#"[{{"pid":1,"id":"lead0001","cwd":"/Users/me/a","kind":"background","startedAt":1,
+                    "sessionId":"s-lead","name":"lead","status":"{status}","state":"blocked"}}]"#
+            );
+            let dir = config_with_job(
+                "lead0001",
+                &format!(
+                    r#"{{"state":"blocked","tempo":"blocked","needs":"answer the question there",
+                        "inFlight":{{"tasks":1,"queued":0,"kinds":[{kinds}],"drainableMonitors":0}}}}"#
+                ),
+            );
+            let mut row = parse_rows(&json, dir.path()).unwrap().remove(0);
+            row.info.board = Some(SessionBoard {
+                live,
+                ..Default::default()
+            });
+            let (s, _) = row.by_its_board();
+            assert_eq!(s.state, SessionState::Blocked);
+            s.activity.map(|a| a.kind)
+        };
+        let both = r#""session_cron","shell""#;
+        assert_eq!(of("busy", "", true), Some(ActivityKind::Active));
+        assert_eq!(of("idle", both, true), Some(ActivityKind::Background));
+        assert_eq!(of("idle", both, false), None);
+        assert_eq!(of("waiting", both, true), None);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use super::reply::Reply;
 use super::{clock, item_label, AItem, App, Confirm, State, ViewMode, AGREE_AFTER};
 use crate::fleet::proto::FleetSession;
 use crate::fleet::view::app::{referenced, Action};
-use crate::fleet::view::model::{move_under_way, needs_input, work_group, Group};
+use crate::fleet::view::model::{asks, move_under_way, work_group, Group};
 use crate::fleet::view::newest::{Passed, Place};
 
 /// How long an answer given on a project's page waits before it goes: `u` takes it back. A flag
@@ -955,7 +955,7 @@ impl App {
     /// The question that is open in the session of `item` now, where the view knows it.
     fn asked_now(&self, item: &AItem) -> Option<String> {
         let s = self.assistant_session_of(item)?;
-        let needs = s.info.needs.as_deref().filter(|_| needs_input(&s.info))?;
+        let needs = s.info.needs.as_deref().filter(|_| asks(&s.info))?;
         let q = super::one_line(needs.strip_prefix("answer: ").unwrap_or(needs));
         (!q.is_empty()).then_some(q)
     }

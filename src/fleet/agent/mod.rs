@@ -27,6 +27,7 @@ pub mod own_worktree;
 pub mod peer_settings;
 pub mod peers;
 pub mod profiles;
+pub mod prompts;
 pub mod replies;
 pub mod report;
 pub mod resources;
