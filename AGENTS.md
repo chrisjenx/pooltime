@@ -47,6 +47,25 @@ and uses the subscription, so not part of CI).
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on macOS and Linux
 (arm64 and x86_64).
 
+### macOS in CI
+
+GitHub runs at most five macOS jobs at a time for the whole account, so they run only where they
+can find something:
+
+- **Open a pull request as a draft, mark it ready when the work is done, and merge once its checks
+  are green.** The Claude Code compat test (`claude-compat.yml`, only for changes to the parts it
+  tests) runs on Linux for a draft, and on macOS too once the pull request is ready. Going from
+  draft to ready starts it, so don't merge in the same step: a skipped macOS run looks like a
+  missing check, not a red one.
+- Changes that can't matter on macOS (docs, the phone app, a release's version bump) run the Rust
+  checks on Linux only; `scripts/ci-needs-macos.sh` has the list, and everything not on it runs on
+  macOS too.
+- On `main`, a macOS check that still waits gives way to a newer merge's, and shows as cancelled;
+  the newer one tests both. Before merging the release pull request, see that the macOS check of the
+  newest commit on `main` that has one is green (a release or docs commit has none), and that the
+  last daily compat run passed. If that newest one shows as cancelled, re-run it: an older commit's
+  re-run can take its place in the queue.
+
 ### Leak check (this repository is public)
 
 `.github/workflows/leak-check.yml` runs on every PR and push to main:

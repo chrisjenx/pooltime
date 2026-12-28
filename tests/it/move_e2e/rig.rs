@@ -207,6 +207,22 @@ pub fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
+/// A transcript's rows (a line still being written is left out).
+fn rows(transcript: &str) -> impl Iterator<Item = Value> + '_ {
+    transcript
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+}
+
+/// What a session was told, from its transcript: its user messages, and the rows Claude Code
+/// writes when one is queued or leaves the queue. Claude Code's other rows, some of them written
+/// after a turn, are left out.
+pub fn told(transcript: &str) -> Vec<Value> {
+    rows(transcript)
+        .filter(|r| r["type"] == "user" || r["type"] == "queue-operation")
+        .collect()
+}
+
 /// The last `n` lines of a file, or a note that it is missing.
 fn tail(p: &Path, n: usize) -> String {
     match std::fs::read_to_string(p) {
@@ -680,6 +696,18 @@ impl Rig {
             Err(e) => self.fail(&format!("claude --bg: {e:#}")).await,
         };
         let sid = d.session_id.clone();
+        // "idle" alone doesn't say that it answered: the row can say so before the answer is in
+        // the transcript.
+        self.wait(
+            "the session's answer in its transcript",
+            SESSION_WAIT,
+            async |r| {
+                let t = std::fs::read_to_string(r.laptop.transcript(&sid)?).ok()?;
+                let answered = rows(&t).any(|r| r["type"] == "assistant");
+                answered.then_some(())
+            },
+        )
+        .await;
         self.wait("the session to answer and wait", SESSION_WAIT, async |r| {
             let row = r.laptop.row(&sid).await.ok()??;
             (row["status"] == "idle").then_some(())
@@ -1002,6 +1030,24 @@ async fn machine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_messages_count_as_told() {
+        let asked = r#"{"type":"user","message":{"role":"user","content":"say ok"}}"#;
+        // What Claude Code wrote after the transcript was first read, in a run of CI.
+        let later = r#"{"type":"last-prompt","lastPrompt":"say ok"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}
+{"type":"system","subtype":"turn_duration","durationMs":658}"#;
+        let before = told(asked);
+        assert_eq!(before.len(), 1);
+        assert_eq!(told(&format!("{asked}\n{later}\n")), before);
+        for more in [
+            r#"{"type":"user","message":{"role":"user","content":"You are about to move"}}"#,
+            r#"{"type":"queue-operation","operation":"enqueue","content":"You are about to move"}"#,
+        ] {
+            assert_ne!(told(&format!("{asked}\n{later}\n{more}\n")), before);
+        }
+    }
 
     #[test]
     fn the_wind_down_message_gets_the_handover_and_anything_else_ok() {
