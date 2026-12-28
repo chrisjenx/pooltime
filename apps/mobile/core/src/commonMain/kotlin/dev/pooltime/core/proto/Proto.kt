@@ -144,7 +144,31 @@ data class Resources(
     @SerialName("disk_total_bytes") val diskTotalBytes: Long? = null,
     @SerialName("mem_total_bytes") val memTotalBytes: Long? = null,
     val worktrees: List<WorktreeInfo> = emptyList(),
+    /** What was cleaned up, most recent first, at most 20. */
+    val cleaned: List<Cleanup> = emptyList(),
+    /** What takes the disk's space, largest first; empty until measured, and from older agents. */
+    @SerialName("disk_use") val diskUse: List<DiskUse> = emptyList(),
     val commands: List<CommandInfo> = emptyList(),
+)
+
+/** Something the agent's cleanup removed. */
+@Serializable
+data class Cleanup(
+    /** Unix ms. */
+    val at: Long = 0,
+    val path: String = "",
+    val bytes: Long = 0,
+    val reason: String = "",
+)
+
+/** The space one tool's files take. */
+@Serializable
+data class DiskUse(
+    /** `Gradle`, `Android emulators`, `Worktrees`, ... */
+    val name: String = "",
+    val bytes: Long = 0,
+    /** The cleanup removes old ones by itself. */
+    val trimmed: Boolean = false,
 )
 
 @Serializable
@@ -205,6 +229,15 @@ data class NeedsYou(
     val since: Long = 0,
 )
 
+/** The session whose board has what another one waits for: the server's to say. */
+@Serializable
+data class With(
+    val name: String = "",
+    val session: String = "",
+    /** Not on its board yet: a question that just came up in a session it looks after. */
+    val pending: Boolean = false,
+)
+
 /** A session as the server lists it: the machine holding it plus `SessionInfo` (flattened). */
 @Serializable
 data class FleetSession(
@@ -221,6 +254,14 @@ data class FleetSession(
     @SerialName("waiting_for") val waitingFor: String? = null,
     /** The question dialog open in it that takes an answer from here (its call's id); null from older agents. */
     @SerialName("dialog_hook") val dialogHook: String? = null,
+    /** The question dialog it waits at (its call's id), where its transcript shows exactly one; null from older agents. */
+    val dialog: String? = null,
+    /** Several question dialogs of it are open: nobody knows which of them it waits at. */
+    val dialogs: Boolean = false,
+    /** Only Claude Code's reading of its text says that it waits, while it keeps a live board; the server's to say. */
+    val guessed: Boolean = false,
+    /** Another session has what this one waits for on its board; null from older servers. */
+    val with: With? = null,
     @SerialName("started_at") val startedAt: Long? = null,
     val detail: String? = null,
     val needs: String? = null,
@@ -271,6 +312,8 @@ data class FleetSession(
     val board: dev.pooltime.core.board.BoardInfo? = null,
     /** The flag taken off [needsYou] because it was dismissed here, while the server still lists it. */
     @Transient val dismissed: NeedsYou? = null,
+    /** What Claude Code read in its text, taken off [needs] as it is only a guess ([guessed]). */
+    @Transient val guess: String? = null,
     /** It shows a reply just sent from here as taken up, before its agent says what became of that. */
     @Transient val unsettled: Boolean = false,
 )

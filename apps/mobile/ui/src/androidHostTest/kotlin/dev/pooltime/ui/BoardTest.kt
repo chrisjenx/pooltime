@@ -13,6 +13,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
@@ -34,10 +35,12 @@ import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.PortInfo
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.With
 import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.ui.components.COMPOSER_ACTIONS
 import dev.pooltime.ui.components.COMPOSER_FIELD
+import dev.pooltime.ui.components.WITH_TEXT
 import dev.pooltime.ui.screens.board.ANSWERS
 import dev.pooltime.ui.screens.board.CALM
 import dev.pooltime.ui.screens.board.CHAT_TAB
@@ -105,7 +108,7 @@ class BoardTest {
         val shop = FleetSession(
             machine = "mini-1", sessionId = "shop", jobId = "shop", name = "shop assistant", cwd = folder, projectDir = folder,
             state = SessionState.Working, detail = "Reading the cart code", createdAt = now - 3_600_000, order = 9,
-            board = if (board) BoardInfo("shop", waiting, "$version", "$folder/board.json") else null,
+            board = if (board) BoardInfo("shop", waiting, "$version", "$folder/board.json", live = true) else null,
         )
         val other = shop.copy(sessionId = "cards", jobId = "cards", name = "Shop: cards", detail = "Drawing the cart", board = null, order = 5)
         return Snapshot(
@@ -185,11 +188,62 @@ class BoardTest {
     @Test
     fun theRowSaysHowManyQuestions() {
         show(open = false)
-        rule.onNodeWithText("3 questions for you").assertIsDisplayed()
-        rule.onNodeWithText("Reading the cart code").assertDoesNotExist()
+        rule.onNodeWithText("3 questions · Reading the cart code").assertIsDisplayed()
         // Once in the badge, however many questions there are.
         rule.onNodeWithContentDescription("1 need", substring = true, useUnmergedTree = true).assertExists()
         shot("row")
+    }
+
+    @Test
+    fun whatAnotherSessionHasOnItsListSaysSo() {
+        val all = snapshot()
+        val (shop, asker) = all.sessions
+        server.snapshot = all.copy(sessions = listOf(shop, asker.copy(state = SessionState.Blocked, needs = "answer: Which bundle id? (A / B)", with = With("shop assistant", "shop"))))
+        show(open = false)
+        rule.onNodeWithText("→ shop assistant · Which bundle id? (A / B)").assertIsDisplayed()
+        rule.onNodeWithText("3 questions · Reading the cart code").assertIsDisplayed()
+        // The question counts where it is asked, and only there.
+        rule.onNodeWithContentDescription("1 need", substring = true, useUnmergedTree = true).assertExists()
+        shot("covered-row")
+        DeepLinks.handle("pooltime://session/cards")
+        until("its details") { rule.onAllNodesWithContentDescription("Details").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithContentDescription("Details").performClick()
+        shown("→ shop assistant")
+        rule.onNodeWithText("Which bundle id? (A / B)").assertExists()
+        rule.onNodeWithText("Waiting for you").assertDoesNotExist()
+        rule.onNodeWithContentDescription("asked by shop assistant", useUnmergedTree = true).assertExists()
+        shot("covered-details")
+        // The session to answer in is a tap away.
+        rule.onNodeWithText("Which bundle id? (A / B)").performClick()
+        shown("Build the cart card like this?")
+        rule.onNodeWithText("Which bundle id? (A / B)").assertDoesNotExist()
+    }
+
+    private fun androidx.compose.ui.test.SemanticsNodeInteraction.layout(): TextLayoutResult {
+        val out = mutableListOf<TextLayoutResult>()
+        rule.runOnUiThread { fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(out) }
+        return out.single()
+    }
+
+    @Test
+    fun aLongNameLeavesTheQuestionInTheRow() {
+        val all = snapshot()
+        val (shop, asker) = all.sessions
+        val name = "shop assistant that looks after the cart, the cards, the search and the release of the web shop, day and night"
+        server.snapshot = all.copy(sessions = listOf(shop, asker.copy(state = SessionState.Blocked, needs = "answer: Which bundle id? (A / B)", with = With(name, "shop"))))
+        show(open = false)
+        val row = rule.onNodeWithTag(WITH_TEXT, useUnmergedTree = true)
+        val layout = row.layout()
+        val text = layout.layoutInput.text.text
+        assertTrue(text, text.startsWith("→ shop assistant that looks") && text.endsWith("… · Which bundle id? (A / B)"))
+        assertEquals(2 to false, layout.lineCount to layout.hasVisualOverflow)
+        // In the colour of the quiet rows: it needs its owner somewhere else.
+        val quiet = rule.onAllNodesWithText("mini-1 · ~/git/shop", useUnmergedTree = true).onFirst().layout().layoutInput.style.color
+        val needs = rule.onNodeWithText("3 questions · Reading the cart code", useUnmergedTree = true).layout().layoutInput.style.color
+        assertEquals(quiet, layout.layoutInput.style.color)
+        assertTrue(needs != quiet)
+        rule.onNodeWithContentDescription("asked by $name · Which bundle id? (A / B)", useUnmergedTree = true).assertExists()
+        shot("covered-long")
     }
 
     @Test
@@ -532,7 +586,7 @@ class BoardTest {
         show()
         shown("Question 1 of 3")
         // Its own two panes, not a third beside the sessions.
-        rule.onNodeWithText("3 questions for you").assertDoesNotExist()
+        rule.onNodeWithText("3 questions ·", substring = true).assertDoesNotExist()
         inside(QUESTION_LIST, "Fix these three tickets now?").assertIsDisplayed()
         inside(QUESTION_PANE, "Yes, build it").assertIsDisplayed()
         shot("wide-light")

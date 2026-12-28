@@ -12130,7 +12130,7 @@ mod tests {
                 "reply_once",
                 "move",
                 "move_check",
-                "prompt_answers",
+                "prompt_answers_2",
             ]
         );
         let json: serde_json::Value = serde_json::from_str(&state.snapshot_json()).unwrap();

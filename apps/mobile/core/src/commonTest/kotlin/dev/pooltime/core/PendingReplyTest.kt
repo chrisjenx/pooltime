@@ -197,6 +197,12 @@ class PendingReplyTest {
         assertTrue(kept.single().kept!!.answer)
     }
 
+    /** Another session has the question on its board: here it is open all the same. */
+    @Test
+    fun aQuestionOnAnotherSessionsBoardCanBeAnsweredWhereItIsAsked() = rig(listOf(asks), """"state":"blocked","needs":"answer: Which color? (Red / Blue)","with":{"name":"shop lead","session":"lead"}""") {
+        assertNotNull(vm.transcript.value.question)
+    }
+
     /** With nothing in front of it, an answer never says it waits for the question it answers. */
     @Test
     fun anAnswerItsQuestionNeverTookSaysSo() = rig(listOf(asks), """"state":"blocked","status":"waiting"""") {

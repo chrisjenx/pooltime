@@ -2680,7 +2680,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             print,
             yes,
         }) => {
-            let _lock = AgentConfig::lock(&dir)?;
+            let lock = AgentConfig::lock(&dir)?;
             let mut cfg = AgentConfig::load(&dir)?;
             // A service does not inherit this shell's Claude Code profile: keep it in agent.toml.
             if cfg.claude_config_dir.is_none() {
@@ -2699,6 +2699,8 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 cfg.save(&dir)?;
                 println!("location remote (saved to agent.toml; `agent set --location local` changes it)");
             }
+            // Not while sudo waits for a password below: `agent set` would wait with it.
+            drop(lock);
             let job = service::Job::named(service::Role::Agent, name);
             let opts = service::Options {
                 headless,

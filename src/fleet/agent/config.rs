@@ -997,17 +997,37 @@ impl AgentConfig {
     /// Hold this while changing `agent.toml` from load to write, so that two `pooltime agent set` (or one beside
     /// another command that saves) don't each write from what they read before the other's change. A lock on a
     /// file of its own: `agent.toml` is replaced by a rename, and a lock on it would be on the old file.
-    /// `None` when the folder isn't there (`load` then says what is wrong).
+    /// Waits up to [`LOCK_WAIT`] for another command to let go, then fails: a command that holds it must not
+    /// leave this one hanging without a word. `None` when the folder isn't there (`load` then says what is wrong).
     pub fn lock(fleet_dir: &Path) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
+        Self::lock_for(fleet_dir, LOCK_WAIT)
+    }
+
+    fn lock_for(
+        fleet_dir: &Path,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
         if !fleet_dir.is_dir() {
             return Ok(None);
         }
         let path = fleet_dir.join("agent.toml.lock");
-        crate::fsutil::FileLock::acquire(&path)
-            .map(Some)
-            .with_context(|| format!("lock {}", path.display()))
+        let until = std::time::Instant::now() + wait;
+        loop {
+            match crate::fsutil::FileLock::try_acquire(&path)
+                .with_context(|| format!("lock {}", path.display()))?
+            {
+                Some(lock) => return Ok(Some(lock)),
+                None if std::time::Instant::now() >= until => anyhow::bail!(
+                    "another pooltime command is changing agent.toml; nothing was changed"
+                ),
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
     }
 }
+
+/// How long a command that changes `agent.toml` waits for another to finish.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The command a view runs to attach to a session of the profile in `dir`, run as `argv`:
 /// the program as an absolute path (per `PATH`) and the profile's dir always given.
@@ -1382,6 +1402,18 @@ mod tests {
         assert!(crate::fsutil::FileLock::try_acquire(&file)
             .unwrap()
             .is_some());
+        // One that doesn't let go: the other fails after the wait, and says so.
+        let held = AgentConfig::lock(dir.path()).unwrap().unwrap();
+        let t = std::time::Instant::now();
+        let err =
+            AgentConfig::lock_for(dir.path(), std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .contains("another pooltime command is changing agent.toml; nothing was changed"),
+            "{err:#}"
+        );
+        assert!(t.elapsed() >= std::time::Duration::from_millis(300));
+        drop(held);
         // No folder: nothing to lock, and `load` says what is wrong.
         assert!(AgentConfig::lock(&dir.path().join("none"))
             .unwrap()

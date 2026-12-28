@@ -2,10 +2,15 @@ package dev.pooltime.core
 
 import app.cash.sqldelight.db.SqlDriver
 import dev.pooltime.core.net.ApiError
+import dev.pooltime.core.outbox.Delivery
+import dev.pooltime.core.outbox.HeldBy
 import dev.pooltime.core.outbox.KeptNote
 import dev.pooltime.core.outbox.OutMessage
 import dev.pooltime.core.outbox.OutState
 import dev.pooltime.core.outbox.Outbox
+import dev.pooltime.core.outbox.Surroundings
+import dev.pooltime.core.outbox.answerTooLate
+import dev.pooltime.core.outbox.deliveryOf
 import dev.pooltime.core.outbox.keptNotes
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.CommandResult
@@ -416,7 +421,9 @@ class OutboxTest {
         advanceTimeBy(60_000)
         assertEquals(1, sent.size)
         // A question opened meanwhile, on a machine with a hook or without one.
-        for (asks in listOf(s1.copy(state = SessionState.Blocked, dialogHook = "t9"), s1.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, needs = "Which color?"))) {
+        for (asks in listOf(s1.copy(state = SessionState.Blocked, dialogHook = "t9"), s1.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, needs = "Which color?"),
+            // Asked on another session's board: it would take the message as the answer all the same.
+            s1.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, needs = "Which color?", with = dev.pooltime.core.proto.With("shop lead", "lead")))) {
             state.value = fleet(sessions = listOf(asks))
             advanceTimeBy(60_000)
             assertEquals(1, sent.size)
@@ -426,6 +433,20 @@ class OutboxTest {
         assertEquals(2, sent.size)
         // The first try surely went nowhere, so there is nothing to look for.
         assertNull(sent.last().ago)
+    }
+
+    /** Whoever is to answer it, the session waits at its question, and what it took waits with it. */
+    @Test
+    fun whatASessionTookWaitsForAQuestionThatIsOnAnothersBoardToo() {
+        val covered = s1.copy(state = SessionState.Blocked, needs = "answer: Which color? (Red / Blue)", with = dev.pooltime.core.proto.With("shop lead", "lead"))
+        val took = OutMessage("m1", "s1", text = "Hello", createdAt = 0, state = OutState.Taken, takenAt = 0)
+        fun held(m: OutMessage, s: FleetSession) = (deliveryOf(m, Surroundings(s, null, Link.Live, question = false, open = null, reaches = false, now = 1_000)) as Delivery.Held).by
+        assertEquals(HeldBy.Question, held(took, covered))
+        assertEquals(HeldBy.Approval("approve Bash"), held(took, covered.copy(needs = "approve Bash")))
+        // The answer to that question can't wait for it, nor is it too late.
+        val answer = took.copy(card = "t1")
+        assertEquals(HeldBy.Start, held(answer, covered))
+        assertEquals(false, answerTooLate(answer, covered))
     }
 
     @Test

@@ -15,6 +15,9 @@ import dev.pooltime.ui.screens.transcript.BackgroundBar
 import dev.pooltime.ui.screens.transcript.BackgroundSheetContent
 import dev.pooltime.core.util.webLink
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -73,6 +76,9 @@ import dev.pooltime.core.sessions.prsOf
 import dev.pooltime.core.sessions.rowAge
 import dev.pooltime.core.sessions.startDir
 import dev.pooltime.core.sessions.stateLabel
+import dev.pooltime.core.sessions.question
+import dev.pooltime.core.sessions.withLine
+import dev.pooltime.core.sessions.withSpoken
 import dev.pooltime.core.sessions.tilde
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.vm.BoardUi
@@ -595,7 +601,7 @@ fun SessionDetailScreen(
             // An agent without transcripts: the peek, as before.
             Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
                 // The bar above has the flag.
-                SessionInfo(s, ui, flagCard = false)
+                SessionInfo(s, ui, flagCard = false, onOpenSession)
                 Gap(12)
                 CompositionLocalProvider(LocalKeptActions provides keptActions) {
                     transcript.items.filterIsInstance<Item.UserText>().forEach { i -> i.kept?.let { KeptBubble(i, it, links) } }
@@ -638,7 +644,12 @@ fun SessionDetailScreen(
     if (forYou.listOpen && hasBoard && !forYou.wide && board.items.isNotEmpty()) QuestionsSheet(board, forYou)
     if (info && s != null) {
         ModalBottomSheet(onDismissRequest = { info = false }) {
-            Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) { SessionInfo(s, ui) }
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+                SessionInfo(s, ui) {
+                    info = false
+                    onOpenSession(it)
+                }
+            }
         }
     }
     if (pickMove && s != null) {
@@ -739,10 +750,14 @@ fun SessionDetailScreen(
 
 /** The peek: state, the question it waits on, what it does, PRs, and where it runs. */
 @Composable
-private fun SessionInfo(s: FleetSession, ui: SessionDetailUi, flagCard: Boolean = true) {
+private fun SessionInfo(s: FleetSession, ui: SessionDetailUi, flagCard: Boolean = true, onOpenSession: (String) -> Unit) {
     Header(s)
     if (flagCard) s.needsYou?.let { WaitCard("Needs you", it.what, stateColor(s)) }
-    if (s.state == SessionState.Blocked) WaitCard("Waiting for you", s.needs ?: s.waitingFor ?: "This session needs input.", stateColor(s))
+    if (s.state == SessionState.Blocked) {
+        // Where another session has the question, that is the one to open.
+        val open = s.with?.session?.takeIf { it.isNotBlank() }?.let { { onOpenSession(it) } }
+        WaitCard(withLine(s) ?: "Waiting for you", question(s) ?: s.waitingFor ?: "This session needs input.", stateColor(s), withSpoken(s), open)
+    }
     s.detail?.takeIf { it.isNotBlank() && it != s.needs }?.let {
         Gap(20)
         SectionLabel("Doing")
@@ -815,13 +830,16 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi, flagCard: Boolean 
     }
 }
 
-/** What a session waits on its owner for. */
+/** What a session waits on its owner for. One that opens another session looks as every link does. */
 @Composable
-private fun WaitCard(title: String, text: String, color: Color) {
+private fun WaitCard(title: String, text: String, color: Color, spoken: String? = null, onOpen: (() -> Unit)? = null) {
     Gap(16)
-    Card(colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.12f))) {
+    Card(
+        modifier = if (onOpen != null) Modifier.clip(CardDefaults.shape).clickable(onClickLabel = "Open the session", onClick = onOpen) else Modifier,
+        colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.12f)),
+    ) {
         Column(Modifier.padding(16.dp).fillMaxWidth()) {
-            Text(title, style = MaterialTheme.typography.labelLarge, color = color, fontWeight = FontWeight.SemiBold)
+            Text(title, Modifier.semantics { if (spoken != null) contentDescription = spoken }, style = MaterialTheme.typography.labelLarge, color = if (onOpen != null) MaterialTheme.colorScheme.primary else color, fontWeight = FontWeight.SemiBold)
             Gap(6)
             Text(text, style = MaterialTheme.typography.bodyLarge)
         }

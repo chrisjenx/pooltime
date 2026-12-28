@@ -4625,11 +4625,16 @@ async fn a_permission_prompt_is_allowed_or_denied_end_to_end() {
                 said
             }
         });
-        let body = json!({"id": p["id"], "digest": p["digest"], "decision": decision});
+        let mut body = json!({"id": p["id"], "digest": p["digest"], "decision": decision});
+        if subagent {
+            body["words"] = json!("not on main");
+        }
         let r = f.req("POST", &at, Some(&view), Some(body.clone())).await;
         let status = r.status();
         assert_eq!(status, 200, "{}", r.text().await.unwrap());
-        assert_eq!(session.await.unwrap()["behavior"], behavior);
+        let said = session.await.unwrap();
+        assert_eq!(said["behavior"], behavior);
+        assert!(!subagent || said["message"].as_str().unwrap().contains("not on main"));
         // A second one comes too late.
         let r = f.req("POST", &at, Some(&view), Some(body)).await;
         assert_eq!(r.status(), 409);
@@ -4663,7 +4668,7 @@ async fn an_agent_serves_only_the_hooks_that_are_turned_on() {
         })
         .await;
         let has = |c: &str| caps.as_array().unwrap().iter().any(|x| x == c);
-        let on = (has("dialog_answers"), has("prompt_answers"));
+        let on = (has("dialog_answers"), has("prompt_answers_2"));
         assert_eq!(on, (dialogs, prompts), "{caps}");
         let r = f
             .req(
@@ -4679,7 +4684,7 @@ async fn an_agent_serves_only_the_hooks_that_are_turned_on() {
         let mut c = tokio::net::UnixStream::connect(&socket).await.unwrap();
         let hook = json!({"session_id": sid, "hook_event_name": "PermissionRequest",
             "tool_name": "Bash", "tool_input": {"command": "git push"}});
-        let line = format!("{}\n", json!({"hook": hook}));
+        let line = format!("{}\n", json!({"hook": hook, "says": true}));
         c.write_all(line.as_bytes()).await.unwrap();
         let mut said = Vec::new();
         let read = tokio::time::timeout(E2E_WAIT, c.read_to_end(&mut said));
