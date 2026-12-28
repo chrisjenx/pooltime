@@ -522,6 +522,8 @@ fn ui_turns(
     // The dismisses in flight, each finished when its sender drops: a `u` right after waits for it, so
     // the restore never reaches the server first (and gets a 409).
     let mut dismissing: Vec<(i64, tokio::sync::oneshot::Receiver<()>)> = Vec::new();
+    // Whether a session was open since the last turn, which took the spare for its machine.
+    let mut spent = false;
     loop {
         let now = Instant::now();
         app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
@@ -556,7 +558,9 @@ fn ui_turns(
             action = act_on(app, ev, &mut hit, size, &mut moved, now);
         }
         let now = Instant::now();
-        drain(app, places, rx, now);
+        if drain(app, places, rx, now) | std::mem::take(&mut spent) {
+            warm_machines(app);
+        }
         if let Some((session_id, query)) = app.files_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
@@ -954,6 +958,7 @@ fn ui_turns(
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
             attach_session(&mut term, app, &s)?;
+            spent = true;
         }
     }
 }
@@ -1522,8 +1527,10 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
 /// What waits for the view's loop, and the list that [`Msg::Listed`] announces.
 type Inbox = (Receiver<Msg>, newest::Newest);
 
-fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Instant) {
+/// Take in all that waits. Whether the fleet's list is a new one.
+fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Instant) -> bool {
     let (rx, newest) = rx;
+    let mut listed = false;
     while let Ok(m) = rx.try_recv() {
         match m {
             Msg::Listed(mut arrived) => {
@@ -1531,7 +1538,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                 app.sessions_passed(std::mem::take(&mut arrived.passed), now);
                 if let Some(s) = newest.take(&arrived) {
                     app.set_snapshot(s);
-                    warm_machines(app);
+                    listed = true;
                 }
             }
             Msg::Unlisted => app.connected = false,
@@ -1647,6 +1654,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             }
         }
     }
+    listed
 }
 
 /// Keep a [`relay::Spare`] waiting for each other online machine, so opening a session there
@@ -1993,8 +2001,6 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     relay::debug_log(&format!("list back {:?} after the relay", back.elapsed()));
     // The list is up; now drop the session's late terminal replies (and keys typed meanwhile).
     relay::settle_input();
-    // The spare this attach used is spent: start the next one now.
-    warm_machines(app);
     while event::poll(Duration::ZERO)? {
         let _ = event::read()?;
     }

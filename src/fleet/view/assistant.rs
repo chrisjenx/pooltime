@@ -897,8 +897,9 @@ pub struct State {
     note_ids: u64,
     /// The machine each session was last listed on, by session id.
     last_on: HashMap<String, String>,
-    /// What lists since the snapshot shown said of their sessions ([`App::sessions_passed`]).
-    passed: HashMap<String, Option<Place>>,
+    /// Where each session listed now is, by the server's newest list. The snapshot isn't that: it
+    /// may be older ([`App::sessions_passed`]) and has changes the server didn't confirm yet.
+    places: HashMap<String, Place>,
     /// What came of asking a session first, by item, until the lists show it.
     ended: BTreeMap<i64, Ended>,
     /// Answers to ask the server about: nobody confirmed them.
@@ -1182,7 +1183,7 @@ impl State {
             notes: std::mem::take(&mut self.notes),
             note_ids: self.note_ids,
             last_on: std::mem::take(&mut self.last_on),
-            passed: std::mem::take(&mut self.passed),
+            places: std::mem::take(&mut self.places),
             replies: std::mem::take(&mut self.replies),
             fills: std::mem::take(&mut self.fills),
             saw: std::mem::take(&mut self.saw),

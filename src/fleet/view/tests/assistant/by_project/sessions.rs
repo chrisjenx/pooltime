@@ -5,6 +5,7 @@ use super::*;
 
 use crate::fleet::proto::{Activity, ActivityKind};
 use crate::fleet::view::ui::{AMBER, GREY, RED};
+use crate::fleet::view::{coalesce, drain, newest, Msg};
 
 pub(super) const MIN: u64 = 60_000;
 
@@ -1838,12 +1839,80 @@ fn words_reach_only_the_session_they_were_typed_at() {
     assert!(sent > 60 && back > 10, "{sent} {back}");
 }
 
+/// The fleet's lists as the view's loop gets them.
+struct Lists {
+    incoming: newest::Incoming,
+    tx: std::sync::mpsc::Sender<Msg>,
+    rx: crate::fleet::view::Inbox,
+}
+
+impl Default for Lists {
+    fn default() -> Lists {
+        let incoming = newest::Incoming::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = (rx, incoming.newest());
+        Lists { incoming, tx, rx }
+    }
+}
+
+impl Lists {
+    fn send(&self, m: Msg) {
+        self.tx.send(m).unwrap();
+    }
+
+    fn come(&mut self, snap: Snapshot) {
+        let m = Msg::Listed(self.incoming.arrived(snap));
+        self.send(m);
+    }
+
+    /// The loop's turn: whether it has a new list.
+    fn drain(&self, a: &mut App) -> bool {
+        let mut places = coalesce::Coalescer::default();
+        drain(a, &mut places, &self.rx, Instant::now())
+    }
+}
+
+/// A page whose words for the stopped session `the-one` were sent: the words' item, and the
+/// session.
+fn one_said() -> (App, i64, FleetSession) {
+    let mut a = page(vec![
+        over("the-one", SessionState::Stopped, 5, ""),
+        done("two", 9),
+    ]);
+    go(&mut a, "the-one");
+    say_here(&mut a, "and the blog");
+    later(&mut a, KeyCode::Enter);
+    // Each key above is two seconds after the last one on this thread.
+    let sent = a.assistant_tick(Instant::now() + Duration::from_secs(1_000_000));
+    let [Action::AssistantSay { id, .. }] = sent[..] else {
+        panic!("{sent:?}");
+    };
+    let one = a.snap.sessions.iter().find(|s| s.info.name == "the-one");
+    let one = one.unwrap().clone();
+    (a, id, one)
+}
+
+/// `snap` with `one` in the place of `the-one`.
+fn with_one(snap: &Snapshot, one: &FleetSession) -> Snapshot {
+    let mut snap = snap.clone();
+    snap.sessions.retain(|s| s.info.name != "the-one");
+    snap.sessions.push(one.clone());
+    snap
+}
+
+/// `one` with a process.
+fn running(one: &FleetSession) -> FleetSession {
+    let mut s = one.clone();
+    s.info = busy("the-one").info;
+    s.info.session_id.clone_from(&one.info.session_id);
+    s
+}
+
 /// Lists that came while a session was open are taken in at once when it is left, and only the
 /// newest is there whole. What became of queued words is told as if each had been seen: also of a
 /// session that started and stopped again, or moved away and back, in the meantime.
 #[test]
 fn lists_missed_while_a_session_was_open_tell_of_queued_words_as_seen_ones_do() {
-    use crate::fleet::view::{coalesce, drain, newest, Msg};
     let (mut went, mut lost, mut stays) = (0, 0, 0);
     for seed in 1..=120u64 {
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -1853,36 +1922,11 @@ fn lists_missed_while_a_session_was_open_tell_of_queued_words_as_seen_ones_do() 
             x ^= x << 17;
             x % n
         };
-        let start = || {
-            let mut a = page(vec![
-                over("the-one", SessionState::Stopped, 5, ""),
-                done("two", 9),
-            ]);
-            go(&mut a, "the-one");
-            say_here(&mut a, "and the blog");
-            later(&mut a, KeyCode::Enter);
-            // Each key above is two seconds after the last one on this thread.
-            let sent = a.assistant_tick(Instant::now() + Duration::from_secs(1_000_000));
-            let [Action::AssistantSay { id, .. }] = sent[..] else {
-                panic!("{sent:?}");
-            };
-            (a, id)
-        };
-        let ((mut seen, id), (mut left, _)) = (start(), start());
-        let one = seen.snap.sessions.iter().find(|s| s.info.name == "the-one");
-        let one = one.unwrap().clone();
-        let mut incoming = newest::Incoming::default();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let rx = (rx, incoming.newest());
+        let ((mut seen, id, one), (mut left, ..)) = (one_said(), one_said());
         // The view had the list as it was when the session was opened.
-        tx.send(Msg::Listed(incoming.arrived(seen.snap.clone())))
-            .unwrap();
-        drain(
-            &mut left,
-            &mut coalesce::Coalescer::default(),
-            &rx,
-            Instant::now(),
-        );
+        let mut lists = Lists::default();
+        lists.come(seen.snap.clone());
+        lists.drain(&mut left);
 
         let steps = 1 + next(8);
         let queued_at = next(steps + 1);
@@ -1891,7 +1935,7 @@ fn lists_missed_while_a_session_was_open_tell_of_queued_words_as_seen_ones_do() 
             if n == queued_at {
                 log.push("queued".to_owned());
                 seen.assistant_queued(id, Instant::now());
-                tx.send(Msg::AssistantQueued { id }).unwrap();
+                lists.send(Msg::AssistantQueued { id });
             }
             if n == steps {
                 break;
@@ -1918,14 +1962,9 @@ fn lists_missed_while_a_session_was_open_tell_of_queued_words_as_seen_ones_do() 
                 snap.sessions.push(s);
             }
             seen.set_snapshot(snap.clone());
-            tx.send(Msg::Listed(incoming.arrived(snap))).unwrap();
+            lists.come(snap);
         }
-        drain(
-            &mut left,
-            &mut coalesce::Coalescer::default(),
-            &rx,
-            Instant::now(),
-        );
+        lists.drain(&mut left);
         let told = |a: &App| {
             let notes = a.assistant.notes_all();
             let on = a.assistant.last_on_all();
@@ -1943,4 +1982,97 @@ fn lists_missed_while_a_session_was_open_tell_of_queued_words_as_seen_ones_do() 
         went > 10 && lost > 10 && stays > 10,
         "{went} {lost} {stays}"
     );
+}
+
+#[test]
+fn queued_words_stay_when_their_session_was_just_stopped_here() {
+    let (mut a, id, one) = one_said();
+    let mut lists = Lists::default();
+    // Done, with its process still there: only that says it runs.
+    let mut up = one.clone();
+    up.info.state = SessionState::Done;
+    up.info.status = Some(SessionStatus::Idle);
+    let up = with_one(&a.snap, &up);
+    lists.come(up.clone());
+    lists.send(Msg::AssistantQueued { id });
+    assert!(lists.drain(&mut a));
+    assert_eq!(a.assistant.notes_all().len(), 1);
+    // The view shows it stopped at once; the server's next lists don't yet.
+    a.mode = ViewMode::State;
+    a.select(&RowId::Session(one.info.session_id.clone()));
+    assert!(matches!(
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            Instant::now()
+        ),
+        Action::Stop(_)
+    ));
+    for _ in 0..2 {
+        lists.come(up.clone());
+        lists.drain(&mut a);
+        assert_eq!(a.assistant.notes_all().len(), 1, "it never started");
+    }
+    // It stopped, and starts with the words.
+    lists.come(with_one(&up, &one));
+    lists.come(up);
+    lists.drain(&mut a);
+    assert_eq!(a.assistant.notes_all().len(), 0);
+}
+
+#[test]
+fn a_session_of_an_offline_machine_has_not_started_with_the_queued_words() {
+    let (mut a, id, one) = one_said();
+    let mut lists = Lists::default();
+    lists.come(with_one(&a.snap, &one));
+    lists.send(Msg::AssistantQueued { id });
+    let up = running(&one);
+    let mut off = up.clone();
+    off.offline_since = Some(1);
+    lists.come(with_one(&a.snap, &off));
+    lists.come(with_one(&a.snap, &one));
+    lists.drain(&mut a);
+    assert_eq!(a.assistant.notes_all().len(), 1);
+    lists.come(with_one(&a.snap, &up));
+    lists.come(with_one(&a.snap, &one));
+    lists.drain(&mut a);
+    assert_eq!(a.assistant.notes_all().len(), 0);
+}
+
+#[test]
+fn what_left_the_lists_while_a_session_was_open_keeps_its_links_for_the_grace_period() {
+    use crate::fleet::view::links::{Links, GRACE};
+    let (mut a, _, one) = one_said();
+    let links = Links::fixed("http://x");
+    a.links = Some(links.clone());
+    let mut lists = Lists::default();
+    let first = with_one(&a.snap, &one);
+    let machine = first.machines.last().unwrap().name.clone();
+    lists.come(first.clone());
+    lists.drain(&mut a);
+    // Both were last used long before the lists that the view didn't look at.
+    let long_ago = Instant::now().checked_sub(GRACE * 2).unwrap();
+    links.base_at(&one.machine, &one.info.session_id, long_ago);
+    links.base_at(&machine, "", long_ago);
+    let mut last = first;
+    last.sessions.retain(|s| s.info.name != "the-one");
+    last.machines.retain(|m| m.name != machine);
+    lists.come(last);
+    lists.drain(&mut a);
+    assert_eq!(links.open_bases().len(), 2, "{:?}", links.open_bases());
+}
+
+#[test]
+fn the_last_word_of_the_stream_says_whether_it_is_up() {
+    let (mut a, ..) = one_said();
+    let mut lists = Lists::default();
+    let snap = a.snap.clone();
+    lists.come(snap.clone());
+    assert!(lists.drain(&mut a) && a.connected);
+    lists.come(snap.clone());
+    lists.send(Msg::Unlisted);
+    assert!(lists.drain(&mut a) && !a.connected);
+    assert!(!lists.drain(&mut a), "nothing came");
+    lists.send(Msg::Unlisted);
+    lists.come(snap);
+    assert!(lists.drain(&mut a) && a.connected);
 }

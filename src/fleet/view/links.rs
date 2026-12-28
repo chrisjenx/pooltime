@@ -254,7 +254,7 @@ impl Links {
         self.base_at(machine, session, Instant::now())
     }
 
-    fn base_at(&self, machine: &str, session: &str, now: Instant) -> Option<String> {
+    pub(super) fn base_at(&self, machine: &str, session: &str, now: Instant) -> Option<String> {
         let key = (machine.to_owned(), session_seg(session).to_owned());
         let mut slots = self.inner.slots.lock().ok()?;
         slots.tick += 1;
@@ -358,7 +358,7 @@ impl Links {
 
     /// The bases of the listeners open now.
     #[cfg(test)]
-    fn open_bases(&self) -> Vec<String> {
+    pub(super) fn open_bases(&self) -> Vec<String> {
         let slots = self.inner.slots.lock().unwrap();
         let mut bases: Vec<String> = slots
             .map
