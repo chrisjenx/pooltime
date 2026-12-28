@@ -273,8 +273,7 @@ pub(super) fn todo_what(s: &FleetSession) -> String {
 
 /// To-dos in the order the session list has their sessions in.
 pub(super) fn todo_order(a: &FleetSession, b: &FleetSession) -> std::cmp::Ordering {
-    let pinned = b.info.pinned.cmp(&a.info.pinned);
-    pinned.then_with(|| list_order(&a.info, &b.info))
+    list_order(&a.info, &b.info)
 }
 
 /// Whether the Assistant lists `s` with its project: not one of an offline machine, an automated
