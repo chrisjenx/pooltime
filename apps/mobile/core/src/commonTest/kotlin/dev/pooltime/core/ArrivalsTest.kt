@@ -119,6 +119,9 @@ class ArrivalsTest {
         val waits = m("m1", "continue", state = OutState.Waiting)
         assertEquals(emptyMap(), arrivals(listOf(waits), listOf(a0, said("u1", "continue"))))
         assertEquals(emptyMap(), arrivals(listOf(waits.copy(state = OutState.Refused)), listOf(a0, said("u1", "continue"))))
+        // Nor what was typed in a terminal a moment before it went.
+        val soon = waits.copy(state = OutState.Sending, maybe = true, firstTry = t0 + 60_000)
+        assertEquals(emptyMap(), arrivals(listOf(soon), listOf(a0, said("u1", "continue"))))
         // It waited for an hour before it went: what was typed until then isn't it.
         val went = waits.copy(maybe = true, firstTry = t0 + 3_600_000)
         assertEquals(emptyMap(), arrivals(listOf(went), listOf(a0, said("u1", "continue"))))

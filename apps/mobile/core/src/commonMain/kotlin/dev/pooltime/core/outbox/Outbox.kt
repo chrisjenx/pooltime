@@ -85,6 +85,7 @@ class Outbox(
             fleet.collect { s ->
                 val back = s.link == Link.Live && link != Link.Live
                 link = s.link
+                unerased.removeAll { erase(it) }
                 if (back) due.clear()
                 s.snapshot?.let(::follow)
                 if (link == Link.Live && !s.cached) s.snapshot?.let(::forget)
@@ -143,16 +144,20 @@ class Outbox(
 
     /** Forget message [id]: the owner took it back, or its session's conversation shows it. */
     fun delete(id: String) {
-        // Left on the disk when that fails: it is found in the conversation again.
-        runCatching {
-            db.transaction {
-                q.deleteImages(id)
-                q.deleteMessage(id)
-            }
-        }
+        // Tried again later when the disk doesn't take it.
+        if (!erase(id)) unerased += id
         due.remove(id)
         _messages.value = _messages.value.filterNot { it.id == id }
     }
+
+    private val unerased = HashSet<String>()
+
+    private fun erase(id: String): Boolean = runCatching {
+        db.transaction {
+            q.deleteImages(id)
+            q.deleteMessage(id)
+        }
+    }.isSuccess
 
     /**
      * Take message [id] back from here, with its images: null once it is on its way or with the
@@ -168,6 +173,7 @@ class Outbox(
     /** Put back what [takeBack] took, as it was. */
     fun putBack(kept: Kept) {
         if (find(kept.message.id) != null) return
+        unerased.remove(kept.message.id)
         store(kept.message, kept.images)
         _messages.value = (_messages.value + kept.message).sortedBy { it.createdAt }
         kick(kept.message.session)
@@ -203,9 +209,15 @@ class Outbox(
         if (card != null) kick(session)
     }
 
-    /** The question [m] answers was answered by someone else, or the session went on without it. */
+    /**
+     * The question or plan [m] answers was answered by someone else, or the session went on without
+     * it. A plan doesn't say whose answer it was: nothing can tell then of one that may have arrived.
+     */
     fun over(m: OutMessage) {
-        if (find(m.id)?.state != OutState.Sending) update(m.id) { it.copy(state = OutState.Refused, why = OVER) }
+        val at = find(m.id)?.takeIf { it.state != OutState.Sending } ?: return
+        val unsure = at.plan && mayBeThere(at)
+        val next = if (unsure) at.copy(state = OutState.Unsure, why = "the session has gone on since") else at.copy(state = OutState.Refused, why = OVER)
+        if (next != at) save(next)
     }
 
     /** Whether the conversation, read since, still lacks message [id] though it should have it: the session list says so too. */
@@ -282,7 +294,7 @@ class Outbox(
                 if (waiting.isEmpty() || !mayGo(session)) break // Until the sessions' state changes.
                 val s = session(session) ?: break
                 // What the conversation shows is newer than the session's state.
-                val late = waiting.firstOrNull { it.card != open[session] && answerTooLate(it, s) }
+                val late = waiting.firstOrNull { it.card != open[session] && !(it.maybe && machineChecks(it)) && answerTooLate(it, s) }
                 if (late != null) {
                     over(late)
                     continue
@@ -306,7 +318,10 @@ class Outbox(
      * conversation says so, or the machine refuses the answer to any other (which it can't for a plan).
      */
     private fun stillAsked(m: OutMessage, s: FleetSession): Boolean =
-        m.card == s.dialogHook || m.card == open[m.session] || (m.dialog != null && once(m.session) == true)
+        m.card == s.dialogHook || m.card == open[m.session] || machineChecks(m)
+
+    /** The machine takes [m] only for its own question, and only once. */
+    private fun machineChecks(m: OutMessage): Boolean = m.dialog != null && once(m.session) == true
 
     /** Whether the server and the session's machine deliver a message once, however often it is sent; null when that isn't known now. */
     private fun once(session: String): Boolean? {
@@ -341,9 +356,13 @@ class Outbox(
     private fun fresh(): Boolean = fleet.value.let { it.link == Link.Live && !it.cached }
 
     private suspend fun attempt(m: OutMessage) {
-        if (m.maybe && once(m.session) == false) {
-            save(m.copy(state = OutState.Unsure))
-            return
+        if (m.maybe) when (once(m.session)) {
+            true -> {}
+            false -> {
+                save(m.copy(state = OutState.Unsure))
+                return
+            }
+            null -> return later(m) { it }
         }
         val now = clock()
         // Until it is answered it may have arrived, also when the app is killed meanwhile.

@@ -136,6 +136,9 @@ private const val ANSWERED_FIRST = "answered_first"
 /** How much this device's clock and a machine's may differ. */
 private const val SKEW_MS = 5 * 60_000L
 
+/** And how much they usually do. */
+private const val TICK_MS = 2_000L
+
 /** `/compact keep the plan`, not `/tmp/shot.png looks wrong`. */
 private val COMMAND = Regex("""^/[A-Za-z][\w:.-]*(\s|$)""")
 
@@ -231,11 +234,13 @@ fun arrivals(messages: List<OutMessage>, items: List<Item>): Map<String, String>
     val out = LinkedHashMap<String, String>()
     fun rows(m: OutMessage): List<Item> {
         val at = m.after?.let(index::get)
-        val from = m.createdAt - if (m.state == OutState.Taken) SKEW_MS else 0
+        // One that may not have arrived isn't what was typed elsewhere before it went.
+        val taken = m.state == OutState.Taken
+        val from = m.createdAt - if (taken) SKEW_MS else 0
         val new = if (at != null) items.subList(at + 1, items.size) else items.filter { i -> atOf(i)?.let { it >= from } == true }
-        val went = m.firstTry?.takeIf { it - m.createdAt > SKEW_MS }
+        val went = m.firstTry?.let { if (!taken) it - TICK_MS else if (it - m.createdAt > SKEW_MS) it - SKEW_MS else null }
         return new.filter { i ->
-            i.key !in m.known && i.key !in out.values && promptText(i) != null && (went == null || atOf(i)?.let { it >= went - SKEW_MS } != false)
+            i.key !in m.known && i.key !in out.values && promptText(i) != null && (went == null || atOf(i)?.let { it >= went } != false)
         }
     }
     for (m in sent) if (m.card != null) answerRow(m, items)?.let { out[m.id] = it }
@@ -276,7 +281,7 @@ private fun answerRow(m: OutMessage, items: List<Item>): String? {
     // A plan's result doesn't repeat an approval.
     if (m.plan) {
         val words = m.text.removePrefix(PLAN_REFUSED).trim()
-        return row.key.takeIf { if (m.text == PLAN_APPROVED) m.state == OutState.Taken else norm(words) in norm(result.text) }
+        return row.key.takeIf { if (m.text == PLAN_APPROVED) m.state == OutState.Taken || result.text.contains("approved your plan", ignoreCase = true) else norm(words) in norm(result.text) }
     }
     if (result.truncated && m.state == OutState.Taken) return row.key
     val given = answersIn(norm(result.text), questionsOf(row.call.input).map { norm(it.question) })

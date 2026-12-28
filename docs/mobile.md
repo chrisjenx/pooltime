@@ -448,7 +448,7 @@ and outlined, and the line under it says where it is; what it says first is whet
 | Line | Meaning |
 | --- | --- |
 | Sending… | on its way |
-| Not sent yet · … | no connection, the session's machine is offline or can't be reached: it goes by itself |
+| Not sent yet · … | no connection, the session's machine is offline or can't be reached, or an earlier message goes first: it goes by itself |
 | Not sent yet · sends once this conversation shows its question is still open | an answer that waited, where the machine can't say itself which question or plan is open: open the session and it goes, or says that it is too late |
 | Not confirmed yet · … | it may have arrived; the app asks again by itself, which delivers it only once |
 | Not sent yet · sends after you answer Claude's question | a question opened before it went, which it would have answered: it goes after your answer |

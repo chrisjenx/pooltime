@@ -44,6 +44,12 @@ sealed interface WaitsOn {
     /** An answer, until the conversation shows that its question is still open. */
     data object Conversation : WaitsOn
 
+    /** An earlier message to the session goes first. */
+    data object Turn : WaitsOn
+
+    /** The server doesn't let this device in, and trying again won't help; [why] in words for its owner. */
+    data class Access(val why: String) : WaitsOn
+
     /** The last try failed; [why] in the server's words, when it said something. */
     data class Another(val why: String?) : WaitsOn
 }
@@ -85,6 +91,8 @@ class Surroundings(
     val now: Long,
     /** The session is no longer in the fleet. */
     val gone: Boolean = false,
+    /** The message that goes next. */
+    val first: String? = null,
 )
 
 /** How long a session may take to show a message it took while it did nothing else. */
@@ -93,7 +101,7 @@ const val SHOWS_WITHIN_MS = 30_000L
 fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
     OutState.Sending -> Delivery.Sending
     OutState.Unsure -> Delivery.Unsure(m.why)
-    OutState.Refused -> Delivery.Refused(
+    OutState.Refused -> if (m.why == Outbox.GONE && m.maybe) Delivery.Unsure("this session was removed") else Delivery.Refused(
         when (m.why) {
             Outbox.GONE -> Why.Gone
             Outbox.OVER -> Why.QuestionOver
@@ -107,9 +115,11 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
             at.offline != null -> waits(WaitsOn.Machine(at.offline.machine))
             m.card == null && at.session?.let { heldByQuestion(m, it, at.now) } == true -> waits(WaitsOn.Question)
             new && at.link == Link.Connecting -> Delivery.Sending
-            m.why == Outbox.LOCKED -> waits(WaitsOn.Another("this phone's access was revoked"))
+            at.link is Link.Failed -> waits(WaitsOn.Access(at.link.error.message ?: "the server refuses this phone"))
+            m.why == Outbox.LOCKED -> waits(WaitsOn.Access("this phone's access was revoked"))
             at.link != Link.Live -> waits(WaitsOn.Connection)
             m.card != null && m.why == null && m.card != at.open && m.card != at.session?.dialogHook -> waits(WaitsOn.Conversation)
+            new && at.first != null && at.first != m.id -> waits(WaitsOn.Turn)
             new && m.why == null -> Delivery.Sending
             else -> waits(WaitsOn.Another(m.why))
         }

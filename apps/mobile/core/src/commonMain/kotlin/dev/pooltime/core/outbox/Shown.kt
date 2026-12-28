@@ -23,10 +23,10 @@ fun keptItems(messages: List<OutMessage>, machine: String, at: (OutMessage) -> D
 
 /** What the session list says of a session's kept messages: the worst of them, and how many are. */
 data class KeptNote(val kind: Kind, val count: Int, val session: String, val name: String) {
-    enum class Kind { NotDelivered, Unsure, Waiting }
+    enum class Kind { NotDelivered, Unsure, Answer, Waiting }
 
     /** It needs the owner. */
-    val stuck: Boolean get() = kind != Kind.Waiting
+    val stuck: Boolean get() = kind == Kind.NotDelivered || kind == Kind.Unsure
 }
 
 /** The note of each session of [messages] that has one; those just sent, or with the session, need none. */
@@ -36,6 +36,7 @@ fun keptNotes(messages: List<OutMessage>): Map<String, KeptNote> = messages.grou
     (
         note(KeptNote.Kind.NotDelivered) { it.state == OutState.Refused }
             ?: note(KeptNote.Kind.Unsure) { it.state == OutState.Unsure || (it.state == OutState.Taken && it.why == Outbox.UNSEEN) }
+            ?: note(KeptNote.Kind.Answer) { it.state == OutState.Waiting && it.card != null }
             ?: note(KeptNote.Kind.Waiting) { it.state == OutState.Waiting }
         )?.let { session to it }
 }.toMap()

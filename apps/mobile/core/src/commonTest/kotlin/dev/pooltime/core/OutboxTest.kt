@@ -298,6 +298,21 @@ class OutboxTest {
         assertEquals(listOf("Yes, go ahead with the plan.", "Red"), sent.map { it.text })
     }
 
+    /** Its answer was lost, and the plan is settled: by it, or by someone else. */
+    @Test
+    fun anApprovalThatMayHaveArrivedIsNeverCalledNotDelivered() = runTest {
+        val box = outbox()
+        box.add(OutMessage(box.id(), "s1", "j1", text = "Yes, go ahead with the plan.", createdAt = 0, card = "p", plan = true))
+        answer = { throw timeout }
+        box.shows("s1", "p")
+        runCurrent()
+        box.shows("s1", null)
+        box.over(box.messages.value.single())
+        advanceTimeBy(600_000)
+        assertEquals(1, sent.size)
+        assertEquals(listOf(OutState.Unsure), box.states)
+    }
+
     @Test
     fun aMessageJustWrittenWaitsForTheServersWordToo() = runTest {
         state.value = fleet(link = Link.Connecting)

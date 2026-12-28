@@ -124,6 +124,8 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
             is WaitsOn.Machine -> "$sends when ${on.name} is back online"
             WaitsOn.Question -> "$sends after you answer Claude's question"
             WaitsOn.Conversation -> "$sends once this conversation shows its question is still open"
+            WaitsOn.Turn -> if (many) "send after the message before them" else "sends after the message before it"
+            is WaitsOn.Access -> on.why.trim().trimEnd('.')
             is WaitsOn.Another -> "${on.why ?: "couldn't reach $machine"}, trying again"
         }
         is Delivery.Held -> sent to when (val by = d.by) {

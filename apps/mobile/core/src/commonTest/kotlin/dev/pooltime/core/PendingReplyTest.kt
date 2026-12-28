@@ -304,6 +304,43 @@ class PendingReplyTest {
         assertNotNull(vm.transcript.value.question)
     }
 
+    private fun plan(id: String, offset: Int) =
+        """{"offset":$offset,"uuid":"$id","role":"assistant","blocks":[{"type":"tool_use","id":"$id","name":"ExitPlanMode","input":{"plan":"Do $id"}}]}"""
+
+    /** The connection was away while the plan was refused in a terminal and another one came. */
+    @Test
+    fun anApprovalThatWaitedDoesNotApproveTheNextPlan() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
+        assertEquals("planA", vm.transcript.value.plan?.id)
+        vm.stopTranscript()
+        repo.stop()
+        settle()
+        vm.answer("Yes, go ahead with the plan.")
+        settle()
+        assertEquals(0, sent.size)
+        rows = rows + """{"offset":20,"uuid":"r1","role":"user","blocks":[{"type":"tool_result","tool_use_id":"planA","text":"The user refused the plan."}]}""" + plan("planB", 30)
+        // Step by step: the sessions are live before the conversation's rows are.
+        repo.start()
+        vm.startTranscript()
+        repeat(200) { scope.testScheduler.advanceTimeBy(1); scope.runCurrent() }
+        settle(60_000)
+        assertEquals(0, sent.size)
+        assertEquals("planB", vm.transcript.value.plan?.id)
+        assertEquals(Delivery.Refused(Why.QuestionOver), kept.single().kept!!.delivery)
+    }
+
+    /** One that fails again and again keeps the next ones back: they say so and can be taken back. */
+    @Test
+    fun theOneBehindAnotherSaysSo() = rig {
+        answer = { respond("""{"machine":"mini-1","result":{"ok":false,"error":"image #1 is over the limit"}}""", HttpStatusCode.OK, json) }
+        send("One")
+        send("Two")
+        settle(120_000)
+        assertEquals(
+            listOf(Delivery.Waiting(WaitsOn.Another("image #1 is over the limit"), maybe = true), Delivery.Waiting(WaitsOn.Turn)),
+            kept.map { it.kept!!.delivery },
+        )
+    }
+
     @Test
     fun undoingAnEditIsOverOnceItIsSent() = rig {
         answer = offline

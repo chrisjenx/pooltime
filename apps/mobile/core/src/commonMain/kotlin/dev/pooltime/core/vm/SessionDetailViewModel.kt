@@ -2,6 +2,7 @@ package dev.pooltime.core.vm
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.PastedImage
@@ -76,6 +77,7 @@ import dev.pooltime.core.outbox.answeredElsewhere
 import dev.pooltime.core.outbox.arrivals
 import dev.pooltime.core.outbox.PLAN_APPROVED
 import dev.pooltime.core.outbox.asksOwner
+import dev.pooltime.core.outbox.heldByQuestion
 import dev.pooltime.core.outbox.mayBeThere
 import dev.pooltime.core.outbox.stuck
 import dev.pooltime.core.outbox.deliveryOf
@@ -287,7 +289,12 @@ class SessionDetailViewModel(
         val subagents: Map<String, List<Item>>,
         val markdown: Map<String, List<MdBlock>>,
         val background: List<BackgroundItem>,
+        /** What they were built from: the state's own entries may be newer. */
+        val entries: List<TranscriptEntry>,
     )
+
+    /** Whether [b] is the conversation as the server has it now, not this device's copy or one from before a reconnect. */
+    private fun current(b: Built, t: TranscriptState): Boolean = t.loaded && !t.cached && t.link == Link.Live && b.entries === t.entries
 
     private val built = transcriptRepo.state
         .map { it.entries to it.subagents }
@@ -300,7 +307,7 @@ class SessionDetailViewModel(
             val t1 = nowMs()
             val md = markdownOf(items, subs)
             if (entries.isNotEmpty()) debugLog("transcript rows: ${items.size} items built in ${t1 - t0} ms, markdown in ${nowMs() - t1} ms (off the main thread)")
-            Built(items, rows, subs, md, backgroundWork(items))
+            Built(items, rows, subs, md, backgroundWork(items), entries)
         }
         .flowOn(compute)
 
@@ -325,12 +332,15 @@ class SessionDetailViewModel(
         // A cached copy may be behind: no cards or chips from it until the server answers.
         val question = openQuestion(items)?.takeIf { live && it.id !in done && !t.cached }
         val plan = openPlan(items)?.takeIf { live && it.id !in done && !t.cached }
-        val open = (openQuestion(items) ?: openPlan(items))?.id
+        val open = (openQuestion(items) ?: openPlan(items))?.id?.takeIf { current(b, t) }
         val now = clock()
         val offlineAt = offlineMark(sessions.snapshot, follower.id)
+        val first = kept.firstOrNull { m ->
+            m.state == OutState.Sending || (m.state == OutState.Waiting && (m.card != null || session?.let { heldByQuestion(m, it, now) } != true))
+        }?.id
         val waiting = keptItems(kept, session?.machine ?: follower.last?.machine.orEmpty()) { m ->
             val reaches = t.loaded && !t.cached && (t.before == null || reaches(m, items))
-            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now, goneNow))
+            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now, goneNow, first))
         }
         run {
             val subs = b.subagents
@@ -372,7 +382,7 @@ class SessionDetailViewModel(
                 for (i in t.items) if (i is Item.UserText) i.kept?.let { outbox.unseen(it.id, it.delivery == Delivery.NotSeen) }
             }
         }
-        viewModelScope.launch { combine(built, outbox.messages, transcriptRepo.state, repo.state, tick) { b, all, t, _, _ -> Triple(b, mine(all), t) }.collect { (b, sent, t) -> settle(b.items, sent, t) } }
+        viewModelScope.launch { combine(built, outbox.messages, transcriptRepo.state, repo.state, tick) { b, all, t, _, _ -> Triple(b, mine(all), t) }.collect { (b, sent, t) -> settle(b, sent, t) } }
     }
 
     /** The messages whose time to show up is being waited for. */
@@ -386,9 +396,10 @@ class SessionDetailViewModel(
     private var lookedBack = 0
 
     /** Let go of the kept messages the conversation shows, and look further back for the others. */
-    private fun settle(items: List<Item>, sent: List<OutMessage>, t: TranscriptState) {
+    private fun settle(b: Built, sent: List<OutMessage>, t: TranscriptState) {
+        val items = b.items
         val open = (openQuestion(items) ?: openPlan(items))?.id
-        outbox.shows(currentId, open.takeIf { t.loaded && !t.cached && t.link == Link.Live })
+        outbox.shows(currentId, open.takeIf { current(b, t) })
         if (sent.isEmpty()) return
         val arrived = arrivals(sent, items)
         for ((session, of) in sent.filter { it.id in arrived }.groupBy { it.session }) outbox.arrived(session, of.associate { it.id to arrived.getValue(it.id) })
@@ -663,7 +674,8 @@ class SessionDetailViewModel(
         val t = transcript.value
         val items = shown()
         val s = ui.value.session
-        return try {
+        return keeping {
+            // Nothing is taken from the composer or the card when it fails.
             outbox.add(
                 OutMessage(
                     outbox.id(), currentId, s?.jobId.orEmpty(), s?.name.orEmpty(), text, createdAt = clock(),
@@ -675,11 +687,6 @@ class SessionDetailViewModel(
                 ),
                 images,
             )
-            true
-        } catch (e: Exception) {
-            // Nothing was taken from the composer or the card.
-            _messages.tryEmit("Couldn't keep the message on this phone: ${e.message ?: "no space left?"}")
-            false
         }
     }
 
@@ -689,7 +696,7 @@ class SessionDetailViewModel(
         if (m.state == OutState.Waiting) return outbox.now(id)
         val items = shown()
         val t = transcript.value
-        outbox.again(id, saying(items, m.text), items.lastOrNull()?.key?.takeIf { t.loaded && !t.cached }, (openQuestion(items) ?: openPlan(items))?.id)
+        keeping { outbox.again(id, saying(items, m.text), items.lastOrNull()?.key?.takeIf { t.loaded && !t.cached }, (openQuestion(items) ?: openPlan(items))?.id) }
     }
 
     private val _undo = MutableSharedFlow<Undo>(extraBufferCapacity = 4)
@@ -702,7 +709,16 @@ class SessionDetailViewModel(
     fun deleteKept(id: String) {
         // One the session took only leaves this device, and Undo doesn't send it.
         val kept = outbox.takeBack(id, taken = true) ?: return tooLate()
-        _undo.tryEmit(Undo("Message deleted") { outbox.putBack(kept) })
+        _undo.tryEmit(Undo("Message deleted") { keeping { outbox.putBack(kept) } })
+    }
+
+    /** Writes a message to the disk, or says why it can't be; then nothing has changed. */
+    private fun keeping(write: () -> Unit): Boolean = try {
+        write()
+        true
+    } catch (e: Exception) {
+        _messages.tryEmit("Couldn't keep the message on this phone: ${e.message ?: "no space left?"}")
+        false
     }
 
     /** Whether the session took kept message [id] and never showed it. */
@@ -750,7 +766,7 @@ class SessionDetailViewModel(
             Undo("Added above what you were typing") {
                 // Sent, or written on, since.
                 if (local.value.reply != after) return@Undo
-                outbox.putBack(kept)
+                if (!keeping { outbox.putBack(kept) }) return@Undo
                 local.update { it.copy(reply = before.reply, selStart = before.selStart, selEnd = before.selEnd, images = before.images, files = before.files, replyEdit = it.replyEdit + 1) }
                 saveNow()
             },

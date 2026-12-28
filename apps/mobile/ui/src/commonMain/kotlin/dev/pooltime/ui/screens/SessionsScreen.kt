@@ -281,6 +281,8 @@ private fun KeptLine(n: KeptNote) {
     val (icon, color, text) = when (n.kind) {
         KeptNote.Kind.NotDelivered -> Triple(Icons.Default.Warning, MaterialTheme.colorScheme.error, if (many) "${n.count} messages weren't delivered" else "Your message wasn't delivered")
         KeptNote.Kind.Unsure -> Triple(Icons.Default.Info, LocalStatusColors.current.needsInput, if (many) "Check ${n.count} messages: they may not have arrived" else "Check your message: it may not have arrived")
+        // Some go only while their conversation is open.
+        KeptNote.Kind.Answer -> Triple(Icons.Default.Refresh, MaterialTheme.colorScheme.onSurfaceVariant, "Your answer is waiting: open to send it")
         KeptNote.Kind.Waiting -> Triple(Icons.Default.Refresh, MaterialTheme.colorScheme.onSurfaceVariant, if (many) "${n.count} messages are waiting to send" else "Your message is waiting to send")
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
