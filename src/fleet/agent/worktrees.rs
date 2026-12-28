@@ -515,7 +515,11 @@ fn hidden_work(wt: &Path) -> Option<&'static str> {
             Some((about, path))
         })
     };
-    if files().any(|(about, f)| about.contains(" 160000 ") && wt.join(f).join(".git").exists()) {
+    // Its repo stays in the git folder after a `submodule deinit`, and git still refuses.
+    let modules = std::fs::read_dir(gitdir.join("modules")).is_ok_and(|mut d| d.next().is_some());
+    let checked_out =
+        |(about, f): (&str, &str)| about.contains(" 160000 ") && wt.join(f).join(".git").exists();
+    if modules || files().any(checked_out) {
         return Some(SUBMODULE);
     }
     files()
@@ -525,9 +529,9 @@ fn hidden_work(wt: &Path) -> Option<&'static str> {
         .then_some(OVERLOOKED)
 }
 
-/// The newest of the commits made here that nothing else has (made on a detached HEAD, say, or on
-/// a branch deleted since): only the worktree's own HEAD log still names them, and it goes with
-/// the worktree.
+/// The newest of the commits this worktree had checked out that nothing else has (made on a
+/// detached HEAD, say, or on a branch deleted since): only its own HEAD log still names them, and
+/// that goes with it. What was amended or dropped on a branch is in that branch's log.
 fn stray_commits(wt: &Path) -> anyhow::Result<Vec<String>> {
     let gitdir = git_out(wt, &["rev-parse", "--absolute-git-dir"]).context("no git folder")?;
     let log = match std::fs::read(Path::new(gitdir.trim_end_matches('\n')).join("logs/HEAD")) {
@@ -535,14 +539,19 @@ fn stray_commits(wt: &Path) -> anyhow::Result<Vec<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).context("read its HEAD log"),
     };
-    // `<old> <new> <who> <when>\t<subject>`. An amend or rebase leaves old commits behind on
-    // purpose.
-    let made: Vec<&str> = log
+    let on_branches = git_out(wt, &["log", "-g", "--format=%H", "--branches", "--"])
+        .context("read the branches' logs")?;
+    let on_branches: std::collections::HashSet<&str> = on_branches.lines().collect();
+    // `<old> <new> <who> <when>\t<subject>`
+    let mut made: Vec<&str> = log
         .lines()
-        .filter_map(|l| l.split_once('\t'))
-        .filter(|(_, s)| s.starts_with("commit:") || s.starts_with("cherry-pick:"))
-        .filter_map(|(ids, _)| ids.split(' ').nth(1))
+        .filter_map(|l| l.split(' ').nth(1))
+        .filter(|c| !on_branches.contains(c) && c.bytes().any(|b| b != b'0'))
         .collect();
+    // The newest first, each once.
+    made.reverse();
+    let mut seen = std::collections::HashSet::new();
+    made.retain(|c| seen.insert(*c));
     let mut left: Vec<String> = Vec::new();
     let mut parents = std::collections::HashSet::new();
     // An argument list has its limits.
@@ -558,7 +567,7 @@ fn stray_commits(wt: &Path) -> anyhow::Result<Vec<String>> {
         }
     }
     left.retain(|c| !parents.contains(c));
-    left.sort();
+    left.sort_by_cached_key(|c| made.iter().position(|m| m == c));
     left.dedup();
     Ok(left)
 }
@@ -724,6 +733,8 @@ pub fn recheck(wt: &Worktree) -> Option<Worktree> {
 pub struct Removal {
     /// The backup ref written first (`refs/pooltime/kept/<name>`).
     pub backup: Option<String>,
+    /// Those of commits only its own history had.
+    pub strays: Vec<String>,
     /// A stale lock was lifted.
     pub unlocked: bool,
 }
@@ -736,11 +747,11 @@ pub const KEPT_REFS: &str = "refs/pooltime/kept/";
 /// existing ref (a second one gets the commit's short id appended), and read it back. Any
 /// failure is an error: the worktree is then kept.
 pub fn write_backup_ref(wt: &Worktree) -> anyhow::Result<String> {
-    keep_commit(wt, wt.head.as_deref().context("HEAD unknown")?)
+    keep_commit(wt, wt.head.as_deref().context("HEAD unknown")?, "")
 }
 
-/// [`write_backup_ref`] for the commit `head`.
-fn keep_commit(wt: &Worktree, head: &str) -> anyhow::Result<String> {
+/// [`write_backup_ref`] for the commit `head`, with `mark` after the name.
+fn keep_commit(wt: &Worktree, head: &str, mark: &str) -> anyhow::Result<String> {
     let name = wt
         .branch
         .clone()
@@ -749,7 +760,8 @@ fn keep_commit(wt: &Worktree, head: &str) -> anyhow::Result<String> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
         })
-        .context("no name for the backup ref")?;
+        .context("no name for the backup ref")?
+        + mark;
     let short = &head[..head.len().min(12)];
     // A ref `fix` and one `fix/a` can't both exist: the last name has no folders.
     let mut failed = None;
@@ -797,8 +809,8 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         done.backup = Some(write_backup_ref(wt).context("write a backup ref")?);
     }
     for commit in stray_commits(&wt.path)? {
-        let kept = keep_commit(wt, &commit).context("write a backup ref")?;
-        tracing::info!(path = %wt.path.display(), "commits only this worktree had are kept in {kept}");
+        let kept = keep_commit(wt, &commit, "-stray").context("write a backup ref")?;
+        done.strays.push(kept);
     }
     let path = wt.path.to_string_lossy();
     if wt.locked {

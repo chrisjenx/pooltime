@@ -3,7 +3,7 @@
 //! Claude Code profile this agent doesn't serve. A worktree no session has goes without its long
 //! idle wait, so whatever can't be read makes every worktree count as claimed.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -20,17 +20,31 @@ const FOLDER: &[u8] = b".claude/worktrees/";
 /// it was last written: nobody lists those.
 const UNSERVED_FOR: Duration = Duration::from_secs(7 * 86_400);
 
+/// How long after it last worked a subagent's use of a worktree counts: its session goes on
+/// without it, and is asked by what it does itself.
+const SUBAGENT_FOR: Duration = Duration::from_secs(2 * 86_400);
+
 /// Names of worktrees in a `.claude/worktrees/` (whatever the project: one name too many only
-/// keeps more).
+/// keeps more), each with the ids of the sessions that have it.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Claims(pub BTreeSet<String>);
+pub struct Claims(pub BTreeMap<String, BTreeSet<String>>);
 
 impl Claims {
     /// A session has the worktree at `path`. Always for one that isn't in Claude's folder.
     pub fn has(&self, path: &Path) -> bool {
-        match name_of(path) {
-            Some(n) => self.0.contains(&n),
-            None => true,
+        self.has_besides(path, None)
+    }
+
+    /// [`Claims::has`] for a session other than `owner`.
+    pub fn has_besides(&self, path: &Path, owner: Option<&str>) -> bool {
+        let Some(n) = name_of(path) else { return true };
+        let by = self.0.get(&n).into_iter().flatten();
+        by.into_iter().any(|id| owner != Some(id))
+    }
+
+    fn add(&mut self, session: &str, names: BTreeSet<String>) {
+        for n in names {
+            self.0.entry(n).or_default().insert(session.to_owned());
         }
     }
 }
@@ -146,47 +160,55 @@ fn names_in(path: &Path) -> std::io::Result<BTreeSet<String>> {
     Ok(names)
 }
 
-/// The worktrees named in the conversations of the sessions `listed` (their ids) of the
-/// `served` profiles, and in the jobs and newer conversations of the `unserved` ones. `None`
-/// when any of it can't be read. Blocking.
+/// The worktrees that the sessions `listed` (each id they go by, with the one they are known by)
+/// of the `served` profiles have by their conversations, and those in the jobs and newer
+/// conversations of the `unserved` ones. `None` when any of it can't be read. Blocking.
 pub fn find(
     served: &[PathBuf],
-    listed: &HashSet<String>,
+    listed: &HashMap<String, String>,
     unserved: &[PathBuf],
     now: SystemTime,
 ) -> Option<Claims> {
-    let mut names = BTreeSet::new();
-    for dir in served {
+    let mut claims = Claims::default();
+    let profiles = served.iter().map(|d| (d, true));
+    for (dir, served) in profiles.chain(unserved.iter().map(|d| (d, false))) {
         // A job also names its worktree, and the ids its session had before (`/clear`, a resume).
         let jobs = jobs(dir)?;
-        for job in &jobs {
-            named_in(job.as_bytes(), &mut names);
+        for (id, text) in &jobs {
+            let mut names = BTreeSet::new();
+            named_in(text.as_bytes(), &mut names);
+            claims.add(id, names);
         }
         for t in live::transcripts(dir)? {
-            if listed.contains(&t.session_id) || jobs.iter().any(|j| j.contains(&t.session_id)) {
-                names.extend(names_in(&t.path).ok()?);
+            let ago = now.duration_since(t.written).unwrap_or_default();
+            if t.subagent && ago > SUBAGENT_FOR {
+                continue;
             }
+            let of_job = || jobs.iter().find(|(_, j)| j.contains(&t.session_id));
+            let session = match listed.get(&t.session_id) {
+                Some(id) => id,
+                None => match of_job() {
+                    Some((id, _)) => id,
+                    None if !served && ago <= UNSERVED_FOR => &t.session_id,
+                    None => continue,
+                },
+            };
+            claims.add(session, names_in(&t.path).ok()?);
         }
     }
-    for dir in unserved {
-        for t in live::transcripts(dir)? {
-            if now.duration_since(t.written).unwrap_or_default() <= UNSERVED_FOR {
-                names.extend(names_in(&t.path).ok()?);
-            }
-        }
-        for job in jobs(dir)? {
-            named_in(job.as_bytes(), &mut names);
-        }
-    }
-    Some(Claims(names))
+    Some(claims)
 }
 
-/// The state files of a profile's background sessions.
-fn jobs(profile: &Path) -> Option<Vec<String>> {
+/// The state files of a profile's background sessions, by the session's id.
+fn jobs(profile: &Path) -> Option<Vec<(String, String)>> {
     let mut out = Vec::new();
     for job in live::entries(&profile.join("jobs"))? {
         match std::fs::read(job.join("state.json")) {
-            Ok(text) => out.push(String::from_utf8_lossy(&text).into_owned()),
+            Ok(text) => {
+                let state: Value = serde_json::from_slice(&text).unwrap_or_default();
+                let id = state["sessionId"].as_str().unwrap_or_default().to_owned();
+                out.push((id, String::from_utf8_lossy(&text).into_owned()));
+            }
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
             Err(_) => return None,
         }
@@ -242,7 +264,7 @@ mod tests {
             &p.join("projects/-r-app/old.jsonl"),
             "{\"cwd\":\"/r/app/.claude/worktrees/left\"}\n",
         );
-        let listed = HashSet::from(["s1".to_owned()]);
+        let listed = HashMap::from([("s1".to_owned(), "s1".to_owned())]);
         let look = || find(std::slice::from_ref(&p), &listed, &[], SystemTime::now()).unwrap();
         let c = look();
         assert!(c.has(&wt("one")) && c.has(&wt("one/sub")) && c.has(&wt("two")));
@@ -253,6 +275,13 @@ mod tests {
             "{\"type\":\"user\",\"cwd\":\"/r/app/.claude/worktrees/helper\"}\n",
         );
         assert!(look().has(&wt("helper")));
+        assert!(!look().has_besides(&wt("helper"), Some("s1")));
+        assert!(look().has_besides(&wt("helper"), Some("s2")));
+        // For two days after it last worked.
+        let helper = p.join("projects/-r-app/s1/subagents/deep/agent-1.jsonl");
+        let long_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        filetime::set_file_mtime(&helper, long_ago.into()).unwrap();
+        assert!(!look().has(&wt("helper")) && look().has(&wt("one")));
         // Only a session that is gone named it. Once a job says it was its session, it counts.
         assert!(!c.has(&wt("left")) && !c.has(&wt("on")));
         put(
@@ -279,9 +308,9 @@ mod tests {
             "{\"worktreePath\":\"/r/app/.claude/worktrees/asleep\"}",
         );
         put(&other.join("jobs/pins.json"), "[]");
-        let new = other.join("projects/-x/n.jsonl");
+        let new = other.join("projects/-x/new-one.jsonl");
         put(&new, "{\"cwd\":\"/r/app/.claude/worktrees/new\"}\n");
-        let old = other.join("projects/-x/o.jsonl");
+        let old = other.join("projects/-x/old-one.jsonl");
         put(&old, "{\"cwd\":\"/r/app/.claude/worktrees/old\"}\n");
         let month = SystemTime::now() - Duration::from_secs(30 * 86_400);
         filetime::set_file_mtime(&old, month.into()).unwrap();
@@ -289,7 +318,7 @@ mod tests {
         put(&d.path().join(".claude.json"), "{}");
         let others = unserved(d.path(), std::slice::from_ref(&served)).unwrap();
         assert_eq!(others, std::slice::from_ref(&other));
-        let c = find(&[served], &HashSet::new(), &others, SystemTime::now()).unwrap();
+        let c = find(&[served], &HashMap::new(), &others, SystemTime::now()).unwrap();
         assert!(c.has(&wt("asleep")) && c.has(&wt("new")) && !c.has(&wt("old")));
     }
 
@@ -299,7 +328,7 @@ mod tests {
         // `projects` is a file: listing it fails with something else than "not there".
         put(&d.path().join(".claude/projects"), "");
         let p = [d.path().join(".claude")];
-        assert_eq!(find(&p, &HashSet::new(), &[], SystemTime::now()), None);
-        assert_eq!(find(&[], &HashSet::new(), &p, SystemTime::now()), None);
+        assert_eq!(find(&p, &HashMap::new(), &[], SystemTime::now()), None);
+        assert_eq!(find(&[], &HashMap::new(), &p, SystemTime::now()), None);
     }
 }

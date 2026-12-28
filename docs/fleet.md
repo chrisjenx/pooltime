@@ -4660,7 +4660,8 @@ How long one must sit untouched first depends on whether a session still has it.
 **No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
 not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
 terminal) and it, or a subagent of it, works in it or named it in a tool call; being in the output of a
-command, as in `git worktree list`, doesn't count. So does a background session of a Claude Code profile
+command, as in `git worktree list`, doesn't count, and a subagent's use counts for 2 days after it last
+worked. So does a background session of a Claude Code profile
 the agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7
 days. When any of that, or what programs have open, can't be read, no worktree goes early. A terminal
 session that was closed is not listed any more, and its worktree goes. A subagent's never-pushed
@@ -4683,9 +4684,10 @@ remote" may only be on a stale remote-tracking ref, which the next `git fetch --
 `refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken, with `-` for `/` if need be; never moved),
 in the repo, and reads it back; if it can't, the worktree stays. These refs are outside
 `refs/heads/`, so branch listings and `[gone]`-branch cleaners don't see or drop them:
-Commits made here that only the worktree's own history has (on a detached HEAD, say) get such a ref
-each, whatever the tier. `git log refs/pooltime/kept/<branch>` shows the commits, `git branch <name> refs/pooltime/kept/<branch>`
-brings one back, `git update-ref -d` drops one.
+`git log refs/pooltime/kept/<branch>` shows the commits, `git branch <name> refs/pooltime/kept/<branch>`
+brings one back, `git update-ref -d` drops one. Commits
+that only the worktree's own history has (made on a detached HEAD, say) get one too, whatever the tier:
+`refs/pooltime/kept/<branch>-stray`.
 
 Whatever the tier, a worktree is removed only when all of these hold:
 
@@ -4712,7 +4714,8 @@ Whatever the tier, a worktree is removed only when all of these hold:
   session that started in the main checkout and moved into the worktree; a transcript that only
   mentions the path in text doesn't count; subagents' transcripts do; a transcript that can't be read, or whose end is one
   line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
-  hashed folder name by its first 200 characters), and no process of this user has a file in it open;
+  hashed folder name by its first 200 characters), and no process of this user has a file in it open
+  (an editor that has read a file and closed it again can't be seen: a clean worktree shown in one can go);
 - it has been untouched for its limit (above).
 
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before
@@ -4725,7 +4728,8 @@ the idle wait, when its work is merged (the first two tiers): when the session's
 merged and the session has been finished (done, failed or stopped) and quiet for
 `merged_settle_minutes` (30); when the session is stopped; and when it is removed. The session's
 own row counts as using the worktree only while it is working, waiting for input or pinned, or its
-transcript was written within the settle time; every other rule above still applies. A pinned
+transcript was written within the settle time; every other rule above still applies, and one that another session has too waits for its
+limit. A pinned
 session keeps its worktree. The session stays listed, and its row says
 `worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their limit.
 

@@ -809,7 +809,7 @@ pub fn run_pass_with(
                 match remove_worktree(&wt, live, &limits, None) {
                     Ok(done) => {
                         let reason = removal_reason(&wt, idle);
-                        if let Some(r) = &done.backup {
+                        for r in done.backup.iter().chain(&done.strays) {
                             report.decisions.push(decision(
                                 "worktrees",
                                 &wt.path,
@@ -1175,6 +1175,9 @@ pub fn run_event_pass(
         if holds_worktree(&wt, &all) {
             keep.push("holds another worktree".into());
         }
+        if keep.is_empty() && taken_by_another(&wt, live, &owner) {
+            keep.push(TAKEN.into());
+        }
         if keep.is_empty() {
             if let Some(why) = snap.why_live(&wt.path, Some(&owner), now) {
                 keep.push(why);
@@ -1212,8 +1215,17 @@ pub fn run_event_pass(
             continue;
         }
         match remove_worktree(&wt, live, &no_wait, Some(&owner)) {
-            Ok(_) => {
+            Ok(done) => {
                 tracing::info!(path = %wt.path.display(), why = %why, "removed worktree on a session event");
+                for r in done.backup.iter().chain(&done.strays) {
+                    report.decisions.push(decision(
+                        "worktrees",
+                        &wt.path,
+                        None,
+                        log::Action::BackedUp,
+                        vec![r.clone()],
+                    ));
+                }
                 report.decisions.push(decision(
                     "worktrees",
                     &wt.path,
@@ -1417,6 +1429,18 @@ fn why_open(
         .then(|| "a program has it open".to_owned())
 }
 
+/// Why an event leaves a worktree to the scheduled pass and its idle limits.
+const TAKEN: &str = "another session may have it";
+
+/// A session other than the one the removal is for has a worktree of Claude's, or that can't be
+/// told.
+fn taken_by_another(wt: &Worktree, live: &dyn Live, owner: &live::Owner) -> bool {
+    worktrees::made_by_claude(&wt.path)
+        && live
+            .claims()
+            .is_none_or(|c| c.has_besides(&wt.path, Some(&owner.session_id)))
+}
+
 /// Judge the worktree again from fresh git state, and the machine as it is now, just before
 /// removing it. `owner` is the session an event pass removes it for (see [`live::Owner`]); a
 /// scheduled pass has none and every session counts.
@@ -1444,6 +1468,9 @@ fn remove_worktree(
         now.merged = true;
     }
     // A session may have taken it up since.
+    if owner.is_some_and(|o| taken_by_another(&now, live, o)) {
+        bail!("kept after a last check: {TAKEN}");
+    }
     now.claimed = wt.claimed || live.claims().is_none_or(|c| c.has(&now.path));
     let at = SystemTime::now();
     let mut keep = keep_reasons(&now, in_use, now.idle(at), limits);
@@ -1526,14 +1553,15 @@ impl Live for Fresh {
         let served: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
         let unserved = claims::unserved(self.home.as_deref()?, &served)?;
         // Every id of theirs: the conversation goes on under another one after a `/clear`.
-        let mut listed: std::collections::HashSet<String> = self
-            .sessions()?
-            .into_iter()
-            .flat_map(|s| s.other_ids.into_iter().chain([s.session_id]))
-            .collect();
+        let mut listed: HashMap<String, String> = HashMap::new();
+        for s in self.sessions()? {
+            for id in s.other_ids.iter().chain([&s.session_id]) {
+                listed.insert(id.clone(), s.session_id.clone());
+            }
+        }
         // Those open in a terminal too, which `sessions` leaves out.
-        for cli in &self.clis {
-            listed.extend(cli.listed().into_iter().map(|l| l.id));
+        for id in self.clis.iter().flat_map(|c| c.listed()).map(|l| l.id) {
+            listed.entry(id.clone()).or_insert(id);
         }
         claims::find(&served, &listed, &unserved, SystemTime::now())
     }
@@ -3588,6 +3616,11 @@ mod tests {
         assert!(f.wt.values().all(|p| p.is_dir()));
     }
 
+    /// An entry of [`claims::Claims`].
+    fn had(name: &str, by: &str) -> (String, std::collections::BTreeSet<String>) {
+        (name.to_owned(), [by.to_owned()].into())
+    }
+
     /// The machine at rest, where the sessions have the worktrees `named`.
     struct Has(&'static [&'static str]);
 
@@ -3603,7 +3636,7 @@ mod tests {
         }
         fn claims(&self) -> Option<claims::Claims> {
             Some(claims::Claims(
-                self.0.iter().map(|n| (*n).to_owned()).collect(),
+                self.0.iter().map(|n| had(n, "s1")).collect(),
             ))
         }
         fn open(&self) -> Option<open_files::OpenFiles> {
@@ -3802,31 +3835,74 @@ mod tests {
         String::from_utf8_lossy(&out.unwrap().stdout).into_owned()
     }
 
+    /// Whatever was done with no branch checked out, its last version is kept; what a branch
+    /// replaced or dropped is not.
     #[test]
     fn commits_only_the_worktrees_own_history_has_are_kept_too() {
-        let f = unlisted(&["w"]);
-        let wt = f.wt["w"].clone();
-        sh_git(&wt, &["checkout", "-q", "--detach"]);
-        commit(&wt, "stray-1");
-        commit(&wt, "stray-2");
-        let stray = head(&wt);
-        sh_git(&wt, &["checkout", "-q", "w"]);
-        // What a branch has is no loss.
-        sh_git(&wt, &["checkout", "-q", "-b", "other"]);
-        commit(&wt, "kept-by-its-branch");
-        sh_git(&wt, &["commit", "-q", "--amend", "-m", "amended"]);
-        sh_git(&wt, &["checkout", "-q", "w"]);
+        type Do = fn(&Path);
+        let amend: Do = |p| sh_git(p, &["commit", "-q", "--amend", "-m", "amended"]);
+        let detached: [(&'static str, Vec<Do>); 5] = [
+            ("commits", vec![|p| commit(p, "x"), |p| commit(p, "y")]),
+            ("amended", vec![|p| commit(p, "x"), amend]),
+            (
+                "reverted",
+                vec![|p| commit(p, "x"), |p| {
+                    sh_git(p, &["revert", "--no-edit", "HEAD"])
+                }],
+            ),
+            (
+                "merged",
+                vec![
+                    |p| commit(p, "x"),
+                    |p| sh_git(p, &["merge", "-q", "--no-edit", "side"]),
+                    amend,
+                ],
+            ),
+            (
+                "rebased",
+                vec![|p| commit(p, "x"), |p| {
+                    sh_git(p, &["rebase", "-q", "--onto", "side", "HEAD~1"])
+                }],
+            ),
+        ];
+        let names: Vec<&'static str> = detached.iter().map(|d| d.0).chain(["on-branch"]).collect();
+        let f = unlisted(&names);
+        sh_git(&f.repo, &["checkout", "-q", "-b", "side"]);
+        commit(&f.repo, "side");
+        sh_git(&f.repo, &["checkout", "-q", "main"]);
+        let mut last = Vec::new();
+        for (name, steps) in &detached {
+            let wt = &f.wt[name];
+            sh_git(wt, &["checkout", "-q", "--detach"]);
+            for step in steps {
+                step(wt);
+            }
+            last.push((*name, head(wt)));
+            sh_git(wt, &["checkout", "-q", name]);
+        }
+        // Amended, rebased and dropped on a branch: nothing to keep but what the branch has.
+        let wt = &f.wt["on-branch"];
+        sh_git(wt, &["checkout", "-q", "-b", "other"]);
+        commit(wt, "a");
+        amend(wt);
+        sh_git(wt, &["rebase", "-q", "side"]);
+        commit(wt, "dropped");
+        sh_git(wt, &["reset", "-q", "--hard", "HEAD~1"]);
+        sh_git(wt, &["checkout", "-q", "on-branch"]);
         let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
-        assert!(!wt.exists(), "{:?}", pass.errors);
-        let kept = git_says(
-            &f.repo,
-            &[
-                "for-each-ref",
-                "--format=%(objectname)",
-                "refs/pooltime/kept",
-            ],
-        );
-        assert_eq!(kept.lines().collect::<Vec<_>>(), [stray]);
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(f.wt.values().all(|p| !p.exists()));
+        for (name, sha) in &last {
+            let kept = format!("refs/pooltime/kept/{name}-stray");
+            let found = git_says(&f.repo, &["for-each-ref", "--format=%(objectname)", &kept]);
+            assert_eq!(found.trim(), sha, "{name}");
+            assert!(pass
+                .decisions
+                .iter()
+                .any(|d| d.action == log::Action::BackedUp && d.why == [kept.clone()]));
+        }
+        let all = git_says(&f.repo, &["for-each-ref", "refs/pooltime/kept/on-branch*"]);
+        assert_eq!(all, "");
     }
 
     #[test]
@@ -3868,7 +3944,7 @@ mod tests {
             let n = self.asked.replace(self.asked.get() + 1);
             let taken = self.taken.filter(|_| n > 0);
             Some(claims::Claims(
-                taken.into_iter().map(str::to_owned).collect(),
+                taken.into_iter().map(|n| had(n, "s1")).collect(),
             ))
         }
         fn open(&self) -> Option<open_files::OpenFiles> {
@@ -3920,6 +3996,49 @@ mod tests {
         assert!(wt.is_dir());
         assert_eq!(pass(nothing, None, hours(5)), "");
         assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_sessions_end_leaves_a_worktree_another_session_has() {
+        let f = unlisted(&["w"]);
+        let wt = f.wt["w"].clone();
+        struct By(Option<&'static str>);
+        impl Live for By {
+            fn cwds(&self) -> Option<Vec<PathBuf>> {
+                Some(vec![])
+            }
+            fn commands(&self) -> Option<Vec<String>> {
+                Some(vec![])
+            }
+            fn snapshot(&self) -> live::Snapshot {
+                nobody().snapshot()
+            }
+            fn claims(&self) -> Option<claims::Claims> {
+                Some(claims::Claims([had("w", self.0?)].into()))
+            }
+        }
+        let end = |live: &dyn Live| {
+            run_event_pass(
+                &BTreeMap::new(),
+                &[("app".into(), f.repo.clone())],
+                &CleanupConfig::default(),
+                &[events::Event {
+                    session_id: "s1".into(),
+                    cwd: wt.clone(),
+                    cause: events::Cause::Removed,
+                    pr: None,
+                }],
+                live,
+                &prs::NoPrs,
+                false,
+            )
+        };
+        for live in [By(Some("s2")), By(None)] {
+            assert_eq!(end(&live).decisions[0].why, [TAKEN]);
+            assert!(wt.is_dir());
+        }
+        let pass = end(&By(Some("s1")));
+        assert!(!wt.exists(), "{:?}", pass.decisions);
     }
 
     /// From Claude Code's own listing on: a session open in a terminal has its worktrees too.

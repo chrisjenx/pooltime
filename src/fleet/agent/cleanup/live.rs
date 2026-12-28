@@ -79,6 +79,7 @@ pub(super) struct Transcript {
     pub path: PathBuf,
     /// The session it belongs to.
     pub session_id: String,
+    pub subagent: bool,
     /// Its folder under `projects/`.
     pub project_dir: String,
     pub written: SystemTime,
@@ -102,7 +103,7 @@ pub(super) fn transcripts(profile: &Path) -> Option<Vec<Transcript>> {
             continue;
         }
         let project_dir = project.file_name()?.to_string_lossy().into_owned();
-        let mut add = |path: PathBuf, session_id: &str| {
+        let mut add = |path: PathBuf, session_id: &str, subagent: bool| {
             let written = match std::fs::metadata(&path) {
                 Ok(m) => m.modified().ok()?,
                 // Deleted just now.
@@ -112,6 +113,7 @@ pub(super) fn transcripts(profile: &Path) -> Option<Vec<Transcript>> {
             out.push(Transcript {
                 path,
                 session_id: session_id.to_owned(),
+                subagent,
                 project_dir: project_dir.clone(),
                 written,
             });
@@ -121,7 +123,7 @@ pub(super) fn transcripts(profile: &Path) -> Option<Vec<Transcript>> {
             let is_log = |p: &Path| p.extension().is_some_and(|x| x == "jsonl");
             if is_log(&e) {
                 let id = e.file_stem()?.to_string_lossy().into_owned();
-                add(e, &id)?;
+                add(e, &id, false)?;
                 continue;
             }
             let id = e.file_name()?.to_string_lossy().into_owned();
@@ -133,7 +135,7 @@ pub(super) fn transcripts(profile: &Path) -> Option<Vec<Transcript>> {
             while let Some(d) = dirs.pop() {
                 for p in entries(&d)? {
                     if is_log(&p) {
-                        add(p, &id)?;
+                        add(p, &id, true)?;
                     } else if p.is_dir() && !p.is_symlink() {
                         dirs.push(p);
                     }
