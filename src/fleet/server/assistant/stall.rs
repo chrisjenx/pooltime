@@ -30,6 +30,62 @@ const PERMISSION_CUES: &[&str] = &[
 /// `needs` starting with one of these is a tool permission prompt.
 const PERMISSION_LEADS: &[&str] = &["allow"];
 
+/// What a session `needs` may be about a sign-in, a limit or billing with one of these: wide on
+/// purpose.
+const ACCESS_CUES: &[&str] = &[
+    "login",
+    "log in",
+    "log back in",
+    "logged in",
+    "logged out",
+    "sign in",
+    "sign back in",
+    "signed in",
+    "signed out",
+    "signin",
+    "auth",
+    "authenticate",
+    "authentication",
+    "authenticated",
+    "reauthenticate",
+    "oauth",
+    "unauthorized",
+    "api key",
+    "limit",
+    "limits",
+    "quota",
+    "credit",
+    "credits",
+    "billing",
+    "spend",
+];
+/// What Claude Code itself says when it stops at one of those (the texts of 2.1.358: "Login expired
+/// · Please run /login", "You've hit your session limit", "Credit balance is too low").
+const SHUT_OUT: &[&str] = &[
+    "please run login",
+    "run login to",
+    "not logged in",
+    "login expired",
+    "sign in again",
+    "session has expired",
+    "session expired",
+    "oauth token expired",
+    "oauth token revoked",
+    "invalid api key",
+    "authentication failed",
+    "credit balance",
+    "limit reached",
+    "hit your limit",
+    "usage limit",
+    "session limit",
+    "weekly limit",
+    "monthly limit",
+    "spend limit",
+    "fast limit",
+    "out of extra usage",
+    "out of usage credits",
+];
+
 /// A question is addressed to the reader when it has one of these.
 const READER_CUES: &[&str] = &[
     "you",
@@ -1161,6 +1217,13 @@ pub fn speaks_of_approval(needs: &str) -> bool {
     has_cue(&needs, PERMISSION_CUES) || starts_with_cue(&needs, PERMISSION_LEADS)
 }
 
+/// Whether a session that `needs` this, and says this of itself (`detail`), may be stopped by a
+/// sign-in problem, a usage limit or billing.
+pub fn is_shut_out(needs: Option<&str>, detail: Option<&str>) -> bool {
+    let says = |text: Option<&str>, cues| text.is_some_and(|t| has_cue(&words(t), cues));
+    says(needs, ACCESS_CUES) || says(needs, SHUT_OUT) || says(detail, SHUT_OUT)
+}
+
 /// A PR badge or entry that is open or a draft.
 fn has_open_pr(s: &FleetSession) -> bool {
     let open = |state: &str| state.eq_ignore_ascii_case("open");
@@ -1597,6 +1660,8 @@ mod tests {
         for list in [
             PERMISSION_CUES,
             PERMISSION_LEADS,
+            ACCESS_CUES,
+            SHUT_OUT,
             READER_CUES,
             DIRECT_ASKS,
             ANSWER_LEADS,

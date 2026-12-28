@@ -339,12 +339,12 @@ struct Row<'a> {
 const BOARDS_REPORTED: Duration = Duration::from_secs(2 * 60);
 
 /// The last snapshot as JSON, valid while `version`, each machine's [`Registry::phase`],
-/// [`Registry::new_dialogs`] and the number of [`Registry::boards`] hold.
+/// [`Registry::new_dialogs`] and the number of [`Registry::fresh`] machines hold.
 struct CachedSnapshot {
     version: u64,
     online: Vec<u8>,
     new_dialogs: usize,
-    boards: usize,
+    fresh: usize,
     json: Arc<str>,
 }
 
@@ -606,7 +606,12 @@ impl Registry {
 
     /// Make a reported session the one views see: with the server's tag and flag and who has what
     /// it waits for on its board (of `boards`), and without what those are made of.
-    fn mark(&self, info: &mut SessionInfo, boards: &[covers::Board], now: Instant) {
+    /// `fresh`: whether its machine reported lately ([`Registry::fresh`]); without that nobody knows
+    /// whether its own board is live.
+    fn mark(&self, info: &mut SessionInfo, boards: &[covers::Board], fresh: bool, now: Instant) {
+        if let Some(b) = &mut info.board {
+            b.live &= fresh;
+        }
         let waits = std::mem::take(&mut info.shell_waits);
         let (flag, has_flag) = self.flag(info, &waits, boards);
         info.needs_you = flag;
@@ -901,15 +906,17 @@ impl Registry {
     /// The live boards of the sessions there now, by the word of the machine that holds each. Not
     /// those of automated sessions: nobody looks at them.
     fn boards(&self, now: Instant) -> Vec<covers::Board<'_>> {
-        let fresh = |machine: &str| {
-            let at = self.machines.get(machine).map(|e| e.reported_at);
-            at.is_some_and(|at| now.saturating_duration_since(at) < BOARDS_REPORTED)
-        };
         (self.rows(now).into_iter())
-            .filter(|r| !r.handed && fresh(r.machine))
+            .filter(|r| !r.handed && self.fresh(r.machine, now))
             .filter(|r| self.automated(&r.info.session_id).is_none())
             .filter_map(|r| covers::Board::of(r.info))
             .collect()
+    }
+
+    /// Whether `machine` reported within [`BOARDS_REPORTED`]: a poll is no report.
+    fn fresh(&self, machine: &str, now: Instant) -> bool {
+        let at = self.machines.get(machine).map(|e| e.reported_at);
+        at.is_some_and(|at| now.saturating_duration_since(at) < BOARDS_REPORTED)
     }
 
     /// An agent polling for commands: counts as a heartbeat. `None` until it has reported.
@@ -1032,9 +1039,12 @@ impl Registry {
     /// machine goes on- or offline.
     pub fn snapshot_json(&mut self, now: Instant) -> Arc<str> {
         let online: Vec<u8> = self.machines.values().map(|e| self.phase(e, now)).collect();
-        let (new_dialogs, boards) = (self.new_dialogs(now), self.boards(now).len());
+        let new_dialogs = self.new_dialogs(now);
+        let fresh = (self.machines.keys())
+            .filter(|m| self.fresh(m, now))
+            .count();
         if let Some(c) = &self.cached {
-            let timed = (c.new_dialogs, c.boards) == (new_dialogs, boards);
+            let timed = (c.new_dialogs, c.fresh) == (new_dialogs, fresh);
             if c.version == self.version && c.online == online && timed {
                 return c.json.clone();
             }
@@ -1046,7 +1056,7 @@ impl Registry {
             version: self.version,
             online,
             new_dialogs,
-            boards,
+            fresh,
             json: json.clone(),
         });
         json
@@ -1085,7 +1095,7 @@ impl Registry {
                     continue;
                 }
                 let mut info = s.clone();
-                self.mark(&mut info, &boards, now);
+                self.mark(&mut info, &boards, self.fresh(name, now), now);
                 out.push(FleetSession {
                     machine: name.clone(),
                     info,
@@ -1268,7 +1278,8 @@ impl Registry {
         let mut out: Vec<FleetSession> = self.rows(now).into_iter().map(row).collect();
         let boards = self.boards(now);
         for row in &mut out {
-            self.mark(&mut row.info, &boards, now);
+            let fresh = self.fresh(&row.machine, now);
+            self.mark(&mut row.info, &boards, fresh, now);
             let Some(m) = self.moves.get(&row.info.session_id) else {
                 continue;
             };
@@ -2459,6 +2470,31 @@ mod tests {
         stale.sessions[0].board.as_mut().unwrap().live = false;
         r.report("b", stale, late);
         assert_eq!(with(&r, late), None, "stale");
+    }
+
+    /// Its machine polls on, but its reports don't come through: nobody knows whether the board
+    /// is still kept.
+    #[test]
+    fn a_board_is_live_only_while_its_machine_reports() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut r = Registry::new(Duration::from_secs(1000));
+        let mut rep = lead(vec![]);
+        rep.sessions[0].state = crate::fleet::proto::SessionState::Blocked;
+        rep.sessions[0].needs = Some("answer the question in that session".into());
+        r.report("b", rep.clone(), t0);
+        let shown = |r: &Registry, now| {
+            let s = r.snapshot(now).sessions[0].info.clone();
+            (s.board.unwrap().live, s.guessed)
+        };
+        r.touch("b", at(119));
+        assert_eq!(shown(&r, at(119)), (true, true));
+        let early = r.snapshot_json(at(119));
+        r.touch("b", at(121));
+        assert_eq!(shown(&r, at(121)), (false, false));
+        assert_ne!(early, r.snapshot_json(at(121)), "time alone changes it");
+        r.report("b", rep, at(130));
+        assert_eq!(shown(&r, at(130)), (true, true));
     }
 
     #[test]

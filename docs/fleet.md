@@ -1450,17 +1450,24 @@ session is listed.
 next turn. With a live board such a guess doesn't count: the session is under Needs input for open
 questions on its board, for a dialog or a permission prompt of its own, and for a
 [flag](#sessions-that-need-you-while-they-work). Otherwise it goes by what it does (its `activity`).
-The server says so with `"guessed": true` on the session, whose `state` stays `blocked`. Without a
-live board, or once it is stale, the guess counts.
+The server says so with `"guessed": true` on the session, whose `state` stays `blocked`. What names
+a sign-in, a limit, credit or billing always counts, as a session stopped by one can't tell of it on
+its board. Without a live board the guess counts, so also once it is stale or its machine's agent
+has sent no report for 2 minutes.
 
 **The board pushes once.** When its open questions go from none to some, that is one needs-input
 push for the session, whatever it does: held while you are at a view, reminded of as set, and taken
-off the phone when no question is open any more. Questions that join a board that already waits
-don't push, nor does the end of a turn meanwhile, finished or not. A board that goes stale and comes
-back is no news and gets no reminders in between, and what is there when the server starts counts as
-known. A dialog or permission prompt of the session itself still pushes, and so does a flag its agent
-raises. Only a flag raised within 2 minutes of the board's first question, before or after it, is the
-same news: whichever comes first tells of both, and that stays on the phone while either stands.
+off the phone when no question is open any more. More questions on a board that already waits don't
+push, but the time to the next reminder starts over. The end of a turn meanwhile doesn't push
+either, finished or not. A dialog or permission prompt of the session itself does, and so does a
+flag its agent raises. Only a flag raised within 2 minutes of the board's first question, before or
+after it, is the same news: whichever comes first tells of both, and that stays on the phone while
+either stands.
+
+A stale board asks nothing: its push goes from the phone, and the session pushes as one without a
+board. When it is live again, or back within 5 minutes after its file was gone (after a move, say),
+its questions are no news if you were told of them, and what is there when the server starts counts
+as known.
 
 **Questions of other sessions.** A session that looks after others may put their questions on its own
 board. It names them there, so that they don't ask for you a second time:

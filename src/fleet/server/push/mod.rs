@@ -1222,7 +1222,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                 // The presence gate: while the owner is at a view nothing goes, and what still
                 // matters goes once they have been away `idle_after`.
                 let active = state.presence.active(now, cfg.idle_after);
-                let needs = Needs::of(&snap);
+                let needs = Needs::of(&snap).keep(&snap, detector.boards_gone());
                 {
                     let mut sender = sender.lock().await;
                     let Sender {
@@ -1964,6 +1964,16 @@ impl<'a> Needs<'a> {
             }
         }
         needs
+    }
+
+    /// With the sessions `ids` counted as waiting too.
+    fn keep(mut self, snap: &'a Snapshot, ids: &[String]) -> Needs<'a> {
+        let all = snap.sessions.iter().map(|s| &s.info.session_id);
+        for id in all.filter(|id| ids.contains(id)) {
+            self.owner.insert(id);
+            self.input.insert(id);
+        }
+        self
     }
 }
 
@@ -3090,6 +3100,29 @@ mod tests {
             assert_eq!(age, Duration::from_secs(7));
             Fate::Wait
         });
+    }
+
+    #[test]
+    fn what_waits_for_the_assistants_word_stays_while_the_board_asks() {
+        let at = |live, waiting| {
+            let mut s = info("s1", SessionState::Working, "claude-work", "Work");
+            s.board = Some(crate::fleet::proto::SessionBoard {
+                live,
+                waiting,
+                ..Default::default()
+            });
+            snap_of(vec![s])
+        };
+        let t0 = Instant::now();
+        for (live, waiting, stays) in [(true, 1, true), (true, 0, false), (false, 1, false)] {
+            let mut stash = stashed(&["s1"], t0);
+            let due = release_stash(&mut stash, &at(live, waiting), t0, |_, _, _| Fate::Wait);
+            assert!(due.is_empty());
+            assert_eq!(stash.len(), usize::from(stays), "{live} {waiting}");
+        }
+        let mut stash = stashed(&["s1"], t0);
+        let due = release_stash(&mut stash, &at(true, 1), t0, |_, _, _| Fate::Deliver);
+        assert_eq!(due.len(), 1);
     }
 
     #[test]
@@ -4735,6 +4768,20 @@ mod tests {
         board_of(&state, 0);
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(bodies(&fake).len(), 4, "{:?}", bodies(&fake));
+    }
+
+    #[tokio::test]
+    async fn a_board_gone_for_a_moment_stays_on_the_phone() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet_every(d.path(), &fake, false, Duration::ZERO).await;
+        board_of(&state, 1);
+        told(&fake, 1).await;
+        s0(&state, SessionState::Working);
+        a_tick().await;
+        board_of(&state, 1);
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs your input"]);
     }
 
     /// What the phone shows of a flag and a board by one push stays while either stands.
