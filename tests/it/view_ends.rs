@@ -65,18 +65,22 @@ async fn fake_server() -> (String, Answers) {
 }
 
 /// The built `pooltime view` on a terminal of its own.
-struct View {
+pub(crate) struct View {
     child: std::process::Child,
     terminal: Option<std::fs::File>,
     screen: vt100::Parser,
-    _home: tempfile::TempDir,
+    pub(crate) home: tempfile::TempDir,
 }
 
 impl View {
-    fn start(server: &str) -> View {
-        let home = tempfile::tempdir().unwrap();
+    pub(crate) fn start(server: &str) -> View {
+        View::start_in(tempfile::tempdir().unwrap(), server)
+    }
+
+    /// With `home` as its pooltime home.
+    pub(crate) fn start_in(home: tempfile::TempDir, server: &str) -> View {
         let fleet = home.path().join("fleet");
-        std::fs::create_dir(&fleet).unwrap();
+        std::fs::create_dir_all(&fleet).unwrap();
         let cert = fleet.join("cert.pem");
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         std::fs::write(&cert, key.cert.pem()).unwrap();
@@ -106,7 +110,7 @@ impl View {
             child,
             terminal: Some(master.into()),
             screen: vt100::Parser::new(40.try_into().unwrap(), 120.try_into().unwrap(), 0),
-            _home: home,
+            home,
         }
     }
 
@@ -122,7 +126,7 @@ impl View {
         }
     }
 
-    async fn shows(&mut self, needle: &str) {
+    pub(crate) async fn shows(&mut self, needle: &str) {
         for _ in 0..750 {
             self.read();
             if self.screen.screen().contents().contains(needle) {
@@ -133,12 +137,12 @@ impl View {
         panic!("no {needle:?} on:\n{}", self.screen.screen().contents());
     }
 
-    fn keys(&mut self, bytes: &[u8]) {
+    pub(crate) fn keys(&mut self, bytes: &[u8]) {
         self.terminal.as_mut().unwrap().write_all(bytes).unwrap();
     }
 
     /// It ends by itself; whether with success.
-    async fn ends(&mut self) -> bool {
+    pub(crate) async fn ends(&mut self) -> bool {
         for _ in 0..300 {
             self.read();
             if let Some(s) = self.child.try_wait().unwrap() {

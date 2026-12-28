@@ -1,0 +1,133 @@
+//! `pooltime view` on a terminal, with a session open while machines go offline and come back
+//! (#452): the fleet's lists wait until the session is left, and all of them are taken in then.
+
+use std::time::Duration;
+
+use axum::routing::get;
+use axum::Router;
+use pooltime::fleet::proto::{FleetSession, MachineInfo, SessionInfo, SessionState, Snapshot};
+use tokio::sync::broadcast;
+
+use crate::view_ends::View;
+
+/// A fleet server whose lists are what `lists` is sent.
+async fn fleet(first: Snapshot, lists: broadcast::Sender<Snapshot>) -> String {
+    fn event(s: &Snapshot) -> String {
+        format!(
+            "event: snapshot\ndata: {}\n\n",
+            serde_json::to_string(s).unwrap()
+        )
+    }
+    let events = move || async move {
+        use futures_util::StreamExt;
+        let rx = lists.subscribe();
+        let later = futures_util::stream::unfold(rx, |mut rx| async move {
+            let s = rx.recv().await.ok()?;
+            Some((Ok::<_, std::io::Error>(event(&s)), rx))
+        });
+        let first = futures_util::stream::once(async move { Ok(event(&first)) });
+        axum::body::Body::from_stream(first.chain(later))
+    };
+    let app = Router::new().route("/fleet/v1/events", get(events));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+fn session(machine: &str, id: &str, claude: &str) -> FleetSession {
+    FleetSession {
+        machine: machine.into(),
+        info: SessionInfo {
+            session_id: id.into(),
+            job_id: "1a2b3c4d".into(),
+            name: format!("the {id}"),
+            state: SessionState::Done,
+            attach_cmd: Some(claude.into()),
+            started_at: Some(1),
+            ..Default::default()
+        },
+        offline_since: None,
+        placement: None,
+    }
+}
+
+/// `n` sessions of an offline machine, pinned ones among them, in an order picked by `seed`.
+fn offline(n: u64, seed: u64) -> Vec<FleetSession> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut next = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    (0..n)
+        .map(|i| {
+            let mut s = session("mini", &format!("away-{i}"), "claude");
+            s.offline_since = Some(1_000);
+            s.info.pinned = next(3) == 0;
+            s.info.pin_order = s.info.pinned.then(|| next(60) as u32);
+            s.info.order = Some(next(1_000));
+            s
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_a_session_after_a_machine_was_offline_keeps_the_view_up() {
+    let home = tempfile::tempdir().unwrap();
+    // Stands in for `claude attach`: a prompt, until it is asked out.
+    let claude = home.path().join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\nstty raw -echo\nprintf '\\033[2J\\033[HTHE SESSION\\r\\n'\n\
+         i=0; while [ $i -lt 9 ]; do printf 'line %s\\r\\n' $i; i=$((i+1)); done\n\
+         head -c 1 >/dev/null\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir(home.path().join("fleet")).unwrap();
+    // The view runs on `desk`, so its sessions open without a connection.
+    std::fs::write(
+        home.path().join("fleet/agent.toml"),
+        "server = \"http://127.0.0.1:1\"\ntoken = \"t\"\nmachine = \"desk\"\ncert = \"c\"\n",
+    )
+    .unwrap();
+
+    let machine = |name: &str, online| MachineInfo {
+        name: name.into(),
+        online,
+        ..Default::default()
+    };
+    let up = Snapshot {
+        machines: vec![machine("desk", true), machine("mini", true)],
+        sessions: vec![session("desk", "job", claude.to_str().unwrap())],
+        ..Default::default()
+    };
+    let (lists, _) = broadcast::channel(1_000);
+    let server = fleet(up.clone(), lists.clone()).await;
+    let mut v = View::start_in(home, &server);
+    v.shows("the job").await;
+    v.keys(b"\r");
+    v.shows("THE SESSION").await;
+
+    for seed in 0..100 {
+        let mut down = up.clone();
+        down.machines[1].online = false;
+        down.offline_sessions = offline(60, seed);
+        lists.send(down).unwrap();
+    }
+    let mut back = up;
+    back.sessions[0].info.name = "the job, later".into();
+    lists.send(back).unwrap();
+    // They reach the view behind the session.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    v.keys(b"\x1d");
+    v.shows("the job, later").await;
+    v.keys(b"\x1a");
+    assert!(v.ends().await, "it quit when asked to");
+    let log = v.home.path().join("logs/view.log");
+    assert!(!log.exists(), "{:?}", std::fs::read_to_string(&log));
+}

@@ -7,6 +7,7 @@ mod clicks;
 pub mod client;
 pub mod clipboard;
 pub mod coalesce;
+mod crash;
 mod ending;
 pub mod escapes;
 mod flags;
@@ -341,12 +342,11 @@ pub async fn run(
         .ok()
         .and_then(|d| crate::fleet::claude::prs::project_at(&d));
     ending::watch()?;
+    crash::watch(&paths.logs);
     let handle = tokio::runtime::Handle::current();
-    let res = tokio::task::spawn_blocking(move || ui_loop(app, client, handle, tx, rx))
-        .await
-        .context("view task");
+    let res = tokio::task::spawn_blocking(move || ui_loop(app, client, handle, tx, rx)).await;
     relay::drop_spares();
-    let (end, res) = res?;
+    let (end, res) = crash::explain(&paths.logs, res)?;
     // The screen is as it was before the view: what the server did not confirm is said here.
     // There may be no terminal left to say it on.
     for line in &end.unsent {
@@ -357,7 +357,10 @@ pub async fn run(
     if let Some(t) = pool_task {
         t.abort();
     }
-    res?;
+    if let Err(e) = res {
+        crash::failed(&paths.logs, &e);
+        return Err(e);
+    }
     let End { place, seen, .. } = end;
     ViewState {
         place,
