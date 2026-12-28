@@ -534,6 +534,10 @@ enabled = true                    # false: not offered here; views then use ssh 
 [dialogs]                         # see "Each question of a dialog its own answer"
 answers = true                    # false: an answer from a view goes as one text, for all questions
 
+[prompts]                         # see "Entering a worktree without asking"
+own_worktrees = false             # true: entering a worktree of the same project needs no yes, in
+                                  # any project; ["owner/repo"]: in these GitHub projects
+
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
 allow_from = []                   # who may open one here ("NAME", "view:NAME"); empty: every fleet machine
@@ -762,6 +766,50 @@ deploy, a server, a tunnel, a timer or another session is a no.
 `agent` or `shell` and `since` in Unix milliseconds. `POST /fleet/v1/sessions/{id}/needs-you` with
 `{"dismiss": true}` (view token) dismisses the flag that shows. Add `"since": <the flag's>` to name it: when
 another flag shows by then, or none, nothing changes and the answer is still 200.
+
+### Entering a worktree without asking
+
+Claude Code asks before a session or its subagent enters a worktree that it "can't confirm as its own", such as one
+in another worktree's `.claude/worktrees/`. The session stands still until you answer. To have that question
+answered with yes on a machine, set this in its `agent.toml`:
+
+```toml
+[prompts]
+own_worktrees = ["acme/shop"]     # in these GitHub projects; true: in every project on the machine
+```
+
+A project is the one that `origin` of its main checkout names. A session can change that in its own repository, so the
+list is a convenience and no guard against a session that does. A repository whose name starts with a dot, such as
+`.github`, can't be listed. It is off until you set it, and a change counts from the
+next prompt on, without a restart. `pooltime agent doctor` says what it covers, and names what is no project.
+
+**What you give up.** Entering a worktree gives the session write access there and loads that folder's `CLAUDE.md`,
+settings and hooks. A stranger's pull request that somebody checked out is a worktree of your project, too: with this
+on, a session enters it, and takes its files for the project's own, without a word to you. So name only projects whose
+worktrees hold code you trust.
+
+The pooltime plugin's hook gives the answer, for that one time, and only when all of this holds:
+
+- The call names an existing folder by its full path, and nothing else. (A call without a path makes a new worktree.)
+  A path through a link doesn't count, nor one with `..` or with characters that don't show.
+- The folder lies in `.claude/worktrees/` of the project's main checkout, or in another worktree there.
+- Git lists it as a worktree of the repository that the session works in and was started in, and the folder still
+  belongs to that repository.
+- The folder the session is in belongs to the main checkout, or to a worktree that the repository itself lists in
+  `.claude/worktrees/` of the main checkout or of another such worktree.
+- The folder the session was started in is the top of one of these. A session started in a subfolder, or in a worktree
+  somewhere else, keeps its prompt, and so does one started in another project that is checked out inside this one.
+  The exception is a clone right in this project's `.claude/worktrees/` that has git list it as a worktree here (a
+  session in it can do that): it can't be told from one.
+
+In any other case the prompt stays as it is, for you: also when git is missing, fails or takes over 5 s, when the
+settings can't be read, and in the `dontAsk` mode, where Claude Code refuses instead of asking.
+
+It is no guard against a project you trusted: the settings of one can set `POOLTIME_HOME` or `PATH` for the hook, and so
+turn this on, as they could bring a hook of their own that says yes.
+
+It needs the pooltime plugin in the profile. A session that runs already gets the hook once it is restarted or you type
+`/reload-plugins` there.
 
 ### Keys
 
@@ -4368,6 +4416,13 @@ running, on every machine it runs on.
 - `cat`, `grep x`, `head` and the like in a session's command, without a file to read, that have
   waited 30 minutes for the input Claude Code gave the command, which never comes. The command they
   are part of then goes on or ends, and its session hears of it.
+- A shell that a program of a session's left behind (its parent is gone; known by the session's id,
+  or by a working folder in a `.claude/worktrees/`), whose script ends in a loop that only sleeps
+  until a file is there, in a randomly named temporary folder (`.tmpXXXXXX`, `tmp.XXXXXX`) that no
+  longer exists: that file never comes. It must have looked so for 30 minutes, at one look a
+  minute, with nothing but the loop's own short pauses seen under it, and write to no other
+  program. About one in ten such folders has a name that could be a word; a shell waiting in one
+  stays.
 
 Everything else stays, whoever started it: build daemons (they end by themselves when idle), `adb`,
 databases, `tmux`, servers, emulators with a window, and anything still running under
@@ -5969,8 +6024,9 @@ a call to one answers with that pointer.
 - `fleet_start`: starts a session. The tool and the fleet rule tell sessions that when you say a
   new, different or separate session you mean this, and that a subagent, subworker or background
   agent is one inside the session you are talking to. `prompt` is required, and `project` or `folder: true`; `name`,
-  `machine`, `model`, `automated` and `started_by` are optional (the last two:
-  [Automated sessions](#automated-sessions-fleet_tag)). `project` is `owner/repo[/subdir]`, as in the session's
+  `machine`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`), `automated` and
+  `started_by` are optional (the last two: [Automated sessions](#automated-sessions-fleet_tag)).
+  Without `model` or `effort` the session runs on the profile's. `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions (on a remote machine, unless [`start_on`](#where-new-sessions-start) says otherwise), among the machines that accept starts; `machine` may also be `@remote` or `@local`,
@@ -6160,12 +6216,10 @@ that open the server's API, with `pooltime secrets guard` (or `pooltime agent do
   that profile's sessions on every machine, not just the ones it started. Likewise any machine can
   message sessions on every machine with `inbound` on, in the profiles both serve; set
   `inbound = false` where that is not wanted.
-- **Starts are bounded**, because sessions can start sessions that start sessions: each machine may
-  start 3 sessions a minute and 20 an hour (the tool answers with a message Claude can read), and
-  at most 8 sessions started through `fleet_start` may run in the fleet at once. A start counts
-  from its request, stays counted for 2 minutes whatever its state, and then only while the session
-  is working or blocked. A session that finished its turn and is waiting no longer counts toward
-  the 8; neither does a stopped one. A start whose request got lost frees its slot after 6 minutes.
+- **Starts are rate-limited**, because sessions can start sessions that start sessions: a loop is
+  slowed to 3 a minute and 20 an hour for each machine (the tool answers with a message Claude can
+  read; a start that fails counts too). Nothing limits how many run at once: when the machines are
+  full, add a machine.
 - **Limits.** One line is at most 1 MiB; at most 16 connections to a stand-in at once; the server
   remembers sessions it saw for 30 seconds; a message id is delivered once (the last 1024 ids in
   10 minutes).

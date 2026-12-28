@@ -115,6 +115,9 @@ curl -s -X DELETE -H "Authorization: Bearer $key" http://127.0.0.1:3460/api/v1/d
 Logs are JSON lines in `~/.pooltime/logs/pooltime.log.<date>`, rotated daily; see
 [Retention](retention.md).
 
+`pooltime view` writes nothing there. When it crashes or ends on an error, the terminal says why, and
+`~/.pooltime/logs/view.log` keeps it with the time and the version. That file is never pruned.
+
 ## Without a daemon
 
 ```sh run

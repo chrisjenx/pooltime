@@ -416,3 +416,209 @@ fn one_simulator_is_shut_down_a_pass() {
     let stops = judge(&procs, &sessions).stops;
     assert_eq!(stops.iter().map(|s| s.id.0).collect::<Vec<_>>(), [50, 80]);
 }
+
+/// No process has a pid this high.
+const SHELL: u32 = 5_000_000;
+
+/// A shell with parent 1 that waits for a file in `folder`, and its pause number `n`.
+fn lost_shell(folder: &Path, n: u32) -> Vec<Proc> {
+    let mut shell = proc(SHELL, 1, "sh", "live");
+    shell.what.waits_in = Some(folder.to_owned());
+    vec![shell, proc(100 + n, SHELL, "sleep", "live")]
+}
+
+/// The pids stopped over 31 looks, `gap` apart, of what `look` gives.
+fn over_looks(gap: Duration, look: impl Fn(u32) -> Vec<Proc>) -> Vec<u32> {
+    looked_over(|_| true, gap, look)
+}
+
+/// The same with `feeds_nobody` for [`Reaper::feeds_nobody`].
+fn looked_over(
+    feeds_nobody: fn(u32) -> bool,
+    gap: Duration,
+    look: impl Fn(u32) -> Vec<Proc>,
+) -> Vec<u32> {
+    let mut reaper = Reaper {
+        feeds_nobody,
+        ..Reaper::default()
+    };
+    let start = Instant::now();
+    let mut stopped = Vec::new();
+    for n in 0..=30 {
+        let plan = reaper.plan(&look(n), &sessions(), |_| None, start + gap * n, NOW);
+        assert!(n == 30 || plan.stops.is_empty(), "stopped at look {n}");
+        stopped.extend(plan.stops.iter().map(|s| s.id.0));
+    }
+    stopped
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+#[test]
+fn a_shell_left_waiting_in_a_folder_that_is_gone_goes_after_half_an_hour() {
+    let temp = tempfile::tempdir().unwrap();
+    let gone = temp.path().join(".tmpAbC123");
+    assert_eq!(over_looks(MINUTE, |n| lost_shell(&gone, n)), [SHELL]);
+    // Some looks find the next pause half started, the last one ending, or nothing.
+    let got = over_looks(MINUTE, |n| {
+        let mut procs = lost_shell(&gone, n);
+        match n % 6 {
+            0 => procs[1].what.kind = "bash".into(),
+            1 => procs[1].what.kind = "unnamed".into(),
+            2 => drop(procs.pop()),
+            _ => {}
+        }
+        procs
+    });
+    assert_eq!(got, [SHELL]);
+    // macOS hides the environment of its shells.
+    let got = over_looks(MINUTE, |n| {
+        let mut procs = lost_shell(&gone, n);
+        procs[0].what.session = None;
+        procs[0].cwd = Some("/Users/me/app/.claude/worktrees/fix".into());
+        procs
+    });
+    assert_eq!(got, [SHELL]);
+}
+
+#[test]
+fn a_waiting_shell_stays_when_its_file_may_come_or_it_does_more() {
+    let temp = tempfile::tempdir().unwrap();
+    let gone = temp.path().join(".tmpAbC123");
+    let spared = |what: &str, change: &dyn Fn(u32, &mut Vec<Proc>)| {
+        let got = over_looks(MINUTE, |n| {
+            let mut procs = lost_shell(&gone, n);
+            change(n, &mut procs);
+            procs
+        });
+        assert!(got.is_empty(), "{what}");
+    };
+    spared("its folder is there", &|_, p| {
+        p[0].what.waits_in = Some(temp.path().to_owned());
+    });
+    spared("the volume is away", &|_, p| {
+        p[0].what.waits_in = Some(temp.path().join("away/.tmpAbC123"));
+    });
+    spared("what started it runs", &|_, p| {
+        p[0].ppid = 5;
+        p.push(proc(5, 1, "cargo", "live"));
+    });
+    spared("no session's", &|_, p| p[0].what.session = None);
+    spared("a session's own command", &|_, p| p[0].what.wrapper = true);
+    spared("something works under it", &|_, p| {
+        p.push(proc(50, SHELL, "rsync", "live"));
+    });
+    spared("it worked a while ago", &|n, p| {
+        if n == 10 {
+            p.push(proc(50, SHELL, "rsync", "live"));
+        }
+    });
+    spared("one long sleep", &|_, p| {
+        p[1] = proc(100, SHELL, "sleep", "live")
+    });
+    spared("a script under it", &|_, p| {
+        p[1] = proc(100, SHELL, "bash", "live")
+    });
+    spared("it was never seen to pause", &|_, p| p.truncate(1));
+    spared("it waits for nothing known", &|_, p| {
+        p[0].what.waits_in = None
+    });
+    // What it writes to can't be told: there is no such process.
+    let real = Reaper::default().feeds_nobody;
+    assert!(looked_over(real, MINUTE, |n| lost_shell(&gone, n)).is_empty());
+    // Looks that don't follow each other say nothing of the time between.
+    assert!(over_looks(5 * MINUTE, |n| lost_shell(&gone, n)).is_empty());
+}
+
+/// A shell of [`left_waiting`]'s, stopped when dropped, before its folder goes.
+struct Left {
+    pid: u32,
+    _temp: tempfile::TempDir,
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        // SAFETY: a plain kill of the shell this test started, which ends only by it.
+        unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+/// A real shell with nobody over it that waits for a file in a folder that isn't there, and
+/// writes to `output`.
+fn left_waiting(output: &str) -> Left {
+    use std::process::{Command, Stdio};
+    let temp = tempfile::Builder::new()
+        .prefix("look-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cwd = temp.path().join(".claude/worktrees/fix");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let file = temp.path().join(".tmpAbC123/go");
+    let wait = format!("while [ ! -e {} ]; do sleep 0.01; done", file.display());
+    // The limit ends it by itself should this test be killed, or panic before it knows the pid.
+    let own = "ulimit -t 60; echo $$ > pid.new; mv pid.new pid; exec /bin/sh -c \"$1\"";
+    let start = format!("/bin/sh -c '{own}' sh \"$1\" 2>/dev/null {output} &");
+    // The shell between ends, and leaves it to nobody.
+    let ok = Command::new("/bin/sh")
+        .args(["-c", &start, "sh", &wait])
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let since = Instant::now();
+    let pid = loop {
+        match std::fs::read_to_string(cwd.join("pid")) {
+            Ok(pid) => break pid,
+            Err(e) if since.elapsed() > Duration::from_secs(20) => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    Left {
+        pid: pid.trim().parse().unwrap(),
+        _temp: temp,
+    }
+}
+
+/// Whether [`Reaper::plan`] stops `left` in looks a minute apart, which pass quickly here.
+fn is_stopped(left: &Left) -> bool {
+    let mut eyes = crate::fleet::agent::usage::Eyes::default();
+    let mut reaper = Reaper::default();
+    let start = Instant::now();
+    let mut n = 0;
+    // Time enough for a busy machine, where the same pause may be seen twice.
+    while start.elapsed() < Duration::from_secs(30) {
+        let mut procs = eyes.look();
+        procs.retain(|p| p.pid == left.pid || p.ppid == left.pid);
+        // The user's systemd takes it in on Linux; it isn't among these.
+        let shell = procs.iter_mut().find(|p| p.pid == left.pid);
+        shell.expect("it runs").ppid = 1;
+        let plan = reaper.plan(&procs, &sessions(), |_| None, start + MINUTE * n, NOW);
+        if let Some(stop) = plan.stops.first() {
+            assert_eq!(stop.id.0, left.pid);
+            assert!(n >= 30, "after {n} minutes");
+            return true;
+        }
+        let seen = reaper.lost.values().next();
+        if seen.is_some_and(|l| l.last - l.since >= LOST_FOR && l.pauses >= LOST_LOOKS) {
+            // Everything holds but what it writes to.
+            return false;
+        }
+        n += 1;
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    panic!("not found waiting in {n} looks");
+}
+
+#[test]
+fn a_real_shell_left_waiting_is_stopped() {
+    assert!(is_stopped(&left_waiting("> /dev/null")));
+}
+
+/// `(wait) | ./serve`: the server reads from it, and may end when it does.
+#[test]
+fn a_real_shell_that_feeds_another_program_stays() {
+    assert!(!is_stopped(&left_waiting("| cat")));
+}

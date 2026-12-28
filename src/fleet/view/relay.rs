@@ -2598,7 +2598,7 @@ impl Capture {
 }
 
 /// Open `path` for appending, created readable by this user only (it can hold session text).
-fn private_append(path: &Path) -> io::Result<std::fs::File> {
+pub(super) fn private_append(path: &Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .create(true)
@@ -3408,9 +3408,9 @@ mod tests {
         let go = dir.path().join("go");
         // The session writes nothing (so asks nothing) until `go` exists.
         let script = format!(
-            "stty raw -echo; while [ ! -e {} ]; do sleep 0.01; done; \
+            "stty raw -echo; {}; \
              printf 'ASKED\\033]11;?\\033\\\\'; head -c {} > {}; sleep 0.2",
-            go.display(),
+            wait_for(&go),
             want.len(),
             got.display()
         );
@@ -4308,12 +4308,12 @@ mod tests {
         let r = rule(80);
         let script = format!(
             "stty raw -echo; printf 'old screen\\r\\n'; {lost}; \
-             while [ ! -f {go} ]; do sleep 0.05; done; \
+             {go}; \
              {back}; printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
              head -c 3 > {got}; sleep 0.2",
             lost = mark_printf("lost;mini-1"),
             back = mark_printf("back"),
-            go = go.display(),
+            go = wait_for(&go),
             got = got.display(),
         );
         let run = spawn_marked(&script);
@@ -4359,15 +4359,15 @@ mod tests {
         let script = format!(
             "stty raw -echo; printf 'old screen\\r\\n'; {lost}; sleep 0.2; \
              {back}; printf 'PARTIAL'; \
-             while [ ! -f {again} ]; do sleep 0.05; done; {lost}; \
-             while [ ! -f {go} ]; do sleep 0.05; done; \
+             {again}; {lost}; \
+             {go}; \
              {back}; printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
              head -c 3 > {got}; sleep 0.2",
             lost = mark_printf("lost;mini-1"),
             back = mark_printf("back"),
-            go = go.display(),
+            go = wait_for(&go),
             got = got.display(),
-            again = again.display(),
+            again = wait_for(&again),
         );
         let run = spawn_marked(&script);
         let (input, output) = (pipe(), pipe());
@@ -4422,9 +4422,10 @@ mod tests {
         let hup = dir.path().join("hup");
         let script = format!(
             "trap 'echo hup > {}; exit 1' HUP; stty raw -echo; printf 'screen\\r\\n'; {}; \
-             while :; do sleep 0.05; done",
+             while [ -d {} ]; do sleep 0.05; done",
             hup.display(),
-            mark_printf("lost;mini-1")
+            mark_printf("lost;mini-1"),
+            dir.path().display()
         );
         let run = spawn_marked(&script);
         let (input, output) = (pipe(), pipe());
@@ -4565,9 +4566,28 @@ mod tests {
         (end, seen, got)
     }
 
-    /// Shell that waits for `f` to exist.
+    /// Shell that waits for `f` to exist, or for its folder to go: a test that is over takes that
+    /// with it, and the shell would wait for ever.
     fn wait_for(f: &Path) -> String {
-        format!("while [ ! -e {} ]; do sleep 0.01; done", f.display())
+        let dir = f.parent().unwrap().display();
+        format!(
+            "while [ -d {dir} ] && [ ! -e {} ]; do sleep 0.01; done",
+            f.display()
+        )
+    }
+
+    #[test]
+    fn a_waiting_shell_ends_with_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let argv = sh(&format!("echo up; {}", wait_for(&dir.path().join("never"))));
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]).stdout(Stdio::piped());
+        let mut child = spawn_locked(&mut cmd, &[]).unwrap();
+        let mut up = [0; 3];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut up).unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "it waits");
+        drop(dir);
+        assert!(exited(&mut child).success());
     }
 
     /// An empty prompt box, as `printf` escapes.
