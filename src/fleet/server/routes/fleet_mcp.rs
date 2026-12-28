@@ -567,17 +567,14 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
             ));
         }
     }
-    let mut slot = {
-        let reg = state.registry();
-        let mut starts = state.fleet_starts.lock().unwrap_or_else(|e| e.into_inner());
-        match starts.admit(&reg, caller, now) {
-            Ok(key) => Slot {
-                state,
-                key: Some(key),
-            },
-            Err(r) => return tool_error(r.to_string()),
-        }
-    };
+    let admitted = state
+        .fleet_starts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .admit(caller, now);
+    if let Err(r) = admitted {
+        return tool_error(r.to_string());
+    }
     let name = crate::fleet::claude::actions::dispatch_name(
         &arg(args, "name")
             .map(str::to_owned)
@@ -595,7 +592,6 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         folder,
         ..StartRequest::default()
     };
-    // Dropped here (an error, or the request itself dropped mid-wait), the slot goes back.
     let out = start_session(state, req, StartOrigin::Fleet { automated }).await;
     let out = match out {
         Ok(o) => o,
@@ -621,7 +617,6 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         .filter(|s| !s.is_empty())
         .or_else(|| out.result.session_id.clone())
         .unwrap_or_default();
-    slot.started(&id);
     let tagged = if !automated {
         String::new()
     } else if id.is_empty() {
@@ -1171,36 +1166,6 @@ fn removed_tool(name: &str) -> String {
     )
 }
 
-/// A `fleet_start`'s running slot ([`peers::Starts::admit`]): given back when dropped, unless
-/// [`Slot::started`] handed it to the session it started.
-struct Slot<'a> {
-    state: &'a FleetState,
-    key: Option<String>,
-}
-
-impl Slot<'_> {
-    fn release(&mut self, session: Option<&str>) {
-        if let Some(key) = self.key.take() {
-            self.state
-                .fleet_starts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .started(&key, session, Instant::now());
-        }
-    }
-
-    /// The start began session `id`: it holds the slot now.
-    fn started(&mut self, id: &str) {
-        self.release(Some(id));
-    }
-}
-
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        self.release(None);
-    }
-}
-
 fn fleet_machines(state: &FleetState, caller: &str, profile: &str) -> Value {
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
@@ -1261,7 +1226,7 @@ mod tests {
     use super::*;
     use crate::fleet::proto::{
         Automated, Command, CommandResult, FlagSource, MachineReport, NeedsYou, ProfileInfo, Repo,
-        SessionInfo,
+        SessionInfo, SessionState,
     };
     use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
     use crate::fleet::server::Settings;
@@ -1382,12 +1347,20 @@ mod tests {
                 let cmds = state.registry().take_commands(machine);
                 for q in cmds {
                     if let Command::Dispatch { name, .. } = &q.command {
-                        seen2.lock().unwrap().push(q.command.clone());
+                        let n = {
+                            let mut seen = seen2.lock().unwrap();
+                            seen.push(q.command.clone());
+                            seen.len()
+                        };
+                        let id = match n {
+                            1 => "s-new".to_owned(),
+                            n => format!("s-new-{n}"),
+                        };
                         let r = CommandResult {
                             ok: true,
-                            session_id: Some("s-new".into()),
+                            session_id: Some(id.clone()),
                             session: Some(SessionInfo {
-                                session_id: "s-new".into(),
+                                session_id: id,
                                 name: name.clone(),
                                 ..SessionInfo::default()
                             }),
@@ -2178,7 +2151,6 @@ mod tests {
         assert_eq!(subdir.as_deref(), Some("web"));
         assert_eq!(profile.as_deref(), Some("personal"));
         assert_eq!(*model, None);
-        assert_eq!(state.fleet_starts.lock().unwrap().running(), 1);
     }
 
     #[tokio::test]
@@ -2426,7 +2398,6 @@ mod tests {
             "{r}"
         );
         assert!(state.registry().take_commands("mini-2").is_empty());
-        assert_eq!(state.fleet_starts.lock().unwrap().running(), 0);
         // A bad project.
         let r = call(
             &state,
@@ -2467,39 +2438,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_fleet_start_frees_its_running_slot() {
+    async fn a_fleet_start_that_fails_counts_toward_the_rate() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path());
         let laptop = three(&state);
-        // Nobody answers: the call waits for mini-1 until it is dropped.
-        let (s2, t2) = (state.clone(), laptop.clone());
-        let call_task = tokio::spawn(async move {
-            call(
-                &s2,
-                "personal",
-                &t2,
-                json!({"project": "acme/app", "prompt": "go"}),
-            )
-            .await
-        });
-        let mut queued = false;
-        for _ in 0..500 {
-            if state.fleet_starts.lock().unwrap().running() == 1
-                && !state.registry().take_commands("mini-1").is_empty()
-            {
-                queued = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        // No machine that takes starts has the project.
+        state
+            .registry()
+            .report("mini-1", machine(NO_STARTS, true), Instant::now());
+        let args = json!({"project": "acme/app", "prompt": "go"});
+        for _ in 0..peers::STARTS_PER_MINUTE {
+            let r = call(&state, "personal", &laptop, args.clone()).await;
+            assert!(
+                result_text(&r).starts_with("the session didn't start:"),
+                "{r}"
+            );
         }
-        assert!(queued, "the dispatch was queued with a slot held");
-        call_task.abort();
-        let _ = call_task.await;
-        assert_eq!(
-            state.fleet_starts.lock().unwrap().running(),
-            0,
-            "a dropped request gives its slot back"
-        );
+        let r = call(&state, "personal", &laptop, args).await;
+        assert!(result_text(&r).contains("try again in"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn fleet_start_takes_a_ninth_running_session() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = three(&state);
+        let callers = [
+            laptop,
+            token(&state, Role::Machine, "mini-1"),
+            token(&state, Role::Machine, "mini-2"),
+        ];
+        let (task, _) = answer(&state, "mini-1");
+        let mut running = Vec::new();
+        // Three from each machine, so that none meets its rate limit.
+        for n in 1..=9 {
+            let r = call(
+                &state,
+                "personal",
+                &callers[n % callers.len()],
+                json!({"project": "acme/app", "prompt": "go", "machine": "mini-1"}),
+            )
+            .await;
+            assert_eq!(r["isError"], false, "start {n}: {r}");
+            let id = if n == 1 {
+                "s-new".into()
+            } else {
+                format!("s-new-{n}")
+            };
+            assert!(result_text(&r).contains(&format!("(session {id})")), "{r}");
+            running.push(SessionInfo {
+                session_id: id,
+                state: SessionState::Working,
+                ..SessionInfo::default()
+            });
+            let mut report = machine(STARTS, true);
+            report.sessions = running.clone();
+            state.registry().report("mini-1", report, Instant::now());
+        }
+        task.abort();
     }
 
     /// Two questions, open as the dialog `t1`.
