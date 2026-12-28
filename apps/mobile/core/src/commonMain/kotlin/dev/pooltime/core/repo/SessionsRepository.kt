@@ -213,7 +213,7 @@ class SessionsRepository(
         }
     }
 
-    suspend fun stopSession(id: String) = optimistic(id, { it.copy(state = SessionState.Stopped, status = null, finishedAt = clock(), unsettled = true) }) { it.stop(id) }
+    suspend fun stopSession(id: String) = optimistic(id, { it.copy(state = SessionState.Stopped, status = null, finishedAt = clock()) }) { it.stop(id) }
     suspend fun removeSession(id: String) = optimistic(id, { null }) { it.remove(id) }
     suspend fun pin(id: String, pinned: Boolean) = optimistic(id, { it.copy(pinned = pinned) }) { it.pin(id, pinned) }
     suspend fun setAutomated(id: String, automated: Boolean) =

@@ -7,12 +7,14 @@ import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.repo.SessionsState
 import dev.pooltime.core.sessions.FOLLOW_GRACE_MS
 import dev.pooltime.core.sessions.offlineMark
+import dev.pooltime.core.sessions.processAlive
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -103,7 +105,10 @@ class Outbox(
                 unerased.removeAll { erase(it) }
                 if (back) due.clear()
                 s.snapshot?.let(::follow)
-                if (link == Link.Live && !s.cached) s.snapshot?.let(::forget)
+                if (link == Link.Live && !s.cached) s.snapshot?.let {
+                    deliver(it)
+                    forget(it)
+                }
                 kickAll(back)
             }
         }
@@ -280,6 +285,17 @@ class Outbox(
         }
     }
 
+    /** A session that ran since its machine kept a message has it: that is the first it gets when it starts. */
+    private fun deliver(snap: Snapshot) {
+        for (m in _messages.value) {
+            if (m.state != OutState.Taken || m.note == null) continue
+            val s = snap.sessions.firstOrNull { it.sessionId == m.session } ?: continue
+            // What the list shows of the reply itself says nothing.
+            if (s.unsettled) continue
+            if (processAlive(s) || (s.state == SessionState.Done && s.finishedAt != m.ended)) save(m.copy(note = null))
+        }
+    }
+
     /** One a session took goes some time after that session did: nobody can look it up there any more. */
     private fun forget(snap: Snapshot) {
         for (m in _messages.value) {
@@ -405,7 +421,7 @@ class Outbox(
             val ago = m.firstTry?.takeIf { m.maybe }?.let { maxOf(0, now - it) }
             // An older machine knows only questions by their id, and would refuse a plan's as over.
             val out = send(if (m.plan && once(m.session) != true) m.copy(dialog = null) else m, imagesOf(m.id), ago)
-            update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = null, note = out.result.error, maybe = false) }
+            update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = null, note = out.result.error, ended = session(m.session)?.finishedAt, maybe = false) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

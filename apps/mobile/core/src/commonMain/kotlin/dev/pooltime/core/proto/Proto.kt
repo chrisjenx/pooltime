@@ -271,7 +271,7 @@ data class FleetSession(
     val board: dev.pooltime.core.board.BoardInfo? = null,
     /** The flag taken off [needsYou] because it was dismissed here, while the server still lists it. */
     @Transient val dismissed: NeedsYou? = null,
-    /** It shows what was just sent from here, before its agent says what became of that. */
+    /** It shows a reply just sent from here as taken up, before its agent says what became of that. */
     @Transient val unsettled: Boolean = false,
 )
 

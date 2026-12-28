@@ -175,7 +175,8 @@ fun answerTooLate(m: OutMessage, session: FleetSession): Boolean {
 fun asksOwner(s: FleetSession): Boolean =
     s.dialogHook != null || (needsInput(s) && s.status == SessionStatus.Waiting && !approval(s))
 
-private fun approval(s: FleetSession): Boolean {
+/** What [s] asks is an approval, which only a terminal gives. */
+internal fun approval(s: FleetSession): Boolean {
     val what = listOfNotNull(s.waitingFor, s.needs).joinToString(" ").lowercase()
     return "plan" !in what && ("permission" in what || "approval" in what || s.needs?.trim()?.startsWith("approve", ignoreCase = true) == true)
 }
