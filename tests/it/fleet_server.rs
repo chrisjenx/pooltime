@@ -4108,10 +4108,11 @@ fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
     use std::process::Stdio;
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
-    let entry = &v["hooks"]["PermissionRequest"][1];
-    // Every tool but the two whose prompt takes more than a yes.
-    assert_eq!(entry["matcher"], "^(?!AskUserQuestion$|ExitPlanMode$)");
-    let command = entry["hooks"][0]["command"].as_str().unwrap();
+    // Claude Code runs both for this tool: this one, and the one beside any prompt.
+    let hooks = &v["hooks"]["PermissionRequest"];
+    assert_eq!(hooks[1]["matcher"], "EnterWorktree");
+    let command = |n: usize| hooks[n]["hooks"][0]["command"].as_str().unwrap();
+    let which = std::cell::Cell::new(1);
 
     let d = tempfile::tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
@@ -4148,7 +4149,7 @@ fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
             "agent_id": "a1", "hook_event_name": "PermissionRequest",
             "tool_name": "EnterWorktree", "tool_input": {"path": path}});
         let mut c = Command::new("/bin/sh");
-        c.args(["-c", command])
+        c.args(["-c", command(which.get())])
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("HOME", &root)
@@ -4190,6 +4191,66 @@ fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
         assert_ne!(said(&own), "", "its own all the same, with {vars:?}");
         assert_eq!(said(&others), "", "the other one's, with {vars:?}");
     }
+
+    // With Allow and Deny turned on as well, the yes is still given once, and no view is asked.
+    env.borrow_mut().clear();
+    let on = format!("{toml}[prompts]\nown_worktrees = true\nanswers = true\n");
+    std::fs::write(fleet.join("agent.toml"), on).unwrap();
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(&fleet, private).unwrap();
+    let agent = std::os::unix::net::UnixListener::bind(fleet.join("hook.sock")).unwrap();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    // It lets go of each at once.
+    std::thread::spawn(move || {
+        while agent.accept().is_ok() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let asked = || asked.load(std::sync::atomic::Ordering::SeqCst);
+    assert_ne!(said(&own), "");
+    which.set(2);
+    assert_eq!((said(&own), asked()), (String::new(), 0));
+    assert_eq!((said(&outside), asked()), (String::new(), 1), "a view may");
+    which.set(1);
+    assert_eq!((said(&outside), asked()), (String::new(), 1));
+}
+
+/// The plugin updates itself, so its hook beside any prompt meets a pooltime that knows only the
+/// ones for dialogs and worktrees. That would hold a subagent's prompt back for days, or answer
+/// twice: it is called in a way it refuses.
+#[test]
+fn the_hook_beside_any_prompt_is_one_that_an_older_pooltime_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let hooks = v["hooks"]["PermissionRequest"].as_array().unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let bin = d.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let pooltime = bin.join("pooltime");
+    // As 1.76 takes its arguments: `agent dialog-hook`, and nothing after it.
+    let old = "#!/bin/sh\n[ \"$*\" = 'agent dialog-hook' ] && { echo yes; exit 0; }\n\
+               echo 'unexpected argument' >&2\nexit 2\n";
+    std::fs::write(&pooltime, old).unwrap();
+    std::fs::set_permissions(&pooltime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut said = Vec::new();
+    for entry in hooks {
+        let command = entry["hooks"][0]["command"].as_str().unwrap();
+        let out = run_hook(command, &bin, d.path(), &json!({}));
+        let out = out.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        let matcher = entry["matcher"].as_str().unwrap().to_owned();
+        said.push((matcher, String::from_utf8(out.stdout).unwrap()));
+    }
+    let of = |m: &str, said: &str| (m.to_owned(), said.to_owned());
+    let want = [
+        of("AskUserQuestion", "yes\n"),
+        of("EnterWorktree", "yes\n"),
+        // Every tool but the two whose prompt takes more than a yes.
+        of("^(?!AskUserQuestion$|ExitPlanMode$)", ""),
+    ];
+    assert_eq!(said, want);
 }
 
 /// Claude Code went away without a word to the hook, which waits on an agent that says nothing: it
@@ -4200,10 +4261,15 @@ fn a_dialog_hook_ends_when_its_parent_is_gone() {
     use std::os::unix::net::UnixListener;
     use std::process::Stdio;
     use std::time::Instant;
-    for (tool, asks) in [
-        ("AskUserQuestion", json!({"questions": []})),
-        ("Bash", json!({"command": "git push"})),
+    for (tool, asks, hook) in [
+        ("AskUserQuestion", json!({"questions": []}), "dialog-hook"),
+        (
+            "Bash",
+            json!({"command": "git push"}),
+            "dialog-hook --prompts",
+        ),
     ] {
+        let command = format!("\"$0\" agent {hook} < \"$1\" & read -r x");
         let d = tempfile::tempdir().unwrap();
         let own = std::os::unix::fs::PermissionsExt::from_mode(0o700);
         std::fs::create_dir(d.path().join("fleet")).unwrap();
@@ -4218,7 +4284,7 @@ fn a_dialog_hook_ends_when_its_parent_is_gone() {
         std::fs::write(&input, hook.to_string()).unwrap();
         // The parent: it starts the hook and stays until its own input closes.
         let mut c = Command::new("/bin/sh");
-        c.args(["-c", "\"$0\" agent dialog-hook < \"$1\" & read -r x"])
+        c.args(["-c", &command])
             .arg(env!("CARGO_BIN_EXE_pooltime"))
             .arg(&input)
             .env("HOME", d.path())
@@ -4428,7 +4494,7 @@ async fn a_permission_prompt_is_allowed_or_denied_end_to_end() {
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pooltime"), bin.join("pooltime")).unwrap();
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
-    let entry = &v["hooks"]["PermissionRequest"][1];
+    let entry = &v["hooks"]["PermissionRequest"][2];
     assert!(entry["hooks"][0]["timeout"].as_u64().unwrap() > 24 * 3600);
     let command = entry["hooks"][0]["command"].as_str().unwrap();
 
@@ -4459,7 +4525,8 @@ async fn a_permission_prompt_is_allowed_or_denied_end_to_end() {
         let at = format!("/fleet/v1/sessions/{sid}/prompt");
         let p = get_json(&f, &at, &view).await["prompts"][0].clone();
         assert_eq!(p["id"], row["prompt_hooks"][0]);
-        let whole = json!([{"name": "command", "type": "string", "text": "git push"}]);
+        let whole = json!([{"name": "command", "type": "string", "text": "git push",
+            "length": 8, "lines": 1}]);
         assert_eq!((&p["input"], &p["allowable"]), (&whole, &json!(true)));
         // Claude Code: it goes on, or tells Claude that it may not.
         let session = tokio::task::spawn_blocking({

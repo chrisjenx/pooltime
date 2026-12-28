@@ -1,7 +1,7 @@
 //! Allow and Deny for a session's permission prompt, from a view.
 //!
-//! Claude Code runs the pooltime plugin's hook (`pooltime agent dialog-hook`) when it asks for a
-//! permission. As with a question dialog ([`super::dialogs`]), the hook hands over its input and
+//! Claude Code runs the pooltime plugin's hook (`pooltime agent dialog-hook --prompts`) when it
+//! asks for a permission. As with a question dialog ([`super::dialogs`]), the hook hands over its input and
 //! waits, the prompt stays usable, and the hook goes with nothing said once the prompt was answered
 //! elsewhere.
 //!
@@ -980,6 +980,17 @@ mod tests {
             assert_eq!(heard(c).await, "", "before: {before}");
             until(|| rig.list().is_empty()).await;
         }
+    }
+
+    /// Whether it is still open can't be told then, for the rest of the hook's time.
+    #[tokio::test]
+    async fn a_disk_that_hangs_ends_the_wait_beside_a_prompt_that_is_shown() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (c, _) = rig.waiting(false).await;
+        let _stuck = Stuck::at(rig.f.dir(1).join("sessions/7.json"));
+        assert_eq!(heard(c).await, "");
+        until(|| rig.list().is_empty()).await;
     }
 
     #[tokio::test]

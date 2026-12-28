@@ -822,8 +822,8 @@ machine, and the agent restarted, the owner's views can answer without opening t
 answers = true
 ```
 
-It is off until you turn it on. Turned off again, it is off with the next prompt, without a restart: the hook looks here
-first, and ends at once. So far this is the agent's and the server's part: `pooltime view` and the phone app
+It is off until you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
+once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far this is the agent's and the server's part: `pooltime view` and the phone app
 don't have the two buttons yet, and only name the session as one that needs input, as always.
 
 As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
@@ -833,21 +833,26 @@ ask. That a view gets when it asks (`prompt_answers` in `server_capabilities`):
 ```
 GET /fleet/v1/sessions/{id}/prompt
 {"prompts": [{"id": "p3f…", "digest": "9c1…", "tool": "Bash",
-              "input": [{"name": "command", "type": "string", "text": "git push"},
-                        {"name": "timeout", "type": "number", "text": "5"}],
+              "input": [{"name": "command", "type": "string", "text": "git push", "length": 8, "lines": 1},
+                        {"name": "timeout", "type": "number", "text": "5", "length": 1, "lines": 1}],
               "cwd": "/home/me/shop", "agent": "general-purpose", "asked_at": 1798421486885, "allowable": true}]}
 ```
 
 - `input` is the whole call, field by field: a text as it is, anything else as JSON. Show all of it, line ends and runs
   of spaces too. `type` tells a text `5` from the number, and a text with JSON in it from an object: `string`, `number`,
-  `boolean`, `null`, `array` or `object`. `agent` is the kind of subagent that asks, left out for the session itself.
+  `boolean`, `null`, `array` or `object`. `length` (in characters) and `lines` are those of the `text`, so that a view
+  can say how much there is to read. `agent` is the kind of subagent that asks, left out for the session itself.
 - Claude Code's reason for asking isn't there: it tells the hook none.
 - `allowable: false` means that this is not all of it, and `gap` says why: `hidden` (something looks like a credential
   and is masked), `unseen` (it has characters that don't show, or not as what they are) or `cut` (over 32 KB). Then it
   can only be denied, or answered in the session.
 - `hints`, left out when there are none, names what is easily overlooked in a call that is all there: `blank_run` (three
-  blank lines or 40 columns of blanks in a row, so the rest may be out of sight) and `mixed_scripts` (a word with
-  letters of two scripts, such as a Cyrillic `а` in `paypal`). Say so beside the prompt, also for one you don't know.
+  blank lines or 40 columns of blanks in a row, so the rest may be out of sight) and `odd_characters` (one that isn't
+  ASCII in a word, path or option with ones that are). Say so beside the prompt, also for one you don't know.
+- `odd`, in a field that has such characters, names the first 200, for a view to mark: `{"at": 5, "char": "а"}`, where
+  `at` counts the characters (Unicode scalar values, not UTF-16 units) before it in `text`. Many are harmless, as the
+  `ü` in `für` is. And it is no proof that the rest is what it looks like: a whole word in look-alike letters isn't
+  named, nor is a look-alike within ASCII, such as `l` for `1`.
 - A call that not everybody reads the same, with a key twice in an object, say, isn't offered here at all.
 
 The answer names the prompt and its digest, and nothing else is taken:
@@ -893,7 +898,7 @@ that says yes.
 **Where it goes.** What a prompt says is only in memory, on its machine and on the way to a view, and pooltime logs none
 of it. The exception is a subagent's prompt: the tool and up to 200 characters of the call, credentials masked, are what
 its session `needs`, as Claude Code says it itself of a prompt it shows. That is in the agent's report, so every view gets
-it in its list, and the [Assistant](#assistant-fleetassistant) can read and keep it as for any session that needs input.
+it in its list.
 
 **Not answered from here:** question dialogs (they have their own way), plans (they come with a choice of mode), and
 sessions in the `dontAsk` mode, where nothing is asked.

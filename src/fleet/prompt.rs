@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory, Script};
+use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory};
 use icu_properties::{CodePointMapData, CodePointSetData};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,13 +11,15 @@ use serde_json::{json, Value};
 use super::claude::peek::redact;
 use super::dialog::{self, EVENT};
 use super::proto::{
-    PermissionPrompt, PromptField, PromptGap, PromptType, HINT_BLANK_RUN, HINT_MIXED_SCRIPTS,
+    OddChar, PermissionPrompt, PromptField, PromptGap, PromptType, HINT_BLANK_RUN, HINT_ODD,
 };
 
 /// The most a prompt may say for a view to be shown it, in bytes.
 pub const MAX_SHOWN: usize = 32 * 1024;
 /// The most fields shown.
 const MAX_FIELDS: usize = 64;
+/// The most odd characters named of a field.
+const MAX_ODD: usize = 200;
 /// The most characters of what a session needs.
 const MAX_NEEDS: usize = 200;
 /// What Claude is told when the owner denies from a view.
@@ -116,10 +118,11 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
     let mut gap = None;
     let mut hints = Vec::new();
     let mut left = MAX_SHOWN;
-    let mut show = |text: &str| {
+    let mut show = |text: &str, json: bool| {
+        // Of what is masked or cut off, too.
         for (hint, has) in [
             (HINT_BLANK_RUN, blank_run(text)),
-            (HINT_MIXED_SCRIPTS, mixed_scripts(text)),
+            (HINT_ODD, !odd(text, json).is_empty()),
         ] {
             if has && !hints.iter().any(|h| h == hint) {
                 hints.push(hint.to_owned());
@@ -130,20 +133,26 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
         gap = gap.or(why);
         text
     };
-    let (tool, cwd) = (show(tool), show(cwd));
+    let (tool, cwd) = (show(tool, false), show(cwd, false));
     let agent = (hook.get("agent_id").filter(|a| !a.is_null())).map(|_| {
         let named = hook.get("agent_type").and_then(Value::as_str);
-        show(named.unwrap_or("subagent"))
+        show(named.unwrap_or("subagent"), false)
     });
     let fields = input.as_object()?;
     let mut all = Vec::new();
     for (name, value) in fields.iter().take(MAX_FIELDS) {
         // The name first: a long text leaves no room for it.
-        let name = show(name);
-        let text = match value {
-            Value::String(s) => show(s),
-            v => show(&v.to_string()),
+        let name = show(name, false);
+        let (json, all_of_it) = match value {
+            Value::String(s) => (false, s.clone()),
+            v => (true, v.to_string()),
         };
+        let text = show(&all_of_it, json);
+        let mut odd = odd(&text, json);
+        if text != all_of_it {
+            // The mask's own dots.
+            odd.retain(|o| o.char != '•');
+        }
         let kind = match value {
             Value::String(_) => PromptType::String,
             Value::Number(_) => PromptType::Number,
@@ -152,7 +161,14 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
             Value::Array(_) => PromptType::Array,
             Value::Object(_) => PromptType::Object,
         };
-        all.push(PromptField { name, kind, text });
+        all.push(PromptField {
+            name,
+            kind,
+            length: text.chars().count(),
+            lines: 1 + text.matches('\n').count(),
+            odd,
+            text,
+        });
     }
     if fields.len() > MAX_FIELDS {
         gap = gap.or(Some(PromptGap::Cut));
@@ -245,31 +261,60 @@ fn blank_run(text: &str) -> bool {
     })
 }
 
-/// Whether a word in `text` has letters of two scripts. Those of Chinese, Japanese and Korean count
-/// for none: they stand beside each other and beside Latin ones in plain text.
-fn mixed_scripts(text: &str) -> bool {
-    let scripts = CodePointMapData::<Script>::new();
-    let mut word = None;
-    text.chars().any(|c| {
-        let its = scripts.get(c);
-        if its == Script::Common {
-            // Digits and the like are in a word, everything else ends it.
-            word = word.filter(|_| c.is_alphanumeric());
-            return false;
+/// The characters in `text` that aren't ASCII and stand in a word, path or option with some that
+/// are, the first [`MAX_ODD`]. In a `json` text the strings count, each by itself, and an escape is
+/// what it stands for: the `n` of a line end is no letter.
+fn odd(text: &str, json: bool) -> Vec<OddChar> {
+    let mut all = Vec::new();
+    // Those of the word so far, whether it has ASCII ones, and whether it has begun.
+    let (mut word, mut ascii, mut begun) = (Vec::new(), false, false);
+    let mut chars = text.chars().enumerate();
+    while let Some((at, c)) = chars.next() {
+        let (char, ends) = match c {
+            '"' if json => (c, true),
+            '\\' if json => (unescaped(&mut chars.by_ref().map(|(_, c)| c)), false),
+            c => (c, false),
+        };
+        if ends || char.is_whitespace() {
+            if ascii {
+                all.append(&mut word);
+            }
+            word.clear();
+            (ascii, begun) = (false, false);
+            continue;
         }
-        let beside = [
-            Script::Inherited,
-            Script::Han,
-            Script::Hiragana,
-            Script::Katakana,
-            Script::Bopomofo,
-            Script::Hangul,
-        ];
-        if beside.contains(&its) {
-            return false;
+        if char.is_ascii() {
+            // A dash makes an option of the word it begins.
+            ascii |= char.is_ascii_alphanumeric()
+                || matches!(char, '/' | '\\' | '~' | '$' | '=')
+                || (char == '-' && !begun);
+        } else {
+            word.push(OddChar { at, char });
         }
-        word.replace(its).is_some_and(|before| before != its)
-    })
+        begun = true;
+    }
+    if ascii {
+        all.append(&mut word);
+    }
+    all.truncate(MAX_ODD);
+    all
+}
+
+/// What an escape in a JSON text stands for, whose backslash was read from `chars` already.
+fn unescaped(chars: &mut impl Iterator<Item = char>) -> char {
+    match chars.next() {
+        Some('n') => '\n',
+        Some('t') => '\t',
+        Some('r') => '\r',
+        Some('f') => '\u{c}',
+        Some('b') => '\u{8}',
+        Some('u') => {
+            let code: String = chars.take(4).collect();
+            let code = u32::from_str_radix(&code, 16).ok();
+            code.and_then(char::from_u32).unwrap_or('\u{1}')
+        }
+        c => c.unwrap_or('\\'),
+    }
 }
 
 /// What the hook prints for its input `hook` to give the owner's `verdict`: for this one time, with
@@ -496,33 +541,125 @@ mod tests {
 
     #[test]
     fn what_is_easily_overlooked_is_hinted_at() {
-        let blank = [HINT_BLANK_RUN];
-        let mixed = [HINT_MIXED_SCRIPTS];
-        let both = [HINT_BLANK_RUN, HINT_MIXED_SCRIPTS];
         let far = format!("ls{}; rm x", " ".repeat(40));
         let long = format!("{far}{}", "x".repeat(MAX_SHOWN));
+        let odd_far = format!("ls {} r\u{435}2", "x".repeat(MAX_SHOWN));
         for (command, hints) in [
-            ("ls\n\n\n\nrm x", &blank[..]),
-            ("ls\n \n\t\n \nrm x", &blank[..]),
-            (&far, &blank[..]),
-            ("ls\t\t\t\t\t; rm x", &blank[..]),
+            ("ls\n\n\n\nrm x", &[HINT_BLANK_RUN][..]),
+            ("ls\n \n\t\n \nrm x", &[HINT_BLANK_RUN]),
+            (&far, &[HINT_BLANK_RUN]),
+            ("ls\t\t\t\t\t; rm x", &[HINT_BLANK_RUN]),
             // The part that is cut off, too.
-            (&long, &blank[..]),
-            ("curl p\u{430}ypal.com", &mixed[..]),
-            ("ls r\u{435}2", &mixed[..]),
-            ("ls \u{3b1}b\n\n\n\n", &both[..]),
+            (&long, &[HINT_BLANK_RUN]),
+            (&odd_far, &[HINT_ODD]),
+            ("curl p\u{430}ypal.com", &[HINT_ODD]),
+            ("ls \u{3b1}b\n\n\n\n", &[HINT_BLANK_RUN, HINT_ODD]),
             ("ls\n\n\nrm x", &[]),
             ("if a:\n                        b", &[]),
-            ("git commit -m 'Привет, мир: fix ü' # Ωμέγα x", &[]),
-            ("echo 日本語textの ファイルname 한국어x µs 10µ", &[]),
+            ("git commit -m 'Привет, мир' # 你好 -- ok", &[]),
         ] {
             let p = shown(&bash(command), "p", 0).unwrap();
             assert_eq!(p.hints, hints, "{command:.60?}");
         }
         // Wherever it is.
-        let p = shown(&hook("T", json!({"p\u{430}th": 1})), "p", 0).unwrap();
-        assert_eq!(p.hints, mixed);
-        assert!(p.allowable, "a hint is no gap");
+        for h in [
+            hook("T", json!({"p\u{430}th": 1})),
+            hook("mcp__\u{430}cme__x", json!({})),
+            hook("T", json!({"a": [{"b": "p\u{430}th"}]})),
+        ] {
+            let p = shown(&h, "p", 0).unwrap();
+            assert_eq!(p.hints, [HINT_ODD], "{h}");
+            assert!(p.allowable, "a hint is no gap");
+        }
+    }
+
+    #[test]
+    fn each_character_that_may_only_look_like_another_is_named() {
+        let of =
+            |text: &str, json: bool| -> String { odd(text, json).iter().map(|o| o.char).collect() };
+        for (text, want) in [
+            ("ls r\u{435}2", "\u{435}"),
+            // One script by itself, but in a path, an option, an assignment.
+            ("cat /\u{430}/\u{431}", "\u{430}\u{431}"),
+            ("cat ~\u{430}", "\u{430}"),
+            ("x -\u{430}", "\u{430}"),
+            ("x --m=\u{430}", "\u{430}"),
+            // Full-width letters, look-alike signs, quotes that are none to a shell.
+            ("ls \u{ff41}b", "\u{ff41}"),
+            ("ls a\u{2215}b\u{2044}c", "\u{2215}\u{2044}"),
+            ("rm \u{201c}a b\u{201d}", "\u{201c}\u{201d}"),
+            ("git push \u{2014}force", "\u{2014}"),
+            ("x \u{2212}rf", "\u{2212}"),
+            // Every one: which are meant is for the owner to say.
+            ("f\u{fc}r", "\u{fc}"),
+            ("a\u{301}", "\u{301}"),
+            ("Привет, мир. как-то \u{201c}так\u{201d} 你好 🙂", ""),
+            ("plain -x /a/b $c ~/d", ""),
+            ("", ""),
+        ] {
+            assert_eq!(of(text, false), want, "{text}");
+            // The same in a list, whose own signs belong to no word.
+            let list = json!([text, {"k": text}]).to_string();
+            assert_eq!(of(&list, true), want.repeat(2), "{list}");
+        }
+        for text in [
+            "\n\u{430}",
+            "a\n\u{430}",
+            "a\t\u{430}",
+            "\u{1}\u{430}",
+            "a\"\u{430}",
+        ] {
+            let list = json!({"k": text}).to_string();
+            let same = of(text, false);
+            assert_eq!(of(&list, true), same, "{list}");
+        }
+        let list = json!(["C:\\\u{430}", 5, "\u{431}"]).to_string();
+        assert_eq!(of(&list, true), "\u{430}");
+
+        // Where it is, in what is shown.
+        let h = hook(
+            "T",
+            json!({"a": "é/x\n🙂 r\u{435}2", "b": ["\n\u{435}", "r\u{435}"]}),
+        );
+        let p = shown(&h, "p", 0).unwrap();
+        for f in &p.input {
+            assert!(!f.odd.is_empty());
+            for o in &f.odd {
+                assert_eq!(f.text.chars().nth(o.at), Some(o.char), "{f:?}", f = f.text);
+            }
+        }
+        assert_eq!(p.input[0].odd.len(), 2);
+        assert_eq!(p.input[1].odd.len(), 1, "{}", p.input[1].text);
+        let v = serde_json::to_value(&p.input[0]).unwrap();
+        assert_eq!(v["odd"][1], json!({"at": 7, "char": "\u{435}"}));
+        // Not what hides a credential.
+        let p = shown(&bash("API_KEY=FAKE123456 r\u{435}"), "p", 0).unwrap();
+        let named: Vec<_> = p.input[0].odd.iter().map(|o| o.char).collect();
+        assert_eq!(
+            (p.gap, &named[..]),
+            (Some(PromptGap::Hidden), &['\u{435}'][..])
+        );
+        assert_eq!(odd(&"é1 ".repeat(MAX_ODD * 2), false).len(), MAX_ODD);
+        assert_eq!(
+            odd(&format!("a{}", "é".repeat(MAX_ODD * 2)), false).len(),
+            MAX_ODD
+        );
+    }
+
+    #[test]
+    fn a_view_can_tell_how_much_there_is_to_read() {
+        let long = "é".repeat(MAX_SHOWN);
+        let h = hook(
+            "T",
+            json!({"a": "é\nb\n", "b": "", "c": ["x\ny"], "d": long}),
+        );
+        let p = shown(&h, "p", 0).unwrap();
+        let of: Vec<_> = p.input.iter().map(|f| (f.length, f.lines)).collect();
+        assert_eq!(of[..3], [(4, 3), (0, 1), (8, 1)]);
+        // Of what is shown, where that is cut.
+        assert_eq!(p.gap, Some(PromptGap::Cut));
+        assert_eq!(of[3], (p.input[3].text.chars().count(), 1));
+        assert!(of[3].0 < MAX_SHOWN);
     }
 
     #[test]

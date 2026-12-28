@@ -255,8 +255,8 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
         return Ok(statusline::run(&paths, wrap, project));
     }
     // Runs beside every question dialog, and says nothing on any trouble: no runtime, no setup.
-    if let Command::Agent(agent::AgentCmd::DialogHook) = command {
-        return Ok(dialog_hook::run(&paths.home));
+    if let Command::Agent(agent::AgentCmd::DialogHook { prompts }) = command {
+        return Ok(dialog_hook::run(&paths.home, prompts));
     }
     // Blocking `bw` and Keychain calls, then the command in the foreground: no runtime.
     if let Command::Secrets(cmd) = command {

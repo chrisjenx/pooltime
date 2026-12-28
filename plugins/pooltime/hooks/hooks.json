@@ -36,11 +36,21 @@
         ]
       },
       {
-        "matcher": "^(?!AskUserQuestion$|ExitPlanMode$)",
+        "matcher": "EnterWorktree",
         "hooks": [
           {
             "type": "command",
             "command": "for p in \"$(command -v pooltime)\" \"$HOME/.local/bin/pooltime\" /opt/homebrew/bin/pooltime /usr/local/bin/pooltime /home/linuxbrew/.linuxbrew/bin/pooltime \"$HOME/.cargo/bin/pooltime\"; do [ -x \"$p\" ] && { \"$p\" agent dialog-hook 2>/dev/null; break; }; done; exit 0",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "^(?!AskUserQuestion$|ExitPlanMode$)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "for p in \"$(command -v pooltime)\" \"$HOME/.local/bin/pooltime\" /opt/homebrew/bin/pooltime /usr/local/bin/pooltime /home/linuxbrew/.linuxbrew/bin/pooltime \"$HOME/.cargo/bin/pooltime\"; do [ -x \"$p\" ] && { \"$p\" agent dialog-hook --prompts 2>/dev/null; break; }; done; exit 0",
             "timeout": 604800
           }
         ]
