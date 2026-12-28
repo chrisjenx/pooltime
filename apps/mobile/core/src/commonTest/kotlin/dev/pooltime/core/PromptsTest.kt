@@ -596,6 +596,27 @@ class PromptsTest {
     }
 
     @Test
+    fun withNothingToSeeNothingWasRead() = runTest {
+        val f = Fleet(this).open()
+        f.store.shown("s1", "p1", "d-p1", screen)
+        advanceTimeBy(1_000)
+        f.store.saw("s1", "p1", "d-p1", emptyList(), emptyList())
+        assertFalse(f.first.readAll || f.allow())
+    }
+
+    @Test
+    fun whatComesOnScreenAfterAllWasReadIsTakenDownToo() = runTest {
+        val f = Fleet(this).open()
+        f.store.shown("s1", "p1", "d-p1", screen)
+        f.store.saw("s1", "p1", "d-p1", listOf(1), listOf(1))
+        val before = f.first
+        assertTrue(before.readAll)
+        assertFalse(before.saw(-5))
+        f.store.saw("s1", "p1", "d-p1", listOf(1, -5), listOf(1, -5))
+        assertTrue(f.first !== before && f.first.saw(-5), "and the screen hears of it")
+    }
+
+    @Test
     fun aScreenLeftWhileItIsSentKeepsNothingOfTheCall() = runTest {
         fun texts(f: Fleet) = f.ui.items.sumOf { it.prompt.input.size }
         val f = Fleet(this).open()

@@ -296,17 +296,19 @@ private fun Choices(desk: PromptDesk, x: PromptItem, onEarly: (Boolean) -> Unit)
     val on = x.ready && desk.ui.here && !desk.ui.offline
     val lines = remember(p) { p.input.map(::linesOf) }
     val where = desk.where(x)
+    // The folder may be said only since all the rest was read.
+    val read = x.readAll && (where == null || x.saw(FOLDER_PART))
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         PlainButton("Deny", on, Modifier.weight(3f).fillMaxHeight()) { desk.deny(x, "") }
         if (p.allowable) {
             HoldButton(
                 label = when {
                     desk.ui.offline -> "No connection"
-                    !x.readAll -> readLabel(p, lines, x::saw)
+                    !read -> readLabel(p, lines, x::saw)
                     else -> allowLabel(p)
                 },
                 spoken = remember(p, where) { spoken(p, where) },
-                enabled = on && x.readAll,
+                enabled = on && read,
                 danger = deleteLines(p).isNotEmpty(),
                 onHeld = { onEarly(false); desk.allow(x) },
                 onShort = { onEarly(true) },

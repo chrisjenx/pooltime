@@ -406,7 +406,7 @@ class PromptTest {
     fun whatCantBeShownWholeHasNoAllow() {
         standing = prompt("p1", "python3 - <<'EOF'\nimport json", more = ""","gap":"cut"""", allowable = false)
         show(theme = ThemeMode.Dark)
-        shown("Too long to show whole: allow it at a terminal.")
+        shown("Too long to show or check whole: allow it at a terminal.")
         denyReady()
         noAllow()
         shot("not-whole")
@@ -456,6 +456,52 @@ class PromptTest {
         rule.onNodeWithText("items · array").assertIsDisplayed()
         rule.onNodeWithText("Also: n").assertIsDisplayed()
         rule.onNodeWithText("Lines 1", substring = true).assertDoesNotExist()
+    }
+
+    private fun withoutInput() = """{"id":"p1","digest":"d-p1","tool":"mcp__shop__sync","input":[],"cwd":"$folder","asked_at":$now,"allowable":true}"""
+
+    @Test
+    fun aToolWithoutInputHasSomethingToRead() {
+        standing = withoutInput()
+        show()
+        shown("No input")
+        ready()
+        shot("no-input")
+        hold()
+        until("sent") { answers.size == 1 }
+        assertEquals(listOf(allowed("p1")), answers)
+    }
+
+    @Test
+    fun aToolWithoutInputCanBeAllowedOnForYouToo() {
+        standing = withoutInput()
+        show("shop")
+        shown("Wants to use mcp__shop__sync")
+        ready()
+        hold()
+        until("sent") { answers.size == 1 }
+        assertEquals(listOf(allowed("p1")), answers)
+    }
+
+    /** The session went into a worktree after all of the call was read. */
+    @Test
+    fun aFolderSaidLaterHasToBeReadToo() {
+        standing = prompt("p1", (1..60).joinToString("\n") { "echo step $it" })
+        show()
+        shown("echo step 1")
+        for (row in listOf(15, 30, 45, 59, 0)) {
+            rule.onNodeWithTag(PROMPT_TEXT).performScrollToIndex(row)
+            rule.waitForIdle()
+        }
+        ready()
+        runsIn = "$folder/.claude/worktrees/art"
+        server.push(snapshot())
+        offers("Read to the end to allow")
+        denyReady()
+        allowButton.assertIsNotEnabled()
+        rule.onNodeWithTag(PROMPT_TEXT).performScrollToIndex(60)
+        shown("In ~/git/shop")
+        ready()
     }
 
     @Test

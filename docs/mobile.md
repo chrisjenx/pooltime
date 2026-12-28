@@ -464,7 +464,8 @@ place in the session, under "Stands still 12m":
   once all of it was on screen.
 - Of a call that can't be shown whole (too long, say) only the first lines show, with why, and what else there is:
   "Lines 1–8 of 60" ("at least 60" where the server cut it), which lines seem to delete something, the names of the
-  other fields, the subagent and the folder. It can be denied, or allowed at a terminal.
+  other fields, the subagent and the folder. The server looks for such lines only in the part it sends, so of a cut
+  call it says "At least 1 line deletes". It can be denied, or allowed at a terminal.
 - **Deny** is a tap. **Deny with a few words…** opens a field for up to 2000 characters, and while that is
   open there is no Allow. The words are kept until the session has them.
 - With a screen reader Allow takes two steps: the first says what it lets through (the tool, what deletes, the

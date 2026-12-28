@@ -196,6 +196,12 @@ class PromptTextTest {
         assertEquals("2 lines delete: 23 and 31", deletesLine(of(23, 31)))
         assertEquals("3 lines delete: 1, 2 and 9", deletesLine(of(1, 2, 9)))
         assertEquals("6 lines delete: 1, 2, 3, 4 and 2 more", deletesLine(of(1, 2, 3, 4, 5, 6)))
+        fun part(allowable: Boolean, gap: String?, more: Int = 0) =
+            deletesLine(prompt(input = listOf(PromptField("command", deletes = listOf(3)), PromptField("content", text = "x".repeat(more))), allowable = allowable, gap = gap))
+        assertEquals("At least 1 line deletes: 3", part(false, "cut"), "only what came was checked")
+        assertEquals("At least 1 line deletes: 3", part(false, "hidden", more = 32_000), "it may be cut, too")
+        assertEquals("1 line deletes: 3", part(false, "hidden"))
+        assertEquals("1 line deletes: 3", part(true, null, more = 32_000), "all of it came")
         assertEquals(listOf("Hold to allow once", "Hold to allow once, with the delete", "Hold to allow once, with the 2 deletes"), listOf(of(), of(3), of(23, 31)).map(::allowLabel))
     }
 
@@ -222,6 +228,8 @@ class PromptTextTest {
         val said = listOf("cut", "hidden", "unseen", "new").map { gapLine(prompt(allowable = false, gap = it))!! }
         assertTrue((said + gapLine(prompt(allowable = false))!!).all { it.endsWith(": allow it at a terminal.") })
         assertEquals(4, said.toSet().size)
+        assertEquals("Too long to show or check whole: allow it at a terminal.", said[0])
+        assertTrue(said.drop(1).none { "check" in it }, "of the others all came")
     }
 
     @Test

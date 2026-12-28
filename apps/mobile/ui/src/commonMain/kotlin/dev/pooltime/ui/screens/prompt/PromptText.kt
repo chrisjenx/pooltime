@@ -79,7 +79,7 @@ private sealed class Part(val id: Long) {
     class Code(field: Int, val line: PromptLine, val digits: Int, val first: Boolean, val last: Boolean) : Part(lineId(field, line.number))
     class Says(val lines: List<PromptLine>) : Part(-3)
 
-    /** [id]: -4 the subagent, -5 the folder, -6 the same before, -8 which lines these are, -9 the other fields. */
+    /** [id]: -4 the subagent, -5 the folder, -6 the same before, -8 which lines these are, -9 the other fields, -10 that there is nothing. */
     class Dim(id: Long, val text: String, val odd: Boolean) : Part(id)
 }
 
@@ -92,12 +92,18 @@ private const val LONG = 12
 /** So much is shown of a call that can't be allowed from here. */
 private const val FIRST_LINES = 8
 
-/** [folder]: what is said of where it is made ([folderLine]). */
-private fun partsOf(p: PermissionPrompt, title: Boolean, folder: String?, now: Long): List<Part> = buildList {
+/** The folder, among what there is to see of a call. */
+internal const val FOLDER_PART = -5L
+
+/** [folder]: what is said of where it is made ([folderLine]). Never empty: what has no row can't be read. */
+private fun partsOf(p: PermissionPrompt, title: Boolean, folder: String?, now: Long): List<Part> =
+    rowsOf(p, title, folder, now).ifEmpty { listOf(Part.Dim(-10, "No input", false)) }
+
+private fun rowsOf(p: PermissionPrompt, title: Boolean, folder: String?, now: Long): List<Part> = buildList {
     if (title) add(Part.Title("Wants to ${wants(p)}", "tool" in p.oddIn))
     fun whoAndWhere() {
         agentLine(p)?.let { add(Part.Dim(-4, it, "agent" in p.oddIn)) }
-        folder?.let { add(Part.Dim(-5, it, "cwd" in p.oddIn)) }
+        folder?.let { add(Part.Dim(FOLDER_PART, it, "cwd" in p.oddIn)) }
     }
     if (!p.allowable) {
         // The start of what it is about, and what there is besides: never as if that were all.

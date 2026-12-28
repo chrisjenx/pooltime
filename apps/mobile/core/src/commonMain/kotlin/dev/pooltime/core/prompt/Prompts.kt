@@ -471,8 +471,11 @@ class Prompts(
     fun saw(session: String, id: String, digest: String, parts: Collection<Long>, all: Collection<Long>) {
         val p = places[session] ?: return
         val key = "$id $digest"
+        // With nothing to see, nothing was read.
+        if (all.isEmpty()) return
         // Another screen may have had more to see than this one: here nothing is new then, and yet it is all.
-        if (p.items.any { x -> key(x) == key && !x.bare && !x.readAll && (parts.any { !x.saw(it) } || all.all(x::saw)) }) change(p, key) { it.see(parts, all) }
+        // What comes on screen later, a folder that goes without saying no more, is still taken down.
+        if (p.items.any { x -> key(x) == key && !x.bare && (parts.any { !x.saw(it) } || (!x.readAll && all.all(x::saw))) }) change(p, key) { it.see(parts, all) }
     }
 
     /** Allow it, this once; false when that can't go: nothing was sent then, nor will be. */

@@ -185,13 +185,13 @@ fun typeNote(f: PromptField): String? = when (f.type) {
 
 private val LooksTyped = Regex("""-?\d+(\.\d+)?([eE][+-]?\d+)?|true|false|null|[\[{"][\s\S]*""")
 
-/** How the lines that delete are counted: `2 lines delete: 23 and 31`; null when none is marked. */
+/** How the lines that delete are counted: `2 lines delete: 23 and 31`, at least so many where only a part was checked; null when none is marked. */
 fun deletesLine(p: PermissionPrompt): String? {
     val lines = deleteLines(p)
     if (lines.isEmpty()) return null
     val shown = lines.take(4)
     val named = if (lines.size > shown.size) shown.joinToString(", ") + " and ${lines.size - shown.size} more" else listOf(shown.dropLast(1).joinToString(", "), shown.last().toString()).filter { it.isNotEmpty() }.joinToString(" and ")
-    return if (lines.size == 1) "1 line deletes: $named" else "${lines.size} lines delete: $named"
+    return (if (cut(p)) "At least " else "") + if (lines.size == 1) "1 line deletes: $named" else "${lines.size} lines delete: $named"
 }
 
 fun deleteLines(p: PermissionPrompt): List<Int> = p.input.flatMap { it.deletes }.distinct().sorted()
@@ -244,10 +244,15 @@ fun folderLine(p: PermissionPrompt, s: FleetSession, bar: String): String? = whe
 /** Which lines [shown] are of [all] that a field of [p] has: `Lines 1–8 of 60`; null when that is all of them. */
 fun linesLine(p: PermissionPrompt, shown: List<PromptLine>, all: List<PromptLine>): String? {
     if (shown.isEmpty() || shown.size >= all.size) return null
-    // Of a text that was cut off only so many came; of one with something hidden in it, too, that isn't said.
-    val cut = p.gap == "cut" || p.input.sumOf { it.text.encodeToByteArray().size } > CUT_FROM
-    return "Lines ${shown.first().number}–${shown.last().last} of ${if (cut) "at least " else ""}${all.last().last}"
+    return "Lines ${shown.first().number}–${shown.last().last} of ${if (cut(p)) "at least " else ""}${all.last().last}"
 }
+
+/**
+ * Whether only a part of [p] may have come, and only that part was looked through for what deletes.
+ * Of one with something hidden in it the server doesn't say so: its size does.
+ */
+private fun cut(p: PermissionPrompt): Boolean =
+    !p.allowable && (p.gap == "cut" || p.input.sumOf { it.text.encodeToByteArray().size } > CUT_FROM)
 
 /** The server cuts a call at 32 KB, names and all. */
 private const val CUT_FROM = 30_000
@@ -311,7 +316,8 @@ fun hintLine(p: PermissionPrompt): String? {
 
 /** Why [p] can't be allowed from here; null when it can. */
 fun gapLine(p: PermissionPrompt): String? = if (p.allowable) null else when (p.gap) {
-    "cut" -> "Too long to show whole"
+    // The server looks for what deletes only in what it sends, and of this one it doesn't send all.
+    "cut" -> "Too long to show or check whole"
     "hidden" -> "Something like a password in it is hidden"
     "unseen" -> "It has characters that don’t show"
     else -> "Not all of it can be shown"
