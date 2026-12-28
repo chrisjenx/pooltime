@@ -86,6 +86,8 @@ import dev.pooltime.core.sessions.rowAge
 import dev.pooltime.core.sessions.startDir
 import dev.pooltime.core.sessions.stateLabel
 import dev.pooltime.core.sessions.summary
+import dev.pooltime.core.sessions.summaryIn
+import dev.pooltime.core.sessions.summarySpoken
 import dev.pooltime.core.sessions.moveNote
 import dev.pooltime.core.sessions.OfflineMark
 import dev.pooltime.core.sessions.offlineNote
@@ -108,6 +110,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import dev.pooltime.core.vm.SessionsViewModel
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.ui.platform.LocalDensity
@@ -119,6 +124,7 @@ import dev.pooltime.ui.theme.Spacing
 import dev.pooltime.ui.components.CenteredMessage
 import dev.pooltime.ui.components.DismissedFlag
 import dev.pooltime.ui.components.FLAG_TEXT
+import dev.pooltime.ui.components.WITH_TEXT
 import dev.pooltime.ui.components.LinkBanner
 import dev.pooltime.ui.components.UpdateBar
 import dev.pooltime.ui.components.SessionColorBarWidth
@@ -606,14 +612,17 @@ private fun SessionRow(
                 } else if (flag != null) {
                     FlagText(flag, stateColor(s))
                 } else if (line.isNotEmpty()) {
-                    // What a waiting session needs gets two lines; anything else one, so rows stay compact.
-                    Text(
-                        line,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (blocked) stateColor(s) else if (boardAsks(s) > 0) LocalStatusColors.current.needsInput else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = if (blocked) 2 else 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    // What a waiting session needs gets two lines, whoever is to answer; anything else one, so rows stay compact.
+                    val style = MaterialTheme.typography.bodyMedium
+                    val color = if (blocked) stateColor(s) else if (boardAsks(s) > 0) LocalStatusColors.current.needsInput else MaterialTheme.colorScheme.onSurfaceVariant
+                    if (s.with != null) {
+                        val lead = line.removeSuffix(sum)
+                        TwoLines(s to lead, style, color, Modifier.testTag(WITH_TEXT).spoken(summarySpoken(s)?.let { lead + it })) { fits ->
+                            lead + summaryIn(s) { fits(lead + it) }
+                        }
+                    } else {
+                        Text(line, style = style, color = color, maxLines = if (blocked) 2 else 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
                 kept?.let { KeptLine(it) }
                 Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -672,15 +681,22 @@ private fun shortened(text: String, max: Int): String = if (text.length <= max) 
 
 /** A flag's words on a row: two lines, as a question gets, of which the end that says it still works is not cut. */
 @Composable
-private fun FlagText(line: FlagLine, color: androidx.compose.ui.graphics.Color) {
-    val style = MaterialTheme.typography.bodyMedium
+private fun FlagText(line: FlagLine, color: androidx.compose.ui.graphics.Color) =
+    TwoLines(line, MaterialTheme.typography.bodyMedium, color, Modifier.testTag(FLAG_TEXT).spoken(line.spoken)) { line.fit(it) }
+
+/** [words] are what a screen reader says for a text that shows others; null leaves it that. */
+private fun Modifier.spoken(words: String?): Modifier = if (words == null) this else semantics { contentDescription = words }
+
+/** The two lines of a row that [words], made of [of], cuts to the room itself: it is told what fits. */
+@Composable
+private fun TwoLines(of: Any, style: TextStyle, color: androidx.compose.ui.graphics.Color, modifier: Modifier, words: (fits: (String) -> Boolean) -> String) {
     val measurer = rememberTextMeasurer()
     BoxWithConstraints {
         val room = Constraints(maxWidth = constraints.maxWidth)
-        val text = remember(line, room, style, measurer) {
-            line.fit { !measurer.measure(it, style, maxLines = 2, constraints = room).hasVisualOverflow }
+        val text = remember(of, room, style, measurer) {
+            words { !measurer.measure(it, style, maxLines = 2, constraints = room).hasVisualOverflow }
         }
-        Text(text, Modifier.testTag(FLAG_TEXT), style = style, color = color, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(text, modifier, style = style, color = color, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 

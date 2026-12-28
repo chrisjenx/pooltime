@@ -40,6 +40,7 @@ import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.ui.components.COMPOSER_ACTIONS
 import dev.pooltime.ui.components.COMPOSER_FIELD
+import dev.pooltime.ui.components.WITH_TEXT
 import dev.pooltime.ui.screens.board.ANSWERS
 import dev.pooltime.ui.screens.board.CALM
 import dev.pooltime.ui.screens.board.CHAT_TAB
@@ -210,7 +211,39 @@ class BoardTest {
         shown("→ shop assistant")
         rule.onNodeWithText("Which bundle id? (A / B)").assertExists()
         rule.onNodeWithText("Waiting for you").assertDoesNotExist()
+        rule.onNodeWithContentDescription("asked by shop assistant", useUnmergedTree = true).assertExists()
         shot("covered-details")
+        // The session to answer in is a tap away.
+        rule.onNodeWithText("Which bundle id? (A / B)").performClick()
+        shown("Build the cart card like this?")
+        rule.onNodeWithText("Which bundle id? (A / B)").assertDoesNotExist()
+    }
+
+    private fun androidx.compose.ui.test.SemanticsNodeInteraction.layout(): TextLayoutResult {
+        val out = mutableListOf<TextLayoutResult>()
+        rule.runOnUiThread { fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(out) }
+        return out.single()
+    }
+
+    @Test
+    fun aLongNameLeavesTheQuestionInTheRow() {
+        val all = snapshot()
+        val (shop, asker) = all.sessions
+        val name = "shop assistant that looks after the cart, the cards, the search and the release of the web shop, day and night"
+        server.snapshot = all.copy(sessions = listOf(shop, asker.copy(state = SessionState.Blocked, needs = "answer: Which bundle id? (A / B)", with = With(name, "shop"))))
+        show(open = false)
+        val row = rule.onNodeWithTag(WITH_TEXT, useUnmergedTree = true)
+        val layout = row.layout()
+        val text = layout.layoutInput.text.text
+        assertTrue(text, text.startsWith("→ shop assistant that looks") && text.endsWith("… · Which bundle id? (A / B)"))
+        assertEquals(2 to false, layout.lineCount to layout.hasVisualOverflow)
+        // In the colour of the quiet rows: it needs its owner somewhere else.
+        val quiet = rule.onAllNodesWithText("mini-1 · ~/git/shop", useUnmergedTree = true).onFirst().layout().layoutInput.style.color
+        val needs = rule.onNodeWithText("3 questions · Reading the cart code", useUnmergedTree = true).layout().layoutInput.style.color
+        assertEquals(quiet, layout.layoutInput.style.color)
+        assertTrue(needs != quiet)
+        rule.onNodeWithContentDescription("asked by $name · Which bundle id? (A / B)", useUnmergedTree = true).assertExists()
+        shot("covered-long")
     }
 
     @Test

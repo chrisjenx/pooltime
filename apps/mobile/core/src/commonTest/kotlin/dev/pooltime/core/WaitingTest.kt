@@ -52,6 +52,256 @@ class WaitingTest {
         next(asks.copy(with = lead))
         assertEquals(1 to emptyList(), next(asks.copy(needs = "Which table?")))
     }
+
+    private val lead = dev.pooltime.core.proto.With("shop lead", "lead")
+    private var now = 1_000_000L
+
+    /** One session after another, as snapshots a second apart: the alerts' words, and whether its notification goes. */
+    private inner class Follow(first: FleetSession) {
+        val w = WaitingWatcher { now }
+
+        init {
+            assertEquals(emptyList(), w.next(Snapshot(sessions = listOf(first))).first)
+        }
+
+        fun snap(snap: Snapshot): List<String> {
+            now += 1_000
+            return w.next(snap).let { (a, ended) -> a.map { it.body } + ended.map { "ended" } }
+        }
+
+        fun next(s: FleetSession) = snap(Snapshot(sessions = listOf(s)))
+    }
+
+    private val works = s("a", SessionState.Working)
+
+    /** With [n] questions on its board. */
+    private fun FleetSession.asking(n: Int, live: Boolean = true) =
+        copy(board = dev.pooltime.core.board.BoardInfo("shop", n, "v$n", "/home/user/board.json", live = live))
+
+    @Test
+    fun aBoardAlertsOnceWhenItsQuestionsGoFromNoneToSome() {
+        val f = Follow(works.asking(0))
+        assertEquals(listOf("3 questions"), f.next(works.asking(3)))
+        assertEquals(setOf("a"), f.w.waiting)
+        // More, fewer, and whatever the session does meanwhile.
+        for (s in listOf(works.asking(5), works.asking(1), s("a", SessionState.Done).asking(1))) assertEquals(emptyList(), f.next(s))
+        // Stale, the questions are still there; back, they are no news.
+        assertEquals(emptyList(), f.next(works.asking(1, live = false)))
+        assertEquals(setOf("a"), f.w.waiting)
+        now += 30 * 60_000
+        assertEquals(emptyList(), f.next(works.asking(1)))
+        assertEquals(listOf("ended"), f.next(works.asking(0)))
+        assertEquals(emptySet(), f.w.waiting)
+        assertEquals(listOf("1 question"), f.next(works.asking(1)))
+        // What an automated one keeps is not its owner's.
+        val auto = Follow(works.asking(0).copy(automated = dev.pooltime.core.proto.Automated()))
+        assertEquals(emptyList(), auto.next(works.asking(2).copy(automated = dev.pooltime.core.proto.Automated())))
+        assertEquals(emptySet(), auto.w.waiting)
+        assertEquals(emptyList(), auto.next(works.asking(2)))
+    }
+
+    @Test
+    fun aBoardThereAtTheStartIsKnownAlsoWhenItWasStale() {
+        for (live in listOf(true, false)) {
+            val f = Follow(works.asking(2, live))
+            assertEquals(setOf("a"), f.w.waiting)
+            assertEquals(emptyList(), f.next(works.asking(2)))
+        }
+        // One that is first seen later, or comes with its session, is news once it is live.
+        val f = Follow(works.asking(0))
+        assertEquals(emptyList(), f.next(works.asking(2, live = false)))
+        assertEquals(listOf("2 questions"), f.next(works.asking(2)))
+    }
+
+    @Test
+    fun aBoardThatIsGoneForAMomentIsNoNewsWhenItIsBack() {
+        val f = Follow(works.asking(0))
+        f.next(works.asking(1))
+        assertEquals(emptyList(), f.next(works))
+        assertEquals(setOf("a"), f.w.waiting)
+        now += 4 * 60_000
+        assertEquals(emptyList(), f.next(works.asking(1)))
+        f.next(works)
+        now += 5 * 60_000
+        assertEquals(listOf("ended"), f.next(works))
+        assertEquals(listOf("1 question"), f.next(works.asking(1)))
+        // Its session away with it, for longer.
+        f.snap(Snapshot())
+        now += 50 * 60_000
+        assertEquals(emptyList(), f.next(works.asking(1)))
+    }
+
+    @Test
+    fun anAnswerToTheSessionsOwnDialogLeavesTheNotificationOfItsBoard() {
+        val f = Follow(works.asking(0))
+        f.next(works.asking(2))
+        assertEquals(listOf("Which region?"), f.next(s("a", SessionState.Blocked, "Which region?").asking(2)))
+        assertEquals(emptyList(), f.next(works.asking(2)))
+        assertEquals(setOf("a"), f.w.waiting)
+        // Both at once are one, in the words of its own.
+        val g = Follow(works.asking(0))
+        assertEquals(listOf("Which region?"), g.next(s("a", SessionState.Blocked, "Which region?").asking(2)))
+        assertEquals(emptyList(), g.next(works.asking(2)))
+        // The board's, where its own was known.
+        val own = s("a", SessionState.Blocked, "Which region?")
+        val h = Follow(own.asking(0))
+        assertEquals(listOf("2 questions"), h.next(own.asking(2)))
+    }
+
+    @Test
+    fun aGuessBesideTheBoardIsOfItAlsoOnceThatIsStale() {
+        fun guess(live: Boolean, text: String = "Answer on the board") =
+            dev.pooltime.core.sessions.byItsBoard(s("a", SessionState.Blocked, text).asking(1, live).copy(guessed = live))
+        val f = Follow(works.asking(0))
+        assertEquals(listOf("1 question"), f.next(guess(true)))
+        assertEquals(emptyList(), f.next(guess(false)))
+        assertEquals(emptyList(), f.next(guess(true)))
+        assertEquals(emptyList(), f.next(guess(false)))
+        // Another question is news, and so are the same words after another turn.
+        assertEquals(listOf("Which zone?"), f.next(guess(false, "Which zone?")))
+        f.next(guess(true))
+        f.next(guess(false))
+        f.next(works.asking(1, live = false))
+        assertEquals(listOf("Answer on the board"), f.next(guess(false)))
+    }
+
+    private fun flag(what: String = "Plug in your iPhone", source: dev.pooltime.core.proto.FlagSource = dev.pooltime.core.proto.FlagSource.Agent) =
+        dev.pooltime.core.proto.NeedsYou(what, source = source, since = 5)
+
+    private val plug = "Needs you: Plug in your iPhone"
+
+    @Test
+    fun aFlagAndABoardAreOneAlertOnlyShortlyAfterEachOther() {
+        val up = works.copy(needsYou = flag())
+        Follow(works.asking(0)).let { f ->
+            assertEquals(listOf(plug), f.next(up.asking(1)))
+            assertEquals(emptyList(), f.next(up.asking(2)))
+        }
+        for ((minutes, one) in listOf(1 to true, 3 to false)) {
+            val board = Follow(works.asking(0))
+            assertEquals(listOf("1 question"), board.next(works.asking(1)))
+            now += minutes * 60_000
+            assertEquals(if (one) emptyList() else listOf(plug), board.next(up.asking(1)))
+            // Settled while the board waits, it leaves the notification.
+            assertEquals(emptyList(), board.next(works.asking(1)))
+            assertEquals(setOf("a"), board.w.waiting)
+            val first = Follow(works.asking(0))
+            assertEquals(listOf(plug), first.next(up.asking(0)))
+            now += minutes * 60_000
+            assertEquals(if (one) emptyList() else listOf("1 question"), first.next(up.asking(1)))
+        }
+        // One flag shares the alert: the next one, right after it, is news.
+        val other = works.copy(needsYou = flag("Unlock it"))
+        Follow(works.asking(0)).let { f ->
+            f.next(works.asking(1))
+            assertEquals(emptyList(), f.next(up.asking(1)))
+            assertEquals(listOf("Needs you: Unlock it"), f.next(other.asking(1)))
+        }
+        Follow(works.asking(0)).let { f ->
+            f.next(up.asking(0))
+            assertEquals(emptyList(), f.next(up.asking(1)))
+            assertEquals(listOf("Needs you: Unlock it"), f.next(other.asking(1)))
+        }
+        // A waiting script's is no word of its agent's.
+        Follow(works.asking(0)).let { f ->
+            f.next(works.asking(1))
+            assertEquals(listOf(plug), f.next(works.copy(needsYou = flag(source = dev.pooltime.core.proto.FlagSource.Shell)).asking(1)))
+        }
+        // Nor does one say anything of a board or a flag that was there at the start.
+        assertEquals(listOf(plug), Follow(works.asking(1)).next(up.asking(1)))
+        assertEquals(listOf("1 question"), Follow(up.asking(0)).next(up.asking(1)))
+    }
+
+    private val which = s("a", SessionState.Blocked, "Which database?")
+
+    /** Told of [which], which another session then has on its board. */
+    private fun covered(was: FleetSession = which): Follow = Follow(works).also {
+        assertEquals(1, it.next(was).size)
+        assertEquals(listOf("ended"), it.next(was.copy(with = lead)))
+    }
+
+    @Test
+    fun aQuestionIsKnownByItsDialogWhereThatIsGiven() {
+        fun after(was: FleetSession, now: FleetSession) = covered(was).next(now).size
+        val hooked = which.copy(dialogHook = "t1")
+        // The hook beside it came or went meanwhile.
+        assertEquals(0, after(hooked, which))
+        assertEquals(0, after(which, hooked))
+        assertEquals(0, after(hooked, which.copy(dialog = "t1")))
+        // The same dialog in other words, and another in the same.
+        assertEquals(0, after(hooked, hooked.copy(needs = "answer: Which database? (A / B)")))
+        assertEquals(1, after(hooked, which.copy(dialog = "t2")))
+        // Which one it shows nobody knows: the words say.
+        for (unsure in listOf(which.copy(dialog = "t1", dialogHook = "t2"), which.copy(dialog = "t2", dialogs = true))) {
+            assertEquals(0, after(hooked, unsure))
+            assertEquals(1, after(hooked, unsure.copy(needs = "Which table?")))
+        }
+        // Nothing is known of what it asks.
+        assertEquals(0, after(which.copy(needs = null), which.copy(needs = null)))
+        assertEquals(1, after(which.copy(needs = null), which))
+    }
+
+    @Test
+    fun aQuestionItsOwnerWasToldOfIsNoNewsAfterItsSessionWasAway() {
+        val away = listOf(
+            "missing" to Snapshot(),
+            "offline" to Snapshot(offlineSessions = listOf(which.copy(offlineSince = 1))),
+        )
+        for ((how, gone) in away) {
+            for (told in listOf({ covered() }, { Follow(works).also { it.next(which) } })) {
+                val f = told()
+                f.snap(gone)
+                assertEquals(emptySet(), f.w.waiting, how)
+                now += 50 * 60_000
+                f.snap(gone)
+                assertEquals(emptyList(), f.next(which), how)
+                // Another one that came up meanwhile is.
+                f.snap(gone)
+                assertEquals(listOf("Which table?"), f.next(which.copy(needs = "Which table?")), how)
+                f.snap(gone)
+                now += 60 * 60_000
+                f.snap(gone)
+                assertEquals(1, f.next(which.copy(needs = "Which table?")).size, "$how: forgotten after an hour")
+            }
+        }
+    }
+
+    @Test
+    fun aQuestionWhoseReplyDidNotTakeIsNoNews() {
+        val replied = works.copy(unsettled = true)
+        for (back in listOf(which, which.copy(with = lead))) {
+            val f = covered()
+            f.next(replied)
+            assertEquals(emptyList(), f.next(back))
+            assertEquals(emptyList(), f.next(which))
+        }
+        // It was read: asked again, it is.
+        val f = covered()
+        f.next(replied)
+        f.next(works)
+        assertEquals(1, f.next(which).size)
+    }
+
+    @Test
+    fun aQuestionToldToNobodyIsNewsOnceItIsItsOwners() {
+        // While its session was automated.
+        val auto = which.copy(automated = dev.pooltime.core.proto.Automated())
+        val f = Follow(works)
+        f.next(auto)
+        f.next(auto.copy(with = lead))
+        assertEquals(1, f.next(which).size)
+        // Covered from the start.
+        assertEquals(1, Follow(which.copy(with = lead)).next(which).size)
+    }
+
+    @Test
+    fun aFlagIsNoNewsAfterItsSessionWasMissing() {
+        val up = works.copy(needsYou = flag())
+        val f = Follow(works)
+        f.next(up)
+        assertEquals(listOf("ended"), f.snap(Snapshot()))
+        assertEquals(emptyList(), f.next(up))
+    }
 }
 
 class WaitingAutomatedTest {

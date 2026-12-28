@@ -236,9 +236,12 @@ private fun JsonObject.list(name: String): List<JsonElement> = (this[name] as? J
 /** The board of [s], when it publishes one that can be fetched. */
 fun boardOf(s: FleetSession?): BoardInfo? = s?.board?.takeIf { it.path.isNotBlank() }
 
+/** How many questions stand on the board of [s], whether someone still keeps that or not. */
+fun questionsOf(s: FleetSession): Int = (boardOf(s)?.waiting ?: 0).coerceAtLeast(0)
+
 /** The row's words for the questions a session keeps for its owner; null when none waits. */
-fun boardLine(s: FleetSession): String? = when (val n = boardOf(s)?.waiting ?: 0) {
-    in Int.MIN_VALUE..0 -> null
+fun boardLine(s: FleetSession): String? = when (val n = questionsOf(s)) {
+    0 -> null
     1 -> "1 question"
     else -> "$n questions"
 }

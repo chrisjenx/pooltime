@@ -26,6 +26,8 @@ import dev.pooltime.core.sessions.age
 import dev.pooltime.core.sessions.asks
 import dev.pooltime.core.sessions.byItsBoard
 import dev.pooltime.core.sessions.counts
+import dev.pooltime.core.sessions.exited
+import dev.pooltime.core.sessions.flagLine
 import dev.pooltime.core.sessions.inside
 import dev.pooltime.core.sessions.needsInput
 import dev.pooltime.core.sessions.pickRepo
@@ -39,6 +41,8 @@ import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.core.sessions.stateLabel
 import dev.pooltime.core.sessions.stillWorking
 import dev.pooltime.core.sessions.summary
+import dev.pooltime.core.sessions.summaryIn
+import dev.pooltime.core.sessions.summarySpoken
 import dev.pooltime.core.sessions.tilde
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -73,6 +77,8 @@ class SessionListTest {
         val dialog = covered.copy(needs = "answer: Which layout? (A / B)")
         assertEquals("→ shop lead · Which layout? (A / B)", summary(dialog))
         assertEquals("answer: Which layout? (A / B)", summary(dialog.copy(with = null)))
+        // Nothing is known of what it asks.
+        assertEquals("→ shop lead · Reading", summary(covered.copy(needs = null, detail = "Reading")))
         // It still asks: nothing runs, and a reply is its answer.
         assertTrue(asks(covered) && !needsInput(covered) && !pulses(covered) && !runningTurn(covered))
         val working = covered.copy(state = SessionState.Working, activity = Activity(ActivityKind.Active))
@@ -86,6 +92,28 @@ class SessionListTest {
         val busy = sess("tiles", SessionState.Working, 1).copy(detail = "Reading", with = lead)
         assertEquals(Group.Working, stateGroup(busy))
         assertEquals("→ shop lead · Reading", summary(busy))
+        // Its words where a flag takes the line, too.
+        val line = flagLine(flagged, underNeedsInput = true)!!
+        assertEquals("Plug in the phone · → shop lead · Which bundle id?", line.text + line.tail)
+        assertEquals("Plug in the phone · asked by shop lead · Which bundle id?", line.spoken)
+        assertEquals(null, flagLine(flagged.copy(with = null), underNeedsInput = true)!!.spoken)
+        // Whatever became of its process, nothing says that it ended.
+        assertTrue(!exited(covered.copy(status = null)) && exited(sess("old", SessionState.Done, 1)))
+    }
+
+    @Test
+    fun aLongNameIsCutBeforeTheQuestion() {
+        val s = sess("setup", SessionState.Blocked, 1).copy(needs = "Which bundle id?", with = lead.copy(name = "shop lead that looks after every page"))
+        fun at(width: Int) = summaryIn(s) { it.length <= width }
+        assertEquals(summary(s), at(100))
+        assertEquals("→ shop lead that l… · Which bundle id?", at(38))
+        // The room for the name has an end.
+        assertEquals("→ shop lead t… · Which bundle id?", at(5))
+        assertEquals("shop lead t… first · Which bundle id?", summaryIn(s.copy(with = s.with!!.copy(pending = true))) { false })
+        assertEquals("→ shop lead · Which bundle id?", summaryIn(s.copy(with = lead)) { false })
+        assertEquals("Plug in · → shop lead t… · Which bundle id?", flagLine(s.copy(needsYou = NeedsYou(what = "Plug in", since = 1)), true)!!.text)
+        assertEquals("asked by shop lead that looks after every page · Which bundle id?", summarySpoken(s))
+        assertEquals(null, summarySpoken(s.copy(with = null)))
     }
 
     @Test
@@ -113,6 +141,10 @@ class SessionListTest {
         assertEquals("Idle", stateLabel(read))
         assertEquals("idle · Looking after the shop", summary(read))
         assertTrue(!asks(read) && !pulses(read))
+        assertEquals("Tell me when the cart may go out", read.guess)
+        // Its process ended, or it does what this app doesn't know: idle all the same.
+        assertTrue(!exited(byItsBoard(s.copy(status = null))))
+        assertEquals(Group.Idle, stateGroup(byItsBoard(s.copy(activity = Activity(ActivityKind.Unknown)))))
         // What it does decides, where that is known.
         val busy = byItsBoard(s.copy(activity = Activity(ActivityKind.Background, "waiting on 2 subagents")))
         assertEquals(Group.Working to "Working", stateGroup(busy) to stateLabel(busy))

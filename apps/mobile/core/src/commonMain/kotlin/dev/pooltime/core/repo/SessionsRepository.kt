@@ -107,6 +107,9 @@ class SessionsRepository(
     /** As everything here takes it: see [byItsBoard]. */
     private fun Snapshot.read() = copy(sessions = sessions.map(::byItsBoard), offlineSessions = offlineSessions.map(::byItsBoard))
 
+    /** The only way a snapshot of the server's comes in; under [lock]. */
+    private fun take(snap: Snapshot): Snapshot = snap.read().also { server = it }
+
     /** Start (or resume) following the stream; a no-op while it already runs. */
     fun start() {
         if (job?.isActive == true) return
@@ -164,9 +167,7 @@ class SessionsRepository(
         val now = clock()
         log("snapshot received at $now (${snap.sessions.size} sessions)")
         lock.withLock {
-            val read = snap.read()
-            server = read
-            _state.value = SessionsState(applyPending(read, now), Link.Live, now)
+            _state.value = SessionsState(applyPending(take(snap), now), Link.Live, now)
         }
         cache?.write(CACHE, FleetJson.encodeToString(Snapshot.serializer(), snap))
     }
@@ -193,8 +194,8 @@ class SessionsRepository(
         val api = connection.api() ?: return
         val snap = api.snapshot()
         lock.withLock {
-            server = snap
-            _state.update { it.copy(snapshot = applyPending(snap, clock()), updatedAt = clock(), cached = false) }
+            val read = take(snap)
+            _state.update { it.copy(snapshot = applyPending(read, clock()), updatedAt = clock(), cached = false) }
         }
         if (job?.isActive != true) start()
     }
@@ -218,7 +219,7 @@ class SessionsRepository(
         }
     }
 
-    suspend fun stopSession(id: String) = optimistic(id, { it.copy(state = SessionState.Stopped, status = null, finishedAt = clock()) }) { it.stop(id) }
+    suspend fun stopSession(id: String) = optimistic(id, { it.copy(state = SessionState.Stopped, status = null, finishedAt = clock(), unsettled = true) }) { it.stop(id) }
     suspend fun removeSession(id: String) = optimistic(id, { null }) { it.remove(id) }
     suspend fun pin(id: String, pinned: Boolean) = optimistic(id, { it.copy(pinned = pinned) }) { it.pin(id, pinned) }
     suspend fun setAutomated(id: String, automated: Boolean) =
@@ -252,7 +253,7 @@ class SessionsRepository(
         dialog: String? = null,
         answers: List<DialogAnswer>? = null,
     ): CommandOutcome =
-        optimistic(id, { it.copy(state = SessionState.Working, status = SessionStatus.Busy, needs = null, waitingFor = null, with = null, activity = Activity(ActivityKind.Active)) }) {
+        optimistic(id, { it.copy(state = SessionState.Working, status = SessionStatus.Busy, needs = null, waitingFor = null, with = null, activity = Activity(ActivityKind.Active), unsettled = true) }) {
             it.reply(id, text, images, sendId, triedMsAgo, dialog, answers)
         }
 

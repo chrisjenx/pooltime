@@ -415,8 +415,15 @@ its own open, that comes first; a tap on a question of the list opens it all the
 A session with open questions on its board is listed under **Needs input**, once, while someone keeps
 the board. A session whose own question stands on another one's board isn't: it is under Idle, isn't
 counted and gives no alert, and its row says `→ shop lead` before the question (`shop lead first` while
-that is on its way there). It can still be answered in its own chat. The fleet server decides which
-those are.
+that is on its way there). It can still be answered in its own chat; a tap on it in the session's
+details opens the session that has it. The fleet server decides which those are.
+
+The app tells of a board as the server's pushes do: once when its questions go from none to some
+(`3 questions`), not for each one more, nor when a board that nobody kept for a while is kept again. A
+flag has an alert of its own, but one that comes within two minutes of the board's first question
+shares that one's. The notification stays while questions stand on the board. A question you were told
+of is no news when it comes back from another session's board, or when its session was away for less
+than an hour.
 
 While someone keeps its board, a session is there only for the questions on it, an open question
 dialog or permission prompt of its own, or a [flag](#sessions-that-need-you). What Claude Code reads as

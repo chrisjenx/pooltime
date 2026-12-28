@@ -1,11 +1,16 @@
 package dev.pooltime.core.notify
 
+import dev.pooltime.core.board.boardAsks
+import dev.pooltime.core.board.boardLine
+import dev.pooltime.core.board.questionsOf
 import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.SessionsState
+import dev.pooltime.core.sessions.asks
+import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -31,7 +36,7 @@ data class WaitingAlert(
     val body: String,
     val group: String = DEFAULT_GROUP,
     val profile: String? = null,
-    /** What its flag asks for, when the alert is about one. */
+    /** What its flag asks for, or how many questions stand on its board, when the alert is about that. */
     val what: String? = null,
 ) {
     /** The words of the cue over the app's screen. */
@@ -76,51 +81,145 @@ interface Notifier {
     fun clearFinished()
 }
 
+/** What a session waits on, to tell one question from the next (the server's `Question`). */
+private class Question(val dialog: String?, val needs: String?) {
+    /** By the dialogs' ids where both are known; else by the words, as the id shows a little after the dialog came up. */
+    fun same(other: Question): Boolean = if (dialog != null && other.dialog != null) dialog == other.dialog else needs == other.needs
+}
+
+/** Null while it asks nothing. No id while nobody knows which dialog it shows: several are open, or two ids are given. */
+private fun questionOf(s: FleetSession): Question? {
+    if (!asks(s)) return null
+    val dialog = if (s.dialogs || (s.dialog != null && s.dialogHook != null && s.dialog != s.dialogHook)) null else s.dialog ?: s.dialogHook
+    return Question(dialog, s.needs)
+}
+
+/** What was known of a session that is gone is kept this long: back unchanged, it is no news. */
+private const val FORGET_AFTER_MS = 60 * 60_000L
+
+/** A flag its agent raised this shortly before or after the first question came on its board is the same news. */
+private const val SAME_NEWS_MS = 2 * 60_000L
+
+/** A board that is gone this long at most may come back with the questions it had. */
+private const val BOARD_GONE_MS = 5 * 60_000L
+
 /**
- * Turns the stream of snapshots into "started waiting" alerts: a session that is blocked now and
- * was not blocked (or not there) in the previous snapshot, or that shows a flag it did not. Both at
- * once are one alert, the flag's. The first snapshot after a (re)connect only sets the baseline, so
- * reconnecting never re-alerts sessions that were already waiting, and a session that waits for
- * neither any more clears its notification. An automated session never alerts (its answer comes
- * from elsewhere), and untagging one that waits is no news. Nor does one whose question another
- * session has on its board ([FleetSession.with]); when that lets go of it, it alerts, unless its
- * owner was told of that very question before.
+ * Turns the stream of snapshots into "started waiting" alerts, as the server's pushes go
+ * (`push/watch.rs`): a session that is blocked now and was not blocked (or not there) in the
+ * previous snapshot, that shows a flag it did not, or whose own live board went from no question to
+ * some. Several at once are one alert, the flag's before its question's before the board's. The
+ * first snapshot after a (re)connect only sets the baseline, so reconnecting never re-alerts
+ * sessions that were already waiting, and a session that waits for nothing any more clears its
+ * notification. An automated session never alerts (its answer comes from elsewhere), and untagging
+ * one that waits is no news. Nor does one whose question another session has on its board
+ * ([FleetSession.with]); when that lets go of it, it alerts, unless its owner was told of that very
+ * question before.
  */
-class WaitingWatcher {
-    /**
-     * Each session's wait: whether it is blocked, the flag it shows, last, after a shell's that the
-     * agent's own covers (that one shows again once the agent's is settled, which is no news), and
-     * whether any of it is the owner's to hear of; and the question they were told of last, while
-     * the session still asks it.
-     */
-    private class Wait(val blocked: Boolean, val flags: List<NeedsYou>, val alerts: Boolean, val told: String? = null) {
-        val waits get() = alerts && (blocked || flags.isNotEmpty())
+class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
+    /** The questions on a session's board: one wait, however many join. Kept while the board is stale or just gone, to know them again. */
+    private class Asked(
+        /** When the first one came, where that was seen, until a flag shared the alert for it. */
+        val first: Long?,
+        /** Since when the board is gone. */
+        val gone: Long? = null,
+        /** What Claude Code read in the session's text beside the live board, while it still says so. */
+        val guess: String? = null,
+    )
+
+    private class Wait(
+        /** With a question of its own for its owner. */
+        val blocked: Boolean,
+        /**
+         * The flag it shows, last, after a shell's that the agent's own covers (that one shows again
+         * once the agent's is settled, which is no news).
+         */
+        val flags: List<NeedsYou>,
+        /** When the last flag came up, where that was seen. */
+        val flagUp: Long?,
+        /** Whether any of it is the owner's to hear of. */
+        val alerts: Boolean,
+        val board: Asked?,
+        /** Questions stand on its board, stale or not, or did until just now. */
+        val open: Boolean,
+        /** The question its owner was told of last, while the session still asks it. */
+        val told: Question?,
+        val at: Long,
+    ) {
+        val waits get() = alerts && (blocked || flags.isNotEmpty() || open)
+
+        /** Its session is in no list now: remembered, but nothing waits. */
+        fun away() = Wait(false, flags, flagUp, false, board, false, told, at)
     }
 
     private var known: Map<String, Wait>? = null
 
     /** Alerts for [snap], and the ids whose waiting ended. */
     fun next(snap: Snapshot): Pair<List<WaitingAlert>, List<String>> {
+        val at = clock()
         val before = known
         val now = HashMap<String, Wait>()
         val started = mutableListOf<WaitingAlert>()
         for (s in snap.sessions) {
             val was = before?.get(s.sessionId)
-            val blocked = s.state == SessionState.Blocked && s.with == null
-            val question = listOf(s.dialogHook, s.needs).joinToString(" ")
-            val told = if (blocked && s.automated == null) question else was?.told?.takeIf { s.state == SessionState.Blocked && it == question }
-            val w = Wait(blocked, flagsOf(s, was), s.automated == null, told)
+            val alerts = s.automated == null
+            val had = was?.board?.takeIf { b -> b.gone == null || at - b.gone < BOARD_GONE_MS }
+            val open = questionsOf(s)
+            val onBoard = boardAsks(s) > 0
+            val boardFirst = onBoard && had == null
+            // Read beside the live board, it speaks of the questions there, also once that is stale.
+            val ofBoard = !onBoard && had?.guess != null && had.guess == s.needs && s.board?.waiting != 0
+            val asks = s.state == SessionState.Blocked && s.with == null
+            val blocked = asks && !ofBoard
+            val question = questionOf(s)
+            val told = was?.told?.takeIf { s.unsettled || question?.same(it) == true }
+            val flags = flagsOf(s, was)
+            val flag = flags.lastOrNull()?.takeIf { f -> was?.flags.orEmpty().none { sameAsk(it, f) } }
+            val flagUp = if (flag != null) at.takeIf { before != null } else was?.flagUp
+            val agents = flags.lastOrNull()?.let { it.source != FlagSource.Shell } == true
+            fun recent(t: Long?) = t != null && at - t <= SAME_NEWS_MS
+            // Its agent's flag just told the owner to look; and the other way round.
+            val flagTold = boardFirst && flag == null && agents && recent(flagUp)
+            val boardTold = onBoard && had != null && agents && recent(had.first)
+            val board = when {
+                onBoard -> Asked(
+                    first = (if (had == null) at.takeIf { before != null } else had.first).takeIf { flag == null && !flagTold },
+                    guess = s.guess,
+                )
+                open == 0 && s.board != null -> null
+                // Seen stale at the start, it is known as any other wait.
+                had == null -> if (before == null && open > 0) Asked(first = null) else null
+                else -> Asked(had.first, gone = if (s.board == null) had.gone ?: at else null, guess = had.guess.takeIf { ofBoard })
+            }
+            val w = Wait(
+                blocked, flags, flagUp, alerts, board,
+                open = open > 0 || board?.gone != null || (asks && ofBoard),
+                told = if (blocked && alerts) question else told,
+                at = at,
+            )
             now[s.sessionId] = w
-            if (before == null || !w.alerts) continue
-            val flag = w.flags.lastOrNull()?.takeIf { f -> was?.flags.orEmpty().none { sameAsk(it, f) } }
-            if (flag != null || (w.blocked && was?.blocked != true && was?.told != question)) started += alertOf(s, snap, flag)
+            if (before == null || !alerts) continue
+            val ownNew = blocked && was?.blocked != true && told == null
+            val boardNew = boardFirst && !flagTold
+            when {
+                flag != null && (ownNew || !boardTold) -> started += alertOf(s, snap, flag)
+                ownNew -> started += alertOf(s, snap)
+                boardNew -> started += alertOf(s, snap, board = true)
+            }
         }
-        // A flag stands while its session's machine is away; what it asked is not known then.
+        // A flag stands while its session's machine is away, and so do the questions on its board;
+        // what it asked itself is not known then.
         for (s in snap.offlineSessions) {
-            if (s.sessionId !in now) now[s.sessionId] = Wait(false, flagsOf(s, before?.get(s.sessionId)), s.automated == null)
+            if (s.sessionId in now) continue
+            val was = before?.get(s.sessionId)?.takeIf { at - it.at < FORGET_AFTER_MS }
+            now[s.sessionId] = Wait(
+                false, flagsOf(s, before?.get(s.sessionId)), was?.flagUp, s.automated == null, was?.board,
+                open = questionsOf(s) > 0, told = was?.told, at = was?.at ?: at,
+            )
         }
+        val ended = before.orEmpty().filter { (id, w) -> w.waits && now[id]?.waits != true }.keys.toList()
+        before.orEmpty().filter { (id, w) -> id !in now && at - w.at < FORGET_AFTER_MS }.forEach { (id, w) -> now[id] = w.away() }
         known = now
-        return started to before.orEmpty().filter { (id, w) -> w.waits && now[id]?.waits != true }.keys.toList()
+        return started to ended
     }
 
     /** The sessions of the last snapshot whose notification stays. */
@@ -148,8 +247,11 @@ class WaitingWatcher {
     }
 }
 
-/** The alert for [s]: what its new [flag] asks for (as the server's push says it), else its question. */
-fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null): WaitingAlert {
+/**
+ * The alert for [s]: what its new [flag] asks for (as the server's push says it), else its question,
+ * or how many stand on its [board].
+ */
+fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null, board: Boolean = false): WaitingAlert {
     val name = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
     // `needs` is the question itself; `waiting_for` only says what kind of answer.
     val what = s.needs?.takeIf { it.isNotBlank() } ?: when (s.waitingFor) {
@@ -157,6 +259,7 @@ fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null): Wa
         "permission", "approval" -> "Waiting for your approval"
         else -> "Waiting for you"
     }
+    val questions = if (board) boardLine(s) else null
     val line = what.lineSequence().firstOrNull() ?: what
     // Short: notifications can show on screens others see.
     val group = snap?.let { groupOf(s, it) } ?: DEFAULT_GROUP
@@ -165,12 +268,13 @@ fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null): Wa
         name,
         when {
             flag != null -> "Needs you: ${flag.what}"
+            questions != null -> questions
             line.length > 100 -> line.take(99).trimEnd() + "…"
             else -> line
         },
         group = group,
         profile = s.profileLabel.takeIf { group != DEFAULT_GROUP },
-        what = flag?.what,
+        what = flag?.what ?: questions,
     )
 }
 

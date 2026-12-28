@@ -106,6 +106,51 @@ class SessionsRepositoryTest {
     }
 
     @Test
+    fun aGuessedWaitIsNoneAfterAPullToRefreshNorOffline() = runTest {
+        val row = """{"session_id":"lead","state":"blocked","status":"idle","needs":"Tell me when it may go out","guessed":true,"board":{"waiting":0,"version":"1","path":"/b","live":true}}"""
+        val engine = testEngine(testScheduler) { req ->
+            val body = if (req.url.encodedPath.endsWith("/sessions")) """{"sessions":[$row],"offline_sessions":[${row.replace("lead", "away")}]}""" else """{"machine":"m","result":{"ok":true}}"""
+            respond(body, HttpStatusCode.OK)
+        }
+        val conn = ConnectionRepository(CredentialStore(MemoryStore()).apply { save(creds) }) { s, _, t -> FleetApi(engine, s, t) }
+        val repo = SessionsRepository(conn, backgroundScope, settleMs = 0, clock = { testScheduler.currentTime })
+        repo.refresh()
+        repo.stop()
+        fun groups() = repo.state.value.snapshot!!.let { it.sessions + it.offlineSessions }.map(::stateGroup)
+        assertEquals(listOf(Group.Idle, Group.Idle), groups())
+        // Also where an action is shown on top of it.
+        repo.pin("lead", true)
+        assertEquals(listOf(Group.Idle, Group.Idle), groups())
+        assertTrue(repo.state.value.snapshot!!.sessions.single().pinned)
+    }
+
+    @Test
+    fun aReplyToASessionWhoseQuestionAnotherHasMovesItToWorkAtOnce() = runTest {
+        val row = """{"session_id":"a","state":"blocked","needs":"Which layout?","with":{"name":"shop lead","session":"lead"}}"""
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val engine = testEngine(testScheduler) { req ->
+            if (req.url.encodedPath.endsWith("/sessions")) return@testEngine respond("""{"sessions":[$row]}""", HttpStatusCode.OK)
+            gate.await()
+            respond("""{"error":"it moved on"}""", HttpStatusCode.Conflict)
+        }
+        val conn = ConnectionRepository(CredentialStore(MemoryStore()).apply { save(creds) }) { s, _, t -> FleetApi(engine, s, t) }
+        val repo = SessionsRepository(conn, backgroundScope, clock = { testScheduler.currentTime })
+        repo.refresh()
+        repo.stop()
+        val job = backgroundScope.launch { runCatching { repo.reply("a", "The first") } }
+        runCurrent()
+        fun shown() = repo.state.value.snapshot!!.sessions.single()
+        assertEquals(Group.Working, stateGroup(shown()))
+        assertNull(shown().with)
+        // Not the agent's word yet: no answer is known to have been read.
+        assertTrue(shown().unsettled)
+        gate.complete(Unit)
+        job.join()
+        assertEquals("shop lead", shown().with?.name)
+        assertTrue(!shown().unsettled)
+    }
+
+    @Test
     fun joinStoresCredentialsAndRefusesMachineCodes() = runTest {
         var role = "admin"
         val engine = testEngine(testScheduler) { respond("""{"token":"ptf_new","role":"$role","name":"phone"}""", HttpStatusCode.OK) }
