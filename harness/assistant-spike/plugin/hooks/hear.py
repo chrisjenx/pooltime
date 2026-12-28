@@ -3,6 +3,7 @@ import os, re, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from remote_read import from_pooltime  # noqa: E402
 from store import in_dialog, squash  # noqa: E402
 TAGGED = re.compile(r"^\s*(<(assistant-start|cross-session-message|agent-message|task-notification|system-reminder|local-command|command-)|\[SYSTEM NOTIFICATION|"
                     r"\[Cross-session|This session is being continued)")
@@ -66,7 +67,7 @@ def pass_on(q):
 
 def hear(text, store, images=()):
     """What the assistant is told about it, or None when it isn't the owner's."""
-    if TAGGED.match(text) or not text.strip() or COMMAND.match(text):
+    if TAGGED.match(text) or from_pooltime(text) or not text.strip() or COMMAND.match(text):
         return None
     word = text.strip().lower().rstrip(".!")
     said = re.findall(r"[a-z']+", word.replace("set-up", "setup").replace("set up", "setup"))

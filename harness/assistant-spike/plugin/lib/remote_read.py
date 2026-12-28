@@ -22,15 +22,27 @@ def rows(data):
             pass
 
 
+# How the notes start that pooltime types into a session itself (its src/fleet/ask.rs). Whole beginnings only: the owner may well write "[pooltime]".
+NOTES = ("This session is about to move to another machine.", "[pooltime] This session moved from ", "[pooltime] The move to ", "[pooltime] Your schedules did not come back",
+         "[pooltime] This automatic notice is from pooltime", "[pooltime] message to ", "[pooltime Assistant] This is from the owner's assistant, not from the owner.",
+         "Please undo the last step you took on my behalf")
+
+
+def from_pooltime(text):
+    return text.lstrip().startswith(NOTES)
+
+
 def from_owner(row):
     """(key, words) of what a person typed, also while the session was in a turn; or None."""
     if row.get("isSidechain") or row.get("isMeta") or row.get("isCompactSummary"):
         return None
     if row.get("type") == "user" and (row.get("origin") or {}).get("kind") == "human":
-        return row.get("uuid"), text_of((row.get("message") or {}).get("content"))
+        said = text_of((row.get("message") or {}).get("content"))
+        return None if from_pooltime(said) else (row.get("uuid"), said)
     queued = row.get("attachment") or {}
     if row.get("type") == "attachment" and queued.get("type") == "queued_command" and (queued.get("origin") or {}).get("kind") == "human":
-        return queued.get("source_uuid") or row.get("uuid"), text_of(queued.get("prompt"))
+        said = text_of(queued.get("prompt"))
+        return None if from_pooltime(said) else (queued.get("source_uuid") or row.get("uuid"), said)
     return None
 
 

@@ -98,6 +98,10 @@ class Hooks(unittest.TestCase):
     def guard(self, tool, **given):
         return guard.verdict(tool, given, self.s, self.cwd)
 
+    def test_a_note_of_pooltimes_is_not_kept(self):
+        self.assertIsNone(hear.hear("[pooltime] This session moved from a to b. Your folder is `x`.", self.s))
+        self.assertEqual(self.s.messages(), [])
+
     def test_commands(self):
         for c in ALLOWED:
             self.assertIsNone(self.guard("Bash", command=c), c)

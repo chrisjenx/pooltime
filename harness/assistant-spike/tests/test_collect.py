@@ -291,6 +291,15 @@ class Collect(unittest.TestCase):
             self.took()
         self.assertFalse(self.s.read("questions.json", [])[0]["open"])  # its session is gone
 
+    def test_what_pooltime_types_is_not_the_owners(self):
+        typed = lambda text: remote_read.from_owner({"type": "user", "uuid": "u", "origin": {"kind": "human"}, "message": {"content": text}})
+        queued = lambda text: remote_read.from_owner({"type": "attachment", "attachment": {"type": "queued_command", "source_uuid": "q", "prompt": text, "origin": {"kind": "human"}}})
+        for how in (typed, queued):
+            for text in ("This session is about to move to another machine. Finish or stop the current step.", "[pooltime] This session moved from a to b. Your folder is `x`."):
+                self.assertIsNone(how(text))
+            for text in ("[pooltime] the view is slow", "Is this session about to move to another machine?"):
+                self.assertEqual(how(text)[1], text)
+
     def test_the_flag_a_session_raised(self):
         path = os.path.join(self.tmp.name, "f.jsonl")
         raised = lambda **what: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "f", "name": "mcp__pooltime-fleet__fleet_needs_you", "input": what}]}}
