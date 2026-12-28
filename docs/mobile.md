@@ -455,6 +455,20 @@ when nobody but a script says so, and **Dismiss**. The bar hides while you type.
 itself. Dismiss takes it down when it stays or was wrong, also from the list (long-press the session). It asks
 nothing: **Undo** shows for 5 seconds, and leaving the screen or the app sends it at once.
 
+## News
+
+What a session last told you ([news](push.md#flags-and-news)) is its row's line: bright, on up to two lines, until you
+have seen it, then grey on one. A question, a flag or a move keeps its own line, with unseen news under it. The counts
+over the list say how many sessions have news you have not seen (`2 news`).
+
+With another screen open, news shows as a banner: the session's name, what it told and **Open**; none while the
+session's row is listed beside it. On the session's own screen it is a strip under the bar, left out while the
+conversation in view says it.
+
+News counts as seen when you open its session (also with the banner's Open), or when all of it was on screen and you
+touch the app 5 seconds or more later. Text that is cut doesn't count, nor does a banner that goes by itself. Once seen
+it goes to no phone, and it is grey in every view. A new prompt, or something newer from the session, takes its place.
+
 ## Pool and notifications
 
 The Pool tab is fetched when you open it and on pull to refresh (the pool does not push its
@@ -464,7 +478,7 @@ split screen too) there is no system notification, only a haptic tick and a shor
 banner (with what for, when it is a flag) with Open (nothing for the session on screen). The live list only runs while the app is
 open, so notifications on a closed app or a locked phone come from remote push
 ([push.md](push.md)): the fleet server notifies the phone, a push that arrives while the app is
-open is not shown (an agent's [news](push.md#flags-and-news) neither: read it in the session), and coming back to the app clears the notifications of sessions that no longer
+open is not shown (an agent's [news](#news) is a banner then), and coming back to the app clears the notifications of sessions that no longer
 wait. Settings shows whether push is registered.
 
 **Settings > Notifications** (under the main Notifications switch) chooses what reaches the phone,

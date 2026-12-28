@@ -28,6 +28,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.outbox.Delivery
+import dev.pooltime.core.proto.SessionNews
+import dev.pooltime.core.repo.saysNews
 import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.OlderCheck
 import dev.pooltime.core.transcript.PREFETCH_ROWS
@@ -82,6 +84,9 @@ fun TranscriptList(
     modifier: Modifier = Modifier,
     onRetryOlder: () -> Unit = onLoadOlder,
     onRetry: () -> Unit = {},
+    /** News of the session: [onNewsInView] hears whether what is on screen of the conversation says it. */
+    news: SessionNews? = null,
+    onNewsInView: (Boolean) -> Unit = {},
 ) {
     if (!ui.loaded) {
         // Never a spinner for ever: a first page that failed or is late says why, with Retry.
@@ -108,6 +113,18 @@ fun TranscriptList(
     val olderLoads by rememberUpdatedState(ui.olderLoads)
     val end by rememberUpdatedState(endIndex(ui))
     val loadOlder by rememberUpdatedState(onLoadOlder)
+    val said by rememberUpdatedState(onNewsInView)
+    val rows by rememberUpdatedState(ui.rows)
+    LaunchedEffect(list, news) {
+        if (news == null) return@LaunchedEffect
+        snapshotFlow {
+            val on = list.layoutInfo
+            if (on.visibleItemsInfo.isEmpty()) return@snapshotFlow null
+            // Whole messages only.
+            val keys = on.visibleItemsInfo.filter { it.offset >= on.viewportStartOffset && it.offset + it.size <= on.viewportEndOffset }.mapTo(HashSet()) { it.key }
+            saysNews(rows.mapNotNull { r -> ((r as? Row.One)?.item as? Item.AssistantText)?.text?.takeIf { r.key in keys } }, news.text)
+        }.distinctUntilChanged().collect { if (it != null) said(it) }
+    }
     val subagents = remember { Subagents(onLoadSubagent) }
     LaunchedEffect(ui.subagents, ui.items) {
         subagents.items = ui.subagents

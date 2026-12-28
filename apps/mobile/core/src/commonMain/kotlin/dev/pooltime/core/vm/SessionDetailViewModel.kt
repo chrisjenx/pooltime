@@ -122,6 +122,7 @@ import dev.pooltime.core.rewind.RewindComposer
 import dev.pooltime.core.rewind.Rewinds
 import dev.pooltime.core.rewind.SessionRewind
 import dev.pooltime.core.rewind.promptForComposer
+import dev.pooltime.core.repo.NewsReader
 import dev.pooltime.core.upload.SessionUploads
 import dev.pooltime.core.upload.UploadComposer
 import dev.pooltime.core.upload.UploadSource
@@ -235,6 +236,7 @@ class SessionDetailViewModel(
     /** What was sent from here and the conversation doesn't show yet. */
     private val outbox: Outbox = Outbox(drafts.driver, repo, drafts.scope, clock),
     uploads: Uploads? = null,
+    private val news: NewsReader? = null,
 ) : ViewModel() {
     private val draftKey = DraftKeys.session(sessionId)
 
@@ -435,8 +437,12 @@ class SessionDetailViewModel(
     private var offlineNow = false
 
     /** Follow the live transcript while the screen is visible (only the device's copy while offline). */
+    private var newsOpened: Job? = null
+
     fun startTranscript() {
         visible = true
+        newsOpened?.cancel()
+        newsOpened = news?.opened { currentId }
         if (offlineNow) transcriptRepo.showCache() else transcriptRepo.start()
     }
 
@@ -447,6 +453,7 @@ class SessionDetailViewModel(
 
     fun stopTranscript() {
         visible = false
+        newsOpened?.cancel()
         transcriptRepo.stop()
     }
 
@@ -545,6 +552,7 @@ class SessionDetailViewModel(
     }
 
     override fun onCleared() {
+        news?.left(currentId)
         if (rewind.composer === rewound) rewind.composer = null
         if (upload?.composer === uploadComposer) upload.composer = null
         forgetAll()
