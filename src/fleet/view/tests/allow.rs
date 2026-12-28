@@ -496,6 +496,16 @@ fn letters_that_may_only_look_like_others_are_marked() {
         let (x, y) = find(&buf, part);
         assert_eq!(buf[(x, y)].bg, super::super::ui::AMBER, "{part}");
     }
+    // Spelled out it looks like no other, unless one beside it does.
+    for (folder, says) in [("sho\u{301}p", false), ("sh\u{43e}\u{301}p", true)] {
+        hook = call("mcp__shop__refund", json!({"amo\u{301}unt": 5}));
+        hook["cwd"] = json!(format!("/home/me/{folder}"));
+        let r = Rig::asks(&hook, (100, 40));
+        assert!(r.has("<U+0301>p"), "{}", r.screen());
+        assert!(r.has("amo<U+0301>unt: 5"));
+        assert_eq!(r.has("A letter in the folder may only look like"), says);
+        assert_eq!(r.has("look like"), says);
+    }
     let far = format!("ls{}; rm x", " ".repeat(300));
     let r = Rig::asks(&bash(&far), (100, 40));
     assert!(r.has("It has a long blank stretch: more comes after."));

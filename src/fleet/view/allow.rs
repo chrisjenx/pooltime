@@ -23,7 +23,7 @@ use super::app::{Action, App};
 use super::input::Input;
 use super::model::{plain, tilde, RowId, ViewMode};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
-use crate::fleet::prompt::{joins, seen, MAX_WORDS};
+use crate::fleet::prompt::{joins, only_spelled, seen, MAX_WORDS};
 use crate::fleet::proto::{
     capability, server_capability, FleetSession, PermissionPrompt, PromptField, PromptGap,
     PromptType, SessionInfo, SessionState, SessionStatus, HINT_BLANK_RUN, HINT_ODD,
@@ -628,13 +628,15 @@ impl Call {
             .odd_in
             .iter()
             .map(|part| match part.as_str() {
-                "tool" => "the tool's name",
-                "cwd" => "the folder",
-                "agent" => "the subagent's name",
-                _ => "a part of it",
+                "tool" => ("the tool's name", p.tool.as_str()),
+                "cwd" => ("the folder", p.cwd.as_str()),
+                "agent" => ("the subagent's name", p.agent.as_deref().unwrap_or("")),
+                _ => ("a part of it", ""),
             })
+            .filter(|(_, name)| !only_spelled(name))
+            .map(|(part, _)| part)
             .collect();
-        if p.input.iter().any(|f| f.odd_name) {
+        if (p.input.iter()).any(|f| f.odd_name && !only_spelled(&f.name)) {
             parts.push("a field's name");
         }
         if !parts.is_empty() {

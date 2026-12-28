@@ -364,6 +364,13 @@ fn odd(text: &str, json: bool) -> Vec<OddChar> {
     all
 }
 
+/// Whether all characters in `name` that [`odd`] would name are spelled out where it is drawn, and
+/// there are some: those look like no other.
+pub fn only_spelled(name: &str) -> bool {
+    let spelled = |c: char| !seen(c) || joins(c);
+    name.contains(spelled) && odd(name, false).iter().all(|o| spelled(o.char))
+}
+
 /// The lines of a shell's `command`, by their number from 1, that seem to delete something for good.
 /// It goes by words alone and knows no quotes: a line that only speaks of it counts as well, and what a
 /// script does that it starts doesn't show.
