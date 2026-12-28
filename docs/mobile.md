@@ -371,8 +371,8 @@ stops following it and a button jumps back to the latest.
 ## Questions a session keeps for you
 
 A session can publish a board: a `board.json` with the questions it keeps for you, each with its
-options, pictures, detail and what you said before. Its row then says "3 questions for you" in
-place of what it is doing (the Sessions badge counts the session once), and it opens on **For you**;
+options, pictures, detail and what you said before. Its row then says "3 questions" before
+what it is doing (the Sessions badge counts the session once), and it opens on **For you**;
 **Chat**, one tap away, is the session as always. A session without a board looks as before.
 
 - One question at a time, with **‹ ›** for its neighbours and **1 of 7** for the whole list, where
@@ -408,9 +408,13 @@ its own open, that comes first.
 
 A session with open questions on its board is listed under **Needs input**, once, while someone keeps
 the board. A session whose own question stands on another one's board isn't: it is under Idle, isn't
-counted and gives no alert, and its row says "on shop lead's list" before the question ("shop lead sees
-its question first" while that is on its way there). It can still be answered in its own chat. The
-fleet server decides which those are.
+counted and gives no alert, and its row says `→ shop lead` before the question (`shop lead first` while
+that is on its way there). It can still be answered in its own chat. The fleet server decides which
+those are.
+
+While someone keeps its board, a session is there only for the questions on it, an open question
+dialog or permission prompt of its own, or a [flag](#sessions-that-need-you). What Claude Code reads as
+a question in its text doesn't count then: it is listed by what it is doing.
 
 The app fetches the file when the version on the session changes, and never polls. What you typed and
 answered belongs to the session's job, so it stays when the session gets another id.

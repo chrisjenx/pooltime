@@ -5,6 +5,8 @@ import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.FleetApiFactory
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.sessions.Group
+import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.core.store.CredentialStore
 import dev.pooltime.core.store.Credentials
 import dev.pooltime.core.store.MemoryStore
@@ -85,6 +87,22 @@ class SessionsRepositoryTest {
         assertIs<Link.Failed>(link)
         assertIs<ApiError.Unauthorized>(link.error)
         assertEquals("a", repo.state.value.snapshot!!.sessions.single().sessionId)
+    }
+
+    @Test
+    fun aSessionWithALiveBoardIsTakenByWhatItDoes() = runTest {
+        val row = """{"session_id":"lead","state":"blocked","status":"idle","needs":"Tell me when it may go out","board":{"waiting":0,"version":"1","path":"/b","live":true}}"""
+        val engine = testEngine(testScheduler) {
+            respond(ByteReadChannel("event: snapshot\ndata: {\"sessions\":[$row]}\n\n"), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
+        }
+        val conn = ConnectionRepository(CredentialStore(MemoryStore()).apply { save(creds) }) { s, _, t -> FleetApi(engine, s, t) }
+        val cache = MemoryFileCache()
+        val repo = SessionsRepository(conn, backgroundScope, cache = cache)
+        repo.start()
+        runCurrent()
+        assertEquals(Group.Idle, stateGroup(repo.state.value.snapshot!!.sessions.single()))
+        // From the device's copy too, at the next launch.
+        assertEquals(Group.Idle, stateGroup(SessionsRepository(conn, backgroundScope, cache = cache).state.value.snapshot!!.sessions.single()))
     }
 
     @Test

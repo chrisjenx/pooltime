@@ -71,7 +71,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.board.boardAsks
-import dev.pooltime.core.board.boardLine
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.sessions.inside
@@ -581,9 +580,7 @@ private fun SessionRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 val blocked = s.state == dev.pooltime.core.proto.SessionState.Blocked && s.with == null
-                // Questions on its board, in place of what it is doing.
-                val questions = boardLine(s)
-                val sum = if (questions == null) summary(s) else listOf(questions, if (blocked) summary(s) else "").filter { it.isNotEmpty() }.joinToString(" · ")
+                val sum = summary(s)
                 val line = if (folderMode) "${stateLabel(s)}${if (sum.isNotEmpty()) " · $sum" else ""}" else sum
                 // What its flag asks for, in place of what it is doing.
                 val flag = flagLine(s, underNeedsInput = !folderMode && groupOf(s) == Group.NeedsInput)

@@ -23,6 +23,7 @@ import dev.pooltime.core.sessions.MovePhase
 import dev.pooltime.core.sessions.movePhase
 import dev.pooltime.core.sessions.sameFlag
 import dev.pooltime.core.store.FileCache
+import dev.pooltime.core.sessions.byItsBoard
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -100,8 +101,11 @@ class SessionsRepository(
     private fun loadCached(): SessionsState {
         val text = cache?.read(CACHE) ?: return SessionsState()
         val snap = runCatching { FleetJson.decodeFromString(Snapshot.serializer(), text) }.getOrNull() ?: return SessionsState()
-        return SessionsState(snapshot = snap, cached = true)
+        return SessionsState(snapshot = snap.read(), cached = true)
     }
+
+    /** As everything here takes it: see [byItsBoard]. */
+    private fun Snapshot.read() = copy(sessions = sessions.map(::byItsBoard), offlineSessions = offlineSessions.map(::byItsBoard))
 
     /** Start (or resume) following the stream; a no-op while it already runs. */
     fun start() {
@@ -160,8 +164,9 @@ class SessionsRepository(
         val now = clock()
         log("snapshot received at $now (${snap.sessions.size} sessions)")
         lock.withLock {
-            server = snap
-            _state.value = SessionsState(applyPending(snap, now), Link.Live, now)
+            val read = snap.read()
+            server = read
+            _state.value = SessionsState(applyPending(read, now), Link.Live, now)
         }
         cache?.write(CACHE, FleetJson.encodeToString(Snapshot.serializer(), snap))
     }

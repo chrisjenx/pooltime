@@ -72,6 +72,7 @@ import dev.pooltime.core.sessions.prsOf
 import dev.pooltime.core.sessions.rowAge
 import dev.pooltime.core.sessions.startDir
 import dev.pooltime.core.sessions.stateLabel
+import dev.pooltime.core.sessions.question
 import dev.pooltime.core.sessions.withLine
 import dev.pooltime.core.sessions.tilde
 import dev.pooltime.core.util.nowMs
@@ -729,7 +730,7 @@ fun SessionDetailScreen(
 private fun SessionInfo(s: FleetSession, ui: SessionDetailUi, flagCard: Boolean = true) {
     Header(s)
     if (flagCard) s.needsYou?.let { WaitCard("Needs you", it.what, stateColor(s)) }
-    if (s.state == SessionState.Blocked) WaitCard(withLine(s)?.replaceFirstChar { it.uppercase() } ?: "Waiting for you", s.needs ?: s.waitingFor ?: "This session needs input.", stateColor(s))
+    if (s.state == SessionState.Blocked) WaitCard(withLine(s) ?: "Waiting for you", question(s) ?: s.waitingFor ?: "This session needs input.", stateColor(s))
     s.detail?.takeIf { it.isNotBlank() && it != s.needs }?.let {
         Gap(20)
         SectionLabel("Doing")

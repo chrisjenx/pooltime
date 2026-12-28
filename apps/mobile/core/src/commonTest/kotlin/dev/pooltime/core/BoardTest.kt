@@ -131,9 +131,9 @@ class BoardTest {
         fun row(json: String) = FleetJson.decodeFromString(FleetSession.serializer(), json)
         val s = row("""{"session_id":"s1","board":{"title":"shop","waiting":7,"version":12,"path":"/home/user/b.json"}}""")
         assertEquals(BoardInfo("shop", 7, "12", "/home/user/b.json"), boardOf(s))
-        assertEquals("7 questions for you", boardLine(s))
+        assertEquals("7 questions", boardLine(s))
         assertEquals("abc", row("""{"board":{"version":"abc","path":"/b"}}""").board?.version)
-        assertEquals("1 question for you", boardLine(row("""{"board":{"waiting":1,"version":null,"path":"/b"}}""")))
+        assertEquals("1 question", boardLine(row("""{"board":{"waiting":1,"version":null,"path":"/b"}}""")))
         // Nothing waits, no file to fetch, or no board: the row is as it was.
         assertNull(boardLine(row("""{"board":{"waiting":0,"path":"/b"}}""")))
         assertNull(boardOf(row("""{"board":{"waiting":3}}""")))

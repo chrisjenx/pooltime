@@ -179,8 +179,7 @@ class BoardTest {
     @Test
     fun theRowSaysHowManyQuestions() {
         show(open = false)
-        rule.onNodeWithText("3 questions for you").assertIsDisplayed()
-        rule.onNodeWithText("Reading the cart code").assertDoesNotExist()
+        rule.onNodeWithText("3 questions · Reading the cart code").assertIsDisplayed()
         // Once in the badge, however many questions there are.
         rule.onNodeWithContentDescription("1 need", substring = true, useUnmergedTree = true).assertExists()
         shot("row")
@@ -190,17 +189,18 @@ class BoardTest {
     fun whatAnotherSessionHasOnItsListSaysSo() {
         val all = snapshot()
         val (shop, asker) = all.sessions
-        server.snapshot = all.copy(sessions = listOf(shop, asker.copy(state = SessionState.Blocked, needs = "Which bundle id?", with = With("shop assistant", "shop"))))
+        server.snapshot = all.copy(sessions = listOf(shop, asker.copy(state = SessionState.Blocked, needs = "answer: Which bundle id? (A / B)", with = With("shop assistant", "shop"))))
         show(open = false)
-        rule.onNodeWithText("on shop assistant's list · Which bundle id?").assertIsDisplayed()
-        rule.onNodeWithText("3 questions for you").assertIsDisplayed()
+        rule.onNodeWithText("→ shop assistant · Which bundle id? (A / B)").assertIsDisplayed()
+        rule.onNodeWithText("3 questions · Reading the cart code").assertIsDisplayed()
         // The question counts where it is asked, and only there.
         rule.onNodeWithContentDescription("1 need", substring = true, useUnmergedTree = true).assertExists()
         shot("covered-row")
         DeepLinks.handle("pooltime://session/cards")
         until("its details") { rule.onAllNodesWithContentDescription("Details").fetchSemanticsNodes().isNotEmpty() }
         rule.onNodeWithContentDescription("Details").performClick()
-        shown("On shop assistant's list")
+        shown("→ shop assistant")
+        rule.onNodeWithText("Which bundle id? (A / B)").assertExists()
         rule.onNodeWithText("Waiting for you").assertDoesNotExist()
         shot("covered-details")
     }
@@ -541,7 +541,7 @@ class BoardTest {
         show()
         shown("Question 1 of 3")
         // Its own two panes, not a third beside the sessions.
-        rule.onNodeWithText("3 questions for you").assertDoesNotExist()
+        rule.onNodeWithText("3 questions ·", substring = true).assertDoesNotExist()
         inside(QUESTION_LIST, "Fix these three tickets now?").assertIsDisplayed()
         inside(QUESTION_PANE, "Yes, build it").assertIsDisplayed()
         shot("wide-light")

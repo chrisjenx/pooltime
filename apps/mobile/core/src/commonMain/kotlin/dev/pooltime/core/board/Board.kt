@@ -221,8 +221,8 @@ fun boardOf(s: FleetSession?): BoardInfo? = s?.board?.takeIf { it.path.isNotBlan
 /** The row's words for the questions a session keeps for its owner; null when none waits. */
 fun boardLine(s: FleetSession): String? = when (val n = boardOf(s)?.waiting ?: 0) {
     in Int.MIN_VALUE..0 -> null
-    1 -> "1 question for you"
-    else -> "$n questions for you"
+    1 -> "1 question"
+    else -> "$n questions"
 }
 
 /** How many questions for its owner stand on the board of [s], while someone keeps that: it needs its owner for them, once. */

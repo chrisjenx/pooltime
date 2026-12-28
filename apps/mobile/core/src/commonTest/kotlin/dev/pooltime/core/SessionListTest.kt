@@ -24,6 +24,7 @@ import dev.pooltime.core.sessions.ViewMode
 import dev.pooltime.core.sessions.activityLabel
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.sessions.asks
+import dev.pooltime.core.sessions.byItsBoard
 import dev.pooltime.core.sessions.counts
 import dev.pooltime.core.sessions.inside
 import dev.pooltime.core.sessions.needsInput
@@ -63,11 +64,15 @@ class SessionListTest {
         val covered = s.copy(with = lead)
         assertEquals(Group.Idle, stateGroup(covered))
         assertEquals("Idle", stateLabel(covered))
-        assertEquals("on shop lead's list · Which bundle id?", summary(covered))
-        assertEquals("shop lead sees its question first · Which bundle id?", summary(covered.copy(with = lead.copy(pending = true))))
-        assertEquals("on another session's list · Which bundle id?", summary(covered.copy(with = With())))
+        assertEquals("→ shop lead · Which bundle id?", summary(covered))
+        assertEquals("shop lead first · Which bundle id?", summary(covered.copy(with = lead.copy(pending = true))))
+        assertEquals("→ another session · Which bundle id?", summary(covered.copy(with = With())))
         assertEquals(Counts(blocked = 1, idle = 1), counts(snap(sess("mine", SessionState.Blocked, 1), covered)))
         assertEquals(listOf("# Needs input", "mine", "# Idle", "setup"), names(sections(snap(covered, sess("mine", SessionState.Blocked, 1)))))
+        // A dialog's line is its question there; where the owner answers it, it stays as it is.
+        val dialog = covered.copy(needs = "answer: Which layout? (A / B)")
+        assertEquals("→ shop lead · Which layout? (A / B)", summary(dialog))
+        assertEquals("answer: Which layout? (A / B)", summary(dialog.copy(with = null)))
         // It still asks: nothing runs, and a reply is its answer.
         assertTrue(asks(covered) && !needsInput(covered) && !pulses(covered) && !runningTurn(covered))
         val working = covered.copy(state = SessionState.Working, activity = Activity(ActivityKind.Active))
@@ -80,7 +85,7 @@ class SessionListTest {
         // One whose flag alone is there stays where its work puts it.
         val busy = sess("tiles", SessionState.Working, 1).copy(detail = "Reading", with = lead)
         assertEquals(Group.Working, stateGroup(busy))
-        assertEquals("on shop lead's list · Reading", summary(busy))
+        assertEquals("→ shop lead · Reading", summary(busy))
     }
 
     @Test
@@ -92,9 +97,47 @@ class SessionListTest {
         // It goes on meanwhile, and says so on its own screen.
         assertEquals("Working", stateLabel(s))
         assertTrue(pulses(s))
+        assertEquals("7 questions · Reading", summary(s.copy(detail = "Reading")))
+        assertEquals("1 question · Reading", summary(s.copy(detail = "Reading", board = board.copy(waiting = 1))))
         // Nobody keeps it any more, or nothing is open on it.
         assertEquals(Group.Working, stateGroup(s.copy(board = board.copy(live = false))))
         assertEquals(Group.Working, stateGroup(s.copy(board = board.copy(waiting = 0))))
+    }
+
+    @Test
+    fun aSessionWithALiveBoardGoesByThatNotByWhatClaudeCodeReadsInItsText() {
+        val board = BoardInfo("shop", 0, "v1", "/home/user/board.json", live = true)
+        val s = sess("lead", SessionState.Blocked, 1).copy(needs = "Tell me when the cart may go out", detail = "Looking after the shop", status = SessionStatus.Idle, board = board)
+        val read = byItsBoard(s)
+        assertEquals(Group.Idle, stateGroup(read))
+        assertEquals("Idle", stateLabel(read))
+        assertEquals("idle · Looking after the shop", summary(read))
+        assertTrue(!asks(read) && !pulses(read))
+        assertEquals(Group.Idle, stateGroup(byItsBoard(s.copy(status = null))))
+        // What it does decides, where that is known.
+        assertEquals(Group.Working, stateGroup(byItsBoard(s.copy(status = SessionStatus.Busy))))
+        assertTrue(pulses(byItsBoard(s.copy(status = SessionStatus.Busy))))
+        assertEquals(Group.Working, stateGroup(byItsBoard(s.copy(activity = Activity(ActivityKind.Background, "waiting on 2 subagents")))))
+        // Its owner is needed for what is on the board, or for a flag.
+        assertEquals(Group.NeedsInput, stateGroup(byItsBoard(s.copy(board = board.copy(waiting = 2)))))
+        assertEquals(Group.NeedsInput, stateGroup(byItsBoard(s.copy(needsYou = NeedsYou(what = "Plug in the phone", since = 1)))))
+        // And for a dialog or a prompt, or what may be one.
+        for (open in listOf(
+            s.copy(status = SessionStatus.Waiting),
+            s.copy(dialogHook = "t1"),
+            s.copy(dialog = "t1"),
+            s.copy(dialogs = true),
+            s.copy(needs = "answer: Which layout? (A / B)"),
+            s.copy(needs = "Claude wants to run a command"),
+            s.copy(needs = "Allow this edit?"),
+            s.copy(waitingFor = "permission prompt"),
+            s.copy(needs = null),
+        )) {
+            assertEquals(open, byItsBoard(open))
+            assertEquals(Group.NeedsInput, stateGroup(byItsBoard(open)))
+        }
+        // Without a live board all is as it was.
+        for (b in listOf(null, board.copy(live = false))) assertEquals(Group.NeedsInput, stateGroup(byItsBoard(s.copy(board = b))))
     }
 
     @Test
