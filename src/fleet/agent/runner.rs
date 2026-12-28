@@ -59,6 +59,8 @@ static RESULT_SENDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 const WORKTREE_SCAN_EVERY: Duration = Duration::from_secs(120);
 /// Full re-measure of every worktree's size (a disk walk).
 const SIZE_EVERY: Duration = Duration::from_secs(30 * 60);
+/// What else takes the disk's space is measured this often (a long walk).
+const DISK_USE_EVERY: Duration = Duration::from_secs(3 * 3600);
 /// First automatic cleanup after the agent starts, so restarts don't postpone it forever.
 const FIRST_CLEANUP_AFTER: Duration = Duration::from_secs(120);
 const RESOURCE_TICK: Duration = Duration::from_secs(15);
@@ -2940,8 +2942,11 @@ async fn resource_loop(
             profiles.all().iter().map(|p| p.dir.clone()).collect(),
             &state_dir(cfg),
         ),
+        more_repos: cfg.all_repos(),
         log: Some(cleanup::log::Log::path(&state_dir(cfg))),
     };
+    let mut next_measure = start + FIRST_CLEANUP_AFTER;
+    let mut measuring: Option<std::sync::mpsc::Receiver<Vec<crate::fleet::proto::DiskUse>>> = None;
     // An earlier agent may have died with temporary files set aside: they go back, whatever the
     // settings say now.
     let mut recover_at = Some(next_clean);
@@ -3067,6 +3072,39 @@ async fn resource_loop(
                 next_size = Instant::now() + SIZE_EVERY;
             }
             next_scan = Instant::now() + WORKTREE_SCAN_EVERY;
+        }
+        // The walk takes minutes: on a thread of its own, which nothing waits for, not even an
+        // agent that stops.
+        if let Some(m) = &measuring {
+            match m.try_recv() {
+                Ok(uses) => {
+                    lock(tracker).set_disk_use(uses);
+                    measuring = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => measuring = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if measuring.is_none() && Instant::now() >= next_measure {
+            if let Some(home) = home.clone() {
+                let dirs: Vec<_> = profiles.all().iter().map(|p| p.dir.clone()).collect();
+                let mut repos: Vec<_> = cfg
+                    .all_repos()
+                    .values()
+                    .filter_map(|p| Path::new(p).canonicalize().ok())
+                    .collect();
+                repos.sort();
+                repos.dedup();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let started =
+                    std::thread::Builder::new()
+                        .name("disk-use".into())
+                        .spawn(move || {
+                            let _ = tx.send(cleanup::headroom::measure(&home, &repos, &dirs));
+                        });
+                measuring = started.is_ok().then_some(rx);
+            }
+            next_measure = Instant::now() + DISK_USE_EVERY;
         }
         if recover_at.is_some_and(|at| Instant::now() >= at) {
             recover_at = None;
