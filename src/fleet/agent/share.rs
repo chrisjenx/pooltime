@@ -118,16 +118,17 @@ no other session uses it. Give every wait and poll loop a time limit.
 `gh run watch`, `gh api`) and GraphQL (`gh pr checks`, `gh pr view`). So never poll in a tight loop
 or with `--watch`. To wait for a pull request's checks, run this in the background:
 ```
-for i in $(seq 30); do
+n=0; for i in $(seq 30); do
   gh event listen --resource <PR URL> --timeout 10m \\
     --event com.github.pull_request.check_suite.status.changed.v1 & l=$!; sleep 5
   out=$(gh pr checks <PR URL> 2>&1); rc=$?
-  case \"$rc $out\" in 8*|*\"no checks reported\"*) ;; *) kill $l; break;; esac
+  case \"$rc $out\" in 8*) n=0;; 0*|*$'\\tfail\\t'*) n=9;; *) n=$((n+1));; esac
+  [ $n -gt 3 ] && { kill $l 2>/dev/null; break; }
   wait $l; case $? in 0|8) ;; *) sleep 120;; esac
 done; echo \"$out\"; exit $rc
 ```
-Exit 0: none failed (look for cancelled ones); 8: still pending; 1: one failed, or none ever
-started (a merge conflict?). `gh event listen --help` lists events for reviews, merges and pushes.
+Exit 0: none failed (look for cancelled ones); 8: still pending; 1: read the output: one failed,
+none started (a merge conflict?), or `gh` got no answer. `gh event listen --help` lists events for reviews, merges and pushes.
 A run with no pull request (main, a deploy): look every 5 minutes at most.
 
 **Other machines.** `pooltime ssh <machine> -- <cmd>`, or `ssh`/`scp`/`rsync` to
@@ -1169,7 +1170,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "9a14a625d09eb79ff8f3277a4a0f9644b255b71cb4b5ecc7ef55b85ee08635fe"
+            "36a1af52aad0876b2f0a8ead6c297e590fe5176296fbb85561da101cf46dcba0"
         );
     }
 
