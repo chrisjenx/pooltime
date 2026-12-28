@@ -1068,6 +1068,11 @@ fn release_stash(
             let since = *s.absent_since.get_or_insert(now);
             return now.saturating_duration_since(since) < watch::FORGET_AFTER;
         };
+        if watch::covered(session) {
+            // Another session has it. It comes back here if that lets go of it.
+            s.settle_from = now;
+            return true;
+        }
         if !watch::needs_input(session) {
             return false;
         }
@@ -1451,11 +1456,11 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
         return;
     }
     let snap = state.snapshot();
-    let profile_label = snap
-        .sessions
-        .iter()
-        .find(|s| s.info.session_id == session_id)
-        .and_then(watch::profile_label_of);
+    let session = (snap.sessions.iter()).find(|s| s.info.session_id == session_id);
+    if session.is_some_and(watch::covered) {
+        return;
+    }
+    let profile_label = session.and_then(watch::profile_label_of);
     let transition = Transition {
         session_id: session_id.to_string(),
         name: name.to_string(),
@@ -1925,6 +1930,9 @@ struct Needs<'a> {
     early: HashSet<&'a str>,
     /// The sessions of machines that are offline.
     away: HashSet<&'a str>,
+    /// The live sessions whose question another one has on its board: not the owner's now, but it
+    /// may be again.
+    covered: HashSet<&'a str>,
 }
 
 impl<'a> Needs<'a> {
@@ -1949,7 +1957,13 @@ impl<'a> Needs<'a> {
             }
         }
         for s in &snap.sessions {
-            if s.info.automated.is_some() || !watch::needs_owner(s) {
+            if s.info.automated.is_some() {
+                continue;
+            }
+            if watch::covered(s) {
+                needs.covered.insert(&s.info.session_id);
+            }
+            if !watch::needs_owner(s) {
                 continue;
             }
             needs.owner.insert(&s.info.session_id);
@@ -1987,7 +2001,7 @@ fn still_waits(
     if !t.asks && t.what.is_none() {
         return Still::Done;
     }
-    if !live || ended && t.flag_alone() {
+    if !live || ended && t.flag_alone() || t.asks && needs.covered.contains(id) {
         return Still::Unknown;
     }
     if t.asks && needs.input.contains(id) {
@@ -3052,6 +3066,50 @@ mod tests {
             assert_eq!(age, Duration::from_secs(7));
             Fate::Wait
         });
+    }
+
+    #[test]
+    fn what_waits_to_be_told_stays_while_another_session_has_the_question() {
+        let at = |state, covered: bool| {
+            let mut s = info("s1", state, "claude-work", "Work");
+            s.with = covered.then(crate::fleet::proto::With::default);
+            snap_of(vec![s])
+        };
+        let (blocked, working) = (SessionState::Blocked, SessionState::Working);
+        // For the assistant's word.
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(60);
+        let mut stash = stashed(&["s1"], t0);
+        let never = |_: &str, _: &Stashed, _: Duration| -> Fate { panic!("not the owner's now") };
+        assert!(release_stash(&mut stash, &at(blocked, true), later, never).is_empty());
+        let due = release_stash(&mut stash, &at(blocked, false), later, |_, _, age| {
+            assert_eq!(age, Duration::ZERO, "settled afresh");
+            Fate::Deliver
+        });
+        assert_eq!(due.len(), 1);
+        let mut stash = stashed(&["s1"], t0);
+        release_stash(&mut stash, &at(working, true), later, never);
+        assert!(stash.is_empty(), "answered");
+        // For the owner to leave their view.
+        let live = HashSet::from(["s1"]);
+        let still = |snap: &Snapshot| {
+            let mut t = Transition {
+                session_id: "s1".into(),
+                asks: true,
+                ..transition(PushEvent::NeedsInput, "fix-login")
+            };
+            match still_waits(&mut t, &Needs::of(snap), &live, |_| false) {
+                Still::Waits => "goes",
+                Still::Unknown => "stays",
+                Still::Done => "is forgotten",
+            }
+        };
+        assert_eq!(still(&at(blocked, true)), "stays");
+        assert_eq!(still(&at(blocked, false)), "goes");
+        assert_eq!(still(&at(working, false)), "is forgotten");
+        // What a phone shows of it goes.
+        let snap = at(blocked, true);
+        assert!(Needs::of(&snap).owner.is_empty());
     }
 
     #[test]

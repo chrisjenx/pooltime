@@ -1136,11 +1136,7 @@ fn activity_kind(s: &FleetSession) -> Option<ActivityKind> {
     s.info.activity.as_ref().map(|a| a.kind)
 }
 
-/// How Claude Code puts an open `AskUserQuestion` dialog in what a session `needs`: the question
-/// and its options follow.
-pub fn is_dialog(needs: &str) -> bool {
-    needs.trim_start().starts_with("answer:")
-}
+pub use crate::fleet::dialog::is_line as is_dialog;
 
 /// Whether what the session `needs` is an answer to its open dialog `q`, and not to a prompt of
 /// another call, which may quote the dialog.

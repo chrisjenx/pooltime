@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use super::remind::Wait;
 use crate::config::PushEvent;
 use crate::fleet::proto::{
-    ActivityKind, FlagSource, FleetSession, NeedsYou, SessionInfo, SessionState, SessionStatus,
-    Snapshot,
+    ActivityKind, FlagSource, FleetSession, NeedsYou, SessionInfo, SessionState, Snapshot,
 };
+use crate::fleet::server::covers;
 
 /// A session that has just started needing its owner (a question or a flag), or just finished.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,11 +29,18 @@ pub struct Transition {
 /// coming back unchanged is no news.
 pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(3600);
 
-/// Waiting for an answer: blocked, or working with Claude Code's status `waiting`. Mirrors the
-/// phone app's `WaitingWatcher` (which looks at `blocked`).
+/// Waiting for an answer from its owner: blocked, or working with Claude Code's status `waiting`
+/// ([`covers::asks`]), and no other session has the question on its board
+/// ([`SessionInfo::with`]). Mirrors the phone app's `WaitingWatcher` (which looks at `blocked`).
+///
+/// [`SessionInfo::with`]: crate::fleet::proto::SessionInfo::with
 pub fn needs_input(s: &FleetSession) -> bool {
-    s.info.state == SessionState::Blocked
-        || (s.info.state == SessionState::Working && s.info.status == Some(SessionStatus::Waiting))
+    covers::asks(&s.info) && s.info.with.is_none()
+}
+
+/// Whether another session has the question it waits on: that may come back to the owner.
+pub fn covered(s: &FleetSession) -> bool {
+    covers::asks(&s.info) && s.info.with.is_some()
 }
 
 /// Waiting for its owner: for an answer, or with a flag up ([`SessionInfo::needs_you`]), which it
@@ -104,9 +111,36 @@ struct Known {
     given: bool,
 }
 
+/// What a session waits on, to tell one question from the next.
+#[derive(Clone)]
+struct Question {
+    dialog: Option<String>,
+    needs: Option<String>,
+}
+
+impl Question {
+    fn of(s: &SessionInfo) -> Option<Question> {
+        covers::asks(s).then(|| Question {
+            dialog: s.dialog.clone().or(s.dialog_hook.clone()),
+            needs: s.needs.clone(),
+        })
+    }
+
+    fn is(&self, other: &Question) -> bool {
+        match (&self.dialog, &other.dialog) {
+            (Some(a), Some(b)) => a == b,
+            // It shows a little after the dialog came up.
+            _ => self.needs == other.needs,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Seen {
     waiting: bool,
+    /// The question it waits on, whoever has that, and whether it asked the owner for it at any
+    /// time: one that comes back from another session's board is no news then.
+    question: Option<(Question, bool)>,
     /// While `waiting`: since when, and whether it was already waiting when first seen.
     since: Instant,
     baseline: bool,
@@ -159,6 +193,12 @@ impl Detector {
             let before = self.known.get(&s.info.session_id).cloned();
             let before = before.as_ref();
             let waited = before.is_some_and(|b| b.waiting);
+            let question = Question::of(&s.info);
+            // The owner was asked this very question before another session had it.
+            let asked = before
+                .and_then(|b| b.question.as_ref())
+                .zip(question.as_ref())
+                .is_some_and(|((was, asked), now)| *asked && was.is(now));
             // A wait goes on from where it started; one already going in a machine's first
             // report started when, nobody knows.
             let (since, baseline) = match before {
@@ -221,6 +261,7 @@ impl Detector {
                 .or_else(|| blocks_now.then_some((now, !known_machine && !news)));
             let seen = Seen {
                 waiting,
+                question: question.map(|q| (q, asked || waiting)),
                 since,
                 baseline,
                 busy,
@@ -262,7 +303,7 @@ impl Detector {
                 }
                 continue;
             }
-            let asks = waiting && !waited;
+            let asks = waiting && !waited && !asked;
             // One that had to wait came up while its session worked: the question's push said
             // nothing of it.
             let had_to_wait = (s.info.needs_you.as_ref()).is_some_and(|f| f.not_before.is_some());
@@ -558,7 +599,7 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::proto::SessionInfo;
+    use crate::fleet::proto::{SessionInfo, SessionStatus, With};
 
     fn sess(id: &str, state: SessionState) -> FleetSession {
         FleetSession {
@@ -634,6 +675,57 @@ mod tests {
         );
         assert_eq!(t[0].name, "name-a");
         assert!(d.next(&next, now).is_empty());
+    }
+
+    /// `a`, asking `needs`, which another session has on its board or not.
+    fn asking(needs: &str, covered: bool) -> Snapshot {
+        let mut s = sess("a", SessionState::Blocked);
+        s.info.needs = Some(needs.into());
+        s.info.with = covered.then(With::default);
+        snap(vec![s])
+    }
+
+    #[test]
+    fn a_covered_question_neither_pushes_nor_reminds_until_it_comes_back() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        // It has another one from the start, or in its while: the owner heard nothing yet.
+        assert!(d.next(&asking("answer: One?", true), now).is_empty());
+        assert!(d.waits().is_empty());
+        let back = d.next(&asking("answer: One?", false), now);
+        assert_eq!(events(&back), [("a", PushEvent::NeedsInput)]);
+        assert_eq!(d.waits().len(), 1);
+        // They did now: however often it goes there and comes back.
+        for covered in [true, false, false, true, false] {
+            assert!(d.next(&asking("answer: One?", covered), now).is_empty());
+            assert_eq!(d.waits().len(), usize::from(!covered), "reminders go on");
+        }
+        // Another question is news, though the session never went on in between.
+        assert!(d.next(&asking("answer: Two?", true), now).is_empty());
+        assert_eq!(d.next(&asking("answer: Two?", false), now).len(), 1);
+        // So is the same one asked again.
+        d.next(&asking("answer: Two?", true), now);
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        d.next(&asking("answer: Two?", true), now);
+        assert_eq!(d.next(&asking("answer: Two?", false), now).len(), 1);
+    }
+
+    #[test]
+    fn dialogs_in_the_same_words_are_told_apart_by_their_ids() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        let at = |id: Option<&str>, covered| {
+            let mut s = asking("answer: One?", covered);
+            s.sessions[0].info.dialog = id.map(str::to_owned);
+            s
+        };
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        assert_eq!(d.next(&at(None, false), now).len(), 1);
+        assert!(d.next(&at(Some("d1"), true), now).is_empty());
+        assert!(d.next(&at(Some("d1"), false), now).is_empty(), "the same");
+        assert!(d.next(&at(Some("d2"), true), now).is_empty());
+        assert_eq!(d.next(&at(Some("d2"), false), now).len(), 1);
     }
 
     #[test]

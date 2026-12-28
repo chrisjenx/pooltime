@@ -42,7 +42,11 @@ use crate::fleet::proto::{
     FleetSession, ItemBrief, JudgeVerdict, SaidAt, SessionState, SinceAsked, StallKind, Verdict,
     MOVED_ON,
 };
-use crate::fleet::server::push::{self, watch::display_name};
+use crate::fleet::server::covers;
+use crate::fleet::server::push::{
+    self,
+    watch::{self, display_name},
+};
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::{CallError, FleetState, Settings};
 use crate::util::now_ms;
@@ -465,6 +469,19 @@ impl Supervisor {
                 let another = self.a.owner_answered_another(sid, &i.fingerprint);
                 asked_stands(i, s, replied(i), another)
             };
+            if watch::covered(s) {
+                // Another session has its question, so the owner is not asked here. One in its text
+                // beside a dialog is another one.
+                let beside = matches!(covers::wait(&s.info), Some(covers::Wait::Dialog(_)));
+                let lent = survey.held_of(sid, |i| !(beside && in_text(i)) && !stands(i));
+                // It is held again if it comes back.
+                self.unsee(lent.iter()).await;
+                sweeps.extend(lent.into_iter().map(|i| (i, row.policy.store_text)));
+                self.gate.forget(sid);
+                self.done.remove(sid);
+                self.scanned.remove(sid);
+                continue;
+            }
             match stall::suspect(s) {
                 Some(kind) => {
                     let key = stall_key(s, kind);
@@ -736,17 +753,18 @@ impl Supervisor {
     }
 
     /// What was filed for sessions tagged automated since is no longer marked seen, so one
-    /// untagged while it still waits is listed again. As in [`Supervisor::look_again`], never an
-    /// item filed at a level that sends.
+    /// untagged while it still waits is listed again.
     async fn forget_automated(&self, survey: &Survey) {
-        let fps: Vec<String> = survey
-            .open
-            .iter()
-            .filter(|i| {
-                survey.automated.contains(&i.session_id)
-                    && about_a_stall(i.kind)
-                    && !i.level.sends()
-            })
+        let automated = |i: &&Item| survey.automated.contains(&i.session_id);
+        self.unsee(survey.open.iter().filter(automated)).await;
+    }
+
+    /// The stalls of `items`, which are about to close, are no longer marked seen: one that is
+    /// still there when its session is looked at again is listed again. As in
+    /// [`Supervisor::look_again`], never one filed at a level that sends.
+    async fn unsee(&self, items: impl Iterator<Item = &Item>) {
+        let fps: Vec<String> = items
+            .filter(|i| about_a_stall(i.kind) && !i.level.sends())
             .map(|i| i.fingerprint.clone())
             .collect();
         if fps.is_empty() {
@@ -2098,10 +2116,14 @@ struct ToSend {
     unfound: Unfound,
 }
 
-/// The session's level and care now, or `None` when it is the owner's (driving) or the store
-/// cannot say.
+/// The session's level and care now, or `None` when it is the owner's (driving), another session
+/// has its question by now, or the store cannot say.
 async fn current(state: &FleetState, a: &Arc<Assistant>, job: &Job) -> Option<(Level, Care)> {
     let snap = state.snapshot();
+    let mut all = snap.sessions.iter();
+    if all.any(|s| s.info.session_id == job.sid() && watch::covered(s)) {
+        return None;
+    }
     let (a, s) = (a.clone(), job.session.clone());
     let r = tokio::task::spawn_blocking(move || {
         let driving = a.store.driving(&s.info.session_id);
@@ -14421,6 +14443,73 @@ mod tests {
         assert_eq!(closed.resolution, Some(Resolution::Answered));
         assert_eq!(closed.owner_text.as_deref(), Some("Yes."));
         assert_eq!(closed.answered, None, "not in the session itself");
+    }
+
+    /// `s-lead` on machine `m2`, with a live board that has this wait of another session.
+    fn lead_has(state: &FleetState, cover: crate::fleet::proto::Cover) {
+        let mut lead = session("s-lead", "default", "o/lead", SessionState::Working, None);
+        lead.board = Some(crate::fleet::proto::SessionBoard {
+            live: true,
+            covers: vec![cover],
+            ..Default::default()
+        });
+        report(state, "m2", &[], vec![profile("default", true)], vec![lead]);
+    }
+
+    /// What another session has on its board is not held here too, and comes back when that lets go.
+    #[tokio::test]
+    async fn a_question_on_another_sessions_board_is_not_the_assistants() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let s1 = blocked("s1", "default", "o/shop", "Which region?");
+        report_default(&state, vec![s1]);
+        let f = fake(&state, "m1", answers(REGION, judged(hold_it())));
+        let mut sup = Supervisor::new(a(&state).clone());
+        let has = |line: &str| {
+            let cover = crate::fleet::proto::Cover {
+                session: "s1".into(),
+                needs: Some(line.into()),
+                ..Default::default()
+            };
+            lead_has(&state, cover);
+        };
+        let needs = || {
+            let snap = state.snapshot();
+            a(&state).machine_summary("m1", &snap).needs_you["default"]
+        };
+        run(&mut sup, &state).await;
+        assert_eq!((open(&state).len(), needs()), (1, 1));
+        has("Which region?");
+        run(&mut sup, &state).await;
+        assert_eq!((open(&state).len(), needs()), (0, 0));
+        let looks = f.judges().len();
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), looks, "not looked at there");
+        has("Another one?");
+        run(&mut sup, &state).await;
+        assert_eq!((open(&state).len(), needs()), (1, 1));
+    }
+
+    /// Only the dialog that the board has: the questions in its text are others.
+    #[tokio::test]
+    async fn a_covered_dialog_leaves_the_questions_in_the_text() {
+        let (mut t, [first, table, _]) = Story::three().await;
+        let cover = crate::fleet::proto::Cover {
+            session: "s-safe".into(),
+            dialog: Some("q1".into()),
+            ..Default::default()
+        };
+        lead_has(&t.state, cover);
+        for _ in 0..2 {
+            let needs = format!("answer: {TOLD} (A / B)");
+            t.is(SessionInfo {
+                dialog: Some("q1".into()),
+                ..blocked("s-safe", "default", "o/shop", &needs)
+            })
+            .await;
+            assert_eq!(t.ids(), [first.id, table.id]);
+        }
     }
 
     #[tokio::test]

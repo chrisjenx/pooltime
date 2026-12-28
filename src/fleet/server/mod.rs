@@ -4,6 +4,7 @@
 pub mod assistant;
 pub mod auth;
 pub mod automated;
+pub mod covers;
 pub mod local_pool;
 pub mod mcp;
 pub mod moves;

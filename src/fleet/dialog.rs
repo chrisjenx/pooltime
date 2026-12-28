@@ -17,6 +17,12 @@ use super::looks::unseen;
 pub const TOOL: &str = "AskUserQuestion";
 pub const EVENT: &str = "PermissionRequest";
 
+/// How Claude Code puts an open dialog in what a session `needs`: the question and its options
+/// follow.
+pub fn is_line(needs: &str) -> bool {
+    needs.trim_start().starts_with("answer:")
+}
+
 /// The answer to one question of a dialog. A question that is skipped has none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

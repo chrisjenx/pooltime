@@ -791,6 +791,15 @@ pub struct SessionInfo {
     /// older agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<SessionBoard>,
+    /// The question dialog it waits at, by the id of its call, where its transcript shows exactly
+    /// one open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
+    /// Another session has what this one waits for on its board, or may put it there soon
+    /// ([`With::pending`]): it doesn't need its owner for that itself. The server's to say: what an
+    /// agent reports here is ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
     /// What the session needs from its owner, though it may still be working. The server's to
     /// say: what an agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -884,6 +893,8 @@ impl Default for SessionInfo {
             automated: None,
             dialog_hook: None,
             board: None,
+            dialog: None,
+            with: None,
             needs_you: None,
             shell_waits: Vec::new(),
             only_shell: false,
@@ -907,9 +918,68 @@ pub struct SessionBoard {
     pub version: String,
     /// The file on the session's machine.
     pub path: String,
+    /// It was written lately ([`BOARD_LIVE`]): whoever keeps it is still at it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
+    /// The sessions it looks after, while it is live. With `covers`, for the server to make
+    /// [`SessionInfo::with`] of; not sent on to views.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manages: Vec<String>,
+    /// The waits of other sessions that it has, while it is live.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<Cover>,
     /// Fields from a newer agent, passed through as [`SessionInfo::extra`].
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// How long after its last write a board is live.
+pub const BOARD_LIVE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// One wait of another session that a board has ([`SessionBoard::covers`]), named by exactly one
+/// of the three.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cover {
+    /// Any id the session goes by ([`SessionInfo::is`]).
+    pub session: String,
+    /// The dialog, by the id of its call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
+    /// The [`start_of`] what the session [`SessionInfo::needs`], for a question in its text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
+    /// The [`start_of`] what its agent's flag asks for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
+}
+
+/// Without what the session asks.
+impl std::fmt::Debug for Cover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cover")
+            .field("session", &self.session)
+            .field("dialog", &self.dialog)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a [`Cover`] names a wait by: `text` with its white space squashed, its first 300
+/// characters.
+pub fn start_of(text: &str) -> String {
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    one.chars().take(300).collect()
+}
+
+/// The session whose board has what another one waits for ([`SessionInfo::with`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct With {
+    pub name: String,
+    pub session: String,
+    /// Not on its board yet: a dialog that just came up in a session it looks after.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// Without the title: a board's text is never logged.
@@ -918,6 +988,7 @@ impl std::fmt::Debug for SessionBoard {
         f.debug_struct("SessionBoard")
             .field("waiting", &self.waiting)
             .field("version", &self.version)
+            .field("live", &self.live)
             .finish_non_exhaustive()
     }
 }

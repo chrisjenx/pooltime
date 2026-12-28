@@ -16,6 +16,7 @@ pub mod load;
 pub mod lock;
 pub mod model;
 pub mod named;
+pub mod open_dialog;
 pub mod passage;
 pub mod peek;
 pub mod pins;
@@ -55,6 +56,8 @@ pub struct ClaudeCli {
     pub(crate) prs: Arc<prs::PrScanner>,
     /// The sessions' boards as last read, shared by every clone.
     pub(crate) boards: Arc<board::Boards>,
+    /// The dialogs open in them as last read, shared by every clone.
+    pub(crate) dialogs: Arc<open_dialog::OpenDialogs>,
     /// Every session the last listing held, those tied to a terminal too, which
     /// [`ClaudeCli::list`] leaves out. Shared by every clone.
     pub(crate) everyone: Arc<std::sync::Mutex<Vec<list::Listed>>>,
@@ -72,6 +75,7 @@ impl ClaudeCli {
             env: HashMap::new(),
             prs: Arc::default(),
             boards: Arc::default(),
+            dialogs: Arc::default(),
             everyone: Arc::default(),
             #[cfg(test)]
             control_socket: None,

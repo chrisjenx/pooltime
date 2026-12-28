@@ -1328,8 +1328,9 @@ too.
 
 A session can keep a list of questions for its owner, its **board**, by writing `board.json` in its
 job folder's `tmp` (`$CLAUDE_JOB_DIR/tmp/board.json`). To change it, write a new file beside it and
-rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` does
-not show boards yet.
+rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` lists
+a session with open questions on its board under Needs input (`7 questions for you`), but does not
+show the questions yet.
 
 ```json
 {
@@ -1377,14 +1378,16 @@ The agent reports only this on the session, and leaves `board` out when there is
   "title": "shop",
   "waiting": 1,
   "version": "5f0c2a9be1d34c77",
-  "path": "/path/to/profile/jobs/<id>/tmp/board.json"
+  "path": "/path/to/profile/jobs/<id>/tmp/board.json",
+  "live": true
 }
 ```
 
 `title` is one line of at most 120 characters without invisible or direction-changing ones (empty when
 nothing is left), `waiting` counts the open questions, and `version` is
-made from the content, so it changes exactly when that does, not when the file is only touched. A
-changed board is reported as soon as a renamed session is (the agent watches the job folders;
+made from the content, so it changes exactly when that does, not when the file is only touched.
+`live` says that the file was written in the last 10 minutes (left out otherwise): whoever keeps a
+board touches it now and then, also when nothing changed. A changed board is reported as soon as a renamed session is (the agent watches the job folders;
 without a watch, at its next look, every 2 s), and read again only when its file changed. A view
 gets the file itself, and the pictures and pages it names, with
 `GET /fleet/v1/files/{machine}?path=PATH&session=ID`: the board lies in the session's job folder, and
@@ -1393,6 +1396,40 @@ a hidden folder (`.scratch/show/1.png` in a worktree) opens while any session of
 working or blocked has its folder in that worktree, and after that only when its repo is one of the
 machine's repos or under a repo root. A picture in the job's own `tmp` opens for as long as the
 session is listed.
+
+**Questions of other sessions.** A session that looks after others may put their questions on its own
+board. It names them there, so that they don't ask for you a second time:
+
+```json
+"manages": ["<session id>"],
+"covers": [
+  {"session": "<session id>", "dialog": "<id of the dialog's tool call>"},
+  {"session": "<session id>", "needs": "<the line it waits with>"},
+  {"session": "<session id>", "flag": "<what its flag asks for>"}
+]
+```
+
+- A question dialog is covered by the id of its call, a question in a session's text by the line
+  Claude Code gives as what it needs, and a [flag](#sessions-that-need-you-while-they-work) its agent
+  raised by its text. Of the two texts the first 300 characters count, white space squashed. An
+  entry names one wait, in one way. The next question of the same session is another wait.
+- **Always shown:** a permission prompt, or anything that can't be told from one, whatever a board
+  says; the flag of a waiting shell; and a dialog whose id nobody knows (its transcript doesn't show it yet).
+- A board covers nothing once it isn't `live`, its session is gone or its machine is offline. What it
+  covered then shows again at once.
+- It speaks only for sessions of its own profile, on any machine, and never for its own.
+- `manages`: a new dialog of these sessions has 3 minutes to get on the board. Until then it doesn't
+  show under Needs input and pushes nothing. After that it does both.
+
+The fleet server decides this, once for every view. A session whose question is covered has
+`"with": {"name": "shop lead", "session": "<session id>"}`, with `"pending": true` during those 3
+minutes, and a covered flag is left out of `needs_you`. Such a session isn't under Needs input,
+isn't counted, pushes nothing, isn't reminded of and isn't held by the Assistant. In `pooltime view`
+it is under Idle when it waits for an answer, with `on shop lead's list` before its question
+(`shop lead sees its question first` while pending); one whose flag alone is covered stays where its work
+puts it. A question that comes back pushes, unless it was shown to you before it was covered: then
+only the reminders go on. The Assistant holds it again too, but not where it had held it at `safe` or
+`autopilot` (a reply may have gone out for it). A view that doesn't know `with` shows a covered question as before.
 
 A move does not carry the board (it is in the job's `tmp`), nor counts it among the files the session
 should save first: the session writes it again on the new machine. The text of a board is never logged.

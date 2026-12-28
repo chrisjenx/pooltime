@@ -11,12 +11,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
 use super::jobfiles::job_path;
 use crate::fleet::agent::files::{version, Version};
-use crate::fleet::proto::{hides, SessionBoard, SessionInfo};
+use crate::fleet::proto::{hides, start_of, Cover, SessionBoard, SessionInfo, BOARD_LIVE};
 
 /// The board's name in the `tmp` folder of a job.
 pub const FILE: &str = "board.json";
@@ -24,6 +25,10 @@ pub const FILE: &str = "board.json";
 pub const MAX_BOARD: u64 = 256 << 10;
 /// The longest title reported, in characters.
 const MAX_TITLE: usize = 120;
+/// Most sessions a board looks after, and most waits it has, that are reported.
+const MAX_NAMED: usize = 1000;
+/// The longest id taken from a board.
+const MAX_ID: usize = 200;
 
 /// The boards of one profile's sessions as last read, so a board is read again only when its file
 /// changed.
@@ -56,10 +61,11 @@ impl Boards {
         config_dir: &Path,
         sessions: impl IntoIterator<Item = &'a mut SessionInfo>,
     ) {
+        let clock = SystemTime::now();
         let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
         let mut there = HashSet::new();
         for s in sessions {
-            s.board = find(config_dir, &s.job_id).and_then(|(file, now)| {
+            s.board = find(config_dir, &s.job_id).and_then(|(file, now, written)| {
                 let board = match read.get(&file) {
                     Some(r) if r.at == now => r.board.clone(),
                     last => {
@@ -86,7 +92,14 @@ impl Boards {
                     }
                 };
                 there.insert(file);
-                board
+                board.map(|b| match live(written, clock) {
+                    true => SessionBoard { live: true, ..b },
+                    false => SessionBoard {
+                        manages: Vec::new(),
+                        covers: Vec::new(),
+                        ..b
+                    },
+                })
             });
         }
         read.retain(|file, _| there.contains(file));
@@ -96,7 +109,7 @@ impl Boards {
 /// The files the board of job `job_id` names (each picture, each question's page), as written.
 pub fn named(config_dir: &Path, job_id: &str) -> Vec<String> {
     let board = find(config_dir, job_id)
-        .and_then(|(file, _)| open(&file))
+        .and_then(|(file, ..)| open(&file))
         .and_then(|(_, bytes)| serde_json::from_slice(&bytes).ok())
         .filter(known);
     let Some(board) = board else {
@@ -116,16 +129,26 @@ pub fn named(config_dir: &Path, job_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The board file of job `job_id` and its version, when it is a regular file of at most
-/// [`MAX_BOARD`] in a `tmp` and a job folder that are no links either.
-fn find(config_dir: &Path, job_id: &str) -> Option<(PathBuf, Version)> {
+/// Whether a board `written` then is live at `now`. A time well to come is no time it was
+/// written at.
+fn live(written: SystemTime, now: SystemTime) -> bool {
+    match now.duration_since(written) {
+        Ok(age) => age < BOARD_LIVE,
+        Err(ahead) => ahead.duration() < Duration::from_secs(60),
+    }
+}
+
+/// The board file of job `job_id`, its version and when it was written, when it is a regular file
+/// of at most [`MAX_BOARD`] in a `tmp` and a job folder that are no links either.
+fn find(config_dir: &Path, job_id: &str) -> Option<(PathBuf, Version, SystemTime)> {
     let job = job_path(config_dir, job_id)?;
     let tmp = job.join("tmp");
     let file = tmp.join(FILE);
     let meta = file.symlink_metadata().ok()?;
     let folder = |d: &Path| d.symlink_metadata().is_ok_and(|m| m.is_dir());
     let real = meta.is_file() && meta.len() <= MAX_BOARD && folder(&job) && folder(&tmp);
-    real.then(|| (file, version(&meta)))
+    let written = meta.modified().ok()?;
+    real.then(|| (file, version(&meta), written))
 }
 
 /// The content of `file` and the version it is of, opened without following a link or waiting on
@@ -176,8 +199,38 @@ fn summary(board: &Value, bytes: &[u8], file: &Path) -> Option<SessionBoard> {
         waiting: u32::try_from(questions(board).filter(open).count()).unwrap_or(u32::MAX),
         version: content(bytes),
         path: file.to_str()?.to_owned(),
+        live: false,
+        manages: array(board, "manages").filter_map(id).collect(),
+        covers: array(board, "covers").filter_map(cover).collect(),
         extra: serde_json::Map::new(),
     })
+}
+
+/// The first [`MAX_NAMED`] entries of the list `key`.
+fn array<'a>(board: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    let all = board.get(key).and_then(Value::as_array);
+    all.into_iter().flatten().take(MAX_NAMED)
+}
+
+fn id(v: &Value) -> Option<String> {
+    let id = v.as_str()?;
+    (!id.is_empty() && id.len() <= MAX_ID).then(|| id.to_owned())
+}
+
+/// An entry of `covers`; `None` for one that doesn't name a wait in exactly one way.
+fn cover(v: &Value) -> Option<Cover> {
+    let text = |k: &str| {
+        let text = start_of(v.get(k)?.as_str()?);
+        (!text.is_empty()).then_some(text)
+    };
+    let cover = Cover {
+        session: id(v.get("session")?)?,
+        dialog: v.get("dialog").and_then(id),
+        needs: text("needs"),
+        flag: text("flag"),
+    };
+    let ways = [&cover.dialog, &cover.needs, &cover.flag];
+    (ways.iter().filter(|w| w.is_some()).count() == 1).then_some(cover)
 }
 
 /// `title` on one line of at most [`MAX_TITLE`] characters, without those that show nothing
@@ -403,11 +456,69 @@ mod tests {
             .append(true)
             .open(tmp.join(FILE))
             .unwrap();
-        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
         assert_eq!(look(&boards, dir.path()), Some(first));
         std::fs::remove_file(tmp.join(FILE)).unwrap();
         assert_eq!(look(&boards, dir.path()), None);
         assert!(boards.read.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_board_says_what_it_has_of_other_sessions_while_it_is_live() {
+        let (dir, tmp) = profile();
+        put(
+            &tmp,
+            &json!({"v": 1, "manages": ["s1", "", 4, "s2"], "covers": [
+                {"session": "s1", "dialog": "d1"},
+                {"session": "s2", "needs": " Which\n one? "},
+                {"session": "s2", "flag": "x".repeat(400)},
+                {"session": "s1"}, {"dialog": "d1"}, {"session": "s1", "needs": " "}, "junk",
+                {"session": "s1", "dialog": "d1", "needs": "Which one?"},
+            ]}),
+        );
+        let b = seen(dir.path()).unwrap();
+        assert!(b.live);
+        assert_eq!(b.manages, ["s1", "s2"]);
+        let cover = |session: &str| Cover {
+            session: session.into(),
+            ..Default::default()
+        };
+        let want = [
+            Cover {
+                dialog: Some("d1".into()),
+                ..cover("s1")
+            },
+            Cover {
+                needs: Some("Which one?".into()),
+                ..cover("s2")
+            },
+            Cover {
+                flag: Some("x".repeat(300)),
+                ..cover("s2")
+            },
+        ];
+        assert_eq!(b.covers, want);
+        // Not touched for a while, nobody keeps it: it is still a board, and speaks for nobody.
+        let boards = Boards::default();
+        let now = SystemTime::now();
+        for (written, live) in [
+            (now - BOARD_LIVE - Duration::from_secs(5), false),
+            (now - BOARD_LIVE + Duration::from_secs(60), true),
+            (now + Duration::from_secs(3600), false),
+            (now, true),
+        ] {
+            let file = std::fs::File::options().append(true).open(tmp.join(FILE));
+            file.unwrap().set_modified(written).unwrap();
+            let seen = look(&boards, dir.path()).unwrap();
+            assert_eq!(seen.live, live);
+            assert_eq!(
+                (seen.manages.is_empty(), seen.covers.is_empty()),
+                (!live, !live)
+            );
+            assert_eq!(seen.version, b.version);
+        }
+        assert!(!format!("{b:?}").contains("Which one?"), "never for a log");
     }
 
     #[test]

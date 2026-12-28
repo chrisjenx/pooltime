@@ -6353,7 +6353,7 @@ esac
             assert_eq!(
                 board_of(SA),
                 Some(serde_json::json!({
-                    "title": "shop", "waiting": 1, "version": version, "path": file
+                    "title": "shop", "waiting": 1, "version": version, "path": file, "live": true
                 }))
             );
             assert_eq!(board_of(SB), None);

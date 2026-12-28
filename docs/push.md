@@ -222,7 +222,8 @@ out on it too.
 
 Every push for a session replaces the one before it (needs input, flag, news, reminder and finished share one
 entry), and the shade groups them in one stack (one per profile when the title names sessions).
-When a session no longer needs input (answered anywhere) and has no flag up, or is gone, the server sends the phone a
+When a session no longer needs input (answered anywhere, or [on another session's
+board](fleet.md#a-sessions-board)) and has no flag up, or is gone, the server sends the phone a
 silent message that removes its notification (an assistant item's "Needs you" goes when the item
 is closed or the session is gone); when you come to a view it removes the "finished" ones, which
 the view shows. A removal held back by an FCM backoff or a failure is tried again on a later tick. A server

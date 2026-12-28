@@ -1024,3 +1024,82 @@ fn the_group_of_a_flagged_row_is_its_section() {
     let needs = GroupKey::State(Group::NeedsInput);
     assert_eq!(section_key(s, ViewMode::State), needs);
 }
+
+/// A question that another session has on its board stands there, once.
+#[test]
+fn a_covered_question_is_on_the_other_sessions_line() {
+    let mut a = flagged_app();
+    let before = counts(&a.snap);
+    let lead = crate::fleet::proto::With {
+        name: "shop\u{1b} lead".into(),
+        session: "lead".into(),
+        pending: false,
+    };
+    with(&mut a, "push setup", |i| {
+        i.needs_you = None;
+        i.with = Some(lead.clone());
+    });
+    assert_eq!(group(&a, "push setup"), "Idle");
+    let push = row(&a, "push setup", 120);
+    assert!(
+        push.contains(" on shop lead's list · Which bundle id"),
+        "{push}"
+    );
+    let after = counts(&a.snap);
+    assert_eq!(
+        (after.blocked, after.idle),
+        (before.blocked - 1, before.idle + 1)
+    );
+    // On its way there.
+    with(&mut a, "push setup", |i| {
+        i.with.as_mut().unwrap().pending = true;
+    });
+    assert_eq!(group(&a, "push setup"), "Idle");
+    let push = row(&a, "push setup", 120);
+    assert!(
+        push.contains(" shop lead sees its question first · "),
+        "{push}"
+    );
+    // A flag that is not on that list asks for the owner all the same.
+    with(&mut a, "push setup", |i| {
+        i.needs_you = Some(flag(PHONE, HOUR));
+    });
+    assert_eq!(group(&a, "push setup"), "Needs input");
+    let push = row(&a, "push setup", 120);
+    assert!(
+        push.contains(PHONE) && !push.contains("still working"),
+        "{push}"
+    );
+    // A flag that is, on a session at work.
+    with(&mut a, "map tiles", |i| i.with = Some(lead));
+    assert_eq!(group(&a, "map tiles"), "Working");
+    let tiles = row(&a, "map tiles", 120);
+    assert!(tiles.contains(" on shop lead's list · Reading"), "{tiles}");
+}
+
+#[test]
+fn a_session_with_questions_on_its_board_needs_you_once() {
+    let mut a = flagged_app();
+    let board = |waiting, live| {
+        Some(crate::fleet::proto::SessionBoard {
+            waiting,
+            live,
+            ..Default::default()
+        })
+    };
+    with(&mut a, "map tiles", |i| i.board = board(7, true));
+    assert_eq!(group(&a, "map tiles"), "Needs input");
+    let tiles = row(&a, "map tiles", 120);
+    assert!(tiles.contains(" 7 questions for you · Reading"), "{tiles}");
+    let s = a.snap.sessions.iter().find(|s| s.info.name == "map tiles");
+    assert!(!needs_owner(&s.unwrap().info), "no push: only the list");
+    with(&mut a, "map tiles", |i| i.board = board(1, true));
+    let tiles = row(&a, "map tiles", 120);
+    assert!(tiles.contains(" 1 question for you · "), "{tiles}");
+    // Nobody keeps it any more, or nothing is open on it.
+    for b in [board(7, false), board(0, true)] {
+        with(&mut a, "map tiles", |i| i.board = b);
+        assert_eq!(group(&a, "map tiles"), "Working");
+        assert!(!row(&a, "map tiles", 120).contains("for you"));
+    }
+}
