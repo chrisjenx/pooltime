@@ -2,6 +2,7 @@
 import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import board  # noqa: E402
 from store import LONG, Store, now  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
@@ -294,6 +295,7 @@ def main(folder):
             c.others(state)
             store.write("collect.json", state)
             store.write("beat.json", {"at": now(), "pid": os.getpid()})
+            board.publish(store)
             if not (pages and pages.is_alive()):
                 pages = threading.Thread(target=make_pages, args=(store, told), daemon=True)
                 pages.start()
@@ -317,6 +319,7 @@ def main(folder):
         except Exception as why:  # noqa: BLE001 - one bad look must not end it
             store.add_line("collect.log", {"at": now(), "error": f"{type(why).__name__}: {why}"})
         time.sleep(max(5, EVERY - (time.time() - began)))
+    board.withdraw(store)
 
 
 if __name__ == "__main__":

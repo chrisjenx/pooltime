@@ -71,6 +71,10 @@ class Store:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path(name))
+        if name == "questions.json":
+            import board
+            with contextlib.suppress(Exception):  # the list never fails for what is made of it
+                board.publish(self)
 
     def lines(self, name):
         """The whole lines of a file; one cut off by a crash is skipped."""
@@ -414,6 +418,8 @@ class Store:
                         q.update(more)
                         self.write("questions.json", asked)
                     return q["id"], False
+            if key and in_dialog({"who": who, "key": key}) and any(q.get("key") == key and q.get("given") for q in asked):
+                more = {**(more or {}), "stuck": True}  # answered here before, and still open there: it can't be handed over
             qid = f"Q{len(asked) + 1}"
             asked.append({"id": qid, "text": text, "options": list(options)[:4], "pick": pick, "why": why, "for": about,
                           "who": who, "key": key, "detail": detail, "open": True, "at": now(), "answer": None, **(more or {})})
@@ -491,7 +497,7 @@ class Store:
 
     def answerable(self, q):
         """Whether an answer given here reaches who asked. An open dialog in another session takes one only through `fleet_answer`."""
-        return not in_dialog(q) or bool(self.settings().get("answers"))
+        return not in_dialog(q) or bool(self.settings().get("answers")) and not q.get("stuck")
 
     def hold(self, qid, answer):
         with self.lock():
@@ -507,7 +513,7 @@ class Store:
             asked = self.read("questions.json", [])
             sid, dialog = next(q for q in asked if q["id"] == qid)["key"].split(":")[:2]
             all_of_it = [q for q in asked if q["open"] and (q.get("key") or "").startswith(f"{sid}:{dialog}:")]
-            if not all_of_it or any(not q.get("held") for q in all_of_it):
+            if not all_of_it or any(not q.get("held") or q.get("stuck") for q in all_of_it):
                 return None
             for q in all_of_it:
                 q.update(open=False, answer=q.pop("held"), answered_at=now(), given=True)

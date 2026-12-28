@@ -46,7 +46,7 @@ def page(store, q, items, wrote="", links=()):
     new = folder + ".new"
     shutil.rmtree(new, ignore_errors=True)
     os.makedirs(new)
-    e, out, missing = html.escape, [], []
+    e, out, missing, shown_as = html.escape, [], [], []
     who = "" if q["who"] == "assistant" else f" · asked by {q['who']}"
     out.append(f"<h1>{e(q['text'])}</h1>")
     if q["options"]:
@@ -66,6 +66,7 @@ def page(store, q, items, wrote="", links=()):
             name = f"{n}{os.path.splitext(item['path'])[1].lower()}"
             with open(os.path.join(new, name), "wb") as f:
                 f.write(got)
+            shown_as.append({"path": os.path.join(folder, name), "caption": item.get("caption") or "", "said": item.get("said") or ""})
             shown = f"<video controls src={name}></video>" if name.endswith(".mp4") else f"<img src={name}>" if not name.endswith((".pdf", ".html")) else e(name)
             out.append(f"<a href={name}>{shown}</a>")
         if item.get("session"):
@@ -80,7 +81,7 @@ def page(store, q, items, wrote="", links=()):
         f.write(f"<!doctype html><meta charset=utf8><meta name=viewport content='width=device-width'><title>{e(q['id'])}</title><style>{CSS}</style><main>{''.join(out)}</main>")
     shutil.rmtree(folder, ignore_errors=True)
     os.replace(new, folder)
-    return {"path": os.path.join(folder, "index.html"), "pictures": len(items) - len(missing), "at": now()}, missing
+    return {"path": os.path.join(folder, "index.html"), "pictures": len(items) - len(missing), "shown": shown_as, "at": now()}, missing
 
 
 def plain(text):

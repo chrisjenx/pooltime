@@ -1,0 +1,99 @@
+"""The open questions as a file that pooltime's phone app and server read (its issues #453 and #454): the app shows them, and the server doesn't
+say a second time that a session needs the owner when its question is on this list."""
+import json, os, re, tempfile, time
+
+MOST = 200 << 10  # the reader takes 256 KiB
+NEEDS = 300  # characters of a session's `needs` that its key keeps
+TRIED = 300  # seconds an answer handed to its session may take before the wait is the owner's again
+
+
+def option(q, n, label):
+    told = next((o.get("description") for o in q.get("told") or [] if o.get("label") == label), "")
+    return {"label": label, "send": f"{q['id']}: {n}", "pick": q.get("pick") == n, "description": told or ""}
+
+
+def question(q, answer):
+    page = q.get("page") or {}
+    pictures = [{k: v for k, v in p.items() if k in ("path", "caption", "said") and v} for p in page.get("shown") or []]
+    sid = (q.get("key") or "").split(":")[0]
+    wrote = (q.get("about_it") or {}).get("wrote") or ""
+    return {"id": q["id"], "text": q["text"], "detail": q.get("detail") or wrote, "why": q.get("why") or "", "at": q["at"],
+            "from": {"name": q["who"], "session": sid} if q["who"] != "assistant" else None,
+            "prepared": q["who"] == "assistant" or bool(q.get("pick")), "state": "kept" if answer else "open", "answer": answer,
+            "options": [option(q, n, o) for n, o in enumerate(q["options"], 1)], "own_words": f"{q['id']}: ",
+            "pictures": pictures, "page": page.get("path")}
+
+
+def covers(q):
+    """The wait of a session that this question stands for, as the server knows it."""
+    sid, _, rest = (q.get("key") or "").partition(":")
+    if not rest:
+        return None
+    if rest.startswith("needs:"):
+        return {"session": sid, "needs": rest[len("needs:"):][:NEEDS]}
+    return {"session": sid, "dialog": rest.rsplit(":", 1)[0]}
+
+
+def board(store):
+    asked, now = store.read("questions.json", []), time.time()
+    top = [q for q in store.asked()]
+    waiting = {q["id"] for q in top}
+    kept = [q for q in asked if q["open"] and q["id"] not in waiting]
+    shown = [question(q, None) for q in top] + [question(q, q.get("held") or q["pressed"]["answer"]) for q in kept]
+    handed = [q for q in asked if not q["open"] and q.get("given") and now - q["answered_at"] < TRIED]
+    held = [c for c in (covers(q) for q in top + kept + handed if not q.get("stuck")) if c]
+    me = (store.read("collect.json", {}).get("me") or {}).get("id")
+    sessions = [s["id"] for s in store.read("sessions.json", {"sessions": []})["sessions"] if s["id"] != me]
+    return {"v": 1, "title": store.settings().get("title") or os.path.basename(store.dir), "questions": shown,
+            "manages": sorted(sessions), "covers": [c for n, c in enumerate(held) if c not in held[:n]]}
+
+
+def fit(made):
+    """Under the size the reader takes: long texts go first, the questions never do."""
+    for most in (None, 4000, 1000, 200, 0):
+        for q in made["questions"]:
+            if most is not None and len(q["detail"]) > most:
+                q["detail"] = q["detail"][:most].rstrip() + ("…" if most else "")
+        text = json.dumps(made, ensure_ascii=False)
+        if len(text.encode()) <= MOST:
+            break
+    return text
+
+
+def place(store):
+    """The board's file in the assistant's own job folder, or None while it has none here."""
+    job, profile = store.settings().get("job") or "", store.settings().get("profile")
+    if not (profile and re.fullmatch(r"[0-9a-f]{8}", job)):
+        return None
+    folder = os.path.join(os.path.expanduser(profile), "jobs", job)
+    return os.path.join(folder, "tmp", "board.json") if os.path.isdir(folder) else None
+
+
+def publish(store):
+    """Writes the file when it says something new, and else only its time: while that is fresh, the list is looked after."""
+    path = place(store)
+    if not path:
+        return None
+    made = board(store)
+    try:
+        with open(path, encoding="utf-8") as f:
+            had = json.load(f)
+        if {k: v for k, v in had.items() if k != "at"} == json.loads(fit(made)):
+            os.utime(path)
+            return path
+    except (OSError, ValueError):
+        pass
+    made["at"] = int(time.time())
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, new = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".board-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(fit(made))
+    os.replace(new, path)
+    return path
+
+
+def withdraw(store):
+    """The assistant is off: nobody looks after these questions any more."""
+    path = place(store)
+    if path and os.path.exists(path):
+        os.remove(path)

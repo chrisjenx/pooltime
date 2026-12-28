@@ -40,8 +40,11 @@ session than the one that built it. Close a request once its stages have passed,
 first, in 140 characters ("Merge the exit lanes as pictured?"). They answer from what they see there, so bring it: `sessions pictures NAME`
 has what a session showed and what the owner said to it; give those with --show, one caption each, before and after where there is one,
 and tests or a pull request with --links. No picture of a look yet: have the session make one before you ask. What they said yes to
-already is no question: `asks pass R STAGE --by owner --said "their exact words"`. Then call `fleet_needs_you` for yourself so the session list shows it.
-Settle both when it is answered. Never ask in the chat. The phone doesn't
+already is no question: `asks pass R STAGE --by owner --said "their exact words"`. Settle it when it is answered. Never ask in the chat.
+
+**One thing shows once.** `fleet_needs_you` for yourself only when the list of questions goes from empty to not empty: "Answer the questions
+beside the chat, or say `ask me`". Leave it as it is while questions come and go, and settle it when the list is empty. Never flag, nor put
+on the list, what a session has flagged itself or asks for in a permission prompt: the owner sees that there. The phone doesn't
 show the list: when they ask there what you need from them, run `asks cards` and do what it says.
 
 **A session's question to the owner is the owner's.** They answer it in the list or there; what they answer in the list you pass on at once, in their exact words. Its pictures come with it by themselves, and `asks show-with`
