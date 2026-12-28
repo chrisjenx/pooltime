@@ -635,6 +635,11 @@ fn no_character_of_a_call_is_left_out() {
     ] {
         let r = Rig::asks(&bash(command), (49, 40));
         assert!(r.has(want) && r.has("Allow once"), "{}", r.screen());
+        assert!(!r.has("look like"), "{}", r.screen());
+        assert_eq!(
+            r.has("Spelled out: 1 character that"),
+            !command.contains('क')
+        );
     }
     // In a name that is a part of the view's own line, a line end and a blank at its edge too.
     let mut hook = call("T\n", json!({"a\tb ": 1}));

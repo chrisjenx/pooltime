@@ -586,9 +586,10 @@ impl Call {
     fn notes(&self) -> Vec<String> {
         let p = &self.prompt;
         let mut out = Vec::new();
-        // One that doesn't show is spelled out, and looks like no other.
-        let odd = p.input.iter().flat_map(|f| &f.odd);
-        let odd = odd.filter(|o| seen(o.char)).count();
+        // One that is spelled out looks like no other.
+        let odd = p.input.iter().flat_map(|f| &f.odd).filter(|o| seen(o.char));
+        let (joined, odd): (Vec<&_>, Vec<&_>) = odd.partition(|o| joins(o.char));
+        let (joined, odd) = (joined.len(), odd.len());
         let more = p.input.iter().any(|f| f.odd_more);
         let and = if more { ", and more, not marked" } else { "" };
         match odd {
@@ -596,6 +597,13 @@ impl Call {
             0 => {}
             1 => out.push(format!("1 letter may only look like another{and}.")),
             n => out.push(format!("{n} letters may only look like others{and}.")),
+        }
+        match joined {
+            0 => {}
+            1 => out.push("Spelled out: 1 character that would be drawn on another.".into()),
+            n => out.push(format!(
+                "Spelled out: {n} characters that would be drawn on others."
+            )),
         }
         let mut parts: Vec<&str> = p
             .odd_in
