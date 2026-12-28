@@ -835,12 +835,15 @@ answers = true
 ```
 
 It is off until you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
-once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far this is the agent's and the server's part: `pooltime view` and the phone app
-don't have the two buttons yet, and only name the session as one that needs input, as always.
+once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far
+this is the agent's and the server's part: `pooltime view` and the phone app don't have the two buttons yet, and only name
+the session as one that needs input, as always.
 
 As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
 prompt. A session has `prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
-ask. That a view gets when it asks (`prompt_answers` in `server_capabilities`):
+ask. That a view gets when it asks. Do so, and show Allow and Deny, only with `prompt_answers_2` in both the
+`server_capabilities` and the `capabilities` of the session's machine. Without it, offer the way to the session as ever.
+(1.77 has `prompt_answers`, an earlier form that lacks part of this. Take no notice of it.)
 
 ```
 GET /fleet/v1/sessions/{id}/prompt
@@ -874,7 +877,8 @@ What isn't there is left out: `agent`, `gap`, `hints`, `odd`, `odd_more`, `odd_n
   word all in look-alike letters isn't named, nor is a look-alike within ASCII, such as `l` for `1`.
 - `deletes`, in the `command` of a shell, has the numbers of the lines (from 1) that seem to delete
   something for good: `rm`, `git clean`, `git reset --hard`, a forced push and the like. It is a help for the eye and no
-  judgement. Never call a command safe because it has none: a script it starts can delete just as well.
+  judgement: a line that isn't named may still delete, by a script it starts, say. Never call a command safe because
+  it has none.
 - `asked_before` says that the session asked for the very same call (tool, input and folder) in the last 10 minutes:
   how many `times` before this one, and when it was last allowed from a view (`allowed_at`, left out if it wasn't).
   The agent keeps only a checksum of the call for it, in memory, and starts over when it restarts.

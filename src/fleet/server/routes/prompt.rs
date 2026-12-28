@@ -14,6 +14,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use super::{authorize, json_body, ApiError, Shared};
+use crate::fleet::prompt::MAX_WORDS;
 use crate::fleet::proto::{
     Command, CommandResult, PermissionPrompt, PromptsListed, ANSWERED_FIRST, ANSWER_UNSURE,
     BAD_ANSWER, MOVED_ON, NO_HOOK, STOPPED_FOR_MOVE,
@@ -83,8 +84,8 @@ enum Decision {
     Deny,
 }
 
-/// All three are needed and nothing else is taken: a view that wants more (a rule, a changed command)
-/// must not be heard as one that wants just this.
+/// The first three are needed and nothing else is taken: a view that wants more (a rule, a changed
+/// command) must not be heard as one that wants just this.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PromptAnswer {
@@ -92,6 +93,9 @@ struct PromptAnswer {
     id: String,
     digest: String,
     decision: Decision,
+    /// For Claude, with a Deny.
+    #[serde(default)]
+    words: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -110,11 +114,22 @@ pub(super) async fn answer(
     let shape = r#"{"id": "…", "digest": "…", "decision": "allow"} (or "deny")"#;
     let req: PromptAnswer = json_body(&body, shape)?;
     let allow = req.decision == Decision::Allow;
+    let words = req.words.map(|w| w.trim().to_owned());
+    let words = words.filter(|w| !w.is_empty());
+    if let Some(w) = &words {
+        if allow || w.chars().count() > MAX_WORDS {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("words go with a deny, {MAX_WORDS} characters at most"),
+            ));
+        }
+    }
     let r = call(&state, &session_id, |session_id| Command::AnswerPrompt {
         session_id,
         prompt: req.id,
         digest: req.digest,
         allow,
+        words,
     })
     .await;
     let done = r.and_then(|r| outcome(&r));
@@ -134,18 +149,19 @@ async fn call(
 ) -> Result<CommandResult, ApiError> {
     let holder = (state.snapshot().sessions.into_iter()).find(|s| s.info.session_id == session_id);
     let Some(machine) = holder.map(|s| s.machine) else {
-        return Err(super::no_holder(
-            &state.registry(),
-            session_id,
-            Instant::now(),
-        ));
+        let (reg, now) = (state.registry(), Instant::now());
+        let e = super::no_holder(&reg, session_id, now);
+        return Err(match reg.offline_holder(session_id, now) {
+            Some(_) => e.coded("offline"),
+            None => e,
+        });
     };
     let wait = state.settings.command_wait;
     let sent = state.call(&machine, command(session_id.to_owned()), wait);
     sent.await.map_err(|e| {
         match e {
         CallError::Enqueue(EnqueueError::Offline(_)) => {
-            ApiError::new(StatusCode::CONFLICT, "the session's machine is offline")
+            ApiError::new(StatusCode::CONFLICT, "the session's machine is offline").coded("offline")
         }
         CallError::Enqueue(EnqueueError::Unsupported(_)) => ApiError::new(
             StatusCode::CONFLICT,
@@ -263,10 +279,15 @@ mod tests {
     }
 
     fn fleet(caps: &[&str], result: CommandResult) -> Fleet {
+        fleet_that_waits(Duration::from_secs(3600), caps, result)
+    }
+
+    /// The same, whose machines count as offline `stale_after` their last word.
+    fn fleet_that_waits(stale_after: Duration, caps: &[&str], result: CommandResult) -> Fleet {
         let dir = tempfile::tempdir().unwrap();
         let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
         let settings = Settings {
-            stale_after: Duration::from_secs(3600),
+            stale_after,
             ..Settings::default()
         };
         let state = FleetState::new(auth, settings);
@@ -371,6 +392,7 @@ mod tests {
                     prompt: "p1".into(),
                     digest: "d1".into(),
                     allow,
+                    words: None,
                 };
                 assert_eq!(f.seen(), [want]);
             }
@@ -379,7 +401,39 @@ mod tests {
         assert!(snap
             .server_capabilities
             .iter()
-            .any(|c| c == "prompt_answers"));
+            .any(|c| c == "prompt_answers_2"));
+    }
+
+    #[tokio::test]
+    async fn words_go_with_a_no_alone() {
+        let f = fleet(ABLE, ok());
+        let view = token(&f.state, Role::View, "phone");
+        let long = "é".repeat(MAX_WORDS);
+        for (decision, words, status, sent) in [
+            ("deny", json!(" not on main\n"), 200, Some("not on main")),
+            ("deny", json!(long), 200, Some(long.as_str())),
+            ("deny", json!(" "), 200, None),
+            ("deny", Value::Null, 200, None),
+            ("allow", Value::Null, 200, None),
+            ("allow", json!(""), 200, None),
+            ("allow", json!("but not on main"), 400, None),
+            ("deny", json!(format!("{long}e")), 400, None),
+            ("deny", json!(["no"]), 400, None),
+        ] {
+            f.seen.lock().unwrap().clear();
+            let mut body = yes();
+            body["decision"] = json!(decision);
+            body["words"] = words;
+            let got = f.ask(AT, &view, Some(body)).await.0;
+            assert_eq!(got, status, "{decision}");
+            let seen = f.seen();
+            let heard = seen.iter().map(|c| match c {
+                Command::AnswerPrompt { words, .. } => words.as_deref(),
+                c => panic!("{c:?}"),
+            });
+            let want: Vec<_> = (status == 200).then_some(sent).into_iter().collect();
+            assert_eq!(heard.collect::<Vec<_>>(), want);
+        }
     }
 
     /// Sessions can use their machine's token, and a plugin acts for whoever writes to it.
@@ -457,7 +511,8 @@ mod tests {
         }
         assert_eq!(f.seen(), []);
         let gone = "/fleet/v1/sessions/s9/prompt";
-        assert_eq!(f.ask(gone, &view, Some(yes())).await.0, 404);
+        let (status, v) = f.ask(gone, &view, Some(yes())).await;
+        assert_eq!((status, v.get("code")), (404, None));
     }
 
     #[tokio::test]
@@ -486,6 +541,17 @@ mod tests {
         let view = token(&f.state, Role::View, "phone");
         let (got, v) = f.ask(AT, &view, Some(yes())).await;
         assert_eq!((got, &v["code"]), (409, &json!("unsupported")));
+        assert_eq!(f.seen(), []);
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_is_away_was_sent_nothing() {
+        let f = fleet_that_waits(Duration::ZERO, ABLE, ok());
+        let view = token(&f.state, Role::View, "phone");
+        for body in [None, Some(yes())] {
+            let (status, v) = f.ask(AT, &view, body).await;
+            assert_eq!((status, &v["code"]), (404, &json!("offline")));
+        }
         assert_eq!(f.seen(), []);
     }
 

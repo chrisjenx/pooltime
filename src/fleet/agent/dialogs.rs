@@ -66,6 +66,9 @@ pub const SILENT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
+/// What a hook beside a permission prompt says, on a line, right before it gives Claude Code the
+/// answer it was handed. One that ends without it used none.
+pub const PRINTS: &str = "prints\n";
 /// How long an answer that a hook has is waited for before the dialog counts as having no hook: a
 /// second answer meanwhile would be one too many.
 const HANDED: Duration = Duration::from_secs(30);
@@ -96,7 +99,7 @@ fn private(fleet_dir: &Path) -> bool {
 
 /// What a hook says first, on one line. The answer is one line too: a [`Given`], or a
 /// [`prompt::Verdict`] beside a permission prompt. There an empty line comes at once, and again every
-/// [`BEAT`], until then.
+/// [`BEAT`], until then, and the hook says [`PRINTS`] before it uses the answer.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Hello {
     /// Claude Code's input to the hook, as it is.
@@ -459,8 +462,8 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
             let whose = move || whose(&hook, dirs).map(|asked| (hook, asked));
             if let Some((hook, asked)) = super::prompts::in_time(whose).await {
                 let prompts = profiles.prompts().clone();
-                let (gone, ways) = (gone(&mut read), (&reach, changed));
-                super::prompts::serve(&prompts, asked, &hook, &write, gone, ways).await;
+                let ways = (&reach, changed);
+                super::prompts::serve(&prompts, asked, &hook, &write, &mut read, ways).await;
             }
         };
         // In the same task: an agent that hangs is silent.
@@ -572,7 +575,7 @@ impl Drop for Release<'_> {
 }
 
 /// Resolves when the hook's end of the connection closes (it says nothing after its first line).
-async fn gone(read: &mut BufReader<tokio::io::Take<OwnedReadHalf>>) {
+pub(super) async fn gone(read: &mut BufReader<tokio::io::Take<OwnedReadHalf>>) {
     let mut rest = Vec::new();
     let _ = read.read_to_end(&mut rest).await;
 }

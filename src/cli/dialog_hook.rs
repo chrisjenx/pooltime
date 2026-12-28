@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::fleet::agent::config::AgentConfig;
-use crate::fleet::agent::dialogs::{own_socket, Hello, MAX_LINE, SILENT};
+use crate::fleet::agent::dialogs::{own_socket, Hello, MAX_LINE, PRINTS, SILENT};
 use crate::fleet::agent::own_worktree;
 use crate::fleet::dialog::{self, Given};
 use crate::fleet::prompt::{self, Verdict};
@@ -46,6 +46,23 @@ impl Limit {
     }
 }
 
+/// What to print, and who is told first that it is.
+struct Out {
+    text: String,
+    tell: Option<UnixStream>,
+}
+
+impl Out {
+    /// The text once that was told. An agent that is gone by now, or gave up on this hook, won't say
+    /// that the answer was used, so it isn't.
+    fn told(self) -> Option<String> {
+        if let Some(mut agent) = self.tell {
+            agent.write_all(PRINTS.as_bytes()).ok()?;
+        }
+        Some(self.text)
+    }
+}
+
 /// The hook. Always succeeds. `prompts`: the one beside permission prompts.
 pub fn run(home: &Path, prompts: bool) -> i32 {
     let (parent, fleet) = (parent(), home.join("fleet"));
@@ -54,10 +71,10 @@ pub fn run(home: &Path, prompts: bool) -> i32 {
         let input = std::io::stdin().lock();
         match prompts {
             true => allowed(input, &fleet, limit),
-            false => respond(input, &fleet, limit),
+            false => respond(input, &fleet, limit).map(|text| Out { text, tell: None }),
         }
     };
-    if let Some(out) = watched(ask, left, LOOK, REACH) {
+    if let Some(out) = watched(ask, left, LOOK, REACH).and_then(Out::told) {
         let mut to = std::io::stdout().lock();
         let _ = to.write_all(out.as_bytes()).and_then(|()| to.flush());
     }
@@ -72,12 +89,12 @@ fn parent() -> i32 {
 /// What `ask` comes back with. `None` once what called this is gone (`left`), or when the limit is
 /// over: `reach` from now, unless `ask` sets another. It is on a thread of its own, which ends with
 /// this process: reading the input, a file or the socket can each block for good.
-fn watched(
-    ask: impl FnOnce(&Limit) -> Option<String> + Send + 'static,
+fn watched<T: Send + 'static>(
+    ask: impl FnOnce(&Limit) -> Option<T> + Send + 'static,
     left: impl Fn() -> bool,
     look: Duration,
     reach: Duration,
-) -> Option<String> {
+) -> Option<T> {
     let limit = Arc::new(Limit::default());
     limit.set(Some(Instant::now() + reach));
     let (say, said) = mpsc::channel();
@@ -148,7 +165,7 @@ fn answer(hook: &serde_json::Value, socket: &Path, limit: &Limit) -> Option<Stri
 /// where that is off, whatever listens at the socket. And the agent has to say again and again that
 /// it is there, or the limit is over: a connection alone doesn't tell, the system makes that for an
 /// agent that hangs.
-fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<String> {
+fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<Out> {
     let (text, hook) = read(input)?;
     let on = || AgentConfig::load(fleet_dir).is_ok_and(|c| c.prompts.answers);
     prompt::call(&hook)?;
@@ -157,6 +174,7 @@ fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<String> 
     }
     let mut conn = UnixStream::connect(own_socket(fleet_dir)?).ok()?;
     hand_over(&mut conn, &hook)?;
+    let agent = conn.try_clone().ok()?;
     let mut said = BufReader::new(conn.take(MAX_LINE));
     loop {
         let mut line = String::new();
@@ -169,7 +187,10 @@ fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<String> 
         }
         if !line.is_empty() {
             let verdict: Verdict = serde_json::from_str(line).ok()?;
-            return Some(prompt::output(&hook, &verdict)?.to_string());
+            return Some(Out {
+                text: prompt::output(&hook, &verdict)?.to_string(),
+                tell: Some(agent),
+            });
         }
         limit.set(Some(Instant::now() + SILENT));
     }
@@ -266,6 +287,13 @@ mod tests {
 
     const ON: &str = "[prompts]\nanswers = true";
 
+    /// The agent has no more to say, and hears the hook out.
+    fn hear(mut c: UnixStream) {
+        // An error where the hook is gone already.
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        let _ = c.read_to_end(&mut Vec::new());
+    }
+
     /// What the hook prints for `input`, whose agent does `then` once it has the input.
     fn beside(input: &str, then: impl FnOnce(&mut UnixStream) + Send + 'static) -> Option<String> {
         let (d, l) = fleet(ON);
@@ -275,8 +303,9 @@ mod tests {
             let mut from = BufReader::new(c.try_clone().unwrap());
             from.read_line(&mut line).unwrap();
             then(&mut c);
+            hear(c);
         });
-        let out = allowed(input.as_bytes(), d.path(), &Limit::default());
+        let out = ends(input, d.path()).expect("it ends");
         agent.join().unwrap();
         out
     }
@@ -360,8 +389,9 @@ mod tests {
         assert!(out.is_some(), "any other does");
         // Without the flag, as an older plugin has it, it is for dialogs and worktrees alone.
         for input in ["", "{", "[]", "{}", &bash().to_string()] {
-            let out = respond(input.as_bytes(), d.path(), &Limit::default());
-            assert_eq!(out, None, "{input}");
+            let (text, at) = (input.to_owned(), d.path().to_owned());
+            let ask = move |l: &Limit| respond(text.as_bytes(), &at, l);
+            assert_eq!(watching(ask, false, LONG), Ok(None), "{input}");
             assert!(l.accept().is_err(), "{input}");
         }
     }
@@ -458,7 +488,7 @@ mod tests {
         let own = prompt::digest(&bash()).unwrap();
         let ends = |d: &Path, reach: Duration| {
             let d = d.to_owned();
-            let ask = move |l: &Limit| allowed(bash().to_string().as_bytes(), &d, l);
+            let ask = move |l: &Limit| text(bash().to_string().as_bytes(), &d, l);
             watching(ask, false, reach)
         };
         // It never takes the connection.
@@ -488,6 +518,7 @@ mod tests {
                 c.write_all(b"\n").unwrap();
             }
             c.write_all(verdict(true, &own).as_bytes()).unwrap();
+            hear(c);
         });
         let out = ends(d.path(), SILENT).unwrap();
         assert!(out.expect("its answer").contains("allow"));
@@ -514,7 +545,7 @@ mod tests {
             }
         });
         let at = d.path().to_owned();
-        let ask = move |l: &Limit| allowed(bash().to_string().as_bytes(), &at, l);
+        let ask = move |l: &Limit| text(bash().to_string().as_bytes(), &at, l);
         assert_eq!(watching(ask, false, SILENT), Ok(None));
         std::fs::remove_file(AgentConfig::path(d.path())).unwrap();
         agent.join().unwrap();
@@ -538,13 +569,13 @@ mod tests {
             assert!(own_socket(&inner).is_some(), "the folder around it is ours");
             open(d.path());
             assert_eq!(own_socket(&inner), None);
-            let ask = if input.contains("AskUser") {
-                respond
-            } else {
-                allowed
+            let dialog = input.contains("AskUser");
+            let (said, at) = (input.clone(), inner.clone());
+            let ask = move |l: &Limit| match dialog {
+                true => respond(said.as_bytes(), &at, l),
+                false => text(said.as_bytes(), &at, l),
             };
-            let out = ask(input.as_bytes(), &inner, &Limit::default());
-            assert_eq!(out, None);
+            assert_eq!(watching(ask, false, LONG), Ok(None));
             assert!(l.accept().is_err(), "{input}");
         }
         let d = tempfile::tempdir().unwrap();
@@ -567,10 +598,57 @@ mod tests {
             .map_err(|_| "still there")
     }
 
+    /// [`allowed`], once it said that it prints it.
+    fn text(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<String> {
+        allowed(input, fleet_dir, limit).and_then(Out::told)
+    }
+
+    /// The agent hears that its answer is used, and first: else the owner would be told something else
+    /// than what happens.
+    #[test]
+    fn an_answer_is_printed_only_once_the_agent_knows() {
+        let own = prompt::digest(&bash()).unwrap();
+        for (digest, off, stays) in [
+            (own.as_str(), false, true),
+            (own.as_str(), false, false),
+            (own.as_str(), true, true),
+            ("another", false, true),
+        ] {
+            let (d, l) = fleet(ON);
+            let toml = AgentConfig::path(d.path());
+            let word = verdict(true, digest);
+            let agent = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let mut from = BufReader::new(c.try_clone().unwrap());
+                let mut said = String::new();
+                from.read_line(&mut said).unwrap();
+                if off {
+                    std::fs::write(&toml, "").unwrap();
+                }
+                c.write_all(word.as_bytes()).unwrap();
+                said.clear();
+                if stays {
+                    from.read_line(&mut said).unwrap();
+                }
+                said
+            });
+            let input = bash().to_string();
+            let out = allowed(input.as_bytes(), d.path(), &Limit::default());
+            if stays {
+                let used = digest == own && !off;
+                assert_eq!(out.and_then(Out::told).is_some(), used);
+                assert_eq!(agent.join().unwrap(), if used { PRINTS } else { "" });
+            } else {
+                agent.join().unwrap();
+                assert_eq!(out.expect("an answer").told(), None, "it is gone");
+            }
+        }
+    }
+
     /// What the hook beside a permission prompt prints for `input`, soon.
     fn ends(input: &str, fleet: &Path) -> Result<Option<String>, &'static str> {
         let (input, fleet) = (input.to_owned(), fleet.to_owned());
-        let ask = move |l: &Limit| allowed(input.as_bytes(), &fleet, l);
+        let ask = move |l: &Limit| text(input.as_bytes(), &fleet, l);
         watching(ask, false, LONG)
     }
 
@@ -588,7 +666,7 @@ mod tests {
         assert_eq!(watching(waits, true, LONG), Ok(None), "gone");
         // The input never ends.
         let (stdin, _open) = UnixStream::pair().unwrap();
-        for ask in [respond, allowed] {
+        for ask in [respond, text] {
             for (left, reach) in [(false, SHORT), (true, LONG)] {
                 let (stdin, at) = (stdin.try_clone().unwrap(), d.path().to_owned());
                 let reads = move |l: &Limit| ask(stdin, &at, l);

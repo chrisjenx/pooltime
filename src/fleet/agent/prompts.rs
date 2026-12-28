@@ -30,16 +30,16 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
-use tokio::net::unix::OwnedWriteHalf;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Take};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::oneshot;
 
-use super::dialogs::{Changes, CONFIRM, LOOK};
+use super::dialogs::{gone, Changes, CONFIRM, LOOK, PRINTS, SILENT};
 use crate::fleet::claude::peek::{self, CallRows};
 use crate::fleet::prompt::{self, Verdict, DENIED};
 use crate::fleet::proto::{
-    CommandResult, PermissionPrompt, SessionInfo, SessionState, SessionStatus, ANSWERED_FIRST,
-    ANSWER_UNSURE, BAD_ANSWER, MOVED_ON, NO_HOOK, STOPPED_FOR_MOVE,
+    AskedBefore, CommandResult, PermissionPrompt, SessionInfo, SessionState, SessionStatus,
+    ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON, NO_HOOK, STOPPED_FOR_MOVE,
 };
 
 /// How long the session may take to show the prompt a hook was started for.
@@ -72,6 +72,13 @@ const READ: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
+/// How long a hook may take to say that it uses the answer it was handed. It has gone by then
+/// ([`SILENT`]).
+const WORD: Duration = SILENT.saturating_add(Duration::from_secs(2));
+/// For how long a call counts as asked before ([`AskedBefore`]), in ms.
+const BEFORE: u64 = 10 * 60 * 1000;
+/// The most calls that are kept for that.
+const MAX_LATELY: usize = 1000;
 /// What a session at a permission prompt waits for, as Claude Code says it.
 const AT_A_PROMPT: &str = "permission prompt";
 
@@ -84,6 +91,8 @@ struct Held {
     /// As the fleet names the session.
     session: String,
     shown: PermissionPrompt,
+    /// [`prompt::same`].
+    same: String,
     watch: Watch,
     /// The session doesn't show it while the hook waits.
     unseen: bool,
@@ -91,12 +100,33 @@ struct Held {
     give: Option<oneshot::Sender<Taken>>,
 }
 
-/// An answer on its way to a hook, and where to say that the hook has it.
-type Taken = (Verdict, oneshot::Sender<()>);
+/// An answer on its way to a hook, and where to say what the hook does with it. Dropped when that is
+/// nothing.
+type Taken = (Verdict, oneshot::Sender<Word>);
 
-/// The hooks waiting on this machine, by their prompt's id.
+/// What is heard of a hook that was handed an answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Word {
+    /// That it gives it to Claude Code now.
+    Prints,
+    /// Nothing, for too long.
+    None,
+}
+
+/// A call that was asked for lately.
+struct Lately {
+    /// [`prompt::same`].
+    same: String,
+    at: u64,
+    allowed_at: Option<u64>,
+}
+
+/// The hooks waiting on this machine, by their prompt's id, and what was asked lately.
 #[derive(Default)]
-pub struct Prompts(Mutex<HashMap<String, Held>>);
+pub struct Prompts {
+    held: Mutex<HashMap<String, Held>>,
+    lately: Mutex<Vec<Lately>>,
+}
 
 impl std::fmt::Debug for Prompts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -106,7 +136,38 @@ impl std::fmt::Debug for Prompts {
 
 impl Prompts {
     fn held(&self) -> MutexGuard<'_, HashMap<String, Held>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lately(&self) -> MutexGuard<'_, Vec<Lately>> {
+        self.lately.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the call `same` was asked for before `now`, not long ago; from now on it was.
+    fn asked(&self, same: String, now: u64) -> Option<AskedBefore> {
+        let mut all = self.lately();
+        all.retain(|l| now.saturating_sub(l.at) < BEFORE);
+        let its = || all.iter().filter(|l| l.same == same);
+        let before = AskedBefore {
+            times: its().count() as u32,
+            allowed_at: its().filter_map(|l| l.allowed_at).max(),
+        };
+        if all.len() >= MAX_LATELY {
+            all.remove(0);
+        }
+        all.push(Lately {
+            same,
+            at: now,
+            allowed_at: None,
+        });
+        (before.times > 0).then_some(before)
+    }
+
+    fn allowed(&self, same: &str, now: u64) {
+        let mut all = self.lately();
+        if let Some(l) = all.iter_mut().rfind(|l| l.same == same) {
+            l.allowed_at = Some(now);
+        }
     }
 
     /// Say on each session which prompts of it take an answer, the oldest first: their ids alone. One
@@ -152,24 +213,19 @@ impl Prompts {
         all
     }
 
-    /// Give the prompt `id` of `session` the owner's answer, which was made on what `digest` says.
-    pub async fn answer(
-        &self,
-        session: &str,
-        id: &str,
-        digest: &str,
-        allow: bool,
-    ) -> CommandResult {
+    /// Give the prompt `id` of `session` the owner's answer, which was made on what its digest says.
+    pub async fn answer(&self, session: &str, id: &str, verdict: Verdict) -> CommandResult {
+        let allow = verdict.allow;
         if crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]).is_err() {
             return CommandResult::err(STOPPED_FOR_MOVE);
         }
-        let watch = match self.held().get(id) {
-            Some(h) if h.session == session && h.shown.digest == digest => {
+        let (watch, same) = match self.held().get(id) {
+            Some(h) if h.session == session && h.shown.digest == verdict.digest => {
                 if allow && !h.shown.allowable {
                     let why = "not all of that prompt can be shown";
                     return CommandResult::err(format!("{BAD_ANSWER}: {why}"));
                 }
-                h.watch.clone()
+                (h.watch.clone(), h.same.clone())
             }
             _ => return CommandResult::err(MOVED_ON),
         };
@@ -185,16 +241,21 @@ impl Prompts {
         let Some(give) = give else {
             return CommandResult::err(ANSWERED_FIRST);
         };
-        let verdict = Verdict {
-            allow,
-            digest: digest.to_owned(),
-        };
         let (told, has) = oneshot::channel();
-        if give.send((verdict, told)).is_err() || has.await.is_err() {
-            // It ended meanwhile, with nothing printed.
-            return CommandResult::err(NO_HOOK);
+        // An error: it ended meanwhile, or wouldn't have the answer, with nothing printed.
+        let word = match give.send((verdict, told)) {
+            Ok(()) => has.await.ok(),
+            Err(_) => None,
+        };
+        let r = match word {
+            Some(Word::Prints) => watch.confirmed(allow, CONFIRM).await,
+            Some(Word::None) => CommandResult::err(ANSWER_UNSURE),
+            None => CommandResult::err(NO_HOOK),
+        };
+        if r.ok && allow {
+            self.allowed(&same, crate::util::now_ms());
         }
-        watch.confirmed(allow, CONFIRM).await
+        r
     }
 }
 
@@ -219,6 +280,7 @@ impl Prompts {
         let held = Held {
             session: session.to_owned(),
             shown: shown.clone(),
+            same: String::new(),
             watch,
             unseen,
             give: Some(oneshot::channel().0),
@@ -441,11 +503,12 @@ pub(super) async fn serve(
     asked: Asked,
     hook: &Value,
     write: &tokio::sync::Mutex<OwnedWriteHalf>,
-    gone: impl std::future::Future<Output = ()>,
+    read: &mut BufReader<Take<OwnedReadHalf>>,
     (reach, changed): (&Reach, &tokio::sync::Notify),
 ) {
     let id = format!("p{}", crate::util::random_hex(8));
-    let Some(shown) = prompt::shown(hook, &id, crate::util::now_ms()) else {
+    let now = crate::util::now_ms();
+    let (Some(mut shown), Some(same)) = (prompt::shown(hook, &id, now), prompt::same(hook)) else {
         return;
     };
     let Some((tool, input)) = prompt::call(hook) else {
@@ -474,7 +537,7 @@ pub(super) async fn serve(
         transcript,
         unseen: agent.is_some(),
     };
-    tokio::pin!(gone);
+    let mut gone = Box::pin(gone(read));
     let holds = async {
         match watch.unseen {
             true => watch.unwatched().await,
@@ -489,9 +552,11 @@ pub(super) async fn serve(
         return;
     }
     let (give, mut taken) = oneshot::channel();
+    shown.asked_before = prompts.asked(same.clone(), now);
     let held = Held {
         session: asked.session.clone(),
         shown,
+        same,
         watch: watch.clone(),
         unseen: watch.unseen,
         give: Some(give),
@@ -511,31 +576,40 @@ pub(super) async fn serve(
             false => std::future::pending().await,
         }
     };
-    tokio::select! {
+    let answer = tokio::select! {
         biased;
-        t = &mut taken => {
-            if let Ok((verdict, told)) = t {
-                if hand(write, &verdict).await.is_ok() {
-                    let _ = told.send(());
-                }
-            }
-        }
-        () = &mut gone => {}
+        t = &mut taken => t.ok(),
+        () = &mut gone => None,
         () = shown_there => {
             tracing::debug!(%session, "a permission prompt goes to its session; its hook ends");
+            None
         }
         () = watch.until_over() => {
             tracing::debug!(%session, "a permission prompt was answered elsewhere; its hook ends");
+            None
         }
+    };
+    let Some((verdict, told)) = answer else {
+        return;
+    };
+    drop(gone);
+    if hand(write, &verdict).await.is_err() {
+        return;
+    }
+    // It may throw the answer away: this was turned off, or the answer is for another call.
+    let mut word = String::new();
+    match tokio::time::timeout(WORD, read.read_line(&mut word)).await {
+        Ok(Ok(_)) if word == PRINTS => drop(told.send(Word::Prints)),
+        Ok(_) => {}
+        Err(_) => drop(told.send(Word::None)),
     }
 }
 
+/// The hook goes on hearing that this agent is there until it has said its word.
 async fn hand(write: &tokio::sync::Mutex<OwnedWriteHalf>, verdict: &Verdict) -> anyhow::Result<()> {
     let mut line = serde_json::to_vec(verdict)?;
     line.push(b'\n');
-    let mut write = write.lock().await;
-    write.write_all(&line).await?;
-    write.shutdown().await?;
+    write.lock().await.write_all(&line).await?;
     Ok(())
 }
 
@@ -737,7 +811,8 @@ mod tests {
 
         async fn answer(&self, p: &PermissionPrompt, allow: bool) -> CommandResult {
             let prompts = self.profiles.prompts();
-            prompts.answer(&self.sid, &p.id, &p.digest, allow).await
+            let verdict = verdict(allow, &p.digest);
+            prompts.answer(&self.sid, &p.id, verdict).await
         }
     }
 
@@ -749,13 +824,141 @@ mod tests {
         }
     }
 
-    /// All the agent said before it let the hook go.
-    async fn heard(mut c: UnixStream) -> String {
-        let mut out = String::new();
-        let read = tokio::time::timeout(Duration::from_secs(20), c.read_to_string(&mut out));
-        let _ = read.await.expect("let go");
-        // The agent's word that it is still at it.
-        out.trim_start_matches('\n').to_owned()
+    fn verdict(allow: bool, digest: &str) -> Verdict {
+        Verdict {
+            allow,
+            digest: digest.to_owned(),
+            words: None,
+        }
+    }
+
+    /// The answer that the agent hands over before it lets the hook go, if any. The hook uses it.
+    async fn heard(c: UnixStream) -> String {
+        let (answer, mut c) = handed(c).await;
+        if !answer.is_empty() {
+            c.write_all(PRINTS.as_bytes()).await.unwrap();
+        }
+        answer
+    }
+
+    /// The same, with the hook's word still to be said.
+    async fn handed(mut c: UnixStream) -> (String, UnixStream) {
+        let mut answer = String::new();
+        let read = async {
+            let mut from = BufReader::new(&mut c);
+            // An empty line is the agent's word that it is still at it.
+            while answer.trim().is_empty() {
+                answer.clear();
+                if !from.read_line(&mut answer).await.is_ok_and(|n| n > 0) {
+                    answer.clear();
+                    return;
+                }
+            }
+        };
+        let read = tokio::time::timeout(Duration::from_secs(20), read);
+        read.await.expect("let go");
+        (answer, c)
+    }
+
+    /// The hook looks once more whether this is on and the answer is for its call. When it doesn't use
+    /// it, nothing was allowed, whatever the session does next.
+    #[tokio::test]
+    async fn an_answer_that_the_hook_throws_away_is_never_said_to_be_taken() {
+        for unseen in [false, true] {
+            for (word, want) in [
+                (None, NO_HOOK),
+                (Some("no\n"), NO_HOOK),
+                (Some("prints"), NO_HOOK),
+                (Some(PRINTS), "none"),
+            ] {
+                let rig = Rig::new().await;
+                rig.status("waiting", true);
+                let (c, p) = rig.waiting(unseen).await;
+                let session = async {
+                    let (answer, mut c) = handed(c).await;
+                    assert!(answer.contains("\"allow\":true"));
+                    // It goes on, as after a yes in the session.
+                    rig.status("busy", true);
+                    if let Some(w) = word {
+                        c.write_all(w.as_bytes()).await.unwrap();
+                    }
+                };
+                let (r, ()) = tokio::join!(rig.answer(&p, true), session);
+                assert_eq!(error(&r), want, "unseen: {unseen}, {word:?}");
+            }
+        }
+        // One that hangs says neither.
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (c, p) = rig.waiting(false).await;
+        let (r, _c) = tokio::join!(rig.answer(&p, true), handed(c));
+        assert_eq!(error(&r), ANSWER_UNSURE);
+        until(|| rig.list().is_empty()).await;
+    }
+
+    #[tokio::test]
+    async fn the_owners_words_go_with_a_no() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (c, p) = rig.waiting(false).await;
+        let mut no = verdict(false, &p.digest);
+        no.words = Some("not on\nmain".into());
+        let session = async {
+            let said: Verdict = serde_json::from_str(&heard(c).await).unwrap();
+            let out = prompt::output(&rig.input("git push", false), &said).unwrap();
+            let told = &out["hookSpecificOutput"]["decision"]["message"];
+            let told = told.as_str().unwrap();
+            assert_eq!(told, format!("{DENIED} They said: not on\nmain"));
+            rig.ran("git push", "t1", false, Some((true, told)));
+        };
+        let prompts = rig.profiles.prompts();
+        let (r, ()) = tokio::join!(prompts.answer(&rig.sid, &p.id, no), session);
+        assert!(r.ok, "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_was_asked_before_says_so() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let mut before = None;
+        for (n, allow) in [(0, false), (1, true), (2, false), (3, false)] {
+            let (c, p) = rig.waiting(false).await;
+            let asked = p.asked_before;
+            assert_eq!(asked.map_or(0, |a| a.times), n);
+            assert_eq!(asked.and_then(|a| a.allowed_at).is_some(), n >= 2, "{n}");
+            assert!(n < 3 || asked.and_then(|a| a.allowed_at) == before);
+            before = asked.and_then(|a| a.allowed_at);
+            let session = async {
+                heard(c).await;
+                let text = if allow { "ok" } else { DENIED };
+                rig.ran("git push", &format!("t{n}"), false, Some((!allow, text)));
+            };
+            let (r, ()) = tokio::join!(rig.answer(&p, allow), session);
+            assert!(r.ok, "{r:?}");
+            until(|| rig.list().is_empty()).await;
+        }
+        // Another call, another folder, another session.
+        let _c = rig.hook(&rig.input("git pull", false)).await;
+        until(|| !rig.list().is_empty()).await;
+        assert_eq!(rig.list()[0].asked_before, None);
+        let same = |k: &str, v: &str| {
+            let mut i = rig.input("git push", false);
+            i[k] = json!(v);
+            prompt::same(&i).unwrap()
+        };
+        let own = same("prompt_id", "u2");
+        assert_eq!(own, same("agent_id", "a1"));
+        assert!(own != same("cwd", "/w/other") && own != same("session_id", "x"));
+
+        // Not for long, and not without end.
+        let p = Prompts::default();
+        let of = |same: &str, now| p.asked(same.into(), now).map(|a| a.times);
+        assert_eq!((of("a", 1000), of("a", 1000 + BEFORE - 1)), (None, Some(1)));
+        assert_eq!(of("a", 1000 + BEFORE), Some(1), "the first is too long ago");
+        for i in 0..MAX_LATELY * 2 {
+            p.asked(format!("b{i}"), 1000 + BEFORE);
+        }
+        assert_eq!(p.lately().len(), MAX_LATELY);
     }
 
     fn error(r: &CommandResult) -> &str {
@@ -818,7 +1021,7 @@ mod tests {
             (rig.sid.as_str(), p.id.as_str(), ""),
         ] {
             for allow in [true, false] {
-                let r = prompts.answer(session, id, digest, allow).await;
+                let r = prompts.answer(session, id, verdict(allow, digest)).await;
                 assert_eq!(error(&r), MOVED_ON, "{session} {id} {digest}");
             }
         }
@@ -983,14 +1186,20 @@ mod tests {
     }
 
     /// Whether it is still open can't be told then, for the rest of the hook's time.
-    #[tokio::test]
-    async fn a_disk_that_hangs_ends_the_wait_beside_a_prompt_that_is_shown() {
-        let rig = Rig::new().await;
-        rig.status("waiting", true);
-        let (c, _) = rig.waiting(false).await;
-        let _stuck = Stuck::at(rig.f.dir(1).join("sessions/7.json"));
-        assert_eq!(heard(c).await, "");
-        until(|| rig.list().is_empty()).await;
+    #[test]
+    fn a_disk_that_hangs_ends_the_wait_beside_a_prompt_that_is_shown() {
+        // By hand: many looks may hang there by the end, and this one doesn't wait for them.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let went = rt.block_on(async {
+            let rig = Rig::new().await;
+            rig.status("waiting", true);
+            let (c, _) = rig.waiting(false).await;
+            let _stuck = Stuck::at(rig.f.dir(1).join("sessions/7.json"));
+            let went = tokio::time::timeout(READ * 6, handed(c)).await;
+            went.map(|(answer, _)| answer)
+        });
+        rt.shutdown_background();
+        assert_eq!(went.as_deref(), Ok(""));
     }
 
     #[tokio::test]
