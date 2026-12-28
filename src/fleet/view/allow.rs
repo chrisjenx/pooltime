@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthChar;
 
 use super::app::{Action, App};
 use super::input::Input;
-use super::model::{plain, tilde, RowId, ViewMode};
+use super::model::{plain, RowId, ViewMode};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use crate::fleet::prompt::{joins, only_spelled, seen, MAX_WORDS};
 use crate::fleet::proto::{
@@ -133,8 +133,8 @@ pub struct Ask {
     pub session: String,
     name: String,
     machine: String,
-    /// The session's own folder.
-    cwd: String,
+    /// Who the session runs as there.
+    user: String,
     id: String,
     /// Which one it is, of how many that wait.
     place: (usize, usize),
@@ -166,6 +166,7 @@ struct Call {
     body: Vec<Para>,
     /// What the session says it is for: under the call, always in sight, unless it is long.
     says: Option<Para>,
+    parts: Vec<Part>,
     pick: Cell<Option<Choice>>,
     words: Input,
     sent: Option<(Choice, Instant)>,
@@ -326,8 +327,23 @@ fn named(f: &PromptField, name: &str) -> Vec<Para> {
     its
 }
 
-/// All of the call, and what the session says it is for.
-fn body(p: &PermissionPrompt) -> (Vec<Para>, Option<Para>) {
+/// All of the call, or its start where not all of it is known.
+struct Body {
+    all: Vec<Para>,
+    says: Option<Para>,
+    parts: Vec<Part>,
+}
+
+/// A field in it: the paragraph it begins at, how many lines it has here, and its name if that is
+/// said.
+#[derive(Debug)]
+struct Part {
+    at: usize,
+    lines: usize,
+    name: Option<String>,
+}
+
+fn body(p: &PermissionPrompt) -> Body {
     const MAIN: [&str; 7] = [
         "command",
         "file_path",
@@ -342,6 +358,11 @@ fn body(p: &PermissionPrompt) -> (Vec<Para>, Option<Para>) {
     let main = MAIN.iter().find_map(|k| find(k)).filter(|f| !f.odd_name);
     let mut all = main.map(lines).unwrap_or_default();
     let mut says = None;
+    let mut parts = Vec::from_iter(main.map(|f| Part {
+        at: 0,
+        lines: f.text.split('\n').count(),
+        name: None,
+    }));
     for f in &p.input {
         if main.is_some_and(|m| std::ptr::eq(m, f)) {
             continue;
@@ -360,6 +381,11 @@ fn body(p: &PermissionPrompt) -> (Vec<Para>, Option<Para>) {
         if !all.is_empty() && (its.len() > 1 || all.last().is_some_and(|p| p.number.is_some())) {
             all.push(Para::own(""));
         }
+        parts.push(Part {
+            at: all.len(),
+            lines: f.text.split('\n').count(),
+            name: Some(shown(&f.name)),
+        });
         all.append(&mut its);
     }
     if p.gap == Some(PromptGap::Cut) {
@@ -370,7 +396,7 @@ fn body(p: &PermissionPrompt) -> (Vec<Para>, Option<Para>) {
     if all.is_empty() {
         all.push(Para::own("(nothing more)"));
     }
-    (all, says)
+    Body { all, says, parts }
 }
 
 fn units(all: &[Para]) -> usize {
@@ -502,11 +528,12 @@ impl Drawn {
 
 impl Call {
     fn new(prompt: PermissionPrompt) -> Call {
-        let (body, says) = body(&prompt);
+        let Body { all, says, parts } = body(&prompt);
         Call {
             prompt,
-            body,
+            body: all,
             says,
+            parts,
             pick: Cell::default(),
             words: Input::default(),
             sent: None,
@@ -653,6 +680,45 @@ impl Call {
         out
     }
 
+    fn cut(&self) -> bool {
+        self.prompt.gap == Some(PromptGap::Cut)
+    }
+
+    /// What is out of sight of a call of which only the start is shown, up to the paragraph `para`: how
+    /// far that is, by the lines' own numbers, and the names of the fields that come after.
+    fn rest(&self, para: usize, says_too: bool, width: usize) -> (String, String) {
+        let more = if self.cut() { "+" } else { "" };
+        let part = self.parts.iter().rfind(|p| p.at <= para);
+        let line = self.body.get(para).and_then(|p| p.number);
+        let far = match part.zip(line) {
+            Some((p, line)) if line < p.lines => format!("lines 1-{line} of {}{more}", p.lines),
+            // The last one may not be all there either.
+            _ => "only the start of it".to_owned(),
+        };
+        let its = self.parts.iter().filter(|p| p.at > para);
+        let mut its: Vec<&str> = its.filter_map(|p| p.name.as_deref()).collect();
+        if says_too && self.says.is_some() {
+            its.push("description");
+        }
+        let list = |n: usize| {
+            let left = match its.len() - n {
+                0 => String::new(),
+                _ if self.cut() => " and more".into(),
+                left => format!(" and {left} more"),
+            };
+            format!("also in it: {}{left}", its[..n].join(", "))
+        };
+        let fits = (1..=its.len()).rev().map(list);
+        let also = match its.is_empty() {
+            true => String::new(),
+            false => fits
+                .clone()
+                .find(|t| t.chars().count() <= width)
+                .unwrap_or_else(|| super::model::truncate(&list(1), width)),
+        };
+        (far, also)
+    }
+
     fn why_not(&self) -> Option<&'static str> {
         (!self.prompt.allowable).then_some(match self.prompt.gap {
             Some(PromptGap::Cut) => {
@@ -683,7 +749,7 @@ impl Ask {
             session: s.info.session_id.clone(),
             name: plain(&s.info.name),
             machine: s.machine.clone(),
-            cwd: s.info.cwd.clone(),
+            user: String::new(),
             id,
             place: (1, 1),
             may_count: false,
@@ -749,10 +815,6 @@ impl Ask {
             let style = if odd("agent") { marked() } else { grey() };
             add(format!("asked by its subagent {}", shown(a)), style);
         }
-        if p.cwd != self.cwd || odd("cwd") {
-            let style = if odd("cwd") { marked() } else { grey() };
-            add(format!("in {}", tilde(&shown(&p.cwd))), style);
-        }
         if let Some(b) = p.asked_before {
             let text = match b.allowed_at {
                 Some(at) => {
@@ -763,6 +825,10 @@ impl Ask {
             };
             add(text, grey());
         }
+        // Always: what the usual one is of a session that goes between its worktree and the main
+        // checkout isn't known here.
+        let style = if odd("cwd") { marked() } else { grey() };
+        add(format!("in {}", self.folder(&shown(&p.cwd))), style);
         let deletes: Vec<usize> = (p.input.iter())
             .flat_map(|f| f.deletes.iter().copied())
             .collect();
@@ -781,6 +847,8 @@ impl Ask {
                 }
                 n => format!("{n} lines delete: {}", numbers(&deletes)),
             };
+            let more = if call.cut() { ", maybe more" } else { "" };
+            let text = format!("{text}{more}");
             add(text, Style::new().fg(RED));
         }
         if !under.is_empty() {
@@ -790,6 +858,20 @@ impl Ask {
             lines.extend(wrap(&[(n, amber())], width));
         }
         lines
+    }
+
+    /// `path`, with the home folder of the session, and no other's, as `~`.
+    fn folder(&self, path: &str) -> String {
+        for homes in ["/Users/", "/home/"] {
+            let rest = path.strip_prefix(homes);
+            let rest = rest.and_then(|r| r.strip_prefix(self.user.as_str()));
+            if let Some(rest) = rest.filter(|r| r.is_empty() || r.starts_with('/')) {
+                if !self.user.is_empty() {
+                    return format!("~{rest}");
+                }
+            }
+        }
+        path.to_owned()
     }
 
     fn said(&self, width: usize) -> Vec<Line<'static>> {
@@ -929,6 +1011,10 @@ impl Ask {
                 if !why.is_empty() {
                     used += gap + why.len();
                 }
+                if !whole && (call.parts.len() > 1 || call.says.is_some()) {
+                    // For what else is in it.
+                    used += 1;
+                }
                 if choices {
                     // As many rows whatever was read.
                     used += gap + self.draw_choices(call, width, now, false, words).0.len();
@@ -946,7 +1032,7 @@ impl Ask {
             })
             .collect();
         // Of a call that is cut anyway a few rows will do.
-        let cut = call.prompt.gap == Some(PromptGap::Cut);
+        let cut = call.cut();
         let fits = |w: &&Way| w.rows.len() <= w.left && !cut;
         let some = |least: usize| ways.iter().find(|w| w.left > least);
         let way = ways.iter().find(fits).or(some(LEAST)).or(some(1))?;
@@ -985,12 +1071,17 @@ impl Ask {
         if !fits {
             let number = |i: usize| all[..=i].iter().filter(|p| p.counts).count();
             let (from, to) = (number(shown[0].para).max(1), number(shown[height - 1].para));
-            let count = match whole {
-                true => format!("lines {from}-{to} of {}", number(all.len() - 1)),
-                // How many it has isn't known where it was cut.
-                false => "…".to_owned(),
+            let (count, also) = match whole {
+                true => {
+                    let of = number(all.len() - 1);
+                    (format!("lines {from}-{to} of {of}"), String::new())
+                }
+                false => call.rest(shown[height - 1].para, *says_too, width),
             };
             d.push(Line::styled(super::model::truncate(&count, width), grey()));
+            if !also.is_empty() {
+                d.push(Line::styled(also, grey()));
+            }
         }
         d.sight = Some((
             shown[0].from,
@@ -1393,7 +1484,11 @@ impl App {
             self.ask = s.and_then(|s| Some(Ask::new(s, its(&s)?, None)));
         }
         let may_count = self.ask.as_ref().is_some_and(|a| self.ask_may_count(&a.id));
+        let machine = self.ask.as_ref().map(|a| a.machine.as_str());
+        let user = (self.snap.machines.iter()).find(|m| Some(m.name.as_str()) == machine);
+        let user = user.map(|m| m.user.clone()).unwrap_or_default();
         if let Some(a) = &mut self.ask {
+            a.user = user;
             a.may_count = may_count;
         }
         let Some(ask) = &self.ask else { return };

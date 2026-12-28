@@ -29,6 +29,7 @@ fn waiting(name: &str) -> FleetSession {
 fn snap() -> Snapshot {
     let mut mini = machine("mini-2", "mini-2.local", true);
     mini.capabilities = vec![capability::PROMPT_ANSWERS.into()];
+    mini.user = "me".into();
     Snapshot {
         machines: vec![mini],
         sessions: ["Cards", "Checkout", "Search"].map(waiting).to_vec(),
@@ -185,7 +186,7 @@ fn a_short_command_looks_like_this() {
     r.app.ask_read(&id, Ok(vec![p]), r.now);
     let want = "\
 Cards wants to run a command           1 of 3
-same as you allowed 4m ago
+same as you allowed 4m ago · in ~/shop
 
 ./gradlew :app:testDebugUnitTest --tests
 '*CardTest*'
@@ -220,12 +221,12 @@ It says: Run the card tests
         r.app.ask_read(&id, Ok(vec![p]), r.now);
     };
     call(&mut r, 2);
-    assert_eq!(r.boxed()[1], "3rd time in 10 min");
+    assert_eq!(r.boxed()[1], "3rd time in 10 min · in ~/shop");
     let mut s = snap();
     s.sessions[0].info.name = "A session with a name".into();
     r = Rig::of(s, (49, 40));
     call(&mut r, 1);
-    assert_eq!(r.boxed()[1], "1 of 3 · 2nd time in 10 min");
+    assert_eq!(r.boxed()[1], "1 of 3 · 2nd time in 10 min · in ~/shop");
     let mut s = snap();
     s.sessions.truncate(1);
     r = Rig::of(s, (49, 40));
@@ -441,13 +442,13 @@ fn a_call_that_cant_be_shown_whole_has_no_allow() {
         assert_eq!(r.app.ask_choose(Choice::Allow, r.now), Action::None);
         assert!(!r.sent(KeyCode::Enter).allow);
     }
-    // The first lines, and nothing to scroll through: no Allow comes of it. How many it has isn't
-    // known, so it isn't said.
+    // The first lines, and nothing to scroll through: no Allow comes of it.
     let mut r = Rig::asks(&bash(&long), (49, 60));
     let want = r.boxed().join("\n");
-    assert!(want.contains(" 8 x = 1\n…\n\nToo long to show whole here, so it can't be\n"));
+    assert!(want.contains(" 8 x = 1\nlines 1-8 of "), "{want}");
+    assert!(want.contains("+\n\nToo long to show whole here, so it can't be\n"));
     assert!(want.contains("allowed from here.\n→ to open the session\n\n  Deny"));
-    assert!(!r.has("lines") && r.footer() == "↓ deny · → open the session · esc");
+    assert_eq!(r.footer(), "↓ deny · → open the session · esc");
     r.key(KeyCode::PageDown);
     r.key(KeyCode::Char(' '));
     assert_eq!(r.boxed().join("\n"), want);
@@ -461,6 +462,100 @@ fn a_call_that_cant_be_shown_whole_has_no_allow() {
     let buf = r.buffer();
     let (x, y) = find(&buf, "<U+200B>");
     assert_eq!(buf[(x, y)].bg, super::super::ui::AMBER);
+}
+
+#[test]
+fn the_start_of_a_call_doesnt_look_like_all_of_it() {
+    // Something in it is hidden, and it is long.
+    let lines = |n: usize| match n {
+        3 => "export API_KEY=FAKE123456".to_owned(),
+        50 => "rm -rf dist".to_owned(),
+        n => format!("echo {n}"),
+    };
+    let script = (1..=60).map(lines).collect::<Vec<_>>().join("\n");
+    let mut hook = call(
+        "Bash",
+        json!({"command": script, "timeout": 5, "description": "Clean up", "run_in_background": true}),
+    );
+    hook["agent_id"] = json!("a1");
+    hook["agent_type"] = json!("general-purpose");
+    for size in [(100, 60), (49, 60), (49, 24)] {
+        let r = Rig::asks(&hook, size);
+        assert!(r.has(" of 60"), "{}", r.screen());
+        assert!(r.has("1 line deletes: 50") && !r.has("maybe more"));
+        assert!(r.has("subagent") && r.has("general-purpose") && r.has("~/shop"));
+        assert!(r.has("also in it: timeout, run_in_background"));
+        assert!(r.has("It says: Clean up") && r.has("is hidden"));
+        assert!(!r.has("Allow once"));
+    }
+    assert!(Rig::asks(&hook, (100, 60)).has("lines 1-8 of 60"));
+
+    // Cut: how much more there is isn't known.
+    let long = format!("rm -rf dist\n{}", "x = 1\n".repeat(8000));
+    let input = json!({"command": long, "timeout": 5, "description": "Clean up"});
+    let r = Rig::asks(&call("Bash", input), (49, 40));
+    assert!(r.has("1 line deletes: 1, maybe more"), "{}", r.screen());
+    let row = r
+        .boxed()
+        .into_iter()
+        .find(|l| l.starts_with("lines 1-8 of "));
+    assert!(row.unwrap().ends_with('+'));
+    let r = Rig::asks(&bash(&"x".repeat(40_000)), (49, 40));
+    assert!(r.has("only the start of it"), "{}", r.screen());
+
+    // The number is the one beside the last line, of a field that isn't the first, too.
+    let file = json!({"file_path": "/home/me/shop/a.txt", "content": "x\n".repeat(99), "z": 1});
+    let mut hook = call("Write", file);
+    hook["tool_input"]["z"] = json!("API_KEY=FAKE123456");
+    let r = Rig::asks(&hook, (49, 40));
+    assert!(r.has(" 5 x") && !r.has(" 6 x"), "{}", r.screen());
+    assert!(r.has("lines 1-5 of 100") && r.has("also in it: z"));
+
+    // More names than there is room for.
+    let mut input = json!({"command": script});
+    for n in 10..40 {
+        input[format!("field_{n}")] = json!(n);
+    }
+    let r = Rig::asks(&call("Bash", input), (49, 40));
+    let row = r
+        .boxed()
+        .into_iter()
+        .find(|l| l.starts_with("also in it: "));
+    assert_eq!(row.unwrap(), "also in it: field_10, field_11 and 28 more");
+}
+
+#[test]
+fn the_folder_is_always_said() {
+    // Its usual one here is its worktree, and that isn't known: it is in the main checkout now.
+    let mut hook = bash("rm -rf build");
+    let r = Rig::asks(&hook, (100, 40));
+    assert_eq!(r.app.snap.sessions[0].info.cwd, "/home/me/shop");
+    assert!(r.has("in ~/shop"));
+    for (cwd, shown) in [
+        (
+            "/home/me/shop/.claude/worktrees/cards",
+            "in ~/shop/.claude/worktrees/cards",
+        ),
+        ("/Users/me/shop", "in ~/shop"),
+        ("/home/me", "in ~ "),
+        // Not its own home.
+        ("/home/you/shop", "in /home/you/shop"),
+        ("/home/mean/shop", "in /home/mean/shop"),
+        ("/Users/Shared/shop", "in /Users/Shared/shop"),
+        ("/srv/home/me/shop", "in /srv/home/me/shop"),
+    ] {
+        hook["cwd"] = json!(cwd);
+        let r = Rig::asks(&hook, (100, 40));
+        assert!(r.has(shown), "{cwd}: {}", r.screen());
+    }
+    // Whose home it is isn't known.
+    let mut s = snap();
+    s.machines[0].user = String::new();
+    let mut r = Rig::of(s, (100, 40));
+    r.key(KeyCode::Char(' '));
+    hook["cwd"] = json!("/home/me/shop");
+    r.answers_with(&hook);
+    assert!(r.has("in /home/me/shop"), "{}", r.screen());
 }
 
 #[test]
@@ -1202,6 +1297,7 @@ fn the_box_shows_beside_the_list_and_takes_no_key_but_tab() {
     let r = shown((49, 44));
     let want = "\
 Cards wants to run a command           1 of 3
+in ~/shop
 
 git push
 

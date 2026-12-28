@@ -848,7 +848,7 @@ shows who asks and the call:
 ```
 ╭───────────────────────────────────────────────╮
 │ Cards wants to run a command           1 of 3 │
-│ same as you allowed 4m ago                    │
+│ same as you allowed 4m ago · in ~/shop        │
 │                                               │
 │ git push                                      │
 │ It says: Push the branch                      │
@@ -883,7 +883,10 @@ There is no undo, so nothing is quick by accident:
   letter or number answers. In the box a click on a choice is that choice and `Enter`. `Enter` twice doesn't answer the
   next prompt as well.
 - Allow can't be picked before the last line was on the screen. A window too small for that has no choices.
-- A call that can't be shown whole has no Allow: there are its first lines, the way to the session, and Deny.
+- A call that can't be shown whole has no Allow. There are its first lines, how many it has (`lines 1-8 of 60`, with a
+  `+` where it was cut), the names of the fields that come after, the way to the session, and Deny.
+- The folder is always said, as a session may have gone from its worktree to the main checkout. `~` is the home folder
+  of the session's own user, no other's.
 - Lines that seem to delete something for good are red and counted, and Allow names them (`Allow once, with the 2
   deletes`). It is a help for the eye: a line that isn't marked may still delete. Letters that may only look like others
   are marked in amber (after the first 200 it says `and more, not marked`), and so are blanks at the end of a line.
