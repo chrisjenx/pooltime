@@ -465,6 +465,59 @@ impl PromptsConfig {
     }
 }
 
+/// What `pooltime agent set` changes in `[prompts]`; `None` leaves a key as it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PromptsChange {
+    pub own_worktrees: Option<OwnWorktrees>,
+    pub answers: Option<bool>,
+}
+
+impl PromptsChange {
+    pub fn is_empty(&self) -> bool {
+        self.own_worktrees.is_none() && self.answers.is_none()
+    }
+
+    /// `text` (an `agent.toml`) with these keys of `[prompts]` set and nothing else touched: every other
+    /// setting, comment and blank line stays as it is, and so does a comment beside a key that is replaced.
+    pub fn edit(&self, text: &str) -> anyhow::Result<String> {
+        use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
+        fn put(table: &mut dyn TableLike, key: &str, mut new: Value) {
+            match table.get_mut(key) {
+                Some(old) => {
+                    if let Some(old) = old.as_value() {
+                        *new.decor_mut() = old.decor().clone();
+                    }
+                    *old = Item::Value(new);
+                }
+                None => {
+                    table.insert(key, Item::Value(new));
+                }
+            }
+        }
+        let mut doc: DocumentMut = text.parse().context("parse agent.toml")?;
+        let root = doc.as_table_mut();
+        if !root.contains_key("prompts") {
+            root.insert("prompts", Item::Table(Table::new()));
+        }
+        let prompts = root["prompts"]
+            .as_table_like_mut()
+            .context("[prompts] in agent.toml is not a table")?;
+        match &self.own_worktrees {
+            None => {}
+            Some(OwnWorktrees::All(on)) => put(prompts, "own_worktrees", (*on).into()),
+            Some(OwnWorktrees::Of(projects)) => {
+                let list: Array = projects.iter().map(String::as_str).collect();
+                put(prompts, "own_worktrees", list.into());
+            }
+            Some(OwnWorktrees::Unknown(_)) => anyhow::bail!("own_worktrees takes a bool or a list"),
+        }
+        if let Some(on) = self.answers {
+            put(prompts, "answers", on.into());
+        }
+        Ok(doc.to_string())
+    }
+}
+
 /// `[tunnel]`: opening this machine's loopback ports in a view's browser (`docs/fleet.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -945,7 +998,55 @@ impl AgentConfig {
         let text = toml::to_string_pretty(self).context("serialize agent.toml")?;
         atomic_write(&Self::path(fleet_dir), text.as_bytes(), 0o600).context("write agent.toml")
     }
+
+    /// Set keys of `[prompts]` in the file itself, as it is written: no other setting and no comment of it
+    /// changes, as `save` would (it writes the whole config anew). Atomic, and mode 0600 as `save` makes it.
+    pub fn save_prompts(fleet_dir: &Path, change: &PromptsChange) -> anyhow::Result<()> {
+        let path = Self::path(fleet_dir);
+        let text = crate::fsutil::read_own_file(&path)
+            .with_context(|| format!("read {}", path.display()))?;
+        let next = change.edit(&text)?;
+        // The result must still be a config this agent can load.
+        toml::from_str::<AgentConfig>(&next)
+            .with_context(|| format!("{} would not parse after the edit", path.display()))?;
+        // 0600 as `save` writes it: the file holds this machine's token.
+        atomic_write(&path, next.as_bytes(), 0o600).context("write agent.toml")
+    }
+
+    /// Hold this while changing `agent.toml` from load to write, so that two `pooltime agent set` (or one beside
+    /// another command that saves) don't each write from what they read before the other's change. A lock on a
+    /// file of its own: `agent.toml` is replaced by a rename, and a lock on it would be on the old file.
+    /// Waits up to [`LOCK_WAIT`] for another command to let go, then fails: a command that holds it must not
+    /// leave this one hanging without a word. `None` when the folder isn't there (`load` then says what is wrong).
+    pub fn lock(fleet_dir: &Path) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
+        Self::lock_for(fleet_dir, LOCK_WAIT)
+    }
+
+    fn lock_for(
+        fleet_dir: &Path,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
+        if !fleet_dir.is_dir() {
+            return Ok(None);
+        }
+        let path = fleet_dir.join("agent.toml.lock");
+        let until = std::time::Instant::now() + wait;
+        loop {
+            match crate::fsutil::FileLock::try_acquire(&path)
+                .with_context(|| format!("lock {}", path.display()))?
+            {
+                Some(lock) => return Ok(Some(lock)),
+                None if std::time::Instant::now() >= until => anyhow::bail!(
+                    "another pooltime command is changing agent.toml; nothing was changed"
+                ),
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
 }
+
+/// How long a command that changes `agent.toml` waits for another to finish.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The command a view runs to attach to a session of the profile in `dir`, run as `argv`:
 /// the program as an absolute path (per `PATH`) and the profile's dir always given.
@@ -1169,6 +1270,173 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    const MINIMAL: &str = "server = \"s\"\ntoken = \"t\"\nmachine = \"m\"\ncert = \"/c\"\n";
+
+    fn prompts_of(text: &str) -> PromptsConfig {
+        toml::from_str::<AgentConfig>(text).unwrap().prompts
+    }
+
+    #[test]
+    fn prompts_are_added_to_a_file_with_no_prompts_table() {
+        let change = |own: Option<OwnWorktrees>, answers| PromptsChange {
+            own_worktrees: own,
+            answers,
+        };
+        for (own, want) in [
+            (OwnWorktrees::All(true), OwnWorktrees::All(true)),
+            (OwnWorktrees::All(false), OwnWorktrees::All(false)),
+            (
+                OwnWorktrees::Of(vec!["acme/shop".into(), "acme/api".into()]),
+                OwnWorktrees::Of(vec!["acme/shop".into(), "acme/api".into()]),
+            ),
+        ] {
+            let out = change(Some(own), Some(true)).edit(MINIMAL).unwrap();
+            assert!(out.starts_with(MINIMAL), "{out}");
+            let p = prompts_of(&out);
+            assert_eq!((p.own_worktrees, p.answers), (want, true), "{out}");
+        }
+        let out = change(None, Some(true)).edit(MINIMAL).unwrap();
+        let p = prompts_of(&out);
+        assert!(p.own_worktrees.is_off() && p.answers, "{out}");
+    }
+
+    #[test]
+    fn prompts_edit_keeps_everything_else_and_the_comments() {
+        let text = "# this machine\nserver = \"s\"  # the server\ntoken = \"t\"\nmachine = \"m\"\ncert = \"/c\"\n\n\
+                    [cleanup]\n# how long\nworktree_idle_hours = 5  # hours\n\n\
+                    [prompts]                         # see the docs\n\
+                    # which projects\n\
+                    own_worktrees = [\"acme/old\"]     # the list\n\
+                    answers = false                   # views\n\n\
+                    [shell]\nmax_sessions = 3\n";
+        let change = PromptsChange {
+            own_worktrees: Some(OwnWorktrees::Of(vec![
+                "acme/shop".into(),
+                "acme/api".into(),
+            ])),
+            answers: Some(true),
+        };
+        let out = change.edit(text).unwrap();
+        let want = text
+            .replace("[\"acme/old\"]", "[\"acme/shop\", \"acme/api\"]")
+            .replace("answers = false", "answers = true");
+        assert_eq!(out, want);
+        let p = prompts_of(&out);
+        assert!(
+            p.answers
+                && p.own_worktrees
+                    .covers(|| Some("github.com/acme/api".into()))
+        );
+        // One key only: the other stays as written.
+        let out = PromptsChange {
+            own_worktrees: Some(OwnWorktrees::All(true)),
+            answers: None,
+        }
+        .edit(text)
+        .unwrap();
+        assert_eq!(out, text.replace("[\"acme/old\"]", "true"));
+        // Putting it back to what it was changes nothing else.
+        assert_eq!(change.edit(&out).unwrap().len(), want.len());
+    }
+
+    #[test]
+    fn prompts_edit_turns_crlf_into_lf_and_says_so() {
+        // Documented in docs/fleet.md: the one change besides the keys.
+        let text = MINIMAL.replace('\n', "\r\n");
+        let out = PromptsChange {
+            own_worktrees: None,
+            answers: Some(true),
+        }
+        .edit(&text)
+        .unwrap();
+        assert!(prompts_of(&out).answers);
+        assert!(!out.contains('\r'), "{out:?}");
+    }
+
+    #[test]
+    fn prompts_edit_adds_a_missing_key_to_a_table_and_refuses_a_wrong_table() {
+        let text = format!("{MINIMAL}\n[prompts]\nanswers = true\n");
+        let out = PromptsChange {
+            own_worktrees: Some(OwnWorktrees::All(true)),
+            answers: None,
+        }
+        .edit(&text)
+        .unwrap();
+        let p = prompts_of(&out);
+        assert!(
+            p.answers && p.own_worktrees == OwnWorktrees::All(true),
+            "{out}"
+        );
+        let bad = format!("{MINIMAL}prompts = 3\n");
+        let err = PromptsChange {
+            own_worktrees: None,
+            answers: Some(true),
+        }
+        .edit(&bad)
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not a table"), "{err:#}");
+    }
+
+    #[test]
+    fn save_prompts_writes_the_file_in_place_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = AgentConfig::path(dir.path());
+        let text = format!("# mine\n{MINIMAL}");
+        std::fs::write(&path, &text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let change = PromptsChange {
+            own_worktrees: Some(OwnWorktrees::All(true)),
+            answers: Some(true),
+        };
+        AgentConfig::save_prompts(dir.path(), &change).unwrap();
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(now.starts_with(&text), "{now}");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the file holds a token"
+        );
+        let p = AgentConfig::load(dir.path()).unwrap().prompts;
+        assert!(p.answers && p.own_worktrees == OwnWorktrees::All(true));
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "no temporary file is left");
+        // A file that doesn't parse is left alone.
+        std::fs::write(&path, "server = ").unwrap();
+        assert!(AgentConfig::save_prompts(dir.path(), &change).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "server = ");
+    }
+
+    #[test]
+    fn the_lock_on_agent_toml_is_held_by_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = AgentConfig::lock(dir.path()).unwrap().unwrap();
+        let file = dir.path().join("agent.toml.lock");
+        assert!(crate::fsutil::FileLock::try_acquire(&file)
+            .unwrap()
+            .is_none());
+        drop(first);
+        assert!(crate::fsutil::FileLock::try_acquire(&file)
+            .unwrap()
+            .is_some());
+        // One that doesn't let go: the other fails after the wait, and says so.
+        let held = AgentConfig::lock(dir.path()).unwrap().unwrap();
+        let t = std::time::Instant::now();
+        let err =
+            AgentConfig::lock_for(dir.path(), std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .contains("another pooltime command is changing agent.toml; nothing was changed"),
+            "{err:#}"
+        );
+        assert!(t.elapsed() >= std::time::Duration::from_millis(300));
+        drop(held);
+        // No folder: nothing to lock, and `load` says what is wrong.
+        assert!(AgentConfig::lock(&dir.path().join("none"))
+            .unwrap()
+            .is_none());
     }
 
     #[test]
