@@ -1062,14 +1062,10 @@ fn a_mount_only_a_sandbox_sees_counts() {
     assert!(!in_mounts(&seen, Path::new("/tmp"), OsStr::new("bar")));
 }
 
-/// Also when whoever has it appears while others end, and never without a word (#487).
+/// While processes come, go and can't be read (#487).
 #[test]
-fn processes_that_end_during_the_look_hide_no_mount() {
-    use crate::fleet::agent::cleanup::proc_list::tests::{check, HELD};
-    check(|proc, limit| {
-        let seen = mounts_in(proc, Path::new("/tmp"), limit)?;
-        Ok(seen.contains(&PathBuf::from(HELD)))
-    });
+fn a_look_at_all_processes_misses_no_mount() {
+    crate::fleet::agent::cleanup::proc_fs::tests::check(|proc| mounts_in(proc, Path::new("/tmp")));
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -1234,36 +1230,4 @@ fn every_sign_of_a_remote_or_a_dependent_keeps_a_repository() {
     let gone = ds.iter().find(|d| d.action == Action::Removed).unwrap();
     assert!(gone.target.ends_with("plain-repo"));
     assert_eq!(gone.why, ["unchanged for 30 days, unused"]);
-}
-
-/// Temporary (#487): how often a look runs out of its time.
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore]
-fn tmp_487() {
-    for what in ["mounts", "open files"] {
-        let (mut all, mut took, until) = (0, vec![], Instant::now() + Duration::from_secs(60));
-        let mut errors = std::collections::BTreeMap::<String, usize>::new();
-        while Instant::now() < until {
-            let t = Instant::now();
-            let r = match what {
-                "mounts" => mounts(Path::new("/tmp")).map(|_| ()),
-                _ => open_files::sample().map(|_| ()),
-            };
-            all += 1;
-            took.push(t.elapsed());
-            if let Err(e) = r {
-                *errors.entry(format!("{e:#}")).or_default() += 1;
-            }
-        }
-        took.sort();
-        let at = |p: usize| took[(took.len() - 1) * p / 100];
-        let failed: usize = errors.values().sum();
-        eprintln!(
-            "LOOKS {what}: {failed} of {all} gave up; median {:?} p99 {:?} longest {:?} {errors:?}",
-            at(50),
-            at(99),
-            at(100)
-        );
-    }
 }

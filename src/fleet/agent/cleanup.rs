@@ -17,7 +17,7 @@ pub mod live;
 pub mod log;
 pub mod open_files;
 #[cfg(any(target_os = "linux", test))]
-mod proc_list;
+mod proc_fs;
 pub mod processes;
 pub mod prs;
 pub mod registry;

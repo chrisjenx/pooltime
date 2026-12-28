@@ -29,7 +29,7 @@ use super::live::{self, Snapshot};
 use super::log::{Action, Decision};
 use super::open_files::{timed, Id, OpenFiles};
 #[cfg(any(target_os = "linux", test))]
-use super::proc_list;
+use super::proc_fs;
 use super::registry::{Candidate, Cleaner, Outcome, Pass};
 use super::CacheTool;
 use crate::fleet::agent::config::{AgentConfig, CleanupMode};
@@ -402,21 +402,27 @@ pub fn mounts_seen<'a>(
 /// it also has the mounts of other processes ([`mounts_seen`]): a container's show only to them.
 #[cfg(target_os = "linux")]
 fn mounts(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    mounts_in(Path::new("/proc"), root, proc_list::LIMIT)
+    proc_fs::again(proc_fs::LIMIT, || mounts_in(Path::new("/proc"), root))
 }
 
-/// [`mounts`] by `proc`, looking again for `limit` ([`proc_list::read_all`]).
+/// One look at the mount points of all processes in `proc` (`/proc`).
 #[cfg(any(target_os = "linux", test))]
-fn mounts_in(proc: &Path, root: &Path, limit: Duration) -> anyhow::Result<Vec<PathBuf>> {
+fn mounts_in(proc: &Path, root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let own = std::fs::read_to_string(proc.join("self/mountinfo"))?;
-    // Most processes share one.
     let mut all: HashSet<String> = HashSet::new();
-    proc_list::read_all(proc, limit, |dir| {
-        let file = dir.join("mountinfo");
-        let text = std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
-        all.insert(text);
-        Ok(true)
-    })?;
+    for e in std::fs::read_dir(proc)? {
+        let dir = e?.path();
+        let is_pid = |n: &OsStr| n.as_bytes().iter().all(u8::is_ascii_digit);
+        if !dir.file_name().is_some_and(is_pid) {
+            continue;
+        }
+        proc_fs::read_live(&dir, |d| {
+            // Most processes share one.
+            all.insert(std::fs::read_to_string(d.join("mountinfo"))?);
+            Ok(())
+        })
+        .with_context(|| format!("the mounts of {}", dir.display()))?;
+    }
     mounts_seen(&own, &all, root).context("the folder's own volume isn't listed")
 }
 

@@ -251,7 +251,7 @@ mod platform {
 
     use anyhow::Context;
 
-    use super::super::proc_list::{self, read_all};
+    use super::super::proc_fs;
     use super::*;
 
     /// Processes the kernel hides from their own user (they were root, or asked for it), and that
@@ -260,42 +260,51 @@ mod platform {
     const HIDDEN_OK: [&str; 5] = ["ssh-agent", "sshd", "sshd-session", "sshd-auth", "(sd-pam)"];
 
     pub fn sample() -> anyhow::Result<OpenFiles> {
-        sample_in(Path::new("/proc"), proc_list::LIMIT)
+        proc_fs::again(proc_fs::LIMIT, || look(Path::new("/proc")))
     }
 
-    pub(super) fn sample_in(proc: &Path, limit: Duration) -> anyhow::Result<OpenFiles> {
+    /// One look at all processes in `proc` (`/proc`).
+    pub(super) fn look(proc: &Path) -> anyhow::Result<OpenFiles> {
         let uid = crate::fsutil::uid();
         // `/proc` can be mounted (`hidepid`), or the agent's service set (`ProtectProc`), to leave
         // out processes that can't be read, which must not pass for none. Then the first process,
         // root's, is left out too.
         std::fs::read_to_string(proc.join("1/status")).context("/proc hides processes")?;
         let mut open = OpenFiles::default();
-        read_all(proc, limit, |dir| read_if_ours(dir, uid, &mut open))?;
-        Ok(open)
-    }
-
-    /// Add what the process at `dir` holds open. `false` when it isn't this user's, or is one
-    /// that may stay hidden.
-    fn read_if_ours(dir: &Path, uid: u32, open: &mut OpenFiles) -> anyhow::Result<bool> {
-        let what = || format!("{}/status", dir.display());
-        let status = std::fs::read_to_string(dir.join("status")).with_context(what)?;
-        let Some(st) = parse_status(&status, uid) else {
-            bail!("{} is unlike any known one", what());
-        };
-        if !st.ours {
-            return Ok(false);
-        }
-        match read_process(dir, open) {
-            Ok(()) => Ok(true),
-            Err(_)
-                if !st.runs_as
-                    || HIDDEN_OK.contains(&st.name.as_str())
-                    || user_manager(dir, &st, uid) =>
+        for e in std::fs::read_dir(proc)? {
+            let e = e?;
+            if !e
+                .file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
             {
-                Ok(false)
+                continue;
             }
-            Err(e) => Err(e).with_context(|| format!("process {:?} can't be read", st.name)),
+            let dir = e.path();
+            // Unreadable: it ended meanwhile.
+            let Ok(status) = std::fs::read_to_string(dir.join("status")) else {
+                if dir.exists() {
+                    bail!("{} can't be read", dir.display());
+                }
+                continue;
+            };
+            let Some(st) = parse_status(&status, uid) else {
+                bail!("{}/status is unlike any known one", dir.display());
+            };
+            if !st.ours {
+                continue;
+            }
+            if let Err(e) = proc_fs::read_live(&dir, |d| read_process(d, &mut open)) {
+                if st.runs_as
+                    && !HIDDEN_OK.contains(&st.name.as_str())
+                    && !user_manager(&dir, &st, uid)
+                {
+                    return Err(e).with_context(|| format!("process {:?} can't be read", st.name));
+                }
+            }
         }
+        Ok(open)
     }
 
     #[cfg(test)]
@@ -407,24 +416,13 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
-    /// Also when its holder appears while others end, and never without a word (#487).
+    /// While processes come, go and can't be read (#487).
     #[cfg(target_os = "linux")]
     #[test]
-    fn processes_that_end_during_the_look_hide_no_open_file() {
-        use super::super::proc_list::tests::{check, fake, HELD};
-        use std::path::Path;
-        check(|proc, limit| {
-            Ok(platform::sample_in(proc, limit)?
-                .paths
-                .contains(Path::new(HELD)))
+    fn a_look_at_all_processes_misses_no_open_file() {
+        super::super::proc_fs::tests::check(|proc| {
+            Ok(platform::look(proc)?.paths.into_iter().collect())
         });
-        // It is there and runs, but whose it is can't be told.
-        let proc = fake();
-        let dir = proc.path().join("12");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::copy(proc.path().join("1/stat"), dir.join("stat")).unwrap();
-        let e = platform::sample_in(proc.path(), Duration::ZERO).unwrap_err();
-        assert!(format!("{e:#}").contains("12/status"), "{e:#}");
     }
 
     #[test]
