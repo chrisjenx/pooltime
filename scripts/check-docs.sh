@@ -196,7 +196,7 @@ anchors() {
             sub(/[ \t]+$/, "")
             while (match($0, /\]\([^)]*\)/)) $0 = substr($0, 1, RSTART) substr($0, RSTART + RLENGTH)
             s = tolower($0)
-            gsub(/—|–|…|→|←|↑|↓|“|”|‘|’|•|·|×|≥|≤|⚠|✓/, "", s)
+            gsub(/§|—|–|…|→|←|↑|↓|“|”|‘|’|•|·|×|≥|≤|⚠|✓/, "", s)
             gsub(/[]!"#$%&\047()*+,.\/:;<=>?@[\\^`{|}~]/, "", s)
             gsub(/ /, "-", s)
             n = seen[s]++
@@ -206,14 +206,23 @@ anchors() {
 
 links=0
 for f in $files harness/README.md; do
-    # Inline code spans are not links.
+    # Inline code spans are not links. One may wrap onto the next lines of its paragraph, list
+    # item or quote, so whether a span is open is carried from line to line until a new one starts.
     prose "$f" | awk '
         {
             n = $0
             sub(/:.*/, "", n)
-            s = $0
-            sub(/^[0-9]+:/, "", s)
-            gsub(/`[^`]*`/, "code", s)
+            line = $0
+            sub(/^[0-9]+:/, "", line)
+            if (n + 0 != last + 1 || line ~ /^[ \t]*$/ || line ~ /^[ \t]*([-*+#|]|[0-9]+\.)[ \t]/) open = 0
+            last = n + 0
+            # The parts between backticks take turns: text, code, text, ...
+            parts = split(line, part, "`")
+            s = ""
+            for (i = 1; i <= parts; i++) {
+                if (i > 1) open = !open
+                s = s (open ? "code" : part[i])
+            }
             while (match(s, /\]\([^) ]+[^)]*\)/)) {
                 t = substr(s, RSTART + 2, RLENGTH - 3)
                 sub(/ .*/, "", t)

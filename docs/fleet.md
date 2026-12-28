@@ -15,7 +15,7 @@ until you run one of them.
 | `pooltime server` | one host | the fleet server: knows every machine and session, places new sessions, hands out join codes |
 | `pooltime agent` | every machine that runs sessions | reports this machine's Claude Code sessions and load; runs the server's commands (start, stop, remove, pin, rename, reorder, reply, rewind, move) |
 | `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
-| `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine |
+| `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine, `move` and `respawn` act on sessions |
 
 One machine can be server, agent and view at once.
 
@@ -1544,7 +1544,7 @@ the session. The first answer counts. A view sends such an answer as a reply (ab
 `answers`:
 
 ```json
-{"text": "Which color?: dark green\nWhich fruits?: Apple, Plum", "dialog": "toolu_…", "answers": [
+{"text": "Color: dark green\nFruits: Apple, Plum", "dialog": "toolu_…", "answers": [
   {"question": "Which color?", "words": "dark green"},
   {"question": "Which fruits?", "picked": ["Apple", "Plum"], "note": "ripe ones"}
 ]}
@@ -1559,11 +1559,14 @@ the session. The first answer counts. A view sends such an answer as a reply (ab
   the dialog), `text` is sent as any reply. The first question of an open dialog gets all of it, and the
   dialog closes with the others unanswered. So for several questions make it one text with a line to each
   (`Header: answer`).
-- The refusals are those of any reply ([above](#a-reply-reaches-its-session-once)).
+- The refusals are those of any reply ([above](#a-reply-reaches-its-session-once)). `answers` without
+  `dialog` is a `400`. A `504` can also come for a reply without a `send_id`: the session did not
+  confirm that it took the answers.
 
 **Pictures** (`images`) can't be handed over as pictures, as a dialog's answers are text. The
 machine saves each and puts its path in the words or the note that name it (`[Image #1]`), so the
-session can open it. An answer of labels alone has no place for one: add a note.
+session can open it. An answer of labels alone has no place for one: add a note. A picture that no
+`words` or `note` names makes the answers not fit: `text` is then sent as one reply, as above.
 
 **What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
 that profile, and a session in the fleet (a background one). In any other case the hook ends at

@@ -25,7 +25,7 @@ Only the `POOLTIME_` prefix is read; generic `PORT`/`HOST` are ignored.
 | `POOLTIME_NO_BROWSER` | `1`: never launch a browser; print the URL |
 | `POOLTIME_NO_VERSION_CHECK` | `1`: `doctor` skips the GitHub release lookup |
 | `POOLTIME_RELEASES_API` | where `doctor` and `update` look up the latest release (tests, mirrors) |
-| `POOLTIME_RELEASE_BASE` | base URL that release files are downloaded from, by `install.sh` and `update` (mirrors; default GitHub) |
+| `POOLTIME_RELEASE_BASE` | base URL that release files are downloaded from, by `install.sh`, `update` and fleet agents updating themselves (mirrors; default GitHub) |
 | `POOLTIME_EXPORT_PASSPHRASE` | passphrase for `accounts export` and `import`, when no `--passphrase-file` is given ([Accounts](accounts.md)) |
 | `POOLTIME_FIXTURE_STATE` | dev only: serve dashboard reads from a JSON fixture ([Dashboard](dashboard.md)) |
 
