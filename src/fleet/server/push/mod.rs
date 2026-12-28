@@ -80,10 +80,17 @@ struct Sender {
 
 impl Push {
     /// Off when `cfg` says so; with one clear warning (and off) when the service account is
-    /// missing or broken, so the fleet server runs on without pushes.
+    /// missing or broken, so the fleet server runs on without pushes. `held` in `events` counts as
+    /// `needs_input`: it was the removed Assistant's push for the same, and whoever listed only
+    /// that one still hears of sessions that need them.
     pub fn from_cfg(cfg: &PushCfg) -> Push {
+        let mut cfg = cfg.clone();
+        let has = |e| cfg.events.contains(&e);
+        if has(PushEvent::Held) && !has(PushEvent::NeedsInput) {
+            cfg.events.push(PushEvent::NeedsInput);
+        }
         let sender = if cfg.enabled {
-            match load(cfg) {
+            match load(&cfg) {
                 Ok(f) => {
                     tracing::info!(events = cfg.events.len(), "fleet push notifications on");
                     Some(tokio::sync::Mutex::new(Sender {
@@ -103,10 +110,7 @@ impl Push {
         } else {
             None
         };
-        Push {
-            cfg: cfg.clone(),
-            sender,
-        }
+        Push { cfg, sender }
     }
 
     pub fn active(&self) -> bool {
@@ -3026,6 +3030,58 @@ mod tests {
         );
         assert_eq!(sent[1]["data"]["event"], "finished");
         assert_eq!(sent[1]["notification"]["body"], "A session finished");
+    }
+
+    /// A server whose config still has the removed Assistant on, at `safe`: whichever of the two
+    /// events it lists, a question is pushed at once, and once.
+    #[tokio::test]
+    async fn the_old_assistants_config_holds_no_push_back() {
+        use PushEvent::{Finished, Held, NeedsInput};
+        for events in [vec![NeedsInput, Held], vec![Held], vec![Finished, Held]] {
+            let fake = fake::fake_fcm().await;
+            let d = tempfile::tempdir().unwrap();
+            let mut push = fake.cfg(d.path());
+            push.events = events.clone();
+            let cfg = crate::config::FleetCfg {
+                push,
+                assistant: AssistantCfg {
+                    enabled: true,
+                    default_level: crate::config::Level::Safe,
+                    ..AssistantCfg::default()
+                },
+                ..Default::default()
+            };
+            let hosted = crate::fleet::server::Hosted::open(d.path(), &cfg).unwrap();
+            fake::register_phone_with(&hosted.auth, None);
+            let state = FleetState::new(hosted.auth, hosted.settings);
+            s0(&state, SessionState::Working);
+            state.start_push();
+            tokio::time::sleep(Duration::from_millis(400)).await; // the baseline
+            s0(&state, SessionState::Blocked);
+            assert!(!claims(&state, "s0", None));
+            fake.wait_for(1).await;
+            a_tick().await;
+            let sent = [("needs_input".to_string(), "s0".to_string())];
+            assert_eq!(fake.events(), sent, "{events:?}");
+        }
+    }
+
+    /// Only `held` stands for it: a list with neither stays without questions.
+    #[test]
+    fn held_counts_as_needs_input() {
+        use PushEvent::{Finished, Held, NeedsInput};
+        for (listed, counts) in [
+            (vec![Held], vec![Held, NeedsInput]),
+            (vec![Held, NeedsInput], vec![Held, NeedsInput]),
+            (vec![Finished], vec![Finished]),
+            (vec![], vec![]),
+        ] {
+            let cfg = PushCfg {
+                events: listed,
+                ..PushCfg::default()
+            };
+            assert_eq!(Push::from_cfg(&cfg).cfg.events, counts);
+        }
     }
 
     #[test]

@@ -468,6 +468,9 @@ pub struct App {
     before_assistant: ViewMode,
     /// The assistant's data and the Assistant mode's state; idle while the server has it off.
     pub assistant: assistant::State,
+    /// For the tests that still run the removed Assistant's code ([`App::assistant_on`]).
+    #[cfg(test)]
+    pub(super) old_assistant: bool,
     pub collapsed: HashSet<GroupKey>,
     pub status: Option<Status>,
     pub tick: u64,
@@ -592,6 +595,8 @@ impl App {
             mode: ViewMode::default(),
             before_assistant: ViewMode::default(),
             assistant: assistant::State::default(),
+            #[cfg(test)]
+            old_assistant: false,
             collapsed: HashSet::from([GroupKey::State(super::model::Group::Automated)]),
             status: None,
             tick: 0,
@@ -1914,7 +1919,7 @@ impl App {
             return Action::None;
         }
         if ctrl && key.code == KeyCode::Char('n') {
-            self.toggle_assistant(now);
+            self.toggle_assistant();
             return Action::None;
         }
         let peeking = self.peek;
@@ -2737,10 +2742,7 @@ impl App {
         Action::MovePin(s, b)
     }
 
-    /// Ctrl+S: by state → by folder → machines → (the assistant, when the server has it) → by
-    /// state.
-    /// ctrl+s: the next list mode. The Assistant has its own key (ctrl+n), so it is not in the
-    /// cycle; ctrl+s there goes back to the list mode it was opened from.
+    /// ctrl+s: the next list mode, by state → by folder → machines → by state.
     pub(super) fn switch_view(&mut self) {
         let mode = match self.mode {
             ViewMode::State => ViewMode::Folder,
@@ -2751,15 +2753,13 @@ impl App {
         self.enter_mode(mode);
     }
 
-    /// ctrl+n: the Assistant from any list mode, and back to that mode again.
-    pub(super) fn toggle_assistant(&mut self, now: Instant) {
+    /// ctrl+n: nothing, since the Assistant was removed ([`App::assistant_on`]).
+    pub(super) fn toggle_assistant(&mut self) {
         if self.mode == ViewMode::Assistant {
             self.enter_mode(self.before_assistant);
         } else if self.assistant_on() {
             self.before_assistant = self.mode;
             self.enter_mode(ViewMode::Assistant);
-        } else {
-            self.set_status("the assistant is off on the fleet server", false, now);
         }
     }
 
