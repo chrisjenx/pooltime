@@ -83,6 +83,9 @@ class Outbox(
     private val missing = HashMap<String, Long>()
     private var link: Link = Link.Idle
 
+    /** Told of a message the conversation shows, and as which row, before it goes ([arrived]). */
+    var onShown: (id: String, row: String) -> Unit = { _, _ -> }
+
     init {
         scope.launch {
             fleet.collect { s ->
@@ -191,7 +194,10 @@ class Outbox(
     /** The conversation of [session] shows these messages, each as the row it is mapped to. */
     fun arrived(session: String, rows: Map<String, String>) {
         if (rows.isEmpty()) return
-        for (id in rows.keys) delete(id)
+        for ((id, row) in rows) {
+            onShown(id, row)
+            delete(id)
+        }
         // The rows are theirs: no other message of the same words is one of them.
         val taken = rows.values.toSet()
         for (m in _messages.value) if (m.session == session && !m.known.containsAll(taken)) save(m.copy(known = m.known + taken))

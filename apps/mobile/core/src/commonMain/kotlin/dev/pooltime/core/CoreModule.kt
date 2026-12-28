@@ -76,7 +76,7 @@ val coreModule: Module = module {
     single {
         val main = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         dev.pooltime.core.board.Boards(
-            dev.pooltime.core.board.BoardAnswers(dev.pooltime.core.board.ReplySender(get()), get(), main),
+            dev.pooltime.core.board.BoardAnswers(dev.pooltime.core.board.AnswerSender(get(), get<SessionsRepository>().state), get(), main),
             dev.pooltime.core.board.BoardCache(get()),
             dev.pooltime.core.board.BoardPictures(get(), main),
         )

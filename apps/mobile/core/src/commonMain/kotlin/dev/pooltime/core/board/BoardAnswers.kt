@@ -21,6 +21,9 @@ enum class AnswerStep {
     Holding,
     Sending,
 
+    /** Kept on this device, it goes by itself: [BoardAnswer.why] says when. */
+    Waiting,
+
     /** It left for the session, which may be busy and not know it yet. */
     Sent,
 
@@ -46,14 +49,18 @@ data class BoardAnswer(
     val step: AnswerStep = AnswerStep.Holding,
     /** Unix ms [step] began; while it is held, when it goes. */
     val at: Long = 0,
-    /** Why it did not go. */
+    /** Why it did not go, or when it will. */
     val why: String? = null,
+    /** The message it went as ([AnswerSender]), once it left the board. */
+    val message: String? = null,
+    /** Rows of the conversation that are an earlier try of it. */
+    val rows: Set<String> = emptySet(),
 ) {
     /** What the screen calls it. */
     val label: String get() = option ?: words.orEmpty()
 
     /** Given and not known to have failed: the question needs nothing from its owner now. */
-    val underWay: Boolean get() = step == AnswerStep.Holding || step == AnswerStep.Sending || step == AnswerStep.Sent
+    val underWay: Boolean get() = step != AnswerStep.Unsure && step != AnswerStep.Failed
 }
 
 /** Words typed for a question that is no longer asked: kept until their owner says what to do with them. */
@@ -69,7 +76,7 @@ data class SessionAnswers(val answers: List<BoardAnswer> = emptyList(), val unse
 
 /**
  * The answers given on boards: each waits [HOLD_MS], in which it can be taken back, and then goes to
- * the session through [sender]. They outlive the screens and, in the [DraftStore], the app. Typed words
+ * the session through [sender], which says from then on how far it is. They outlive the screens and, in the [DraftStore], the app. Typed words
  * stay in their draft until a newer board shows that the session has them; nothing else clears them.
  *
  * Everything here runs on one thread ([scope]'s, the main one), as the drafts do.
@@ -87,21 +94,51 @@ class BoardAnswers(
     /** Sessions at a dialog of their own: the next reply would answer that, not the board's question. */
     private val atDialog = HashSet<String>()
 
+    init {
+        sender.onShown = ::shown
+        scope.launch { sender.changes.collect { states.keys.toList().forEach(::follow) } }
+    }
+
     fun of(sessionId: String): StateFlow<SessionAnswers> = state(sessionId).asStateFlow()
 
-    private fun state(sessionId: String) = states.getOrPut(sessionId) { MutableStateFlow(load(sessionId)) }
+    private fun state(sessionId: String) = 
+        states[sessionId] ?: MutableStateFlow(load(sessionId)).also {
+            states[sessionId] = it
+            follow(sessionId)
+        }
 
     private fun load(sessionId: String): SessionAnswers {
         val text = drafts.load(DraftKeys.boardAnswers(sessionId)).text.ifBlank { return SessionAnswers() }
         val saved = runCatching { json.decodeFromString(SessionAnswers.serializer(), text) }.getOrNull() ?: return SessionAnswers()
-        // The app was stopped in between: one still held was never sent, one being sent may have gone.
+        // The app was stopped in between: one still held was never sent. The others are in the outbox.
         return saved.copy(answers = saved.answers.map {
-            when (it.step) {
-                AnswerStep.Holding -> it.copy(step = AnswerStep.Failed, why = CLOSED_FIRST)
-                AnswerStep.Sending -> it.copy(step = AnswerStep.Unsure)
-                else -> it
-            }
+            if (it.step == AnswerStep.Holding) it.copy(step = AnswerStep.Failed, why = CLOSED_FIRST) else it
         })
+    }
+
+    /** Say of each answer of [sessionId] that left the board where it is by now. */
+    private fun follow(sessionId: String) = change(sessionId) { s -> s.copy(answers = s.answers.map(::located)) }
+
+    private fun located(a: BoardAnswer): BoardAnswer {
+        val id = a.message ?: return a
+        val (step, why) = sender.where(id) ?: run {
+            // Sent again from the chat it is another message.
+            sender.successor(a.send, a.at)?.let { return located(a.copy(message = it)) }
+            when (a.step) {
+                // The conversation shows it, or its owner deleted the bubble of one the session has.
+                AnswerStep.Sent, AnswerStep.Unsure, AnswerStep.Failed -> return a
+                AnswerStep.Sending -> AnswerStep.Unsure to null
+                else -> AnswerStep.Failed to TAKEN_BACK
+            }
+        }
+        return if (step == a.step && why == a.why) a else a.copy(step = step, why = why, at = if (step == a.step) a.at else clock())
+    }
+
+    /** The conversation shows message [id] as [row]: the session has it, whatever was known before. */
+    private fun shown(id: String, row: String) {
+        for ((sessionId, s) in states.toMap()) for (a in s.value.answers) if (a.message == id) {
+            put(sessionId, a.copy(step = AnswerStep.Sent, why = null, rows = a.rows + row, at = if (a.step == AnswerStep.Sent) a.at else clock()))
+        }
     }
 
     private fun change(sessionId: String, f: (SessionAnswers) -> SessionAnswers) {
@@ -143,10 +180,12 @@ class BoardAnswers(
         // A second tap, or an answer on its way: not another one.
         if (now.of(a.question)?.underWay == true) return
         sendNow(sessionId, to)
+        // Another answer takes the place of one that did not go.
+        now.of(a.question)?.message?.let(sender::takeBack)
         put(sessionId, a.copy(step = AnswerStep.Holding, at = clock() + HOLD_MS))
         timers[sessionId] = scope.launch {
             delay(HOLD_MS)
-            send(sessionId, to, a.question)
+            post(sessionId, to, a)
         }
     }
 
@@ -162,22 +201,23 @@ class BoardAnswers(
     fun sendNow(sessionId: String, to: String = sessionId) {
         val a = state(sessionId).value.holding ?: return
         timers.remove(sessionId)?.cancel()
-        // From here it can no longer be taken back.
-        put(sessionId, a.copy(step = AnswerStep.Sending, at = clock()))
-        scope.launch { send(sessionId, to, a.question) }
+        post(sessionId, to, a)
     }
 
     /** Send again an answer that failed, or that the session does not seem to have. */
     fun again(sessionId: String, question: String, to: String = sessionId) {
         val a = state(sessionId).value.of(question) ?: return
         if (a.step == AnswerStep.Holding || a.step == AnswerStep.Sending) return
-        put(sessionId, a.copy(step = AnswerStep.Sending, at = clock(), why = null))
-        scope.launch { send(sessionId, to, question) }
+        val id = a.message?.let { sender.again(it, a.rows) } ?: return post(sessionId, to, a)
+        put(sessionId, a.copy(step = AnswerStep.Sending, at = clock(), why = null, message = id))
+        follow(sessionId)
     }
 
     /** Forget a failed answer, to give another; its words stay in the draft. */
-    fun drop(sessionId: String, question: String) =
+    fun drop(sessionId: String, question: String) {
+        state(sessionId).value.of(question)?.takeIf { !it.underWay }?.message?.let(sender::takeBack)
         change(sessionId) { s -> s.copy(answers = s.answers.filterNot { it.question == question && !it.underWay }) }
+    }
 
     fun discard(sessionId: String, unsent: Unsent) = change(sessionId) { it.copy(unsent = it.unsent - unsent) }
 
@@ -185,18 +225,19 @@ class BoardAnswers(
         if (open) atDialog += sessionId else atDialog -= sessionId
     }
 
-    private suspend fun send(sessionId: String, to: String, question: String) {
-        val a = state(sessionId).value.of(question)?.takeIf { it.step == AnswerStep.Holding || it.step == AnswerStep.Sending } ?: return
-        put(sessionId, a.copy(step = AnswerStep.Sending, at = clock()))
-        val (step, why) = if (sessionId in atDialog) {
-            AnswerStep.Failed to "it has a question of its own open, and would take this as the answer"
-        } else when (val r = sender.send(to, a.send)) {
-            SendResult.Gone -> AnswerStep.Sent to null
-            SendResult.Unsure -> AnswerStep.Unsure to null
-            is SendResult.Refused -> AnswerStep.Failed to r.why
+    /** [a] leaves for its session; from here it can no longer be taken back. */
+    private fun post(sessionId: String, to: String, a: BoardAnswer) {
+        val out = a.copy(step = AnswerStep.Sending, at = clock(), why = null)
+        if (sessionId in atDialog) {
+            return put(sessionId, out.copy(step = AnswerStep.Failed, why = "it has a question of its own open, and would take this as the answer"))
         }
-        // A board that came meanwhile may have settled it.
-        if (state(sessionId).value.of(question)?.step == AnswerStep.Sending) put(sessionId, a.copy(step = step, at = clock(), why = why))
+        val id = try {
+            sender.send(to, a.send, a.rows)
+        } catch (e: Exception) {
+            return put(sessionId, out.copy(step = AnswerStep.Failed, why = "it can't be kept on this phone (${e.message ?: "no space left?"})"))
+        }
+        put(sessionId, out.copy(message = id))
+        follow(sessionId)
     }
 
     /**
@@ -218,8 +259,10 @@ class BoardAnswers(
                 continue
             }
             if (a.step == AnswerStep.Holding) timers.remove(sessionId)?.cancel()
-            when (a.step) {
-                AnswerStep.Holding, AnswerStep.Failed -> dropped += a
+            // Nobody waits for it any more: it must not go later.
+            val back = a.message != null && sender.unsent(a.message) && sender.takeBack(a.message)
+            when {
+                a.step == AnswerStep.Holding || a.step == AnswerStep.Failed || back -> dropped += a
                 // Asked again under the same id: whether the words arrived isn't known, so they stay.
                 else -> if (q == null && a.words != null && words(sessionId, a.question).trim() == a.words) {
                     drafts.clear(DraftKeys.board(sessionId, a.question))
@@ -257,5 +300,6 @@ class BoardAnswers(
         const val SLOW_MS = 2 * 60_000L
 
         internal const val CLOSED_FIRST = "the app was closed first"
+        internal const val TAKEN_BACK = "it was taken back in the chat"
     }
 }

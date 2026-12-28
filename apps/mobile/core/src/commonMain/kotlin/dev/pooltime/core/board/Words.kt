@@ -31,6 +31,7 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
             AnswerStep.Holding -> "${quoted(a.label)} goes to $name in ${secondsLeft(a.at, now)} s"
             // Sent is not taken: that shows only once the question is off the list.
             AnswerStep.Sent -> "${quoted(a.label)} is on its way to $name since ${clockTime(a.at, now, offset)}"
+            AnswerStep.Waiting -> "${quoted(a.label)} is kept on this phone and goes to $name ${a.why}"
             else -> "${quoted(a?.label.orEmpty())} is on its way to $name"
         }
         Stand.Kept -> {

@@ -1,60 +1,79 @@
 package dev.pooltime.core.board
 
-import dev.pooltime.core.net.ApiError
-import dev.pooltime.core.net.causes
-import dev.pooltime.core.net.machineOffline
-import dev.pooltime.core.repo.SessionsRepository
+import dev.pooltime.core.outbox.Delivery
+import dev.pooltime.core.outbox.OutMessage
+import dev.pooltime.core.outbox.OutState
+import dev.pooltime.core.outbox.Outbox
+import dev.pooltime.core.outbox.Surroundings
+import dev.pooltime.core.outbox.WaitsOn
+import dev.pooltime.core.outbox.Why
+import dev.pooltime.core.outbox.deliveryOf
+import dev.pooltime.core.repo.SessionsState
 import dev.pooltime.core.sessions.offlineMark
-import kotlinx.coroutines.CancellationException
-
-/** What came of sending an answer, as far as this device knows. */
-sealed interface SendResult {
-    /** It left for the session, which may be busy and not know it yet. */
-    data object Gone : SendResult
-
-    /** The connection dropped while it was sent, so it may have arrived. */
-    data object Unsure : SendResult
-
-    data class Refused(val why: String) : SendResult
-}
+import dev.pooltime.core.util.nowMs
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 
 /**
- * How an answer gets to its session: the one place a board sends from. Whether the session took it is
- * not this one's to say, only a newer board's.
+ * How answers get to their sessions: the one place a board sends from. They go through the
+ * [Outbox] as any message does, so none is lost on the way, and the session's chat shows them too.
  */
-fun interface AnswerSender {
-    suspend fun send(sessionId: String, text: String): SendResult
-}
+class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<SessionsState>, private val clock: () -> Long = ::nowMs) {
+    /** Told of a message the session's conversation shows, and as which row, before it leaves the outbox. */
+    var onShown: (String, String) -> Unit by outbox::onShown
 
-/** Sends an answer as a plain reply, once. */
-class ReplySender(private val repo: SessionsRepository) : AnswerSender {
-    override suspend fun send(sessionId: String, text: String): SendResult {
-        offlineMark(repo.state.value.snapshot, sessionId)?.let { return SendResult.Refused("${it.machine} is offline") }
-        return try {
-            repo.reply(sessionId, text)
-            SendResult.Gone
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (mayHaveArrived(e)) SendResult.Unsure else SendResult.Refused(e.message ?: "it was refused")
+    /** Something about the messages may have changed. */
+    val changes: Flow<Unit> = combine(outbox.messages, fleet) { _, _ -> }
+
+    /** Keep [text] for session [session] and send it; [known] rows of its conversation are not it. The message's id. */
+    fun send(session: String, text: String, known: Set<String>): String {
+        val s = fleet.value.snapshot?.let { it.sessions + it.offlineSessions }?.firstOrNull { it.sessionId == session }
+        return outbox.add(OutMessage(outbox.id(), session, s?.jobId.orEmpty(), s?.name.orEmpty(), text, createdAt = clock(), known = known)).id
+    }
+
+    /** Send message [id] again; under which id, or null when it is no longer kept. */
+    fun again(id: String, known: Set<String>): String? {
+        val m = find(id) ?: return null
+        val before = outbox.messages.value.mapTo(HashSet()) { it.id }
+        outbox.again(id, known)
+        return if (find(id) != null) id else outbox.messages.value.lastOrNull { it.id !in before && it.text == m.text }?.id
+    }
+
+    /** Take message [id] back; false when it is on its way, or not kept any more. */
+    fun takeBack(id: String): Boolean = outbox.takeBack(id) != null
+
+    /** Whether message [id] surely never left this device. */
+    fun unsent(id: String): Boolean = find(id)?.let { !it.maybe && it.state != OutState.Taken } == true
+
+    /** The message that replaced one with [text], which the chat sent again under another id. */
+    fun successor(text: String, after: Long): String? = outbox.messages.value.lastOrNull { it.text == text && it.createdAt >= after }?.id
+
+    /** Where message [id] is, and why when it waits or failed; null when it is no longer kept. */
+    fun where(id: String): Pair<AnswerStep, String?>? {
+        val m = find(id) ?: return null
+        val s = fleet.value
+        val at = Surroundings(
+            s.snapshot?.sessions?.firstOrNull { it.sessionId == m.session }, offlineMark(s.snapshot, m.session), s.link,
+            question = false, reaches = false, now = clock(),
+        )
+        return when (val d = deliveryOf(m, at)) {
+            Delivery.Sending -> AnswerStep.Sending to null
+            is Delivery.Waiting -> AnswerStep.Waiting to when (val on = d.on) {
+                WaitsOn.Connection -> "once this phone is connected again"
+                is WaitsOn.Machine -> "once ${on.name} is back"
+                WaitsOn.Question -> "once its own question is answered"
+                is WaitsOn.Another -> "with the next try"
+            }
+            is Delivery.Refused -> AnswerStep.Failed to when (val why = d.why) {
+                Why.Gone -> "the session is gone"
+                Why.QuestionOver -> "it moved on"
+                is Why.Said -> why.text
+            }
+            Delivery.Unsure -> AnswerStep.Unsure to null
+            is Delivery.Held, Delivery.NotSeen -> AnswerStep.Sent to null
         }
     }
 
-    private fun mayHaveArrived(e: Exception): Boolean = when (e) {
-        is ApiError.Unreachable -> e.causes().none { c ->
-            NEVER_CONNECTED.any { c::class.simpleName.orEmpty().contains(it) } || NEVER_CONNECTED_IOS.any { c.message.orEmpty().contains(it) }
-        }
-        is ApiError.Decode -> true
-        // The server or a proxy gave up waiting for the machine.
-        is ApiError.Server -> (e.status == 502 || e.status == 504) && !e.machineOffline()
-        else -> false
-    }
-
-    private companion object {
-        /** Network failures before anything could be sent, by class name (each platform has its own). */
-        val NEVER_CONNECTED = listOf("ConnectTimeout", "ConnectException", "UnknownHost", "NoRouteToHost", "UnresolvedAddress")
-
-        /** The same from NSURLSession: no internet, no such host, nobody listens. */
-        val NEVER_CONNECTED_IOS = listOf("Code=-1009", "Code=-1003", "Code=-1004")
-    }
+    private fun find(id: String): OutMessage? = outbox.messages.value.firstOrNull { it.id == id }
 }

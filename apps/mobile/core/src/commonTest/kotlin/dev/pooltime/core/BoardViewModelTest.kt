@@ -1,5 +1,6 @@
 package dev.pooltime.core
 
+import dev.pooltime.core.board.AnswerSender
 import dev.pooltime.core.board.AnswerStep
 import dev.pooltime.core.board.BoardAnswers
 import dev.pooltime.core.board.BoardCache
@@ -7,10 +8,12 @@ import dev.pooltime.core.board.BoardInfo
 import dev.pooltime.core.board.BoardPictures
 import dev.pooltime.core.board.Boards
 import dev.pooltime.core.board.PictureState
-import dev.pooltime.core.board.ReplySender
+import dev.pooltime.core.board.standLine
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.outbox.Outbox
+import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
@@ -102,21 +105,26 @@ class BoardViewModelTest {
         val repo = SessionsRepository(conn, scope.backgroundScope, cache = files, clock = clock)
         var drafts = DraftStore(driver, scope.backgroundScope)
         var online = true
+        var once = false
+        var hook: String? = null
+        var outbox = outbox()
+        private fun outbox() = Outbox(driver, repo, scope.backgroundScope, clock)
 
         init {
             Dispatchers.setMain(StandardTestDispatcher(scope.testScheduler))
         }
 
         private var boards = boards()
-        private fun boards() = Boards(BoardAnswers(ReplySender(repo), drafts, scope.backgroundScope, clock), BoardCache(files), BoardPictures(conn, scope.backgroundScope))
+        private fun boards() = Boards(BoardAnswers(AnswerSender(outbox, repo.state, clock), drafts, scope.backgroundScope, clock), BoardCache(files), BoardPictures(conn, scope.backgroundScope))
 
         private fun row() = FleetSession(
             machine = "mini-1", sessionId = "s1", jobId = "s1", name = "shop assistant", state = SessionState.Working,
-            board = BoardInfo("shop", 3, "$version", "/home/user/board.json"),
+            board = BoardInfo("shop", 3, "$version", "/home/user/board.json"), dialogHook = hook,
         )
 
         private fun snapshot() = Snapshot(
-            machines = listOf(MachineInfo(name = "mini-1", online = online)),
+            machines = listOf(MachineInfo(name = "mini-1", online = online, capabilities = if (once) listOf(Capability.REPLY_ONCE) else emptyList())),
+            serverCapabilities = if (once) listOf(Capability.REPLY_ONCE) else emptyList(),
             sessions = if (online) listOf(row()) else emptyList(),
             offlineSessions = if (online) emptyList() else listOf(row().copy(offlineSince = 1)),
         )
@@ -148,6 +156,7 @@ class BoardViewModelTest {
         fun restart(): BoardViewModel {
             drafts.flush()
             drafts = DraftStore(driver, scope.backgroundScope)
+            outbox = outbox()
             boards = boards()
             return open(start = false)
         }
@@ -266,14 +275,14 @@ class BoardViewModelTest {
     fun aRefusedAnswerComesBackAndGoesAgain() = runTest {
         val f = Fleet(this)
         val vm = f.open()
-        f.replyStatus = HttpStatusCode.NotFound
-        f.replyBody = """{"error":"machine mini-1 is offline (or still reconnecting)"}"""
+        f.replyStatus = HttpStatusCode.BadRequest
+        f.replyBody = """{"error":"mini-1 did not take it"}"""
         vm.say(vm.question("Q1"), "make it blue")
         advanceTimeBy(5_100)
         runCurrent()
         val a = assertNotNull(vm.answer("Q1"))
         assertEquals(AnswerStep.Failed, a.step)
-        assertTrue(a.why!!.contains("offline"))
+        assertTrue(a.why!!.contains("did not take it"))
         // Its question needs an answer again, in its place, and the screen stays where it was.
         assertEquals(listOf("Q1", "Q2", "Q3"), vm.now.asks.map { it.id })
         assertEquals("Q2", vm.shown)
@@ -285,6 +294,114 @@ class BoardViewModelTest {
         runCurrent()
         assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step)
         assertEquals(listOf("Q1: make it blue", "Q1: make it blue"), f.replies)
+        assertEquals(1, f.outbox.messages.value.size)
+    }
+
+    @Test
+    fun anAnswerThatCannotGoYetIsKeptAndGoesByItself() = runTest {
+        val f = Fleet(this)
+        val vm = f.open()
+        f.replyStatus = HttpStatusCode.NotFound
+        f.replyBody = """{"error":"machine mini-1 is offline (or still reconnecting)"}"""
+        vm.say(vm.question("Q1"), "make it blue")
+        vm.leave()
+        runCurrent()
+        // Its owner is done with it, and it says that it has not gone.
+        assertEquals(AnswerStep.Waiting, vm.answer("Q1")?.step)
+        assertEquals("“make it blue” is kept on this phone and goes to shop with the next try", standLine(vm.now.items.first { it.id == "Q1" }, "shop", 0))
+        assertEquals(listOf("Q2", "Q3"), vm.now.asks.map { it.id })
+        f.replyStatus = HttpStatusCode.OK
+        f.replyBody = """{"machine":"mini-1","result":{"ok":true}}"""
+        // The app being closed in between changes nothing.
+        val again = f.restart()
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals(AnswerStep.Sent, again.answer("Q1")?.step)
+    }
+
+    @Test
+    fun anAnswerThatHasNotGoneIsNotSentOnceNobodyAsks() = runTest {
+        val f = Fleet(this)
+        val vm = f.open()
+        f.online = false
+        vm.say(vm.question("Q1"), "make it blue")
+        f.push()
+        advanceTimeBy(5_100)
+        runCurrent()
+        assertEquals(AnswerStep.Waiting, vm.answer("Q1")?.step)
+        f.online = true
+        f.hook = "t9" // Still not: it would answer the session's own question.
+        f.push()
+        advanceTimeBy(60_000)
+        assertEquals("once its own question is answered", vm.answer("Q1")?.why)
+        f.writes(q("Q2"), q("Q3"))
+        f.hook = null
+        f.push()
+        advanceTimeBy(60_000)
+        assertEquals(emptyList(), f.replies)
+        assertEquals("make it blue", vm.now.items.firstNotNullOf { it.unsent }.words)
+        assertEquals(emptyList(), f.outbox.messages.value)
+    }
+
+    @Test
+    fun whatIsDoneWithItInTheChatShows() = runTest {
+        val f = Fleet(this)
+        val vm = f.open()
+        f.refuse = { throw IllegalStateException("connection reset") }
+        vm.yes("Q1")
+        vm.yes("Q2")
+        vm.leave()
+        runCurrent()
+        assertEquals(listOf(AnswerStep.Unsure, AnswerStep.Unsure), listOf("Q1", "Q2").map { vm.answer(it)?.step })
+        val (one, two) = f.outbox.messages.value
+        // The conversation shows the first after all.
+        f.outbox.arrived("s1", mapOf(one.id to "row1"))
+        runCurrent()
+        assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step)
+        // The second is sent again from its bubble.
+        f.refuse = null
+        f.outbox.again(two.id)
+        runCurrent()
+        assertEquals(AnswerStep.Sent, vm.answer("Q2")?.step)
+        assertEquals(listOf("Q3"), vm.now.asks.map { it.id })
+        // Not taken for long: sent again, and the row of the first try is not it.
+        vm.again("Q1")
+        runCurrent()
+        assertEquals(setOf("row1"), f.outbox.messages.value.last().known)
+        assertEquals(listOf("Q1: 1", "Q2: 1", "Q2: 1", "Q1: 1"), f.replies)
+    }
+
+    @Test
+    fun anAnswerDeletedInTheChatIsNotOnItsWay() = runTest {
+        val f = Fleet(this)
+        val vm = f.open()
+        f.replyStatus = HttpStatusCode.NotFound
+        f.replyBody = """{"error":"machine mini-1 is offline (or still reconnecting)"}"""
+        vm.yes("Q1")
+        vm.leave()
+        runCurrent()
+        val kept = assertNotNull(f.outbox.takeBack(f.outbox.messages.value.single().id))
+        runCurrent()
+        assertEquals(AnswerStep.Failed, vm.answer("Q1")?.step)
+        f.outbox.putBack(kept)
+        runCurrent()
+        assertEquals(AnswerStep.Waiting, vm.answer("Q1")?.step)
+    }
+
+    @Test
+    fun aServerThatDeliversOnceIsSentItAgainByItself() = runTest {
+        val f = Fleet(this)
+        f.once = true
+        val vm = f.open()
+        f.refuse = { throw IllegalStateException("connection reset") }
+        vm.yes("Q1")
+        vm.leave()
+        runCurrent()
+        assertEquals(AnswerStep.Waiting, vm.answer("Q1")?.step)
+        f.refuse = null
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step)
     }
 
     @Test
@@ -386,7 +503,8 @@ class BoardViewModelTest {
         advanceTimeBy(5_100)
         runCurrent()
         assertEquals(emptyList(), f.replies)
-        assertEquals("mini-1 is offline", vm.answer("Q1")?.why)
+        assertEquals(AnswerStep.Waiting, vm.answer("Q1")?.step)
+        assertEquals("once mini-1 is back", vm.answer("Q1")?.why)
     }
 
     @Test
