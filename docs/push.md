@@ -183,16 +183,19 @@ Code's own answer says "Mobile push not sent" unless Remote Control is on, or "N
 active in the session's terminal, which an open `pooltime view` is to it. Only sessions the fleet lists can
 send it.
 
-- It takes the place of the session's notification on the phone. At most 200 characters are kept.
-- It is never dropped, only delayed. While you are at a view it waits, and goes once you have been away
-  `idle_after`, whatever you did at the view: that you typed there doesn't say you saw it. `min_interval` and
-  the limits delay it too. A send that fails is tried again for a day, at longer and longer intervals.
-- Several of one session that wait go as one, the newest first.
-- When the session asks a question or raises a flag meanwhile, that goes first, and the news once it is over, or
-  10 minutes later in its place.
-- It outlasts a restart of the fleet server, and goes (and stays on the phone) also when its session has been
-  removed. Tagging the session automated drops it.
-- A finish within 10 minutes after it is left out on a phone that still shows the news: it would replace what you
+- It takes the place of the session's notification on the phone, and stays there, also when a question it
+  replaced is answered or the session is removed. At most 200 characters are kept.
+- It is delayed, never dropped, until each phone has it. While you are at a view it waits, and goes once you have
+  been away `idle_after`, whatever you did at the view: that you typed there doesn't say you saw it.
+  `min_interval` and the limits delay it too. A send that fails is tried again, at longer and longer intervals.
+  Only what no phone took for a week is forgotten.
+- What a phone has not got yet of a session's news comes as one, the newest first ("and 2 more" for what there is
+  no room for).
+- When the session asks a question or raises a flag while news waits, that goes first, and the news once it is
+  over, or 10 minutes later in its place. News told after the question goes at once, with what waited.
+- It outlasts a restart of the fleet server, and goes also when its session has been removed. Tagging the session
+  automated drops it.
+- A reminder waits until it has been there for 10 minutes. A finish within 10 minutes after it is left out on a phone that still shows the news: it would replace what you
   should read. A phone where the news was replaced or removed, or never came, gets the finish.
 
 `min_interval` counts per phone and session. A flag or news within it waits. A question or finish
@@ -250,7 +253,7 @@ profile ([fleet.md](fleet.md#profiles)), each notification shows the session's p
 iOS subtitle, the Android app's sub-text; older Android apps show "Work · fix-login needs your
 input") and the profile is the group; generic wording never names it, and the group is then
 `pooltime`. **With `include_names` your lock screen can show words an agent wrote**: what a flag asks for (up to
-120 characters) and the message of a `PushNotification` (up to 200, or 600 for several that waited). For a script's flag they
+120 characters) and the message of a `PushNotification` (up to 200, more when several waited). For a script's flag they
 are the shell check's. Without it, never. Question, transcript and file text is never in a push.
 
 What else talks to Firebase: only messaging. The Android app turns off Firebase Analytics, FCM
