@@ -34,6 +34,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -137,7 +138,7 @@ fun PictureViewer(
     LaunchedEffect(pager) { snapshotFlow { pager.settledPage }.collect(onPage) }
     val shown = q.pictures[pager.currentPage.coerceIn(0, q.pictures.lastIndex)]
     var menu by remember { mutableStateOf(false) }
-    Column(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).testTag(PICTURE_VIEWER)) {
+    Surface(modifier.fillMaxSize().testTag(PICTURE_VIEWER), color = MaterialTheme.colorScheme.background) { Column {
         // Not the app bar: a caption shows whole, on as many lines as it takes.
         Row(
             Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)).heightIn(min = 64.dp).padding(horizontal = Spacing.xs),
@@ -196,7 +197,7 @@ fun PictureViewer(
             }
         }
         if (answers != null) answers()
-    }
+    } }
 }
 
 /** More pictures than this have no dots: the title counts them. */

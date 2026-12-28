@@ -268,7 +268,8 @@ class BoardTest {
 
     @Test
     fun ownWordsStayUntilTheyArrived() {
-        server.refusal = "the disk of mini-1 is full"
+        server.refusal = "mini-1 did not take it"
+        server.refusalStatus = io.ktor.http.HttpStatusCode.BadRequest
         show()
         shown("Build the cart card like this?")
         rule.onNodeWithTag(OWN_WORDS).performTextInput("Only with the price on top")
@@ -277,10 +278,12 @@ class BoardTest {
         until("tried") { replies.isNotEmpty() }
         rule.onNodeWithTag(FOR_YOU_TAB).performClick()
         tagged(FAILED_BAR)
+        inside(FAILED_BAR, "Not sent: ").assertIsDisplayed()
         shot("failed-light")
         inside(FAILED_BAR, "Show").performClick()
         shown("Build the cart card like this?")
         shown("Only with the price on top")
+        shot("failed-question-light")
         server.refusal = null
         rule.onNode(hasText("Send again") or hasText("Try again")).performClick()
         until("again") { replies.size == 2 }
@@ -416,6 +419,19 @@ class BoardTest {
         until("the other session") { rule.onAllNodesWithTag(QUESTION_PANE).fetchSemanticsNodes().isEmpty() }
         rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
         shown("Question 1 of 3")
+    }
+
+    @Test
+    @Config(qualifiers = "w851dp-h882dp-xhdpi")
+    fun unfoldedTheLastAnswerCanBeTakenBackToo() {
+        server.with(cards)
+        show()
+        shown("Question 1 of 1")
+        tap("Later")
+        tagged(CALM)
+        inside(HOLD_BAR, "Undo").performClick()
+        shown("Question 1 of 1")
+        assertEquals(emptyList<String>(), replies)
     }
 
     @Test

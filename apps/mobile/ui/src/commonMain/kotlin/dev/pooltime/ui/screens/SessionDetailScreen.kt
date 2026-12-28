@@ -396,15 +396,19 @@ fun SessionDetailScreen(
         vm.saveNow()
     }
     val openPath: (String) -> Unit = { links.open(FILE_LINK + it) }
+    // The composer where For you has it: what became of the answers stands over it.
+    val composerForYou: @Composable (Modifier) -> Unit = { mod ->
+        Column(mod) {
+            if (!typing && forYou.tab == BoardTab.ForYou) NewsBars(board, answerActions)
+            composerBox(Modifier)
+        }
+    }
     // In the composer's place on For you: the answers to the question shown.
     val answersBox: @Composable (Boolean, Boolean) -> Unit = { viewer, fill ->
         val mod = if (fill) Modifier.fillMaxSize() else Modifier
         when {
             !board.loaded || s == null -> {}
-            dialog || forYou.calm -> Column(mod) {
-                if (!typing) NewsBars(board, answerActions)
-                composerBox(Modifier)
-            }
+            dialog || forYou.calm -> composerForYou(mod)
             else -> AnswerArea(board, answerActions, forYou.focus, typing, mod, viewer = viewer)
         }
     }
@@ -543,7 +547,7 @@ fun SessionDetailScreen(
         },
         // Side by side, one for both panes ([BoardPanes]).
         snackbarHost = { if (!(hasBoard && forYou.wide)) SnackbarHost(snackbar) },
-        bottomBar = { if (withComposer) { if (questions) answersBox(false, false) else composerBox(Modifier) } },
+        bottomBar = { if (withComposer) { if (questions) answersBox(false, false) else if (part == SessionPart.Chat) composerForYou(Modifier) else composerBox(Modifier) } },
     ) { pad ->
         if (questions && s != null) {
             if (forYou.wide) QuestionsPane(board, boardVm, forYou, Modifier.padding(pad))
@@ -600,7 +604,7 @@ fun SessionDetailScreen(
             detail = {
                 // Its own question shows with the conversation it comes from.
                 if (forYou.chatBeside || dialog) {
-                    TabletopSplit(normal = { screen(true, SessionPart.Chat) }, top = { screen(false, SessionPart.Chat) }, bottom = { composerBox(Modifier.fillMaxSize()) })
+                    TabletopSplit(normal = { screen(true, SessionPart.Chat) }, top = { screen(false, SessionPart.Chat) }, bottom = { composerForYou(Modifier.fillMaxSize()) })
                 } else {
                     val question: @Composable (Boolean) -> Unit = { QuestionPane(board, boardVm, forYou, links, openPath, onOpenSession, typing) { if (it) answersBox(false, false) } }
                     TabletopSplit(normal = { question(true) }, top = { question(false) }, bottom = { answersBox(false, true) })

@@ -44,6 +44,9 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     @Volatile
     var refusal: String? = null
 
+    @Volatile
+    var refusalStatus = HttpStatusCode.InternalServerError
+
     /** The files on its machines, by path. */
     val files = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
 
@@ -80,7 +83,7 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
                 ?: respond("""{"error":"no such file"}""", HttpStatusCode.NotFound, json)
             req.method == HttpMethod.Post && "/sessions/" in path -> {
                 sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
-                refusal?.let { respond("""{"error":"$it"}""", HttpStatusCode.InternalServerError, json) }
+                refusal?.let { respond("""{"error":"$it"}""", refusalStatus, json) }
                     ?: respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, json)
             }
             else -> respond("""{"error":"not here"}""", HttpStatusCode.NotFound, json)

@@ -3,14 +3,17 @@ package dev.pooltime.ui.screens.board
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -58,6 +61,8 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -138,7 +143,6 @@ fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocus, typing
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, viewer: Boolean) {
     var hidden by rememberSaveable(q.id, viewer) { mutableStateOf(false) }
@@ -170,7 +174,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
     val given = item.answer
     val on = !ui.offline
     // Never more than this much of the screen: past it the answers scroll, none is cut.
-    val most = windowShare(if (viewer) 0.5f else 0.6f, max = Dp.Infinity, min = 140.dp)
+    val most = windowShare(0.5f, max = Dp.Infinity, min = 140.dp)
     Column(
         Modifier.fillMaxWidth().heightIn(max = most).verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp).padding(top = if (viewer) 0.dp else 10.dp, bottom = 10.dp),
@@ -208,23 +212,47 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
                 Text(q.why, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Spacing.xs))
             }
             if (others.isNotEmpty() || !writing) {
-                // Two short ones share a row; a long one has its own and wraps.
-                FlowRow(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.s),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.s),
-                    maxItemsInEachRow = if (writing) 2 else 3,
-                ) {
-                    others.forEach { o ->
-                        Option(o, on, filled = false, marked = given?.option == o.label, modifier = Modifier.weight(1f).fillMaxRowHeight(), showDescription = !viewer) { actions.onPick(q, o) }
-                    }
-                    if (!writing) {
+                Others(others, pencil = !writing, showDescription = !viewer, onWrite = { writing = true }) { o, m ->
+                    Option(o, on, filled = false, marked = given?.option == o.label, modifier = m, showDescription = !viewer) { actions.onPick(q, o) }
+                }
+            }
+        }
+        if (writing) OwnWords(q, on, actions, focus, takeFocus = viewer)
+    }
+}
+
+/**
+ * The options besides the pick: two share a row where both labels fit on one line there; a longer
+ * one has a row of its own and wraps. [pencil]: the way to one's own words, at the end of the last.
+ */
+@Composable
+private fun Others(others: List<BoardOption>, pencil: Boolean, showDescription: Boolean, onWrite: () -> Unit, option: @Composable (BoardOption, Modifier) -> Unit) {
+    val measurer = rememberTextMeasurer()
+    val style = optionStyle()
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val whole = with(LocalDensity.current) { (maxWidth - if (pencil) PencilWidth + Spacing.s else 0.dp).roundToPx() }
+        val gap = with(LocalDensity.current) { Spacing.s.roundToPx() }
+        val sides = with(LocalDensity.current) { (OptionSides * 2).roundToPx() }
+        val rows = remember(others, whole, style, showDescription) {
+            fun short(o: BoardOption) = (!showDescription || o.description.isBlank()) && measurer.measure(o.label, style).size.width <= (whole - gap) / 2 - sides
+            val out = mutableListOf<List<BoardOption>>()
+            for (o in others) {
+                val last = out.lastOrNull()?.singleOrNull()
+                if (last != null && short(last) && short(o)) out[out.lastIndex] = listOf(last, o) else out += listOf(o)
+            }
+            out.toList()
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
+            rows.ifEmpty { listOf(emptyList()) }.forEachIndexed { i, row ->
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                    row.forEach { option(it, Modifier.weight(1f).fillMaxHeight()) }
+                    if (pencil && i == maxOf(rows.lastIndex, 0)) {
                         Surface(
-                            onClick = { writing = true },
+                            onClick = onWrite,
                             shape = OptionShape,
                             color = Color.Transparent,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier.heightIn(min = 48.dp).width(56.dp).fillMaxRowHeight(),
+                            modifier = Modifier.heightIn(min = 48.dp).width(PencilWidth).fillMaxHeight(),
                         ) {
                             Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.Edit, "In my own words", Modifier.size(20.dp)) }
                         }
@@ -232,9 +260,14 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
                 }
             }
         }
-        if (writing) OwnWords(q, on, actions, focus, takeFocus = viewer)
     }
 }
+
+private val PencilWidth = 56.dp
+private val OptionSides = 18.dp
+
+@Composable
+private fun optionStyle() = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
 
 private val OptionShape = RoundedCornerShape(24.dp)
 
@@ -261,7 +294,7 @@ private fun Option(
         modifier = modifier.heightIn(min = 48.dp),
     ) {
         Column(
-            Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+            Modifier.padding(horizontal = OptionSides, vertical = 10.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = if (tag != null || (showDescription && o.description.isNotBlank())) Alignment.Start else Alignment.CenterHorizontally,
         ) {
@@ -330,7 +363,7 @@ private fun StandPanel(ui: BoardUi, item: BoardItem, actions: AnswerActions) {
     val a = item.answer
     val now = rememberNow(a?.step == AnswerStep.Holding)
     Column(
-        Modifier.fillMaxWidth().heightIn(max = windowShare(0.6f, max = Dp.Infinity, min = 140.dp)).verticalScroll(rememberScrollState())
+        Modifier.fillMaxWidth().heightIn(max = windowShare(0.5f, max = Dp.Infinity, min = 140.dp)).verticalScroll(rememberScrollState())
             .padding(horizontal = Spacing.edge, vertical = Spacing.m),
         verticalArrangement = Arrangement.spacedBy(Spacing.s),
     ) {

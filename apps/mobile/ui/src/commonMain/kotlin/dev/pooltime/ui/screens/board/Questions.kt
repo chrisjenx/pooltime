@@ -57,6 +57,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pooltime.core.board.AnswerStep
@@ -172,8 +173,9 @@ internal fun placeOf(ui: BoardUi, item: BoardItem): String = when (item.stand) {
 }
 
 @Composable
-internal fun AskerLine(ui: BoardUi, item: BoardItem, now: Long, onOpenSession: (String) -> Unit, modifier: Modifier = Modifier) {
-    val q = item.question ?: return
+internal fun AskerLine(ui: BoardUi, item: BoardItem, now: Long, onOpenSession: (String) -> Unit, modifier: Modifier = Modifier, room: Dp = Spacing.s) {
+    // Empty for one that is no longer asked: what stands beside it keeps its place.
+    val q = item.question ?: return Spacer(modifier)
     val from: Asker? = q.from?.takeIf { it.name.isNotBlank() }
     val style = MaterialTheme.typography.labelMedium
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
@@ -185,7 +187,7 @@ internal fun AskerLine(ui: BoardUi, item: BoardItem, now: Long, onOpenSession: (
                 color = if (open) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false).then(if (open) Modifier.clickable(onClickLabel = "Open the session") { onOpenSession(from.session) } else Modifier).padding(vertical = Spacing.s),
+                modifier = Modifier.weight(1f, fill = false).then(if (open) Modifier.clickable(onClickLabel = "Open the session") { onOpenSession(from.session) } else Modifier).padding(vertical = room),
             )
         }
         val old = age(now, q.at)

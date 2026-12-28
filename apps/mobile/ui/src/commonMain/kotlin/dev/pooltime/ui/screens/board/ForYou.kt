@@ -42,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
 import dev.pooltime.core.board.Unsent
 import dev.pooltime.core.vm.BoardUi
@@ -219,7 +220,7 @@ fun QuestionsPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, modifier: Mod
         if (!ui.loaded) return@Column NoListYet(ui, vm::reload)
         val bottom = WindowInsets.navigationBars.only(WindowInsetsSides.Bottom).asPaddingValues()
         QuestionList(
-            ui, now, ui.current?.id.takeIf { !forYou.chatBeside }, forYou::select, contentPadding = bottom,
+            ui, now, ui.current?.id.takeIf { !forYou.chatBeside }, forYou::select, contentPadding = bottom, barShown = true,
             header = if (forYou.calm) { { CalmHeader(ui) } } else null,
         )
     }
@@ -247,7 +248,7 @@ fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHan
                 title = {
                     Column {
                         Text(if (item.stand == Stand.Asks) "Question ${placeOf(ui, item)}" else placeOf(ui, item), maxLines = 1)
-                        if (!typing) AskerLine(ui, item, now, onOpenSession)
+                        if (!typing) AskerLine(ui, item, now, onOpenSession, room = 0.dp)
                     }
                 },
                 expandedHeight = barHeight(lines = if (typing || item.question == null) 1 else 2, compact = typing),
