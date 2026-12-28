@@ -540,7 +540,9 @@ answers = true                    # false: an answer from a view goes as one tex
 [prompts]                         # see "Entering a worktree without asking"
 own_worktrees = false             # true: entering a worktree of the same project needs no yes, in
                                   # any project; ["owner/repo"]: in these GitHub projects
+                                  # (`pooltime agent set --own-worktrees off|all|OWNER/REPO,...`)
 answers = false                   # true: a view can allow or deny a prompt, see "Allow and Deny from a view"
+                                  # (`pooltime agent set --prompt-answers on|off`)
 
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
@@ -795,6 +797,8 @@ A project is the one that `origin` of its main checkout names. A session can cha
 list is a convenience and no guard against a session that does. A repository whose name starts with a dot, such as
 `.github`, can't be listed. It is off until you set it, and a change counts from the
 next prompt on, without a restart. `pooltime agent doctor` says what it covers, and names what is no project.
+`pooltime agent set --own-worktrees off|all|OWNER/REPO[,OWNER/REPO...]` sets it (a list replaces the one there; it
+refuses what is no project) and, given alone, leaves the rest of the file, its comments too, as it is.
 
 **What you give up.** Entering a worktree gives the session write access there and loads that folder's `CLAUDE.md`,
 settings and hooks. A stranger's pull request that somebody checked out is a worktree of your project, too: with this
@@ -835,7 +839,8 @@ machine, and the agent restarted, the owner's views can answer without opening t
 answers = true
 ```
 
-It is off until you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
+`pooltime agent set --prompt-answers on|off` sets it, and `pooltime agent doctor` says where it stands. It is off until
+you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
 once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far this is the agent's and the server's part: `pooltime view` and the phone app
 don't have the two buttons yet, and only name the session as one that needs input, as always.
 

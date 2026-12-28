@@ -99,7 +99,8 @@ pub enum AgentCmd {
         #[arg(long, num_args = 2, allow_hyphen_values = true, value_names = ["SLUG_OR_DIR", "REPO"], conflicts_with_all = ["dir", "server", "seed", "join", "off", "confirm_deletes", "secrets_profile"])]
         adopt_memory: Option<Vec<String>>,
     },
-    /// Change this machine's agent settings (applied the next time the agent starts).
+    /// Change this machine's agent settings (applied the next time the agent starts, but
+    /// `--own-worktrees` and `--prompt-answers off` count from the next prompt on).
     Set {
         /// Command that runs Claude Code here, as one quoted string split on whitespace, e.g.
         /// `--claude "env CLAUDE_CONFIG_DIR=/x claude"`.
@@ -174,6 +175,17 @@ pub enum AgentCmd {
         /// docs/fleet.md.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         peers: Option<bool>,
+        /// Answer yes by itself when a session or its subagent enters a worktree of its own
+        /// project: `off`, `all` (every project on this machine) or GitHub projects,
+        /// `OWNER/REPO[,OWNER/REPO...]` (replaces the list). Counts from the next prompt on,
+        /// with no restart. See "Entering a worktree without asking" in docs/fleet.md.
+        #[arg(long, value_name = "off|all|OWNER/REPO[,...]", value_parser = parse_own_worktrees)]
+        own_worktrees: Option<crate::fleet::agent::config::OwnWorktrees>,
+        /// Let a view allow or deny a permission prompt (`on`) or not (`off`, the default). Off
+        /// counts from the next prompt on; on needs the agent restarted. See "Allow and Deny
+        /// from a view" in docs/fleet.md.
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        prompt_answers: Option<bool>,
     },
     /// MCP servers the fleet server signs in to once for every machine (`pooltime server mcp`):
     /// sign one in again from here, list them, or choose whether this machine uses them
@@ -547,6 +559,54 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
         "on" => Ok(true),
         "off" => Ok(false),
         _ => Err("expected on or off".into()),
+    }
+}
+
+/// `--own-worktrees`: `off`, `all` or a list of GitHub projects (`OWNER/REPO`, comma-separated).
+fn parse_own_worktrees(s: &str) -> Result<crate::fleet::agent::config::OwnWorktrees, String> {
+    use crate::fleet::agent::config::OwnWorktrees;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" => return Ok(OwnWorktrees::All(false)),
+        "all" => return Ok(OwnWorktrees::All(true)),
+        _ => {}
+    }
+    let mut projects: Vec<String> = Vec::new();
+    for p in s.split(',').map(str::trim) {
+        if !crate::fleet::proto::valid_github_project(p) {
+            return Err(if p.is_empty() {
+                "name `off`, `all` or GitHub projects as OWNER/REPO, separated by commas".into()
+            } else {
+                format!(
+                    "`{p}` is no GitHub project: write OWNER/REPO (a name that starts with a dot \
+                     can't be listed), or `off` or `all`"
+                )
+            });
+        }
+        if !projects.iter().any(|q| q.eq_ignore_ascii_case(p)) {
+            projects.push(p.to_owned());
+        }
+    }
+    Ok(OwnWorktrees::Of(projects))
+}
+
+/// What `agent set --own-worktrees` says it did.
+fn describe_own_worktrees(on: &crate::fleet::agent::config::OwnWorktrees) -> String {
+    use crate::fleet::agent::config::OwnWorktrees;
+    let counts = "counts from the next prompt on, no restart needed";
+    match on {
+        OwnWorktrees::All(false) => {
+            format!("own worktrees off: Claude Code's question to enter one reaches you again ({counts})")
+        }
+        OwnWorktrees::All(true) => format!(
+            "own worktrees on in every project on this machine ({counts})\n\
+             warning: a worktree holding somebody else's pull request is the project's own, too: a session \
+             enters it without asking you and loads its CLAUDE.md, settings and hooks"
+        ),
+        OwnWorktrees::Of(projects) => format!(
+            "own worktrees on in {} ({counts})",
+            projects.join(", ")
+        ),
+        OwnWorktrees::Unknown(_) => String::new(),
     }
 }
 
@@ -2257,8 +2317,37 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             auto_update,
             auto_respawn,
             peers,
+            own_worktrees,
+            prompt_answers,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
+            let prompts = agent::config::PromptsChange {
+                own_worktrees,
+                answers: prompt_answers,
+            };
+            // Only these: the file is edited as written, with its comments (`save` writes it anew).
+            let only_prompts = !prompts.is_empty()
+                && claude.is_none()
+                && claude_config_dir.is_none()
+                && ssh.is_none()
+                && repos.is_empty()
+                && repo_roots.is_empty()
+                && probe.is_none()
+                && profiles.is_empty()
+                && share_hidden.is_empty()
+                && project_colors.is_empty()
+                && role.is_none()
+                && location.is_none()
+                && capacity.is_none()
+                && auto_update.is_none()
+                && auto_respawn.is_none()
+                && peers.is_none();
+            if let Some(on) = &prompts.own_worktrees {
+                cfg.prompts.own_worktrees = on.clone();
+            }
+            if let Some(on) = prompts.answers {
+                cfg.prompts.answers = on;
+            }
             if let Some(on) = auto_update {
                 cfg.auto_update = on;
             }
@@ -2330,8 +2419,24 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 let home = crate::config::home_dir().context("HOME is not set")?;
                 set_share_hidden(&mut cfg, share_hidden, &home)?;
             }
-            cfg.save(&dir)?;
+            if only_prompts {
+                AgentConfig::save_prompts(&dir, &prompts)?;
+            } else {
+                cfg.save(&dir)?;
+            }
             println!("saved {}", AgentConfig::path(&dir).display());
+            if let Some(on) = &prompts.own_worktrees {
+                println!("{}", describe_own_worktrees(on));
+            }
+            match prompts.answers {
+                Some(true) => println!(
+                    "prompt answers on: a view can allow or deny a permission prompt (restart the agent to apply)"
+                ),
+                Some(false) => println!(
+                    "prompt answers off: a prompt is the session's again from the next one on, no restart needed"
+                ),
+                None => {}
+            }
             if sharing {
                 println!("{}", describe_share_hidden(&cfg));
             }
@@ -2936,6 +3041,38 @@ mod tests {
         c.location = Some(MachineLocation::Local);
         assert!(!apply_headless_location(&mut c, true));
         assert_eq!(c.location, Some(MachineLocation::Local));
+    }
+
+    #[test]
+    fn own_worktrees_flag_values() {
+        use crate::fleet::agent::config::OwnWorktrees as O;
+        assert_eq!(parse_own_worktrees("off"), Ok(O::All(false)));
+        assert_eq!(parse_own_worktrees("all"), Ok(O::All(true)));
+        assert_eq!(parse_own_worktrees("ALL"), Ok(O::All(true)));
+        assert_eq!(
+            parse_own_worktrees("acme/shop"),
+            Ok(O::Of(vec!["acme/shop".into()]))
+        );
+        assert_eq!(
+            parse_own_worktrees("acme/shop, acme/api,ACME/Shop"),
+            Ok(O::Of(vec!["acme/shop".into(), "acme/api".into()]))
+        );
+        for bad in [
+            "app",
+            "acme/.github",
+            "acme/shop,app",
+            "",
+            "acme/shop,",
+            "on",
+            "a/b/c",
+        ] {
+            let err = parse_own_worktrees(bad).unwrap_err();
+            assert!(!err.is_empty(), "{bad}");
+        }
+        let err = parse_own_worktrees("acme/shop,app").unwrap_err();
+        assert!(err.contains("`app` is no GitHub project"), "{err}");
+        assert!(describe_own_worktrees(&O::All(true)).contains("somebody else's pull request"));
+        assert!(!describe_own_worktrees(&O::Of(vec!["a/b".into()])).contains("warning"));
     }
 
     #[test]

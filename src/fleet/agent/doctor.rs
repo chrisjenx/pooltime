@@ -129,6 +129,19 @@ pub fn check_own_worktrees(on: &OwnWorktrees) -> Check {
     }
 }
 
+/// Whether a view can allow or deny a permission prompt of a session here (`[prompts] answers`).
+pub fn check_prompt_answers(on: bool) -> Check {
+    if on {
+        Check::ok("permission prompts: a view can allow or deny them ([prompts] answers is on)")
+    } else {
+        Check {
+            mark: Mark::Info,
+            text: "permission prompts: answered in the session only ([prompts] answers is off)"
+                .into(),
+        }
+    }
+}
+
 /// Every check, the network ones included (the fleet server, the inference endpoint).
 pub async fn run(cfg: &AgentConfig) -> Report {
     let home = crate::config::home_dir().unwrap_or_default();
@@ -181,6 +194,7 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     lines.extend(check_shell_waits(cfg, &cc, &home).await);
     lines.extend(check_repos(cfg, &dirs, &home));
     lines.push(check_own_worktrees(&cfg.prompts.own_worktrees));
+    lines.push(check_prompt_answers(cfg.prompts.answers));
     let default_dir = dirs
         .first()
         .cloned()
@@ -885,6 +899,16 @@ mod tests {
                 "{on:?}"
             );
         }
+    }
+
+    #[test]
+    fn prompt_answers_are_said_on_or_off() {
+        let on = check_prompt_answers(true);
+        assert_eq!(on.mark, Mark::Ok);
+        assert!(on.text.contains("[prompts] answers is on"), "{}", on.text);
+        let off = check_prompt_answers(false);
+        assert_eq!(off.mark, Mark::Info);
+        assert!(off.text.contains("answers is off"), "{}", off.text);
     }
 
     #[test]

@@ -1007,6 +1007,75 @@ async fn set_project_color_saves_colors_and_refuses_an_unknown_one() {
 }
 
 #[test]
+fn set_prompts_edits_only_those_keys_and_says_when_they_count() {
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    std::fs::create_dir_all(&fleet).unwrap();
+    let text =
+        "# my machine\nserver = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"mini\"\n\
+                cert = \"/c\"\n\n[prompts]  # ask\nanswers = false  # views\n";
+    std::fs::write(AgentConfig::path(&fleet), text).unwrap();
+    let set = |args: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.stdin(std::process::Stdio::null())
+            .env("POOLTIME_HOME", home.path())
+            .args(["agent", "set"])
+            .args(args);
+        procs::output(&mut c)
+    };
+    let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).to_string();
+    let out = set(&[
+        "--own-worktrees",
+        "acme/shop,acme/api",
+        "--prompt-answers",
+        "on",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let now = std::fs::read_to_string(AgentConfig::path(&fleet)).unwrap();
+    assert!(
+        now.starts_with("# my machine\n") && now.contains("# ask"),
+        "{now}"
+    );
+    assert!(now.contains("answers = true  # views"), "{now}");
+    let p = AgentConfig::load(&fleet).unwrap().prompts;
+    assert!(p.answers && !p.own_worktrees.is_off());
+    let (o, e) = (said(&out), String::from_utf8_lossy(&out.stderr).to_string());
+    assert!(
+        o.contains("acme/shop, acme/api") && o.contains("no restart"),
+        "{o}"
+    );
+    assert!(o.contains("restart the agent to apply"), "{o}");
+    assert!(
+        !o.contains("next time the agent starts") && !e.contains("warning"),
+        "{o}{e}"
+    );
+    // `all` warns about other people's pull requests.
+    let out = set(&["--own-worktrees", "all"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        said(&out).contains("somebody else's pull request"),
+        "{out:?}"
+    );
+    let out = set(&["--own-worktrees", "off", "--prompt-answers", "off"]);
+    assert!(out.status.success(), "{out:?}");
+    let p = AgentConfig::load(&fleet).unwrap().prompts;
+    assert!(p.own_worktrees.is_off() && !p.answers);
+    // Something that is no project is refused, and the file stays.
+    let before = std::fs::read_to_string(AgentConfig::path(&fleet)).unwrap();
+    let out = set(&["--own-worktrees", "acme/shop,shop"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("`shop` is no GitHub project"),
+        "{out:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(AgentConfig::path(&fleet)).unwrap(),
+        before
+    );
+    assert!(!set(&["--prompt-answers", "maybe"]).status.success());
+}
+
+#[test]
 fn setup_writes_env_keeping_other_settings_and_never_prints_the_token() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("claude");
