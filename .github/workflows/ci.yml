@@ -76,10 +76,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Without line tables pooltime compiles faster, most of all on macOS: it takes up to 10 GB
-      # (#444) and the runners there have 7. A panic still says where it happened; only backtraces
-      # lose their lines. Set after the cache, whose key holds these variables.
+      # Compiling pooltime takes up to 10 GB (#444) and the macOS runners have 7: without line
+      # tables it takes a minute less. A panic still says where it happened; only backtraces lose
+      # their lines. Set after the cache, whose key holds these variables.
       - name: no debug info
+        if: runner.os == 'macOS'
         run: echo CARGO_PROFILE_DEV_DEBUG=none >> "$GITHUB_ENV"
       - name: fmt
         if: runner.os == 'Linux'
