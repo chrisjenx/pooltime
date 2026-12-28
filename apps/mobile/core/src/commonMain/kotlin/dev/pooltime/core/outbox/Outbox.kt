@@ -7,12 +7,14 @@ import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.repo.SessionsState
 import dev.pooltime.core.sessions.FOLLOW_GRACE_MS
 import dev.pooltime.core.sessions.offlineMark
+import dev.pooltime.core.sessions.processAlive
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -83,6 +85,18 @@ class Outbox(
     private val missing = HashMap<String, Long>()
     private var link: Link = Link.Idle
 
+    /** Told of a message the conversation shows, and as which row, before it goes ([arrived]). */
+    var onShown: (message: OutMessage, row: String) -> Unit = { _, _ -> }
+
+    /** Whether the newest board is known to ask what a message answers there ([OutMessage.board]). Until something can tell, none goes. */
+    var mayAnswer: (OutMessage) -> Boolean = { false }
+
+    /** Message [m] waits until its board is known to ask for it. */
+    fun held(m: OutMessage): Boolean = m.board != null && !mayAnswer(m)
+
+    /** What [mayAnswer] says may have changed. */
+    fun recheck() = kickAll(false)
+
     init {
         scope.launch {
             fleet.collect { s ->
@@ -91,7 +105,10 @@ class Outbox(
                 unerased.removeAll { erase(it) }
                 if (back) due.clear()
                 s.snapshot?.let(::follow)
-                if (link == Link.Live && !s.cached) s.snapshot?.let(::forget)
+                if (link == Link.Live && !s.cached) s.snapshot?.let {
+                    deliver(it)
+                    forget(it)
+                }
                 kickAll(back)
             }
         }
@@ -125,10 +142,11 @@ class Outbox(
      * Send message [id] again because the owner says so. One that may have arrived keeps its id
      * where that makes sure it is delivered once; any other is a new message, for words that are not
      * yet in the conversation ([known], and [after] its last row). It stays the answer to question
-     * [open] when that is still the one it was for.
+     * [open] when that is still the one it was for. [board]: what it answers on a board, as its owner
+     * reads that now.
      */
-    fun again(id: String, known: Set<String> = emptySet(), after: String? = null, open: String? = null) {
-        val m = find(id) ?: return
+    fun again(id: String, known: Set<String> = emptySet(), after: String? = null, open: String? = null, board: BoardRef? = null) {
+        val m = find(id)?.let { if (board == null) it else it.copy(board = board) } ?: return
         if (m.state == OutState.Sending) return
         due.remove(id)
         // Not known (its machine is away): it waits under its own id until it is.
@@ -138,7 +156,7 @@ class Outbox(
             return
         }
         val images = imagesOf(id)
-        val now = OutMessage(newId(), m.session, m.job, m.name, m.text, createdAt = clock(), known = m.known + known, after = after ?: m.after)
+        val now = OutMessage(newId(), m.session, m.job, m.name, m.text, createdAt = clock(), known = m.known + known, after = after ?: m.after, board = m.board)
         // Otherwise not an answer any more, but words for the session.
         val fresh = if (m.card != null && m.card == open) now.copy(card = m.card, plan = m.plan, dialog = m.dialog, answers = m.answers) else now
         add(fresh, images)
@@ -191,7 +209,10 @@ class Outbox(
     /** The conversation of [session] shows these messages, each as the row it is mapped to. */
     fun arrived(session: String, rows: Map<String, String>) {
         if (rows.isEmpty()) return
-        for (id in rows.keys) delete(id)
+        for ((id, row) in rows) {
+            find(id)?.let { onShown(it, row) }
+            delete(id)
+        }
         // The rows are theirs: no other message of the same words is one of them.
         val taken = rows.values.toSet()
         for (m in _messages.value) if (m.session == session && !m.known.containsAll(taken)) save(m.copy(known = m.known + taken))
@@ -212,11 +233,12 @@ class Outbox(
 
     /**
      * The question or plan [m] answers was answered by someone else, or the session went on without
-     * it. A plan doesn't say whose answer it was: nothing can tell then of one that may have arrived.
+     * it. A plan doesn't say whose answer it was, nor does a board: nothing can tell then of one that
+     * may have arrived.
      */
     fun over(m: OutMessage) {
         val at = find(m.id)?.takeIf { it.state != OutState.Sending } ?: return
-        val unsure = at.plan && mayBeThere(at)
+        val unsure = (at.plan || at.board != null) && mayBeThere(at)
         val next = if (unsure) at.copy(state = OutState.Unsure, why = "the session has gone on since") else at.copy(state = OutState.Refused, why = OVER)
         if (next != at) save(next)
     }
@@ -263,6 +285,17 @@ class Outbox(
         }
     }
 
+    /** A session that ran since its machine kept a message has it: that is the first it gets when it starts. */
+    private fun deliver(snap: Snapshot) {
+        for (m in _messages.value) {
+            if (m.state != OutState.Taken || m.note == null) continue
+            val s = snap.sessions.firstOrNull { it.sessionId == m.session } ?: continue
+            // What the list shows of the reply itself says nothing.
+            if (s.unsettled) continue
+            if (processAlive(s) || (s.state == SessionState.Done && s.finishedAt != m.ended)) save(m.copy(note = null))
+        }
+    }
+
     /** One a session took goes some time after that session did: nobody can look it up there any more. */
     private fun forget(snap: Snapshot) {
         for (m in _messages.value) {
@@ -273,6 +306,19 @@ class Outbox(
                 m.goneAt == null -> save(m.copy(goneAt = clock()))
                 clock() - m.goneAt >= FORGET_MS -> delete(m.id)
             }
+        }
+    }
+
+    /**
+     * Whether something here is being sent, or goes by itself in a moment: not what waits for a
+     * machine that is away or for a question of its session.
+     */
+    fun going(): Boolean = _messages.value.any { m ->
+        when (m.state) {
+            OutState.Sending -> true
+            OutState.Waiting -> offlineMark(fleet.value.snapshot, m.session) == null && fleet.value.link !is Link.Failed &&
+                (m.card != null || session(m.session)?.let { heldByQuestion(m, it, clock()) } != true)
+            else -> false
         }
     }
 
@@ -301,7 +347,7 @@ class Outbox(
                     continue
                 }
                 // An answer goes before what waits for its question.
-                val m = waiting.firstOrNull { if (it.card != null) stillAsked(it, s) else !heldByQuestion(it, s, clock()) } ?: break
+                val m = waiting.firstOrNull { if (it.card != null) stillAsked(it, s) else !held(it) && !heldByQuestion(it, s, clock()) } ?: break
                 val wait = (due[m.id] ?: 0) - ticks()
                 if (wait > 0) {
                     withTimeoutOrNull(wait) { woken.receive() }
@@ -375,7 +421,7 @@ class Outbox(
             val ago = m.firstTry?.takeIf { m.maybe }?.let { maxOf(0, now - it) }
             // An older machine knows only questions by their id, and would refuse a plan's as over.
             val out = send(if (m.plan && once(m.session) != true) m.copy(dialog = null) else m, imagesOf(m.id), ago)
-            update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = null, note = out.result.error, maybe = false) }
+            update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = null, note = out.result.error, ended = session(m.session)?.finishedAt, maybe = false) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

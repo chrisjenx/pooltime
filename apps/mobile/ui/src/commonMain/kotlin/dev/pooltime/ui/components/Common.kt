@@ -234,6 +234,9 @@ fun CenteredMessage(
     action: String? = null,
     onAction: (() -> Unit)? = null,
     loading: Boolean = false,
+    /** A second, quieter thing to do. */
+    other: String? = null,
+    onOther: (() -> Unit)? = null,
 ) {
     // Scrolls when the space is short (landscape with the keyboard up, large fonts), centred otherwise.
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -257,6 +260,7 @@ fun CenteredMessage(
                 Spacer(Modifier.height(Spacing.xl))
                 Button(onClick = onAction) { Text(action) }
             }
+            if (other != null && onOther != null) TextButton(onClick = onOther) { Text(other) }
         }
     }
 }

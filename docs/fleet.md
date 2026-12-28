@@ -1549,8 +1549,9 @@ too.
 
 A session can keep a list of questions for its owner, its **board**, by writing `board.json` in its
 job folder's `tmp` (`$CLAUDE_JOB_DIR/tmp/board.json`). To change it, write a new file beside it and
-rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` does
-not show boards yet.
+rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` lists
+a session with open questions on its board under Needs input (`7 questions`), but does not show the
+questions yet.
 
 ```json
 {
@@ -1598,14 +1599,16 @@ The agent reports only this on the session, and leaves `board` out when there is
   "title": "shop",
   "waiting": 1,
   "version": "5f0c2a9be1d34c77",
-  "path": "/path/to/profile/jobs/<id>/tmp/board.json"
+  "path": "/path/to/profile/jobs/<id>/tmp/board.json",
+  "live": true
 }
 ```
 
 `title` is one line of at most 120 characters without invisible or direction-changing ones (empty when
 nothing is left), `waiting` counts the open questions, and `version` is
-made from the content, so it changes exactly when that does, not when the file is only touched. A
-changed board is reported as soon as a renamed session is (the agent watches the job folders;
+made from the content, so it changes exactly when that does, not when the file is only touched.
+`live` says that the file was written in the last 10 minutes (left out otherwise): whoever keeps a
+board touches it now and then, also when nothing changed. A changed board is reported as soon as a renamed session is (the agent watches the job folders;
 without a watch, at its next look, every 2 s), and read again only when its file changed. A view
 gets the file itself, and the pictures and pages it names, with
 `GET /fleet/v1/files/{machine}?path=PATH&session=ID`: the board lies in the session's job folder, and
@@ -1615,8 +1618,73 @@ working or blocked has its folder in that worktree, and after that only when its
 machine's repos or under a repo root. A picture in the job's own `tmp` opens for as long as the
 session is listed.
 
+**While its board is live, that says what the session asks you.** Claude Code calls a session
+`blocked` too when it only reads a question into its last message, and then it stays so until its
+next turn. With a live board such a guess doesn't count: the session is under Needs input for open
+questions on its board, for a dialog or a permission prompt of its own, and for a
+[flag](#sessions-that-need-you-while-they-work). Otherwise it goes by what it does (its `activity`).
+The server says so with `"guessed": true` on the session, whose `state` stays `blocked`. What names
+a sign-in, a limit, credit or billing always counts, as a session stopped by one can't tell of it on
+its board. Without a live board the guess counts, so also once it is stale or its machine's agent
+has sent no report for 2 minutes.
+
+**The board pushes once.** When its open questions go from none to some, that is one needs-input
+push for the session, whatever it does: held while you are at a view, reminded of as set, and taken
+off the phone when no question is open any more. More questions on a board that already waits, or
+others in their place, don't push, but once a reminder went out they bring new ones. The end of a
+turn meanwhile doesn't push either, finished or not. A dialog or permission prompt of the session
+itself does, and so does a flag its agent raises. Only a flag raised within 2 minutes of the board's
+first question, before or after it, is the same news: whichever comes first tells of both, and that
+stays on the phone while either stands.
+
+A board that is stale or gone asks nothing, and the session pushes as one without a board. For the
+first 5 minutes (it is being written, the session moved, or its machine just woke) its push stays on
+the phone, and whatever is on the board when it is live again goes on with that. After that the push
+goes from the phone, and the board pushes when it is back only if it is another one than you were
+told of. What is there when the server starts counts as known. A question that Claude Code read in
+the session's last message pushes once until the session's next turn, however often its board goes
+stale.
+
+**Questions of other sessions.** A session that looks after others may put their questions on its own
+board. It names them there, so that they don't ask for you a second time:
+
+```json
+"manages": ["<session id>"],
+"covers": [
+  {"session": "<session id>", "dialog": "<id of the dialog's tool call>"},
+  {"session": "<session id>", "needs": "<the line it waits with>"},
+  {"session": "<session id>", "flag": "<what its flag asks for>"}
+]
+```
+
+- A question dialog is covered by the id of its call, a question in a session's text by the line
+  Claude Code gives as what it needs, and a [flag](#sessions-that-need-you-while-they-work) its agent
+  raised by its text. Of the two texts the first 300 characters count, white space squashed. An
+  entry names one wait, in one way. The next question of the same session is another wait.
+- **Always shown:** a permission prompt, or anything that can't be told from one, whatever a board
+  says; the flag of a waiting shell; and a dialog whose id nobody knows (its transcript doesn't show it yet).
+- A board covers nothing once it isn't `live`, its session is gone, its machine is offline or that
+  machine's agent has sent no report for 2 minutes. What it covered then shows again at once.
+- Nor does it cover anything without a question that is `open` or `kept`, as nobody would show it then.
+- An automated session's board covers nothing and looks after nobody: it isn't shown to you either.
+- It speaks only for sessions of its own profile, on any machine, and never for its own.
+- `manages`: a new dialog of these sessions has 3 minutes to get on the board. Until then it doesn't
+  show under Needs input and pushes nothing. After that it does both.
+
+The fleet server decides this, once for every view. A session whose question is covered has `"with":
+{"name": "shop lead", "session": "<session id>"}`, with `"pending": true` during those 3 minutes,
+and a covered flag is left out of `needs_you`. Such a session isn't under Needs input, isn't
+counted, pushes nothing and isn't reminded of. In `pooltime view` it is under Idle when it waits for
+an answer, with `→ shop lead` before its question (`shop lead first` while pending); one whose flag
+alone is covered stays where its work puts it, with the same arrow. A question that comes back
+pushes, unless a push had already reached a phone with it before it was covered: then only the
+reminders go on. A push that was still held back (you were at a view) is dropped when the question
+is covered, and made anew when it comes back. A restart of the server forgets who was told, so a
+covered question that comes back after one may push once more. A view that doesn't know `with` shows
+a covered question as before.
+
 A move does not carry the board (it is in the job's `tmp`), nor counts it among the files the session
-should save first: the session writes it again on the new machine. The text of a board is never logged.
+should save first (another file of that name does count): the session writes it again on the new machine. The text of a board is never logged.
 
 ## Uploads from the phone app
 

@@ -38,6 +38,29 @@ data class DialogAnswer(
 )
 
 /**
+ * The question of a session's board a message answers, whole. It goes only while the newest board
+ * asks exactly this ([Outbox.mayAnswer]): its text means nothing, or something else, to another.
+ */
+@Serializable
+data class BoardRef(
+    /** Whose board: the publishing session's job, which stays when its id changes. */
+    val board: String,
+    /** The answer: the same for every message it is sent as. */
+    val answer: String,
+    val question: String,
+    /** The question's text, and when it was asked. */
+    val asked: String,
+    val at: Long? = null,
+    /** What stood under it to look at ([dev.pooltime.core.board.BoardQuestion.look]). */
+    val look: String? = null,
+    /** The label of the option picked, or null when [words] were typed. */
+    val option: String? = null,
+    val words: String? = null,
+    /** The reply as it goes to the session. */
+    val send: String,
+)
+
+/**
  * A message the owner sent to a session, kept on this device from the tap on Send until the
  * session's conversation shows it (or the owner deletes it).
  */
@@ -63,8 +86,10 @@ data class OutMessage(
     @SerialName("taken_at") val takenAt: Long? = null,
     /** Why the last try failed. */
     val why: String? = null,
-    /** What the machine said about one it took. */
+    /** What the machine said about one it took and keeps, until the session is known to have run since. */
     val note: String? = null,
+    /** When the session's last turn had ended when the machine said [note]. */
+    val ended: Long? = null,
     /** Since when the session that took it has been out of the fleet. */
     @SerialName("gone_at") val goneAt: Long? = null,
     /** The question or plan it answers, whose card stays away meanwhile. */
@@ -80,6 +105,8 @@ data class OutMessage(
     val known: Set<String> = emptySet(),
     /** The conversation's last row when it was sent; null when the server's wasn't loaded. */
     val after: String? = null,
+    /** What it answers on the session's board. */
+    val board: BoardRef? = null,
 )
 
 /** Whether the session may have [m]: only then can its conversation show it. */

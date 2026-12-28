@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use crate::fleet::proto::valid_github_project;
 use crate::fleet::proto::{
     ActivityKind, CommandInfo, FleetSession, MachineInfo, MachineLocation, MoveStep, Moving,
-    PrInfo, SessionInfo, SessionState, SessionStatus, Snapshot, UpdateProblem,
+    PrInfo, SessionInfo, SessionState, Snapshot, UpdateProblem, With,
 };
+pub use crate::fleet::server::covers::asks;
 use crate::fleet::server::push::watch::flag_blocks;
 
 /// What a respawn's answer says.
@@ -231,11 +232,57 @@ pub fn activity_of(info: &SessionInfo) -> Option<ActivityKind> {
         .filter(|k| *k != ActivityKind::Unknown)
 }
 
-/// Waiting for an answer: blocked, or working with Claude Code's status `waiting` (the rule the
-/// server's "needs input" push follows).
+/// Waiting for an answer from its owner: the rule the server's "needs input" push follows. One
+/// whose question another session has on its board isn't ([`SessionInfo::with`]).
 pub fn needs_input(info: &SessionInfo) -> bool {
-    info.state == SessionState::Blocked
-        || (info.state == SessionState::Working && info.status == Some(SessionStatus::Waiting))
+    asks(info) && info.with.is_none()
+}
+
+/// How many questions for its owner are on the session's own board, while that is live: they stand
+/// in the list there, once.
+pub fn board_asks(info: &SessionInfo) -> u32 {
+    let board = info.board.as_ref().filter(|b| b.live);
+    board.map_or(0, |b| b.waiting)
+}
+
+/// What a row says of a session with questions on its board.
+fn board_words(n: u32) -> String {
+    match n {
+        1 => "1 question".to_owned(),
+        n => format!("{n} questions"),
+    }
+}
+
+/// What a row says of a session whose wait another one has: an arrow to it once it is on its list.
+fn with_words(with: &With) -> String {
+    let name = plain(&with.name);
+    match with.pending {
+        true => format!("{name} first"),
+        false => format!("→ {name}"),
+    }
+}
+
+/// What a row starts with, where that is about a board: the session's own, or the one that has its
+/// wait.
+pub fn board_note(info: &SessionInfo) -> Option<String> {
+    let questions = board_asks(info);
+    let own = (questions > 0).then(|| board_words(questions));
+    let note: Vec<String> = own
+        .into_iter()
+        .chain(info.with.as_ref().map(with_words))
+        .collect();
+    (!note.is_empty()).then(|| note.join(" · "))
+}
+
+/// `text` cut to `width`. Where that would leave nothing of what follows `note`, which it starts
+/// with, it ends there: `→ shop lead`, not `→ shop lead · …`.
+pub fn truncate_after(note: &str, text: &str, width: usize) -> String {
+    let (n, all) = (note.chars().count(), text.chars().count());
+    let bare = n + " · …".chars().count();
+    match n > 0 && all > width && (n..=bare).contains(&width) {
+        true => note.to_owned(),
+        false => truncate(text, width),
+    }
 }
 
 /// Waiting for its owner: for an answer, or with a flag up ([`SessionInfo::needs_you`]), which it
@@ -247,7 +294,7 @@ pub fn needs_owner(info: &SessionInfo) -> bool {
 /// It has a flag up and goes on with other work meanwhile, by the server's rule for reminders. One
 /// at a question doesn't.
 pub fn still_working(info: &SessionInfo) -> bool {
-    info.needs_you.is_some() && !needs_input(info) && !flag_blocks(info)
+    info.needs_you.is_some() && !asks(info) && !flag_blocks(info)
 }
 
 /// `text` on one line without control characters: a session's own words never reach the terminal
@@ -282,7 +329,7 @@ pub fn done_but_working(info: &SessionInfo) -> bool {
 
 /// The group a session's flag, state and activity put it in, pins aside.
 pub fn state_group(info: &SessionInfo) -> Group {
-    if needs_owner(info) {
+    if needs_owner(info) || board_asks(info) > 0 {
         return Group::NeedsInput;
     }
     work_group(info)
@@ -293,9 +340,18 @@ pub fn work_group(info: &SessionInfo) -> Group {
     if needs_input(info) {
         return Group::NeedsInput;
     }
+    if asks(info) {
+        // Another session has its question: nothing runs until that is answered.
+        return Group::Idle;
+    }
     let activity = activity_of(info);
     match info.state {
-        SessionState::Blocked => Group::NeedsInput,
+        // Only by a guess, or it would ask.
+        SessionState::Blocked => match activity {
+            None | Some(ActivityKind::Idle) => Group::Idle,
+            Some(ActivityKind::Scheduled) => Group::Scheduled,
+            Some(_) => Group::Working,
+        },
         SessionState::Done if done_but_working(info) => Group::Working,
         SessionState::Done if activity == Some(ActivityKind::Scheduled) => Group::Scheduled,
         SessionState::Done | SessionState::Failed | SessionState::Stopped => Group::Completed,
@@ -645,13 +701,19 @@ fn state_word(state: SessionState) -> &'static str {
 /// The row's text: the question a waiting session asks, else what it is doing, led by why it
 /// is not simply working when it is not (`waiting on 2 subagents · Running the tests`).
 pub fn summary(s: &FleetSession) -> String {
-    let text = if needs_input(&s.info) {
+    let text = if asks(&s.info) {
         s.info.needs.as_deref().or(s.info.detail.as_deref())
     } else {
         s.info.detail.as_deref()
     };
+    let text = text.unwrap_or("");
+    // Not the owner's to answer here.
+    let elsewhere = asks(&s.info) && s.info.with.is_some();
     let text = text
-        .unwrap_or("")
+        .trim_start()
+        .strip_prefix(crate::fleet::dialog::LINE)
+        .filter(|_| elsewhere)
+        .unwrap_or(text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -661,7 +723,8 @@ pub fn summary(s: &FleetSession) -> String {
         (None, Some(why)) => Some(format!("not removed: {why}")),
         (None, None) => None,
     });
-    [held, activity_label(&s.info), Some(text)]
+    let note = board_note(&s.info);
+    [note, held, activity_label(&s.info), Some(text)]
         .into_iter()
         .flatten()
         .filter(|t| !t.is_empty())
@@ -990,8 +1053,8 @@ pub fn state_label(info: &SessionInfo) -> &'static str {
         _ => {}
     }
     match info.state {
-        SessionState::Blocked => "Needs input",
-        SessionState::Working => "Working",
+        // Blocked only by a guess here: it works.
+        SessionState::Blocked | SessionState::Working => "Working",
         SessionState::Done => "Done",
         SessionState::Failed => "Failed",
         SessionState::Stopped => "Stopped",
@@ -1016,8 +1079,13 @@ pub fn process_alive(info: &SessionInfo) -> bool {
 pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match state_group(info) {
         Group::Scheduled => return '↻',
-        Group::Idle if process_alive(info) => return '◦',
+        // One that Claude Code calls blocked too, whatever became of its process.
+        Group::Idle if process_alive(info) || info.state == SessionState::Blocked => return '◦',
         Group::NeedsInput if still_working(info) => return spinner(tick),
+        // Only for the questions on its board: it goes on meanwhile.
+        Group::NeedsInput if !needs_owner(info) && work_group(info) == Group::Working => {
+            return spinner(tick)
+        }
         Group::NeedsInput => return '✻',
         _ => {}
     }
@@ -1027,6 +1095,7 @@ pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match info.state {
         SessionState::Working | SessionState::Unknown => spinner(tick),
         SessionState::Done if done_but_working(info) => spinner(tick),
+        SessionState::Blocked if work_group(info) == Group::Working => spinner(tick),
         _ => '✻',
     }
 }

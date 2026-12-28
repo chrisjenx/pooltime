@@ -111,4 +111,14 @@ class NavStateTest {
         assertEquals(listOf(Route.Sessions), n.stack(Tab.Sessions))
         assertEquals(Tab.Sessions, n.back()!!.back()!!.tab)
     }
+
+    @Test
+    fun aSessionOpenedFromAnotherGoesBackToIt() {
+        val from = NavState().openSession("shop")
+        val to = from.openSessionFrom("cards")
+        assertEquals(listOf(Route.Sessions, Route.Session("shop"), Route.Session("cards")), to.visible)
+        assertEquals(from, to.back())
+        // One already under it is gone back to, not piled up.
+        assertEquals(from, to.openSessionFrom("shop"))
+    }
 }

@@ -44,6 +44,9 @@ sealed interface WaitsOn {
     /** An answer, until the conversation shows that its question is still open. */
     data object Conversation : WaitsOn
 
+    /** An answer to a question of a board, until the newest board is seen to ask it still. */
+    data object Board : WaitsOn
+
     /** An earlier message to the session goes first. */
     data object Turn : WaitsOn
 
@@ -74,6 +77,9 @@ sealed interface HeldBy {
 sealed interface Why {
     data object Gone : Why
     data object QuestionOver : Why
+
+    /** The board it answers doesn't ask that any more. */
+    data object NotAsked : Why
     data class Said(val text: String) : Why
 }
 
@@ -93,6 +99,8 @@ class Surroundings(
     val gone: Boolean = false,
     /** The message that goes next. */
     val first: String? = null,
+    /** [Outbox.held]. */
+    val held: Boolean = false,
 )
 
 /** How long a session may take to show a message it took while it did nothing else. */
@@ -104,7 +112,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
     OutState.Refused -> if (m.why == Outbox.GONE && m.maybe) Delivery.Unsure(gone = true) else Delivery.Refused(
         when (m.why) {
             Outbox.GONE -> Why.Gone
-            Outbox.OVER -> Why.QuestionOver
+            Outbox.OVER -> if (m.board != null) Why.NotAsked else Why.QuestionOver
             else -> Why.Said(m.why ?: "the server refused it")
         },
     )
@@ -119,6 +127,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
             m.why == Outbox.LOCKED -> waits(WaitsOn.Access("this phone's access was revoked"))
             at.link != Link.Live -> waits(WaitsOn.Connection)
             m.card != null && m.why == null && m.card != at.open && m.card != at.session?.dialogHook -> waits(WaitsOn.Conversation)
+            at.held -> waits(WaitsOn.Board)
             new && at.first != null && at.first != m.id -> waits(WaitsOn.Turn)
             new && m.why == null -> Delivery.Sending
             else -> waits(WaitsOn.Another(m.why))
@@ -166,7 +175,8 @@ fun answerTooLate(m: OutMessage, session: FleetSession): Boolean {
 fun asksOwner(s: FleetSession): Boolean =
     s.dialogHook != null || (needsInput(s) && s.status == SessionStatus.Waiting && !approval(s))
 
-private fun approval(s: FleetSession): Boolean {
+/** What [s] asks is an approval, which only a terminal gives. */
+internal fun approval(s: FleetSession): Boolean {
     val what = listOfNotNull(s.waitingFor, s.needs).joinToString(" ").lowercase()
     return "plan" !in what && ("permission" in what || "approval" in what || s.needs?.trim()?.startsWith("approve", ignoreCase = true) == true)
 }
