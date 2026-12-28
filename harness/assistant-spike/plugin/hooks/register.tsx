@@ -102,18 +102,20 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         {now.lines.map(line => {
-          const pieces = line.p.map(x => (
+          const what = line.press
+          const lead = what?.link ? /^ */.exec(line.p[0]?.t ?? '')![0] : '' // a link underlines all of it, also the space before
+          const pieces = line.p.map((x, n) => (
             <Text color={x.c} bold={!!x.b} dimColor={!!x.d} wrap="truncate-end">
-              {x.t}
+              {n ? x.t : x.t.slice(lead.length)}
             </Text>
           ))
-          const what = line.press
           if (!line.p.length) return <Text> </Text>
           if (what?.link)
             return (
-              <Link href={what.link}>
-                {pieces}
-              </Link>
+              <Box flexDirection="row">
+                <Text>{lead}</Text>
+                <Link href={what.link}>{pieces}</Link>
+              </Box>
             )
           if (!what) return <Box flexDirection="row">{pieces}</Box>
           if (what.key)

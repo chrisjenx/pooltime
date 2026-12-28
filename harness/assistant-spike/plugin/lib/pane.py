@@ -231,17 +231,17 @@ class Pane:
             return out
         if q.get("held") and not q.get("stuck"):  # what they said, before what it was about
             out += [line(p("    " + r, GREEN)) for r in wrap(f"You: {self.plain(q['held'])}", c - 5, 8)]
-        out += [line(p("    " + r, dim=True)) for r in wrap(rest, c - 5, 4)]
+        out += [line(p("    " + r, dim=True)) for r in wrap(rest, c - 5, 8)]  # what a yes means often stands last
         if q.get("page"):
             n = q["page"]["pictures"]
             out.append(line(p("    ▣ " + (f"See {n} picture{'s' * (n > 1)}, and what was said" if n else "Read what was said")), link="file://" + quote(q["page"]["path"])))
         if q.get("stuck"):  # nothing to press here: it would get nowhere
-            out.append(self.door(who, "    ", "answer it in "))
             for n, option in enumerate(q["options"], 1):
-                out.append(line(p(cut(f"    {n}. {self.plain(option)}", c - 13), dim=True), p("  ✦ my pick" if q.get("pick") == n else "", GREEN)))
+                out.append(line(p("    " + cut(f"{n}. {self.plain(option)}", c - 17), dim=True), p("  ✦ my pick" if q.get("pick") == n else "", GREEN)))
             if q.get("why"):
                 out += [line(p("    " + r, dim=True)) for r in wrap("✦ " + q["why"], c - 5, 3)]
-            return out + [line(p("    " + r, dim=True)) for r in wrap("That session runs since before pooltime could take answers here.", c - 5, 3)] + [line()]
+            out.append(self.door(who, "    ", "answer it in "))
+            return out + [line(p("    " + r, dim=True)) for r in wrap("It runs since before pooltime could take answers here.", c - 5, 3)] + [line()]
         for n, option in enumerate(q["options"], 1):
             pick = q.get("pick") == n
             keyed = first and n < 10  # its key is drawn before it; a bare number typed answers the first one too

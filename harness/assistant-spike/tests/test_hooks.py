@@ -219,6 +219,25 @@ class Hooks(unittest.TestCase):
         self.s.write("questions.json", asked)
         self.assertEqual([q["id"] for q in self.s.asked()], ["Q4"])  # it never arrived: asked again
 
+    def test_an_option_typed_with_its_words_is_the_answer(self):
+        ask = lambda *a, **k: self.s.ask(*a, **k)[0]  # noqa: E731
+        is_open = lambda qid: next(q for q in self.s.read("questions.json", []) if q["id"] == qid)["open"]  # noqa: E731
+        go = ask("Is the hold over?", ["Yes, go now (Recommended)", "Only the data", "No, wait"])
+        for other in ("1 thing I saw: the list is cut", "Yes", "2 Yes go now", "Yes, go nowhere near it", "now go", "yes please, only later"):
+            self.assertIn("Kept as", hear.hear(other, self.s), other)
+            self.assertTrue(is_open(go), other)
+        self.assertIn("Yes, go now", hear.hear("1. yes go now!", self.s))
+        self.assertFalse(is_open(go))
+        go = ask("Is the other hold over?", ["Yes, go now", "No, wait"])
+        told = hear.hear("1 Yes go now, stop waiting to deploy", self.s)  # more than the option: their words
+        self.assertIn("in their own words", told)
+        self.assertEqual(next(q for q in self.s.read("questions.json", []) if q["id"] == go)["answer"], "1 Yes go now, stop waiting to deploy")
+        first, second = ask("Merge the first?", ["Yes, merge it"]), ask("Merge the second?", ["Yes, merge it"])
+        self.assertIn("Kept as", hear.hear("yes, merge it", self.s))  # which one?
+        self.assertTrue(is_open(first) and is_open(second))
+        self.assertIn("answered " + second, hear.hear(f"{second}: 1", self.s))
+        self.assertIn("answered " + first, hear.hear("Yes merge it", self.s))
+
     def test_questions_one_by_one_for_the_phone(self):
         import cards
         call = lambda told: json.loads(told[told.index("{"):told.rindex("}") + 1])  # noqa: E731

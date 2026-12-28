@@ -68,6 +68,24 @@ def pass_on(q):
                                                "If it doesn't get there, say so in one line.")
 
 
+def meant(text, store):
+    """The open question that a message without its `Q7:` answers: it starts with an option's words, with or without its number.
+    `1 thing I saw` is no answer, and words that fit two questions are left to the assistant."""
+    found = re.match(r"\s*(?:([1-9])[\s.:,)-]+)?(\S.*)", text, re.S)
+    if not found:
+        return None
+    fits = []
+    for q in store.pressed() + store.asked() + store.held():
+        for n, option in enumerate(q["options"], 1):
+            plain = re.sub(r"\s*\(recommended\)", "", option, flags=re.I)
+            words = [re.escape(w) for w in re.findall(r"\w+", plain)]
+            if len(words) > (0 if found[1] else 1) and found[1] in (None, str(n)):
+                rest = re.match(r"\W*" + r"\W+".join(words) + r"(?!\w)(.*)", found[2], re.I | re.S)
+                if rest:
+                    fits.append((q["id"], text.strip() if re.search(r"\w", rest[1]) else str(n)))
+    return fits[0] if len({f[0] for f in fits}) == 1 else None
+
+
 def hear(text, store, images=()):
     """What the assistant is told about it, or None when it isn't the owner's."""
     if TAGGED.match(text) or from_pooltime(text) or not text.strip() or COMMAND.match(text):
@@ -88,6 +106,9 @@ def hear(text, store, images=()):
     if ruled:
         store.hear(text, note=True)
         return ruled
+    named = None if re.match(r"\s*q\d+\b", text, re.I) else meant(text, store)
+    if named and named[1].isdigit():
+        word = f"{named[0]}: {named[1]}".lower()
     number = re.fullmatch(r"(?:(q\d+)(?:\s*[:.,-]\s*|\s+))?([1-9])", word)
     if number:
         which, word = number.groups()
@@ -105,7 +126,7 @@ def hear(text, store, images=()):
     had = twice and next((q for q in store.read("questions.json", []) if q["id"].lower() == twice[1].lower() and not q["open"] and q.get("answer")), None)
     if had and squash(twice[2]) in {squash(had["answer"]), *(str(n) for n, o in enumerate(had["options"], 1) if o == had["answer"])}:
         return f"The owner gave this answer to {had['id']} twice; you have it already. Do nothing for it and write nothing."
-    own = re.match(r"\s*(q\d+)\s*:\s*(\S.*)", text, re.I | re.S)
+    own = re.match(r"\s*(q\d+)\s*:\s*(\S.*)", f"{named[0]}: {named[1]}" if named else text, re.I | re.S)
     q = own and next((q for q in store.pressed() + store.asked() + store.held() if q["id"].lower() == own[1].lower()), None)
     found = [a or b for a, b in PICTURE.findall(text)] + list(images)
     mid, _ = store.hear(text, images=found)

@@ -119,6 +119,10 @@ class Pane(unittest.TestCase):
             self.assertTrue(all(width("".join(x["t"] for x in r["p"])) <= columns for r in seen), text(seen))
         for words in ("answer it in check", "1. Here", "2. There  ✦ my pick", "it is quiet"):
             self.assertIn(words, text(seen))
+        shown = text(seen).split("\n")
+        block = shown[next(i for i, r in enumerate(shown) if "Where does it run" in r) + 1:]
+        for r in block[:next(i for i, r in enumerate(block) if not r.strip())]:  # all of it lines up under the question
+            self.assertRegex(r, r"^ {4}\S")
         self.s.hold("Q1", "There")  # given before anyone knew: it got nowhere, so it doesn't count as answered
         seen = text(screen(self.s, 80))
         self.assertIn("1 question waiting", seen)
