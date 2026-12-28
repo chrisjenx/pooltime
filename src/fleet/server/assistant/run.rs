@@ -12056,7 +12056,8 @@ mod tests {
                 "respawn",
                 "ssh",
                 "move",
-                "move_check"
+                "move_check",
+                "prompt_answers",
             ]
         );
         let json: serde_json::Value = serde_json::from_str(&state.snapshot_json()).unwrap();

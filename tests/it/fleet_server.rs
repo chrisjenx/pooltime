@@ -4198,40 +4198,47 @@ fn a_dialog_hook_ends_when_its_parent_is_gone() {
     use std::os::unix::net::UnixListener;
     use std::process::Stdio;
     use std::time::Instant;
-    let d = tempfile::tempdir().unwrap();
-    std::fs::create_dir(d.path().join("fleet")).unwrap();
-    let listener = UnixListener::bind(d.path().join("fleet/hook.sock")).unwrap();
-    let input = d.path().join("input");
-    std::fs::write(&input, "{}").unwrap();
-    // The parent: it starts the hook and stays until its own input closes.
-    let mut c = Command::new("/bin/sh");
-    c.args(["-c", "\"$0\" agent dialog-hook < \"$1\" & read -r x"])
-        .arg(env!("CARGO_BIN_EXE_pooltime"))
-        .arg(&input)
-        .env("HOME", d.path())
-        .env("POOLTIME_HOME", d.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut parent = procs::spawn(&mut c);
-    listener.set_nonblocking(true).unwrap();
-    let end = Instant::now() + E2E_WAIT;
-    let mut hook = loop {
-        match listener.accept() {
-            Ok((c, _)) => break c,
-            Err(_) => assert!(Instant::now() < end, "the hook never came"),
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    hook.set_nonblocking(false).unwrap();
-    hook.set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
-    let mut said = [0; 256];
-    assert!(hook.read(&mut said).unwrap() > 0, "it says what it is for");
-    let _ = parent.stdin.take().unwrap().write_all(b"\n");
-    parent.wait().unwrap();
-    // An error here is the time limit: the hook is still there. (It ends with this connection.)
-    assert_eq!(hook.read(&mut said).expect("the hook ends"), 0);
+    for (tool, asks) in [
+        ("AskUserQuestion", json!({"questions": []})),
+        ("Bash", json!({"command": "git push"})),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("fleet")).unwrap();
+        let listener = UnixListener::bind(d.path().join("fleet/hook.sock")).unwrap();
+        let input = d.path().join("input");
+        let hook = json!({"session_id": "s", "hook_event_name": "PermissionRequest",
+        "tool_name": tool, "tool_input": asks});
+        std::fs::write(&input, hook.to_string()).unwrap();
+        // The parent: it starts the hook and stays until its own input closes.
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "\"$0\" agent dialog-hook < \"$1\" & read -r x"])
+            .arg(env!("CARGO_BIN_EXE_pooltime"))
+            .arg(&input)
+            .env("HOME", d.path())
+            .env("POOLTIME_HOME", d.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut parent = procs::spawn(&mut c);
+        listener.set_nonblocking(true).unwrap();
+        let end = Instant::now() + E2E_WAIT;
+        let mut hook = loop {
+            match listener.accept() {
+                Ok((c, _)) => break c,
+                Err(_) => assert!(Instant::now() < end, "the hook never came"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        hook.set_nonblocking(false).unwrap();
+        hook.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut said = [0; 1024];
+        assert!(hook.read(&mut said).unwrap() > 0, "it says what it is for");
+        let _ = parent.stdin.take().unwrap().write_all(b"\n");
+        parent.wait().unwrap();
+        // An error here is the time limit: the hook is still there. (It ends with this connection.)
+        assert_eq!(hook.read(&mut said).expect("the hook ends"), 0, "{tool}");
+    }
 }
 
 /// Claude Code 2.1.358 writes an open dialog's row to the transcript only where a `PreToolUse` hook
@@ -4423,16 +4430,14 @@ async fn a_permission_prompt_is_allowed_or_denied_end_to_end() {
         soon("the prompt on its session", async || {
             let snap = get_json(&f, "/fleet/v1/sessions", &view).await;
             row = snap["sessions"][0].clone();
-            row["prompt_hooks"]
-                .as_array()
-                .is_some_and(|p| !p.is_empty())
+            let held = row["prompt_hooks"].as_array();
+            // A report under way may still have the session as it was before.
+            let said = !subagent || row["needs"] == "approve Bash: git push";
+            held.is_some_and(|p| !p.is_empty()) && said
         })
         .await;
         assert!(!row.to_string().contains("\"tool\""), "only its id: {row}");
-        if subagent {
-            assert_eq!(row["state"], "blocked");
-            assert_eq!(row["needs"], "approve Bash: git push");
-        }
+        assert!(!subagent || row["state"] == "blocked", "{row}");
         let at = format!("/fleet/v1/sessions/{sid}/prompt");
         let p = get_json(&f, &at, &view).await["prompts"][0].clone();
         assert_eq!(p["id"], row["prompt_hooks"][0]);
