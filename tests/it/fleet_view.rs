@@ -173,14 +173,17 @@ async fn the_client_follows_compressed_lists_and_an_older_servers_plain_ones() {
 
     // Passes the stream on: as asked (`new`), as an older server would send it (`old`), or as a
     // bad proxy does, without its encoding (`mute`), with another one (`gzip`) or with a broken
-    // body (`broken`). Notes what the server sent: its encoding, by which kind.
+    // body (`broken`). `split` is an older server too, with a piece in its first list that starts
+    // like zstd; `cut` ends its first stream after a list, as a restart does. Notes what the server
+    // sent: its encoding, by which kind.
     let seen = Arc::new(Mutex::new(Vec::new()));
     let http =
         pooltime::fleet::tls::pinned_client(&std::fs::read_to_string(&cfg.cert).unwrap()).unwrap();
     let pass = {
         let (seen, base, token) = (seen.clone(), f.base.clone(), cfg.token.clone());
         async move |Path(kind): Path<String>, RawQuery(q): RawQuery| {
-            let q = q.filter(|_| kind != "old").unwrap_or_default();
+            let q = q.filter(|_| !["old", "split"].contains(&kind.as_str()));
+            let q = q.unwrap_or_default();
             let got = http
                 .get(format!("{base}/fleet/v1/events?{q}"))
                 .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
@@ -189,13 +192,30 @@ async fn the_client_follows_compressed_lists_and_an_older_servers_plain_ones() {
                 .await
                 .unwrap();
             let encoding = got.headers().get("content-encoding").cloned();
-            seen.lock().unwrap().push((kind.clone(), encoding.clone()));
+            let again = {
+                let mut seen = seen.lock().unwrap();
+                let again = seen.iter().any(|(k, _)| *k == kind);
+                seen.push((kind.clone(), encoding.clone()));
+                again
+            };
             let spoil = kind == "broken" && encoding.is_some();
             let body = got.bytes_stream().map(move |b| match spoil {
                 true => b.map(|_| "not zstd".into()),
                 false => b,
             });
-            let mut resp = axum::response::Response::new(Body::from_stream(body));
+            let before = futures_util::stream::iter([": ", "(a comment)\n\n"])
+                .take(if kind == "split" { 2 } else { 0 })
+                .then(async |piece| {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(piece.into())
+                });
+            let most = if kind == "cut" && !again {
+                1
+            } else {
+                usize::MAX
+            };
+            let body = Body::from_stream(before.chain(body.take(most)));
+            let mut resp = axum::response::Response::new(body);
             let encoding = encoding.map(|e| match kind.as_str() {
                 "gzip" => "gzip".parse().unwrap(),
                 _ => e,
@@ -211,7 +231,7 @@ async fn the_client_follows_compressed_lists_and_an_older_servers_plain_ones() {
     let at = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    for kind in ["new", "old", "mute", "gzip", "broken"] {
+    for kind in ["new", "old", "split", "cut", "mute", "gzip", "broken"] {
         let client = Client::new(&ViewConfig {
             server: format!("http://{at}/{kind}"),
             ..cfg.clone()
@@ -237,7 +257,9 @@ async fn the_client_follows_compressed_lists_and_an_older_servers_plain_ones() {
         .map(|(k, e)| (k.as_str(), e.as_ref().map(|e| e.as_bytes())))
         .collect();
     let zstd = Some(&b"zstd"[..]);
-    let mut expected = vec![("new", zstd), ("old", None)];
+    let mut expected = vec![("new", zstd), ("old", None), ("split", None)];
+    // A stream that just ended is asked for compressed again.
+    expected.extend([("cut", zstd), ("cut", zstd)]);
     for kind in ["mute", "gzip", "broken"] {
         // Once compressed, then plain.
         expected.extend([(kind, zstd), (kind, None)]);

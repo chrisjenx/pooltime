@@ -1318,19 +1318,22 @@ impl Client {
         };
         let mut stream = resp.bytes_stream();
         let mut parser = SseParser::new(crate::sse::DEFAULT_MAX_LINE);
-        let mut listed = false;
+        let (mut begun, mut listed) = (false, false);
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
+            if chunk.is_empty() {
+                continue;
+            }
+            let first = !std::mem::replace(&mut begun, true);
             let events = match &mut zstd {
                 Some(z) => match z.push(&chunk) {
                     Ok(text) => parser.push(&text)?,
                     Err(_) if !listed => return Err(Unreadable.into()),
                     Err(e) => return Err(e.into()),
                 },
-                // Compressed, and nothing says so: no event starts like this.
-                None if !listed && chunk.first() == Some(&ZSTD_FIRST) => {
-                    return Err(Unreadable.into())
-                }
+                // Compressed, and nothing says so: no event starts like this. (A later piece of a
+                // plain one may.)
+                None if first && chunk.starts_with(&[ZSTD_FIRST]) => return Err(Unreadable.into()),
                 None => parser.push(&chunk)?,
             };
             for ev in events {
