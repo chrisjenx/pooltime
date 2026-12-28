@@ -4753,7 +4753,8 @@ Whatever the tier, a worktree is removed only when all of these hold:
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before
 removal. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
 it), then `git branch -d` for its branch unless that is the default branch (git refuses it for
-unmerged work, so that branch stays too).
+unmerged work, so that branch stays too, and so does one whose log names commits nothing else has,
+amended or dropped by a reset, as the log goes with the branch).
 
 **When a session is done with it.** The agent also removes a session's worktree at once, without
 the idle wait, when its work is merged (the first two tiers): when the session's pull request has

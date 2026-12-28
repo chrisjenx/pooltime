@@ -1554,10 +1554,15 @@ impl Live for Fresh {
         let unserved = claims::unserved(self.home.as_deref()?, &served)?;
         // Every id of theirs: the conversation goes on under another one after a `/clear`.
         let mut listed: HashMap<String, String> = HashMap::new();
-        for s in self.sessions()? {
-            for id in s.other_ids.iter().chain([&s.session_id]) {
+        let sessions = self.sessions()?;
+        for s in &sessions {
+            for id in &s.other_ids {
                 listed.insert(id.clone(), s.session_id.clone());
             }
+        }
+        // A session's own id is its own, whoever else went by it.
+        for s in sessions {
+            listed.insert(s.session_id.clone(), s.session_id);
         }
         // Those open in a terminal too, which `sessions` leaves out.
         for id in self.clis.iter().flat_map(|c| c.listed()).map(|l| l.id) {
@@ -3903,6 +3908,25 @@ mod tests {
         }
         let all = git_says(&f.repo, &["for-each-ref", "refs/pooltime/kept/on-branch*"]);
         assert_eq!(all, "");
+    }
+
+    #[test]
+    fn a_commit_dropped_from_the_worktrees_branch_stays_in_the_branchs_log() {
+        let f = unlisted(&["reset", "plain"]);
+        let wt = &f.wt["reset"];
+        commit(wt, "precious");
+        let precious = head(wt);
+        sh_git(wt, &["reset", "-q", "--hard", "HEAD~1"]);
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(f.wt.values().all(|p| !p.exists()));
+        let log = git_says(
+            &f.repo,
+            &["reflog", "show", "--format=%H", "refs/heads/reset", "--"],
+        );
+        assert!(log.contains(&precious), "{log}");
+        // With nothing more in its log, a merged branch goes along.
+        assert_eq!(git_says(&f.repo, &["branch", "--list", "plain"]), "");
     }
 
     #[test]

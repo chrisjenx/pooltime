@@ -516,7 +516,7 @@ fn hidden_work(wt: &Path) -> Option<&'static str> {
         })
     };
     // Its repo stays in the git folder after a `submodule deinit`, and git still refuses.
-    let modules = std::fs::read_dir(gitdir.join("modules")).is_ok_and(|mut d| d.next().is_some());
+    let modules = std::fs::symlink_metadata(gitdir.join("modules")).is_ok();
     let checked_out =
         |(about, f): (&str, &str)| about.contains(" 160000 ") && wt.join(f).join(".git").exists();
     if modules || files().any(checked_out) {
@@ -798,11 +798,25 @@ fn keep_commit(wt: &Worktree, head: &str, mark: &str) -> anyhow::Result<String> 
     }
 }
 
+/// The log of branch `b` names commits that nothing else has (amended, or dropped by a reset that
+/// may have been a mistake); deleting the branch deletes its log. True when it can't be told.
+fn log_has_more(repo: &Path, b: &str) -> bool {
+    let r = format!("refs/heads/{b}");
+    let Some(log) = git_out(repo, &["reflog", "show", "--format=%H", &r, "--"]) else {
+        return true;
+    };
+    let mut args = vec!["rev-list", "--max-count=1", "--ignore-missing"];
+    // An argument list has its limits.
+    args.extend(log.lines().take(1000));
+    args.extend(["--not", "--all"]);
+    git_out(repo, &args).is_none_or(|s| !s.trim().is_empty())
+}
+
 /// Remove the worktree: its backup ref first when its tier needs one, and one for each line of
 /// commits only its own history has (no ref, no removal); a
 /// stale lock lifted; `git worktree remove` (which itself refuses a dirty tree); then a safe
 /// `git branch -d` of its branch unless that is the default branch (refused for unmerged
-/// work, which then keeps its branch too). A failed branch delete is not an error.
+/// work, which then keeps its branch too) or its log has commits nothing else has. A failed branch delete is not an error.
 pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
     let mut done = Removal::default();
     if tier(wt).is_some_and(Tier::needs_backup) {
@@ -834,7 +848,7 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         );
     }
     if let Some(b) = wt.branch.as_deref() {
-        if wt.default_branch.as_deref() != Some(b) {
+        if wt.default_branch.as_deref() != Some(b) && !log_has_more(&wt.repo_path, b) {
             match git(&wt.repo_path, &["branch", "-d", b]) {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => tracing::debug!(
