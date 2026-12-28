@@ -66,13 +66,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.pooltime.core.prompt.ANSWER_THERE
 import dev.pooltime.core.prompt.LeftWords
-import dev.pooltime.core.prompt.Outcome
 import dev.pooltime.core.prompt.PromptItem
 import dev.pooltime.core.prompt.PromptStep
 import dev.pooltime.core.prompt.Prompts
@@ -84,10 +81,11 @@ import dev.pooltime.core.prompt.gapLine
 import dev.pooltime.core.prompt.outcomeOf
 import dev.pooltime.core.prompt.linesOf
 import dev.pooltime.core.prompt.plainly
-import dev.pooltime.core.prompt.readSoFar
+import dev.pooltime.core.prompt.readLabel
 import dev.pooltime.core.prompt.spoken
 import dev.pooltime.core.prompt.straight
-import dev.pooltime.core.prompt.takenOutcome
+import dev.pooltime.core.prompt.takenLine
+import dev.pooltime.core.prompt.wants
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.ui.components.ComposerFocus
 import dev.pooltime.ui.components.Haptics
@@ -112,13 +110,14 @@ class PromptDesk(
     private val store: Prompts,
     val session: FleetSession,
     val ui: SessionPrompts,
+    /** The folder that the screen's bar names. */
+    val folder: String,
     val haptics: Haptics,
     /** To the session itself; null where that is on screen. */
     val onOpenSession: (() -> Unit)?,
     /** Puts words into the session's message; null where that isn't on screen. */
     private val putInChat: ((String) -> Unit)?,
 ) {
-    val name: String get() = session.name.ifBlank { "the session" }
     private val id get() = session.sessionId
 
     fun shown(x: PromptItem, screen: Any) = store.shown(id, x.id, x.digest, screen)
@@ -134,7 +133,7 @@ class PromptDesk(
     fun toChat(x: PromptItem?, words: String): (() -> Unit)? = putInChat?.let { put -> { put(words); close(x) } }
 
     /** What there is to say of [x]; its row counts only while it is current. */
-    fun outcome(x: PromptItem): Outcome? = outcomeOf(x, name, session.machine, session.takeIf { !ui.offline })
+    fun outcome(x: PromptItem): String? = outcomeOf(x, session.machine, session.takeIf { !ui.offline })
 }
 
 /** In its session, in the composer's place: the whole of the prompt over its choices, folding to one line ([fold]). */
@@ -143,9 +142,10 @@ fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: Mutable
     val x = desk.ui.first
     if (x == null) return AskPanel(Modifier.testTag(PROMPT_PANEL)) { NoPrompt(desk) }
     val tool = straight(plainly(x.prompt.tool))
-    val over = x.step == PromptStep.Over
     AskPanel(Modifier.testTag(PROMPT_PANEL)) {
-        if (fold.value && !over) {
+        // One that is over is a line, whatever it asked.
+        if (x.step == PromptStep.Over) return@AskPanel key(x.id, x.digest) { PromptAnswers(desk, x, focus) }
+        if (fold.value) {
             FoldedRow("Claude Code asks", tool, "Show what it asks") { fold.value = false }
             return@AskPanel
         }
@@ -156,7 +156,7 @@ fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: Mutable
                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = Spacing.edge, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         buildAnnotatedString {
-                            withStyle(SpanStyle(color = accent, fontWeight = FontWeight.SemiBold)) { append(if (over) "Claude Code asked" else "Claude Code asks") }
+                            withStyle(SpanStyle(color = accent, fontWeight = FontWeight.SemiBold)) { append("Claude Code asks") }
                             append(" · ")
                             withStyle(if ("tool" in x.prompt.oddIn) SpanStyle(background = accent.copy(alpha = 0.28f), fontWeight = FontWeight.Bold) else SpanStyle()) { append(tool) }
                             if (desk.ui.items.size > 1) append(" · 1 of ${desk.ui.items.size}")
@@ -165,12 +165,9 @@ fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: Mutable
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
-                    if (!over) TextButton(onClick = { fold.value = true }) {
-                        Text("Hide", color = accent)
-                        Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(20.dp), tint = accent)
-                    }
+                    IconButton(onClick = { fold.value = true }) { Icon(Icons.Default.KeyboardArrowDown, "Hide", tint = accent) }
                 }
-                PromptText(x.prompt, title = false, now, dimmed = over, { parts, all -> desk.saw(x, parts, all) }, Modifier.weight(1f, fill = false).padding(horizontal = 14.dp))
+                PromptText(x.prompt, title = false, desk.folder, now, { parts, all -> desk.saw(x, parts, all) }, Modifier.weight(1f, fill = false).padding(horizontal = 14.dp))
                 PromptAnswers(desk, x, focus)
             }
         }
@@ -180,15 +177,17 @@ fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: Mutable
 /** On an assistant's For you, in the room over the choices. */
 @Composable
 fun PromptBody(desk: PromptDesk, now: Long, modifier: Modifier = Modifier) {
-    val x = desk.ui.first ?: return Column(modifier.fillMaxWidth().padding(horizontal = Spacing.edge)) {
+    val x = desk.ui.first
+    if (x == null || x.step == PromptStep.Over) return Column(modifier.fillMaxWidth().padding(horizontal = Spacing.edge)) {
+        val what = x?.prompt?.let { straight(wants(it)) }
         Text(
-            if (desk.ui.stands) "Stands still: asks for a permission" else "Stood still: asked for a permission",
-            style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold,
+            if (what != null) "Wanted to $what" else if (desk.ui.stands) "Asks for a permission" else "Asked for a permission",
+            style = MaterialTheme.typography.bodyLarge, color = if (x == null && desk.ui.stands) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
     key(x.id, x.digest) {
         PromptText(
-            x.prompt, title = true, now, dimmed = x.step == PromptStep.Over, { parts, all -> desk.saw(x, parts, all) }, modifier,
+            x.prompt, title = true, desk.folder, now, { parts, all -> desk.saw(x, parts, all) }, modifier,
             padding = androidx.compose.foundation.layout.PaddingValues(start = Spacing.edge, end = Spacing.edge, top = Spacing.xs, bottom = Spacing.l),
         )
     }
@@ -209,18 +208,15 @@ private fun NoPrompt(desk: PromptDesk) {
     Column(Modifier.fillMaxWidth().heightIn(max = windowShare(0.5f, max = Dp.Infinity, min = 140.dp)).verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = Spacing.s).testTag(PROMPT_ANSWERS), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
         when {
             left != null -> {
-                OutcomeRow(Outcome("What you typed for a Deny is still here.", if (left.sent) "It may have arrived: the app was closed before a reply came." else "It was not sent, and that prompt no longer waits here."), Tone.Neither)
+                OutcomeRow(if (left.sent) "Your Deny with these words may have arrived." else "Not sent: that prompt no longer waits here.", Tone.Neither)
                 WordsLeft(left, desk)
             }
-            !ui.here -> {
-                OutcomeRow(Outcome("Claude Code asks for a permission.", ANSWER_THERE), Tone.Neither)
-                desk.onOpenSession?.let { TextButton(onClick = it, modifier = Modifier.align(Alignment.End)) { Text("Open the session") } }
+            !ui.here -> OutcomeRow(if (desk.onOpenSession != null) "Answer it at a terminal." else "Asks for a permission: answer it at a terminal.", Tone.Neither) {
+                desk.onOpenSession?.let { TextButton(onClick = it) { Text("Open the session") } }
             }
-            ui.failed -> Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { OutcomeRow(Outcome("Couldn’t read what Claude Code asks.", "It stands still until you answer."), Tone.Neither) }
-                TextButton(onClick = desk::retry) { Text("Try again") }
-            }
-            else -> OutcomeRow(Outcome(if (ui.offline) "Claude Code asks for a permission." else "Reading what Claude Code asks…", if (ui.offline) "No connection: it can’t be read or answered now." else null), if (ui.offline) Tone.Neither else Tone.Busy)
+            ui.failed -> OutcomeRow("Couldn’t read what it asks.", Tone.Neither) { TextButton(onClick = desk::retry) { Text("Try again") } }
+            ui.offline -> OutcomeRow("Asks for a permission. No connection.", Tone.Neither)
+            else -> OutcomeRow("Reading what it asks…", Tone.Busy)
         }
     }
 }
@@ -262,9 +258,13 @@ private fun PromptAnswers(desk: PromptDesk, x: PromptItem, focus: ComposerFocus)
         when (x.step) {
             PromptStep.Sending, PromptStep.Checking -> outcome?.let { OutcomeRow(it, Tone.Busy) }
             PromptStep.Over -> {
-                outcome?.let { OutcomeRow(it, Tone.Neither) }
+                OutcomeRow(outcome.orEmpty(), Tone.Neither) {
+                    if (x.words.isBlank()) {
+                        if (desk.ui.items.size > 1 || desk.onOpenSession != null) TextButton(onClick = { desk.close(x) }) { Text("Next") }
+                        else IconButton(onClick = { desk.close(x) }) { Icon(Icons.Default.Close, "Close", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    }
+                }
                 if (x.words.isNotBlank()) WordsBack(x, x.words, desk)
-                else TextButton(onClick = { desk.close(x) }, modifier = Modifier.align(Alignment.End)) { Text(if (desk.ui.items.size > 1 || desk.onOpenSession != null) "Next" else "Close") }
             }
             PromptStep.Open -> {
                 outcome?.let { OutcomeRow(it, Tone.Neither) }
@@ -277,7 +277,7 @@ private fun PromptAnswers(desk: PromptDesk, x: PromptItem, focus: ComposerFocus)
                     }
                 } else {
                     Choices(desk, x, onEarly = { early = it })
-                    if (early) Text("Hold until the bar is full. Nothing was sent.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Spacing.xxs).semantics { liveRegion = LiveRegionMode.Polite })
+                    if (early) Text("Nothing sent: hold until the bar is full.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Spacing.xxs).semantics { liveRegion = LiveRegionMode.Polite })
                     WriteRow { writing = true }
                 }
             }
@@ -285,23 +285,19 @@ private fun PromptAnswers(desk: PromptDesk, x: PromptItem, focus: ComposerFocus)
     }
 }
 
-/** How far it was read, then Deny and (only where it may be) Allow. */
+/** Deny and, only where it may be, Allow. What can't be allowed from here has the way to the session, where that isn't on screen. */
 @Composable
 private fun Choices(desk: PromptDesk, x: PromptItem, onEarly: (Boolean) -> Unit) {
     val p = x.prompt
     val on = x.ready && desk.ui.here && !desk.ui.offline
     val lines = remember(p) { p.input.map(::linesOf) }
-    val read = readSoFar(p, lines, x.readAll, x::saw)
-    if (p.allowable) read?.let {
-        Text(it.text, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
-    }
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         PlainButton("Deny", on, Modifier.weight(3f).fillMaxHeight()) { desk.deny(x, "") }
         if (p.allowable) {
             HoldButton(
                 label = when {
                     desk.ui.offline -> "No connection"
-                    !x.readAll -> if (read?.gap == true) "Read the rest to allow" else "Read to the end to allow"
+                    !x.readAll -> readLabel(p, lines, x::saw)
                     else -> allowLabel(p)
                 },
                 spoken = remember(p) { spoken(p) },
@@ -311,7 +307,7 @@ private fun Choices(desk: PromptDesk, x: PromptItem, onEarly: (Boolean) -> Unit)
                 onShort = { onEarly(true) },
                 modifier = Modifier.weight(7f).fillMaxHeight().testTag(PROMPT_ALLOW),
             )
-        }
+        } else desk.onOpenSession?.let { PlainButton("Open the session", true, Modifier.weight(7f).fillMaxHeight(), it) }
     }
 }
 
@@ -396,44 +392,32 @@ private fun DenyWords(desk: PromptDesk, x: PromptItem, focus: ComposerFocus, onB
 
 private enum class Tone { Good, Neither, Busy }
 
+/** What became of it, in a line, and what can be done about that. */
 @Composable
-private fun OutcomeRow(o: Outcome, tone: Tone, modifier: Modifier = Modifier, line: Boolean = false) {
+private fun OutcomeRow(text: String, tone: Tone, modifier: Modifier = Modifier, action: @Composable () -> Unit = {}) {
     val c = MaterialTheme.colorScheme
     val good = LocalStatusColors.current.done
-    Row(modifier.fillMaxWidth().padding(vertical = Spacing.xs).semantics { liveRegion = LiveRegionMode.Polite }.testTag(PROMPT_OUTCOME), verticalAlignment = Alignment.CenterVertically) {
+    Row(modifier.fillMaxWidth().heightIn(min = 40.dp).semantics { liveRegion = LiveRegionMode.Polite }.testTag(PROMPT_OUTCOME), verticalAlignment = Alignment.CenterVertically) {
         when (tone) {
             Tone.Busy -> CircularProgressIndicator(Modifier.padding(horizontal = 3.dp).size(18.dp), strokeWidth = 2.dp)
             Tone.Good -> Box(Modifier.size(24.dp).clip(CircleShape).background(good.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) { Icon(Icons.Default.Check, null, Modifier.size(16.dp), tint = good) }
             Tone.Neither -> Box(Modifier.size(24.dp).clip(CircleShape).background(c.surfaceContainerHighest), contentAlignment = Alignment.Center) { Box(Modifier.width(10.dp).height(2.dp).background(c.onSurfaceVariant)) }
         }
         Spacer(Modifier.width(10.dp))
-        val head = SpanStyle(fontWeight = FontWeight.SemiBold)
-        if (line) {
-            Text(
-                buildAnnotatedString {
-                    withStyle(head) { append(o.head) }
-                    o.more?.let { append(" $it") }
-                },
-                style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
-            )
-        } else {
-            Column(Modifier.weight(1f)) {
-                Text(o.head, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                o.more?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant) }
-            }
-        }
+        Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        action()
     }
 }
 
-/** The answer that [s] just took, over whatever comes next; gone by itself after a while. */
+/** The answer that a session just took, over whatever comes next; gone by itself after a while. [named]: that session isn't the one on screen. */
 @Composable
-fun TakenBar(s: FleetSession, prompts: SessionPrompts, modifier: Modifier = Modifier) {
+fun TakenBar(s: FleetSession, prompts: SessionPrompts, named: Boolean, modifier: Modifier = Modifier) {
     val taken = prompts.taken ?: return
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = MaterialTheme.shapes.medium,
         modifier = modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)).padding(horizontal = Spacing.m, vertical = Spacing.xs).testTag(PROMPT_TAKEN),
     ) {
-        OutcomeRow(takenOutcome(taken, s.name.ifBlank { "The session" }, s.takeIf { !prompts.offline }), Tone.Good, Modifier.heightIn(min = 40.dp).padding(horizontal = Spacing.m), line = true)
+        OutcomeRow(takenLine(taken, if (named) s.name.ifBlank { "The session" } else null, s.takeIf { !prompts.offline }), Tone.Good, Modifier.padding(horizontal = Spacing.m))
     }
 }

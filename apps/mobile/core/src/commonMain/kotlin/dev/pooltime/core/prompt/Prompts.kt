@@ -420,6 +420,8 @@ class Prompts(
 
     private fun publish(p: Place) {
         val s = live(p) ?: row(p)
+        // What one that is over asked isn't shown any more.
+        p.items = p.items.map { if (it.step == PromptStep.Over && !it.bare) it.stripped() else it }
         p.ui.value = SessionPrompts(
             // One whose text isn't there yet can't be answered: it is being read.
             items = p.items.filterNot { it.bare && it.step == PromptStep.Open },

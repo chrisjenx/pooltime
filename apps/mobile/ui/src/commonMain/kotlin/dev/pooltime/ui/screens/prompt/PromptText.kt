@@ -1,14 +1,10 @@
 package dev.pooltime.ui.screens.prompt
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,16 +16,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
@@ -44,17 +35,18 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.prompt.Mark
 import dev.pooltime.core.prompt.Piece
 import dev.pooltime.core.prompt.PromptLine
 import dev.pooltime.core.prompt.beforeLine
-import dev.pooltime.core.prompt.deleteLines
 import dev.pooltime.core.prompt.deletesLine
-import dev.pooltime.core.prompt.hintLines
+import dev.pooltime.core.prompt.hintLine
 import dev.pooltime.core.prompt.lineId
 import dev.pooltime.core.prompt.linesOf
+import dev.pooltime.core.prompt.mainField
 import dev.pooltime.core.prompt.plainly
 import dev.pooltime.core.prompt.saysField
 import dev.pooltime.core.prompt.startOf
@@ -66,7 +58,6 @@ import dev.pooltime.core.sessions.tilde
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
 import dev.pooltime.ui.theme.Spacing
-import kotlinx.coroutines.launch
 
 /** Test tag of what a prompt asks. */
 const val PROMPT_TEXT = "prompt-text"
@@ -76,8 +67,8 @@ private sealed class Part(val id: Long) {
     class Title(val text: String, val odd: Boolean) : Part(-1)
 
     /** What is easily overlooked. */
-    class Hint(n: Int, val text: String) : Part(-100L - n)
-    class Deletes(val text: String, val first: Int) : Part(-2)
+    class Hint(val text: String) : Part(-7)
+    class Deletes(val text: String) : Part(-2)
 
     /** The name of the field under it. */
     class Name(field: Int, val text: String, val odd: Boolean, val note: String?) : Part(-1_000L - field)
@@ -91,10 +82,25 @@ private sealed class Part(val id: Long) {
 /** Fields whose name goes without saying when they are all there is. */
 private val Plain = setOf("command", "path", "file_path", "name")
 
-private fun partsOf(p: PermissionPrompt, title: Boolean, now: Long): List<Part> = buildList {
-    if (title) add(Part.Title("Stands still: wants to ${wants(p)}", "tool" in p.oddIn))
-    hintLines(p).forEachIndexed { i, it -> add(Part.Hint(i, it)) }
-    deletesLine(p)?.let { add(Part.Deletes(it, deleteLines(p).first())) }
+/** So long a text doesn't show at once: where in it something is deleted is said before. */
+private const val LONG = 12
+
+/** So much is shown of a call that can't be allowed from here. */
+private const val FIRST_LINES = 8
+
+/** [folder] is the one that the screen names already. */
+private fun partsOf(p: PermissionPrompt, title: Boolean, folder: String, now: Long): List<Part> = buildList {
+    if (title) add(Part.Title("Wants to ${wants(p)}", "tool" in p.oddIn))
+    if (!p.allowable) {
+        val f = mainField(p) ?: p.input.maxByOrNull { it.text.length } ?: return@buildList
+        val all = linesOf(f)
+        val lines = all.take(FIRST_LINES)
+        val digits = if (all.size > 1) lines.last().number.toString().length else 0
+        lines.forEachIndexed { i, l -> add(Part.Code(0, l, digits, i == 0, i == lines.lastIndex)) }
+        return@buildList
+    }
+    hintLine(p)?.let { add(Part.Hint(it)) }
+    if (p.input.any { f -> f.deletes.isNotEmpty() && f.text.count { it == '\n' } >= LONG }) deletesLine(p)?.let { add(Part.Deletes(it)) }
     // What a session says a command is for comes after it, in words.
     val says = saysField(p)
     val several = p.input.count { it !== says } > 1
@@ -108,42 +114,32 @@ private fun partsOf(p: PermissionPrompt, title: Boolean, now: Long): List<Part> 
     }
     if (says != null) add(Part.Says(linesOf(says)))
     p.agent?.let { add(Part.Dim(-4, "Asked by its subagent ${plainly(it)}", "agent" in p.oddIn)) }
-    if (p.cwd.isNotBlank()) add(Part.Dim(-5, "In ${plainly(tilde(p.cwd))}", "cwd" in p.oddIn))
+    if (p.cwd.isNotBlank() && (p.cwd != folder || "cwd" in p.oddIn)) add(Part.Dim(-5, "In ${plainly(tilde(p.cwd))}", "cwd" in p.oddIn))
     beforeLine(p, now)?.let { add(Part.Dim(-6, it, false)) }
 }
 
 /**
  * All that [p] asks, with everything in it that is easily overlooked marked. It scrolls; [onSeen]
- * says which parts of it were on screen to their end, and which there are. What a jump to a line
- * passes over was not.
+ * says which parts of it were on screen to their end, and which there are. Of one that can't
+ * be allowed only the first lines show.
  */
 @Composable
-internal fun PromptText(p: PermissionPrompt, title: Boolean, now: Long, dimmed: Boolean, onSeen: (parts: List<Long>, all: List<Long>) -> Unit, modifier: Modifier = Modifier, padding: PaddingValues = PaddingValues()) {
+internal fun PromptText(p: PermissionPrompt, title: Boolean, folder: String, now: Long, onSeen: (parts: List<Long>, all: List<Long>) -> Unit, modifier: Modifier = Modifier, padding: PaddingValues = PaddingValues()) {
     // The age in it counts minutes.
-    val parts = remember(p, title, now / 60_000) { partsOf(p, title, now) }
+    val parts = remember(p, title, folder, now / 60_000) { partsOf(p, title, folder, now) }
     val list = rememberLazyListState()
     val seen by rememberUpdatedState(onSeen)
-    var jumping by remember { mutableStateOf(false) }
     val sight = remember { Sight() }
     LaunchedEffect(list, parts) {
         val all = parts.map { it.id }
-        snapshotFlow { if (jumping) null else list.layoutInfo }.collect { info ->
+        snapshotFlow { list.layoutInfo }.collect { info ->
             // Laid out for what was there before.
-            if (info == null || info.totalItemsCount != all.size) return@collect
+            if (info.totalItemsCount != all.size) return@collect
             sight.look(info).ifEmpty { null }?.let { rows -> seen(rows.map(all::get), all) }
         }
     }
-    val scope = rememberCoroutineScope()
-    val go = {
-        val at = parts.indexOfFirst { it is Part.Code && it.line.deletes }
-        if (at >= 0) scope.launch {
-            jumping = true
-            try { list.animateScrollToItem((at - 2).coerceAtLeast(0)) } finally { jumping = false }
-        }
-        Unit
-    }
-    LazyColumn(modifier.fillMaxWidth().testTag(PROMPT_TEXT).alpha(if (dimmed) 0.55f else 1f), state = list, contentPadding = padding) {
-        itemsIndexed(parts) { i, part -> PartRow(part, after = parts.getOrNull(i - 1), go) }
+    LazyColumn(modifier.fillMaxWidth().testTag(PROMPT_TEXT), state = list, contentPadding = padding) {
+        itemsIndexed(parts) { i, part -> PartRow(part, after = parts.getOrNull(i - 1), whole = p.allowable) }
     }
 }
 
@@ -168,16 +164,13 @@ private class Sight {
 }
 
 @Composable
-private fun PartRow(part: Part, after: Part?, onGo: () -> Unit) {
+private fun PartRow(part: Part, after: Part?, whole: Boolean) {
     val c = MaterialTheme.colorScheme
     val t = MaterialTheme.typography
     when (part) {
         is Part.Title -> Text(marked(part.text, part.odd), style = t.bodyLarge.copy(fontSize = t.bodyLarge.fontSize * 1.06f, textDirection = TextDirection.Ltr), fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = Spacing.s))
         is Part.Hint -> Text(part.text, style = t.bodyMedium, color = LocalStatusColors.current.needsInput, modifier = Modifier.padding(horizontal = Spacing.xxs).padding(bottom = Spacing.s))
-        is Part.Deletes -> FlowRow(Modifier.fillMaxWidth().padding(horizontal = Spacing.xxs), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
-            Text(part.text, style = t.labelLarge, fontWeight = FontWeight.SemiBold, color = c.error, modifier = Modifier.padding(vertical = Spacing.xs))
-            Text("Go to ${part.first} ›", style = t.labelLarge, color = c.primary, modifier = Modifier.clip(MaterialTheme.shapes.extraSmall).clickable(onClick = onGo).heightIn(min = 40.dp).padding(horizontal = Spacing.xs, vertical = Spacing.s))
-        }
+        is Part.Deletes -> Text(part.text, style = t.labelLarge, fontWeight = FontWeight.SemiBold, color = c.error, modifier = Modifier.padding(horizontal = Spacing.xxs).padding(bottom = Spacing.s))
         is Part.Name -> Text(
             buildAnnotatedString {
                 append(marked(part.text, part.odd))
@@ -185,7 +178,7 @@ private fun PartRow(part: Part, after: Part?, onGo: () -> Unit) {
             },
             style = t.labelMedium.copy(textDirection = TextDirection.Ltr), color = c.onSurfaceVariant, modifier = Modifier.padding(start = Spacing.xxs, top = if (after is Part.Code) Spacing.s else 0.dp, bottom = Spacing.xs),
         )
-        is Part.Code -> CodeLine(part)
+        is Part.Code -> CodeLine(part, if (whole) Int.MAX_VALUE else 2)
         is Part.Says -> Text(
             buildAnnotatedString {
                 withStyle(SpanStyle(color = c.onSurface, fontWeight = FontWeight.Medium)) { append("It says: ") }
@@ -201,7 +194,7 @@ private fun PartRow(part: Part, after: Part?, onGo: () -> Unit) {
 }
 
 @Composable
-private fun CodeLine(part: Part.Code) {
+private fun CodeLine(part: Part.Code, most: Int) {
     val c = MaterialTheme.colorScheme
     val r = 12.dp
     val shape = RoundedCornerShape(if (part.first) r else 0.dp, if (part.first) r else 0.dp, if (part.last) r else 0.dp, if (part.last) r else 0.dp)
@@ -219,7 +212,7 @@ private fun CodeLine(part: Part.Code) {
                 Text("${part.line.number}", style = Mono, color = if (deletes) c.error else c.onSurfaceVariant.copy(alpha = 0.7f), textAlign = TextAlign.End, softWrap = false, modifier = Modifier.width(width + 1.dp))
                 androidx.compose.foundation.layout.Spacer(Modifier.width(Spacing.m))
             }
-            Text(shown(part.line), style = Mono.copy(textDirection = TextDirection.Ltr), color = if (deletes) c.error else c.onSurface, modifier = Modifier.weight(1f))
+            Text(shown(part.line), style = Mono.copy(textDirection = TextDirection.Ltr), color = if (deletes) c.error else c.onSurface, maxLines = most, overflow = if (most == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         }
     }
 }
@@ -253,5 +246,5 @@ private fun oddStyle(): SpanStyle {
     return SpanStyle(background = amber.copy(alpha = 0.28f), color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, textDecoration = TextDecoration.Underline)
 }
 
-/** The tool and the start of what [p] is about, on one line: for a list, where nothing is allowed. */
-internal fun lineOf(p: PermissionPrompt): String = straight(listOf(plainly(p.tool), startOf(p, 400)).filter { it.isNotEmpty() }.joinToString(" · "))
+/** The start of what [p] is about, on one line: for a list, where nothing is allowed. */
+internal fun lineOf(p: PermissionPrompt): String = straight(startOf(p, 400))

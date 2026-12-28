@@ -175,7 +175,9 @@ fun wants(p: PermissionPrompt): String = when (p.tool) {
 fun typeNote(f: PromptField): String? = when (f.type) {
     "string" -> if (LooksTyped.matches(f.text.trim())) "text" else if (f.text.isEmpty()) "empty text" else null
     "" -> null
-    else -> f.type
+    "array", "object" -> f.type
+    // A text that looks like one is called a text.
+    else -> null
 }
 
 private val LooksTyped = Regex("""-?\d+(\.\d+)?([eE][+-]?\d+)?|true|false|null|[\[{"][\s\S]*""")
@@ -218,86 +220,62 @@ fun startOf(p: PermissionPrompt, most: Int = 120): String {
 
 /** What Allow lets through, for one who hears it: the tool, what deletes, what is easily overlooked, and the start of the call. */
 fun spoken(p: PermissionPrompt): String =
-    (listOfNotNull(plainly(p.tool), deletesLine(p)) + hintLines(p).map { it.removeSuffix(".") } + startOf(p)).filter { it.isNotBlank() }.joinToString(". ")
+    listOfNotNull(plainly(p.tool), deletesLine(p), hintLine(p)?.removeSuffix("."), startOf(p)).filter { it.isNotBlank() }.joinToString(". ")
 
 /** A name for line [line] of the field at [field] in a call, among all that is shown of it. */
 fun lineId(field: Int, line: Int): Long = ((field + 1L) shl 32) or line.toLong()
 
-/** How much of a call was on screen, in words; [gap]: something after what wasn't, was. */
-data class ReadSoFar(val text: String, val gap: Boolean = false)
-
 /**
- * How much of [p] was on screen: [lines] are those of each of its fields, [seen] says which ([lineId])
- * were. The main field's are meant where no field is named. Null where there is no need to say it.
+ * What Allow waits for: the end, or lines before it that were not on screen though later ones were.
+ * [lines] are those of each field of [p], [seen] says which ([lineId]) were.
  */
-fun readSoFar(p: PermissionPrompt, lines: List<List<PromptLine>>, all: Boolean, seen: (Long) -> Boolean): ReadSoFar? {
+fun readLabel(p: PermissionPrompt, lines: List<List<PromptLine>>, seen: (Long) -> Boolean): String {
     val main = mainField(p)
     val says = saysField(p)
-    val fields = p.input.indices.filter { p.input[it] !== says }.sortedBy { p.input[it] !== main }
-    fun count(i: Int) = lines[i].last().last
-    fun of(i: Int, text: String) = if (p.input[i] === main || p.input.size == 1) text else "${straight(plainly(p.input[i].name))}: ${text.replaceFirstChar { it.lowercase() }}"
-    if (all) {
-        val i = fields.firstOrNull { p.input[it] === main && count(it) > LONG_TEXT } ?: fields.maxByOrNull(::count)?.takeIf { count(it) > LONG_TEXT } ?: return null
-        return ReadSoFar(of(i, "All ${count(i)} lines seen"))
+    val fields = p.input.indices.filter { p.input[it] !== says }
+    for ((n, i) in fields.withIndex()) {
+        val all = lines[i]
+        val from = all.indexOfFirst { !seen(lineId(i, it.number)) }
+        if (from < 0) continue
+        val next = (from until all.size).firstOrNull { seen(lineId(i, all[it].number)) }
+        // Nothing after it was on screen: there is only on to read.
+        if (next == null && fields.drop(n + 1).none { k -> lines[k].any { seen(lineId(k, it.number)) } }) break
+        val a = all[from].number
+        val b = if (next == null) all.last().last else all[next].number - 1
+        return (if (a == b) "Read line $a" else "Read lines $a–$b") + (if (p.input[i] === main) "" else " of ${straight(plainly(p.input[i].name))}") + " to allow"
     }
-    for (i in fields) {
-        val n = count(i)
-        val from = lines[i].indexOfFirst { !seen(lineId(i, it.number)) }
-        if (n == 1 || from < 0) continue
-        val next = (from until lines[i].size).firstOrNull { seen(lineId(i, lines[i][it].number)) }
-        val a = lines[i][from].number
-        if (next != null) {
-            val b = lines[i][next].number - 1
-            return ReadSoFar(of(i, if (a == b) "Line $a of $n not seen yet" else "Lines $a–$b of $n not seen yet"), gap = true)
-        }
-        return ReadSoFar(of(i, if (a == 1) "$n lines not seen yet" else "Lines 1–${a - 1} of $n seen"))
-    }
-    return ReadSoFar("There is more to read")
+    return "Read to the end to allow"
 }
 
-/** So many lines are worth a word when all of them were seen. */
-private const val LONG_TEXT = 12
-
-/** What is easily overlooked in [p], one sentence each. Never that nothing is. */
-fun hintLines(p: PermissionPrompt): List<String> {
+/** What is easily overlooked in [p], in a line; null when nothing is known to be, which says nothing. */
+fun hintLine(p: PermissionPrompt): String? {
     // One that is spelled out looks like no other.
     val (spelled, odd) = p.input.flatMap { it.odd }.partition { o -> codePoints(o.char).firstOrNull()?.let(::hides) == true }
     val marked = p.oddIn.isNotEmpty() || odd.isNotEmpty() || p.input.any { it.oddName }
     val more = p.input.any { it.oddMore }
     val out = mutableListOf<String>()
-    if (("odd_characters" in p.hints && spelled.isEmpty()) || marked || more) {
-        out += "Some characters may only look like others: " + when {
-            marked && more -> "marked, and more, not marked."
-            marked -> "marked."
-            else -> "not marked."
-        }
+    if (marked || more || ("odd_characters" in p.hints && spelled.isEmpty())) {
+        out += "possible look-alike letters, " + if (marked && more) "marked, and more, not marked" else if (marked) "marked" else "not marked"
     }
-    if (spelled.isNotEmpty()) out += if (spelled.size == 1) "Spelled out: 1 character that would be drawn on another." else "Spelled out: ${spelled.size} characters that would be drawn on others."
     for (h in p.hints.distinct()) when (h) {
         "odd_characters" -> {}
-        "blank_run" -> out += "It has long blanks. Read on after them."
-        else -> out += "Look closely: ${plainly(h.replace('_', ' '))}."
+        "blank_run" -> out += "long blanks, more comes after"
+        else -> out += plainly(h.replace('_', ' '))
     }
-    return out
+    return if (out.isEmpty()) null else "Look closely: ${out.joinToString("; ")}."
 }
 
 /** Why [p] can't be allowed from here; null when it can. */
 fun gapLine(p: PermissionPrompt): String? = if (p.allowable) null else when (p.gap) {
-    "cut" -> "Too long to show whole here"
-    "hidden" -> "Something in it looks like a password or key and is hidden here"
-    "unseen" -> "It has characters that don’t show, or not as what they are"
-    else -> "Not all of it can be shown here"
-} + ", so it can’t be allowed from here. Allow it at a terminal, in the session."
+    "cut" -> "Too long to show whole"
+    "hidden" -> "Something like a password in it is hidden"
+    "unseen" -> "It has characters that don’t show"
+    else -> "Not all of it can be shown"
+} + ": allow it at a terminal."
 
-/** `3rd time in 10 min, the same as you allowed 4 min ago.`; null for the first time. */
+/** `Same as you allowed 4m ago`; null when it wasn't allowed lately. */
 fun beforeLine(p: PermissionPrompt, now: Long): String? {
-    val b = p.askedBefore?.takeIf { it.times > 0 } ?: return null
-    val n = b.times + 1
-    val nth = "$n" + if (n % 100 in 11..13) "th" else when (n % 10) { 1 -> "st"; 2 -> "nd"; 3 -> "rd"; else -> "th" }
-    val allowed = b.allowedAt?.let { ((now - it) / 60_000).coerceAtLeast(0) }
-    return "$nth time in 10 min" + when {
-        allowed == null -> ", the same every time."
-        allowed < 1 -> ", the same as you allowed just now."
-        else -> ", the same as you allowed $allowed min ago."
-    }
+    val at = p.askedBefore?.takeIf { it.times > 0 }?.allowedAt ?: return null
+    val min = ((now - at) / 60_000).coerceAtLeast(0)
+    return "Same as you allowed " + if (min < 1) "just now" else "${min}m ago"
 }

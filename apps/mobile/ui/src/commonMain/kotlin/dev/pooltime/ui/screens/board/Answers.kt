@@ -145,7 +145,7 @@ internal fun rememberNow(counting: Boolean): Long {
 fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, modifier: Modifier = Modifier, viewer: Boolean = false, desk: PromptDesk? = null) {
     val item = ui.current
     Column(modifier.fillMaxWidth()) {
-        ui.taken?.let { TakenBar(it.session, it.prompts) }
+        ui.taken?.let { TakenBar(it.session, it.prompts, named = true) }
         // Under a picture only what can be done something about: it needs the room.
         NewsBars(if (viewer) ui.copy(notice = null) else ui, actions, heldOnly = typing)
         if (item == null) return@Column

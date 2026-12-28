@@ -263,7 +263,7 @@ fun SessionDetailScreen(
         vm.setReply(withChoice(ui.reply, words))
         vm.saveNow()
     }
-    val desk = s?.takeIf { standing.any }?.let { PromptDesk(promptStore, it, standing, haptics, onOpenSession = null, putInChat = putInChat) }
+    val desk = s?.takeIf { standing.any }?.let { PromptDesk(promptStore, it, standing, startDir(it), haptics, onOpenSession = null, putInChat = putInChat) }
     val promptFocus = rememberComposerFocus()
     // One that comes while they type in the composer doesn't take it away.
     val promptFold = rememberSaveable(standing.first?.id) { mutableStateOf(focus.focused) }
@@ -381,7 +381,7 @@ fun SessionDetailScreen(
                 promptOpen = promptOpen,
                 prompt = {
                     // The answer just taken stands over whatever comes next.
-                    TakenBar(s, standing)
+                    TakenBar(s, standing, named = false)
                     if (desk != null) PromptPanel(desk, promptFocus, rememberNow(false), promptFold)
                 },
                 noCard = {
@@ -447,13 +447,13 @@ fun SessionDetailScreen(
     }
     val answerActions = rememberAnswerActions(boardVm, forYou, haptics, putInChat)
     // What a session that this one looks after stands still at, when that is what For you shows.
-    val boardDesk = board.current?.prompt?.let { p -> PromptDesk(promptStore, p.session, p.prompts, haptics, onOpenSession = { onOpenSession(p.session.sessionId) }, putInChat = null) }
+    val boardDesk = board.current?.prompt?.let { p -> PromptDesk(promptStore, p.session, p.prompts, s?.let(::startDir).orEmpty(), haptics, onOpenSession = { onOpenSession(p.session.sessionId) }, putInChat = null) }
     val openPath: (String) -> Unit = { links.open(FILE_LINK + it) }
     // The composer where For you has it: what became of the answers stands over it.
     val composerForYou: @Composable (Modifier) -> Unit = { mod ->
         Column(mod) {
             if (forYou.tab == BoardTab.ForYou) {
-                board.taken?.let { TakenBar(it.session, it.prompts) }
+                board.taken?.let { TakenBar(it.session, it.prompts, named = true) }
                 NewsBars(board, answerActions, heldOnly = typing)
             }
             composerBox(Modifier)

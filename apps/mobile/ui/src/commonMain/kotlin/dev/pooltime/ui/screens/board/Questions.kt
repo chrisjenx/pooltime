@@ -209,7 +209,7 @@ private fun rowText(item: BoardItem): String {
     val p = item.prompt ?: return item.asked
     val name = p.session.name.ifBlank { "A session" }
     val first = p.prompts.first?.prompt
-    return if (item.stand == Stand.PromptOver) "$name stood still" else "$name stands still: " + if (first != null) "wants to ${straight(wants(first))}" else "asks for a permission"
+    return if (item.stand == Stand.PromptOver) "$name asked for a permission" else "$name " + if (first != null) "wants to ${straight(wants(first))}" else "asks for a permission"
 }
 
 @Composable

@@ -444,29 +444,29 @@ machine and the fleet server both offer it ([Allow and Deny from a
 view](fleet.md#allow-and-deny-from-a-view)), you can answer on the phone. The panel takes the message field's
 place in the session, under "Stands still 12m":
 
-- It shows the call whole: every field, with its lines numbered, then what the session says it is for, its
-  folder, and whether it asked the same lately ("3rd time in 10 min, the same as you allowed 4 min ago").
-- What is easily overlooked is marked: characters that may only look like others, long blanks and many empty
-  lines (said in words, such as `⟨212 spaces⟩`), and characters that show as nothing or melt into the one
-  before them, such as `<U+0338>`. The server names the first 200 odd characters of a text; past that it says
-  "and more, not marked". Lines that seem to delete something are red and counted, with a way to the first
-  one, and Allow names them. That is a help for the eye: a line that isn't red may delete too, and the app
-  never calls a command safe.
+- It shows the call whole: every field, with its lines numbered, and what the session says it is for. Its folder
+  shows only where it isn't the one in the bar, and "Same as you allowed 4m ago" where that is so.
+- What is easily overlooked is marked: characters that may be look-alikes, long blanks and many empty lines (said
+  in words, such as `⟨212 spaces⟩`), and characters that show as nothing or melt into the one before them
+  (`<U+0338>`). The server names the first 200 odd characters of a text; past that it says "and more, not marked".
+  Lines that seem to delete something are red, a long text says at its top which they are, and Allow names them.
+  That is a help for the eye: a line that isn't red may delete too, and the app never calls a command safe.
 - **Hold to allow once** is held for half a second, while a bar fills it. A tap does nothing. It is there only
-  once every line was on screen (those that **Go to 23** passes over were not), and never for a call that
-  can't be shown whole: that one says why, and can be denied, or allowed in the session at a terminal.
+  once all of it was on screen.
+- Of a call that can't be shown whole (too long, say) only the first lines show, with why. It can be denied, or
+  allowed at a terminal.
 - **Deny** is a tap. **Deny with a few words…** opens a field for up to 2000 characters, and while that is
   open there is no Allow. The words are kept until the session has them.
 - With a screen reader Allow takes two steps: the first says what it lets through (the tool, what deletes, and
   the start of the call), and a second one within 20 seconds allows it.
 - Both are off for half a second after a prompt appears or changes, and while the phone or the machine is
   offline. An answer goes at once or not at all: none is kept for later.
-- An answer is for exactly the prompt on screen, and goes once. "Allowed once · taken" means that the session
-  went on with it, not that the command worked. When no reply comes, the app asks what waits there now and
-  says what that shows: that it still waits, or that nobody knows whether your answer was used. It keeps in
-  mind that such an answer went out, and which, also when you leave the screen or the app is stopped.
-- A prompt that was answered elsewhere stays on screen without its buttons until you close it, so that the
-  next one never takes its place under your finger.
+- An answer is for exactly the prompt on screen, and goes once. "Allowed, it runs" means that the session took it
+  and goes on, not that the command worked. When no reply comes, the app asks what waits there now, and says
+  "Allow sent, not confirmed" or "It was answered already, maybe by you". It keeps in mind that such an answer
+  went out, and which, also when you leave the screen or the app is stopped.
+- Of a prompt that was answered elsewhere one line stays until you close it, so that the next one never takes its
+  place under your finger.
 
 A session that looks after others (`manages` in its board) has their prompts first on its **For you**, the
 oldest first, one per session, and they count there. The app answers them itself, as you, and not through that

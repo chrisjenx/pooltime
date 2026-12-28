@@ -5,12 +5,12 @@ import dev.pooltime.core.prompt.allowLabel
 import dev.pooltime.core.prompt.beforeLine
 import dev.pooltime.core.prompt.deletesLine
 import dev.pooltime.core.prompt.gapLine
-import dev.pooltime.core.prompt.hintLines
+import dev.pooltime.core.prompt.hintLine
 import dev.pooltime.core.prompt.lineId
 import dev.pooltime.core.prompt.linesOf
 import dev.pooltime.core.prompt.mainField
 import dev.pooltime.core.prompt.plainly
-import dev.pooltime.core.prompt.readSoFar
+import dev.pooltime.core.prompt.readLabel
 import dev.pooltime.core.prompt.spoken
 import dev.pooltime.core.prompt.straight
 import dev.pooltime.core.prompt.typeNote
@@ -84,25 +84,21 @@ class PromptTextTest {
     private fun call(vararg fields: Pair<String, String>, deletes: List<Int> = emptyList()) =
         PermissionPrompt("p", "d", "Bash", fields.map { (n, t) -> PromptField(n, "string", t, deletes = if (n == "command") deletes else emptyList()) }, allowable = true)
 
-    private fun read(p: PermissionPrompt, vararg seen: Pair<Int, IntRange>, all: Boolean = false): String? {
+    private fun read(p: PermissionPrompt, vararg seen: Pair<Int, IntRange>): String {
         val ids = seen.flatMap { (f, r) -> r.map { lineId(f, it) } }.toSet()
-        return readSoFar(p, p.input.map(::linesOf), all) { it in ids }?.let { it.text + if (it.gap) " (gap)" else "" }
+        return readLabel(p, p.input.map(::linesOf)) { it in ids }
     }
 
     @Test
-    fun itSaysWhichLinesWereSeen() {
+    fun itSaysWhichLinesWerePassedOver() {
         val p = call("command" to (1..40).joinToString("\n") { "echo $it" })
-        assertEquals("40 lines not seen yet", read(p))
-        assertEquals("Lines 1–28 of 40 seen", read(p, 0 to 1..28))
-        assertEquals("Lines 27–38 of 40 not seen yet (gap)", read(p, 0 to 1..26, 0 to 39..40))
-        assertEquals("Line 27 of 40 not seen yet (gap)", read(p, 0 to 1..26, 0 to 28..40))
-        assertEquals("Lines 1–9 of 40 not seen yet (gap)", read(p, 0 to 10..12))
-        assertEquals("There is more to read", read(p, 0 to 1..40), "the folder, say")
-        assertEquals("All 40 lines seen", read(p, all = true))
-        assertNull(read(call("command" to "ls\nls"), all = true))
+        for (seen in listOf(1..0, 1..28, 1..40)) assertEquals("Read to the end to allow", read(p, 0 to seen))
+        assertEquals("Read lines 27–38 to allow", read(p, 0 to 1..26, 0 to 39..40))
+        assertEquals("Read line 27 to allow", read(p, 0 to 1..26, 0 to 28..40))
+        assertEquals("Read lines 1–9 to allow", read(p, 0 to 10..12))
         // Empty lines said in one count as all of them.
-        assertEquals("Lines 2–6 of 7 not seen yet (gap)", read(call("command" to "a\n\n\n\n\nb\nc"), 0 to 1..1, 0 to 7..7))
-        assertEquals("Lines 1–5 of 7 seen", read(call("command" to "a\n\n\n\n\nb\nc"), 0 to 1..2))
+        assertEquals("Read lines 2–6 to allow", read(call("command" to "a\n\n\n\n\nb\nc"), 0 to 1..1, 0 to 7..7))
+        assertEquals("Read to the end to allow", read(call("command" to "a\n\n\n\n\nb\nc"), 0 to 1..2))
     }
 
     @Test
@@ -110,10 +106,12 @@ class PromptTextTest {
         val long = (1..60).joinToString("\n")
         val p = call("other" to long, "command" to "a\nb\nc")
         assertEquals("command", mainField(p)!!.name)
-        assertEquals("3 lines not seen yet", read(p))
-        assertEquals("Lines 1–2 of 3 seen", read(p, 0 to 1..60, 1 to 1..2))
-        assertEquals("other: lines 1–9 of 60 seen", read(p, 0 to 1..9, 1 to 1..3))
-        assertEquals("other: all 60 lines seen", read(p, all = true))
+        assertEquals("Read line 2 to allow", read(p, 0 to 1..60, 1 to 1..1, 1 to 3..3))
+        assertEquals("Read lines 10–59 of other to allow", read(p, 0 to 1..9, 0 to 60..60))
+        // The one after it was on screen, but not its own end.
+        assertEquals("Read lines 10–60 of other to allow", read(p, 0 to 1..9, 1 to 1..3))
+        assertEquals("Read to the end to allow", read(p, 0 to 1..60, 1 to 1..2))
+        assertEquals("Read to the end to allow", read(call("description" to "a\nb", "command" to "a\nb\nc"), 1 to 1..2), "what it says is no line of these")
         assertEquals("file_path", mainField(call("content" to long, "file_path" to "a.kt"))!!.name)
         assertNull(mainField(call("content" to long)))
     }
@@ -122,7 +120,7 @@ class PromptTextTest {
     fun whatAllowLetsThroughCanBeHeard() {
         assertEquals("Bash. 1 line deletes: 2. ls ⏎ rm -rf x", spoken(call("command" to "ls\nrm -rf x", deletes = listOf(2))))
         assertEquals("Bash. " + "a".repeat(120) + "…", spoken(call("command" to "a".repeat(500))))
-        assertTrue("It has long blanks" in spoken(PermissionPrompt("p", "d", "Bash", listOf(PromptField("command", "string", "ls")), hints = listOf("blank_run"))))
+        assertTrue("long blanks" in spoken(PermissionPrompt("p", "d", "Bash", listOf(PromptField("command", "string", "ls")), hints = listOf("blank_run"))))
     }
 
     @Test
@@ -160,37 +158,36 @@ class PromptTextTest {
     @Test
     fun everyHintIsSaid() {
         val odd = listOf(OddChar(1, "а"))
-        assertEquals(emptyList(), hintLines(prompt()), "and never that there is nothing")
-        assertEquals(listOf("Some characters may only look like others: marked.", "It has long blanks. Read on after them."), hintLines(prompt(input = listOf(PromptField(odd = odd)), hints = listOf("odd_characters", "blank_run"))))
-        assertEquals(listOf("Some characters may only look like others: marked, and more, not marked."), hintLines(prompt(input = listOf(PromptField(odd = odd, oddMore = true)), hints = listOf("odd_characters"))))
-        assertEquals(listOf("Some characters may only look like others: not marked."), hintLines(prompt(hints = listOf("odd_characters"))))
-        assertEquals(listOf("Some characters may only look like others: marked."), hintLines(prompt(oddIn = listOf("cwd"))))
-        // One that is spelled out looks like no other.
+        fun said(vararg hints: String, odd: List<OddChar> = emptyList(), more: Boolean = false, oddIn: List<String> = emptyList()) =
+            hintLine(prompt(input = listOf(PromptField(odd = odd, oddMore = more)), hints = hints.toList(), oddIn = oddIn))
+        assertNull(said(), "and never that there is nothing")
+        assertEquals("Look closely: possible look-alike letters, marked; long blanks, more comes after.", said("odd_characters", "blank_run", odd = odd))
+        assertEquals("Look closely: possible look-alike letters, marked, and more, not marked.", said("odd_characters", odd = odd, more = true))
+        assertEquals("Look closely: possible look-alike letters, not marked.", said("odd_characters"))
+        assertEquals("Look closely: possible look-alike letters, marked.", said(oddIn = listOf("cwd")))
+        // One that is spelled out looks like no other, and is seen by itself.
         val joined = OddChar(3, "\u0338")
-        assertEquals(listOf("Spelled out: 1 character that would be drawn on another."), hintLines(prompt(input = listOf(PromptField(odd = listOf(joined))), hints = listOf("odd_characters"))))
-        assertEquals(
-            listOf("Some characters may only look like others: marked.", "Spelled out: 2 characters that would be drawn on others."),
-            hintLines(prompt(input = listOf(PromptField(odd = odd + joined + joined)), hints = listOf("odd_characters"))),
-        )
-        assertEquals(listOf("Look closely: moon phase."), hintLines(prompt(hints = listOf("moon_phase"))), "one that this build doesn't know")
+        assertNull(said("odd_characters", odd = listOf(joined)))
+        assertEquals("Look closely: possible look-alike letters, marked.", said("odd_characters", odd = odd + joined))
+        assertEquals("Look closely: moon phase.", said("moon_phase"), "one that this build doesn't know")
     }
 
     @Test
     fun whyItCantBeAllowedFromHere() {
         assertNull(gapLine(prompt()))
         val said = listOf("cut", "hidden", "unseen", "new").map { gapLine(prompt(allowable = false, gap = it))!! }
-        assertTrue((said + gapLine(prompt(allowable = false))!!).all { it.endsWith("it can’t be allowed from here. Allow it at a terminal, in the session.") })
+        assertTrue((said + gapLine(prompt(allowable = false))!!).all { it.endsWith(": allow it at a terminal.") })
         assertEquals(4, said.toSet().size)
     }
 
     @Test
-    fun aSecondTimeIsSaid() {
+    fun oneAllowedLatelyIsSaid() {
         fun of(times: Int, ago: Long?) = beforeLine(prompt(before = AskedBefore(times, ago?.let { 10_000_000 - it })), 10_000_000)
         assertNull(beforeLine(prompt(), 0))
         assertNull(of(0, null))
-        assertEquals("2nd time in 10 min, the same every time.", of(1, null))
-        assertEquals("3rd time in 10 min, the same as you allowed 4 min ago.", of(2, 4 * 60_000))
-        assertEquals("11th time in 10 min, the same as you allowed just now.", of(10, 5_000))
+        assertNull(of(1, null))
+        assertEquals("Same as you allowed 4m ago", of(2, 4 * 60_000))
+        assertEquals("Same as you allowed just now", of(10, 5_000))
     }
 
     @Test
@@ -198,7 +195,8 @@ class PromptTextTest {
         assertEquals(listOf("run a command", "enter a worktree", "change a file (Edit)", "change a file (Write)", "use mcp__shop__buy"), listOf("Bash", "EnterWorktree", "Edit", "Write", "mcp__shop__buy").map { wants(prompt(it)) })
         fun note(type: String, text: String) = typeNote(PromptField(type = type, text = text))
         assertEquals("text", note("string", "5"), "not the number")
-        assertEquals("number", note("number", "5"))
+        assertNull(note("number", "5"))
+        assertEquals("object", note("object", "{\"a\":1}"))
         assertEquals("text", note("string", "{\"a\":1}"))
         assertNull(note("string", "git push"))
         assertEquals("empty text", note("string", ""))
