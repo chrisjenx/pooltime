@@ -124,6 +124,13 @@ fn of<'a>(ds: &'a [Decision], name: &str) -> (Action, &'a str) {
     (d.action, d.why.first().map_or("", String::as_str))
 }
 
+/// `action` was done with `name`; if not, the failure says why.
+#[track_caller]
+fn did(ds: &[Decision], name: &str, action: Action) {
+    let (got, why) = of(ds, name);
+    assert_eq!(got, action, "{name}: {why:?} in {ds:?}");
+}
+
 #[track_caller]
 fn kept(ds: &[Decision], name: &str, why: &str) {
     let (action, got) = of(ds, name);
@@ -139,8 +146,8 @@ fn old_files_and_folders_go_and_the_rest_stays() {
     let new = f.file("fresh.txt");
     f.recent(&new);
     let ds = f.clean();
-    assert_eq!(of(&ds, "raw123").0, Action::Removed);
-    assert_eq!(of(&ds, "notes.txt").0, Action::Removed);
+    did(&ds, "raw123", Action::Removed);
+    did(&ds, "notes.txt", Action::Removed);
     kept(&ds, "fresh.txt", "changed in the last 7");
     assert_eq!(f.names(), ["fresh.txt"], "and no folder of its own is left");
     assert!(ds
@@ -154,7 +161,7 @@ fn report_mode_only_says_what_would_go() {
     f.file("raw123/a.txt");
     let c = f.cleaner(&mine);
     let ds = f.run(&c, CleanupMode::Report, &quiet());
-    assert_eq!(of(&ds, "raw123").0, Action::WouldRemove);
+    did(&ds, "raw123", Action::WouldRemove);
     assert!(ds[0].bytes >= Some(4096));
     assert_eq!(f.names(), ["raw123"]);
     assert!(f.run(&c, CleanupMode::Off, &quiet()).is_empty());
@@ -200,7 +207,7 @@ fn an_open_file_or_a_working_folder_keeps_its_entry() {
     for n in ["open", "worked-in", "linked.txt"] {
         kept(&ds, n, "process");
     }
-    assert_eq!(of(&ds, "free").0, Action::Removed);
+    did(&ds, "free", Action::Removed);
     drop((held, held2));
     let ds = f.clean();
     assert!(ds.iter().all(|d| d.action == Action::Removed), "{ds:?}");
@@ -271,7 +278,7 @@ fn sessions_and_transcripts_keep_their_folders() {
     for n in ["s-cwd", "t-cwd", "t-project"] {
         kept(&ds, n, "session");
     }
-    assert_eq!(of(&ds, "free").0, Action::Removed);
+    did(&ds, "free", Action::Removed);
     // A transcript nobody can read may name anything.
     snap.transcripts = Some(vec![hit("-x", None)]);
     snap.sessions = Some(vec![]);
@@ -375,11 +382,8 @@ fn sockets_pipes_locks_and_checkouts_are_never_touched() {
     for n in ["sock", "inner-sock", "fifo", "inner-fifo"] {
         kept(&ds, n, "socket, pipe or device");
     }
-    assert_eq!(
-        of(&ds, "manifest").0,
-        Action::Removed,
-        "not that kind of lock"
-    );
+    // Not that kind of lock.
+    did(&ds, "manifest", Action::Removed);
     assert_eq!(f.names().len(), before - 1);
 }
 
@@ -419,7 +423,8 @@ fn names_of_running_services_stay() {
         kept(&ds, n, "service");
     }
     for n in gradle {
-        assert_eq!(of(&ds, n).0, Action::Removed, "no daemon runs");
+        // No daemon runs.
+        did(&ds, n, Action::Removed);
     }
 }
 
@@ -433,7 +438,7 @@ fn links_are_never_followed() {
     symlink(&secret, f.root.join("dir/file")).unwrap();
     symlink(&f.outside, f.root.join("top-link")).unwrap();
     let ds = f.clean();
-    assert_eq!(of(&ds, "dir").0, Action::Removed);
+    did(&ds, "dir", Action::Removed);
     kept(&ds, "top-link", "link");
     assert_eq!(fs::read(&secret).unwrap(), b"x");
     // A root that is itself a link is not cleaned.
@@ -479,12 +484,9 @@ fn folders_pooltime_uses_and_other_roots_stay() {
     let ds = f.run(&c, CleanupMode::On, &quiet());
     kept(&ds, "tmp-user", "pooltime uses");
     kept(&ds, "home-dir", "pooltime uses");
-    assert_eq!(of(&ds, "free").0, Action::Removed);
-    assert_eq!(
-        of(&ds, "a.txt").0,
-        Action::Removed,
-        "inside the second root"
-    );
+    did(&ds, "free", Action::Removed);
+    // Inside the second root.
+    did(&ds, "a.txt", Action::Removed);
 }
 
 /// Runs `hook` just before the last look at the open files, when the entries are moved aside.
@@ -513,7 +515,7 @@ fn use_that_starts_between_the_check_and_the_removal_brings_it_back() {
     let ds = f.run(&f.cleaner(&probe), CleanupMode::On, &quiet());
     kept(&ds, "opened", "process");
     kept(&ds, "written", "changed");
-    assert_eq!(of(&ds, "quiet").0, Action::Removed);
+    did(&ds, "quiet", Action::Removed);
     assert_eq!(f.names(), ["opened", "written"]);
     assert!(f.root.join("opened/a.txt").exists());
     assert!(held.take().is_some());
@@ -532,9 +534,9 @@ fn an_entry_made_anew_under_the_same_name_is_untouched() {
         f.file("back/new.txt");
     });
     let ds = f.run(&f.cleaner(&probe), CleanupMode::On, &quiet());
-    assert_eq!(of(&ds, "name").0, Action::Removed);
+    did(&ds, "name", Action::Removed);
     assert!(f.root.join("name/new.txt").exists());
-    assert_eq!(of(&ds, "back").0, Action::Failed);
+    did(&ds, "back", Action::Failed);
     assert!(f.root.join("back/new.txt").exists());
     assert!(
         f.aside("back").unwrap().join("old.txt").exists(),
@@ -737,7 +739,7 @@ fn a_pass_reports_by_default_and_deletes_only_when_told_to() {
     assert!(text.contains("raw1") && text.contains("raw2"), "{text}");
     assert_eq!(f.names().len(), 3);
     let r = pass(CleanupMode::On, false);
-    assert_eq!(f.names(), [".hidden"]);
+    assert_eq!(f.names(), [".hidden"], "{:?}", describe(&r, true));
     assert_eq!(r.removed.len(), 1, "one line for all of them");
     assert!(r.removed[0].bytes >= 8192);
     assert!(describe(&r, false).join("\n").contains("removed 2"));
@@ -783,7 +785,7 @@ fn the_rust_tempfile_crates_names_are_not_hidden_things() {
         f.file(&format!("{n}/a.txt"));
     }
     let ds = f.clean();
-    assert_eq!(of(&ds, ".tmpAb12Cd").0, Action::Removed);
+    did(&ds, ".tmpAb12Cd", Action::Removed);
     for n in [".tmpfile", ".tmp-Ab12C", ".tmpAb12Cde"] {
         kept(&ds, n, "hidden");
     }
@@ -1060,6 +1062,12 @@ fn a_mount_only_a_sandbox_sees_counts() {
     assert!(!in_mounts(&seen, Path::new("/tmp"), OsStr::new("bar")));
 }
 
+/// While processes come, go and can't be read (#487).
+#[test]
+fn a_look_at_all_processes_misses_no_mount() {
+    crate::fleet::agent::cleanup::proc_fs::tests::check(|proc| mounts_in(proc, Path::new("/tmp")));
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let ok = std::process::Command::new("git")
         .args(["-c", "user.name=T", "-c", "user.email=user@example.com"])
@@ -1108,11 +1116,11 @@ fn a_repository_with_no_remote_goes_after_its_own_longer_wait() {
     for _ in 0..2 {
         let c = f.cleaner(&mine);
         let ds = f.run(&c, CleanupMode::Report, &quiet());
-        assert_eq!(of(&ds, "plain-repo").0, Action::WouldRemove);
+        did(&ds, "plain-repo", Action::WouldRemove);
     }
     let ds = f.clean();
     for n in ["plain-repo", "bare-repo"] {
-        assert_eq!(of(&ds, n).0, Action::Removed, "{ds:?}");
+        did(&ds, n, Action::Removed);
     }
 }
 

@@ -352,7 +352,7 @@ pool picks the account exactly as it does for Claude Code. Two things must hold:
 - the phone joined with an admin code (`pooltime server add-view phone --admin`); a view code
   cannot spend pool quota on free-form requests, and the Chat tab says so;
 - the fleet server runs inside the pool (`pooltime serve` with `[fleet] enabled = true`). A
-  standalone `pooltime server run` has no pool, and the app shows "this fleet server is standalone".
+  standalone `pooltime server run` has no pool, and the app says "This fleet server runs without a pool".
 
 Conversations are kept in SQLite on the phone only; long press one to pin it to the top, rename or
 delete it, and search finds titles and message text. Long press a message to copy, select text, share
