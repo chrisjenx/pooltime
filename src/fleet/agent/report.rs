@@ -463,6 +463,7 @@ mod tests {
             "clone",
             "home_folder",
             "session_model",
+            "tune",
             "respawn",
             "remove_finished",
             "tunnel",
