@@ -1,5 +1,9 @@
 package dev.pooltime.core.board
 
+import dev.pooltime.core.outbox.approval
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.sessions.asksItself
+import dev.pooltime.core.sessions.runningTurn
 import dev.pooltime.core.util.clockTime
 import dev.pooltime.core.util.localOffsetMs
 import dev.pooltime.core.vm.BoardItem
@@ -31,7 +35,7 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
         Stand.OnItsWay -> when (a?.step) {
             AnswerStep.Holding -> "${quoted(a.label)} goes to $name in ${secondsLeft(a.at, now)} s"
             // That it was read shows only once the question is off the list.
-            AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" + if (a.read == null) " and reads it ${a.why ?: "at its next step"}" else ""
+            AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" + item.reads?.let { " and reads it $it" }.orEmpty()
             AnswerStep.AtMachine -> "Its machine keeps ${quoted(a.label)} for $name: ${a.why}"
             AnswerStep.NotSeen -> "$name took ${quoted(a.label)}, but its chat doesn't show it"
             AnswerStep.Waiting -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and goes to $name again ${a.why}" else "${quoted(a.label)} is kept on this phone and goes to $name ${a.why}"
@@ -44,6 +48,14 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
         }
         Stand.Unsent -> "No longer asked. What you typed was not sent."
     }
+}
+
+/** When [s] reads what it was sent, as far as its row tells; null for one that is quiet, or that nothing is known of now. */
+fun readsWhen(s: FleetSession?): String? = when {
+    s == null -> null
+    asksItself(s) -> if (approval(s)) "after an approval it waits for" else "after its own question"
+    runningTurn(s) -> "at its next step"
+    else -> null
 }
 
 /** The same in a word or two, where the whole line stands beside it; null when there is nothing to say. */

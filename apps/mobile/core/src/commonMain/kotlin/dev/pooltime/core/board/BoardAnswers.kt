@@ -4,9 +4,7 @@ import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.outbox.BoardRef
-import dev.pooltime.core.proto.FleetSession
-import dev.pooltime.core.sessions.asks
-import dev.pooltime.core.sessions.runningTurn
+import dev.pooltime.core.sessions.isQuiet
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -17,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlin.time.TimeSource
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -53,7 +52,7 @@ data class BoardAnswer(
     val step: AnswerStep = AnswerStep.Holding,
     /** Unix ms [step] began; while it is held, when it goes. */
     val at: Long = 0,
-    /** Why it did not go, or when it will (or is read). */
+    /** Why it did not go, or when it will. */
     val why: String? = null,
     /** A try before may have arrived. */
     val maybe: Boolean = false,
@@ -61,12 +60,8 @@ data class BoardAnswer(
     val rows: Set<String> = emptySet(),
     /** While it is held: what it takes the place of (itself, when it goes again), which undoing brings back. */
     val before: BoardAnswer? = null,
-    /** Unix ms the session first had it. */
+    /** Unix ms since when the session is known to have it. */
     val had: Long? = null,
-    /** The session was seen in a turn since. */
-    val ran: Boolean = false,
-    /** Unix ms the first turn ended that it is known to have ended since: by then it has read this. */
-    val read: Long? = null,
 ) {
     val question: String get() = to.question
 
@@ -81,9 +76,6 @@ data class BoardAnswer(
 
     /** The session has it, or may. */
     val mayBeThere: Boolean get() = maybe || step == AnswerStep.Sent || step == AnswerStep.AtMachine || step == AnswerStep.NotSeen || step == AnswerStep.Unsure
-
-    /** Unix ms its owner is asked again, if the board still asks then: a while after the session read it. */
-    val againAt: Long? get() = read?.takeIf { step == AnswerStep.Sent }?.let { it + BoardAnswers.ASKED_STILL_MS }
 }
 
 /** Words typed for a question: they stand in no other's field. */
@@ -136,10 +128,15 @@ class BoardAnswers(
     private val drafts: DraftStore,
     private val scope: CoroutineScope,
     private val clock: () -> Long = ::nowMs,
+    /** Counts ms, whatever the wall clock does. */
+    private val ticks: () -> Long = TimeSource.Monotonic.markNow().let { { it.elapsedNow().inWholeMilliseconds } },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val states = HashMap<String, MutableStateFlow<SessionAnswers>>()
     private val timers = HashMap<String, Job>()
+
+    /** Since when ([ticks]) a board's session is seen quiet in one go. */
+    private val quiet = HashMap<String, Long>()
 
     init {
         sender.connect(mayGo = ::mayGo, onShown = ::shown)
@@ -150,6 +147,7 @@ class BoardAnswers(
         }
         scope.launch {
             sender.changes.collect {
+                states.keys.forEach(::quietSince)
                 (states.keys + sender.waiting().map { it.board }).forEach(::settle)
                 reader.look()
             }
@@ -181,7 +179,7 @@ class BoardAnswers(
                 when {
                     a.step != AnswerStep.Holding -> a
                     before?.to?.answer == a.to.answer -> before!!
-                    sender.where(a.to.answer) != null -> a.copy(step = AnswerStep.Sending, before = null).also { before?.let { b -> sender.takeBack(b.to.answer) } }
+                    sender.where(a.to.answer) != null -> a.copy(step = AnswerStep.Sending, before = null)
                     else -> notSent(a, Dropped.Closed, notices)
                 }
             }.map(::located),
@@ -218,8 +216,6 @@ class BoardAnswers(
             // The conversation shows it ([shown]), or its owner deleted its bubble there.
             else -> return a
         }
-        // Its machine still says that it keeps it once the session stops again after reading it.
-        if (w.step == AnswerStep.AtMachine && a.read != null) return a
         val has = w.step == AnswerStep.Sent || w.step == AnswerStep.AtMachine || w.step == AnswerStep.NotSeen
         val maybe = !has && (w.maybe || a.maybe)
         // Not sent now, but perhaps before.
@@ -227,27 +223,28 @@ class BoardAnswers(
         val had = if (step == AnswerStep.Sent) a.had ?: clock() else a.had.takeIf { step == AnswerStep.NotSeen }
         val at = if (had != null && step == AnswerStep.Sent) had else if (step == a.step) a.at else clock()
         return if (step == a.step && w.why == a.why && maybe == a.maybe && had == a.had) a
-        else a.copy(step = step, why = w.why, maybe = maybe, at = at, had = had, ran = a.ran && had != null, read = a.read.takeIf { had != null })
+        else a.copy(step = step, why = w.why, maybe = maybe, at = at, had = had)
+    }
+
+    /** Since when ([ticks]) the session of [board] is seen quiet; null while it isn't, or can't be seen. */
+    private fun quietSince(board: String): Long? {
+        if (reader.live(board)?.let(::isQuiet) != true) quiet.remove(board) else quiet.getOrPut(board, ticks)
+        return quiet[board]
     }
 
     /**
-     * [a], with the end of the first turn that its session is known to have ended since it has it: by
-     * then it has read it, as it reads what it was sent at its next step. What can't be told stays
-     * open: of a session that is away or asks something itself, or whose row only shows what was just
-     * sent to it.
+     * In how many ms the owner is asked again though they gave [a] (0: now), if all stays as it is;
+     * null when it takes more than time. A session that has had it for a while and is quiet has read
+     * it, so what its newest board still asks is open.
      */
-    private fun followed(a: BoardAnswer, s: FleetSession?): BoardAnswer {
-        val had = a.had ?: return a
-        if (a.step != AnswerStep.Sent || a.read != null || s == null || s.unsettled || asks(s)) return a
-        if (runningTurn(s)) return if (a.ran) a else a.copy(ran = true)
-        // It was quiet later than it had this, so it ran while nobody looked.
-        val quiet = s.activity?.since?.takeIf { it > had + CLOCKS_MS }?.coerceAtMost(clock())
-        return if (a.ran || quiet != null) a.copy(read = quiet ?: clock()) else a
+    fun asksAgainIn(board: String, a: BoardAnswer): Long? {
+        val had = a.had?.takeIf { a.step == AnswerStep.Sent } ?: return null
+        val quiet = quietSince(board) ?: return null
+        if (reader.current(board)?.open(a.question)?.let(a.to::sameAs) != true) return null
+        return maxOf(had + ASKED_STILL_MS - clock(), quiet + QUIET_MS - ticks(), 0)
     }
 
-    /** Whether the owner is asked again though they gave [a]: the session has long read it, and its newest board still asks. */
-    fun asksAgain(board: String, a: BoardAnswer): Boolean =
-        a.againAt?.let { clock() >= it } == true && reader.current(board)?.open(a.question)?.let(a.to::sameAs) == true
+    fun asksAgain(board: String, a: BoardAnswer): Boolean = asksAgainIn(board, a) == 0L
 
     /** The conversation shows answer [ref] as [row]: the session has it, whatever was known before. */
     private fun shown(ref: BoardRef, row: String) {
@@ -382,9 +379,7 @@ class BoardAnswers(
      * isn't, and its owner is told. Words typed for a question that went are kept as [Unsent].
      */
     private fun settle(board: String) {
-        val s = reader.live(board)
-        // First what the session did with it, which its machine says nothing of.
-        change(board) { it.copy(answers = it.answers.map { a -> followed(located(followed(a, s)), s) }) }
+        change(board) { it.copy(answers = it.answers.map(::located)) }
         val newest = reader.current(board) ?: return
         val gone = reader.withdrawn(board)
         val now = state(board).value
@@ -465,11 +460,11 @@ class BoardAnswers(
         /** How long an answer can be taken back, as a dismissed flag and an answer in the terminal. */
         const val HOLD_MS = 5_000L
 
-        /** So much later than an answer the session's clock must have it quiet to say that it ran since: two clocks differ. */
-        private const val CLOCKS_MS = 5_000L
-
-        /** This long after the session read an answer the board still asks for, its owner is asked again. */
+        /** The session has an answer at least this long before its owner is asked again. */
         const val ASKED_STILL_MS = 5 * 60_000L
+
+        /** And was seen quiet for this long, so that no turn is about to start with what was queued. */
+        const val QUIET_MS = 60_000L
 
         /** After this long without a newer list that says it was read, the screen offers the chat. */
         const val SLOW_MS = 2 * 60_000L

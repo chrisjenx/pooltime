@@ -200,12 +200,13 @@ class BoardTest {
     @Test
     fun saysOnlyWhatIsKnownOfAnAnswer() {
         val q = BoardQuestion("Q1", "Go?", from = dev.pooltime.core.board.Asker("Shop: cards"))
-        fun way(step: AnswerStep, at: Long, label: String = "Yes") =
-            standLine(BoardItem("Q1", "Go?", Stand.OnItsWay, q, BoardAnswer(BoardRef("j1", "a1", "Q1", "Go?", option = label, send = "Q1: 1"), step = step, at = at)), "shop", 1_000) { 0 }
+        fun way(step: AnswerStep, at: Long, label: String = "Yes", reads: String? = null) =
+            standLine(BoardItem("Q1", "Go?", Stand.OnItsWay, q, BoardAnswer(BoardRef("j1", "a1", "Q1", "Go?", option = label, send = "Q1: 1"), step = step, at = at), reads = reads), "shop", 1_000) { 0 }
         assertEquals("“Yes” goes to shop in 5 s", way(AnswerStep.Holding, 6_000))
         assertEquals("“Yes” goes to shop in 1 s", way(AnswerStep.Holding, 1_000))
         assertEquals("“Yes” is on its way to shop", way(AnswerStep.Sending, 0))
-        assertEquals("shop has “Yes” since 00:00 and reads it at its next step", way(AnswerStep.Sent, 0))
+        assertEquals("shop has “Yes” since 00:00", way(AnswerStep.Sent, 0))
+        assertEquals("shop has “Yes” since 00:00 and reads it at its next step", way(AnswerStep.Sent, 0, reads = "at its next step"))
         assertEquals("shop took “Yes”, but its chat doesn't show it", way(AnswerStep.NotSeen, 0))
         assertEquals("“first line…” is on its way to shop", way(AnswerStep.Sending, 0, "first line\nsecond"))
         fun asks(a: BoardAnswer?, of: BoardQuestion = q) = standLine(BoardItem("Q1", "Go?", Stand.Asks, of, a), "shop", 0)

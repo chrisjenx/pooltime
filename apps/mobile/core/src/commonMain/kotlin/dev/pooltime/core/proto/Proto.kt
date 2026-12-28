@@ -290,7 +290,7 @@ data class FleetSession(
     @Transient val dismissed: NeedsYou? = null,
     /** What Claude Code read in its text, taken off [needs] as it is only a guess ([guessed]). */
     @Transient val guess: String? = null,
-    /** It shows what was just sent from here, before its agent says what became of that. */
+    /** It shows a reply just sent from here as taken up, before its agent says what became of that. */
     @Transient val unsettled: Boolean = false,
 )
 

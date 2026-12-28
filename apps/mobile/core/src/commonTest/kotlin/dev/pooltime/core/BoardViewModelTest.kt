@@ -24,6 +24,7 @@ import dev.pooltime.core.proto.MachineInfo
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.With
 import dev.pooltime.core.repo.ConnectionRepository
@@ -145,7 +146,11 @@ class BoardViewModelTest {
         private fun running() = CoroutineScope(scope.backgroundScope.coroutineContext + Job(scope.backgroundScope.coroutineContext[Job]))
         private var app = running()
         val driver = Disk(testDriver())
-        val clock = { scope.testScheduler.currentTime }
+
+        /** So far the phone's clock is ahead of the machines'. */
+        var ahead = 0L
+        private val ticksOn = { scope.testScheduler.currentTime }
+        val clock = { ticksOn() + ahead }
 
         /** Off: its owner takes their time between two taps, though the test's clock stands still. */
         var hurried = false
@@ -163,8 +168,11 @@ class BoardViewModelTest {
         var once = false
         var hook: String? = null
         var state = SessionState.Working
+        var status: SessionStatus? = null
         var activity: Activity? = null
         var with: With? = null
+        var finishedAt: Long? = null
+        var needs: String? = null
         var outbox = outbox()
         private fun outbox() = Outbox(driver, repo.state, app, clock) { m, images, ago ->
             repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null })
@@ -178,11 +186,11 @@ class BoardViewModelTest {
             private set
         private fun boards(): Boards {
             val reader = BoardReader(repo.state, conn, BoardCache(files), app, StandardTestDispatcher(scope.testScheduler), clock)
-            return Boards(BoardAnswers(AnswerSender(outbox, repo.state, clock), reader, drafts, app, clock), reader, BoardPictures(conn, app))
+            return Boards(BoardAnswers(AnswerSender(outbox, repo.state, clock), reader, drafts, app, clock, ticksOn), reader, BoardPictures(conn, app))
         }
 
         private fun row() = FleetSession(
-            machine = machine, sessionId = id, jobId = "j1", name = "shop assistant", state = state, activity = activity, with = with,
+            machine = machine, sessionId = id, jobId = "j1", name = "shop assistant", state = state, status = status, activity = activity, finishedAt = finishedAt, needs = needs, with = with,
             board = BoardInfo("shop", 3, "${file.hashCode()}", "/home/user/j1/board.json").takeIf { hasBoard }, dialogHook = hook,
         )
 
@@ -208,17 +216,25 @@ class BoardViewModelTest {
             scope.runCurrent()
         }
 
-        /** The session begins a turn, and ends it [ms] later. */
-        suspend fun turn(ms: Long) {
+        /** The session is in a turn. */
+        suspend fun works() {
+            state = SessionState.Working
+            status = SessionStatus.Busy
             activity = Activity(ActivityKind.Active)
+            finishedAt = null
             push()
-            scope.advanceTimeBy(ms)
-            quiet()
         }
 
-        /** It does nothing, since [since]. */
-        suspend fun quiet(since: Long? = clock()) {
-            activity = Activity(ActivityKind.Idle, since = since)
+        /** Its turn ended, in state [to]: all the agent says then of most. [status] is null without a process. */
+        fun ends(to: SessionState = SessionState.Done, status: SessionStatus? = SessionStatus.Idle) {
+            state = to
+            this.status = status
+            activity = null
+            finishedAt = scope.testScheduler.currentTime.takeIf { to == SessionState.Done || to == SessionState.Stopped }
+        }
+
+        suspend fun rests(to: SessionState = SessionState.Done, status: SessionStatus? = SessionStatus.Idle) {
+            ends(to, status)
             push()
         }
 
@@ -1231,64 +1247,36 @@ class BoardViewModelTest {
         assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step)
     }
 
-    @Test
-    fun whatItsMachineKeepsIsNotCalledRead() = runTest {
-        val f = Fleet(this)
-        f.replyBody = """{"machine":"mini-1","result":{"ok":true,"error":"it is sent when the session next starts"}}"""
-        val vm = f.open()
-        f.state = SessionState.Done
-        f.push()
-        vm.yes("Q1")
-        vm.leave()
-        runCurrent()
-        assertEquals("Its machine keeps “Yes” for shop: it is sent when the session next starts", vm.line("Q1"))
-        advanceTimeBy(20_000)
-        f.push()
-        assertEquals("Its machine keeps “Yes” for shop: it is sent when the session next starts", vm.line("Q1"))
-        // One that has it, and has to be answered first.
-        f.replyBody = """{"machine":"mini-1","result":{"ok":true}}"""
-        f.state = SessionState.Working
-        f.push()
-        vm.yes("Q2")
-        vm.leave()
-        runCurrent()
-        assertTrue(vm.line("Q2")!!.endsWith("and reads it at its next step"), vm.line("Q2"))
-        f.state = SessionState.Blocked
-        advanceTimeBy(5_000)
-        f.push()
-        assertTrue(vm.line("Q2")!!.endsWith("and reads it after its own question"), vm.line("Q2"))
-    }
-
     private fun BoardViewModel.sent(id: String) {
         yes(id)
         leave()
     }
 
-    /** A minute and a half: what the list shows of a reply before the session's agent tells is over by then. */
-    private val soon = 90_000L
+    /** What the line under an answer to shop says once it has it, and nothing about reading. */
+    private fun assertHas(line: String?, what: String? = null) = assertTrue(line!!.startsWith("shop has “Yes” since") && "reads" !in line, "$what: $line")
+
+    private val minute = 60_000L
 
     @Test
-    fun aQuestionThatIsStillAskedLongAfterItsAnswerWasReadIsShownAgain() = runTest {
+    fun aQuestionStillAskedByASessionThatIsQuietIsShownAgain() = runTest {
         val f = Fleet(this)
         f.file = board(q("Q1"))
-        f.activity = Activity(ActivityKind.Active)
         val vm = f.open()
+        f.works()
         vm.sent("Q1")
         runCurrent()
         assertTrue(vm.now.calm)
         // It works on, and reads it at its next step.
-        advanceTimeBy(20 * 60_000)
+        advanceTimeBy(20 * minute)
         f.push()
         assertTrue(vm.now.calm)
         assertTrue(vm.line("Q1")!!.endsWith("and reads it at its next step"), vm.line("Q1"))
-        // Its turn ends: from now on it has read it.
-        f.quiet()
-        assertTrue(vm.line("Q1")!!.startsWith("shop has “Yes” since") && "reads" !in vm.line("Q1")!!, vm.line("Q1"))
-        advanceTimeBy(BoardAnswers.ASKED_STILL_MS - 1_000)
-        // The turns after that don't start it over.
-        f.turn(500)
+        f.rests()
+        assertHas(vm.line("Q1"))
+        advanceTimeBy(BoardAnswers.QUIET_MS - 1)
+        runCurrent()
         assertTrue(vm.now.calm)
-        advanceTimeBy(600)
+        advanceTimeBy(1)
         runCurrent()
         // As the row counts it: with what they answered, which the session has.
         assertEquals(1, vm.now.waiting)
@@ -1305,14 +1293,60 @@ class BoardViewModelTest {
         vm.leave()
         runCurrent()
         assertEquals(listOf("Q1: 1", "Q1: 2"), f.replies)
-        assertTrue(vm.now.calm)
-        // That one counts anew.
-        advanceTimeBy(BoardAnswers.ASKED_STILL_MS * 2)
+        // That one counts anew, however quiet the session is.
+        advanceTimeBy(5_000)
         f.push()
+        advanceTimeBy(BoardAnswers.ASKED_STILL_MS - 5_001)
+        runCurrent()
         assertTrue(vm.now.calm)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals("Q1" to "No", vm.now.current?.let { it.id to it.answer?.label })
         // Off the list it was read, and nothing is said of it.
         f.writes()
         assertNull(vm.now.notice)
+    }
+
+    /** Most turns end without a word of what the session does now: it is done, or Claude Code guesses that it is blocked. */
+    @Test
+    fun howeverItsTurnEndedTheQuestionComesBack() = runTest {
+        for (end in listOf(SessionState.Done, SessionState.Blocked)) for (ahead in listOf(0L, 2 * minute, -2 * minute)) {
+            suspend fun after(how: String, meanwhile: suspend Fleet.(BoardViewModel, suspend () -> Unit) -> BoardViewModel) {
+                val what = "$end, $how, the phone's clock $ahead ms ahead"
+                val f = Fleet(this)
+                advanceTimeBy(3 * minute)
+                f.ahead = ahead
+                f.file = board(q("Q1"))
+                val first = f.open()
+                f.works()
+                first.sent("Q1")
+                advanceTimeBy(BoardAnswers.ASKED_STILL_MS)
+                val vm = f.meanwhile(first) {
+                    advanceTimeBy(minute)
+                    f.ends(end)
+                }
+                assertTrue(vm.now.calm, what)
+                assertHas(vm.line("Q1"), what)
+                advanceTimeBy(BoardAnswers.QUIET_MS - 1)
+                runCurrent()
+                assertTrue(vm.now.calm, what)
+                advanceTimeBy(1)
+                runCurrent()
+                assertEquals("Q1", vm.shown, what)
+                f.repo.stop()
+                runCurrent()
+            }
+            after("the app open") { vm, ends -> ends(); push(); vm }
+            after("the app away") { vm, ends -> reconnect { ends() }; vm }
+            after("the app closed") { _, ends ->
+                repo.stop()
+                ends()
+                val vm = restart()
+                repo.start()
+                runCurrent()
+                vm
+            }
+        }
     }
 
     @Test
@@ -1321,14 +1355,15 @@ class BoardViewModelTest {
         f.file = board(q("Q1"))
         val first = f.open()
         first.sent("Q1")
-        advanceTimeBy(soon)
-        f.turn(1_000)
+        advanceTimeBy(minute)
         // The app is opened again an hour later, before the server has said anything.
         f.repo.stop()
-        advanceTimeBy(3_600_000)
+        advanceTimeBy(60 * minute)
         val vm = f.restart()
         val q1 = vm.question("Q1")
-        fun quiet(why: String) {
+        suspend fun calm(why: String) {
+            advanceTimeBy(BoardAnswers.QUIET_MS * 2)
+            runCurrent()
             assertTrue(vm.now.calm, why)
             assertEquals(0, vm.now.waiting, why)
             vm.pick(q1, q1.options[1])
@@ -1337,17 +1372,17 @@ class BoardViewModelTest {
             assertEquals(listOf("Q1: 1"), f.replies, why)
             assertEquals(Stand.OnItsWay to "Yes", vm.now.items.single().let { it.stand to it.answer?.label }, why)
         }
-        quiet("nothing is known")
+        calm("nothing is known")
         f.online = false
         f.repo.start()
         runCurrent()
-        quiet("its machine is offline")
+        calm("its machine is offline")
         // Another list than the one read last: until it is here, nobody knows what is on it.
         f.file = board(q("Q1"), q("Q2", ""","state":"kept","answer":"Yes""""))
         f.fileStatus = HttpStatusCode.NotFound
         f.online = true
         f.push()
-        quiet("the newest list isn't here")
+        calm("the newest list isn't here")
         f.fileStatus = HttpStatusCode.OK
         vm.reload()
         runCurrent()
@@ -1360,87 +1395,189 @@ class BoardViewModelTest {
     }
 
     @Test
-    fun whatNobodyKnowsToBeReadIsNotAskedAgain() = runTest {
-        suspend fun after(what: String, returns: Boolean, change: suspend Fleet.() -> Unit) {
+    fun whatItsSessionMayStillReadIsNotAskedAgain() = runTest {
+        suspend fun after(what: String, returns: Boolean, line: String?, change: suspend Fleet.() -> Unit) {
             val f = Fleet(this)
             f.file = board(q("Q1"))
-            f.activity = Activity(ActivityKind.Idle, since = f.clock())
             val vm = f.open()
-            advanceTimeBy(soon)
+            f.works()
             vm.sent("Q1")
-            advanceTimeBy(soon)
+            advanceTimeBy(minute)
             f.change()
+            f.push()
+            if (line == null) assertHas(vm.line("Q1"), what) else assertTrue(vm.line("Q1")!!.endsWith(" and reads it $line"), "$what: ${vm.line("Q1")}")
             advanceTimeBy(BoardAnswers.ASKED_STILL_MS * 3)
             f.push()
             assertEquals(!returns, vm.now.calm, what)
             f.repo.stop()
             runCurrent()
         }
-        after("it has done nothing since", false) { push() }
-        after("it works on", false) { activity = Activity(ActivityKind.Active); push() }
-        after("it asks something itself first", false) { activity = Activity(ActivityKind.Active); push(); state = SessionState.Blocked; push() }
-        after("another session has what it asks", false) { activity = Activity(ActivityKind.Active); push(); state = SessionState.Blocked; with = With("bakery", "s2"); push() }
-        after("it is away", false) { activity = Activity(ActivityKind.Active); push(); online = false; push() }
-        after("a turn while the app looked", true) { turn(1_000) }
-        after("a turn while nobody looked", true) { val at = clock() - 30_000; reconnect { }; quiet(at) }
-        // Its clock is a little ahead, and it was quiet before it had this.
-        after("quiet since about then", false) { quiet(clock() - soon + 2_000) }
-        after("background work goes on", true) { activity = Activity(ActivityKind.Active); push(); activity = Activity(ActivityKind.Background); push() }
+        after("it works on", false, "at its next step") { }
+        after("it retries the model", false, "at its next step") { activity = Activity(ActivityKind.Stalled) }
+        after("it asks something itself", false, "after its own question") { rests(SessionState.Blocked, SessionStatus.Waiting) }
+        after("another session has what it asks", false, "after its own question") { rests(SessionState.Blocked, SessionStatus.Waiting); with = With("bakery", "s2") }
+        after("so does its hook", false, "after its own question") { rests(); hook = "t1" }
+        after("it waits for an approval", false, "after an approval it waits for") { rests(SessionState.Blocked, SessionStatus.Waiting); needs = "approve Bash" }
+        after("it is away", false, null) { rests(); online = false }
+        after("it went away in a turn", false, null) { online = false }
+        after("its process ended with a question", true, null) { rests(SessionState.Blocked, null) }
+        after("only its background work goes on", true, null) { rests(SessionState.Working); activity = Activity(ActivityKind.Background) }
+        after("it stopped", true, null) { rests(SessionState.Stopped, null) }
     }
 
-    /** The list shows a session as working from the moment it is replied to. That is no turn. */
+    /** What runs when an answer arrives may end before the turn that reads it, which can take long. */
     @Test
-    fun whatTheAppShowsOfAReplyIsNoTurn() = runTest {
+    fun aQuestionDoesNotComeBackInTheTurnThatReadsItsAnswer() = runTest {
         val f = Fleet(this)
         f.file = board(q("Q1"))
-        f.quiet0()
         val vm = f.open()
+        f.works()
         vm.sent("Q1")
+        advanceTimeBy(10_000)
+        f.rests()
+        advanceTimeBy(2_000)
+        f.works()
+        repeat(12) {
+            advanceTimeBy(minute)
+            f.push()
+            assertTrue(vm.now.calm, "after $it min")
+        }
+        f.rests()
+        advanceTimeBy(BoardAnswers.QUIET_MS - 1)
         runCurrent()
-        f.push()
-        advanceTimeBy(20_000)
-        f.push()
-        advanceTimeBy(BoardAnswers.ASKED_STILL_MS * 2)
-        f.push()
         assertTrue(vm.now.calm)
-    }
-
-    private fun Fleet.quiet0() {
-        activity = Activity(ActivityKind.Idle, since = 0)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals("Q1", vm.shown)
     }
 
     @Test
-    fun whatItsMachineKeepsIsNotAskedAgainUntilItWasRead() = runTest {
+    fun theMinuteOfQuietIsSeenInOneGo() = runTest {
+        suspend fun after(what: String, between: suspend Fleet.() -> Unit) {
+            val f = Fleet(this)
+            f.file = board(q("Q1"))
+            val vm = f.open()
+            f.works()
+            vm.sent("Q1")
+            advanceTimeBy(BoardAnswers.ASKED_STILL_MS)
+            f.rests()
+            advanceTimeBy(BoardAnswers.QUIET_MS - 1_000)
+            f.between()
+            f.rests()
+            advanceTimeBy(BoardAnswers.QUIET_MS - 1)
+            runCurrent()
+            assertTrue(vm.now.calm, what)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals("Q1", vm.shown, what)
+            f.repo.stop()
+            runCurrent()
+        }
+        after("a turn") { works(); advanceTimeBy(500) }
+        after("a question of its own") { rests(SessionState.Blocked, SessionStatus.Waiting) }
+        after("no connection") { reconnect { } }
+        after("its machine was away") { online = false; push(); online = true }
+    }
+
+    /** The app sees what the session does whether its questions are open or not. */
+    @Test
+    fun theMinuteOfQuietCountsWithoutTheScreen() = runTest {
+        val f = Fleet(this)
+        f.file = board(q("Q1"))
+        val first = f.open()
+        f.works()
+        first.sent("Q1")
+        f.rests()
+        f.close(first)
+        advanceTimeBy(BoardAnswers.ASKED_STILL_MS)
+        f.works()
+        f.rests()
+        advanceTimeBy(BoardAnswers.QUIET_MS / 2)
+        val vm = f.open(start = false)
+        advanceTimeBy(BoardAnswers.QUIET_MS / 2 - 1)
+        runCurrent()
+        assertTrue(vm.now.calm)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals("Q1", vm.shown)
+    }
+
+    /** That the session has an answer may be learned late. */
+    @Test
+    fun anAnswerLearnedLateToHaveArrivedCountsFromThen() = runTest {
+        suspend fun after(what: String, step: AnswerStep, line: String? = null, sending: Fleet.() -> Unit, later: suspend Fleet.() -> Unit) {
+            val f = Fleet(this)
+            f.file = board(q("Q1"))
+            f.sending()
+            val vm = f.open()
+            // It has no process.
+            f.rests(status = null)
+            vm.sent("Q1")
+            advanceTimeBy(1_000)
+            // The list shows what was sent as taken up, whatever became of it.
+            f.push()
+            advanceTimeBy(60 * minute)
+            f.push()
+            assertEquals(step, vm.answer("Q1")?.step, what)
+            if (line != null) assertEquals(line, vm.line("Q1"), what)
+            f.later()
+            runCurrent()
+            assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step, what)
+            // Once the agent has told: stopped again, it has it all the same.
+            advanceTimeBy(5_000)
+            f.status = null
+            f.push()
+            advanceTimeBy(BoardAnswers.ASKED_STILL_MS - 5_001)
+            runCurrent()
+            assertHas(vm.line("Q1"), what)
+            assertEquals(0, vm.now.waiting, what)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(1, vm.now.waiting, what)
+            f.repo.stop()
+            runCurrent()
+        }
+        val note = "it is sent when the session next starts"
+        val kept: Fleet.() -> Unit = { replyBody = """{"machine":"mini-1","result":{"ok":true,"error":"$note"}}""" }
+        val keeps = "Its machine keeps “Yes” for shop: $note"
+        after("read while the app was away, and quiet", AnswerStep.AtMachine, keeps, kept) { reconnect { advanceTimeBy(minute); ends(SessionState.Blocked) } }
+        after("read while the app was away, and stopped", AnswerStep.AtMachine, keeps, kept) { reconnect { advanceTimeBy(minute); ends(status = null) } }
+        after("shown by the chat", AnswerStep.Unsure, null, { refuse = { throw IllegalStateException("connection reset") } }) { outbox.arrived("s1", mapOf(outbox.messages.value.single().id to "row1")) }
+        after("sent again under its id", AnswerStep.Waiting, null, { once = true; refuse = { throw IllegalStateException("connection reset") } }) {
+            val id = outbox.messages.value.single().id
+            refuse = null
+            outbox.now(id)
+            scope.runCurrent()
+            assertEquals(id, outbox.messages.value.single().id)
+        }
+    }
+
+    @Test
+    fun whatItsMachineKeepsIsNotCalledRead() = runTest {
         val f = Fleet(this)
         f.file = board(q("Q1"))
         f.replyBody = """{"machine":"mini-1","result":{"ok":true,"error":"it is sent when the session next starts"}}"""
-        f.state = SessionState.Done
-        f.quiet0()
         val vm = f.open()
+        f.rests(status = null)
         vm.sent("Q1")
-        advanceTimeBy(3_600_000)
+        runCurrent()
+        val keeps = "Its machine keeps “Yes” for shop: it is sent when the session next starts"
+        assertEquals(keeps, vm.line("Q1"))
+        advanceTimeBy(60 * minute)
         f.push()
+        assertEquals(keeps, vm.line("Q1"))
         // Two answers would wait there side by side.
         assertTrue(vm.now.calm)
         vm.yes("Q1")
         vm.leave()
         runCurrent()
         assertEquals(1, f.replies.size)
-        assertEquals("Its machine keeps “Yes” for shop: it is sent when the session next starts", vm.line("Q1"))
-        // It starts, reads it and stops again.
-        f.state = SessionState.Working
-        f.turn(10_000)
-        f.state = SessionState.Done
-        f.push()
-        val had = vm.line("Q1")
-        assertTrue(had!!.startsWith("shop has “Yes” since"), had)
-        advanceTimeBy(BoardAnswers.ASKED_STILL_MS / 2)
-        f.push()
-        assertEquals(had, vm.line("Q1"))
-        assertTrue(vm.now.calm)
-        advanceTimeBy(BoardAnswers.ASKED_STILL_MS / 2 + 1_000)
-        f.push()
-        assertEquals("Q1", vm.shown)
+        // Its owner stops it: it did not run for that.
+        f.rests(SessionState.Stopped, null)
+        assertEquals(keeps, vm.line("Q1"))
+        // It starts, and gets it first.
+        f.works()
+        assertTrue(vm.line("Q1")!!.endsWith("and reads it at its next step"), vm.line("Q1"))
     }
 
     @Test
@@ -1449,8 +1586,8 @@ class BoardViewModelTest {
         f.file = board(q("Q1"))
         val vm = f.open()
         vm.sent("Q1")
-        advanceTimeBy(soon)
-        f.turn(1_000)
+        advanceTimeBy(minute)
+        f.rests()
         val had = vm.answer("Q1")?.at
         val m = f.outbox.messages.value.single().id
         f.outbox.unseen(m, true)
@@ -1463,6 +1600,13 @@ class BoardViewModelTest {
         runCurrent()
         assertEquals<Any?>(AnswerStep.Sent to had, vm.answer("Q1")?.let { it.step to it.at })
         assertEquals("Q1", vm.shown)
+        // Sent again instead, that counts anew.
+        f.outbox.unseen(m, true)
+        runCurrent()
+        vm.again("Q1")
+        vm.leave()
+        runCurrent()
+        assertEquals<Any?>(AnswerStep.Sent to f.clock(), vm.answer("Q1")?.let { it.step to it.at })
     }
 
     @Test

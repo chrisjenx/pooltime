@@ -591,6 +591,16 @@ fun atWork(s: FleetSession): Boolean {
     }
 }
 
+/**
+ * Whether a question or an approval of [s] itself is open. Claude Code also calls a session blocked
+ * by a guess, from its last words: that one sits idle, or has no process that could ask.
+ */
+fun asksItself(s: FleetSession): Boolean =
+    s.dialogHook != null || (asks(s) && processAlive(s) && s.status != SessionStatus.Idle)
+
+/** Whether [s] neither works on a turn nor asks something itself: it has read all that it was sent. */
+fun isQuiet(s: FleetSession): Boolean = !runningTurn(s) && !asksItself(s)
+
 /** Whether [s] is running a turn right now (the transcript shows "working…" at its end). */
 fun runningTurn(s: FleetSession): Boolean {
     if (asks(s)) return false

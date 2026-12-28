@@ -2,7 +2,6 @@ package dev.pooltime.core.board
 
 import dev.pooltime.core.outbox.BoardRef
 import dev.pooltime.core.outbox.Delivery
-import dev.pooltime.core.outbox.HeldBy
 import dev.pooltime.core.outbox.OutMessage
 import dev.pooltime.core.outbox.OutState
 import dev.pooltime.core.outbox.Outbox
@@ -103,22 +102,10 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
             // Only its chat, read since, can say that it isn't there.
             is Delivery.Held, Delivery.NotSeen, Delivery.Ended -> when {
                 m.why == Outbox.UNSEEN -> Where(AnswerStep.NotSeen)
-                // The list has the session working from the moment it was sent, before it can tell.
-                m.note != null && now - (m.takenAt ?: m.createdAt) < TELLS_MS -> Where(AnswerStep.AtMachine, m.note.trim().trimEnd('.'))
-                d is Delivery.Held -> when (val by = d.by) {
-                    is HeldBy.Machine -> Where(AnswerStep.AtMachine, by.why.trim().trimEnd('.'))
-                    HeldBy.Question -> Where(AnswerStep.Sent, "after its own question")
-                    is HeldBy.Approval -> Where(AnswerStep.Sent, "after an approval it waits for")
-                    HeldBy.Work, HeldBy.Start -> Where(AnswerStep.Sent)
-                }
+                m.note != null -> Where(AnswerStep.AtMachine, m.note.trim().trimEnd('.'))
                 else -> Where(AnswerStep.Sent)
             }
         }
-    }
-
-    private companion object {
-        /** So long the list may show what an answer was expected to do, not what the machine says. */
-        const val TELLS_MS = 10_000L
     }
 
     /** The newest message of answer [id]: sent again it is another one. */

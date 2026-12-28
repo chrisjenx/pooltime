@@ -86,8 +86,10 @@ data class OutMessage(
     @SerialName("taken_at") val takenAt: Long? = null,
     /** Why the last try failed. */
     val why: String? = null,
-    /** What the machine said about one it took. */
+    /** What the machine said about one it took and keeps, until the session is known to have run since. */
     val note: String? = null,
+    /** When the session's last turn had ended when the machine said [note]. */
+    val ended: Long? = null,
     /** Since when the session that took it has been out of the fleet. */
     @SerialName("gone_at") val goneAt: Long? = null,
     /** The question or plan it answers, whose card stays away meanwhile. */

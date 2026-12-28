@@ -19,6 +19,7 @@ import dev.pooltime.core.board.Unsent
 import dev.pooltime.core.board.boardKey
 import dev.pooltime.core.board.boardOf
 import dev.pooltime.core.board.noticeLine
+import dev.pooltime.core.board.readsWhen
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.Link
@@ -61,6 +62,8 @@ data class BoardItem(
     /** What was answered here: under way, or (while it [Stand.Asks]) failed or perhaps not arrived. */
     val answer: BoardAnswer? = null,
     val unsent: Unsent? = null,
+    /** When the session reads [answer], once it has it and while its row tells that. */
+    val reads: String? = null,
 )
 
 data class BoardUi(
@@ -207,11 +210,12 @@ class BoardViewModel(
     private fun items(): List<BoardItem> {
         val given: SessionAnswers = answers.of(key).value
         val questions = board?.questions.orEmpty()
+        val reads = readsWhen(reader.live(key))
         val asks = mutableListOf<BoardItem>()
         val way = mutableListOf<BoardItem>()
         for (q in questions) if (q.open) {
             val a = given.of(q.id)
-            if (a?.underWay == true && !answers.asksAgain(key, a)) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a)
+            if (a?.underWay == true && !answers.asksAgain(key, a)) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a, reads = reads) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a)
         }
         return asks.sortedBy { !it.question!!.prepared } +
             // The same words may have been typed for two questions of one id.
@@ -264,8 +268,7 @@ class BoardViewModel(
     /** Look again when the session has had an answer for so long that its owner is asked again. */
     private fun askLater(items: List<BoardItem>) {
         later?.cancel()
-        // One whose time has come waits for its board, not for the clock.
-        val wait = items.filter { it.stand == Stand.OnItsWay }.mapNotNull { it.answer?.againAt?.minus(clock()) }.filter { it > 0 }.minOrNull() ?: return
+        val wait = items.filter { it.stand == Stand.OnItsWay }.mapNotNull { i -> i.answer?.let { answers.asksAgainIn(key, it) } }.minOrNull() ?: return
         later = viewModelScope.launch {
             delay(wait)
             refresh()

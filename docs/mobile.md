@@ -388,10 +388,11 @@ what it is doing (the Sessions badge counts the session once), and it opens on *
   there by itself, taps on its answers don't count: they were meant for what stood there before.
 - An answer is a message to the session and goes
   [as every message does](#messages-the-session-doesnt-show-yet): kept on the phone until the session
-  has it. Then its question says "shop has “Yes” and reads it at its next step" (or that its machine
-  keeps it until the session runs), until a newer list comes without the question. When the
-  session has read it (it has ended a turn since) and its newest list still asks 5 minutes later, the
-  question is shown again with what you answered. **Send again** is there only for an answer that may
+  has it. Then its question says "shop has “Yes” since 17:00" until a newer list comes without the
+  question, and "reads it at its next step" while the session is in a turn (or after its own question,
+  or an approval). What its machine keeps until the session runs says so. When the session has had the
+  answer for 5 minutes, the app has seen it quiet for a minute (in no turn, with no question of its
+  own) and its newest list still asks, the question is shown again with what you answered. **Send again** is there only for an answer that may
   not have arrived, and one that didn't go brings its question back with the reason, **Try again** and
   your words. Both have their 5 seconds to take back. When the app is closed in those, an answer
   given before that may have arrived stands there again, and a line says that the new one wasn't sent.
