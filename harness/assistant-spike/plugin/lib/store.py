@@ -6,6 +6,7 @@ QUIET = 4 * 3600
 UNSORTED_AMBER = 600
 QUEUED = 900  # seconds an answer may wait in the busy assistant's queue before its question shows again
 GONE = "no longer asked there"
+SHARE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "share")  # the `gh` of a round of checks
 ONE_JOB = ("This session has this one job. Fix what the job needs and what it breaks, nothing else: whatever else you find goes into an issue in a few lines, and you go on. "
            "Take it to its end, clean up after yourself, say that it is done, and stop.")
 ON_ITS_WAY = 300  # seconds an answer may take to reach the session that asked
@@ -371,7 +372,7 @@ class Store:
         except OSError:
             return False
 
-    def run_check(self, check, request, approved_only=True, limit=30):
+    def run_check(self, check, request, approved_only=True, limit=30, env=None):
         """(`passed` | `not yet` | `unknown`, proof). Whatever goes wrong is `unknown`."""
         name = check.split()[0]
         if name in BUILT_IN:
@@ -384,9 +385,9 @@ class Store:
             command = [self.path(f"checks/{name}"), *check.split()[1:]]
         try:
             if command is None:
-                return BUILT_IN[name](request, check.split()[1:], limit)
+                return BUILT_IN[name](request, check.split()[1:], limit, env)
             repo = self.settings().get("repo")
-            done = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=limit,
+            done = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=limit, env=env,
                                   cwd=repo if repo and os.path.isdir(repo) else self.dir)
             answer, _, proof = done.stdout.strip().partition("\t")
             if done.returncode or answer not in ("passed", "not yet", "unknown") or "\n" in proof:
@@ -401,8 +402,13 @@ class Store:
         data = self.list()
         jobs = [(r, s) for r in data["requests"] if not r["done_at"] and (not only or r["id"] == only.upper())
                 for s in self.stages_for(data, r) if s.get("check") and r["passed"].get(s["name"], {}).get("by") != "owner"]
+        shared = self.path("github")
+        env = {**os.environ, "PATH": SHARE + os.pathsep + os.environ.get("PATH", ""), "GH_SHARE": shared, "GH_ROUND": str(time.time())}
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
-            answers = list(pool.map(lambda job: self.run_check(job[1]["check"], job[0]), jobs))
+            answers = list(pool.map(lambda job: self.run_check(job[1]["check"], job[0], env=env), jobs))
+        with contextlib.suppress(OSError):
+            for old in [f for f in os.scandir(shared) if time.time() - f.stat().st_mtime > 7 * 86400]:
+                os.unlink(old.path)
         news = []
         for (request, stage), (answer, proof) in zip(jobs, answers):
             before = request["passed"].get(stage["name"])
@@ -588,8 +594,8 @@ def uncovered(whole, quotes):
     return [part.strip(" .,;:!?-") for part in left if {w.lower() for w in re.findall(r"\w+", part)} - FILLER]
 
 
-def gh(args, limit):
-    done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=limit)
+def gh(args, limit, env=None):
+    done = subprocess.run(["gh", *args] if not env else [os.path.join(SHARE, "gh"), *args], capture_output=True, text=True, timeout=limit, env=env)
     if done.returncode:
         raise ValueError(done.stderr.strip().splitlines()[-1] if done.stderr.strip() else "gh failed")
     return json.loads(done.stdout or "null")
@@ -599,8 +605,8 @@ def linked(request, kind):
     return [u for u in request["links"] if f"/{kind}/" in u]
 
 
-def pr_merged(request, _args, limit):
-    prs = [gh(["pr", "view", u, "--json", "state,number,mergedAt"], limit) for u in linked(request, "pull")]
+def pr_merged(request, _args, limit, env=None):
+    prs = [gh(["pr", "view", u, "--json", "state,number,mergedAt"], limit, env) for u in linked(request, "pull")]
     if not prs:
         return "not yet", "no pull request"
     if any(p["state"] == "OPEN" for p in prs) or not any(p["state"] == "MERGED" for p in prs):
@@ -608,9 +614,9 @@ def pr_merged(request, _args, limit):
     return "passed", ", ".join(f"#{p['number']} merged" for p in prs if p["state"] == "MERGED")
 
 
-def pr_checks(request, _args, limit):
+def pr_checks(request, _args, limit, env=None):
     for u in linked(request, "pull"):
-        checks = gh(["pr", "view", u, "--json", "statusCheckRollup"], limit)["statusCheckRollup"]
+        checks = gh(["pr", "view", u, "--json", "statusCheckRollup"], limit, env)["statusCheckRollup"]
         if not checks:
             return "not yet", "no checks have run"
         for c in checks:
@@ -619,26 +625,26 @@ def pr_checks(request, _args, limit):
     return ("passed", "all checks passed") if linked(request, "pull") else ("not yet", "no pull request")
 
 
-def issue_closed(request, _args, limit):
-    issues = [gh(["issue", "view", u, "--json", "state,number"], limit) for u in linked(request, "issues")]
+def issue_closed(request, _args, limit, env=None):
+    issues = [gh(["issue", "view", u, "--json", "state,number"], limit, env) for u in linked(request, "issues")]
     if not issues:
         return "unknown", "no issue linked"
     still = [f"#{i['number']}" for i in issues if i["state"] != "CLOSED"]
     return ("not yet", f"{', '.join(still)} open") if still else ("passed", "issue closed")
 
 
-def in_release(request, _args, limit):
+def in_release(request, _args, limit, env=None):
     """The merge commit of each merged pull request is in the newest release's tag."""
     found = ""
     for u in linked(request, "pull"):
-        pr = gh(["pr", "view", u, "--json", "state,mergeCommit,number"], limit)
+        pr = gh(["pr", "view", u, "--json", "state,mergeCommit,number"], limit, env)
         if pr["state"] == "OPEN":
             return "not yet", f"#{pr['number']} open"
         if pr["state"] != "MERGED":
             continue
         repo = "/".join(u.split("/")[3:5])
-        tag = gh(["release", "view", "-R", repo, "--json", "tagName"], limit)["tagName"]
-        way = gh(["api", f"repos/{repo}/compare/{pr['mergeCommit']['oid']}...{tag}", "--jq", "{status}"], limit)["status"]
+        tag = gh(["release", "view", "-R", repo, "--json", "tagName"], limit, env)["tagName"]
+        way = gh(["api", f"repos/{repo}/compare/{pr['mergeCommit']['oid']}...{tag}", "--jq", "{status}"], limit, env)["status"]
         if way not in ("ahead", "identical"):
             return "not yet", "next release"
         found = tag

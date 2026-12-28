@@ -1,0 +1,59 @@
+#!/usr/bin/env -S python3 -I
+"""`gh` for a round of checks: what one check read, the others get too, and what can't change any more is kept for a week.
+GitHub allows 5,000 calls an hour for everything the owner runs. Stands first in the PATH of the checks only."""
+import fcntl, hashlib, json, os, re, shutil, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+KEPT = 7 * 86400
+
+
+def lasting(args, said):
+    """Whether this answer stays true: a merged pull request, the log of a run that is over, a commit that is in a tag."""
+    if args[:2] == ["run", "view"] and "--log" in args:
+        return bool(said.strip())
+    if args[:1] == ["api"] and re.search(r"/compare/[0-9a-f]{40}\.\.\.\S+$", next((a for a in args[1:] if "/compare/" in a), "")):
+        return '"ahead"' in said or '"identical"' in said
+    if args[:2] == ["pr", "view"] and "--json" in args:
+        fields = set(args[args.index("--json") + 1].split(","))
+        return bool(re.search(r'"state":\s*"MERGED"', said)) and fields <= {"state", "number", "mergedAt", "mergeCommit", "files"}
+    return False
+
+
+def reads(args):
+    if args[:1] == ["api"]:
+        return not any(re.match(r"-(X|f|F)|--(method|field|raw-field|input)\b", a) for a in args)
+    return args[1:2] and args[1] in ("view", "list", "checks")
+
+
+def main(args):
+    real = shutil.which("gh", path=os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.realpath(p or ".") != HERE))
+    if not real:
+        sys.exit("gh isn't installed")
+    folder, began = os.environ.get("GH_SHARE"), float(os.environ.get("GH_ROUND") or 0)
+    if not folder or not began or not reads(args):
+        os.execv(real, [real, *args])
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, hashlib.sha256("\0".join([os.getcwd(), *args]).encode()).hexdigest()[:32])
+    with open(path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # a second check that asks the same waits for the first one's answer
+        try:
+            with open(path, encoding="utf-8") as f:
+                had = json.load(f)
+            if had["at"] >= began or had["lasts"] and time.time() - had["at"] < KEPT:
+                sys.stdout.write(had["said"])
+                return
+        except (OSError, ValueError, KeyError):
+            pass
+        done = subprocess.run([real, *args], capture_output=True, text=True)
+        sys.stderr.write(done.stderr)
+        if done.returncode:
+            sys.stdout.write(done.stdout)
+            sys.exit(done.returncode)
+        with open(path + ".new", "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+            json.dump({"at": time.time(), "lasts": lasting(args, done.stdout), "said": done.stdout}, f)
+        os.replace(path + ".new", path)
+        sys.stdout.write(done.stdout)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

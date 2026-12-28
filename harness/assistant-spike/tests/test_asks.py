@@ -79,6 +79,40 @@ class Asks(unittest.TestCase):
         for fine in ("Should the train line be blue?", "Merge the running total?", "Which command centre?"):
             self.assertEqual(ask(fine)[0], 0, fine)
 
+    def test_a_round_of_checks_asks_github_once(self):
+        fake = os.path.join(self.tmp.name, "fake")
+        os.makedirs(fake)
+        calls = os.path.join(fake, "calls")
+        with open(os.path.join(fake, "gh"), "w") as f:
+            f.write(f"""#!/bin/sh
+echo "$*" >> {calls}
+sleep 0.1
+case "$*" in
+  *boom*) echo "rate limit" >&2; exit 1;;
+  "pr view"*/1*) echo '{{"state":"MERGED","number":1,"mergeCommit":{{"oid":"{"a" * 40}"}}}}';;
+  "pr view"*) echo '{{"state":"OPEN","number":2}}';;
+  "release view"*) echo '{{"tagName":"v2"}}';;
+  api*) echo '{{"status":"ahead"}}';;
+esac
+""")
+        os.chmod(os.path.join(fake, "gh"), 0o755)
+        self.s.change("stages", lambda d: d.update(stages=[{"name": "out", "group": "moving", "check": "in-release"}, {"name": "end", "group": "done"}]) or [])
+        for n, pr in enumerate((1, 1, 1, 2, "boom")):
+            rid = self.s.change("added", lambda d: self.s.new(d, {"title": f"T{n}", "words": "x", "own": True, "links": [f"https://github.com/o/r/pull/{pr}"]}))["id"]  # noqa: B023
+        path, os.environ["PATH"] = os.environ["PATH"], fake + os.pathsep + os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", path)
+        asked = lambda: sorted(open(calls).read().splitlines())  # noqa: E731
+        _, blind = self.s.check()
+        self.assertEqual(len(asked()), 5, asked())  # three pull requests, the release and the compare
+        self.assertEqual(list(blind.values()), ["in-release: rate limit"])
+        self.assertEqual(sum(bool(r["passed"].get("out")) for r in self.s.list()["requests"]), 3)
+        open(calls, "w").close()
+        self.s.check()
+        self.assertFalse([c for c in asked() if "/pull/1" in c or c.startswith("api")], asked())  # what is merged and out stays so
+        self.assertEqual(len(asked()), 3)
+        self.s.check(rid)
+        self.assertEqual(len(asked()), 4)  # asked for by hand: looked at now
+
     def test_a_session_gets_one_job(self):
         env = {**os.environ, "ASKS_DIR": self.tmp.name}
         put = lambda *x: subprocess.run([ASKS, "set", *x], env=env, capture_output=True, text=True)  # noqa: E731
