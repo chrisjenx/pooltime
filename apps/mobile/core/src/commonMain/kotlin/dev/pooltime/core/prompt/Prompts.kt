@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlin.time.TimeSource
 
@@ -86,31 +87,45 @@ class PromptItem internal constructor(
     val note: PromptNote? = null,
     /** What was sent last from here: true for an Allow; null when nothing was. */
     val sent: Boolean? = null,
-    /** An answer to it went out and nobody knows what became of that. */
-    val unsure: Boolean = false,
+    /** The answers to it (true: an Allow) that went out and of which nobody knows what became. */
+    val unknown: Set<Boolean> = emptySet(),
     /** It has been on screen, as it is now, for [Prompts.SETTLE_MS]: a finger can be meant for it. */
     val ready: Boolean = false,
-    /** Its last line was on screen. */
+    /** All of it was on screen. */
     val readAll: Boolean = false,
-    /** The last of the lines of its longest text that was on screen, from 1. */
-    val readTo: Int = 0,
+    private val seen: MutableSet<Long> = HashSet(),
     /** The words typed for a Deny. */
     val words: String = "",
+    /** What it asks isn't in memory any more: its screen was left, and only what became of an answer is kept. */
+    internal val bare: Boolean = false,
 ) {
     val id: String get() = prompt.id
     val digest: String get() = prompt.digest
+    val unsure: Boolean get() = unknown.isNotEmpty()
+
+    /** Whether [part] of it (a line, say: [lineId]) was on screen. */
+    fun saw(part: Long): Boolean = part in seen
+
+    internal fun see(parts: Collection<Long>, all: Collection<Long>): PromptItem {
+        seen += parts
+        return copy(readAll = readAll || seen.containsAll(all))
+    }
+
+    /** Without what it asks, but for what the session's row says as well. */
+    internal fun stripped() = PromptItem(PermissionPrompt(id, digest, prompt.tool, agent = prompt.agent, askedAt = prompt.askedAt), step, note, sent, unknown, words = words, bare = true)
+
+    /** [prompt] is what it asks. */
+    internal fun filled(prompt: PermissionPrompt) = PromptItem(prompt, step, note, sent, unknown, ready, readAll, seen, words)
 
     internal fun copy(
-        prompt: PermissionPrompt = this.prompt,
         step: PromptStep = this.step,
         note: PromptNote? = this.note,
         sent: Boolean? = this.sent,
-        unsure: Boolean = this.unsure,
+        unknown: Set<Boolean> = this.unknown,
         ready: Boolean = this.ready,
         readAll: Boolean = this.readAll,
-        readTo: Int = this.readTo,
         words: String = this.words,
-    ) = PromptItem(prompt, step, note, sent, unsure, ready, readAll, readTo, words)
+    ) = PromptItem(prompt, step, note, sent, unknown, ready, readAll, seen, words, bare)
 
     override fun toString() = "PromptItem($step, $note)"
 }
@@ -175,7 +190,9 @@ fun toolOf(needs: String): String? =
 
 /**
  * The permission prompts of the sessions on screen, and the answers given to them here. Everything
- * is in memory alone, but for the words of a Deny until the session has them.
+ * is in memory alone, but for the words of a Deny until the session has them, and the id of a prompt
+ * that an answer went out to until it is known what became of that. What a prompt asks is there while
+ * somebody watches, and [LEAVE_MS] longer.
  *
  * An answer goes to exactly the prompt that was on screen (its id and digest), at once or not at
  * all, and once: none waits for a connection, and none is tried again by itself. Where no reply
@@ -208,8 +225,9 @@ class Prompts(
 
         var loading: Job? = null
 
-        /** The prompt on screen, as `id digest`, and since when. */
-        var shown: String? = null
+        /** The screens that show a prompt, and which (`id digest`); the last one to come is under the finger. */
+        val screens = LinkedHashMap<Any, String>()
+        val shown: String? get() = screens.values.lastOrNull()
         var since = 0L
         var settling: Job? = null
         var clearing: Job? = null
@@ -218,6 +236,10 @@ class Prompts(
     @Serializable
     private class Words(val id: String = "", val words: String = "", val sent: Boolean = false)
 
+    /** An answer to the prompt [id] went out, and it isn't known what became of it. */
+    @Serializable
+    private class Went(val id: String = "", val allow: Boolean = false)
+
     private val json = Json { ignoreUnknownKeys = true }
     private val places = HashMap<String, Place>()
 
@@ -225,7 +247,10 @@ class Prompts(
         scope.launch { fleet.collect { places.values.toList().forEach(::look) } }
     }
 
-    private fun place(session: String) = places.getOrPut(session) { Place(session) }
+    private fun place(session: String) = places[session] ?: Place(session).also {
+        places[session] = it
+        look(it)
+    }
 
     fun of(session: String): StateFlow<SessionPrompts> = place(session).ui.asStateFlow()
 
@@ -247,16 +272,15 @@ class Prompts(
     }
 
     private fun clear(p: Place) {
-        // An answer under way goes on, and is known when they are back.
-        if (p.items.any { it.step == PromptStep.Sending || it.step == PromptStep.Checking }) return
         p.loading?.cancel()
         p.clearing?.cancel()
-        // Nothing of what it asked stays in memory.
-        p.items = emptyList()
+        // Nothing of what it asked stays in memory. An answer under way goes on, and what became of it is known when they are back.
+        p.items = p.items.filter { it.bare || it.step == PromptStep.Sending || it.step == PromptStep.Checking }.map { it.stripped() }
         p.taken = null
         p.left = null
         p.failed = false
-        p.shown = null
+        p.screens.clear()
+        p.settling?.cancel()
         publish(p)
     }
 
@@ -279,6 +303,8 @@ class Prompts(
                 p.asked = null
                 p.failed = false
                 p.loading?.cancel()
+                // Nobody can say any more what became of an answer without a reply.
+                p.items = p.items.map { if (it.step == PromptStep.Checking) it.copy(step = PromptStep.Over) else it }
                 if (s.promptHooks.isEmpty()) wordsLeft(p)
             } else if (p.watchers > 0 && p.asked != s.promptHooks) {
                 p.asked = s.promptHooks
@@ -323,19 +349,20 @@ class Prompts(
         val kept = p.items.mapNotNull { x ->
             val n = now.firstOrNull { it.id == x.id }
             when {
-                x.step == PromptStep.Sending -> x
+                x.step == PromptStep.Sending -> if (x.bare && n != null) x.filled(n) else x
                 n == null -> over(p, x)
-                n.digest != x.digest -> PromptItem(n, note = PromptNote.Changed, words = x.words, unsure = x.unsure).also { restart(p, x, it) }
-                x.step == PromptStep.Checking -> x.copy(prompt = n, step = PromptStep.Open, note = PromptNote.NoReply, unsure = true, ready = false).also { restart(p, x, it) }
+                n.digest != x.digest -> PromptItem(n, note = PromptNote.Changed, words = x.words, unknown = x.unknown).also { restart(p, x, it) }
+                x.step == PromptStep.Checking -> x.filled(n).copy(step = PromptStep.Open, note = PromptNote.NoReply, ready = false).also { restart(p, x, it) }
                 // Its answer said that it is over: a list that still has it was read before that.
                 x.step == PromptStep.Over && x.note != null -> x
-                x.step == PromptStep.Over -> x.copy(prompt = n, step = PromptStep.Open, ready = false).also { restart(p, x, it) }
-                else -> x.copy(prompt = n)
+                x.step == PromptStep.Over -> x.filled(n).copy(step = PromptStep.Open, ready = false).also { restart(p, x, it) }
+                else -> x.filled(n)
             }
         }
         val words = load(p.id)
+        val went = went(p.id)
         p.items = kept + now.filter { n -> kept.none { it.id == n.id } }.map { n ->
-            PromptItem(n, words = words.words.takeIf { words.id == n.id }.orEmpty(), unsure = words.sent && words.id == n.id)
+            PromptItem(n, words = words.words.takeIf { words.id == n.id }.orEmpty(), unknown = went.filter { it.id == n.id }.mapTo(HashSet()) { it.allow })
         }
         wordsLeft(p)
     }
@@ -349,6 +376,16 @@ class Prompts(
     private fun load(session: String): Words =
         drafts.load(DraftKeys.prompt(session)).text.ifBlank { null }?.let { runCatching { json.decodeFromString(Words.serializer(), it) }.getOrNull() } ?: Words()
 
+    private fun went(session: String): List<Went> =
+        drafts.load(DraftKeys.promptSent(session)).text.ifBlank { null }?.let { runCatching { json.decodeFromString(ListSerializer(Went.serializer()), it) }.getOrNull() }.orEmpty()
+
+    /** What became of these answers to the prompt [id] isn't known: [unknown], also after the app was stopped. */
+    private fun unknown(p: Place, id: String, unknown: Set<Boolean>) {
+        val k = DraftKeys.promptSent(p.id)
+        val all = (went(p.id).filter { it.id != id } + unknown.map { Went(id, it) }).takeLast(MAX_WENT)
+        if (all.isEmpty()) drafts.clear(k) else drafts.update(k, Draft(json.encodeToString(ListSerializer(Went.serializer()), all)))
+    }
+
     private fun keep(p: Place, x: PromptItem, sent: Boolean) {
         val k = DraftKeys.prompt(p.id)
         if (x.words.isBlank()) { if (load(p.id).id == x.id) drafts.clear(k) } else drafts.update(k, Draft(json.encodeToString(Words.serializer(), Words(x.id, x.words, sent))))
@@ -358,11 +395,14 @@ class Prompts(
 
     /** [x] is shown as [next] from now on: it counts as having just appeared. */
     private fun restart(p: Place, x: PromptItem, next: PromptItem) {
-        if (p.shown == key(x)) settle(p, key(next))
+        val key = key(x)
+        val under = p.shown == key
+        for ((screen, k) in p.screens.toList()) if (k == key) p.screens[screen] = key(next)
+        if (under) settle(p, key(next))
     }
 
+    /** The prompt [key] came under the finger now. */
     private fun settle(p: Place, key: String) {
-        p.shown = key
         p.since = ticks()
         p.settling?.cancel()
         p.settling = scope.launch {
@@ -381,7 +421,8 @@ class Prompts(
     private fun publish(p: Place) {
         val s = live(p) ?: row(p)
         p.ui.value = SessionPrompts(
-            items = p.items,
+            // One whose text isn't there yet can't be answered: it is being read.
+            items = p.items.filterNot { it.bare && it.step == PromptStep.Open },
             taken = p.taken,
             left = p.left,
             // One whose answer was just taken may be listed a moment longer.
@@ -392,41 +433,43 @@ class Prompts(
         )
     }
 
-    /** The prompt [id] with this [digest] is on screen from now on: its choices count [SETTLE_MS] later. */
-    fun shown(session: String, id: String, digest: String) {
-        val p = places[session] ?: return
-        settle(p, "$id $digest")
-    }
-
-    /** It isn't any more. */
-    fun hidden(session: String, id: String, digest: String) {
+    /**
+     * The prompt [id] with this [digest] is on [screen] from now on: its choices count [SETTLE_MS]
+     * later. Two screens may show the same one for a moment: each is told apart by an object of its own.
+     */
+    fun shown(session: String, id: String, digest: String, screen: Any) {
         val p = places[session] ?: return
         val key = "$id $digest"
-        if (p.shown != key) return
-        p.shown = null
-        p.settling?.cancel()
+        p.screens.remove(screen)
+        p.screens[screen] = key
         change(p, key) { it.copy(ready = false) }
+        settle(p, key)
+    }
+
+    /** It isn't on [screen] any more. */
+    fun hidden(session: String, screen: Any) {
+        val p = places[session] ?: return
+        val top = p.screens.keys.lastOrNull() === screen
+        val key = p.screens.remove(screen) ?: return
+        if (top) {
+            p.settling?.cancel()
+            change(p, key) { it.copy(ready = false) }
+            p.shown?.let { settle(p, it) }
+        }
         scope.launch {
             // The screen may only be laid out anew.
             delay(SETTLE_MS)
-            if (p.shown == key) return@launch
+            if (key in p.screens.values) return@launch
             p.items = p.items.filterNot { key(it) == key && it.step == PromptStep.Over && it.words.isBlank() }
             publish(p)
         }
     }
 
-    /** The last line of it was on screen. */
-    fun readAll(session: String, id: String, digest: String) {
+    /** These [parts] of it (lines and the rest) were on screen, each to its end, and [all] is what there is to see. */
+    fun saw(session: String, id: String, digest: String, parts: Collection<Long>, all: Collection<Long>) {
         val p = places[session] ?: return
         val key = "$id $digest"
-        if (p.items.any { key(it) == key && !it.readAll }) change(p, key) { it.copy(readAll = true) }
-    }
-
-    /** So far down was its longest text on screen ([line], from 1). */
-    fun readTo(session: String, id: String, digest: String, line: Int) {
-        val p = places[session] ?: return
-        val key = "$id $digest"
-        if (p.items.any { key(it) == key && it.readTo < line }) change(p, key) { it.copy(readTo = line) }
+        if (p.items.any { x -> key(x) == key && !x.bare && !x.readAll && parts.any { !x.saw(it) } }) change(p, key) { it.see(parts, all) }
     }
 
     /** Allow it, this once; false when that can't go: nothing was sent then, nor will be. */
@@ -447,10 +490,10 @@ class Prompts(
         // A plain Deny would drop what they typed.
         if (tooLong(words) || (!allow && words.isEmpty() && x.words.isNotBlank())) return false
         val api = api() ?: return false
-        if (words.isNotEmpty()) {
-            keep(p, x.copy(words = words), sent = true)
-            drafts.flush()
-        }
+        if (words.isNotEmpty()) keep(p, x.copy(words = words), sent = true)
+        // Should the app be stopped before a reply comes, this is all that is known.
+        unknown(p, id, x.unknown + allow)
+        drafts.flush()
         change(p, key(x)) { it.copy(step = PromptStep.Sending, note = null, sent = allow) }
         scope.launch {
             try {
@@ -458,7 +501,7 @@ class Prompts(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failed(p, id, e)
+                failed(p, id, allow, e)
                 return@launch
             }
             taken(p, id, Taken(allow, words.isNotEmpty(), ticks()))
@@ -470,6 +513,7 @@ class Prompts(
         p.done += id
         p.items = p.items.filterNot { it.id == id }
         if (load(p.id).id == id) drafts.clear(DraftKeys.prompt(p.id))
+        unknown(p, id, emptySet())
         p.taken = t
         p.clearing?.cancel()
         p.clearing = scope.launch {
@@ -482,12 +526,14 @@ class Prompts(
         if (p.watchers <= 0) clear(p)
     }
 
-    private fun failed(p: Place, id: String, e: Exception) {
+    private fun failed(p: Place, id: String, allow: Boolean, e: Exception) {
         val x = p.items.firstOrNull { it.id == id } ?: return
         val code = (e as? ApiError.Server)?.code
         val status = (e as? ApiError.Server)?.status
         fun back(note: PromptNote, step: PromptStep = PromptStep.Open) {
-            keep(p, x, sent = x.unsure)
+            keep(p, x, sent = false in x.unknown)
+            // This one had no effect; what became of one before it is no better known than it was.
+            unknown(p, id, x.unknown)
             // It may have gone while the answer was under way.
             val stands = live(p)?.promptHooks?.contains(id) != false
             change(p, key(x)) { it.copy(step = if (stands) step else PromptStep.Over, note = note) }
@@ -506,11 +552,16 @@ class Prompts(
             neverConnected(e) || e is ApiError.CertificateMismatch -> back(PromptNote.NotSent)
             // It may have arrived.
             else -> {
-                change(p, key(x)) { it.copy(step = PromptStep.Checking, unsure = true, note = null) }
-                load(p)
+                change(p, key(x)) { it.copy(step = PromptStep.Checking, unknown = x.unknown + allow, note = null) }
+                if (live(p)?.let { !answerable(fleet.value.snapshot, it) } == true) look(p) else if (p.watchers > 0) load(p)
             }
         }
-        if (code == "not_whole" || code == "moved_on" || code == "answered_first" || code == "no_hook") load(p)
+        if (p.watchers <= 0) {
+            // Nobody watches: what became of it is kept for when they are back, what it asked isn't.
+            p.loading?.cancel()
+            p.items = p.items.map { if (it.id == id) it.stripped() else it }
+            publish(p)
+        } else if (code == "not_whole" || code == "moved_on" || code == "answered_first" || code == "no_hook") load(p)
     }
 
     /** Its choices are back under the finger: not at once. */
@@ -525,7 +576,7 @@ class Prompts(
         val x = p.items.firstOrNull { it.id == id } ?: return
         if (x.step == PromptStep.Sending || x.step == PromptStep.Checking) return
         val next = x.copy(words = words)
-        keep(p, next, sent = x.unsure)
+        keep(p, next, sent = false in x.unknown)
         change(p, key(x)) { next }
     }
 
@@ -557,6 +608,9 @@ class Prompts(
 
         /** So long is said that an answer was taken. */
         const val TAKEN_MS = 6_000L
+
+        /** Of so many answers of a session without a known end are the ids kept. */
+        private const val MAX_WENT = 50
 
         /** The most characters that the words of a Deny may have. */
         const val MAX_WORDS = 2000

@@ -12,7 +12,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,6 +20,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -51,12 +53,15 @@ import dev.pooltime.core.prompt.beforeLine
 import dev.pooltime.core.prompt.deleteLines
 import dev.pooltime.core.prompt.deletesLine
 import dev.pooltime.core.prompt.hintLines
+import dev.pooltime.core.prompt.lineId
 import dev.pooltime.core.prompt.linesOf
 import dev.pooltime.core.prompt.plainly
+import dev.pooltime.core.prompt.saysField
+import dev.pooltime.core.prompt.startOf
+import dev.pooltime.core.prompt.straight
 import dev.pooltime.core.prompt.typeNote
 import dev.pooltime.core.prompt.wants
 import dev.pooltime.core.proto.PermissionPrompt
-import dev.pooltime.core.proto.PromptField
 import dev.pooltime.core.sessions.tilde
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
@@ -66,73 +71,75 @@ import kotlinx.coroutines.launch
 /** Test tag of what a prompt asks. */
 const val PROMPT_TEXT = "prompt-text"
 
-/** A row of what a prompt asks. */
-private sealed interface Part {
-    class Title(val text: String, val odd: Boolean) : Part
+/** A row of what a prompt asks. [id] is the same on every screen that shows it: a line's is its [lineId]. */
+private sealed class Part(val id: Long) {
+    class Title(val text: String, val odd: Boolean) : Part(-1)
 
     /** What is easily overlooked. */
-    class Hint(val text: String) : Part
-    class Deletes(val text: String, val first: Int) : Part
+    class Hint(n: Int, val text: String) : Part(-100L - n)
+    class Deletes(val text: String, val first: Int) : Part(-2)
 
     /** The name of the field under it. */
-    class Name(val text: String, val odd: Boolean, val note: String?) : Part
+    class Name(field: Int, val text: String, val odd: Boolean, val note: String?) : Part(-1_000L - field)
 
     /** One line of a field. [digits]: of the longest line number, 0 to show none. */
-    class Code(val line: PromptLine, val digits: Int, val first: Boolean, val last: Boolean, val main: Boolean) : Part
-    class Says(val lines: List<PromptLine>) : Part
-    class Dim(val text: String, val odd: Boolean) : Part
+    class Code(field: Int, val line: PromptLine, val digits: Int, val first: Boolean, val last: Boolean) : Part(lineId(field, line.number))
+    class Says(val lines: List<PromptLine>) : Part(-3)
+    class Dim(id: Long, val text: String, val odd: Boolean) : Part(id)
 }
 
 /** Fields whose name goes without saying when they are all there is. */
 private val Plain = setOf("command", "path", "file_path", "name")
 
-/** The field with the most lines: the one whose lines are counted. */
-internal fun longest(p: PermissionPrompt): PromptField? = p.input.maxByOrNull { f -> linesIn(f) }
-
-internal fun linesIn(f: PromptField): Int = f.text.count { it == '\n' } + 1
-
 private fun partsOf(p: PermissionPrompt, title: Boolean, now: Long): List<Part> = buildList {
     if (title) add(Part.Title("Stands still: wants to ${wants(p)}", "tool" in p.oddIn))
-    hintLines(p).forEach { add(Part.Hint(it)) }
+    hintLines(p).forEachIndexed { i, it -> add(Part.Hint(i, it)) }
     deletesLine(p)?.let { add(Part.Deletes(it, deleteLines(p).first())) }
     // What a session says a command is for comes after it, in words.
-    val says = p.input.firstOrNull { it.name == "description" && it.type == "string" && it.text.isNotBlank() && !it.oddName && p.input.any { f -> f.name == "command" } }
-    val fields = p.input.filter { it !== says }
-    val main = longest(p)
-    for (f in fields) {
+    val says = saysField(p)
+    val several = p.input.count { it !== says } > 1
+    p.input.forEachIndexed { field, f ->
+        if (f === says) return@forEachIndexed
         val note = typeNote(f)
-        if (fields.size > 1 || f.name !in Plain || f.oddName || note != null) add(Part.Name(plainly(f.name), f.oddName, note))
+        if (several || f.name !in Plain || f.oddName || note != null) add(Part.Name(field, plainly(f.name), f.oddName, note))
         val lines = linesOf(f)
         val digits = if (lines.size > 1) lines.last().number.toString().length else 0
-        lines.forEachIndexed { i, l -> add(Part.Code(l, digits, i == 0, i == lines.lastIndex, f === main)) }
+        lines.forEachIndexed { i, l -> add(Part.Code(field, l, digits, i == 0, i == lines.lastIndex)) }
     }
     if (says != null) add(Part.Says(linesOf(says)))
-    p.agent?.let { add(Part.Dim("Asked by its subagent ${plainly(it)}", "agent" in p.oddIn)) }
-    if (p.cwd.isNotBlank()) add(Part.Dim("In ${plainly(tilde(p.cwd))}", "cwd" in p.oddIn))
-    beforeLine(p, now)?.let { add(Part.Dim(it, false)) }
+    p.agent?.let { add(Part.Dim(-4, "Asked by its subagent ${plainly(it)}", "agent" in p.oddIn)) }
+    if (p.cwd.isNotBlank()) add(Part.Dim(-5, "In ${plainly(tilde(p.cwd))}", "cwd" in p.oddIn))
+    beforeLine(p, now)?.let { add(Part.Dim(-6, it, false)) }
 }
 
 /**
  * All that [p] asks, with everything in it that is easily overlooked marked. It scrolls; [onSeen]
- * says how far the lines of its longest text were on screen, and [onEnd] that its very end was.
+ * says which parts of it were on screen to their end, and which there are. What a jump to a line
+ * passes over was not.
  */
 @Composable
-internal fun PromptText(p: PermissionPrompt, title: Boolean, now: Long, dimmed: Boolean, onSeen: (Int) -> Unit, onEnd: () -> Unit, modifier: Modifier = Modifier, padding: PaddingValues = PaddingValues()) {
+internal fun PromptText(p: PermissionPrompt, title: Boolean, now: Long, dimmed: Boolean, onSeen: (parts: List<Long>, all: List<Long>) -> Unit, modifier: Modifier = Modifier, padding: PaddingValues = PaddingValues()) {
     // The age in it counts minutes.
     val parts = remember(p, title, now / 60_000) { partsOf(p, title, now) }
     val list = rememberLazyListState()
     val seen by rememberUpdatedState(onSeen)
-    val end by rememberUpdatedState(onEnd)
+    var jumping by remember { mutableStateOf(false) }
+    val sight = remember { Sight() }
     LaunchedEffect(list, parts) {
-        snapshotFlow { list.lastSeen() }.collect { last ->
-            parts.take(last + 1).lastOrNull { it is Part.Code && it.main }?.let { seen((it as Part.Code).line.number) }
-            if (last >= 0 && last == parts.lastIndex) end()
+        val all = parts.map { it.id }
+        snapshotFlow { if (jumping) null else list.layoutInfo }.collect { info ->
+            // Laid out for what was there before.
+            if (info == null || info.totalItemsCount != all.size) return@collect
+            sight.look(info).ifEmpty { null }?.let { rows -> seen(rows.map(all::get), all) }
         }
     }
     val scope = rememberCoroutineScope()
-    val go = { line: Int ->
-        val at = parts.indexOfFirst { it is Part.Code && it.main && it.line.number >= line }
-        if (at >= 0) scope.launch { list.animateScrollToItem((at - 2).coerceAtLeast(0)) }
+    val go = {
+        val at = parts.indexOfFirst { it is Part.Code && it.line.deletes }
+        if (at >= 0) scope.launch {
+            jumping = true
+            try { list.animateScrollToItem((at - 2).coerceAtLeast(0)) } finally { jumping = false }
+        }
         Unit
     }
     LazyColumn(modifier.fillMaxWidth().testTag(PROMPT_TEXT).alpha(if (dimmed) 0.55f else 1f), state = list, contentPadding = padding) {
@@ -140,30 +147,43 @@ internal fun PromptText(p: PermissionPrompt, title: Boolean, now: Long, dimmed: 
     }
 }
 
-/** The last row that is on screen to its end; -1 when none is. */
-private fun LazyListState.lastSeen(): Int {
-    val info = layoutInfo
-    val bottom = info.viewportEndOffset - info.afterContentPadding
-    return info.visibleItemsInfo.lastOrNull { it.offset + it.size <= bottom && it.offset + it.size > info.viewportStartOffset }?.index ?: -1
+/** Which rows of a list were on screen, each in all its height: a tall one may be seen piece by piece. */
+private class Sight {
+    /** By row: its height, and how much of it was on screen from its top and from its bottom. */
+    private val parts = HashMap<Int, IntArray>()
+
+    /** The rows that are now known to have been on screen whole. */
+    fun look(info: LazyListLayoutInfo): List<Int> {
+        val bottom = info.viewportEndOffset - info.afterContentPadding
+        return info.visibleItemsInfo.mapNotNull { row ->
+            val from = (info.viewportStartOffset - row.offset).coerceAtLeast(0)
+            val to = (bottom - row.offset).coerceAtMost(row.size)
+            if (to <= from) return@mapNotNull null
+            val p = parts[row.index]?.takeIf { it[0] == row.size } ?: intArrayOf(row.size, 0, 0).also { parts[row.index] = it }
+            if (from <= p[1]) p[1] = maxOf(p[1], to)
+            if (to >= row.size - p[2]) p[2] = maxOf(p[2], row.size - from)
+            row.index.takeIf { p[1] + p[2] >= row.size }
+        }
+    }
 }
 
 @Composable
-private fun PartRow(part: Part, after: Part?, onGo: (Int) -> Unit) {
+private fun PartRow(part: Part, after: Part?, onGo: () -> Unit) {
     val c = MaterialTheme.colorScheme
     val t = MaterialTheme.typography
     when (part) {
-        is Part.Title -> Text(marked(part.text, part.odd), style = t.bodyLarge.copy(fontSize = t.bodyLarge.fontSize * 1.06f), fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = Spacing.s))
+        is Part.Title -> Text(marked(part.text, part.odd), style = t.bodyLarge.copy(fontSize = t.bodyLarge.fontSize * 1.06f, textDirection = TextDirection.Ltr), fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = Spacing.s))
         is Part.Hint -> Text(part.text, style = t.bodyMedium, color = LocalStatusColors.current.needsInput, modifier = Modifier.padding(horizontal = Spacing.xxs).padding(bottom = Spacing.s))
         is Part.Deletes -> FlowRow(Modifier.fillMaxWidth().padding(horizontal = Spacing.xxs), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
             Text(part.text, style = t.labelLarge, fontWeight = FontWeight.SemiBold, color = c.error, modifier = Modifier.padding(vertical = Spacing.xs))
-            Text("Go to ${part.first} ›", style = t.labelLarge, color = c.primary, modifier = Modifier.clip(MaterialTheme.shapes.extraSmall).clickable { onGo(part.first) }.heightIn(min = 40.dp).padding(horizontal = Spacing.xs, vertical = Spacing.s))
+            Text("Go to ${part.first} ›", style = t.labelLarge, color = c.primary, modifier = Modifier.clip(MaterialTheme.shapes.extraSmall).clickable(onClick = onGo).heightIn(min = 40.dp).padding(horizontal = Spacing.xs, vertical = Spacing.s))
         }
         is Part.Name -> Text(
             buildAnnotatedString {
                 append(marked(part.text, part.odd))
                 part.note?.let { append(" · $it") }
             },
-            style = t.labelMedium, color = c.onSurfaceVariant, modifier = Modifier.padding(start = Spacing.xxs, top = if (after is Part.Code) Spacing.s else 0.dp, bottom = Spacing.xs),
+            style = t.labelMedium.copy(textDirection = TextDirection.Ltr), color = c.onSurfaceVariant, modifier = Modifier.padding(start = Spacing.xxs, top = if (after is Part.Code) Spacing.s else 0.dp, bottom = Spacing.xs),
         )
         is Part.Code -> CodeLine(part)
         is Part.Says -> Text(
@@ -174,9 +194,9 @@ private fun PartRow(part: Part, after: Part?, onGo: (Int) -> Unit) {
                     append(shown(l))
                 }
             },
-            style = t.bodyMedium, color = c.onSurfaceVariant, modifier = Modifier.padding(start = Spacing.xxs, end = Spacing.xxs, top = Spacing.s),
+            style = t.bodyMedium.copy(textDirection = TextDirection.Ltr), color = c.onSurfaceVariant, modifier = Modifier.padding(start = Spacing.xxs, end = Spacing.xxs, top = Spacing.s),
         )
-        is Part.Dim -> Text(marked(part.text, part.odd), style = t.bodyMedium, color = c.onSurfaceVariant, modifier = Modifier.padding(start = Spacing.xxs, end = Spacing.xxs, top = if (after is Part.Code) Spacing.s else Spacing.xxs))
+        is Part.Dim -> Text(marked(part.text, part.odd), style = t.bodyMedium.copy(textDirection = TextDirection.Ltr), color = c.onSurfaceVariant, modifier = Modifier.padding(start = Spacing.xxs, end = Spacing.xxs, top = if (after is Part.Code) Spacing.s else Spacing.xxs))
     }
 }
 
@@ -220,11 +240,11 @@ private fun shown(line: PromptLine): AnnotatedString {
     }
 }
 
-/** [text] marked as a whole when a character in it may only look like another. */
+/** [text], left to right, marked as a whole when a character in it may only look like another. */
 @Composable
 private fun marked(text: String, odd: Boolean): AnnotatedString {
     val style = oddStyle()
-    return buildAnnotatedString { if (odd) withStyle(style) { append(text) } else append(text) }
+    return buildAnnotatedString { if (odd) withStyle(style) { append(straight(text)) } else append(straight(text)) }
 }
 
 @Composable
@@ -233,9 +253,5 @@ private fun oddStyle(): SpanStyle {
     return SpanStyle(background = amber.copy(alpha = 0.28f), color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, textDecoration = TextDecoration.Underline)
 }
 
-/** The start of what [p] is about, on one line: for a list, where nothing is allowed. */
-internal fun startOf(p: PermissionPrompt): String {
-    val f = listOf("command", "file_path", "path", "url", "query", "pattern").firstNotNullOfOrNull { n -> p.input.firstOrNull { it.name == n } } ?: longest(p)
-    val line = f?.let { linesOf(PromptField(text = it.text.take(400))) }?.firstOrNull { it.text.isNotBlank() }?.text?.trim().orEmpty()
-    return listOf(plainly(p.tool), line).filter { it.isNotEmpty() }.joinToString(" · ")
-}
+/** The tool and the start of what [p] is about, on one line: for a list, where nothing is allowed. */
+internal fun lineOf(p: PermissionPrompt): String = straight(listOf(plainly(p.tool), startOf(p, 400)).filter { it.isNotEmpty() }.joinToString(" · "))

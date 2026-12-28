@@ -55,6 +55,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
@@ -71,6 +72,7 @@ import dev.pooltime.core.board.boardTag
 import dev.pooltime.core.board.detailParts
 import dev.pooltime.core.board.standLine
 import dev.pooltime.core.board.standWord
+import dev.pooltime.core.prompt.straight
 import dev.pooltime.core.prompt.wants
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.util.clockTime
@@ -80,7 +82,7 @@ import dev.pooltime.core.vm.BoardUi
 import dev.pooltime.core.vm.Stand
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
-import dev.pooltime.ui.screens.prompt.startOf
+import dev.pooltime.ui.screens.prompt.lineOf
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
 import dev.pooltime.ui.theme.Spacing
@@ -207,7 +209,7 @@ private fun rowText(item: BoardItem): String {
     val p = item.prompt ?: return item.asked
     val name = p.session.name.ifBlank { "A session" }
     val first = p.prompts.first?.prompt
-    return if (item.stand == Stand.PromptOver) "$name stood still" else "$name stands still: " + if (first != null) "wants to ${wants(first)}" else "asks for a permission"
+    return if (item.stand == Stand.PromptOver) "$name stood still" else "$name stands still: " + if (first != null) "wants to ${straight(wants(first))}" else "asks for a permission"
 }
 
 @Composable
@@ -359,7 +361,7 @@ private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boole
             Column(Modifier.weight(1f)) {
                 Text(rowText(item), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 item.prompt?.prompts?.first?.takeIf { item.waits }?.let {
-                    Text(startOf(it.prompt), style = Mono, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(lineOf(it.prompt), style = Mono.copy(textDirection = TextDirection.Ltr), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (!quiet) (if (brief) standWord(item) else standLine(item, ui.name, now))?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = if (failed || item.stand == Stand.Unsent) status.failed else MaterialTheme.colorScheme.onSurfaceVariant)

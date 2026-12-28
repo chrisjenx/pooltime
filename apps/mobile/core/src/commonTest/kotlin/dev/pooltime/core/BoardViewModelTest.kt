@@ -267,7 +267,10 @@ class BoardViewModelTest {
 
         fun open(start: Boolean = true, session: String = "s1"): BoardViewModel {
             if (start) repo.start()
-            return BoardViewModel(session, repo, boards, clock, ticks, prompts).also { scope.runCurrent() }
+            return BoardViewModel(session, repo, boards, clock, ticks, prompts).also {
+                it.screenShown()
+                scope.runCurrent()
+            }
         }
 
         /** The screen of [vm] is left, and gone. */
@@ -2003,8 +2006,8 @@ class BoardViewModelTest {
     private fun TestScope.allow(f: Fleet, vm: BoardViewModel): Boolean {
         val at = vm.now.current!!.prompt!!
         val x = at.prompts.first!!
-        f.prompts.shown(at.session.sessionId, x.id, x.digest)
-        f.prompts.readAll(at.session.sessionId, x.id, x.digest)
+        f.prompts.shown(at.session.sessionId, x.id, x.digest, this)
+        f.prompts.saw(at.session.sessionId, x.id, x.digest, listOf(1L), listOf(1L))
         advanceTimeBy(Prompts.SETTLE_MS + 1)
         return f.prompts.allow(at.session.sessionId, x.id, x.digest).also { runCurrent() }
     }
@@ -2076,6 +2079,31 @@ class BoardViewModelTest {
     }
 
     @Test
+    fun underAnotherScreenItKnowsNoneOfTheCalls() = runTest {
+        val f = Fleet(this)
+        f.file = managing("a", "b")
+        f.standing = mapOf("a" to listOf("p1" to 1L), "b" to listOf("p2" to 2L))
+        val vm = f.open()
+        vm.select("prompt:b")
+        // Made anew, folded say: the new one is there before the old one goes.
+        vm.screenShown()
+        vm.screenLeft()
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
+        assertEquals(listOf(1, 1), vm.now.items.mapNotNull { it.prompt?.prompts?.items?.size })
+        vm.screenLeft()
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
+        assertEquals(listOf(0, 0), vm.now.items.mapNotNull { it.prompt?.prompts?.items?.size })
+        assertEquals(4, vm.now.waiting, "they still count")
+        f.standing = mapOf("a" to listOf("p1" to 1L, "p3" to 3L), "b" to listOf("p2" to 2L))
+        f.push()
+        assertTrue(listOf("a", "b").all { f.prompts.of(it).value.items.isEmpty() }, "nor is a new one read")
+        vm.screenShown()
+        runCurrent()
+        assertEquals(listOf(2, 1), vm.now.items.mapNotNull { it.prompt?.prompts?.items?.size })
+        assertEquals("prompt:b", vm.shown)
+    }
+
+    @Test
     fun aPromptThatComesDoesntTakeTheQuestionShown() = runTest {
         val f = Fleet(this)
         f.file = managing("a")
@@ -2087,7 +2115,7 @@ class BoardViewModelTest {
         assertEquals("prompt:a", vm.now.items.first().id)
         // Seen, and answered there: it stays while it is on screen, and doesn't count.
         vm.select("prompt:a")
-        f.prompts.shown("a", "p1", "p1")
+        f.prompts.shown("a", "p1", "p1", this)
         f.standing = emptyMap()
         f.push()
         assertEquals(Stand.PromptOver, vm.now.items.firstOrNull { it.id == "prompt:a" }?.stand ?: Stand.PromptOver)

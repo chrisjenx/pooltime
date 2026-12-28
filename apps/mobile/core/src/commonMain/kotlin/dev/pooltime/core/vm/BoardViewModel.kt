@@ -174,6 +174,9 @@ class BoardViewModel(
     /** The sessions it looks after, each with its prompts' follower. */
     private val managed = HashMap<String, Job>()
 
+    /** So many screens show them now. */
+    private var screens = 0
+
     init {
         find(repo.state.value)
         follow(session?.let(::boardKey) ?: key)
@@ -208,8 +211,18 @@ class BoardViewModel(
 
     override fun onCleared() {
         reader.unwatch(key)
-        managed.keys.forEach { prompts?.unwatch(it) }
+        if (screens > 0) managed.keys.forEach { prompts?.unwatch(it) }
         managed.clear()
+    }
+
+    /** Its screen is there: what the sessions it looks after ask is read, and in memory until [screenLeft]. */
+    fun screenShown() {
+        if (screens++ == 0) managed.keys.forEach { prompts?.watch(it) }
+    }
+
+    /** Its screen is gone, though it may still be under another one. */
+    fun screenLeft() {
+        if (--screens == 0) managed.keys.forEach { prompts?.unwatch(it) }
     }
 
     /** Follow the prompts of the sessions this board looks after: those of its own profile, as the server takes it. */
@@ -223,10 +236,10 @@ class BoardViewModel(
         val now = rows.mapTo(HashSet()) { it.sessionId }
         for (id in managed.keys - now) {
             managed.remove(id)?.cancel()
-            store.unwatch(id)
+            if (screens > 0) store.unwatch(id)
         }
         for (id in now - managed.keys) {
-            store.watch(id)
+            if (screens > 0) store.watch(id)
             managed[id] = viewModelScope.launch { store.of(id).collect { refresh() } }
         }
         return rows

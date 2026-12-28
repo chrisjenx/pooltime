@@ -27,6 +27,8 @@ class PromptLine(
     val deletes: Boolean = false,
     /** It has letters that run from right to left: it has to be laid out by force as it is stored. */
     val turned: Boolean = false,
+    /** The number of the last line it stands for: several empty ones are one here. */
+    val last: Int = number,
 ) {
     val text: String get() = pieces.joinToString("") { it.text }
 
@@ -44,7 +46,7 @@ private const val INDENT = 16
 /**
  * The text of [f], line by line, with nothing in it that can't be seen: a run of spaces that could
  * pass for one, or for the end of the line, shows as dots, a long one and a lot of empty lines are
- * said in words, and so is a character that shows as nothing. Characters are counted as the server
+ * said in words, and so is a character that shows as nothing or melts into the one before it. Characters are counted as the server
  * does, by code point.
  */
 fun linesOf(f: PromptField): List<PromptLine> {
@@ -56,7 +58,7 @@ fun linesOf(f: PromptField): List<PromptLine> {
     // Empty lines not shown yet: they may turn out to be many.
     val empty = mutableListOf<PromptLine>()
     fun flush() {
-        if (empty.size >= EMPTY_LINES) out += PromptLine(empty.first().number, listOf(Piece("⟨${empty.size} empty lines⟩", Mark.Blank))) else out += empty
+        if (empty.size >= EMPTY_LINES) out += PromptLine(empty.first().number, listOf(Piece("⟨${empty.size} empty lines⟩", Mark.Blank)), last = empty.last().number) else out += empty
         empty.clear()
     }
     for (raw in f.text.split('\n')) {
@@ -138,7 +140,7 @@ private val Nothing = setOf(0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x31
 
 /** Whether [c] doesn't show as itself. The server lets none of these be allowed; here they are at least seen. */
 private fun hides(c: Int): Boolean = when {
-    c in Nothing || c in 0x180B..0x180F || c in 0xFE00..0xFE0F || c in 0x1D173..0x1D17A || c in 0xE0000..0xE0FFF || c >= 0xF0000 -> true
+    joins(c) || c in Nothing || c in 0x180B..0x180F || c in 0xFE00..0xFE0F || c in 0x1D173..0x1D17A || c in 0xE0000..0xE0FFF || c >= 0xF0000 -> true
     c >= 0x10000 -> false
     else -> when (c.toChar().category) {
         CharCategory.CONTROL, CharCategory.FORMAT, CharCategory.PRIVATE_USE, CharCategory.UNASSIGNED, CharCategory.SURROGATE,
@@ -154,11 +156,15 @@ private fun runsLeft(c: Int): Boolean = c in 0x0590..0x08FF || c in 0xFB1D..0xFD
 /** [text] of a part that isn't a field (the tool, the folder), with everything in it to be seen. */
 fun plainly(text: String): String = linesOf(PromptField(text = text)).joinToString(" ⏎ ") { it.text }
 
-/** `run a command`, `change a file`: what a session at [p] wants to do. */
+/** [text], shown as it is, held to the order it is stored in where letters would turn it around. */
+fun straight(text: String): String = if (codePoints(text).any(::runsLeft)) "\u202D$text\u202C" else text
+
+/** `run a command`, `change a file (Edit)`: what a session at [p] wants to do. */
 fun wants(p: PermissionPrompt): String = when (p.tool) {
-    "Bash", "PowerShell" -> "run a command"
+    "Bash" -> "run a command"
+    "PowerShell" -> "run a command (PowerShell)"
     "EnterWorktree" -> "enter a worktree"
-    "Edit", "MultiEdit", "Write", "NotebookEdit" -> "change a file"
+    "Edit", "MultiEdit", "Write", "NotebookEdit" -> "change a file (${p.tool})"
     "Read" -> "read a file"
     "WebFetch" -> "open a web page"
     "WebSearch" -> "search the web"
@@ -191,6 +197,66 @@ fun allowLabel(p: PermissionPrompt): String = when (val n = deleteLines(p).size)
     1 -> "Hold to allow once, with the delete"
     else -> "Hold to allow once, with the $n deletes"
 }
+
+/** The fields that say what a call is about, the first that it has. */
+private val Main = listOf("command", "file_path", "notebook_path", "path", "url", "query", "pattern")
+
+/** The field of [p] that says what it is about: the one whose lines are meant when no field is named. */
+fun mainField(p: PermissionPrompt): PromptField? =
+    Main.firstNotNullOfOrNull { n -> p.input.firstOrNull { it.name == n && it.type == "string" && it.text.isNotEmpty() && !it.oddName } }
+
+/** What the session says a command is for: shown after it, in words. */
+fun saysField(p: PermissionPrompt): PromptField? =
+    p.input.firstOrNull { it.name == "description" && it.type == "string" && it.text.isNotBlank() && !it.oddName }.takeIf { p.input.any { it.name == "command" } }
+
+/** The start of what [p] is about, in one line. */
+fun startOf(p: PermissionPrompt, most: Int = 120): String {
+    val f = mainField(p) ?: p.input.maxByOrNull { it.text.length } ?: return ""
+    val points = codePoints(f.text.trim())
+    return plainly(points.take(most).joinToString("", transform = ::string)) + if (points.size > most) "…" else ""
+}
+
+/** What Allow lets through, for one who hears it: the tool, what deletes, what is easily overlooked, and the start of the call. */
+fun spoken(p: PermissionPrompt): String =
+    (listOfNotNull(plainly(p.tool), deletesLine(p)) + hintLines(p).map { it.removeSuffix(".") } + startOf(p)).filter { it.isNotBlank() }.joinToString(". ")
+
+/** A name for line [line] of the field at [field] in a call, among all that is shown of it. */
+fun lineId(field: Int, line: Int): Long = ((field + 1L) shl 32) or line.toLong()
+
+/** How much of a call was on screen, in words; [gap]: something after what wasn't, was. */
+data class ReadSoFar(val text: String, val gap: Boolean = false)
+
+/**
+ * How much of [p] was on screen: [lines] are those of each of its fields, [seen] says which ([lineId])
+ * were. The main field's are meant where no field is named. Null where there is no need to say it.
+ */
+fun readSoFar(p: PermissionPrompt, lines: List<List<PromptLine>>, all: Boolean, seen: (Long) -> Boolean): ReadSoFar? {
+    val main = mainField(p)
+    val says = saysField(p)
+    val fields = p.input.indices.filter { p.input[it] !== says }.sortedBy { p.input[it] !== main }
+    fun count(i: Int) = lines[i].last().last
+    fun of(i: Int, text: String) = if (p.input[i] === main || p.input.size == 1) text else "${straight(plainly(p.input[i].name))}: ${text.replaceFirstChar { it.lowercase() }}"
+    if (all) {
+        val i = fields.firstOrNull { p.input[it] === main && count(it) > LONG_TEXT } ?: fields.maxByOrNull(::count)?.takeIf { count(it) > LONG_TEXT } ?: return null
+        return ReadSoFar(of(i, "All ${count(i)} lines seen"))
+    }
+    for (i in fields) {
+        val n = count(i)
+        val from = lines[i].indexOfFirst { !seen(lineId(i, it.number)) }
+        if (n == 1 || from < 0) continue
+        val next = (from until lines[i].size).firstOrNull { seen(lineId(i, lines[i][it].number)) }
+        val a = lines[i][from].number
+        if (next != null) {
+            val b = lines[i][next].number - 1
+            return ReadSoFar(of(i, if (a == b) "Line $a of $n not seen yet" else "Lines $a–$b of $n not seen yet"), gap = true)
+        }
+        return ReadSoFar(of(i, if (a == 1) "$n lines not seen yet" else "Lines 1–${a - 1} of $n seen"))
+    }
+    return ReadSoFar("There is more to read")
+}
+
+/** So many lines are worth a word when all of them were seen. */
+private const val LONG_TEXT = 12
 
 /** What is easily overlooked in [p], one sentence each. Never that nothing is. */
 fun hintLines(p: PermissionPrompt): List<String> {

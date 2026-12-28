@@ -19,49 +19,68 @@ fun takenOutcome(t: Taken, name: String, s: FleetSession?): Outcome = Outcome(
 
 /** Where [x] of the session [name] stands, when there is anything to say of it; [s] is its row, while that is current. */
 fun outcomeOf(x: PromptItem, name: String, machine: String, s: FleetSession?): Outcome? {
-    val yours = when (x.sent) {
-        true -> "your Allow"
-        false -> "your Deny"
-        null -> "your answer"
-    }
+    // Answers that may have arrived: this is said before anything of one that didn't.
+    val before = x.unknown.sortedDescending().joinToString(" or ") { "your ${answer(it)}" }
+    val nobodyKnows = "Whether $before was used isn’t known."
     return when (x.step) {
         PromptStep.Sending -> Outcome("Sending…")
-        PromptStep.Checking -> Outcome("No reply came. Looking what became of $yours…", "It isn’t sent again.")
+        PromptStep.Checking -> Outcome("No reply came. Looking what became of ${x.sent?.let { "your ${answer(it)}" } ?: "your answer"}…", "It isn’t sent again.")
         PromptStep.Over -> when {
-            // An own answer before this one may be what came first.
-            x.unsure && x.note == PromptNote.AnsweredFirst -> Outcome("Another answer came first, maybe your own from before.", "This one was not used.")
-            x.unsure -> Outcome("It no longer waits there.", "Whether $yours was used isn’t known. The session shows what it did.")
-            x.note == PromptNote.AnsweredFirst -> Outcome("It was answered there already.", "Yours was not used.")
+            x.unsure -> Outcome(
+                when {
+                    x.note == PromptNote.AnsweredFirst -> "Another answer came first, maybe your own."
+                    x.note == PromptNote.MovedOn || moved(x, s) -> "It no longer waits there."
+                    else -> OVER
+                },
+                "$nobodyKnows The session shows what it did.",
+            )
+            x.note == PromptNote.AnsweredFirst -> Outcome("It was answered already.", "Yours was not used.")
             x.note == PromptNote.MovedOn -> Outcome("It no longer waits there.", "Yours was not used.")
             x.note == PromptNote.NoHook -> Outcome("Yours was not used.", "It may still stand in the session: answer it there.")
-            x.note != null -> refused(x.note, name, machine)
-            answered(x, s) -> Outcome("It was answered there already.", "Nothing was sent from here.")
-            else -> Outcome("It can’t be answered from here any more.", "Nothing was sent from here. It may still stand in the session.")
+            x.note != null -> refusal(x.note, machine, name)?.outcome
+            moved(x, s) -> Outcome("It was answered already.", "Nothing was sent from here.")
+            else -> Outcome(OVER, "Nothing was sent from here. It may still stand in the session.")
         }
-        PromptStep.Open -> x.note?.let { refused(it, name, machine) }
-            ?: Outcome("Your answer from before may have arrived.", "It still waits there.").takeIf { x.unsure }
+        PromptStep.Open -> when (x.note) {
+            PromptNote.NoReply -> Outcome("No reply came, and it still waits there.", "Answer again if you want to: the first answer counts.")
+            PromptNote.Changed -> Outcome("It asks for something else now.", "Read it again." + if (x.unsure) " $nobodyKnows" else "")
+            else -> {
+                val no = x.note?.let { refusal(it, machine, name) }
+                if (!x.unsure) no?.outcome
+                else Outcome(
+                    "${before.replaceFirstChar { it.uppercase() }} from before may have arrived.",
+                    if (no == null) "It still waits there." else "This ${x.sent?.let(::answer) ?: "answer"} was ${no.what}: ${no.why}.",
+                )
+            }
+        }
     }
 }
 
-private fun refused(note: PromptNote, name: String, machine: String): Outcome? = when (note) {
-    PromptNote.MachineAway -> Outcome("Not taken: ${machine.ifBlank { "its machine" }} can’t be reached.", "Nothing was sent to $name.")
-    PromptNote.NotSent -> Outcome("Not sent: the fleet can’t be reached.", "Nothing goes later by itself.")
-    PromptNote.Moving -> Outcome("Not taken: $name is moving to another machine.")
-    PromptNote.Unsupported -> Outcome("Not taken: ${machine.ifBlank { "its machine" }} takes no answers from here.", "Answer it at a terminal, in the session.")
-    PromptNote.Gone -> Outcome("Not taken: no machine has $name now.")
-    PromptNote.NotWhole -> Outcome("Not taken: not all of it was shown here.")
-    PromptNote.Refused -> Outcome("Not taken: the server refused it.")
-    PromptNote.NoReply -> Outcome("No reply came, and it still waits there.", "Answer again if you want to: the first answer counts.")
-    PromptNote.Changed -> Outcome("It asks for something else now.", "Read it again.")
-    PromptNote.AnsweredFirst, PromptNote.MovedOn, PromptNote.NoHook -> null
+private const val OVER = "It can’t be answered from here any more."
+
+private fun answer(allow: Boolean) = if (allow) "Allow" else "Deny"
+
+/** Why an answer had no effect: [what] it was, and [more] where there is more to say. */
+private class Refusal(val what: String, val why: String, val more: String? = null) {
+    val outcome get() = Outcome("${what.replaceFirstChar { it.uppercase() }}: $why.", more)
+}
+
+private fun refusal(note: PromptNote, machine: String, name: String): Refusal? = when (note) {
+    PromptNote.MachineAway -> Refusal("not taken", "${machine.ifBlank { "its machine" }} can’t be reached", "Nothing was sent to $name.")
+    PromptNote.NotSent -> Refusal("not sent", "the fleet can’t be reached", "Nothing goes later by itself.")
+    PromptNote.Moving -> Refusal("not taken", "$name is moving to another machine")
+    PromptNote.Unsupported -> Refusal("not taken", "${machine.ifBlank { "its machine" }} takes no answers from here", "Answer it at a terminal, in the session.")
+    PromptNote.Gone -> Refusal("not taken", "no machine has $name now")
+    PromptNote.NotWhole -> Refusal("not taken", "not all of it was shown here")
+    PromptNote.Refused -> Refusal("not taken", "the server refused it")
+    PromptNote.NoReply, PromptNote.Changed, PromptNote.AnsweredFirst, PromptNote.MovedOn, PromptNote.NoHook -> null
 }
 
 /**
- * Whether [x], which nothing was sent to, must have been answered in the session: that stands at no
- * prompt now. A subagent's is no longer offered here as soon as somebody opens its session, where it
+ * Whether [x] must have been answered, here or elsewhere: its session stands at no prompt now. A subagent's is no longer offered here as soon as somebody opens its session, where it
  * comes up then; and one stopped or moved was answered by nobody.
  */
-private fun answered(x: PromptItem, s: FleetSession?): Boolean =
+private fun moved(x: PromptItem, s: FleetSession?): Boolean =
     s != null && x.prompt.agent == null && !atPrompt(s) && processAlive(s) && s.moving == null
 
 /** What is said where the prompt can only be answered in the session. */

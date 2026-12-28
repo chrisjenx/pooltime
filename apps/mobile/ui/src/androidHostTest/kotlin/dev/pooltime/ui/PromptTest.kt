@@ -13,7 +13,6 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.moveBy
-import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -44,6 +43,7 @@ import dev.pooltime.ui.components.COMPOSER_FIELD
 import dev.pooltime.ui.screens.board.FOR_YOU_TAB
 import dev.pooltime.ui.screens.board.PLACE
 import dev.pooltime.ui.screens.board.QUESTIONS_SHEET
+import dev.pooltime.ui.screens.prompt.PROMPT_ALLOW
 import dev.pooltime.ui.screens.prompt.PROMPT_ANSWERS
 import dev.pooltime.ui.screens.prompt.PROMPT_PANEL
 import dev.pooltime.ui.screens.prompt.PROMPT_TAKEN
@@ -156,10 +156,15 @@ class PromptTest {
     private fun shown(text: String) = until(text) { rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }
     private fun gone(text: String) = until("no $text") { rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isEmpty() }
     private fun tagged(tag: String) = until(tag) { rule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
-    private fun offers(label: String) = until(label) { rule.onAllNodesWithContentDescription(label).fetchSemanticsNodes().isNotEmpty() }
+
+    /** What the button for Allow reads: a screen reader hears more ([SemanticsProperties.ContentDescription]). */
+    private fun offers(label: String) = until(label) { rule.onAllNodes(hasText(label) and hasAnyAncestor(hasTestTag(PROMPT_ALLOW)), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+    private val allowButton get() = rule.onNodeWithTag(PROMPT_ALLOW)
+    private fun noAllow() = assertTrue(rule.onAllNodesWithTag(PROMPT_ALLOW).fetchSemanticsNodes().isEmpty())
     private fun ready(label: String = allow) {
+        offers(label)
         until("$label is on") {
-            rule.onAllNodesWithContentDescription(label).fetchSemanticsNodes().singleOrNull()?.config?.contains(SemanticsProperties.Disabled) == false
+            rule.onAllNodesWithTag(PROMPT_ALLOW).fetchSemanticsNodes().singleOrNull()?.config?.contains(SemanticsProperties.Disabled) == false
         }
         settle()
     }
@@ -172,11 +177,11 @@ class PromptTest {
     private fun settle() = Thread.sleep(550)
 
     private val allow = "Hold to allow once"
-    private fun hold(label: String = allow, ms: Long = 700) = rule.onNodeWithContentDescription(label).performTouchInput {
+    private fun hold(ms: Long = 700) = allowButton.performTouchInput {
         down(center)
         advanceEventTime(ms)
     }.also { rule.mainClock.advanceTimeBy(ms) }
-    private fun release(label: String = allow) = rule.onAllNodesWithContentDescription(label).fetchSemanticsNodes().firstOrNull()?.let { rule.onNodeWithContentDescription(label).performTouchInput { up() } }
+    private fun release() = rule.onAllNodesWithTag(PROMPT_ALLOW).fetchSemanticsNodes().firstOrNull()?.let { allowButton.performTouchInput { up() } }
     private val answers get() = server.sent.filter { "/prompt " in it }
     private fun allowed(id: String) = """/sessions/cards/prompt {"id":"$id","digest":"d-$id","decision":"allow"}"""
     private fun shot(name: String) = captureScreenRoboImage("build/outputs/roborazzi/prompt/$name.png")
@@ -193,12 +198,12 @@ class PromptTest {
         rule.onNodeWithTag(COMPOSER_FIELD).assertDoesNotExist()
         ready()
         shot("session")
-        rule.onNodeWithContentDescription(allow).performTouchInput { down(center); up() }
+        allowButton.performTouchInput { down(center); up() }
         shown("Hold until the bar is full. Nothing was sent.")
         // By the finger's time alone: waiting for the screen to rest would hold it to the end.
         rule.mainClock.autoAdvance = false
         fun touch(ms: Long, block: androidx.compose.ui.test.TouchInjectionScope.() -> Unit) {
-            rule.onNodeWithContentDescription(allow).performTouchInput(block)
+            allowButton.performTouchInput(block)
             rule.mainClock.advanceTimeBy(ms)
         }
         touch(450) { down(center) }
@@ -227,13 +232,46 @@ class PromptTest {
         assertEquals(1, answers.size)
     }
 
+    private fun heard() = allowButton.fetchSemanticsNode().config[SemanticsProperties.ContentDescription].single()
+
     @Test
-    fun aScreenReadersDoubleTapAndHoldAllows() {
+    fun aScreenReaderAllowsInTwoSteps() {
+        standing = prompt("p1", "ls\nrm -rf dist", inCommand = ""","deletes":[2]""")
+        show()
+        ready("Hold to allow once, with the delete")
+        val what = "Allow once, Bash. 1 line deletes: 2. ls ⏎ rm -rf dist"
+        assertEquals(what, heard())
+        allowButton.performSemanticsAction(SemanticsActions.OnClick)
+        rule.waitForIdle()
+        assertEquals("$what. Activate again to allow", heard())
+        // A double tap that came twice.
+        allowButton.performSemanticsAction(SemanticsActions.OnClick)
+        rule.waitForIdle()
+        assertEquals(emptyList<String>(), answers)
+        settle()
+        allowButton.performSemanticsAction(SemanticsActions.OnClick)
+        until("sent") { answers.size == 1 }
+        assertEquals(listOf(allowed("p1")), answers)
+    }
+
+    @Test
+    fun aScreenReadersHoldIsOneOfTheTwoSteps() {
+        val reader = org.robolectric.Shadows.shadowOf(rule.activity.getSystemService(android.view.accessibility.AccessibilityManager::class.java))
+        reader.setTouchExplorationEnabled(true)
         show()
         ready()
-        val node = rule.onNodeWithContentDescription(allow)
-        assertFalse("a tap has nothing to do", node.fetchSemanticsNode().config.contains(SemanticsActions.OnClick))
-        node.performSemanticsAction(SemanticsActions.OnLongClick)
+        hold()
+        release()
+        until("asked") { heard().endsWith("Activate again to allow") }
+        assertEquals(emptyList<String>(), answers)
+        // Too late for the second one: it is asked again.
+        rule.mainClock.advanceTimeBy(21_000)
+        until("asked no more") { !heard().endsWith("Activate again to allow") }
+        hold()
+        release()
+        settle()
+        assertEquals(emptyList<String>(), answers)
+        hold()
         until("sent") { answers.size == 1 }
     }
 
@@ -260,23 +298,74 @@ class PromptTest {
         standing = prompt("p1", long, inCommand = ""","deletes":[23]""")
         show()
         offers("Read to the end to allow")
-        rule.onNodeWithContentDescription("Read to the end to allow").assertIsNotEnabled()
+        allowButton.assertIsNotEnabled()
         rule.onNodeWithText("1 line deletes: 23").assertIsDisplayed()
         rule.onNodeWithText("of 60 seen", substring = true).assertIsDisplayed()
-        rule.onNodeWithContentDescription("Read to the end to allow").performTouchInput { down(center); up() }
+        allowButton.performTouchInput { down(center); up() }
         rule.onNodeWithText("Hold until the bar is full", substring = true).assertDoesNotExist()
         shot("long-top")
+        rule.onNodeWithTag(PROMPT_TEXT).performScrollToIndex(61)
+        // Straight to the end: what lies between was not on screen.
+        offers("Read the rest to allow")
+        allowButton.assertIsNotEnabled()
+        rule.onNodeWithText("of 60 not seen yet", substring = true).assertIsDisplayed()
+        shot("long-gap")
+        rule.onNodeWithTag(PROMPT_TEXT).performScrollToIndex(0)
         rule.onNodeWithText("Go to 23 ›").performClick()
         shown("rm -rf dist")
-        rule.onNodeWithContentDescription("Read to the end to allow").assertIsNotEnabled()
-        rule.onNodeWithTag(PROMPT_TEXT).performScrollToIndex(61)
         val end = "Hold to allow once, with the delete"
         ready(end)
         rule.onNodeWithText("All 60 lines seen").assertIsDisplayed()
         shot("long-end")
         rule.onNodeWithTag(PROMPT_TEXT).performScrollToIndex(0)
-        hold(end)
+        hold()
         until("sent") { answers.size == 1 }
+    }
+
+    @Test
+    fun aJumpToWhatDeletesReadsNothingOnTheWay() {
+        standing = prompt("p1", (1..200).joinToString("\n") { if (it == 195) "rm -rf dist" else "echo step $it" }, inCommand = ""","deletes":[195]""")
+        show()
+        offers("Read to the end to allow")
+        rule.onNodeWithText("Go to 195 ›").performClick()
+        shown("rm -rf dist")
+        offers("Read the rest to allow")
+        allowButton.assertIsNotEnabled()
+        val said = rule.onNodeWithText("of 200 not seen yet", substring = true).fetchSemanticsNode().config[SemanticsProperties.Text].single().text
+        val (from, to) = Regex("""Lines (\d+)–(\d+) of 200 not seen yet""").find(said)!!.destructured
+        assertTrue(said, from.toInt() < 60 && to.toInt() > 160)
+    }
+
+    @Test
+    fun theLinesOfTheCommandAreCountedAndOthersAreNamed() {
+        standing = prompt("p1", "ls\nrm -rf dist", inCommand = ""","deletes":[2]""", fields = "," + field("env", (1..80).joinToString("\n") { "KEY_$it=1" }))
+        show()
+        offers("Read to the end to allow")
+        rule.onNodeWithText("env: lines 1–", substring = true).assertIsDisplayed()
+        repeat(12) { rule.onNodeWithTag(PROMPT_TEXT).performTouchInput { swipeUp() } }
+        offers("Hold to allow once, with the delete")
+        rule.onNodeWithText("env: all 80 lines seen").assertIsDisplayed()
+        rule.onNodeWithTag(PROMPT_TEXT).performScrollToIndex(0)
+        rule.onNodeWithText("Go to 2 ›").performClick()
+        rule.onNodeWithText("rm -rf dist").assertIsDisplayed()
+    }
+
+    @Test
+    fun namesAreHeldToTheirOrder() {
+        standing = prompt("p1", "ls", cwd = "/home/user/\u05D0\u05D1/x", fields = "," + field("\u05D2\u05D3", "1")).replace(""""tool":"Bash"""", """"tool":"\u05D4\u05D5"""")
+        show()
+        shown("\u202DIn ~/\u05D0\u05D1/x\u202C")
+        rule.onNodeWithText("\u202D\u05D2\u05D3\u202C", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("\u202D\u05D4\u05D5\u202C", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun aMarkThatMeltsIntoALetterIsSpelledOut() {
+        standing = prompt("p1", "test a =\u0338 b", more = ""","hints":["odd_characters"]""", inCommand = ""","odd":[{"at":8,"char":"\u0338"}]""")
+        show()
+        shown("test a =⟨U+0338⟩ b")
+        ready()
+        shot("melting")
     }
 
     @Test
@@ -284,7 +373,7 @@ class PromptTest {
         standing = prompt("p1", "echo " + "a".repeat(6000), cwd = "")
         show()
         offers("Read to the end to allow")
-        rule.onNodeWithText("There is more below").assertIsDisplayed()
+        rule.onNodeWithText("There is more to read").assertIsDisplayed()
         repeat(12) { rule.onNodeWithTag(PROMPT_TEXT).performTouchInput { swipeUp() } }
         ready()
     }
@@ -295,7 +384,7 @@ class PromptTest {
         show(theme = ThemeMode.Dark)
         shown("Too long to show whole here, so it can’t be allowed from here.")
         denyReady()
-        assertTrue(rule.onAllNodesWithContentDescription("allow", substring = true).fetchSemanticsNodes().isEmpty())
+        noAllow()
         shot("not-whole")
         rule.onNodeWithText("Deny").performClick()
         until("sent") { answers.size == 1 }
@@ -322,7 +411,7 @@ class PromptTest {
         ready()
         rule.onNodeWithText("Deny with a few words…").performClick()
         tagged(PROMPT_WORDS)
-        assertTrue(rule.onAllNodesWithContentDescription(allow).fetchSemanticsNodes().isEmpty())
+        noAllow()
         rule.onNodeWithTag(PROMPT_WORDS).performTextInput("only the card tests")
         rule.onNodeWithText("Deny with these words").assertIsEnabled()
         shot("deny-words")
@@ -349,11 +438,11 @@ class PromptTest {
         show()
         ready()
         stands()
-        shown("It was answered there already.")
+        shown("It was answered already.")
         rule.onNodeWithText("Nothing was sent from here.").assertIsDisplayed()
         rule.onNodeWithText(tests).assertIsDisplayed()
         rule.onNodeWithText("Deny").assertDoesNotExist()
-        assertTrue(rule.onAllNodesWithContentDescription(allow).fetchSemanticsNodes().isEmpty())
+        noAllow()
         rule.onNodeWithTag(COMPOSER_FIELD).assertExists()
         shot("answered")
         rule.onNodeWithText("Close").performClick()
@@ -368,7 +457,7 @@ class PromptTest {
         online = false
         server.push(snapshot())
         offers("No connection")
-        rule.onNodeWithContentDescription("No connection").assertIsNotEnabled()
+        allowButton.assertIsNotEnabled()
         rule.onNodeWithText("Deny").assertIsNotEnabled()
         shot("offline")
         online = true
@@ -377,7 +466,7 @@ class PromptTest {
         // Now the phone itself.
         server.cut()
         offers("No connection")
-        rule.onNodeWithContentDescription("No connection").assertIsNotEnabled()
+        allowButton.assertIsNotEnabled()
         rule.onNodeWithText("Deny").assertIsNotEnabled()
     }
 
@@ -412,7 +501,7 @@ class PromptTest {
         ready()
         rule.onNodeWithText("Hide").performClick()
         rule.onNodeWithTag(COMPOSER_FIELD).assertExists()
-        assertTrue(rule.onAllNodesWithContentDescription(allow).fetchSemanticsNodes().isEmpty())
+        noAllow()
         shot("hidden")
         rule.onNodeWithText("Show").performClick()
         ready()
@@ -452,17 +541,43 @@ class PromptTest {
     }
 
     @Test
+    fun openedByItsNameTheButtonsWork() {
+        show("shop")
+        ready()
+        rule.onNodeWithText("Shop: cards").performClick()
+        tagged(PROMPT_PANEL)
+        ready()
+        hold()
+        until("sent") { answers.size == 1 }
+        shown("Allowed once · taken.")
+    }
+
+    @Test
+    fun andBackAtTheAssistantToo() {
+        show("shop")
+        ready()
+        rule.onNodeWithText("Shop: cards").performClick()
+        tagged(PROMPT_PANEL)
+        ready()
+        rule.onNodeWithContentDescription("Back").performClick()
+        until("no panel") { rule.onAllNodesWithTag(PROMPT_PANEL).fetchSemanticsNodes().isEmpty() }
+        ready()
+        hold()
+        until("sent") { answers.size == 1 }
+    }
+
+    @Test
     fun anAssistantsPromptAnsweredElsewhereLeavesNothingUnderTheFinger() {
         show("shop")
         ready()
         stands()
-        shown("It was answered there already.")
+        shown("It was answered already.")
         rule.onNodeWithText("1 for you").assertIsDisplayed()
         shot("assistant-answered")
         rule.onNodeWithTag(PROMPT_ANSWERS).assertExists()
         rule.onNodeWithText("Next").performClick()
         shown("Build the cart card?")
-        gone("It was answered there already.")
+        gone("It was answered already.")
     }
 
     @Test

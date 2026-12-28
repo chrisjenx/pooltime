@@ -54,6 +54,9 @@ import kotlin.test.assertTrue
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PromptsTest {
+    /** The screen that shows a prompt. */
+    private val screen = Any()
+
     private class P(val id: String, val digest: String = "d-$id", val more: String = "", val allowable: Boolean = true)
 
     /** A server with a session `s1` that stands at [prompts]. */
@@ -100,9 +103,12 @@ class PromptsTest {
             listOf(MachineInfo("mini-2", online = !machineAway, capabilities = caps)), if (machineAway) emptyList() else listOf(row()),
             serverCapabilities = serverCaps, offlineSessions = if (machineAway) listOf(row()) else emptyList(),
         )
-        private val fleet = MutableStateFlow(SessionsState(snapshot(), Link.Live))
+        // Each says when it came, so none is the same as the one before.
+        private var pushes = 0L
+        private fun state(link: Link) = SessionsState(snapshot(), link, updatedAt = ++pushes)
+        private val fleet = MutableStateFlow(state(Link.Live))
         fun push(link: Link = Link.Live) {
-            fleet.value = SessionsState(snapshot(), link)
+            fleet.value = state(link)
             scope.runCurrent()
         }
         var store = store()
@@ -126,8 +132,8 @@ class PromptsTest {
         val first get() = ui.first!!
 
         fun show(id: String = "p1") = prompts.first { it.id == id }.digest.let {
-            store.shown("s1", id, it)
-            store.readAll("s1", id, it)
+            store.shown("s1", id, it, screen)
+            store.saw("s1", id, it, listOf(1L), listOf(1L))
         }
 
         /** It came on screen, whole, and stood there long enough. */
@@ -203,7 +209,7 @@ class PromptsTest {
         advanceTimeBy(2)
         assertTrue(f.first.ready)
         // Off the screen again (folded, say), and back.
-        f.store.hidden("s1", "p1", "d-p1")
+        f.store.hidden("s1", screen)
         assertFalse(f.allow() || f.deny())
         f.show()
         assertFalse(f.allow() || f.deny())
@@ -214,13 +220,13 @@ class PromptsTest {
     @Test
     fun allowNeedsTheLastLine() = runTest {
         val f = Fleet(this).open()
-        f.store.shown("s1", "p1", "d-p1")
+        f.store.shown("s1", "p1", "d-p1", screen)
         advanceTimeBy(1_000)
         assertFalse(f.allow())
-        f.store.readAll("s1", "p1", "another")
+        f.store.saw("s1", "p1", "another", listOf(1L), listOf(1L))
         assertFalse(f.allow(), "another one's")
         assertEquals(0, f.posts.size)
-        f.store.readAll("s1", "p1", "d-p1")
+        f.store.saw("s1", "p1", "d-p1", listOf(1L), listOf(1L))
         assertTrue(f.allow())
     }
 
@@ -246,13 +252,13 @@ class PromptsTest {
         assertEquals(PromptNote.Changed, f.first.note)
         assertFalse(f.first.readAll || f.first.ready)
         assertFalse(f.allow(), "what was on screen before")
-        f.store.readAll("s1", "p1", "other")
+        f.store.saw("s1", "p1", "other", listOf(1L), listOf(1L))
         assertFalse(f.allow(digest = "other"), "too soon")
         f.prompts = listOf(P("p1", digest = "third"))
         f.store.retry("s1")
         advanceTimeBy(1_000)
         assertFalse(f.allow(digest = "third"), "its end wasn't seen")
-        f.store.readAll("s1", "p1", "third")
+        f.store.saw("s1", "p1", "third", listOf(1L), listOf(1L))
         assertFalse(f.allow(), "for the one that was there first")
         assertTrue(f.allow(digest = "third"))
         assertEquals(listOf("""{"id":"p1","digest":"third","decision":"allow"}"""), f.posts)
@@ -405,7 +411,7 @@ class PromptsTest {
             assertEquals(1, f.posts.size, text)
         }
         val over = listOf(
-            "answered_first" to "It was answered there already. Yours was not used.",
+            "answered_first" to "It was answered already. Yours was not used.",
             "moved_on" to "It no longer waits there. Yours was not used.",
             "no_hook" to "Yours was not used. It may still stand in the session: answer it there.",
         )
@@ -428,7 +434,178 @@ class PromptsTest {
         assertEquals(PromptNote.NoReply, f.first.note)
         f.reply = HttpStatusCode.Conflict to """{"error":"x","code":"answered_first"}"""
         assertTrue(f.allow())
-        assertEquals("Another answer came first, maybe your own from before. This one was not used.", f.said())
+        assertEquals("Another answer came first, maybe your own. Whether your Allow was used isn’t known. The session shows what it did.", f.said())
+    }
+
+    /** The screen is left, for long enough, and opened again. */
+    private fun TestScope.leaveAndReturn(f: Fleet) {
+        f.store.hidden("s1", screen)
+        f.store.unwatch("s1")
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
+        f.open()
+    }
+
+    @Test
+    fun anAnswerWithoutAReplyIsRemembered() = runTest {
+        val away = HttpStatusCode.Conflict to """{"error":"x","code":"offline"}"""
+        for (back in listOf<(Fleet) -> Unit>({ leaveAndReturn(it) }, { it.restart() })) {
+            val f = Fleet(this).open()
+            f.read()
+            f.reply = null
+            f.allow()
+            assertEquals(PromptNote.NoReply, f.first.note)
+            back(f)
+            assertEquals("Your Allow from before may have arrived. It still waits there.", f.said())
+            // Another one that surely had no effect doesn't take its place.
+            f.read()
+            f.reply = away
+            assertTrue(f.deny())
+            assertEquals("Your Allow from before may have arrived. This Deny was not taken: mini-2 can’t be reached.", f.said())
+            back(f)
+            f.read()
+            f.works()
+            assertEquals("It no longer waits there. Whether your Allow was used isn’t known. The session shows what it did.", f.said())
+        }
+        // Both, and it may still stand there.
+        val g = Fleet(this).open()
+        g.read()
+        g.reply = null
+        g.allow()
+        advanceTimeBy(1_000)
+        g.deny()
+        g.hooks = emptyList()
+        g.push()
+        assertEquals("It can’t be answered from here any more. Whether your Allow or your Deny was used isn’t known. The session shows what it did.", g.said())
+        // What is known to have had no effect is not remembered, nor one that was taken.
+        val h = Fleet(this).open()
+        h.read()
+        h.reply = away
+        h.allow()
+        h.restart()
+        assertNull(outcomeOf(h.first, "x", "y", h.row()))
+        h.read()
+        h.reply = HttpStatusCode.OK to """{"ok":true}"""
+        h.allow()
+        h.drafts.flush()
+        assertEquals(emptyList(), h.drafts.keys())
+    }
+
+    @Test
+    fun anAnswerUnderWayWhenTheAppStoppedMayHaveArrived() = runTest {
+        val f = Fleet(this).open()
+        f.read()
+        f.takes = 60_000
+        f.allow()
+        f.restart()
+        assertEquals("Your Allow from before may have arrived. It still waits there.", f.said())
+        assertEquals(listOf("""[{"id":"p1","allow":true}]"""), f.drafts.keys().map { f.drafts.load(it).text }, "and nothing of what it asked")
+        f.read()
+        f.works()
+        assertTrue("Whether your Allow was used isn’t known" in f.said())
+        assertEquals(1, f.posts.size)
+    }
+
+    @Test
+    fun lookingAfterALostReplyEnds() = runTest {
+        // The machine drops the prompt as it takes the answer; its reply is lost, before or after its row says so.
+        for (first in listOf(true, false)) {
+            val f = Fleet(this).open()
+            f.read()
+            f.reply = null
+            f.takes = 100
+            f.getStatus = HttpStatusCode.Conflict
+            f.allow()
+            if (first) f.works()
+            advanceTimeBy(200)
+            if (!first) {
+                assertEquals(PromptStep.Checking, f.first.step)
+                f.works()
+            }
+            f.push()
+            f.push()
+            assertEquals(PromptStep.Over, f.first.step)
+            assertEquals("It no longer waits there. Whether your Allow was used isn’t known. The session shows what it did.", f.said())
+        }
+    }
+
+    @Test
+    fun twoScreensMayShowIt() = runTest {
+        // The new one is there before the old one goes.
+        val f = Fleet(this).open()
+        f.read()
+        val other = Any()
+        f.store.shown("s1", "p1", "d-p1", other)
+        assertFalse(f.allow(), "it came just now")
+        advanceTimeBy(Prompts.SETTLE_MS / 2)
+        f.store.hidden("s1", screen)
+        advanceTimeBy(Prompts.SETTLE_MS / 2 + 1)
+        assertTrue(f.first.ready)
+        // And the other way round: back to the one that was there all the time.
+        f.store.shown("s1", "p1", "d-p1", screen)
+        advanceTimeBy(Prompts.SETTLE_MS + 1)
+        f.store.hidden("s1", screen)
+        assertFalse(f.first.ready || f.allow())
+        advanceTimeBy(Prompts.SETTLE_MS + 1)
+        assertTrue(f.allow())
+    }
+
+    @Test
+    fun allOfItHasToBeSeen() = runTest {
+        val f = Fleet(this).open()
+        f.store.shown("s1", "p1", "d-p1", screen)
+        advanceTimeBy(1_000)
+        val all = (1L..5L).toList()
+        f.store.saw("s1", "p1", "d-p1", listOf(1, 2), all)
+        f.store.saw("s1", "p1", "d-p1", listOf(5), all)
+        assertFalse(f.first.readAll || f.allow())
+        assertEquals(listOf(true, true, false, false, true), all.map { f.first.saw(it) })
+        f.store.saw("s1", "p1", "d-p1", listOf(3, 4), all)
+        assertTrue(f.allow())
+    }
+
+    @Test
+    fun aScreenLeftWhileItIsSentKeepsNothingOfTheCall() = runTest {
+        fun texts(f: Fleet) = f.ui.items.sumOf { it.prompt.input.size }
+        val f = Fleet(this).open()
+        f.read()
+        f.takes = 5_000
+        f.reply = HttpStatusCode.Conflict to """{"error":"x","code":"offline"}"""
+        f.allow()
+        f.store.hidden("s1", screen)
+        f.store.unwatch("s1")
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
+        assertEquals(0, texts(f))
+        // Back while it is still under way: it is known to be, and can't be answered again.
+        f.open()
+        assertEquals(PromptStep.Sending to 1, f.first.step to texts(f))
+        assertFalse(f.first.readAll)
+        f.read()
+        assertFalse(f.allow() || f.deny())
+        f.store.hidden("s1", screen)
+        f.store.unwatch("s1")
+        advanceTimeBy(6_000)
+        assertEquals(0, texts(f))
+        assertTrue(f.ui.items.isEmpty() && f.ui.stands)
+        f.open()
+        assertEquals("Not taken: mini-2 can’t be reached. Nothing was sent to Shop: cards.", f.said())
+        assertEquals(1, texts(f))
+        assertFalse(f.allow(), "it isn't read yet")
+        // Failed within the second after it was left.
+        val g = Fleet(this).open()
+        g.read()
+        g.takes = 500
+        g.reply = null
+        g.allow()
+        g.store.hidden("s1", screen)
+        g.store.unwatch("s1")
+        advanceTimeBy(600)
+        assertEquals(0, texts(g))
+        val before = g.gets
+        advanceTimeBy(60_000)
+        assertEquals(before, g.gets, "and nothing is read while nobody watches")
+        g.works()
+        g.open()
+        assertEquals("It no longer waits there. Whether your Allow was used isn’t known. The session shows what it did.", g.said())
     }
 
     @Test
@@ -455,7 +632,7 @@ class PromptsTest {
         // It stands at the next one now, so nobody knows.
         assertTrue(f.said().startsWith("It can’t be answered from here any more."))
         f.works()
-        assertEquals("It was answered there already. Nothing was sent from here.", f.said())
+        assertEquals("It was answered already. Nothing was sent from here.", f.said())
         f.store.close("s1", "p1")
         assertEquals(emptyList(), f.ui.items, "p2, which was never on screen, is gone too")
     }
@@ -465,12 +642,12 @@ class PromptsTest {
         val f = Fleet(this).open()
         f.read()
         f.works()
-        f.store.hidden("s1", "p1", "d-p1")
+        f.store.hidden("s1", screen)
         // Laid out anew.
-        f.store.shown("s1", "p1", "d-p1")
+        f.store.shown("s1", "p1", "d-p1", screen)
         advanceTimeBy(1_000)
         assertEquals(1, f.ui.items.size)
-        f.store.hidden("s1", "p1", "d-p1")
+        f.store.hidden("s1", screen)
         advanceTimeBy(1_000)
         assertFalse(f.ui.any)
     }
@@ -524,14 +701,14 @@ class PromptsTest {
         f.read()
         f.store.type("s1", "p1", "why now?")
         f.works()
-        f.store.hidden("s1", "p1", "d-p1")
+        f.store.hidden("s1", screen)
         advanceTimeBy(1_000)
         assertEquals("why now?", f.first.words, "kept, though it isn't on screen")
         // Also when it wasn't as the prompt went.
         val g = Fleet(this).open()
         g.read()
         g.store.type("s1", "p1", "not yet")
-        g.store.hidden("s1", "p1", "d-p1")
+        g.store.hidden("s1", screen)
         advanceTimeBy(1_000)
         g.works()
         assertEquals("not yet", g.first.words)
@@ -574,7 +751,7 @@ class PromptsTest {
         f.takes = 1_000
         f.reply = null
         f.allow()
-        f.store.hidden("s1", "p1", "d-p1")
+        f.store.hidden("s1", screen)
         f.store.unwatch("s1")
         advanceTimeBy(2_000)
         f.works()
@@ -587,7 +764,7 @@ class PromptsTest {
         e.takes = 3_000
         e.reply = HttpStatusCode.ServiceUnavailable to """{"error":"away","code":"offline"}"""
         e.allow()
-        e.store.hidden("s1", "p1", "d-p1")
+        e.store.hidden("s1", screen)
         e.store.unwatch("s1")
         advanceTimeBy(Prompts.LEAVE_MS + 500)
         assertEquals(PromptStep.Sending, e.first.step)
@@ -606,7 +783,7 @@ class PromptsTest {
         // Nor does one that is left while it waits.
         val h = Fleet(this).open()
         h.read()
-        h.store.hidden("s1", "p1", "d-p1")
+        h.store.hidden("s1", screen)
         h.store.unwatch("s1")
         // The screen is only made anew: it goes on where it was, and settles again.
         advanceTimeBy(Prompts.LEAVE_MS / 2)

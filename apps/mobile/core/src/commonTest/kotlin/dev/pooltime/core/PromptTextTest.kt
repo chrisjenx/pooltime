@@ -6,8 +6,13 @@ import dev.pooltime.core.prompt.beforeLine
 import dev.pooltime.core.prompt.deletesLine
 import dev.pooltime.core.prompt.gapLine
 import dev.pooltime.core.prompt.hintLines
+import dev.pooltime.core.prompt.lineId
 import dev.pooltime.core.prompt.linesOf
+import dev.pooltime.core.prompt.mainField
 import dev.pooltime.core.prompt.plainly
+import dev.pooltime.core.prompt.readSoFar
+import dev.pooltime.core.prompt.spoken
+import dev.pooltime.core.prompt.straight
 import dev.pooltime.core.prompt.typeNote
 import dev.pooltime.core.prompt.wants
 import dev.pooltime.core.proto.AskedBefore
@@ -57,6 +62,67 @@ class PromptTextTest {
         assertEquals("x⟨U+E0041⟩y⟨U+3164⟩", line("x\uDB40\uDC41y\u3164").text)
         assertEquals("⟨U+D83D⟩x", line("\uD83Dx").text, "half of a pair")
         assertEquals("ok 😀 für", line("ok 😀 für").text)
+    }
+
+    @Test
+    fun whatMeltsIntoTheOneBeforeItIsNamed() {
+        assertEquals("a =⟨U+0338⟩ b", line("a =\u0338 b").text)
+        assertEquals("e⟨U+0301⟩x⟨U+0336⟩-⟨U+20DD⟩", line("e\u0301x\u0336-\u20DD").text)
+        // Beyond the first 65536, a skin tone, a flag, and a part of a syllable.
+        assertEquals("a⟨U+1E8D0⟩ 👍⟨U+1F3FD⟩ ⟨U+1F1E9⟩⟨U+1F1EA⟩ 가⟨U+11A8⟩", line("a\uD83A\uDCD0 👍🏽 🇩🇪 가\u11A8").text)
+        assertEquals("für 漢字 한글 שלום café →", line("für 漢字 한글 שלום café →").text)
+        // The server marks some of them: they are still spelled out.
+        assertEquals(listOf("⟨U+0338⟩"), marked("=\u0338", 1))
+    }
+
+    @Test
+    fun namesRunLeftToRight() {
+        assertEquals("~/git/shop", straight("~/git/shop"))
+        assertEquals("\u202D~/git/\u05D0\u05D1/x\u202C", straight("~/git/\u05D0\u05D1/x"))
+    }
+
+    private fun call(vararg fields: Pair<String, String>, deletes: List<Int> = emptyList()) =
+        PermissionPrompt("p", "d", "Bash", fields.map { (n, t) -> PromptField(n, "string", t, deletes = if (n == "command") deletes else emptyList()) }, allowable = true)
+
+    private fun read(p: PermissionPrompt, vararg seen: Pair<Int, IntRange>, all: Boolean = false): String? {
+        val ids = seen.flatMap { (f, r) -> r.map { lineId(f, it) } }.toSet()
+        return readSoFar(p, p.input.map(::linesOf), all) { it in ids }?.let { it.text + if (it.gap) " (gap)" else "" }
+    }
+
+    @Test
+    fun itSaysWhichLinesWereSeen() {
+        val p = call("command" to (1..40).joinToString("\n") { "echo $it" })
+        assertEquals("40 lines not seen yet", read(p))
+        assertEquals("Lines 1–28 of 40 seen", read(p, 0 to 1..28))
+        assertEquals("Lines 27–38 of 40 not seen yet (gap)", read(p, 0 to 1..26, 0 to 39..40))
+        assertEquals("Line 27 of 40 not seen yet (gap)", read(p, 0 to 1..26, 0 to 28..40))
+        assertEquals("Lines 1–9 of 40 not seen yet (gap)", read(p, 0 to 10..12))
+        assertEquals("There is more to read", read(p, 0 to 1..40), "the folder, say")
+        assertEquals("All 40 lines seen", read(p, all = true))
+        assertNull(read(call("command" to "ls\nls"), all = true))
+        // Empty lines said in one count as all of them.
+        assertEquals("Lines 2–6 of 7 not seen yet (gap)", read(call("command" to "a\n\n\n\n\nb\nc"), 0 to 1..1, 0 to 7..7))
+        assertEquals("Lines 1–5 of 7 seen", read(call("command" to "a\n\n\n\n\nb\nc"), 0 to 1..2))
+    }
+
+    @Test
+    fun theMainFieldIsMeantAndOthersAreNamed() {
+        val long = (1..60).joinToString("\n")
+        val p = call("other" to long, "command" to "a\nb\nc")
+        assertEquals("command", mainField(p)!!.name)
+        assertEquals("3 lines not seen yet", read(p))
+        assertEquals("Lines 1–2 of 3 seen", read(p, 0 to 1..60, 1 to 1..2))
+        assertEquals("other: lines 1–9 of 60 seen", read(p, 0 to 1..9, 1 to 1..3))
+        assertEquals("other: all 60 lines seen", read(p, all = true))
+        assertEquals("file_path", mainField(call("content" to long, "file_path" to "a.kt"))!!.name)
+        assertNull(mainField(call("content" to long)))
+    }
+
+    @Test
+    fun whatAllowLetsThroughCanBeHeard() {
+        assertEquals("Bash. 1 line deletes: 2. ls ⏎ rm -rf x", spoken(call("command" to "ls\nrm -rf x", deletes = listOf(2))))
+        assertEquals("Bash. " + "a".repeat(120) + "…", spoken(call("command" to "a".repeat(500))))
+        assertTrue("It has long blanks" in spoken(PermissionPrompt("p", "d", "Bash", listOf(PromptField("command", "string", "ls")), hints = listOf("blank_run"))))
     }
 
     @Test
@@ -122,7 +188,7 @@ class PromptTextTest {
 
     @Test
     fun whatItWantsAndWhatAFieldIs() {
-        assertEquals(listOf("run a command", "enter a worktree", "change a file", "use mcp__shop__buy"), listOf("Bash", "EnterWorktree", "Edit", "mcp__shop__buy").map { wants(prompt(it)) })
+        assertEquals(listOf("run a command", "enter a worktree", "change a file (Edit)", "change a file (Write)", "use mcp__shop__buy"), listOf("Bash", "EnterWorktree", "Edit", "Write", "mcp__shop__buy").map { wants(prompt(it)) })
         fun note(type: String, text: String) = typeNote(PromptField(type = type, text = text))
         assertEquals("text", note("string", "5"), "not the number")
         assertEquals("number", note("number", "5"))

@@ -254,6 +254,11 @@ fun SessionDetailScreen(
         promptStore.watch(own)
         onDispose { promptStore.unwatch(own) }
     }
+    // What the sessions it looks after ask is in memory while this screen shows, not while it is under another.
+    DisposableEffect(boardVm) {
+        boardVm.screenShown()
+        onDispose { boardVm.screenLeft() }
+    }
     val putInChat = { words: String ->
         vm.setReply(withChoice(ui.reply, words))
         vm.saveNow()

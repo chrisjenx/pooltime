@@ -82,7 +82,11 @@ import dev.pooltime.core.prompt.codePoints
 import dev.pooltime.core.prompt.deleteLines
 import dev.pooltime.core.prompt.gapLine
 import dev.pooltime.core.prompt.outcomeOf
+import dev.pooltime.core.prompt.linesOf
 import dev.pooltime.core.prompt.plainly
+import dev.pooltime.core.prompt.readSoFar
+import dev.pooltime.core.prompt.spoken
+import dev.pooltime.core.prompt.straight
 import dev.pooltime.core.prompt.takenOutcome
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.ui.components.ComposerFocus
@@ -95,9 +99,10 @@ import dev.pooltime.ui.screens.transcript.FoldedRow
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Spacing
 
-/** Test tags of a prompt's panel in its session, its choices, the words for a Deny, and what became of an answer. */
+/** Test tags of a prompt's panel in its session, its choices, Allow among them, the words for a Deny, and what became of an answer. */
 const val PROMPT_PANEL = "prompt-panel"
 const val PROMPT_ANSWERS = "prompt-answers"
+const val PROMPT_ALLOW = "prompt-allow"
 const val PROMPT_WORDS = "prompt-words"
 const val PROMPT_OUTCOME = "prompt-outcome"
 const val PROMPT_TAKEN = "prompt-taken"
@@ -116,10 +121,9 @@ class PromptDesk(
     val name: String get() = session.name.ifBlank { "the session" }
     private val id get() = session.sessionId
 
-    fun shown(x: PromptItem) = store.shown(id, x.id, x.digest)
-    fun hidden(x: PromptItem) = store.hidden(id, x.id, x.digest)
-    fun seen(x: PromptItem, line: Int) = store.readTo(id, x.id, x.digest, line)
-    fun end(x: PromptItem) = store.readAll(id, x.id, x.digest)
+    fun shown(x: PromptItem, screen: Any) = store.shown(id, x.id, x.digest, screen)
+    fun hidden(screen: Any) = store.hidden(id, screen)
+    fun saw(x: PromptItem, parts: Collection<Long>, all: Collection<Long>) = store.saw(id, x.id, x.digest, parts, all)
     fun allow(x: PromptItem) {
         if (store.allow(id, x.id, x.digest)) haptics.confirm()
     }
@@ -138,7 +142,7 @@ class PromptDesk(
 fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: MutableState<Boolean>) {
     val x = desk.ui.first
     if (x == null) return AskPanel(Modifier.testTag(PROMPT_PANEL)) { NoPrompt(desk) }
-    val tool = plainly(x.prompt.tool)
+    val tool = straight(plainly(x.prompt.tool))
     val over = x.step == PromptStep.Over
     AskPanel(Modifier.testTag(PROMPT_PANEL)) {
         if (fold.value && !over) {
@@ -166,7 +170,7 @@ fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: Mutable
                         Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(20.dp), tint = accent)
                     }
                 }
-                PromptText(x.prompt, title = false, now, dimmed = over, { desk.seen(x, it) }, { desk.end(x) }, Modifier.weight(1f, fill = false).padding(horizontal = 14.dp))
+                PromptText(x.prompt, title = false, now, dimmed = over, { parts, all -> desk.saw(x, parts, all) }, Modifier.weight(1f, fill = false).padding(horizontal = 14.dp))
                 PromptAnswers(desk, x, focus)
             }
         }
@@ -184,7 +188,7 @@ fun PromptBody(desk: PromptDesk, now: Long, modifier: Modifier = Modifier) {
     }
     key(x.id, x.digest) {
         PromptText(
-            x.prompt, title = true, now, dimmed = x.step == PromptStep.Over, { desk.seen(x, it) }, { desk.end(x) }, modifier,
+            x.prompt, title = true, now, dimmed = x.step == PromptStep.Over, { parts, all -> desk.saw(x, parts, all) }, modifier,
             padding = androidx.compose.foundation.layout.PaddingValues(start = Spacing.edge, end = Spacing.edge, top = Spacing.xs, bottom = Spacing.l),
         )
     }
@@ -242,9 +246,11 @@ private fun WordsBack(x: PromptItem?, words: String, desk: PromptDesk) {
 private fun PromptAnswers(desk: PromptDesk, x: PromptItem, focus: ComposerFocus) {
     // From here on it is on screen, under a finger that may be meant for something else.
     var turns by remember { mutableStateOf(0) }
+    // The same prompt may be on another screen that is just coming or going.
+    val screen = remember { Any() }
     DisposableEffect(turns) {
-        desk.shown(x)
-        onDispose { desk.hidden(x) }
+        desk.shown(x, screen)
+        onDispose { desk.hidden(screen) }
     }
     var writing by rememberSaveable { mutableStateOf(x.words.isNotEmpty()) }
     var early by remember { mutableStateOf(false) }
@@ -284,8 +290,10 @@ private fun PromptAnswers(desk: PromptDesk, x: PromptItem, focus: ComposerFocus)
 private fun Choices(desk: PromptDesk, x: PromptItem, onEarly: (Boolean) -> Unit) {
     val p = x.prompt
     val on = x.ready && desk.ui.here && !desk.ui.offline
-    if (p.allowable) readLine(x)?.let {
-        Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+    val lines = remember(p) { p.input.map(::linesOf) }
+    val read = readSoFar(p, lines, x.readAll, x::saw)
+    if (p.allowable) read?.let {
+        Text(it.text, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
     }
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         PlainButton("Deny", on, Modifier.weight(3f).fillMaxHeight()) { desk.deny(x, "") }
@@ -293,26 +301,17 @@ private fun Choices(desk: PromptDesk, x: PromptItem, onEarly: (Boolean) -> Unit)
             HoldButton(
                 label = when {
                     desk.ui.offline -> "No connection"
-                    !x.readAll -> "Read to the end to allow"
+                    !x.readAll -> if (read?.gap == true) "Read the rest to allow" else "Read to the end to allow"
                     else -> allowLabel(p)
                 },
+                spoken = remember(p) { spoken(p) },
                 enabled = on && x.readAll,
                 danger = deleteLines(p).isNotEmpty(),
                 onHeld = { onEarly(false); desk.allow(x) },
                 onShort = { onEarly(true) },
-                modifier = Modifier.weight(7f).fillMaxHeight(),
+                modifier = Modifier.weight(7f).fillMaxHeight().testTag(PROMPT_ALLOW),
             )
         }
-    }
-}
-
-/** `Lines 1–24 of 40 seen`, for a text that didn't fit; null where there is no need to say it. */
-internal fun readLine(x: PromptItem): String? {
-    val all = longest(x.prompt)?.let(::linesIn) ?: return null
-    return when {
-        x.readAll -> if (all > 12) "All $all lines seen" else null
-        all > 1 && x.readTo in 1 until all -> "Lines 1–${x.readTo} of $all seen"
-        else -> "There is more below"
     }
 }
 

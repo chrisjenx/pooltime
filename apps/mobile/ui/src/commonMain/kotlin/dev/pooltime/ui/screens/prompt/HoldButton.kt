@@ -27,29 +27,39 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import dev.pooltime.ui.platform.rememberScreenReader
+import kotlinx.coroutines.delay
+import kotlin.time.TimeSource
 
 /** How long Allow is held. */
 internal const val HOLD_MS = 500L
+
+/** So long after a screen reader's first step the second one counts. */
+internal const val ASKED_MS = 20_000L
 
 internal val ButtonShape = RoundedCornerShape(26.dp)
 
 /**
  * A button that does something only once it was held for [HOLD_MS]: a bar fills it meanwhile. A tap,
  * a finger that slides off, or one that was down before the button was [enabled] does nothing but
- * [onShort]. A screen reader's double tap and hold works as the finger does.
+ * [onShort]. With a screen reader it takes two steps instead, whether by a double tap or by holding:
+ * the first says [spoken] and that a second one allows, within [ASKED_MS].
  */
 @Composable
-internal fun HoldButton(label: String, enabled: Boolean, danger: Boolean, onHeld: () -> Unit, onShort: () -> Unit, modifier: Modifier = Modifier) {
+internal fun HoldButton(label: String, spoken: String, enabled: Boolean, danger: Boolean, onHeld: () -> Unit, onShort: () -> Unit, modifier: Modifier = Modifier) {
     val c = MaterialTheme.colorScheme
     var holding by remember { mutableStateOf(false) }
     var filled by remember { mutableFloatStateOf(0f) }
@@ -62,6 +72,23 @@ internal fun HoldButton(label: String, enabled: Boolean, danger: Boolean, onHeld
     }
     val held by rememberUpdatedState(onHeld)
     val short by rememberUpdatedState(onShort)
+    // Since when the first of a screen reader's two steps was taken; null: not yet.
+    var asked by remember { mutableStateOf<TimeSource.Monotonic.ValueTimeMark?>(null) }
+    LaunchedEffect(asked, enabled) {
+        if (!enabled) asked = null
+        if (asked == null) return@LaunchedEffect
+        delay(ASKED_MS)
+        asked = null
+    }
+    val reader = rememberScreenReader()
+    fun step() {
+        val since = asked
+        if (since == null) asked = TimeSource.Monotonic.markNow()
+        else if (since.elapsedNow().inWholeMilliseconds >= HOLD_MS) {
+            asked = null
+            held()
+        }
+    }
     val fill = if (danger) c.error.copy(alpha = 0.3f) else c.onPrimary.copy(alpha = 0.3f)
     Surface(
         shape = ButtonShape,
@@ -72,8 +99,12 @@ internal fun HoldButton(label: String, enabled: Boolean, danger: Boolean, onHeld
             // Its own words, not those that flash by while it is held.
             .clearAndSetSemantics {
                 role = Role.Button
-                contentDescription = label
-                if (enabled) onLongClick("Allow once") { held(); true } else disabled()
+                contentDescription = if (!enabled) label else "Allow once, $spoken" + if (asked != null) ". Activate again to allow" else ""
+                if (asked != null) liveRegion = LiveRegionMode.Assertive
+                if (enabled) {
+                    onClick(if (asked == null) "hear what it allows" else "allow it once") { step(); true }
+                    onLongClick(null) { step(); true }
+                } else disabled()
             }
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
@@ -83,7 +114,7 @@ internal fun HoldButton(label: String, enabled: Boolean, danger: Boolean, onHeld
                     try {
                         var up = false
                         val early = withTimeoutOrNull(HOLD_MS) { waitForUpOrCancellation().also { up = true } }
-                        if (up || early != null) short() else held()
+                        if (up || early != null) short() else if (reader()) step() else held()
                     } finally {
                         holding = false
                     }
