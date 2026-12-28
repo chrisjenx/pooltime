@@ -2504,7 +2504,7 @@ mod tests {
     fn views_are_told_of_a_wait_that_is_only_guessed() {
         let t0 = Instant::now();
         let mut r = Registry::new(Duration::from_secs(15));
-        let mut guessed = |live, needs: &str| {
+        let mut guessed = |live: bool, needs: &str| {
             let mut rep = lead(vec![]);
             let s = &mut rep.sessions[0];
             s.state = crate::fleet::proto::SessionState::Blocked;

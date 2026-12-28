@@ -251,6 +251,7 @@ mod platform {
 
     use anyhow::Context;
 
+    use super::super::proc_fs;
     use super::*;
 
     /// Processes the kernel hides from their own user (they were root, or asked for it), and that
@@ -259,13 +260,18 @@ mod platform {
     const HIDDEN_OK: [&str; 5] = ["ssh-agent", "sshd", "sshd-session", "sshd-auth", "(sd-pam)"];
 
     pub fn sample() -> anyhow::Result<OpenFiles> {
+        proc_fs::again(proc_fs::LIMIT, || look(Path::new("/proc")))
+    }
+
+    /// One look at all processes in `proc` (`/proc`).
+    pub(super) fn look(proc: &Path) -> anyhow::Result<OpenFiles> {
         let uid = crate::fsutil::uid();
         // `/proc` can be mounted (`hidepid`), or the agent's service set (`ProtectProc`), to leave
         // out processes that can't be read, which must not pass for none. Then the first process,
         // root's, is left out too.
-        std::fs::read_to_string("/proc/1/status").context("/proc hides processes")?;
+        std::fs::read_to_string(proc.join("1/status")).context("/proc hides processes")?;
         let mut open = OpenFiles::default();
-        for e in std::fs::read_dir("/proc")? {
+        for e in std::fs::read_dir(proc)? {
             let e = e?;
             if !e
                 .file_name()
@@ -289,24 +295,8 @@ mod platform {
             if !st.ours {
                 continue;
             }
-            // The first thread may have ended while others run on: they hold the files then.
-            let dirs = if st.dead {
-                live_threads(&dir, uid)
-            } else {
-                vec![dir.clone()]
-            };
-            for d in dirs {
-                let Err(e) = read_process(&d, &mut open) else {
-                    continue;
-                };
-                // It ended meanwhile, or is ending.
-                let gone = std::fs::read_to_string(d.join("status"))
-                    .ok()
-                    .and_then(|s| parse_status(&s, uid))
-                    .is_none_or(|s| s.dead);
-                let gone = gone && live_threads(&dir, uid).is_empty();
-                if !gone
-                    && st.runs_as
+            if let Err(e) = proc_fs::read_live(&dir, |d| read_process(d, &mut open)) {
+                if st.runs_as
                     && !HIDDEN_OK.contains(&st.name.as_str())
                     && !user_manager(&dir, &st, uid)
                 {
@@ -335,8 +325,6 @@ mod platform {
         /// It runs as this user. One this user only started (`sudo`) runs as another, whose
         /// processes can't be seen; it is read when that works.
         pub runs_as: bool,
-        /// Only a zombie.
-        pub dead: bool,
         pub parent: u32,
     }
 
@@ -356,25 +344,8 @@ mod platform {
             name: field("Name")?.to_owned(),
             ours: ids.contains(&uid),
             runs_as: ids.get(1) == Some(&uid),
-            dead: field("State")?.starts_with(['Z', 'X']),
             parent: field("PPid")?.parse().ok()?,
         })
-    }
-
-    /// The threads of the process at `dir` that still run.
-    fn live_threads(dir: &Path, uid: u32) -> Vec<PathBuf> {
-        std::fs::read_dir(dir.join("task"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|t| t.path())
-            .filter(|t| {
-                std::fs::read_to_string(t.join("status"))
-                    .ok()
-                    .and_then(|s| parse_status(&s, uid))
-                    .is_some_and(|s| !s.dead)
-            })
-            .collect()
     }
 
     /// systemd's manager for this user, which systemd gives a capability that hides it. It runs
@@ -444,6 +415,15 @@ mod platform {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    /// While processes come, go and can't be read (#487).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_at_all_processes_misses_no_open_file() {
+        super::super::proc_fs::tests::check(|proc| {
+            Ok(platform::look(proc)?.paths.into_iter().collect())
+        });
+    }
 
     #[test]
     fn an_open_file_is_listed_by_inode_and_path_until_it_is_closed() {
@@ -516,7 +496,7 @@ mod tests {
     fn proc_lines() {
         let status = "Name:\tsleep\nState:\tS (sleeping)\nPPid:\t7\nUid:\t1000\t1000\t1000\t1000\n";
         let st = platform::parse_status(status, 1000).unwrap();
-        assert!(st.ours && !st.dead && st.name == "sleep" && st.parent == 7);
+        assert!(st.ours && st.name == "sleep" && st.parent == 7);
         assert!(st.runs_as);
         assert!(!platform::parse_status(status, 5).unwrap().ours);
         let sudo = status.replace("Uid:\t1000\t1000", "Uid:\t1000\t0");

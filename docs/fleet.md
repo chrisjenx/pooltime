@@ -7,7 +7,7 @@ one terminal, the way `claude agents` shows one machine's sessions.
 
 ## What it is
 
-Fleet mode adds three commands. Each is opt-in; nothing fleet-related runs, listens or writes files
+Fleet mode adds four commands. Each is opt-in; nothing fleet-related runs, listens or writes files
 until you run one of them.
 
 | Command | Runs on | Does |
@@ -15,6 +15,7 @@ until you run one of them.
 | `pooltime server` | one host | the fleet server: knows every machine and session, places new sessions, hands out join codes |
 | `pooltime agent` | every machine that runs sessions | reports this machine's Claude Code sessions and load; runs the server's commands (start, stop, remove, pin, rename, reorder, reply, rewind, move) |
 | `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
+| `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine, `move` and `respawn` act on sessions |
 
 One machine can be server, agent and view at once.
 
@@ -499,7 +500,7 @@ auto_update = true                # agent set --auto-update: keep pooltime on th
 enabled = true                    # automatic cleanup on or off
 mode = "on"                       # on | report (plan and log only, delete nothing) | off
 off = []                          # cleaners turned off here: worktrees, build-output, caches,
-                                  # session-folders, temp-folders
+                                  # session-folders, temp-folders, processes
 report_only = []                  # cleaners that only plan and log here
 worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
@@ -1560,6 +1561,60 @@ Where both the server (`server_capabilities`) and the session's machine (`capabi
 
 With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
 that as a note in the result's `error`: it goes when the session next starts.
+
+#### Each question of a dialog its own answer
+
+The pooltime plugin has a hook that Claude Code runs beside an open `AskUserQuestion` dialog. It
+waits for an answer from a view, or one that another session passes on
+([`fleet_answer`](#answering-another-sessions-question-fleet_answer)), while you can still answer the dialog in
+the session. The first answer counts. A view sends such an answer as a reply (above), with `dialog` and
+`answers`:
+
+```json
+{"text": "Color: dark green\nFruits: Apple, Plum", "dialog": "toolu_…", "answers": [
+  {"question": "Which color?", "words": "dark green"},
+  {"question": "Which fruits?", "picked": ["Apple", "Plum"], "note": "ripe ones"}
+]}
+```
+
+- `question` is the question's text and `picked` the labels, both as the dialog has them.
+  `words` is an answer in your own words, `note` a remark on the answer. A question takes one label
+  or your words; one with `multi_select` takes several labels, and words too. Leave a skipped
+  question out: the session is told only what you answered.
+- A session has `dialog_hook`, the dialog's id, while a hook waits beside its dialog.
+- Where the answers can't go in one by one (no hook waits, the machine is too old, or they don't fit
+  the dialog), `text` is sent as any reply. The first question of an open dialog gets all of it, and the
+  dialog closes with the others unanswered. So for several questions make it one text with a line to each
+  (`Header: answer`).
+- The refusals are those of any reply ([above](#a-reply-reaches-its-session-once)). `answers` without
+  `dialog` is a `400`. A `504` can also come for a reply without a `send_id`: the session did not
+  confirm that it took the answers.
+
+**Pictures** (`images`) can't be handed over as pictures, as a dialog's answers are text. The
+machine saves each and puts its path in the words or the note that name it (`[Image #1]`), so the
+session can open it. An answer of labels alone has no place for one: add a note. A picture that no
+`words` or `note` names makes the answers not fit: `text` is then sent as one reply, as above.
+
+**What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
+that profile, and a session in the fleet (a background one). In any other case the hook ends at
+once and says nothing, and the dialog is as without it. So it does when two questions, or two
+options of one, look the same because what differs is hidden. An agent brings the plugin up to date when
+it starts and once a day (see [Through the fleet server](#through-the-fleet-server)); a session
+that runs already keeps the hooks it started with until it is restarted or you type
+`/reload-plugins` there. When the agent restarts, its waiting hooks end, and the dialogs open then
+take one text.
+
+The plugin also has a `PreToolUse` hook for the tool that does nothing. Claude Code (2.1.358)
+writes an open dialog to the transcript only where such a hook matches; otherwise it does so once
+the dialog is answered, and until then the agent can't see its questions.
+
+**Who can answer.** The hook reaches the agent over a socket in its fleet folder,
+`~/.pooltime/fleet/hook.sock`. Only your user can open the folder and the socket, and the agent
+turns away a caller of any other user. A path too long for a socket (over 103 bytes on a Mac) turns
+the feature off, with a warning in the agent's log.
+
+**Turning it off** on a machine: `[dialogs]` `answers = false` in its `agent.toml`, then restart
+the agent.
 
 ### Links to other sessions
 
@@ -3296,70 +3351,7 @@ send them again. Moving such a session does not take the waiting words along unl
 first. With a dialog open, `text` becomes the answer to its first question, whatever it says, and the
 dialog closes with the others unanswered. So for one question send the option's label, several labels
 with `, ` between them, your own words, or both in one text; for several questions send one text with a
-line to each (`Header: answer`), or answer each question by itself, as follows.
-
-#### Each question of a dialog its own answer
-
-The pooltime plugin has a hook that Claude Code runs beside an open `AskUserQuestion` dialog. It
-waits for an answer from a view, or one that another session passes on
-([`fleet_answer`](#answering-another-sessions-question-fleet_answer)), while you can still answer the dialog in
-the session. The first answer counts. In place of `text`, the route above takes `answers` (`assistant_answers` in
-`server_capabilities`):
-
-```json
-{"answers": [
-  {"question": "Which color?", "words": "dark green"},
-  {"question": "Which fruits?", "picked": ["Apple", "Plum"], "note": "ripe ones"}
-]}
-```
-
-- `question` is the question's text and `picked` the labels, both as the item's `dialog` has them.
-  `words` is an answer in your own words, `note` a remark on the answer. A question takes one label
-  or your words; one with `multi_select` takes several labels, and words too. Leave a skipped
-  question out: the session is told only what you answered. Not with `text`.
-- An open item has `hook: true` while a hook waits beside its dialog, and the session has
-  `dialog_hook`, the dialog's id. Without a hook, `answers` are sent as one text, as above: the
-  first question gets all of it. The response's `sent_as` says which it was, `answers` or
-  `message`; or `kept`: a bare "later" to a job you had put off before is noted, not sent.
-- The item is closed as answered, with `answers` on it: kept only for a profile that stores text.
-  For any other they are on their way in memory only.
-
-| Refused with | When | The item |
-|---|---|---|
-| `400` | the answers don't fit the dialog: another question or label, two answers to one question, nothing in one | stays open |
-| `409`, `code: "moved_on"` | that dialog is not the one open now | stays open |
-| `409`, `code: "hidden_label"` | no hook waits, and a picked label has a hidden part (`•••`, as for a token): a message with it would not say which option. Pick it in the session, or answer in your own words | stays open |
-| `409`, `code: "try_again"` | the session is stopped for a move: see what it asks once it runs on the other machine (`502` from an older agent) | stays open |
-| `409`, `code: "answered_first"` | you answered in the session first; what you sent was not used | closes at the next look |
-| `504` | the answer was handed over, and the session did not show within 10 s that it took it: look there before you send again | stays open |
-
-The assistant's own answers are one text: what it may send, and when, is as before. The machine puts
-that text into the dialog the same way, [as any reply](#a-reply-reaches-its-session-once).
-
-**Pictures** (`images`) can't be handed over as pictures, as a dialog's answers are text. The
-machine saves each and puts its path in the words or the note that name it (`[Image #1]`), so the
-session can open it. An answer of labels alone has no place for one: add a note.
-
-**What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
-that profile, and a session in the fleet (a background one). In any other case the hook ends at
-once and says nothing, and the dialog is as without it. So it does when two questions, or two
-options of one, look the same because what differs is hidden. An agent brings the plugin up to date when
-it starts and once a day (see [Through the fleet server](#through-the-fleet-server)); a session
-that runs already keeps the hooks it started with until it is restarted or you type
-`/reload-plugins` there. When the agent restarts, its waiting hooks end, and the dialogs open then
-take one text.
-
-The plugin also has a `PreToolUse` hook for the tool that does nothing. Claude Code (2.1.358)
-writes an open dialog to the transcript only where such a hook matches; otherwise it does so once
-the dialog is answered, and until then neither the agent nor the assistant can see its questions.
-
-**Who can answer.** The hook reaches the agent over a socket in its fleet folder,
-`~/.pooltime/fleet/hook.sock`. Only your user can open the folder and the socket, and the agent
-turns away a caller of any other user. A path too long for a socket (over 103 bytes on a Mac) turns
-the feature off, with a warning in the agent's log.
-
-**Turning it off** on a machine: `[dialogs]` `answers = false` in its `agent.toml`, then restart
-the agent.
+line to each (`Header: answer`), or [answer each question by itself](#each-question-of-a-dialog-its-own-answer).
 
 **To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
 session with a PR up for review), guesses an earlier version sent that you have not kept yet, and any
@@ -7211,8 +7203,6 @@ come back when it restarts).
   elsewhere with the same `~/.pooltime/fleet/` (`fleet.db` and `tls/`), reachable at the same
   address, so tokens and the pinned certificate stay valid. Agents and views keep one server URL
   and reconnect on their own; the session list rebuilds from the next reports.
-- **Pinned order is per machine.** Pins live in each machine's Claude Code, so pinned sessions on
-  different machines can't be reordered against each other.
 - **Claude Code internals.** Row summaries, questions, PRs, pins, order, rename and replies use
   Claude Code's internal files and its background service. If a Claude Code release changes them,
   rows fall back to the documented fields (name, state, age) and those actions may fail.

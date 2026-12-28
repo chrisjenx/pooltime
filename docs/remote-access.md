@@ -611,7 +611,7 @@ They still need the key. The pool reads the file on each management call, so `en
 `enable --rotate` and `disable` apply without a restart; `enable` refuses to touch a file it
 cannot read (fix it, or `disable` and `enable` again), so it never replaces the key or widens
 `--allow-from` behind your back. The pool must listen where the other machine reaches it (`host = "0.0.0.0"` or its
-tailnet address, see [step 3](#3-the-pools-inference-on-the-tailnet-only-for-remote-machines)).
+tailnet address, see [step 3](#3-the-pools-inference-on-the-tailnet-only-for-machines-outside-the-fleet)).
 
 On the machine to manage from, fetch the key over SSH (it never appears on screen):
 
