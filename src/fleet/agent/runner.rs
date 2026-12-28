@@ -3119,12 +3119,14 @@ async fn resource_loop(
                     .collect();
                 repos.sort();
                 repos.dedup();
+                let policy = cfg.cleanup.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let started =
                     std::thread::Builder::new()
                         .name("disk-use".into())
                         .spawn(move || {
-                            let _ = tx.send(cleanup::headroom::measure(&home, &repos, &dirs));
+                            let _ =
+                                tx.send(cleanup::headroom::measure(&home, &repos, &dirs, &policy));
                         });
                 measuring = started.is_ok().then_some(rx);
             }
