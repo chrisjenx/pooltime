@@ -1,7 +1,7 @@
 //! What the server tells sessions of its own accord, as pooltime and never as the owner: a
 //! project's assistant hears of the worktrees nobody works in any more
 //! ([`crate::fleet::proto::WorktreeInfo::abandoned`]), and a session that did nothing for a week
-//! is asked to save its work and remove itself, worktree and all. What was told is kept, so that a restart
+//! is asked to save its work and remove itself. What was told is kept, so that a restart
 //! of the server doesn't say it again.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -439,10 +439,13 @@ impl Teller {
             let asked = (about.clone(), now_ms.to_string());
             self.told.put(&[asked], now_ms)?;
             let text = about_idle(&s.info, now_ms.saturating_sub(since));
-            if self.tell(state, &s, &text, true).await {
+            let told = self.tell(state, &s, &text, true).await;
+            // Also when it wasn't: one slow to start may come up yet.
+            let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            asked.insert(s.machine.clone(), (id.clone(), now_ms));
+            drop(asked);
+            if told {
                 tracing::info!(session = %id, "asked an idle session to save its work and go");
-                let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-                asked.insert(s.machine.clone(), (id.clone(), now_ms));
             } else {
                 tracing::info!(session = %id, "an idle session couldn't be asked to go; again in a day");
                 let failed = (about, format!("{FAILED}{now_ms}"));

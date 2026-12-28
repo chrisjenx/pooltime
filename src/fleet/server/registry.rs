@@ -940,7 +940,15 @@ impl Registry {
         let peer = report.peers.iter().find(its).filter(|_| s.status.is_some());
         let id = peer.map_or(&s.session_id, |p| &p.session_id);
         let others = |o: &&SessionInfo| o.session_id != s.session_id && o.profile == s.profile;
-        let taken = (report.sessions.iter().filter(others)).any(|o| o.session_id == *id);
+        let taken = (report.sessions.iter().filter(others)).any(|o| o.session_id == *id)
+            // Or another job runs on this one's conversation.
+            || (report.peers.iter()).any(|p| {
+                p.session_id == *id
+                    && s.profile.as_ref() == Some(&p.profile)
+                    && !p.job_id.is_empty()
+                    && !s.job_id.is_empty()
+                    && p.job_id != s.job_id
+            });
         (!taken).then(|| id.clone())
     }
 

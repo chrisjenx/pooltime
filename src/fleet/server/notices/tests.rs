@@ -583,6 +583,10 @@ async fn a_session_is_told_under_the_id_it_runs_with() {
     r.sessions[0].status = None;
     assert_eq!(to(&r).as_deref(), Some("s1"));
     assert_eq!(ask(&st, NOW, ok()).await, ["s1"]);
+    // Unless another job runs on its conversation: that one would get it.
+    r.peers.push(peer("a", "s1", "job-s2"));
+    assert_eq!(to(&r), None);
+    r.peers.pop();
     // Never under one that is another session's.
     r.sessions[0].status = Some(SessionStatus::Idle);
     r.sessions.push(left("after-clear"));

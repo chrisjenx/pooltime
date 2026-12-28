@@ -333,7 +333,7 @@ impl PrScanner {
             let scan = files.entry(path.clone()).or_default();
             scan.refresh(path);
             if scan.offset > 0 {
-                let has = scan.crons.current().is_some();
+                let has = scan.crons.any();
                 info.scheduled = Some(has || info.scheduled == Some(true));
             }
             if let (Some(a), Some(cron)) = (info.activity.as_mut(), scan.crons.current()) {
@@ -1361,6 +1361,16 @@ mod tests {
         text += &format!("{cancel}\n{}\n", result("t2", "Cancelled job 0c0a8e34."));
         std::fs::write(&path, &text).unwrap();
         assert_eq!(look(None, &path), Some(false));
+        // A loop that paces itself, until it says that it is over.
+        for (stop, has) in [(false, true), (true, false), (false, true)] {
+            let input = match stop {
+                true => serde_json::json!({"stop": true}),
+                false => serde_json::json!({"delaySeconds": 1200, "prompt": "go on"}),
+            };
+            text += &format!("{}\n", call("t3", "ScheduleWakeup", input));
+            std::fs::write(&path, &text).unwrap();
+            assert_eq!(look(None, &path), Some(has), "{stop}");
+        }
         assert_eq!(look(None, &dir.path().join("gone.jsonl")), None, "unread");
     }
 
