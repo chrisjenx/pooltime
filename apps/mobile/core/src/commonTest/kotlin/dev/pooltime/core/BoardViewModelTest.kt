@@ -56,6 +56,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -108,6 +109,7 @@ class BoardViewModelTest {
 
         /** Other sessions that stand still at a permission prompt: its id, and each prompt with when it was asked. */
         var standing = emptyMap<String, List<Pair<String, Long>>>()
+        var slow = ""
         var profileOf = emptyMap<String, String>()
         var otherIds = emptyMap<String, List<String>>()
 
@@ -128,6 +130,7 @@ class BoardViewModelTest {
             val path = req.url.encodedPath
             when {
                 path.endsWith("/prompt") && req.method == HttpMethod.Get -> path.substringAfter("/sessions/").substringBefore('/').let { id ->
+                    if (id == slow) delay(300)
                     respond("""{"prompts":[${standing[id].orEmpty().joinToString(",") { (p, at) -> """{"id":"$p","digest":"$p","tool":"Bash","allowable":true,"asked_at":$at}""" }}]}""", HttpStatusCode.OK, json)
                 }
                 path.endsWith("/prompt") -> {
@@ -211,7 +214,7 @@ class BoardViewModelTest {
 
         private fun rows() = if (!listed) emptyList() else listOf(row()) + listOfNotNull(
             *standing.map { (id, all) ->
-                FleetSession(machine = machine, sessionId = id, jobId = "j-$id", name = id, profile = profileOf[id], otherIds = otherIds[id].orEmpty(), state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", promptHooks = all.map { it.first })
+                FleetSession(machine = machine, sessionId = id, jobId = "j-$id", name = id, profile = profileOf[id], otherIds = otherIds[id].orEmpty(), state = if (all.isEmpty()) SessionState.Working else SessionState.Blocked, status = if (all.isEmpty()) SessionStatus.Busy else SessionStatus.Waiting, waitingFor = "permission prompt".takeIf { all.isNotEmpty() }, promptHooks = all.map { it.first })
             }.toTypedArray(),
             other?.let { row().copy(sessionId = "s2", jobId = "j2", name = "bakery assistant", board = BoardInfo("bakery", 1, "${it.hashCode()}", "/home/user/j2/board.json")) },
         )
@@ -2014,7 +2017,10 @@ class BoardViewModelTest {
         // Under another id; of another profile; and one that it doesn't look after.
         f.otherIds = mapOf("c" to listOf("old-c"))
         f.profileOf = mapOf("d" to "claude-work")
+        // The oldest is the last to say what it asks.
+        f.slow = "b"
         val vm = f.open()
+        advanceTimeBy(301)
         assertEquals(listOf("prompt:b", "prompt:c", "prompt:a", "Q1", "Q2"), vm.now.items.map { it.id }, "the oldest first")
         assertEquals("prompt:b", vm.shown)
         assertEquals(5, vm.now.waiting)
@@ -2023,6 +2029,14 @@ class BoardViewModelTest {
         assertEquals("prompt:c", vm.shown, "the next in line")
         assertEquals("b", vm.now.taken!!.session.name)
         assertEquals(4, vm.now.waiting)
+        // Also where one before it still waits.
+        f.standing = mapOf("a" to listOf("p1" to 90L), "b" to listOf("p6" to 10L), "c" to listOf("p3" to 50L))
+        f.push()
+        advanceTimeBy(301)
+        assertEquals(listOf("prompt:b", "prompt:c", "prompt:a", "Q1", "Q2"), vm.now.items.map { it.id })
+        assertEquals("prompt:c", vm.shown)
+        assertTrue(allow(f, vm))
+        assertEquals("prompt:a", vm.shown)
         assertTrue(f.log.none { it.startsWith("s1 ") }, "not through the session of the board")
     }
 
@@ -2039,6 +2053,26 @@ class BoardViewModelTest {
         assertTrue(!vm.yes("Q1"))
         advanceTimeBy(BoardViewModel.SETTLE_MS)
         assertTrue(vm.yes("Q1"))
+    }
+
+    @Test
+    fun oldWordsDontKeepTheNextOneBack() = runTest {
+        val f = Fleet(this)
+        f.file = managing("a", "b")
+        f.standing = mapOf("a" to listOf("p1" to 1L), "b" to listOf("p2" to 2L))
+        f.drafts.update(DraftKeys.prompt("a"), dev.pooltime.core.drafts.Draft("""{"id":"p0","words":"why?"}"""))
+        val vm = f.open()
+        assertEquals("prompt:a", vm.shown)
+        assertTrue(allow(f, vm))
+        f.standing = mapOf("a" to emptyList(), "b" to listOf("p2" to 2L))
+        f.push()
+        assertEquals("prompt:b", vm.shown)
+        // The words are further down, and there to be picked.
+        assertEquals(listOf("prompt:b", "Q1", "Q2", "prompt:a"), vm.now.items.map { it.id })
+        vm.select("prompt:a")
+        assertEquals("why?", vm.now.current!!.prompt!!.prompts.left!!.words)
+        f.push()
+        assertEquals("prompt:a", vm.shown)
     }
 
     @Test
@@ -2060,6 +2094,7 @@ class BoardViewModelTest {
         assertEquals(2, vm.now.waiting)
         // Its screen gone, nothing of it is kept.
         f.close(vm)
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
         assertTrue(f.prompts.of("a").value.items.isEmpty())
     }
 }

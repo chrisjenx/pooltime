@@ -470,7 +470,7 @@ session. A session listed there is one of the same profile, whether the board is
 
 Where a prompt can't be answered from the phone, the same place says so, with the way to the session.
 
-What a call says is only in memory while it is on screen. It is in no log, no notification and no file
+What a call says is only in memory while it is on screen, and for a second after. It is in no log, no notification and no file
 on the phone; a notification and the list kept on the phone name the tool alone.
 
 ## Sessions that need you

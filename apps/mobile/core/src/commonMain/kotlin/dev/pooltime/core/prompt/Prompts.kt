@@ -239,6 +239,14 @@ class Prompts(
     fun unwatch(session: String) {
         val p = places[session] ?: return
         if (--p.watchers > 0) return
+        // A screen that is made anew (unfolded, or dark now) goes on with what it showed.
+        scope.launch {
+            delay(LEAVE_MS)
+            if (p.watchers <= 0) clear(p)
+        }
+    }
+
+    private fun clear(p: Place) {
         // An answer under way goes on, and is known when they are back.
         if (p.items.any { it.step == PromptStep.Sending || it.step == PromptStep.Checking }) return
         p.loading?.cancel()
@@ -282,7 +290,7 @@ class Prompts(
 
     /** [x] is not there any more: gone from the list, or kept without its choices while it is on screen or has words. */
     private fun over(p: Place, x: PromptItem): PromptItem? = when {
-        x.step == PromptStep.Checking -> x.copy(step = PromptStep.Over, unsure = true)
+        x.step == PromptStep.Checking -> x.copy(step = PromptStep.Over)
         x.step != PromptStep.Open -> x
         p.shown == key(x) || x.words.isNotBlank() -> x.copy(step = PromptStep.Over, note = null)
         else -> null
@@ -471,10 +479,7 @@ class Prompts(
         }
         publish(p)
         // Nobody watches: nothing is left to show.
-        if (p.watchers <= 0) {
-            p.watchers = 1
-            unwatch(p.id)
-        }
+        if (p.watchers <= 0) clear(p)
     }
 
     private fun failed(p: Place, id: String, e: Exception) {
@@ -501,9 +506,8 @@ class Prompts(
             neverConnected(e) || e is ApiError.CertificateMismatch -> back(PromptNote.NotSent)
             // It may have arrived.
             else -> {
-                val left = live(p)?.promptHooks?.contains(id) == false
-                change(p, key(x)) { it.copy(step = if (left) PromptStep.Over else PromptStep.Checking, unsure = true, note = null) }
-                if (!left) load(p)
+                change(p, key(x)) { it.copy(step = PromptStep.Checking, unsure = true, note = null) }
+                load(p)
             }
         }
         if (code == "not_whole" || code == "moved_on" || code == "answered_first" || code == "no_hook") load(p)
@@ -547,6 +551,9 @@ class Prompts(
     companion object {
         /** So long after a prompt appeared or changed, a finger was still meant for what stood there before. */
         const val SETTLE_MS = 500L
+
+        /** So long after its screen was left, nothing of a prompt is in memory. */
+        const val LEAVE_MS = 1_000L
 
         /** So long is said that an answer was taken. */
         const val TAKEN_MS = 6_000L

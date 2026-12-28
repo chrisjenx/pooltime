@@ -264,7 +264,8 @@ class BoardViewModel(
     }
 
     private fun items(): List<BoardItem> {
-        val standing = standing(followManaged())
+        // One with nothing but words typed before is no session that stands still: after those that wait.
+        val (standing, words) = standing(followManaged()).partition { it.waits || it.prompt?.prompts?.first != null }
         val given: SessionAnswers = answers.of(key).value
         val questions = board?.questions.orEmpty()
         val reads = readsWhen(reader.live(key))
@@ -275,6 +276,7 @@ class BoardViewModel(
             if (a?.underWay == true && !answers.asksAgain(key, a)) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a, reads = reads) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a)
         }
         return standing + asks.sortedBy { !it.question!!.prepared } +
+            words +
             // The same words may have been typed for two questions of one id.
             given.unsent.map { BoardItem("unsent:${it.question}:${it.asked}:${it.words}", it.asked, Stand.Unsent, unsent = it) } +
             way +
@@ -294,13 +296,15 @@ class BoardViewModel(
         reading.board?.takeIf { it !== board }?.let(::onBoard)
         val items = items()
         // The session shown goes on: the next in line, not the first.
-        if (board != null && selected?.startsWith("prompt:") == true && items.none { it.id == selected }) selected = after(selected.orEmpty(), _ui.value.items)
+        val was = _ui.value.current?.takeIf { it.id == selected && it.stand == Stand.Prompt }
+        val still = items.firstOrNull { it.id == selected }?.let { was == null || it.waits || it.prompt?.prompts?.first != null } == true
+        if (board != null && selected?.startsWith("prompt:") == true && !still) selected = after(selected.orEmpty(), _ui.value.items)
         val current = items.firstOrNull { it.id == selected }
             ?: items.firstOrNull { it.waits }
             ?: items.firstOrNull { it.stand == Stand.Unsent || it.stand == Stand.PromptOver }
         // Until the list is there, the one to show is only remembered.
-        // Nor does it stay on a session whose prompt wasn't read yet, unless it was picked: another may be older.
-        val unread = selected == null && current?.stand == Stand.Prompt && current.prompt?.prompts?.first == null
+        // Nor does it stay on one that wasn't picked while a prompt isn't read yet: that may be older.
+        val unread = selected == null && items.any { i -> i.stand == Stand.Prompt && i.prompt?.prompts?.let { it.here && !it.failed && it.first == null } == true }
         if (board != null && !unread) selected = current?.id
         val shows = current?.let { listOf(it.id, it.asked, it.question?.at, it.question?.look, it.prompt?.prompts?.first?.digest) }
         if (own) changed = null else if (shows != showing && shows != null) changed = ticks()

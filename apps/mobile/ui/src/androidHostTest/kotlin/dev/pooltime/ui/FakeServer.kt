@@ -83,7 +83,17 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
         flush()
     }
 
+    /** The connection to it is gone, until it is back. */
+    @Volatile
+    private var down = false
+
+    fun cut() {
+        down = true
+        streams.forEach { it.cancel(IllegalStateException("gone")) }
+    }
+
     private val engine = MockEngine { req ->
+        if (down) error("no way there")
         val path = req.url.encodedPath
         val json = headersOf(HttpHeaders.ContentType, "application/json")
         val stream = headersOf(HttpHeaders.ContentType, "text/event-stream")

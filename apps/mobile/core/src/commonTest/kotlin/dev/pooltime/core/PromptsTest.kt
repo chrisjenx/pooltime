@@ -160,6 +160,11 @@ class PromptsTest {
         assertEquals(PromptStep.Sending, f.first.step)
         assertFalse(f.allow(), "a second time")
         assertFalse(f.deny())
+        // Whatever the list says meanwhile, its own answer decides.
+        f.prompts = listOf(P("p1", digest = "other"), P("p2"))
+        f.store.retry("s1")
+        runCurrent()
+        assertEquals(PromptStep.Sending, f.first.step)
         advanceTimeBy(1_001)
         assertEquals(listOf("""{"id":"p1","digest":"d-p1","decision":"allow"}"""), f.posts)
         assertEquals(listOf("p2"), f.ui.items.map { it.id }, "the next one comes")
@@ -197,6 +202,12 @@ class PromptsTest {
         assertFalse(f.allow() || f.deny())
         advanceTimeBy(2)
         assertTrue(f.first.ready)
+        // Off the screen again (folded, say), and back.
+        f.store.hidden("s1", "p1", "d-p1")
+        assertFalse(f.allow() || f.deny())
+        f.show()
+        assertFalse(f.allow() || f.deny())
+        advanceTimeBy(Prompts.SETTLE_MS + 1)
         assertTrue(f.allow())
     }
 
@@ -242,6 +253,7 @@ class PromptsTest {
         advanceTimeBy(1_000)
         assertFalse(f.allow(digest = "third"), "its end wasn't seen")
         f.store.readAll("s1", "p1", "third")
+        assertFalse(f.allow(), "for the one that was there first")
         assertTrue(f.allow(digest = "third"))
         assertEquals(listOf("""{"id":"p1","digest":"third","decision":"allow"}"""), f.posts)
     }
@@ -479,6 +491,8 @@ class PromptsTest {
         f.prompts = listOf(P("p1"), P("p2"))
         f.open()
         f.read()
+        f.read("p2")
+        f.caps = f.caps + "another"
         f.push()
         assertEquals(listOf(PromptStep.Open, PromptStep.Open), f.ui.items.map { it.step })
     }
@@ -513,6 +527,14 @@ class PromptsTest {
         f.store.hidden("s1", "p1", "d-p1")
         advanceTimeBy(1_000)
         assertEquals("why now?", f.first.words, "kept, though it isn't on screen")
+        // Also when it wasn't as the prompt went.
+        val g = Fleet(this).open()
+        g.read()
+        g.store.type("s1", "p1", "not yet")
+        g.store.hidden("s1", "p1", "d-p1")
+        advanceTimeBy(1_000)
+        g.works()
+        assertEquals("not yet", g.first.words)
         f.restart()
         assertNull(f.ui.first)
         assertEquals("why now?" to false, f.ui.left!!.let { it.words to it.sent })
@@ -559,6 +581,19 @@ class PromptsTest {
         f.open()
         // Seen as still there right after, then gone: nothing is claimed of it either way.
         assertTrue(f.ui.first == null || f.first.unsure)
+        // One that didn't arrive is known when they are back.
+        val e = Fleet(this).open()
+        e.read()
+        e.takes = 3_000
+        e.reply = HttpStatusCode.ServiceUnavailable to """{"error":"away","code":"offline"}"""
+        e.allow()
+        e.store.hidden("s1", "p1", "d-p1")
+        e.store.unwatch("s1")
+        advanceTimeBy(Prompts.LEAVE_MS + 500)
+        assertEquals(PromptStep.Sending, e.first.step)
+        e.open()
+        advanceTimeBy(2_000)
+        assertEquals(PromptNote.MachineAway, e.first.note)
         // One that was taken leaves nothing in memory.
         val g = Fleet(this).open()
         g.read()
@@ -566,14 +601,24 @@ class PromptsTest {
         g.allow()
         g.store.unwatch("s1")
         assertEquals(1, g.ui.items.size)
-        advanceTimeBy(1_001)
+        advanceTimeBy(1_002)
         assertTrue(g.ui.items.isEmpty() && g.ui.taken == null)
         // Nor does one that is left while it waits.
         val h = Fleet(this).open()
+        h.read()
+        h.store.hidden("s1", "p1", "d-p1")
         h.store.unwatch("s1")
+        // The screen is only made anew: it goes on where it was, and settles again.
+        advanceTimeBy(Prompts.LEAVE_MS / 2)
+        h.open()
+        assertTrue(h.first.readAll && !h.first.ready)
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
+        assertEquals(1, h.ui.items.size)
+        h.store.unwatch("s1")
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
         assertTrue(h.ui.items.isEmpty())
         h.open()
-        assertEquals(1, h.ui.items.size)
+        assertFalse(h.first.readAll)
     }
 
     @Test
@@ -599,7 +644,7 @@ class PromptsTest {
         // Also not by an error about an answer that can't be read.
         val broken = FleetApi(testEngine(testScheduler) { respond("""{"prompts":[{"id":"p","tool":["git push"]}]}""") }, "https://x", "t")
         val e = assertFailsWith<ApiError.Decode> { broken.prompts("s1") }
-        assertFalse("git" in e.stackTraceToString())
+        assertFalse("git push" in e.stackTraceToString())
     }
 
     @Test

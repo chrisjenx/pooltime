@@ -24,6 +24,7 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.up
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
@@ -82,8 +83,8 @@ class PromptTest {
     private fun field(name: String, text: String, type: String = "string", more: String = "") =
         """{"name":"$name","type":"$type","text":${JsonPrimitive(text)},"length":${text.length},"lines":${text.lines().size}$more}"""
 
-    private fun prompt(id: String, command: String, minutes: Int = 4, more: String = "", fields: String = "", inCommand: String = "", allowable: Boolean = true) =
-        """{"id":"$id","digest":"d-$id","tool":"Bash","input":[${field("command", command, more = inCommand)}$fields],"cwd":"$folder","asked_at":${now - minutes * 60_000L},"allowable":$allowable$more}"""
+    private fun prompt(id: String, command: String, minutes: Int = 4, more: String = "", fields: String = "", inCommand: String = "", allowable: Boolean = true, cwd: String = folder) =
+        """{"id":"$id","digest":"d-$id","tool":"Bash","input":[${field("command", command, more = inCommand)}$fields],"cwd":"$cwd","asked_at":${now - minutes * 60_000L},"allowable":$allowable$more}"""
 
     private val tests = "./gradlew :app:testDebugUnitTest --tests '*CardTest*'"
     private val long = (1..60).joinToString("\n") { if (it == 23) "rm -rf dist" else "echo step $it" }
@@ -262,6 +263,8 @@ class PromptTest {
         rule.onNodeWithContentDescription("Read to the end to allow").assertIsNotEnabled()
         rule.onNodeWithText("1 line deletes: 23").assertIsDisplayed()
         rule.onNodeWithText("of 60 seen", substring = true).assertIsDisplayed()
+        rule.onNodeWithContentDescription("Read to the end to allow").performTouchInput { down(center); up() }
+        rule.onNodeWithText("Hold until the bar is full", substring = true).assertDoesNotExist()
         shot("long-top")
         rule.onNodeWithText("Go to 23 ›").performClick()
         shown("rm -rf dist")
@@ -274,6 +277,16 @@ class PromptTest {
         rule.onNodeWithTag(PROMPT_TEXT).performScrollToIndex(0)
         hold(end)
         until("sent") { answers.size == 1 }
+    }
+
+    @Test
+    fun aLineLongerThanTheScreenHasAnEndToo() {
+        standing = prompt("p1", "echo " + "a".repeat(6000), cwd = "")
+        show()
+        offers("Read to the end to allow")
+        rule.onNodeWithText("There is more below").assertIsDisplayed()
+        repeat(12) { rule.onNodeWithTag(PROMPT_TEXT).performTouchInput { swipeUp() } }
+        ready()
     }
 
     @Test
@@ -358,6 +371,14 @@ class PromptTest {
         rule.onNodeWithContentDescription("No connection").assertIsNotEnabled()
         rule.onNodeWithText("Deny").assertIsNotEnabled()
         shot("offline")
+        online = true
+        server.push(snapshot())
+        ready()
+        // Now the phone itself.
+        server.cut()
+        offers("No connection")
+        rule.onNodeWithContentDescription("No connection").assertIsNotEnabled()
+        rule.onNodeWithText("Deny").assertIsNotEnabled()
     }
 
     @Test
@@ -395,6 +416,13 @@ class PromptTest {
         shot("hidden")
         rule.onNodeWithText("Show").performClick()
         ready()
+        // Answered while it isn't on screen, there is nothing to say of it.
+        rule.onNodeWithText("Hide").performClick()
+        rule.mainClock.advanceTimeBy(1_000)
+        rule.waitForIdle()
+        rule.onNodeWithTag(COMPOSER_FIELD).assertExists()
+        stands()
+        until("no panel") { rule.onAllNodesWithTag(PROMPT_PANEL).fetchSemanticsNodes().isEmpty() }
     }
 
     @Test
