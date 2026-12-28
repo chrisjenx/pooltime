@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.fillMaxRowHeight
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
@@ -138,6 +138,7 @@ fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocus, typing
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, viewer: Boolean) {
     var hidden by rememberSaveable(q.id, viewer) { mutableStateOf(false) }
@@ -201,7 +202,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
         // The keyboard takes half the screen: the question stays, the options are back with it gone.
         if (!typing) {
             if (picked != null) {
-                Option(picked, on, filled = true, marked = given?.option == picked.label, tag = if (q.prepared) "${ui.name}'s pick" else "Suggested", modifier = Modifier.fillMaxWidth(), showDescription = !viewer) { actions.onPick(q, picked) }
+                Option(picked, on, filled = true, marked = given?.option == picked.label, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.fillMaxWidth(), showDescription = !viewer) { actions.onPick(q, picked) }
             }
             if (q.why.isNotBlank() && !viewer) {
                 Text(q.why, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Spacing.xs))
@@ -370,7 +371,7 @@ internal fun Quote(text: String, modifier: Modifier = Modifier, maxLines: Int = 
  * at a time, the one with something to do first.
  */
 @Composable
-internal fun NewsBars(ui: BoardUi, actions: AnswerActions) {
+fun NewsBars(ui: BoardUi, actions: AnswerActions, modifier: Modifier = Modifier) {
     val held = ui.holding?.takeIf { it.id != ui.current?.id }
     val failed = ui.failedElsewhere
     val notice = ui.notice
@@ -378,7 +379,7 @@ internal fun NewsBars(ui: BoardUi, actions: AnswerActions) {
         held != null -> {
             val a = held.answer!!
             val now = rememberNow(counting = true)
-            Bar(Modifier.testTag(HOLD_BAR)) {
+            Bar(modifier.testTag(HOLD_BAR)) {
                 CircularProgressIndicator(
                     progress = { ((a.at - now).toFloat() / BoardAnswers.HOLD_MS).coerceIn(0f, 1f) },
                     modifier = Modifier.size(18.dp),
@@ -389,11 +390,11 @@ internal fun NewsBars(ui: BoardUi, actions: AnswerActions) {
                 TextButton(onClick = actions.onUndo) { Text("Undo", maxLines = 1) }
             }
         }
-        failed != null -> Bar(Modifier.testTag(FAILED_BAR)) {
+        failed != null -> Bar(modifier.testTag(FAILED_BAR)) {
             BarText(standLine(failed, ui.name, nowMs()).orEmpty(), MaterialTheme.colorScheme.error)
             TextButton(onClick = { actions.onSelect(failed.id) }) { Text("Show", maxLines = 1) }
         }
-        notice != null -> Bar(Modifier.testTag(NOTICE_BAR)) {
+        notice != null -> Bar(modifier.testTag(NOTICE_BAR)) {
             BarText(notice)
             IconButton(onClick = actions.onNoticed) { Icon(Icons.Default.Close, "Dismiss", Modifier.size(20.dp)) }
         }

@@ -172,12 +172,12 @@ fun PictureViewer(
             val state by remember(q.id, q.at, p.path) { picture(q, p) }.collectAsStateWithLifecycle()
             when (val s = state) {
                 PictureState.Loading -> CenteredMessage("Loading…", null, loading = true)
-                is PictureState.Failed -> CenteredMessage("Couldn't load this picture", s.why, "Try again") { onRetry(q, p) }
+                is PictureState.Failed -> CenteredMessage("Couldn't load this picture", s.why, "Try again", onAction = { onRetry(q, p) })
                 is PictureState.Loaded -> when (val b = rememberDecodedImage(s.bytes)) {
                     null -> CenteredMessage("Loading…", null, loading = true)
                     else -> b.getOrNull()?.let {
                         ZoomableImage(it, p.caption.ifBlank { "Picture ${i + 1}" }, key = p.path, modifier = Modifier.fillMaxSize().padding(horizontal = Spacing.s))
-                    } ?: CenteredMessage("Not an image this device can show", null, "Open the file") { onOpenFile(p.path) }
+                    } ?: CenteredMessage("Not an image this device can show", null, "Open the file", onAction = { onOpenFile(p.path) })
                 }
             }
         }

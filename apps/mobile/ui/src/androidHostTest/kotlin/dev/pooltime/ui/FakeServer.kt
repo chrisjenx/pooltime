@@ -44,6 +44,9 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     @Volatile
     var refusal: String? = null
 
+    /** The files on its machines, by path. */
+    val files = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+
     /** As with an old agent: no session has a transcript. */
     @Volatile
     var noTranscripts = false
@@ -73,6 +76,8 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
                 respond(ByteChannel().also { it.event("history", FleetJson.encodeToString(TranscriptPage.serializer(), page)) }, HttpStatusCode.OK, stream)
             }
             path.endsWith("/sessions") -> respond(snapshot.json(), HttpStatusCode.OK, json)
+            "/files/" in path -> files[req.url.parameters["path"]]?.let { respond(it, HttpStatusCode.OK) }
+                ?: respond("""{"error":"no such file"}""", HttpStatusCode.NotFound, json)
             req.method == HttpMethod.Post && "/sessions/" in path -> {
                 sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
                 refusal?.let { respond("""{"error":"$it"}""", HttpStatusCode.InternalServerError, json) }

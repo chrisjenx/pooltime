@@ -302,17 +302,20 @@ private fun TicketList(rows: List<Ticket>, links: LinkHandler) {
     }
 }
 
-/** Every question, those that need an answer first, each with what there is to look at. */
+/**
+ * Every question, those that need an answer first, each with what there is to look at. [barShown]:
+ * the countdown of the answer just given is on screen already.
+ */
 @Composable
-fun QuestionList(ui: BoardUi, now: Long, selected: String?, onSelect: (String) -> Unit, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(), header: (@Composable () -> Unit)? = null) {
+fun QuestionList(ui: BoardUi, now: Long, selected: String?, onSelect: (String) -> Unit, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(), barShown: Boolean = false, header: (@Composable () -> Unit)? = null) {
     LazyColumn(modifier.fillMaxWidth().testTag(QUESTION_LIST), contentPadding = contentPadding) {
         if (header != null) item(key = "header") { header() }
-        items(ui.items, key = { it.id }) { item -> QuestionRow(ui, item, now, item.id == selected) { onSelect(item.id) } }
+        items(ui.items, key = { it.id }) { item -> QuestionRow(ui, item, now, item.id == selected, quiet = barShown && item.answer?.step == AnswerStep.Holding) { onSelect(item.id) } }
     }
 }
 
 @Composable
-private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boolean, onClick: () -> Unit) {
+private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boolean, quiet: Boolean, onClick: () -> Unit) {
     val status = LocalStatusColors.current
     val failed = item.stand == Stand.Asks && item.answer != null
     Column(Modifier.selectable(selected, role = Role.Button, onClick = onClick).background(if (selected) status.selected else Color.Transparent)) {
@@ -325,7 +328,7 @@ private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boole
             Spacer(Modifier.width(Spacing.m))
             Column(Modifier.weight(1f)) {
                 Text(item.asked, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                standLine(item, ui.name, now)?.let {
+                if (!quiet) standLine(item, ui.name, now)?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = if (failed || item.stand == Stand.Unsent) status.failed else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

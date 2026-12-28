@@ -1,0 +1,428 @@
+package dev.pooltime.ui
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import androidx.activity.compose.setContent
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.text.TextLayoutResult
+import com.github.takahirom.roborazzi.captureScreenRoboImage
+import dev.pooltime.core.DeepLinks
+import dev.pooltime.core.board.BoardInfo
+import dev.pooltime.core.notify.AppForeground
+import dev.pooltime.core.proto.Block
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.TranscriptEntry
+import dev.pooltime.core.repo.ThemeMode
+import dev.pooltime.ui.components.COMPOSER_ACTIONS
+import dev.pooltime.ui.components.COMPOSER_FIELD
+import dev.pooltime.ui.screens.board.ANSWERS
+import dev.pooltime.ui.screens.board.CALM
+import dev.pooltime.ui.screens.board.CHAT_TAB
+import dev.pooltime.ui.screens.board.FAILED_BAR
+import dev.pooltime.ui.screens.board.FOR_YOU_TAB
+import dev.pooltime.ui.screens.board.HOLD_BAR
+import dev.pooltime.ui.screens.board.NOTICE_BAR
+import dev.pooltime.ui.screens.board.OWN_WORDS
+import dev.pooltime.ui.screens.board.PICTURE_STRIP
+import dev.pooltime.ui.screens.board.PICTURE_VIEWER
+import dev.pooltime.ui.screens.board.PLACE
+import dev.pooltime.ui.screens.board.QUESTIONS_SHEET
+import dev.pooltime.ui.screens.board.QUESTION_LIST
+import dev.pooltime.ui.screens.board.QUESTION_PANE
+import dev.pooltime.ui.screens.transcript.QUESTION_CARD
+import kotlinx.serialization.json.Json
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.koin.compose.KoinIsolatedContext
+import org.koin.core.KoinApplication
+import org.koin.dsl.koinApplication
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.ByteArrayOutputStream
+
+/**
+ * A session that keeps questions for its owner, in the whole app over a [FakeServer]: one question
+ * at a time with its answers under it, the list, the pictures and the states of an answer.
+ * Screenshots go to `ui/build/outputs/roborazzi/board/` with `-Proborazzi.test.record=true`.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w411dp-h914dp-xxhdpi")
+class BoardTest {
+    @get:Rule
+    val rule = createAndroidComposeRule<androidx.activity.ComponentActivity>()
+
+    private val now = System.currentTimeMillis()
+    private val folder = "/home/user/git/shop"
+    private val long = "Keep both buttons, move the price above them, and let the picture take whatever height is left on a small phone"
+
+    private fun q(id: String, text: String, more: String = "") =
+        """{"id":"$id","text":"$text","at":${now / 1000 - 3660},"own_words":"$id: ",
+            "options":[{"label":"Yes, build it","send":"$id: 1","pick":true},{"label":"No","send":"$id: 2"},{"label":"Later","send":"$id: 3"}]$more}"""
+
+    private val cards = q(
+        "Q1", "Build the cart card like this?",
+        ""","from":{"name":"Shop: cards","session":"cards"},"why":"It is the one you liked, with the price higher up.",
+            "pictures":[{"path":"$folder/1.png","caption":"The cart, full"},{"path":"$folder/2.png","caption":"The cart, empty","said":"no picture here please"}],
+            "said":[{"text":"The price has to be the first thing I see.","where":"Shop: cards"}]""",
+    )
+    private val tickets = q("Q2", "Fix these three tickets now?", ""","from":null,"page":null,"detail":"What you get: a faster cart.\n\n- **SHOP-1** Cart total jumps (small)\n- **SHOP-2** Coupon field too low (small)\n- **SHOP-3** Empty cart has no button (medium)"""")
+    private val unprepared = q("Q3", "Which bundle id should the test build use?", ""","prepared":false,"from":{"name":"Shop: release","session":"gone"}""")
+
+    private fun boardOf(vararg questions: String) = """{"v":1,"title":"shop","questions":[${questions.joinToString(",")}]}""".encodeToByteArray()
+
+    private fun snapshot(version: Int = 1, waiting: Int = 3, online: Boolean = true, board: Boolean = true): Snapshot {
+        val shop = FleetSession(
+            machine = "mini-1", sessionId = "shop", jobId = "shop", name = "shop assistant", cwd = folder, projectDir = folder,
+            state = SessionState.Working, detail = "Reading the cart code", createdAt = now - 3_600_000, order = 9,
+            board = if (board) BoardInfo("shop", waiting, "$version", "$folder/board.json") else null,
+        )
+        val other = shop.copy(sessionId = "cards", jobId = "cards", name = "Shop: cards", detail = "Drawing the cart", board = null, order = 5)
+        return Snapshot(
+            machines = listOf(MachineInfo(name = "mini-1", online = online, capabilities = listOf("reply"))),
+            sessions = if (online) listOf(shop, other) else emptyList(),
+            offlineSessions = if (online) emptyList() else listOf(shop, other).map { it.copy(offlineSince = now - 60_000) },
+        )
+    }
+
+    private val chat = listOf(
+        TranscriptEntry(1, "u1", role = "user", blocks = listOf(Block("text", "Look after the shop"))),
+        TranscriptEntry(2, "a1", role = "assistant", blocks = listOf(Block("text", "Three things need you."))),
+    )
+    private var server = FakeServer(snapshot(), mapOf("shop" to chat)).with(cards, tickets, unprepared)
+
+    private fun FakeServer.with(vararg questions: String) = apply {
+        files["$folder/board.json"] = boardOf(*questions)
+        files["$folder/1.png"] = picture(0xFFD7E3FF.toInt())
+        files["$folder/2.png"] = picture(0xFFFFE1C8.toInt())
+    }
+
+    private fun picture(color: Int): ByteArray {
+        val b = Bitmap.createBitmap(540, 1080, Bitmap.Config.ARGB_8888)
+        Canvas(b).run {
+            drawColor(color)
+            drawRect(40f, 60f, 500f, 420f, Paint().apply { this.color = 0xFF5B6B8C.toInt() })
+        }
+        return ByteArrayOutputStream().also { b.compress(Bitmap.CompressFormat.PNG, 90, it) }.toByteArray()
+    }
+
+    private lateinit var koin: KoinApplication
+
+    @After
+    fun tearDown() {
+        koin.close()
+        AppForeground.set(false)
+    }
+
+    private fun show(theme: ThemeMode = ThemeMode.Light, open: Boolean = true) {
+        koin = koinApplication { modules(server.modules(theme)) }
+        rule.activityRule.scenario.onActivity { it.setContent { KoinIsolatedContext(koin) { PooltimeApp() } } }
+        shown("shop assistant")
+        if (open) DeepLinks.handle("pooltime://session/shop")
+    }
+
+    /** The session writes its board, and the server tells. */
+    private var version = 1
+    private fun writes(vararg questions: String) {
+        server.with(*questions)
+        server.push(snapshot(++version, questions.size))
+    }
+
+    private fun until(what: String, done: () -> Boolean) {
+        rule.waitUntil(what, 10_000) {
+            // What only the server sees doesn't make the main thread run by itself.
+            rule.waitForIdle()
+            done()
+        }
+        rule.waitForIdle()
+    }
+
+    private fun shown(text: String) = until(text) { rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }
+    private fun tagged(tag: String) = until(tag) { rule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
+    private fun gone(tag: String) = until("no $tag") { rule.onAllNodesWithTag(tag).fetchSemanticsNodes().isEmpty() }
+    private fun inside(tag: String, text: String) = rule.onNode(hasText(text, substring = true) and hasAnyAncestor(hasTestTag(tag)))
+    private fun tap(text: String) = rule.onNodeWithText(text).performClick()
+    private fun shot(name: String) = captureScreenRoboImage("build/outputs/roborazzi/board/$name.png")
+    private val replies get() = server.sent.filter { "/reply " in it }.map { Json.parseToJsonElement(it.substringAfter(' ')).let { j -> (j as kotlinx.serialization.json.JsonObject)["text"].toString().trim('"') } }
+
+    @Test
+    fun theRowSaysHowManyQuestions() {
+        show(open = false)
+        rule.onNodeWithText("3 questions for you").assertIsDisplayed()
+        rule.onNodeWithText("Reading the cart code").assertDoesNotExist()
+        // Once in the badge, however many questions there are.
+        rule.onNodeWithContentDescription("1 need", substring = true, useUnmergedTree = true).assertExists()
+        shot("row")
+    }
+
+    @Test
+    fun aSessionWithoutABoardIsAsBefore() {
+        server.snapshot = snapshot(board = false)
+        show()
+        shown("Three things need you.")
+        rule.onAllNodesWithTag(FOR_YOU_TAB).fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+        rule.onNodeWithTag(COMPOSER_ACTIONS).assertIsDisplayed()
+    }
+
+    @Test
+    fun opensOnTheFirstQuestionWithItsAnswers() {
+        show()
+        shown("Build the cart card like this?")
+        rule.onNodeWithText("3 for you").assertIsDisplayed()
+        rule.onNodeWithText("1 of 3").assertIsDisplayed()
+        rule.onNodeWithText("2 pictures").assertIsDisplayed()
+        rule.onNodeWithText("shop’s pick").assertIsDisplayed()
+        rule.onNodeWithText("It is the one you liked, with the price higher up.").assertIsDisplayed()
+        rule.onNodeWithText("What you said · in Shop: cards").assertIsDisplayed()
+        rule.onAllNodesWithTag(COMPOSER_ACTIONS).fetchSemanticsNodes().let { assertTrue("the answers are in its place", it.isEmpty()) }
+        shot("question-light")
+        // One tap away, and as it always was.
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        shown("Three things need you.")
+        rule.onNodeWithTag(COMPOSER_ACTIONS).assertIsDisplayed()
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        shown("Build the cart card like this?")
+    }
+
+    @Test
+    fun aTapAnswersAndCanBeTakenBack() {
+        show()
+        shown("Build the cart card like this?")
+        rule.mainClock.autoAdvance = false
+        tap("Yes, build it")
+        rule.mainClock.advanceTimeBy(300)
+        rule.onNodeWithTag(HOLD_BAR).assertIsDisplayed()
+        inside(HOLD_BAR, "“Yes, build it” goes to shop in").assertIsDisplayed()
+        // The next one is there already.
+        rule.onNodeWithText("Fix these three tickets now?").assertIsDisplayed()
+        rule.onNodeWithText("1 of 2").assertIsDisplayed()
+        shot("hold-light")
+        tap("Undo")
+        rule.mainClock.autoAdvance = true
+        shown("Build the cart card like this?")
+        rule.onNodeWithText("1 of 3").assertIsDisplayed()
+        assertEquals(emptyList<String>(), replies)
+        // Leaving sends it at once.
+        tap("Yes, build it")
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        until("sent") { replies.isNotEmpty() }
+        assertEquals(listOf("Q1: 1"), replies)
+        // Sent is not taken, and says so until a newer list drops it.
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        rule.onNodeWithTag(PLACE).performClick()
+        shown("“Yes, build it” is on its way to shop since")
+        rule.onNodeWithText("Build the cart card like this?").performClick()
+        gone(QUESTIONS_SHEET)
+        rule.onNodeWithText("On its way").assertIsDisplayed()
+        shot("on-its-way-light")
+        writes(tickets, unprepared)
+        until("taken") { rule.onAllNodesWithText("Build the cart card like this?").fetchSemanticsNodes().isEmpty() }
+        shown("Fix these three tickets now?")
+        assertEquals(1, replies.size)
+    }
+
+    @Test
+    fun theListHasEveryQuestionAndWhatThereIsToSee() {
+        show()
+        shown("Build the cart card like this?")
+        rule.onNodeWithTag(PLACE).performClick()
+        tagged(QUESTIONS_SHEET)
+        inside(QUESTION_LIST, "2 pictures").assertIsDisplayed()
+        inside(QUESTION_LIST, "3 tickets").assertIsDisplayed()
+        inside(QUESTION_LIST, "Asked by Shop: release itself, not prepared by shop").assertIsDisplayed()
+        shot("list-light")
+        rule.onNode(hasText("Which bundle id should the test build use?") and hasAnyAncestor(hasTestTag(QUESTION_LIST))).performClick()
+        gone(QUESTIONS_SHEET)
+        rule.onNodeWithText("3 of 3").assertIsDisplayed()
+        rule.onNodeWithText("Suggested").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Next question").assertIsNotEnabled()
+        rule.onNodeWithContentDescription("Previous question").performClick()
+        shown("SHOP-2")
+        shot("tickets-light")
+    }
+
+    @Test
+    fun ownWordsStayUntilTheyArrived() {
+        server.refusal = "the disk of mini-1 is full"
+        show()
+        shown("Build the cart card like this?")
+        rule.onNodeWithTag(OWN_WORDS).performTextInput("Only with the price on top")
+        rule.onNodeWithContentDescription("Send").performClick()
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        until("tried") { replies.isNotEmpty() }
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        tagged(FAILED_BAR)
+        shot("failed-light")
+        inside(FAILED_BAR, "Show").performClick()
+        shown("Build the cart card like this?")
+        shown("Only with the price on top")
+        server.refusal = null
+        rule.onNode(hasText("Send again") or hasText("Try again")).performClick()
+        until("again") { replies.size == 2 }
+        assertEquals(listOf("Q1: Only with the price on top", "Q1: Only with the price on top"), replies)
+        writes(tickets, unprepared)
+        until("taken") { rule.onAllNodesWithText("Build the cart card like this?").fetchSemanticsNodes().isEmpty() }
+    }
+
+    @Test
+    fun aQuestionThatWentSaysSo() {
+        show()
+        shown("Build the cart card like this?")
+        rule.onNodeWithTag(OWN_WORDS).performTextInput("Not yet")
+        writes(tickets, unprepared)
+        shown("No longer asked. What you typed was not sent.")
+        shot("unsent-light")
+        tap("Put in chat")
+        tagged(COMPOSER_ACTIONS)
+        rule.onNodeWithTag(COMPOSER_FIELD).assertExists()
+        shown("Not yet")
+        writes(unprepared)
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        shown("Which bundle id")
+        tagged(NOTICE_BAR)
+        assertEquals(emptyList<String>(), replies)
+    }
+
+    @Test
+    fun nothingWaitingIsCalmAndHasTheComposer() {
+        server.with()
+        server.snapshot = snapshot(waiting = 0)
+        show()
+        tagged(CALM)
+        rule.onNodeWithText("Nothing waits for you").assertIsDisplayed()
+        rule.onNodeWithText("For you").assertIsDisplayed()
+        rule.onNodeWithTag(COMPOSER_ACTIONS).assertIsDisplayed()
+        shot("calm-light")
+        writes(cards)
+        shown("Build the cart card like this?")
+    }
+
+    @Test
+    fun offlineKeepsTheListAndTurnsAnswersOff() {
+        show()
+        shown("Build the cart card like this?")
+        rule.onNodeWithText("No").assertIsEnabled()
+        server.push(snapshot(online = false))
+        shown("answers are off")
+        rule.onNodeWithText("Build the cart card like this?").assertIsDisplayed()
+        rule.onNodeWithText("No").assertIsNotEnabled()
+        rule.onNodeWithTag(OWN_WORDS).performTextInput("Later")
+        shot("offline-light")
+        server.push(snapshot())
+        until("on") { rule.onAllNodesWithText("answers are off", substring = true).fetchSemanticsNodes().isEmpty() }
+        rule.onNodeWithText("Later", substring = false, useUnmergedTree = true).let { shown("Later") }
+        assertEquals(emptyList<String>(), replies)
+    }
+
+    @Test
+    fun picturesOpenWithTheAnswersUnderThem() {
+        show(ThemeMode.Dark)
+        shown("Build the cart card like this?")
+        until("the pictures") { rule.onAllNodesWithTag(PICTURE_STRIP).fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("2").performClick()
+        tagged(PICTURE_VIEWER)
+        shown("2 of 2 · The cart, empty")
+        rule.onNodeWithText("no picture here please").assertIsDisplayed()
+        rule.onNodeWithText("Yes, build it").assertIsDisplayed()
+        shot("viewer-dark")
+        tap("Hide")
+        rule.onNodeWithText("Yes, build it").assertDoesNotExist()
+        tap("shop is asking")
+        rule.onNodeWithContentDescription("In my own words").assertIsDisplayed()
+        // An answer goes on to the next question, not the next picture.
+        tap("Later")
+        gone(PICTURE_VIEWER)
+        shown("Fix these three tickets now?")
+    }
+
+    @Test
+    fun itsOwnQuestionComesFirst() {
+        val asks = """{"questions":[{"question":"Which color?","header":"Color","multiSelect":false,"options":[{"label":"Blue","description":""},{"label":"Red","description":""}]}]}"""
+        server = FakeServer(snapshot(), mapOf("shop" to chat + TranscriptEntry(3, "a2", role = "assistant", blocks = listOf(Block("tool_use", id = "q1", name = "AskUserQuestion", input = Json.parseToJsonElement(asks)))))).with(cards, tickets)
+        show()
+        tagged(QUESTION_CARD)
+        rule.onNodeWithText("shop asks this first").assertIsDisplayed()
+        rule.onNodeWithText("Which color?").assertIsDisplayed()
+        rule.onAllNodesWithTag(ANSWERS).fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+        shot("dialog-light")
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
+    fun noAnswerIsCutAtFontScale2() {
+        server.with(cards.replace("\"No\"", "\"$long\""))
+        show()
+        shown("Build the cart card like this?")
+        shot("question-fs2")
+        val option = rule.onNodeWithText(long, useUnmergedTree = true).performScrollTo()
+        val out = mutableListOf<TextLayoutResult>()
+        option.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(out)
+        assertTrue("all of it", !out.single().hasVisualOverflow)
+        rule.onNodeWithTag(OWN_WORDS).performScrollTo().assertIsDisplayed()
+        shot("question-fs2-end")
+    }
+
+    @Test
+    @Config(qualifiers = "w851dp-h882dp-xhdpi")
+    fun unfoldedTheListStandsBesideTheQuestion() {
+        show()
+        shown("Question 1 of 3")
+        // Its own two panes, not a third beside the sessions.
+        rule.onNodeWithText("3 questions for you").assertDoesNotExist()
+        inside(QUESTION_LIST, "Fix these three tickets now?").assertIsDisplayed()
+        inside(QUESTION_PANE, "Yes, build it").assertIsDisplayed()
+        shot("wide-light")
+        // A picture takes the list's place, and the answers stay beside it.
+        rule.onAllNodesWithText("1").onFirst().performClick()
+        tagged(PICTURE_VIEWER)
+        inside(QUESTION_PANE, "Yes, build it").assertIsDisplayed()
+        shot("wide-viewer-light")
+        rule.onNodeWithContentDescription("Back to the question").performClick()
+        inside(QUESTION_LIST, "Fix these three tickets now?").performClick()
+        shown("Question 2 of 3")
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        shown("Three things need you.")
+        inside(QUESTION_LIST, "Fix these three tickets now?").assertIsDisplayed()
+        shot("wide-chat-light")
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        // The session that asks opens over this one, and back returns.
+        inside(QUESTION_LIST, "Build the cart card").performClick()
+        rule.onNode(hasText("Shop: cards") and hasAnyAncestor(hasTestTag(QUESTION_PANE))).performClick()
+        until("the other session") { rule.onAllNodesWithTag(QUESTION_PANE).fetchSemanticsNodes().isEmpty() }
+        rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        shown("Question 1 of 3")
+    }
+
+    @Test
+    @Config(qualifiers = "w851dp-h882dp-xhdpi")
+    fun unfoldedInTheDark() {
+        show(ThemeMode.Dark)
+        shown("Question 1 of 3")
+        shot("wide-dark")
+    }
+}
