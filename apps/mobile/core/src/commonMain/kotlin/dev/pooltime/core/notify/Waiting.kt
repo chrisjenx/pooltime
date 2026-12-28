@@ -192,7 +192,7 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
             }
             val w = Wait(
                 blocked, flags, flagUp, alerts, board,
-                open = open > 0 || board?.gone != null || (asks && ofBoard),
+                open = open > 0 || board?.gone != null,
                 told = if (blocked && alerts) question else told,
                 at = at,
             )

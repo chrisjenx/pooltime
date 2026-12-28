@@ -140,12 +140,13 @@ class SessionsRepositoryTest {
         val job = backgroundScope.launch { runCatching { repo.reply("a", "The first") } }
         runCurrent()
         fun shown() = repo.state.value.snapshot!!.sessions.single()
-        assertEquals(Group.Working, stateGroup(shown()))
-        assertNull(shown().with)
-        // Not the agent's word yet: no answer is known to have been read.
-        assertTrue(shown().unsettled)
+        val replied = shown()
         gate.complete(Unit)
         job.join()
+        assertEquals(Group.Working, stateGroup(replied))
+        assertNull(replied.with)
+        // Not the agent's word yet: no answer is known to have been read.
+        assertTrue(replied.unsettled)
         assertEquals("shop lead", shown().with?.name)
         assertTrue(!shown().unsettled)
     }

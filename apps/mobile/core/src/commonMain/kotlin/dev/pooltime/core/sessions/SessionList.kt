@@ -271,7 +271,7 @@ fun summarySpoken(s: FleetSession): String? = s.with?.let { summary(s, withSpoke
 fun summaryIn(s: FleetSession, fits: (String) -> Boolean): String {
     val whole = summary(s)
     val name = s.with?.name?.let(::oneLine).orEmpty()
-    if (name.length <= NAME_LEAST || fits(whole)) return whole
+    if (fits(whole)) return whole
     fun at(room: Int) = summary(s, withLine(s, room))
     var short = NAME_LEAST
     var long = name.length

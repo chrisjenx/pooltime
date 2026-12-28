@@ -258,8 +258,10 @@ class WaitingTest {
                 // Another one that came up meanwhile is.
                 f.snap(gone)
                 assertEquals(listOf("Which table?"), f.next(which.copy(needs = "Which table?")), how)
-                f.snap(gone)
-                now += 60 * 60_000
+                repeat(2) {
+                    f.snap(gone)
+                    now += 35 * 60_000
+                }
                 f.snap(gone)
                 assertEquals(1, f.next(which.copy(needs = "Which table?")).size, "$how: forgotten after an hour")
             }
