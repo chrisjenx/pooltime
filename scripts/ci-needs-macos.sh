@@ -7,7 +7,8 @@
 # CI (`.github/workflows/ci.yml`) asks this first. Linux always runs everything.
 #
 # Not needed on macOS:
-# - the docs: scripts/check-docs.sh runs their commands on Linux;
+# - the docs: scripts/check-docs.sh runs their commands on Linux, and on macOS with the next change
+#   that needs it, so before a release. Keep `sh run` blocks to what works on both;
 # - the phone app: its Rust side (tests/it/mobile_fixtures.rs) compares files, the same on Linux,
 #   and the app has its own macOS job (mobile.yml);
 # - workflows that say nothing about the Rust checks;

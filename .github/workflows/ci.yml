@@ -49,8 +49,9 @@ jobs:
     name: check (${{ matrix.os }})
     needs: plan
     runs-on: ${{ matrix.os }}
-    # On main, one macOS job runs and only the newest one waits: with several merges in a row it
-    # tests them all, and the ones between show as cancelled. Everything else is a group of its own.
+    # On main, one macOS job runs and only the last one queued waits: with several merges in a row
+    # it tests them all, and the ones between show as cancelled (AGENTS.md, "macOS in CI").
+    # Everything else is a group of its own.
     concurrency:
       group: ${{ github.ref == 'refs/heads/main' && matrix.os == 'macos-latest' && 'ci-main-macos' || format('ci-{0}-{1}', github.run_id, matrix.os) }}
       cancel-in-progress: false
@@ -72,9 +73,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Compiling pooltime takes up to 10 GB (#444) and the macOS runners have 7: without line tables
-      # it takes a minute less. A panic still says where it happened; only backtraces lose their lines. Set
-      # after the cache, whose key holds these variables.
+      # Compiling pooltime takes up to 10 GB (#444) and the macOS runners have 7: without line
+      # tables it takes a minute less. A panic still says where it happened; only backtraces lose
+      # their lines. Set after the cache, whose key holds these variables.
       - name: no debug info
         if: runner.os == 'macOS'
         run: echo CARGO_PROFILE_DEV_DEBUG=none >> "$GITHUB_ENV"
