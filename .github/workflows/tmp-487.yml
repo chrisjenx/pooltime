@@ -1,0 +1,51 @@
+# Temporary (#487), removed before the pull request is ready.
+name: tmp-487
+on:
+  push:
+    branches: [fix/cleanup-mounts-race]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: beside churn
+        shell: bash {0}
+        run: |
+          uname -rm; nproc
+          rustc -O -o "$RUNNER_TEMP/churn" .github/probe/churn.rs || exit 1
+          bin=$(cargo test --lib --no-run --message-format=json | python3 -c 'import json,sys
+          for l in sys.stdin:
+              m=json.loads(l)
+              if m.get("executable") and m.get("target",{}).get("name")=="pooltime": print(m["executable"])' | tail -1)
+          [ -n "$bin" ] || exit 1
+          forks() { awk '/^processes/{print $2}' /proc/stat; }
+          for rate in 100 500 2000; do
+            "$RUNNER_TEMP/churn" $rate > /dev/null & churn=$!
+            sleep 2
+            echo "LOOKS == asked for $rate a second"
+            f=$(forks); t=$SECONDS
+            "$bin" --ignored --nocapture tmp_487 2>&1 | grep -a LOOKS
+            echo "LOOKS new processes and threads a second: $(( ($(forks)-f)/(SECONDS-t) ))"
+            fail=0; runs=0; end=$((SECONDS+120)); f=$(forks); t=$SECONDS
+            while [ $SECONDS -lt $end ]; do
+              runs=$((runs+1))
+              "$bin" fleet::agent::cleanup::temp:: > t.log 2>&1 || { fail=$((fail+1)); cat t.log >> failed.log; }
+            done
+            echo "TESTS temp: $fail of $runs runs failed, beside $(( ($(forks)-f)/(SECONDS-t) )) a second"
+            kill $churn; wait $churn 2>/dev/null
+          done
+          touch failed.log
+          grep -aoE 'panicked at [^ ]+' failed.log | sort | uniq -c | sed 's/^/TESTS /'
+          grep -aoE '"(mount points|open files) unknown"' failed.log | sort | uniq -c | sed 's/^/TESTS /'
+          true
