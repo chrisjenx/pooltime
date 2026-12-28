@@ -1452,7 +1452,7 @@ class BoardViewModelTest {
     }
 
     @Test
-    fun theMinuteOfQuietIsSeenInOneGo() = runTest {
+    fun theQuietIsSeenInOneGo() = runTest {
         suspend fun after(what: String, between: suspend Fleet.() -> Unit) {
             val f = Fleet(this)
             f.file = board(q("Q1"))
@@ -1479,9 +1479,28 @@ class BoardViewModelTest {
         after("its machine was away") { online = false; push(); online = true }
     }
 
+    @Test
+    fun aLookOfTwentySecondsAnHourLaterIsEnough() = runTest {
+        val f = Fleet(this)
+        f.file = board(q("Q1"))
+        val first = f.open()
+        f.works()
+        first.sent("Q1")
+        runCurrent()
+        f.repo.stop()
+        f.ends()
+        advanceTimeBy(60 * minute)
+        val vm = f.restart()
+        f.repo.start()
+        runCurrent()
+        assertTrue(vm.now.calm)
+        advanceTimeBy(20_000)
+        assertEquals("Q1", vm.shown)
+    }
+
     /** The app sees what the session does whether its questions are open or not. */
     @Test
-    fun theMinuteOfQuietCountsWithoutTheScreen() = runTest {
+    fun theQuietCountsWithoutTheScreen() = runTest {
         val f = Fleet(this)
         f.file = board(q("Q1"))
         val first = f.open()
