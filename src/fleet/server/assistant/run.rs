@@ -12061,6 +12061,7 @@ mod tests {
                 "session_model",
                 "respawn",
                 "ssh",
+                "reply_once",
                 "move",
                 "move_check"
             ]

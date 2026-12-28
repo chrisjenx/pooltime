@@ -446,6 +446,7 @@ mod tests {
             "rename",
             "order",
             "reply",
+            "reply_once",
             "files",
             "images",
             "peek",

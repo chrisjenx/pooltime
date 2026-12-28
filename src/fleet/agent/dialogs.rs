@@ -130,26 +130,29 @@ impl Dialogs {
     }
 
     /// The dialog of `session` that takes one text as its answer, by its id and its only question:
-    /// a hook waits beside it, or has an answer the session has not shown yet. `None` when there
-    /// is another number of dialogs or questions, or when it is not the one `only` names.
-    pub fn only_question(&self, session: &str, only: Option<&str>) -> Option<(String, Question)> {
-        let mut at: HashMap<String, Vec<Question>> = HashMap::new();
-        let handed = self.handed();
-        for (id, h) in handed.iter().filter(|(_, h)| h.session == session) {
-            at.insert(id.clone(), h.shown.clone());
+    /// the one a hook waits beside. For a reply that is sent `again` also one that was given an
+    /// answer which the session has not shown yet, as it may be this very one; any other reply is
+    /// a message of its own by then. `None` when there is another number of dialogs or questions,
+    /// or when it is not the one `only` names.
+    pub fn only_question(
+        &self,
+        session: &str,
+        only: Option<&str>,
+        again: bool,
+    ) -> Option<(String, Question)> {
+        let mut at: Vec<(String, Vec<Question>)> = {
+            let held = self.held();
+            let its = held.iter().filter(|(_, h)| h.session == session);
+            its.filter(|(_, h)| again || h.give.is_some())
+                .map(|(id, h)| (id.clone(), h.shown.clone()))
+                .collect()
+        };
+        if at.is_empty() && again {
+            let handed = self.handed();
+            let its = handed.iter().filter(|(_, h)| h.session == session);
+            at.extend(its.map(|(id, h)| (id.clone(), h.shown.clone())));
         }
-        drop(handed);
-        let held = self.held();
-        // The last hook's answer is about to show, so only a dialog that waits is meant.
-        if held.values().any(|h| h.session == session) {
-            at.clear();
-        }
-        for (id, h) in held.iter().filter(|(_, h)| h.session == session) {
-            at.insert(id.clone(), h.shown.clone());
-        }
-        drop(held);
-        let mut at = at.into_iter();
-        match (at.next(), at.next()) {
+        match (at.pop(), at.pop()) {
             (Some((id, mut questions)), None)
                 if questions.len() == 1 && only.is_none_or(|o| o == id) =>
             {

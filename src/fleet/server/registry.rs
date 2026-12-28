@@ -2013,7 +2013,8 @@ mod tests {
                 "home_folder",
                 "session_model",
                 "respawn",
-                "ssh"
+                "ssh",
+                "reply_once"
             ]
         );
         let v = serde_json::to_value(&snap).unwrap();
@@ -2030,7 +2031,8 @@ mod tests {
                 "home_folder",
                 "session_model",
                 "respawn",
-                "ssh"
+                "ssh",
+                "reply_once"
             ])
         );
         // An older server's snapshot has none: views offer no profile choice through it.

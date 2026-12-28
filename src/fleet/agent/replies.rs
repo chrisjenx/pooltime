@@ -182,8 +182,12 @@ impl Outgoing<'_> {
     /// Deliver it within `budget`: to the hook that waits beside the session's open question, or
     /// else through Claude Code's background service.
     pub async fn deliver(&self, budget: Duration) -> anyhow::Result<()> {
-        let until = Instant::now() + budget;
-        if self.to_hook().await? {
+        self.deliver_by(Instant::now() + budget, false).await
+    }
+
+    /// `again`: it was tried before, and has not shown in the session.
+    async fn deliver_by(&self, until: Instant, again: bool) -> anyhow::Result<()> {
+        if self.to_hook(again).await? {
             crate::fleet::claude::model::note_reply(self.session);
             return Ok(());
         }
@@ -198,11 +202,12 @@ impl Outgoing<'_> {
     /// service would answer that too, but not while something else is open in front of it (a
     /// subagent's permission prompt, say): then Claude Code queues the words behind the question,
     /// which goes on waiting for an answer.
-    async fn to_hook(&self) -> anyhow::Result<bool> {
+    async fn to_hook(&self, again: bool) -> anyhow::Result<bool> {
         if self.text.trim().is_empty() || slash_command(self.text) {
             return Ok(false);
         }
-        let Some((id, question)) = self.dialogs.only_question(self.session, self.dialog) else {
+        let asked = self.dialogs.only_question(self.session, self.dialog, again);
+        let Some((id, question)) = asked else {
             return Ok(false);
         };
         let Ok(transcript) = self.cli.transcript_file(self.session, None).await else {
@@ -277,8 +282,7 @@ impl Outgoing<'_> {
             }
         }
         book.trying(id, self.session, tried.map_or(now, |(since, _)| since))?;
-        let left = until.saturating_duration_since(Instant::now());
-        let e = match self.deliver(left).await {
+        let e = match self.deliver_by(until, tried.is_some()).await {
             Ok(()) => {
                 self.keep(book.sent(id, self.session, now_ms()));
                 return Ok(None);
@@ -505,6 +509,27 @@ mod tests {
             r.unwrap();
             assert!(s.sent().is_empty(), "nothing beside it");
         }
+    }
+
+    /// The same words again, meant as a message: they are not taken for the answer before them.
+    #[tokio::test]
+    async fn the_words_of_an_answer_can_be_said_again() {
+        let s = Session::new().await;
+        let c = s.asks(json!([color()])).await;
+        let session = async {
+            heard(c).await;
+            until(|| s.rig.marked().is_none()).await;
+            // The session has not shown the first one yet, and then has.
+            s.once("b", "Blue", None).await.unwrap();
+            s.rig.answered("t1", json!({"Which color?": "Blue"}));
+            s.once("c", "Blue", None).await.unwrap();
+        };
+        let (r, ()) = tokio::join!(s.once("a", "Blue", None), session);
+        r.unwrap();
+        assert_eq!(s.sent(), ["Blue", "Blue"]);
+        // The first one, sent again: it was in the dialog.
+        s.once("a", "Blue", Some(5)).await.unwrap();
+        assert_eq!(s.sent().len(), 2);
     }
 
     #[tokio::test]
