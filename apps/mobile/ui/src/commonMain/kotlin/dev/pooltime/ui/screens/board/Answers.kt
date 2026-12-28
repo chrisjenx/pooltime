@@ -207,13 +207,16 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
         // The keyboard takes half the screen: the question stays, the options are back with it gone.
         if (!typing) {
             if (picked != null) {
-                Option(picked, on, filled = true, marked = given?.option == picked.label, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.fillMaxWidth(), showDescription = !viewer) { actions.onPick(q, picked) }
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                    Option(picked, on, filled = true, marked = given?.option == picked.label, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.weight(1f), showDescription = !viewer) { actions.onPick(q, picked) }
+                    if (!writing) Pencil { writing = true }
+                }
             }
             if (q.why.isNotBlank() && !viewer) {
                 Text(q.why, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Spacing.xs))
             }
-            if (others.isNotEmpty() || !writing) {
-                Others(others, pencil = !writing, showDescription = !viewer, onWrite = { writing = true }) { o, m ->
+            if (others.isNotEmpty() || (picked == null && !writing)) {
+                Others(others, pencil = picked == null && !writing, showDescription = !viewer, onWrite = { writing = true }) { o, m ->
                     Option(o, on, filled = false, marked = given?.option == o.label, modifier = m, showDescription = !viewer) { actions.onPick(q, o) }
                 }
             }
@@ -224,7 +227,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
 
 /**
  * The options besides the pick: two share a row where both labels fit on one line there; a longer
- * one has a row of its own and wraps. [pencil]: the way to one's own words, at the end of the last.
+ * one has a row of its own and wraps. [pencil]: the way to one's own words at the end of the last.
  */
 @Composable
 private fun Others(others: List<BoardOption>, pencil: Boolean, showDescription: Boolean, onWrite: () -> Unit, option: @Composable (BoardOption, Modifier) -> Unit) {
@@ -248,20 +251,24 @@ private fun Others(others: List<BoardOption>, pencil: Boolean, showDescription: 
                 Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
                     row.forEach { option(it, Modifier.weight(1f).fillMaxHeight()) }
                     if (pencil && i == maxOf(rows.lastIndex, 0)) {
-                        Surface(
-                            onClick = onWrite,
-                            shape = OptionShape,
-                            color = Color.Transparent,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier.heightIn(min = 48.dp).width(PencilWidth).fillMaxHeight(),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.Edit, "In my own words", Modifier.size(20.dp)) }
-                        }
+                        Pencil(onWrite)
                     }
                 }
             }
         }
     }
+}
+
+/** The way to one's own words where the field isn't shown yet. */
+@Composable
+private fun Pencil(onClick: () -> Unit) = Surface(
+    onClick = onClick,
+    shape = OptionShape,
+    color = Color.Transparent,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    modifier = Modifier.heightIn(min = 48.dp).width(PencilWidth).fillMaxHeight(),
+) {
+    Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.Edit, "In my own words", Modifier.size(20.dp)) }
 }
 
 private val PencilWidth = 56.dp

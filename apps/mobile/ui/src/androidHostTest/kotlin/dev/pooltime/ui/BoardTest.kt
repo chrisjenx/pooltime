@@ -369,7 +369,7 @@ class BoardTest {
         server = FakeServer(snapshot(), mapOf("shop" to chat + TranscriptEntry(3, "a2", role = "assistant", blocks = listOf(Block("tool_use", id = "q1", name = "AskUserQuestion", input = Json.parseToJsonElement(asks)))))).with(cards, tickets)
         show()
         tagged(QUESTION_CARD)
-        rule.onNodeWithText("shop asks this first").assertIsDisplayed()
+        rule.onNodeWithText("shop’s own question comes first, then these").assertIsDisplayed()
         rule.onNodeWithText("Which color?").assertIsDisplayed()
         rule.onAllNodesWithTag(ANSWERS).fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
         shot("dialog-light")

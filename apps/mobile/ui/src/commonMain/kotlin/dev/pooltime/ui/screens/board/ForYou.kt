@@ -187,7 +187,7 @@ private fun NoListYet(ui: BoardUi, onRetry: () -> Unit) {
 private fun ListLead(ui: BoardUi, dialog: Boolean) {
     if (!dialog) return CalmHeader(ui)
     Text(
-        "${ui.name} asks this first",
+        "${ui.name}’s own question comes first, then these",
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.SemiBold,
         color = LocalStatusColors.current.needsInput,
