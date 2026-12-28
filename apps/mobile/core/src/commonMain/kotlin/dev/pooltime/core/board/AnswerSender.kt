@@ -8,6 +8,7 @@ import dev.pooltime.core.outbox.Surroundings
 import dev.pooltime.core.outbox.WaitsOn
 import dev.pooltime.core.outbox.Why
 import dev.pooltime.core.outbox.deliveryOf
+import dev.pooltime.core.outbox.heldByQuestion
 import dev.pooltime.core.repo.SessionsState
 import dev.pooltime.core.sessions.offlineMark
 import dev.pooltime.core.util.nowMs
@@ -53,16 +54,20 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
     fun where(id: String): Pair<AnswerStep, String?>? {
         val m = find(id) ?: return null
         val s = fleet.value
-        val at = Surroundings(
-            s.snapshot?.sessions?.firstOrNull { it.sessionId == m.session }, offlineMark(s.snapshot, m.session), s.link,
-            question = false, open = null, reaches = false, now = clock(),
-        )
+        val session = s.snapshot?.sessions?.firstOrNull { it.sessionId == m.session }
+        val now = clock()
+        val first = outbox.messages.value.firstOrNull {
+            it.session == m.session && (it.state == OutState.Sending || (it.state == OutState.Waiting && (it.card != null || session?.let { s -> heldByQuestion(it, s, now) } != true)))
+        }
+        val at = Surroundings(session, offlineMark(s.snapshot, m.session), s.link, question = false, open = null, reaches = false, now = now, first = first?.id)
         return when (val d = deliveryOf(m, at)) {
             Delivery.Sending -> AnswerStep.Sending to null
             is Delivery.Waiting -> AnswerStep.Waiting to when (val on = d.on) {
                 WaitsOn.Connection -> "once this phone is connected again"
                 is WaitsOn.Machine -> "once ${on.name} is back"
                 WaitsOn.Question -> "once its own question is answered"
+                WaitsOn.Turn -> "after your message before it"
+                is WaitsOn.Access -> "once this phone has access again"
                 // Only what answers a question of its own waits for its conversation.
                 WaitsOn.Conversation, is WaitsOn.Another -> "with the next try"
             }

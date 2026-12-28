@@ -332,6 +332,10 @@ class BoardViewModelTest {
         assertEquals(AnswerStep.Waiting, vm.answer("Q1")?.step)
         assertEquals("“make it blue” is kept on this phone and goes to shop with the next try", standLine(vm.now.items.first { it.id == "Q1" }, "shop", 0))
         assertEquals(listOf("Q2", "Q3"), vm.now.asks.map { it.id })
+        vm.yes("Q2")
+        vm.leave()
+        runCurrent()
+        assertEquals("after your message before it", vm.answer("Q2")?.why)
         f.replyStatus = HttpStatusCode.OK
         f.replyBody = """{"machine":"mini-1","result":{"ok":true}}"""
         // The app being closed in between changes nothing.
