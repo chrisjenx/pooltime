@@ -2403,7 +2403,7 @@ VIEW has no registered devices (register in the app under Settings > Notificatio
 > command only says so. The text below goes together with the code.
 >
 > - A question in the text of a finished or still working session is no longer listed or pushed.
-> - A push that a server held back at `safe` or above at the moment of the upgrade isn't sent again. Its session is
+> - A push that a server held back at `safe` or above at the moment of the upgrade is not sent. Its session is
 >   under Needs input.
 > - A `[fleet.assistant]` table still loads and is kept when the config is saved; the fleet server logs once at start
 >   that `enabled` does nothing. What the Assistant stored is still deleted after `retention`.
