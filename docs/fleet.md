@@ -839,51 +839,59 @@ It is off until you turn it on. Turned off again, it counts at once, without a r
 once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. The
 phone app doesn't have the two buttons yet, and only names the session as one that needs input, as always.
 
-**In `pooltime view`.** `Space` on a session that stands at such a prompt shows who asks, the whole call, and three
-choices in place of the peek box; a click on a link to that session does too.
+**In `pooltime view`.** Rest the cursor on a session that stands at such a prompt, and a box over the new-session line
+shows who asks and the call:
 
 ```
 ╭───────────────────────────────────────────────╮
-│ Cards wants to run a command                  │
-│ 1 of 3 · 3rd time in 10 min, the same as you  │
-│ allowed 4m ago                                │
+│ Cards wants to run a command           1 of 3 │
+│ same as you allowed 4m ago                    │
 │                                               │
 │ git push                                      │
-│                                               │
 │ It says: Push the branch                      │
 │                                               │
 │   Allow once                                  │
 │   Deny                                        │
-│   Open the session ↗                          │
 ╰───────────────────────────────────────────────╯
-  ↓ to choose · esc to close
+  tab to answer · enter opens the session
 ```
+
+It takes at most a third of the window, and no key but `Tab`: the list, the new-session line, `Enter` and `→` work as ever.
+It goes when the cursor or the prompt does. `Tab`, with nothing typed, steps in:
+
+- If all of the call was on the screen for half a second, Allow is picked, and `Enter` allows it. So a short call is
+  `Tab`, `Enter`.
+- If not, the box grows and you read on, from the first line that wasn't there yet.
+
+`Space`, or a click on the box, steps in with nothing picked. In the box:
 
 | Key | |
 |---|---|
-| `↓`, `↑` | read on or back a line, and past the last line go through the choices; `↑` at the top goes to Deny |
+| `↓` or `Tab`, `↑` | read on or back a line, and past the last line go through the choices; `↑` at the top goes to Deny |
 | `Space`, `PgDn`, `PgUp` | a page; on Deny a space is a part of your words |
 | typing, on Deny | a few words for the session, sent with the Deny (`Shift+Enter` for a new line); while there are any, there is no Allow |
 | `Enter` | do what is picked: the line under the box says what that is |
-| `Esc` | close it, with nothing sent |
+| `→` | open the session |
+| `Esc` | back to the list, with nothing sent |
 
 There is no undo, so nothing is quick by accident:
 
-- Nothing is picked when a prompt comes up, and `Enter` does nothing then. No letter or number answers. A click on a choice
-  is that choice and `Enter`. In the first half second nothing is sent.
-- Allow can't be picked before the last line was on the screen. In a window too small to read in there are no choices.
-- A call that can't be shown whole has no Allow, only the way to the session and Deny.
+- Only `Tab` picks an Allow by itself, and only after that half second, which starts again with every other prompt. No
+  letter or number answers. In the box a click on a choice is that choice and `Enter`. `Enter` twice doesn't answer the
+  next prompt as well.
+- Allow can't be picked before the last line was on the screen. A window too small for that has no choices.
+- A call that can't be shown whole has no Allow: there are its first lines, the way to the session, and Deny.
 - Lines that seem to delete something for good are red and counted, and Allow names them (`Allow once, with the 2
   deletes`). It is a help for the eye: a line that isn't marked may still delete. Letters that may only look like others
   are marked in amber (after the first 200 it says `and more, not marked`), and so are blanks at the end of a line.
   Characters that don't show, or have no width, are spelled out, as in `<U+200B>`.
-- When a prompt is answered somewhere else while you read it, the box says so and has no choices any more. The next one
-  comes with `Enter`, never by itself.
+- When a prompt is answered somewhere else while you are in its box, the box says `It was answered already.` in place of
+  the call. The next one comes with `Enter`, never by itself.
 
-What came of your answer is said in one line over the next prompt, and no more than is known: `taken, it works again`
-only when the session went on with it, and `sent, but nothing shows that it was taken` when that isn't sure. Where
-the machine or the fleet server is too old for this, or the setting is off, the peek box is what it always was, and
-`Enter` opens the session.
+What came of your answer is one line over the next prompt, and no more than is known: `✓ Cards allowed, it runs` only
+when the session went on with it, and `– Cards: sent, not confirmed, look there` when that isn't sure. Where
+the machine or the fleet server is too old for this, or the setting is off, no box shows by itself, the peek box is what
+it always was, and `Enter` opens the session.
 
 **For other views.** As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
 prompt. (An older pooltime's is let go at once: it couldn't say whether it used an answer.) A session has
@@ -964,6 +972,9 @@ call is done, or that it worked.
 | `409`, `code: "offline"` | the session's machine can't be reached; nothing was sent |
 | `404` | no machine has that session; with `code: "offline"` it is on one that is away |
 | `504`, `code: "unsure"` | it was sent, and nothing showed that the session took it: look there first |
+
+`unsure` is also what a good Allow gets when the session stands at a second prompt while the allowed call still runs after
+10 s: nothing tells that apart from an Allow that wasn't taken.
 
 No answer to the `POST` at all, because the connection broke, is as `unsure`: the session may have taken it. Don't send it
 again, ask what stands there now. Sent twice, the second one is `answered_first` or `moved_on` though the first was yours.
@@ -1295,8 +1306,8 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
 
 ### Quick reply, pins, order, removal
 
-- **Allow and Deny:** on a session at a permission prompt, `Space` shows what it asks, if its machine has
-  [that turned on](#allow-and-deny-from-a-view).
+- **Allow and Deny:** on a session at a permission prompt a box shows what it asks, and `Tab` answers it, if its
+  machine has [that turned on](#allow-and-deny-from-a-view).
 - **Reply:** `Space` opens the peek box. Type and press `Enter` to send the text to the session,
   the way Claude Code's peek box does. With nothing typed, `Enter` or `→` opens the session.
   The reply completes as that session's own prompt would: `/` as its first word lists the slash

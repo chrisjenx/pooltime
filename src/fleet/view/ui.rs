@@ -1444,7 +1444,6 @@ fn words_from(app: &App, line: &str, col: usize) -> usize {
     col.saturating_sub(same).max(indent)
 }
 
-/// The peek box's tallest height in `area` (see [`layout`]).
 /// The rows a box beside the list and the input may have: a third of the window, and less where that
 /// leaves the list too few.
 fn beside_room(area: Rect, help: u16, input: usize) -> u16 {
@@ -1453,6 +1452,7 @@ fn beside_room(area: Rect, help: u16, input: usize) -> u16 {
     (area.height / 3).min(area.height.saturating_sub(used))
 }
 
+/// The peek box's tallest height in `area` (see [`layout`]).
 fn peek_room(area: Rect, help: u16) -> u16 {
     let foot = help.max(1);
     area.height
@@ -1460,10 +1460,9 @@ fn peek_room(area: Rect, help: u16) -> u16 {
         .max(5)
 }
 
-/// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
+/// `peek` is the peek box's wanted height (when it shows) and whether it is beside the input; `input` the bottom input's line count,
 /// `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
 /// An `input` of no lines takes its rules with it (most of the Assistant mode has none).
-/// `peek`: the rows of the box, and whether it is beside the input.
 fn layout(
     area: Rect,
     help: u16,
