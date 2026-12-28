@@ -9,6 +9,7 @@ pub mod local_pool;
 pub mod mcp;
 pub mod moves;
 pub mod needs_you;
+pub mod notices;
 pub mod peers;
 pub mod pin_order;
 pub mod placement;
@@ -1707,6 +1708,7 @@ impl Hosted {
             assistant::run::prune_while_off(&state.settings);
         }
         automated::spawn(&state);
+        notices::spawn(&state);
         state.start_upload_sweeps();
         state.start_revoked_sweeps();
         state.start_move_ticks();

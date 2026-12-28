@@ -244,6 +244,7 @@ it is read by every session, in every project.
 | Fleet MCP instructions and tool descriptions | `src/fleet/server/routes/fleet_mcp.rs` |
 | Pool MCP instructions | `src/mcp/mod.rs` |
 | Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
+| Notices of the fleet server (abandoned worktrees) | `about_worktrees`, `src/fleet/server/notices.rs` |
 | Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) |
 
 Installed copies of the fleet rule and the guard rules are upgraded only from texts pooltime

@@ -4776,6 +4776,25 @@ limit. A pinned
 session keeps its worktree. The session stays listed, and its row says
 `worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their limit.
 
+**Abandoned worktrees.** One in a `.claude/worktrees/` that no session has, that nobody changed
+anything in for a day, and that holds something cleanup never deletes (uncommitted changes, commits on
+a detached HEAD, a paused rebase, a `.env`) needs someone to look. The fleet server tells the project's
+assistant session of it: what each one is, where, and what it holds. The assistant finds out what it is,
+saves what is worth keeping and removes the rest; unsaved work it never throws away without asking you.
+
+- A project's assistant is the one session whose live board ([`manages`](#a-sessions-board)) looks
+  after sessions of that GitHub repo in its own profile, wherever it works itself. With none (its board
+  is older than 10 minutes, or it looks after nobody there now), or more than one, nobody is told:
+  `pooltime agent cleanup --dry-run` on the machine lists them.
+- It hears of a project's worktrees at most once a day, of ten at a time, and of each one once unless
+  something in it changed. Only while it runs and neither works nor waits for you: a notice never wakes
+  or restarts a session. The notice is marked as pooltime's, never as yours, and being told of a worktree
+  doesn't make it the assistant's. What was told is kept in `fleet.db`.
+- Nobody hears of a machine's worktrees while cleanup is off there: which sessions have them isn't looked
+  up then. Nor does an assistant in a profile whose `crossSessionInbound` isn't `accept`.
+- A process that works in one (an editor, a dev server) doesn't count as somebody using it here; the
+  notice asks the assistant to check for that before it removes one.
+
 **No-project folders** (`@home`): only direct children of `sessions_root` that carry a
 `.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a
 `sessions_root` that is a symlink is left alone). A folder goes to `sessions_root/.trash/` when its

@@ -213,7 +213,17 @@ impl Tracker {
             .map(|w| {
                 let in_use = w.contains_any(&cwds);
                 let idle = w.idle(now);
+                let abandoned = worktrees::abandoned(w, in_use, now);
+                let left = !abandoned.is_empty();
                 WorktreeInfo {
+                    project: left
+                        .then(|| crate::fleet::claude::prs::origin_cached(w.repo_path.to_str()?))
+                        .flatten(),
+                    changed_at: w.changed().filter(|_| left).and_then(|t| {
+                        let since = t.duration_since(UNIX_EPOCH).ok()?;
+                        u64::try_from(since.as_millis()).ok()
+                    }),
+                    abandoned,
                     repo: w.repo.clone(),
                     path: w.path.to_string_lossy().into_owned(),
                     branch: w.branch.clone(),
@@ -4020,6 +4030,98 @@ mod tests {
         assert!(wt.is_dir());
         assert_eq!(pass(nothing, None, hours(5)), "");
         assert!(!wt.exists());
+    }
+
+    #[test]
+    fn an_abandoned_worktree_is_reported_until_somebody_edits_in_it() {
+        let f = unlisted(&["w", "clean"]);
+        for wt in f.wt.values() {
+            std::fs::create_dir(wt.join("src")).unwrap();
+        }
+        let deep = f.wt["w"].join("src/new.rs");
+        std::fs::write(&deep, "x").unwrap();
+        let old = SystemTime::now() - 5 * DAY;
+        filetime::set_file_mtime(&deep, old.into()).unwrap();
+        for wt in f.wt.values() {
+            age(wt, 9 * DAY);
+        }
+        let mut t = Tracker::default();
+        let mut look = |claims| {
+            t.set_claims(claims);
+            t.set_worktrees(scan(&f.repos()));
+            let r = t.resources(&[], &CleanupConfig::default(), SystemTime::now());
+            let of = |n: &str| {
+                let path = f.wt[n].to_string_lossy();
+                r.worktrees.iter().find(|w| w.path == path).unwrap().clone()
+            };
+            (of("w"), of("clean"))
+        };
+        let nobody_has = Some(claims::Claims::default());
+        let (w, clean) = look(nobody_has.clone());
+        assert_eq!(w.abandoned, ["uncommitted changes"]);
+        let ms = old.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert_eq!(
+            w.changed_at.unwrap() / 1000,
+            ms / 1000,
+            "the deep edit's time"
+        );
+        assert!(clean.abandoned.is_empty() && clean.changed_at.is_none());
+        assert!(look(None).0.abandoned.is_empty(), "who has it is unknown");
+        std::fs::write(&deep, "y").unwrap();
+        assert!(look(nobody_has).0.abandoned.is_empty());
+    }
+
+    #[test]
+    fn an_abandoned_worktree_says_that_it_holds_an_ignored_env_file() {
+        let f = unlisted(&["env", "both", "gone"]);
+        for repo in f.repos().values() {
+            std::fs::write(
+                Path::new(repo).join(".git/info/exclude"),
+                ".claude/\n.env\n",
+            )
+            .unwrap();
+        }
+        let old = SystemTime::now() - 5 * DAY;
+        let put = |wt: &str, file: &str| {
+            let p = f.wt[wt].join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+            filetime::set_file_mtime(&p, old.into()).unwrap();
+            p
+        };
+        let env = put("env", "app/.env");
+        put("both", "app/.env");
+        put("both", "app/new.rs");
+        // A tracked file deleted from a folder deep in it.
+        let tracked = put("gone", "app/a.rs");
+        sh_git(&f.wt["gone"], &["add", "app/a.rs"]);
+        sh_git(&f.wt["gone"], &["commit", "-q", "-m", "a"]);
+        std::fs::remove_file(&tracked).unwrap();
+        std::fs::write(f.wt["gone"].join("app/keep"), "").unwrap();
+        std::fs::remove_file(f.wt["gone"].join("app/keep")).unwrap();
+        let app = |n: &str| f.wt[n].join("app");
+        for wt in f.wt.values() {
+            age(wt, 9 * DAY);
+        }
+        let mut t = Tracker::default();
+        let mut look = |n: &str| {
+            t.set_claims(Some(claims::Claims::default()));
+            t.set_worktrees(scan(&f.repos()));
+            let r = t.resources(&[], &CleanupConfig::default(), SystemTime::now());
+            let path = f.wt[n].to_string_lossy();
+            let w = r.worktrees.iter().find(|w| w.path == path).unwrap();
+            w.abandoned.clone()
+        };
+        assert_eq!(look("env"), [worktrees::LOCAL_FILES]);
+        assert_eq!(
+            look("both"),
+            [worktrees::LOCAL_FILES, "uncommitted changes"]
+        );
+        assert!(look("gone").is_empty(), "deleted just now");
+        filetime::set_file_mtime(app("gone"), old.into()).unwrap();
+        assert_eq!(look("gone"), ["uncommitted changes"]);
+        std::fs::write(&env, "y").unwrap();
+        assert!(look("env").is_empty(), "somebody changed it");
     }
 
     #[test]
