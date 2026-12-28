@@ -1,0 +1,137 @@
+package dev.pooltime.ui
+
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.Density
+import com.github.takahirom.roborazzi.captureScreenRoboImage
+import dev.pooltime.core.notify.AppForeground
+import dev.pooltime.core.proto.Cleanup
+import dev.pooltime.core.proto.DiskUse
+import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.Resources
+import dev.pooltime.core.repo.ThemeMode
+import dev.pooltime.core.util.nowMs
+import dev.pooltime.ui.screens.MACHINES_LINK
+import dev.pooltime.ui.screens.MACHINES_SHEET
+import org.junit.After
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.koin.compose.KoinIsolatedContext
+import org.koin.core.KoinApplication
+import org.koin.dsl.koinApplication
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/**
+ * The machines sheet behind the title's machine count. Screenshots go to
+ * `ui/build/outputs/roborazzi/machines/` with `-Proborazzi.test.record=true`.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w360dp-h780dp-xxhdpi")
+class MachinesSheetTest {
+    @get:Rule
+    val rule = createAndroidComposeRule<androidx.activity.ComponentActivity>()
+
+    private val gb = 1L shl 30
+
+    private fun machine(name: String, free: Long, uses: List<DiskUse>, vararg cleaned: Pair<Int, Cleanup>) = MachineInfo(
+        name = name,
+        online = true,
+        resources = Resources(
+            diskFreeBytes = free * gb,
+            diskTotalBytes = 994 * gb,
+            diskUse = uses,
+            cleaned = cleaned.map { (hours, c) -> c.copy(at = nowMs() - hours * 3_600_000L) },
+        ),
+    )
+
+    private val cache = Cleanup(path = "~/.gradle/caches/build-cache-1", bytes = 21 * gb, reason = "5130 entries not written to for 3 days")
+    private val tree = Cleanup(path = "~/git/app/.claude/worktrees/fix-login", bytes = 17 * gb, reason = "PR #42 merged")
+
+    private val half = machine(
+        "mini-1",
+        453,
+        listOf(
+            DiskUse("Gradle", 129 * gb, true), DiskUse("Worktrees", 126 * gb, true), DiskUse("Android emulators", 29 * gb),
+            DiskUse("Claude Code conversations", 20 * gb), DiskUse("Android SDK", 15 * gb), DiskUse("Xcode builds", 5 * gb, true),
+            DiskUse("Kotlin/Native", 4 * gb), DiskUse("Rust", 2 * gb),
+        ),
+        2 to cache, 5 to tree,
+    )
+    private val free = machine("mini-3", 520, listOf(DiskUse("Gradle", 40 * gb, true)), 6 to cache)
+    private val low = machine("mini-4", 61, listOf(DiskUse("Android emulators", 212 * gb), DiskUse("iOS simulators", 188 * gb), DiskUse("Gradle", 38 * gb, true)))
+    private val away = low.copy(name = "laptop", online = false)
+
+    private lateinit var koin: KoinApplication
+
+    /** The core module is one object for every test: its instances go with the app that made them. */
+    @After
+    fun tearDown() {
+        koin.close()
+        AppForeground.set(false)
+    }
+
+    private fun show(machines: List<MachineInfo>, theme: ThemeMode, fontScale: Float = 1f) {
+        koin = koinApplication { modules(FakeServer(FakeFleet.snapshot().copy(machines = machines)).modules(theme)) }
+        rule.activityRule.scenario.onActivity {
+            it.setContent {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
+                    KoinIsolatedContext(koin) { PooltimeApp() }
+                }
+            }
+        }
+        rule.waitUntil("the list", 10_000) { rule.onAllNodesWithTag(MACHINES_LINK).fetchSemanticsNodes().isNotEmpty() }
+        rule.waitForIdle()
+    }
+
+    private fun open(name: String) {
+        rule.onNodeWithTag(MACHINES_LINK).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag(MACHINES_SHEET).assertIsDisplayed()
+        captureScreenRoboImage("build/outputs/roborazzi/machines/$name.png")
+    }
+
+    @Test
+    fun a_tap_on_the_count_says_what_takes_the_disk() {
+        show(listOf(half, free), ThemeMode.Dark)
+        rule.onNodeWithText("Live · 2/2 machines").assertIsDisplayed()
+        rule.onAllNodesWithTag(MACHINES_SHEET).assertCountEquals(0)
+        open("half")
+        rule.onNodeWithText("46% free").assertIsDisplayed()
+        rule.onNodeWithText("453 GB free of 994 GB").assertIsDisplayed()
+        rule.onNodeWithText("Gradle 129 GB · Worktrees 126 GB · Xcode builds 5 GB").assertIsDisplayed()
+        // The one with half its disk free has no lists.
+        rule.onNodeWithText("52% free").performScrollTo().assertIsDisplayed()
+        rule.onAllNodesWithText("pooltime clears").assertCountEquals(1)
+    }
+
+    @Test
+    fun a_low_disk_shows_without_a_tap() {
+        show(listOf(low, free, away), ThemeMode.Dark)
+        captureScreenRoboImage("build/outputs/roborazzi/machines/low-title.png")
+        rule.onNodeWithText("Live · 2/3 machines · mini-4 disk low").assertIsDisplayed()
+        open("low")
+        rule.onAllNodesWithText("disk low").assertCountEquals(1)
+        rule.onNodeWithText("offline").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun at_a_large_font() {
+        show(listOf(low, half), ThemeMode.Light, 1.8f)
+        open("large-font")
+        rule.onNodeWithText("6% free").assertIsDisplayed()
+    }
+}

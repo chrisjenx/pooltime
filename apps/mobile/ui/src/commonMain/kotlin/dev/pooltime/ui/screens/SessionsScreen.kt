@@ -1,5 +1,10 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.core.machines.lowDisks
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
@@ -154,6 +159,7 @@ fun SessionsScreen(
     val haptics = rememberHaptics()
     var searching by remember { mutableStateOf(false) }
     var profileSheet by remember { mutableStateOf(false) }
+    var machinesSheet by remember { mutableStateOf(false) }
     // Ages tick without a new snapshot.
     var now by remember { mutableStateOf(nowMs()) }
     LaunchedEffect(Unit) {
@@ -188,7 +194,7 @@ fun SessionsScreen(
                     title = {
                         // The profile chip sits beside the title; the title gives way (ellipsis) first.
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.weight(1f, fill = false)) { BarTitle("Sessions", linkText(ui)) }
+                            Box(Modifier.weight(1f, fill = false)) { SessionsTitle(ui) { haptics.tap(); machinesSheet = true } }
                             if (ui.showSwitcher) {
                                 Spacer(Modifier.width(Spacing.s))
                                 ProfileChip(
@@ -228,6 +234,7 @@ fun SessionsScreen(
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
+        if (machinesSheet) MachinesSheet(ui.machines, now) { machinesSheet = false }
         if (profileSheet && ui.showSwitcher) {
             ProfileSheet(ui, onPick = {
                 haptics.tap()
@@ -324,6 +331,9 @@ const val KEPT_BAR = "kept-bar"
 
 /** Test tags: the profile chip in the title, a row's profile tag, a profile in the sheet, the counts row, an offline row. */
 const val PROFILE_CHIP = "profile-chip"
+
+/** The title, while a tap on it shows the machines. */
+const val MACHINES_LINK = "machines-link"
 const val OFFLINE_ROW = "offline-row"
 const val SESSIONS_COUNTS = "sessions-counts"
 const val PROFILE_TAG = "profile-tag"
@@ -433,6 +443,25 @@ private fun ProfileSheetRow(label: String, counts: String?, selected: Boolean, t
         colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
         modifier = Modifier.testTag(tag).selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
     )
+}
+
+/** The title over the connection's state; a tap opens the machines while it says how many there are. */
+@Composable
+private fun SessionsTitle(ui: SessionsUi, onMachines: () -> Unit) {
+    val text = linkText(ui)
+    if (ui.link != Link.Live) return BarTitle("Sessions", text)
+    val low = lowDisks(ui.machines)
+    val warn = LocalStatusColors.current.needsInput
+    val sub = buildAnnotatedString {
+        append(text)
+        if (low != null) {
+            append(" · ")
+            withStyle(SpanStyle(color = warn)) { append(low) }
+        }
+    }
+    Box(Modifier.testTag(MACHINES_LINK).clickable(onClickLabel = "Show the machines", role = Role.Button, onClick = onMachines)) {
+        BarTitle("Sessions", sub, underlined = text.indexOf("· ") + 2 until text.length)
+    }
 }
 
 private fun linkText(ui: SessionsUi): String = when (ui.link) {

@@ -10,7 +10,7 @@ use super::app::App;
 use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
 use crate::fleet::agent::usage::{DISPOSABLE, SIMULATOR};
-use crate::fleet::proto::{MachineInfo, UpdateProblem, UsageGroup};
+use crate::fleet::proto::{Cleanup, DiskUse, MachineInfo, UpdateProblem, UsageGroup};
 use crate::util::human_bytes;
 
 const INDENT: &str = "    ";
@@ -281,17 +281,47 @@ fn health(m: &MachineInfo, s: &Strain) -> Vec<(String, bool)> {
     if m.load.mem_pressure == Some(true) {
         out.push(("memory pressure".to_owned(), true));
     }
-    let r = &m.resources;
-    if let (Some(free), Some(total)) = (r.disk_free_bytes, r.disk_total_bytes) {
-        let pct = free as f64 * 100.0 / total.max(1) as f64;
-        let low = pct < 10.0;
-        let mut text = format!("disk {} free", human_bytes(free, true));
-        if low {
-            text.push_str(&format!(" ({pct:.0}%)"));
+    if let Some((free, share)) = disk_free(m) {
+        let mut text = format!("disk {} free", short_bytes(free));
+        if share < DISK_LOW {
+            text.push_str(&format!(" ({}%)", percent(share)));
         }
-        out.push((text, low));
+        out.push((text, share < DISK_LOW));
     }
     out
+}
+
+/// Below this share free, a disk needs a look.
+const DISK_LOW: f64 = 0.10;
+/// Below this share free, the screen says what takes the space.
+const DISK_HALF: f64 = 0.50;
+
+/// The machine's free disk space, in bytes and as a share of the disk.
+fn disk_free(m: &MachineInfo) -> Option<(u64, f64)> {
+    let (free, total) = (m.resources.disk_free_bytes?, m.resources.disk_total_bytes?);
+    Some((free, free as f64 / total.max(1) as f64))
+}
+
+/// In whole percent. Just under a limit never reads as the limit.
+fn percent(share: f64) -> u64 {
+    let near = (share * 100.0).round() as u64;
+    [DISK_LOW, DISK_HALF]
+        .into_iter()
+        .map(|limit| (limit, (limit * 100.0) as u64))
+        .find(|(limit, pct)| share < *limit && near >= *pct)
+        .map_or(near, |(_, pct)| pct - 1)
+}
+
+/// `29 GB`, `3.1 GB`, `5 GB`: a decimal only where it says something.
+fn short_bytes(n: u64) -> String {
+    let text = human_bytes(n, true);
+    let Some((value, unit)) = text.split_once(' ') else {
+        return text;
+    };
+    match value.parse::<f64>() {
+        Ok(v) if v >= 10.0 || value.ends_with(".0") => format!("{v:.0} {unit}"),
+        _ => text,
+    }
 }
 
 fn amber_if(on: bool) -> Style {
@@ -619,6 +649,10 @@ fn one_machine(
         }
         spans.push(Span::styled(text, amber_if(look)));
     }
+    // The disk is the health line's last part.
+    if let Some((_, share)) = disk_free(m).filter(|(_, s)| (DISK_LOW..DISK_HALF).contains(s)) {
+        spans.push(Span::raw(format!(" ({}%)", percent(share))));
+    }
     // Only an update that needs a look: behind, waiting, failed or blocked.
     if let Some(p) = failed {
         spans.push(Span::styled(format!(" · {}", failed_words(p)), amber));
@@ -680,9 +714,10 @@ fn one_machine(
     }
     out.push(Line::styled(line, grey()));
     housekeeping(app, m, now_ms, out);
+    disk_lines(m, now_ms, width, out);
 }
 
-/// Worktrees, open shells, shared files, deploy keys and the last cleanup.
+/// Worktrees, open shells, shared files and deploy keys.
 fn housekeeping(app: &App, m: &MachineInfo, now_ms: u64, out: &mut Vec<Line<'static>>) {
     let r = &m.resources;
     if !r.worktrees.is_empty() {
@@ -734,18 +769,91 @@ fn housekeeping(app: &App, m: &MachineInfo, now_ms: u64, out: &mut Vec<Line<'sta
             if warn { Style::new().fg(AMBER) } else { grey() },
         ));
     }
-    if let Some(c) = r.cleaned.first() {
-        let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_owned();
-        out.push(Line::styled(
-            format!(
-                "{INDENT}cleaned {name} {} ago ({}, {})",
-                age(now_ms, Some(c.at)),
-                human_bytes(c.bytes, true),
-                c.reason
-            ),
-            Style::new().fg(DARK_GREY),
-        ));
+}
+
+/// What takes a disk's space when less than half of it is free, and what the cleanup removed.
+fn disk_lines(m: &MachineInfo, now_ms: u64, width: usize, out: &mut Vec<Line<'static>>) {
+    let r = &m.resources;
+    if let Some((_, share)) = disk_free(m).filter(|(_, s)| *s < DISK_HALF) {
+        for (label, trimmed) in [("pooltime clears  ", true), ("pooltime keeps   ", false)] {
+            let mut uses: Vec<&DiskUse> = r
+                .disk_use
+                .iter()
+                .filter(|u| u.trimmed == trimmed && u.bytes > 0)
+                .collect();
+            if uses.is_empty() {
+                continue;
+            }
+            uses.sort_by_key(|u| std::cmp::Reverse(u.bytes));
+            let room = width.saturating_sub(INDENT.len() + label.len());
+            out.push(Line::from(vec![
+                Span::styled(format!("{INDENT}{label}"), dark()),
+                Span::styled(
+                    disk_uses(&uses, room),
+                    // Only the owner can free what pooltime keeps.
+                    amber_if(!trimmed && share < DISK_LOW),
+                ),
+            ]));
+        }
     }
+    if let Some(text) = cleaned_text(&r.cleaned, now_ms, width.saturating_sub(INDENT.len())) {
+        out.push(Line::styled(format!("{INDENT}{text}"), dark()));
+    }
+}
+
+/// `Gradle 129 GB · Worktrees 126 GB · + 2 smaller 9 GB`: as many names as fit, at least one.
+fn disk_uses(uses: &[&DiskUse], room: usize) -> String {
+    let text = |shown: usize| {
+        let mut parts: Vec<String> = uses[..shown]
+            .iter()
+            .map(|u| format!("{} {}", u.name, short_bytes(u.bytes)))
+            .collect();
+        let rest = &uses[shown..];
+        if !rest.is_empty() {
+            let bytes = rest.iter().map(|u| u.bytes).sum();
+            parts.push(format!("+ {} smaller {}", rest.len(), short_bytes(bytes)));
+        }
+        parts.join(" · ")
+    };
+    (1..=uses.len())
+        .rev()
+        .map(text)
+        .find(|t| t.chars().count() <= room)
+        .unwrap_or_else(|| text(1))
+}
+
+/// The most a machine reports of its cleanups ([`Resources::cleaned`]).
+const CLEANED_KEPT: usize = 20;
+
+/// The day's total when there was more than one cleanup, then the last one; its reason only when
+/// it fits. `cleaned` is most recent first.
+fn cleaned_text(cleaned: &[Cleanup], now_ms: u64, room: usize) -> Option<String> {
+    let last = cleaned.first()?;
+    let day: Vec<_> = cleaned
+        .iter()
+        .filter(|c| now_ms.saturating_sub(c.at) < 24 * 3_600_000)
+        .collect();
+    let mut text = "cleaned ".to_owned();
+    if day.len() > 1 {
+        let total = short_bytes(day.iter().map(|c| c.bytes).sum());
+        // Older ones of the day are no longer reported.
+        let over = if day.len() >= CLEANED_KEPT {
+            "over "
+        } else {
+            ""
+        };
+        text.push_str(&format!("{over}{total} in 24h · "));
+    }
+    let name = last.path.rsplit('/').next().unwrap_or(&last.path);
+    let ago = age(now_ms, Some(last.at));
+    let bytes = short_bytes(last.bytes);
+    text.push_str(&format!("{name} {ago} ago ({bytes}"));
+    let full = format!("{text}, {})", last.reason);
+    Some(if full.chars().count() <= room {
+        full
+    } else {
+        text + ")"
+    })
 }
 
 /// A machine's Bitwarden login for `pooltime secrets`, in words, and whether it needs a look.

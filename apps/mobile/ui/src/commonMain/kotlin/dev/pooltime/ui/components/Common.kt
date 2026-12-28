@@ -1,5 +1,8 @@
 package dev.pooltime.ui.components
 
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -494,16 +497,32 @@ private fun Density.lineHeightDp(style: TextStyle): Dp = style.fontSize.toDp() *
 
 /** A top bar title with an optional one-line subtitle; both ellipsize rather than wrap. */
 @Composable
-fun BarTitle(title: String, subtitle: String? = null, subtitleColor: Color = Color.Unspecified) {
+fun BarTitle(title: String, subtitle: String? = null, subtitleColor: Color = Color.Unspecified) =
+    BarTitle(title, AnnotatedString(subtitle.orEmpty()), subtitleColor)
+
+/** The same with a styled subtitle, and dots under the [underlined] part of it: it can be tapped. */
+@Composable
+fun BarTitle(title: String, subtitle: AnnotatedString, subtitleColor: Color = Color.Unspecified, underlined: IntRange? = null) {
+    val color = if (subtitleColor == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else subtitleColor
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     Column {
         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (!subtitle.isNullOrEmpty()) {
+        if (subtitle.isNotEmpty()) {
             Text(
                 subtitle,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (subtitleColor == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else subtitleColor,
+                color = color,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                onTextLayout = { layout = it },
+                modifier = Modifier.drawBehind {
+                    val l = layout ?: return@drawBehind
+                    val part = underlined?.takeIf { it.last < l.layoutInput.text.length } ?: return@drawBehind
+                    val end = l.getBoundingBox(part.last).right.coerceAtMost(size.width)
+                    val y = l.getLineBaseline(0) + 3.dp.toPx()
+                    val dot = 1.dp.toPx()
+                    drawLine(color, Offset(l.getBoundingBox(part.first).left, y), Offset(end, y), dot, pathEffect = PathEffect.dashPathEffect(floatArrayOf(dot, 2 * dot)))
+                },
             )
         }
     }
