@@ -174,6 +174,14 @@ pub fn add_dialogs(report: &mut MachineReport, listening: bool) {
     }
 }
 
+/// The prompts part of a report: whether a view can allow or deny one (`listening`, as for
+/// [`add_dialogs`]).
+pub fn add_prompts(report: &mut MachineReport, listening: bool) {
+    if listening {
+        report.capabilities.push(capability::PROMPT_ANSWERS.into());
+    }
+}
+
 /// The profiles part of a report: each profile (the default first), and the machine-level
 /// attach command older views use, which is the default profile's.
 pub fn add_profiles(

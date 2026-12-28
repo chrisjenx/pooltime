@@ -69,6 +69,9 @@ ratatui = "0.30.2"
 # Already in the tree under ratatui; the Assistant card measures text the way ratatui draws it.
 unicode-width = "0.2"
 url = "2"
+# Already in the tree under url; says which characters show, so that a permission prompt is only
+# allowed when all of it does.
+icu_properties = { version = "2.2", default-features = false, features = ["compiled_data"] }
 crossterm = "0.29.0"
 vt100 = "0.18"
 notify = "9"
