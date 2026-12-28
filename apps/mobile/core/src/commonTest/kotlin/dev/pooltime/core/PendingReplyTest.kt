@@ -338,6 +338,14 @@ class PendingReplyTest {
         assertEquals(Delivery.Refused(Why.QuestionOver), kept.single().kept!!.delivery)
     }
 
+    @Test
+    fun anOlderMachineGetsAnApprovalWithoutItsPlansId() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""", once = false) {
+        vm.answer("Yes, go ahead with the plan.")
+        settle()
+        assertEquals("Yes, go ahead with the plan.", sent.single()["text"]!!.jsonPrimitive.content)
+        assertNull(sent.single()["dialog"])
+    }
+
     /** One that fails again and again keeps the next ones back: they say so and can be taken back. */
     @Test
     fun theOneBehindAnotherSaysSo() = rig {

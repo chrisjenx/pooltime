@@ -373,7 +373,8 @@ class Outbox(
         }
         try {
             val ago = m.firstTry?.takeIf { m.maybe }?.let { maxOf(0, now - it) }
-            val out = send(m, imagesOf(m.id), ago)
+            // An older machine knows only questions by their id, and would refuse a plan's as over.
+            val out = send(if (m.plan && once(m.session) != true) m.copy(dialog = null) else m, imagesOf(m.id), ago)
             update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = null, note = out.result.error, maybe = false) }
         } catch (e: CancellationException) {
             throw e
