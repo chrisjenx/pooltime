@@ -42,6 +42,13 @@ fn main() {
     }
     let uid = std::fs::metadata("/proc/self").unwrap().uid();
     let mut n: BTreeMap<String, (u64, Duration)> = BTreeMap::new();
+    let mut stuck = std::collections::BTreeSet::new();
+    // Heavier ones: memory to give back, files to close.
+    for _ in 0..2 {
+        std::thread::spawn(move || while Instant::now() < end {
+            let _ = Command::new("python3").args(["-c", "import tempfile\nb=bytearray(80<<20)\nf=[tempfile.TemporaryFile() for _ in range(200)]\nfor x in f: x.write(b'x'*9000); x.flush()"]).status();
+        });
+    }
     let mut scans = 0u64;
     let mut bad = BTreeMap::<&str, u64>::new();
     while Instant::now() < end {
@@ -50,6 +57,7 @@ fn main() {
         for e in std::fs::read_dir("/proc").unwrap() {
             let d = e.unwrap().path();
             if !d.file_name().unwrap().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) { continue; }
+            if stuck.contains(&d) { continue; }
             let ours = std::fs::metadata(&d).map(|m| m.uid() == uid).unwrap_or(false);
             for what in ["mountinfo", "cwd", "root", "exe", "fd", "maps"] {
                 if what != "mountinfo" && !ours { continue; }
@@ -62,7 +70,7 @@ fn main() {
                     let s = state(&d);
                     if s.starts_with(['Z', 'X', 'g']) { break s[..1].to_string(); }
                     if read(&d, what).is_ok() { break "readable".into(); }
-                    if t.elapsed() > Duration::from_secs(1) { break "STUCK".into(); }
+                    if t.elapsed() > Duration::from_secs(1) { stuck.insert(d.clone()); break "STUCK".into(); }
                 };
                 let k = n.entry(format!("{what} errno={:?} state={s} then={last}", e.raw_os_error())).or_default();
                 k.0 += 1;
