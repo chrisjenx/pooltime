@@ -144,7 +144,31 @@ data class Resources(
     @SerialName("disk_total_bytes") val diskTotalBytes: Long? = null,
     @SerialName("mem_total_bytes") val memTotalBytes: Long? = null,
     val worktrees: List<WorktreeInfo> = emptyList(),
+    /** What was cleaned up, most recent first, at most 20. */
+    val cleaned: List<Cleanup> = emptyList(),
+    /** What takes the disk's space, largest first; empty until measured, and from older agents. */
+    @SerialName("disk_use") val diskUse: List<DiskUse> = emptyList(),
     val commands: List<CommandInfo> = emptyList(),
+)
+
+/** Something the agent's cleanup removed. */
+@Serializable
+data class Cleanup(
+    /** Unix ms. */
+    val at: Long = 0,
+    val path: String = "",
+    val bytes: Long = 0,
+    val reason: String = "",
+)
+
+/** The space one tool's files take. */
+@Serializable
+data class DiskUse(
+    /** `Gradle`, `Android emulators`, `Worktrees`, ... */
+    val name: String = "",
+    val bytes: Long = 0,
+    /** The cleanup removes old ones by itself. */
+    val trimmed: Boolean = false,
 )
 
 @Serializable

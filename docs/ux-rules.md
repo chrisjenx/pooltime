@@ -152,6 +152,11 @@ These three hold for every screen.
     - Evidence: 2 (2 after shipping)
     - Automatic test: Yes. Drop the connection in a test and assert the same screen, then a reconnect.
 
+26. **A question brings what it is about: what happens today, why it is asked, and a link that opens to every picture or file it names.**
+    - Check: Screenshot the question alone, with no earlier messages; open each link from a phone.
+    - Evidence: 1 (the owner's own rule)
+    - Automatic test: Partly. Test that each link in a question opens; enough context needs a person.
+
 ## An example
 
 A made-up change: a "Pause" button for a running session.

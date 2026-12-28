@@ -121,6 +121,13 @@ older server would drop the choice, so the app never sends one there. With the m
 its default, a profile only one machine serves sends the session to that machine. A session's header
 shows its profile beside its machine ("laptop · Work").
 
+### Machines
+
+A tap on the title (`Live · 3/3 machines`) lists the machines with how full each disk is. With less
+than half free, a card also says what takes the space: what pooltime clears by itself, and what it
+keeps and only you can delete. Under a tenth free, the title says so without a tap
+(`mini-4 disk low`).
+
 ### Where a session goes
 
 In New session, `@machine`, `@repo` and `@repo/sub/folder` in the prompt pick where it runs;
