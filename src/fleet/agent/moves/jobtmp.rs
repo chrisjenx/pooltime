@@ -2,7 +2,7 @@
 //! tells it to put temporary files. The source's cleanup removes the job with `claude rm`, which
 //! deletes the folder, so a move asks the session to save what it needs first and its check says
 //! what is there. Only this one folder is looked at, by name and size, never by content. The
-//! session's board ([`board::FILE`]) doesn't count: it is written anew on the new machine.
+//! session's board ([`board::is_there`]) doesn't count: it is written anew on the new machine.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -55,7 +55,7 @@ fn look(cfg: &Path, job: &str, max: u64) -> JobTmp {
             return found;
         }
     }
-    let board = tmp.join(board::FILE);
+    let board = board::is_there(cfg, job).then(|| tmp.join(board::FILE));
     let mut dirs = vec![tmp];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -72,7 +72,7 @@ fn look(cfg: &Path, job: &str, max: u64) -> JobTmp {
                 dirs.push(entry.path());
                 continue;
             }
-            if entry.path() == board {
+            if board.as_ref() == Some(&entry.path()) {
                 continue;
             }
             if found.files == max {
@@ -141,6 +141,8 @@ mod tests {
         let tmp = t.path().join("jobs/j1/tmp");
         std::fs::create_dir_all(tmp.join("sub")).unwrap();
         std::fs::write(tmp.join("board.json"), "{}").unwrap();
+        assert!(JobTmp::any(t.path(), "j1"), "the session's own data");
+        std::fs::write(tmp.join("board.json"), r#"{"v":1}"#).unwrap();
         assert!(!JobTmp::any(t.path(), "j1"));
         assert_eq!(JobTmp::count(t.path(), "j1"), JobTmp::default());
         // Another file of that name does, and so does what lies beside the board.

@@ -138,8 +138,9 @@ impl Question {
 #[derive(Clone)]
 struct Seen {
     waiting: bool,
-    /// The question it waits on, whoever has that, and whether it asked the owner for it at any
-    /// time: one that comes back from another session's board is no news then.
+    /// The question it waits on, whoever has that, and whether a push told the owner of it
+    /// ([`Detector::told_question`]): one that comes back from another session's board is no news
+    /// then.
     question: Option<(Question, bool)>,
     /// While `waiting`: since when, and whether it was already waiting when first seen.
     since: Instant,
@@ -194,11 +195,11 @@ impl Detector {
             let before = before.as_ref();
             let waited = before.is_some_and(|b| b.waiting);
             let question = Question::of(&s.info);
-            // The owner was asked this very question before another session had it.
-            let asked = before
+            // The owner was told of this very question before another session had it.
+            let told = before
                 .and_then(|b| b.question.as_ref())
                 .zip(question.as_ref())
-                .is_some_and(|((was, asked), now)| *asked && was.is(now));
+                .is_some_and(|((was, told), now)| *told && was.is(now));
             // A wait goes on from where it started; one already going in a machine's first
             // report started when, nobody knows.
             let (since, baseline) = match before {
@@ -261,7 +262,7 @@ impl Detector {
                 .or_else(|| blocks_now.then_some((now, !known_machine && !news)));
             let seen = Seen {
                 waiting,
-                question: question.map(|q| (q, asked || waiting)),
+                question: question.map(|q| (q, told)),
                 since,
                 baseline,
                 busy,
@@ -303,7 +304,7 @@ impl Detector {
                 }
                 continue;
             }
-            let asks = waiting && !waited && !asked;
+            let asks = waiting && !waited && !told;
             // One that had to wait came up while its session worked: the question's push said
             // nothing of it.
             let had_to_wait = (s.info.needs_you.as_ref()).is_some_and(|f| f.not_before.is_some());
@@ -358,6 +359,15 @@ impl Detector {
         }
     }
 
+    /// A push told the owner that session `session` asks them something. Counts for the question
+    /// it asked them in the last snapshot: in doubt it is told of once more.
+    pub fn told_question(&mut self, session: &str) {
+        let seen = self.known.get_mut(session).filter(|s| s.waiting);
+        if let Some((_, told)) = seen.and_then(|s| s.question.as_mut()) {
+            *told = true;
+        }
+    }
+
     /// The flags that came up since the snapshot before on sessions that were waiting for input
     /// already. One gets no push of its own if the owner was told of that wait.
     pub fn late_flags(&self) -> &[Transition] {
@@ -377,6 +387,12 @@ fn transition(s: &FleetSession, event: PushEvent) -> Transition {
 }
 
 impl Transition {
+    /// Whether it tells the owner that the session asks them something, whatever else it says.
+    pub fn tells_of_question(&self) -> bool {
+        let reminds = self.event == PushEvent::Reminder && self.what.is_none();
+        self.asks || self.event == PushEvent::Held || reminds
+    }
+
     /// Whether it tells of a flag and nothing else.
     pub fn flag_alone(&self) -> bool {
         self.what.is_some() && !self.asks && self.event != PushEvent::Held
@@ -690,12 +706,17 @@ mod tests {
         let mut d = Detector::default();
         let now = Instant::now();
         d.next(&snap(vec![sess("a", SessionState::Working)]), now);
-        // It has another one from the start, or in its while: the owner heard nothing yet.
-        assert!(d.next(&asking("answer: One?", true), now).is_empty());
-        assert!(d.waits().is_empty());
-        let back = d.next(&asking("answer: One?", false), now);
-        assert_eq!(events(&back), [("a", PushEvent::NeedsInput)]);
-        assert_eq!(d.waits().len(), 1);
+        // It has another one from the start, or in its while: the owner heard nothing yet. Nor do
+        // they while the push that says so doesn't reach them.
+        for _ in 0..2 {
+            assert!(d.next(&asking("answer: One?", true), now).is_empty());
+            assert!(d.waits().is_empty());
+            d.told_question("a");
+            let back = d.next(&asking("answer: One?", false), now);
+            assert_eq!(events(&back), [("a", PushEvent::NeedsInput)]);
+            assert_eq!(d.waits().len(), 1);
+        }
+        d.told_question("a");
         // They did now: however often it goes there and comes back.
         for covered in [true, false, false, true, false] {
             assert!(d.next(&asking("answer: One?", covered), now).is_empty());
@@ -704,11 +725,22 @@ mod tests {
         // Another question is news, though the session never went on in between.
         assert!(d.next(&asking("answer: Two?", true), now).is_empty());
         assert_eq!(d.next(&asking("answer: Two?", false), now).len(), 1);
+        d.told_question("a");
         // So is the same one asked again.
         d.next(&asking("answer: Two?", true), now);
         d.next(&snap(vec![sess("a", SessionState::Working)]), now);
         d.next(&asking("answer: Two?", true), now);
         assert_eq!(d.next(&asking("answer: Two?", false), now).len(), 1);
+    }
+
+    #[test]
+    fn a_question_there_at_the_start_is_news_once_it_comes_back() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        // Its machine reports before that of the session that has it on its board.
+        assert!(d.next(&asking("Which one?", false), now).is_empty());
+        assert!(d.next(&asking("Which one?", true), now).is_empty());
+        assert_eq!(d.next(&asking("Which one?", false), now).len(), 1);
     }
 
     #[test]
@@ -722,6 +754,7 @@ mod tests {
         };
         d.next(&snap(vec![sess("a", SessionState::Working)]), now);
         assert_eq!(d.next(&at(None, false), now).len(), 1);
+        d.told_question("a");
         assert!(d.next(&at(Some("d1"), true), now).is_empty());
         assert!(d.next(&at(Some("d1"), false), now).is_empty(), "the same");
         assert!(d.next(&at(Some("d2"), true), now).is_empty());

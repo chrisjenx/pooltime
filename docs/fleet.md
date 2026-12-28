@@ -1415,8 +1415,10 @@ board. It names them there, so that they don't ask for you a second time:
   entry names one wait, in one way. The next question of the same session is another wait.
 - **Always shown:** a permission prompt, or anything that can't be told from one, whatever a board
   says; the flag of a waiting shell; and a dialog whose id nobody knows (its transcript doesn't show it yet).
-- A board covers nothing once it isn't `live`, its session is gone or its machine is offline. What it
-  covered then shows again at once.
+- A board covers nothing once it isn't `live`, its session is gone, its machine is offline or that
+  machine's agent has sent no report for 2 minutes. What it covered then shows again at once.
+- Nor does it cover anything without a question that is `open` or `kept`, as nobody would show it then.
+- An automated session's board covers nothing and looks after nobody: it isn't shown to you either.
 - It speaks only for sessions of its own profile, on any machine, and never for its own.
 - `manages`: a new dialog of these sessions has 3 minutes to get on the board. Until then it doesn't
   show under Needs input and pushes nothing. After that it does both.
@@ -1427,12 +1429,13 @@ minutes, and a covered flag is left out of `needs_you`. Such a session isn't und
 isn't counted, pushes nothing, isn't reminded of and isn't held by the Assistant. In `pooltime view`
 it is under Idle when it waits for an answer, with `on shop lead's list` before its question
 (`shop lead sees its question first` while pending); one whose flag alone is covered stays where its work
-puts it. A question that comes back pushes, unless it was shown to you before it was covered: then
-only the reminders go on. The Assistant holds it again too, but not where it had held it at `safe` or
+puts it. A question that comes back pushes, unless a push had already reached a phone with it before it was covered: then
+only the reminders go on. A push that was still held back (you were at a view) is dropped when the
+question is covered, and made anew when it comes back. The Assistant holds it again too, but not where it had held it at `safe` or
 `autopilot` (a reply may have gone out for it). A view that doesn't know `with` shows a covered question as before.
 
 A move does not carry the board (it is in the job's `tmp`), nor counts it among the files the session
-should save first: the session writes it again on the new machine. The text of a board is never logged.
+should save first (another file of that name does count): the session writes it again on the new machine. The text of a board is never logged.
 
 ## Uploads from the phone app
 

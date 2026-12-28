@@ -106,13 +106,17 @@ impl Dialogs {
         self.listening.load(Ordering::Relaxed)
     }
 
-    /// Say on each session which dialog of it a hook waits beside.
+    /// Say on each session which dialog of it a hook waits beside. Nothing where hooks wait beside
+    /// several: which of them the session shows, nobody knows.
     pub fn mark(&self, sessions: &mut [SessionInfo]) {
         let held = self.held();
-        for (id, h) in held.iter().filter(|(_, h)| h.give.is_some()) {
-            if let Some(s) = sessions.iter_mut().find(|s| s.is(&h.session)) {
-                s.dialog_hook = Some(id.clone());
-            }
+        for s in sessions {
+            let waits = |h: &Held| h.give.is_some() && s.is(&h.session);
+            let mut of_it = held.iter().filter(|(_, h)| waits(h)).map(|(id, _)| id);
+            s.dialog_hook = match (of_it.next(), of_it.next()) {
+                (Some(id), None) => Some(id.clone()),
+                _ => None,
+            };
         }
     }
 
@@ -662,6 +666,23 @@ mod tests {
         // A second answer comes too late, and says so.
         let r = rig.answer("t1", &color("Blue")).await;
         assert_eq!(r.error.as_deref(), Some(ANSWERED_FIRST));
+    }
+
+    #[tokio::test]
+    async fn a_session_with_hooks_beside_two_dialogs_is_marked_with_neither() {
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        let _first = rig.waiting("t1").await;
+        let mut other = questions();
+        other[0]["question"] = json!("Which size?");
+        rig.asks("t2", other.clone());
+        let mut input = rig.input();
+        input["tool_input"]["questions"] = other;
+        let second = rig.hook(&input).await;
+        until(|| rig.profiles.dialogs().held().len() == 2).await;
+        assert_eq!(rig.marked(), None);
+        drop(second);
+        until(|| rig.marked().as_deref() == Some("t1")).await;
     }
 
     #[tokio::test]

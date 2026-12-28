@@ -106,13 +106,22 @@ impl Boards {
     }
 }
 
-/// The files the board of job `job_id` names (each picture, each question's page), as written.
-pub fn named(config_dir: &Path, job_id: &str) -> Vec<String> {
-    let board = find(config_dir, job_id)
+/// Whether job `job_id` has a board: a file of that name that is none is the session's own.
+pub fn is_there(config_dir: &Path, job_id: &str) -> bool {
+    read(config_dir, job_id).is_some()
+}
+
+/// The board of job `job_id` as its file has it now.
+fn read(config_dir: &Path, job_id: &str) -> Option<Value> {
+    find(config_dir, job_id)
         .and_then(|(file, ..)| open(&file))
         .and_then(|(_, bytes)| serde_json::from_slice(&bytes).ok())
-        .filter(known);
-    let Some(board) = board else {
+        .filter(known)
+}
+
+/// The files the board of job `job_id` names (each picture, each question's page), as written.
+pub fn named(config_dir: &Path, job_id: &str) -> Vec<String> {
+    let Some(board) = read(config_dir, job_id) else {
         return Vec::new();
     };
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
@@ -194,6 +203,9 @@ fn summary(board: &Value, bytes: &[u8], file: &Path) -> Option<SessionBoard> {
         None | Some(Value::Null) => true,
         Some(state) => state == "open",
     };
+    // What it covers is on it as a question, open or answered and not yet passed on. One without
+    // any would hide what nobody shows.
+    let asks = questions(board).any(|q| open(&q) || q["state"] == "kept");
     Some(SessionBoard {
         title: title(board.get("title").and_then(Value::as_str).unwrap_or("")),
         waiting: u32::try_from(questions(board).filter(open).count()).unwrap_or(u32::MAX),
@@ -201,7 +213,10 @@ fn summary(board: &Value, bytes: &[u8], file: &Path) -> Option<SessionBoard> {
         path: file.to_str()?.to_owned(),
         live: false,
         manages: array(board, "manages").filter_map(id).collect(),
-        covers: array(board, "covers").filter_map(cover).collect(),
+        covers: match asks {
+            true => array(board, "covers").filter_map(cover).collect(),
+            false => Vec::new(),
+        },
         extra: serde_json::Map::new(),
     })
 }
@@ -469,7 +484,8 @@ mod tests {
         let (dir, tmp) = profile();
         put(
             &tmp,
-            &json!({"v": 1, "manages": ["s1", "", 4, "s2"], "covers": [
+            &json!({"v": 1, "questions": [{"id": "Q1", "text": "a", "state": "kept"}],
+                    "manages": ["s1", "", 4, "s2"], "covers": [
                 {"session": "s1", "dialog": "d1"},
                 {"session": "s2", "needs": " Which\n one? "},
                 {"session": "s2", "flag": "x".repeat(400)},
@@ -519,6 +535,52 @@ mod tests {
             assert_eq!(seen.version, b.version);
         }
         assert!(!format!("{b:?}").contains("Which one?"), "never for a log");
+    }
+
+    #[test]
+    fn a_board_without_a_question_covers_nothing() {
+        let (dir, tmp) = profile();
+        let covers = |questions: Value| {
+            let board = json!({"v": 1, "questions": questions, "manages": ["s1"],
+                               "covers": [{"session": "s1", "dialog": "d1"}]});
+            put(&tmp, &board);
+            let b = seen(dir.path()).unwrap();
+            assert_eq!(b.manages, ["s1"], "its next one may still get there");
+            b.covers.len()
+        };
+        for state in [json!("open"), json!("kept"), Value::Null] {
+            let q = json!([{"id": "Q1", "text": "a", "state": state}]);
+            assert_eq!(covers(q), 1, "{state}");
+        }
+        for none in [
+            json!([]),
+            Value::Null,
+            json!([{"id": "Q1", "state": "open"}]),
+        ] {
+            assert_eq!(covers(none), 0);
+        }
+        let over = json!([{"id": "Q1", "text": "a", "state": "over"}]);
+        assert_eq!(covers(over), 0);
+    }
+
+    #[test]
+    fn a_board_names_so_many_and_ids_of_a_length() {
+        let (dir, tmp) = profile();
+        let ids: Vec<String> = (0..MAX_NAMED + 5).map(|i| format!("s{i}")).collect();
+        let all = |ids: &[String]| {
+            let covers: Vec<_> = (ids.iter())
+                .map(|s| json!({"session": s, "dialog": s}))
+                .collect();
+            json!({"v": 1, "questions": [{"id": "Q1", "text": "a"}],
+                   "manages": ids, "covers": covers})
+        };
+        put(&tmp, &all(&ids));
+        let b = seen(dir.path()).unwrap();
+        assert_eq!((b.manages.len(), b.covers.len()), (MAX_NAMED, MAX_NAMED));
+        put(&tmp, &all(&["x".repeat(MAX_ID), "y".repeat(MAX_ID + 1)]));
+        let b = seen(dir.path()).unwrap();
+        assert_eq!((b.manages.len(), b.covers.len()), (1, 1));
+        assert!(b.manages[0].starts_with('x') && b.covers[0].session.starts_with('x'));
     }
 
     #[test]

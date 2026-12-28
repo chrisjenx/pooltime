@@ -474,8 +474,9 @@ impl Supervisor {
                 // beside a dialog is another one.
                 let beside = matches!(covers::wait(&s.info), Some(covers::Wait::Dialog(_)));
                 let lent = survey.held_of(sid, |i| !(beside && in_text(i)) && !stands(i));
-                // It is held again if it comes back.
+                // It is held again if it comes back, and told of unless a push had got through.
                 self.unsee(lent.iter()).await;
+                self.untell(&lent).await;
                 sweeps.extend(lent.into_iter().map(|i| (i, row.policy.store_text)));
                 self.gate.forget(sid);
                 self.done.remove(sid);
@@ -779,6 +780,21 @@ impl Supervisor {
         }
     }
 
+    /// `items` are not marked as told of any more ([`push_mark`]): the mark is made when a push
+    /// is on its way, and one held back is dropped with its item.
+    async fn untell(&self, items: &[Item]) {
+        if items.is_empty() {
+            return;
+        }
+        let marks: Vec<String> = items.iter().map(|i| push_mark(&i.fingerprint)).collect();
+        let forgot = db(&self.a, move |st| {
+            marks.iter().try_for_each(|m| st.forget_seen(m))
+        });
+        if let Err(e) = forgot.await {
+            tracing::warn!(error = %e, "assistant: fingerprint store failed");
+        }
+    }
+
     /// Those of `fps` not looked at again for `what` they lack (a brief, facts) before, in this run
     /// or an earlier one; they are marked now. One the judge then leaves as it is keeps no brief,
     /// and is not read again at every start.
@@ -934,6 +950,10 @@ impl Supervisor {
             let Some(kind) = stall::suspect(&row.session) else {
                 continue;
             };
+            // Another session has it: over here, and a new wait if it comes back.
+            if watch::covered(&row.session) {
+                continue;
+            }
             let sid = row.session.info.session_id.clone();
             if row.level.sends() && !row.driving && row.peeks {
                 claimable.insert(sid.clone(), stall_key(&row.session, kind));
@@ -4551,7 +4571,7 @@ mod tests {
         FactState, FleetSession, JudgeVerdict, MachineReport, ProfileInfo, SessionInfo,
         SessionSetting, SessionState, StallKind, Verdict,
     };
-    use crate::fleet::server::assistant::claims::Claim;
+    use crate::fleet::server::assistant::claims::{Claim, Fate};
     use crate::fleet::server::assistant::grounds::Proof;
     use crate::fleet::server::assistant::store::{
         Figures, Item, ItemKind, Outcome, Resolution, Scope, Setting,
@@ -14489,6 +14509,89 @@ mod tests {
         has("Another one?");
         run(&mut sup, &state).await;
         assert_eq!((open(&state).len(), needs()), (1, 1));
+    }
+
+    /// What was held where replies are sent is not held again: its question gets the push that every
+    /// session's does, though the held item's own was on its way.
+    #[tokio::test]
+    async fn a_question_held_at_safe_is_pushed_once_its_board_lets_go() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        let s1 = blocked("s1", "default", "o/shop", "Which region?");
+        report_default(&state, vec![s1]);
+        let _f = fake(&state, "m1", answers(REGION, judged(hold_it())));
+        let mut sup = Supervisor::new(a(&state).clone());
+        let has = |line: &str| {
+            let cover = crate::fleet::proto::Cover {
+                session: "s1".into(),
+                needs: Some(line.into()),
+                ..Default::default()
+            };
+            lead_has(&state, cover);
+        };
+        run(&mut sup, &state).await;
+        assert_eq!(open(&state).len(), 1);
+        assert_eq!(a(&state).push_claim("s1"), Some(Claim::Held));
+        has("Which region?");
+        run(&mut sup, &state).await;
+        assert!(open(&state).is_empty());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let clear = now_ms();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        has("Another one?");
+        // The push path sees it come back, then the assistant does.
+        let taken = now_ms();
+        run(&mut sup, &state).await;
+        let fate = a(&state).stash_fate("s1", taken, clear, Duration::ZERO);
+        assert_eq!(fate, Fate::Deliver);
+    }
+
+    /// The assistant may still answer it itself when it comes back.
+    #[tokio::test]
+    async fn a_question_on_another_sessions_board_is_claimed_only_once_it_comes_back() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        let s1 = blocked("s1", "default", "o/shop", "Which region?");
+        report_default(&state, vec![s1]);
+        let _f = fake(&state, "m1", answers(REGION, judged(hold_it())));
+        let mut sup = Supervisor::new(a(&state).clone());
+        for (line, claimed) in [("Which region?", false), ("Another one?", true)] {
+            let cover = crate::fleet::proto::Cover {
+                session: "s1".into(),
+                needs: Some(line.into()),
+                ..Default::default()
+            };
+            lead_has(&state, cover);
+            sup.tick(&state).await;
+            assert_eq!(a(&state).push_claim("s1").is_some(), claimed, "{line}");
+        }
+    }
+
+    /// The board may get it while the judge reads it.
+    #[tokio::test]
+    async fn a_question_that_gets_on_a_board_meanwhile_is_not_filed() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let s1 = blocked("s1", "default", "o/shop", "Which region?");
+        report_default(&state, vec![s1]);
+        let st = state.clone();
+        let f = fake(&state, "m1", move |c| {
+            if matches!(c, Command::Judge { .. }) {
+                let cover = crate::fleet::proto::Cover {
+                    session: "s1".into(),
+                    needs: Some("Which region?".into()),
+                    ..Default::default()
+                };
+                lead_has(&st, cover);
+            }
+            answers(REGION, judged(hold_it()))(c)
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!((f.judges().len(), open(&state).len()), (1, 0));
     }
 
     /// Only the dialog that the board has: the questions in its text are others.
