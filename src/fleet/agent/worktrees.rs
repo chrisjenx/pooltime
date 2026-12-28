@@ -238,18 +238,18 @@ pub fn removal_reason(wt: &Worktree, idle: Option<Duration>) -> String {
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct Entry {
-    path: PathBuf,
+pub(super) struct Entry {
+    pub(super) path: PathBuf,
     head: Option<String>,
     branch: Option<String>,
-    bare: bool,
+    pub(super) bare: bool,
     locked: bool,
     lock_reason: Option<String>,
-    prunable: bool,
+    pub(super) prunable: bool,
 }
 
 /// `git worktree list --porcelain`: blank-line separated records, main checkout first.
-fn parse_porcelain(text: &str) -> Vec<Entry> {
+pub(super) fn parse_porcelain(text: &str) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut cur: Option<Entry> = None;
     for line in text.lines() {

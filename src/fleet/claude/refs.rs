@@ -797,6 +797,17 @@ impl SessionRefs {
             .collect();
         SessionRefs { files, cwds }
     }
+
+    /// With the files `paths` (as written, `~/…` allowed) named too, as a tool call names one:
+    /// what the session's board shows ([`super::board::named`]).
+    pub fn naming(mut self, paths: &[String], home: Option<&Path>) -> SessionRefs {
+        let mut refs = Refs::default();
+        for p in paths {
+            refs.add(p, &Base { cwd: None, home }, false);
+        }
+        self.files.push(Arc::new(Mutex::new(refs)));
+        self
+    }
 }
 
 impl crate::fleet::agent::files::Referenced for SessionRefs {

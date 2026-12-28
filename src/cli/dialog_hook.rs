@@ -1,6 +1,8 @@
 //! `pooltime agent dialog-hook`: what Claude Code runs beside an open question dialog (the
 //! pooltime plugin's `PermissionRequest` hook). It hands its input to this machine's agent and
-//! waits for the owner's answers from there ([`crate::fleet::agent::dialogs`]).
+//! waits for the owner's answers from there ([`crate::fleet::agent::dialogs`]). Beside a prompt to
+//! enter a worktree it needs no agent and doesn't wait: it says yes, where that is turned on and the
+//! worktree is the project's own ([`own_worktree`]), or nothing.
 //!
 //! Whatever goes wrong, it ends with no output and no error: the dialog is then as it is without
 //! pooltime. (An error would show in the session's row, and some exit codes refuse the dialog.)
@@ -14,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::fleet::agent::dialogs::{socket, Hello, MAX_LINE};
+use crate::fleet::agent::own_worktree;
 use crate::fleet::dialog::{self, Given};
 
 /// How often it looks whether Claude Code is still there. It is started through a shell, and a
@@ -24,9 +27,9 @@ const REACH: Duration = Duration::from_secs(10);
 
 /// The hook. Always succeeds.
 pub fn run(home: &Path) -> i32 {
-    let (parent, socket) = (parent(), socket(&home.join("fleet")));
+    let (parent, fleet) = (parent(), home.join("fleet"));
     let left = move || parent != self::parent();
-    let ask = move |there: &AtomicBool| answer(std::io::stdin().lock(), &socket, there);
+    let ask = move |there: &AtomicBool| respond(std::io::stdin().lock(), &fleet, there);
     if let Some(out) = watched(ask, left, LOOK, REACH) {
         let mut to = std::io::stdout().lock();
         let _ = to.write_all(out.as_bytes()).and_then(|()| to.flush());
@@ -63,6 +66,18 @@ fn watched(
             return None;
         }
     }
+}
+
+/// What to print for the hook's `input`, by the tool that asks.
+fn respond(input: impl Read, fleet_dir: &Path, there: &AtomicBool) -> Option<String> {
+    let mut text = String::new();
+    input.take(MAX_LINE).read_to_string(&mut text).ok()?;
+    let hook: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if hook.get("tool_name").and_then(|t| t.as_str()) == Some(own_worktree::TOOL) {
+        let project = std::env::var_os("CLAUDE_PROJECT_DIR");
+        return own_worktree::answer(&hook, fleet_dir, project);
+    }
+    answer(text.as_bytes(), &socket(fleet_dir), there)
 }
 
 /// What to print: the dialog's answer, once the agent at `socket` has one. `None` when there is
@@ -155,6 +170,21 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// Beside another tool's prompt the agent isn't told of it, and broken input is nobody's.
+    #[test]
+    fn a_worktree_prompt_and_broken_input_never_reach_the_agent() {
+        let d = tempfile::tempdir().unwrap();
+        let l = UnixListener::bind(socket(d.path())).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let worktree = json!({"tool_name": "EnterWorktree", "tool_input": {"path": "/w"}});
+        let worktree = worktree.to_string();
+        for input in ["", "{", "{\"tool_name\": \"EnterWorktree\",", &worktree] {
+            let there = AtomicBool::default();
+            assert_eq!(respond(input.as_bytes(), d.path(), &there), None, "{input}");
+            assert!(l.accept().is_err(), "{input}");
+        }
     }
 
     /// [`watched`] over `ask`, or "still there" long after it should have ended.

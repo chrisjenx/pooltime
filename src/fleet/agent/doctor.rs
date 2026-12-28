@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::config::AgentConfig;
+use super::config::{AgentConfig, OwnWorktrees};
 use super::trust;
 use crate::claude_code::Profile;
 use crate::fleet::proto::{FleetUpdate, MachineUpdate, PROTOCOL_VERSION, VERSION_HEADER};
@@ -85,6 +85,50 @@ impl Report {
     }
 }
 
+/// Where the prompt to enter a worktree of the same project is answered here (`[prompts]`).
+pub fn check_own_worktrees(on: &OwnWorktrees) -> Check {
+    let what = "entering a worktree of the same project";
+    let asks = format!("{what}: asks you when Claude Code does");
+    let known = |p: &&String| crate::fleet::proto::valid_github_project(p);
+    let (of, odd) = match on {
+        OwnWorktrees::Unknown(v) => {
+            return Check::warn(format!(
+                "{asks} ([prompts] own_worktrees is {v}: it takes true, false or a list of \
+                 \"owner/repo\")"
+            ))
+        }
+        on if on.is_off() => {
+            return Check {
+                mark: Mark::Info,
+                text: format!("{asks} ([prompts] own_worktrees is off)"),
+            }
+        }
+        OwnWorktrees::All(_) => ("every project on this machine".to_owned(), vec![]),
+        OwnWorktrees::Of(projects) => {
+            let (good, odd): (Vec<_>, Vec<_>) = projects.iter().partition(known);
+            let good: Vec<&str> = good.into_iter().map(String::as_str).collect();
+            (good.join(", "), odd)
+        }
+    };
+    let odd = (!odd.is_empty()).then(|| {
+        format!(
+            "[prompts] own_worktrees has {odd:?}, which can't be listed and covers nothing: it takes \
+             \"owner/repo\", and no name that starts with a dot"
+        )
+    });
+    if let (true, Some(odd)) = (of.is_empty(), &odd) {
+        return Check::warn(format!("{asks} ({odd})"));
+    }
+    let yes = format!(
+        "{what}: yes without asking you in {of}, also one with somebody else's pull request, whose \
+         CLAUDE.md, settings and hooks are then loaded ([prompts] own_worktrees)"
+    );
+    match odd {
+        Some(odd) => Check::warn(format!("{yes}; {odd}")),
+        None => Check::ok(yes),
+    }
+}
+
 /// Every check, the network ones included (the fleet server, the inference endpoint).
 pub async fn run(cfg: &AgentConfig) -> Report {
     let home = crate::config::home_dir().unwrap_or_default();
@@ -136,6 +180,7 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     }
     lines.extend(check_assistant(cfg, &cc, &home).await);
     lines.extend(check_repos(cfg, &dirs, &home));
+    lines.push(check_own_worktrees(&cfg.prompts.own_worktrees));
     let default_dir = dirs
         .first()
         .cloned()
@@ -805,6 +850,45 @@ pub fn check_processes(pids: &[u32]) -> Option<Check> {
 mod tests {
     use super::*;
     use crate::fleet::agent::profiles::fake::FakeProfiles;
+
+    #[test]
+    fn it_says_where_a_worktree_is_entered_without_asking() {
+        let of = |p: &[&str]| OwnWorktrees::Of(p.iter().map(|p| (*p).into()).collect());
+        for (on, mark, says) in [
+            (OwnWorktrees::default(), Mark::Info, "asks you"),
+            (of(&[]), Mark::Info, "asks you"),
+            (true.into(), Mark::Ok, "in every project on this machine"),
+            (of(&["acme/app", "acme/x"]), Mark::Ok, "in acme/app, acme/x"),
+            (
+                of(&["acme/app", "app"]),
+                Mark::Warn,
+                "you in acme/app, also",
+            ),
+            (of(&["acme/app", "app"]), Mark::Warn, "has [\"app\"]"),
+            (of(&["app"]), Mark::Warn, "asks you"),
+            (of(&["acme/.github"]), Mark::Warn, "can't be listed"),
+            (
+                OwnWorktrees::Unknown("acme/app".into()),
+                Mark::Warn,
+                "asks you",
+            ),
+            (
+                OwnWorktrees::Unknown("acme/app".into()),
+                Mark::Warn,
+                "is \"acme/app\"",
+            ),
+        ] {
+            let c = check_own_worktrees(&on);
+            assert_eq!(c.mark, mark, "{on:?}");
+            assert!(c.text.contains(says), "{on:?}: {}", c.text);
+            let named = c.text.contains("somebody else's pull request");
+            assert_eq!(
+                named,
+                on.covers(|| Some("github.com/acme/app".into())),
+                "{on:?}"
+            );
+        }
+    }
 
     #[test]
     fn the_service_and_extra_agents_are_checked() {

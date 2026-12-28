@@ -1,12 +1,13 @@
 //! A session's own tmp folder, `jobs/<id>/tmp` in its Claude Code profile, where Claude Code
 //! tells it to put temporary files. The source's cleanup removes the job with `claude rm`, which
 //! deletes the folder, so a move asks the session to save what it needs first and its check says
-//! what is there. Only this one folder is looked at, by name and size, never by content.
+//! what is there. Only this one folder is looked at, by name and size, never by content. The
+//! session's board ([`board::FILE`]) doesn't count: it is written anew on the new machine.
 
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::fleet::claude::jobfiles::job_path;
+use crate::fleet::claude::{board, jobfiles::job_path};
 
 /// The most files [`JobTmp::count`] counts.
 const COUNT_MAX: u64 = 100_000;
@@ -14,7 +15,7 @@ const COUNT_MAX: u64 = 100_000;
 /// What the folder holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JobTmp {
-    /// Everything in it but folders; a link counts as itself and is never followed.
+    /// Everything in it but folders and the board; a link counts as itself and is never followed.
     pub files: u64,
     pub bytes: u64,
     /// The folder, or one in it, could not be read: there may be more.
@@ -54,6 +55,7 @@ fn look(cfg: &Path, job: &str, max: u64) -> JobTmp {
             return found;
         }
     }
+    let board = tmp.join(board::FILE);
     let mut dirs = vec![tmp];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -68,6 +70,9 @@ fn look(cfg: &Path, job: &str, max: u64) -> JobTmp {
             };
             if meta.is_dir() {
                 dirs.push(entry.path());
+                continue;
+            }
+            if entry.path() == board {
                 continue;
             }
             if found.files == max {
@@ -128,6 +133,21 @@ mod tests {
         std::fs::create_dir_all(cfg.join("jobs/j2")).unwrap();
         symlink(&out, cfg.join("jobs/j2/tmp")).unwrap();
         assert!(!JobTmp::any(&cfg, "j2"));
+    }
+
+    #[test]
+    fn the_board_does_not_count() {
+        let t = tempfile::tempdir().unwrap();
+        let tmp = t.path().join("jobs/j1/tmp");
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        std::fs::write(tmp.join("board.json"), "{}").unwrap();
+        assert!(!JobTmp::any(t.path(), "j1"));
+        assert_eq!(JobTmp::count(t.path(), "j1"), JobTmp::default());
+        // Another file of that name does, and so does what lies beside the board.
+        std::fs::write(tmp.join("sub/board.json"), "{}").unwrap();
+        assert!(JobTmp::any(t.path(), "j1"));
+        std::fs::write(tmp.join("notes.md"), "x").unwrap();
+        assert_eq!(JobTmp::count(t.path(), "j1").files, 2);
     }
 
     #[test]

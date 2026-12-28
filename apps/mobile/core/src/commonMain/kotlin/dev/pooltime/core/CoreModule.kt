@@ -54,10 +54,12 @@ val coreModule: Module = module {
     single<dev.pooltime.core.push.PushProvider> { defaultPushProvider() }
     single { dev.pooltime.core.push.PushRegistrar(get(), get(), get(), get(), get()) }
     single { dev.pooltime.core.drafts.DraftStore(get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
+    // On the main thread as well, as its rows are.
+    single { dev.pooltime.core.outbox.Outbox(get(), get<SessionsRepository>(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
     viewModelOf(::ChatListViewModel)
     viewModel { (id: String) -> dev.pooltime.core.vm.ChatViewModel(id, get(), get()) }
     viewModelOf(::OnboardingViewModel)
-    viewModelOf(::SessionsViewModel)
+    viewModel { SessionsViewModel(get(), get(), get(), get()) }
     viewModelOf(::NewSessionViewModel)
     viewModelOf(::SettingsViewModel)
     viewModelOf(::PoolViewModel)
@@ -67,7 +69,7 @@ val coreModule: Module = module {
     single { dev.pooltime.core.rewind.Rewinds(get(), { get<ConnectionRepository>().api() }, get()) }
     // Uploads outlive the session screen too (a video takes a while on a phone's uplink).
     single { dev.pooltime.core.upload.Uploads(get(), { get<ConnectionRepository>().api() }, get()) }
-    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get(), uploads = getOrNull()) }
+    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get(), uploads = getOrNull(), outbox = get()) }
     viewModel { (machine: String, path: String, session: String) -> FileViewerViewModel(machine, path, get(), session, getOrNull(), getOrNull()) }
     single<TunnelSessionFactory> { fleetTunnels { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.tunnel.BrowserWebData(get()) }

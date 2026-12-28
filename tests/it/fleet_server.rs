@@ -4095,6 +4095,97 @@ fn the_dialog_hook_says_nothing_where_pooltime_is_missing_old_or_has_no_agent() 
     quiet("no agent");
 }
 
+/// The plugin's hook for the prompt to enter a worktree, as Claude Code runs it: with no agent there,
+/// a yes for the project's own once that is turned on, and nothing else.
+#[test]
+fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let entry = &v["hooks"]["PermissionRequest"][1];
+    assert_eq!(entry["matcher"], "EnterWorktree");
+    let command = entry["hooks"][0]["command"].as_str().unwrap();
+
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let (repo, bin, fleet) = (root.join("shop"), root.join("bin"), root.join("fleet"));
+    for dir in [&repo, &bin, &fleet] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pooltime"), bin.join("pooltime")).unwrap();
+    let other = root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let git = |repo: &Path, args: &[&str]| {
+        let mut c = Command::new("git");
+        c.arg("-C").arg(repo);
+        c.env("GIT_CEILING_DIRECTORIES", &root);
+        c.args(["-c", "user.name=T", "-c", "user.email=user@example.com"]);
+        let out = procs::output(c.args(args));
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    let own = repo.join(".claude/worktrees/own");
+    let outside = root.join("outside");
+    let others = other.join(".claude/worktrees/x");
+    for (repo, at) in [(&repo, &own), (&repo, &outside), (&other, &others)] {
+        if !repo.join(".git").exists() {
+            git(repo, &["init", "-q"]);
+            git(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        }
+        let at = at.to_str().unwrap();
+        git(repo, &["worktree", "add", "-q", "--detach", at]);
+    }
+    // What the session's own environment says of git.
+    let env = std::cell::RefCell::new(Vec::new());
+    let said = |path: &Path| {
+        let input = json!({"session_id": "s", "cwd": repo, "permission_mode": "auto",
+            "agent_id": "a1", "hook_event_name": "PermissionRequest",
+            "tool_name": "EnterWorktree", "tool_input": {"path": path}});
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", command])
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", &root)
+            .env("POOLTIME_HOME", &root)
+            .env("CLAUDE_PROJECT_DIR", &repo)
+            .envs(env.borrow().iter().cloned())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = procs::spawn(&mut c);
+        let mut to = child.stdin.take().unwrap();
+        to.write_all(input.to_string().as_bytes()).unwrap();
+        drop(to);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(said(&own), "", "no agent was ever set up");
+    let toml = "server = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"mini\"\n\
+                cert = \"cert.pem\"\n";
+    std::fs::write(fleet.join("agent.toml"), toml).unwrap();
+    assert_eq!(said(&own), "", "not turned on");
+    let on = format!("{toml}[prompts]\nown_worktrees = true\n");
+    std::fs::write(fleet.join("agent.toml"), on).unwrap();
+    let yes: Value = serde_json::from_str(&said(&own)).unwrap();
+    let decision = &yes["hookSpecificOutput"]["decision"];
+    assert_eq!(decision, &json!({"behavior": "allow"}));
+    assert_eq!(said(&outside), "", "a worktree somewhere else");
+    // It counts for nothing: git would answer for the repository named there.
+    for vars in [
+        vec![("GIT_DIR", other.join(".git"))],
+        vec![
+            ("GIT_DIR", other.join(".git")),
+            ("GIT_WORK_TREE", other.clone()),
+        ],
+        vec![("GIT_COMMON_DIR", other.join(".git"))],
+    ] {
+        *env.borrow_mut() = vars.clone();
+        assert_ne!(said(&own), "", "its own all the same, with {vars:?}");
+        assert_eq!(said(&others), "", "the other one's, with {vars:?}");
+    }
+}
+
 /// Claude Code went away without a word to the hook, which waits on an agent that says nothing: it
 /// is not left behind.
 #[test]

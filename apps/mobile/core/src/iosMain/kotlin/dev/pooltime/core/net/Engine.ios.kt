@@ -18,7 +18,11 @@ import platform.CoreFoundation.CFRelease
 import platform.Foundation.NSURLAuthenticationMethodServerTrust
 import platform.Foundation.NSURLCredential
 import platform.Foundation.NSURLErrorCancelled
+import platform.Foundation.NSURLErrorCannotConnectToHost
+import platform.Foundation.NSURLErrorCannotFindHost
+import platform.Foundation.NSURLErrorDNSLookupFailed
 import platform.Foundation.NSURLErrorDomain
+import platform.Foundation.NSURLErrorNotConnectedToInternet
 import platform.Foundation.NSURLErrorServerCertificateHasBadDate
 import platform.Foundation.NSURLErrorServerCertificateHasUnknownRoot
 import platform.Foundation.NSURLErrorServerCertificateNotYetValid
@@ -89,3 +93,13 @@ actual fun platformNetworkError(e: Throwable): ApiError? {
     if (err.domain == NSURLErrorDomain && err.code in pinCodes) return ApiError.CertificateMismatch(e)
     return ApiError.Unreachable(e)
 }
+
+private val neverConnectedCodes = setOf(
+    NSURLErrorCannotConnectToHost,
+    NSURLErrorCannotFindHost,
+    NSURLErrorDNSLookupFailed,
+    NSURLErrorNotConnectedToInternet,
+)
+
+actual fun platformNeverConnected(e: Throwable): Boolean =
+    e.causes().filterIsInstance<DarwinHttpRequestException>().any { it.origin.domain == NSURLErrorDomain && it.origin.code in neverConnectedCodes }

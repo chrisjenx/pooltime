@@ -26,8 +26,15 @@ class DraftMigrationTest {
                VALUES ('session:s1', 'see [Image #1]' || char(10) || 'Uploaded .pooltime-uploads/a.mp4 (video/mp4, 1 byte)', '[{"id":1,"type":"png","data":"AA"}]', 1, 3, 3)""",
             0,
         )
-        assertEquals(5L, PooltimeDb.Schema.version)
-        PooltimeDb.Schema.migrate(driver, 4, 5)
+        assertEquals(6L, PooltimeDb.Schema.version)
+        PooltimeDb.Schema.migrate(driver, 4, 6)
+        // v6: the outbox, with room for a message and its image.
+        PooltimeDb(driver).outboxQueries.run {
+            saveMessage("m1", "s1", 1, "{}")
+            saveImage("m1", 1, "png", "AA")
+            assertEquals("s1", messages().executeAsOne().session)
+            assertEquals("AA", images("m1").executeAsOne().data_)
+        }
         val d = DraftStore(driver, backgroundScope).load(DraftKeys.session("s1"))
         // An old upload line stays plain text.
         assertEquals("see [Image #1]\nUploaded .pooltime-uploads/a.mp4 (video/mp4, 1 byte)", d.text)
