@@ -212,6 +212,17 @@ class Collect(unittest.TestCase):
             self.took()
         self.assertFalse(self.s.read("questions.json", [])[0]["open"])
 
+    def test_what_needs_their_own_yes_the_session_asks_itself(self):
+        self.took(session(needs="Build it?"))
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        ask = lambda kind: subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), "question", "Build it?", "--from", "cart", "--nothing-to-see", "t", "--kind", kind], env=env, capture_output=True, text=True)  # noqa: E731
+        no = ask("Look")
+        self.assertTrue(no.returncode)
+        self.assertIn("AskUserQuestion", no.stdout + no.stderr)
+        self.assertEqual(self.s.read("questions.json", []), [])
+        self.s.write("sessions.json", {"sessions": [{**self.s.read("sessions.json", {})["sessions"][0], "prompt": {"what": "Bash"}}]})
+        self.assertEqual(ask("look").returncode, 0)  # at a permission prompt it can't ask
+
     def test_still(self):
         old = int(time.time()) - 5 * 3600
         self.took(session(tempo="idle", written=old))

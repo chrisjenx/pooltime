@@ -1,5 +1,5 @@
 """Keeps what the owner types before the assistant reads it."""
-import os, re, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
@@ -63,8 +63,10 @@ def hold(store, q, answer):
         f"send it nothing. You are told when it can be passed on. It is no new request; write nothing.")
 
 
-def pass_on(q):
-    return "" if q["who"] == "assistant" else (f"{q['who']} asked it and waits. Pass it on now, before anything else: SendMessage to \"{q['who']}\", in the owner's exact words, adding nothing. "
+def pass_on(q, answer):
+    """Which question it answers and whose words it is: the bare words told a session neither, and it asked the owner again."""
+    words = f"The owner answered your question on my list.\nYour question: {q['text']}\nTheir answer, word for word: {answer}"
+    return "" if q["who"] == "assistant" else (f"{q['who']} asked it and waits. Pass it on now, before anything else: SendMessage to \"{q['who']}\" with exactly this, adding nothing: {json.dumps(words, ensure_ascii=False)}. "
                                                "If it doesn't get there, say so in one line.")
 
 
@@ -121,7 +123,7 @@ def hear(text, store, images=()):
                 if in_dialog(q):
                     return hold(store, q, chosen)
                 store.answered(q["id"], chosen)
-                return f"The owner answered {q['id']} ({q['text']}): {chosen}. {pass_on(q) or 'Act on it.'} It is no new request."
+                return f"The owner answered {q['id']} ({q['text']}): {chosen}. {pass_on(q, chosen) or 'Act on it.'} It is no new request."
     twice = re.match(r"\s*(q\d+)\s*:\s*(\S.*)", text, re.I | re.S)
     had = twice and next((q for q in store.read("questions.json", []) if q["id"].lower() == twice[1].lower() and not q["open"] and q.get("answer")), None)
     if had and squash(twice[2]) in {squash(had["answer"]), *(str(n) for n, o in enumerate(had["options"], 1) if o == had["answer"])}:
@@ -134,7 +136,7 @@ def hear(text, store, images=()):
         return hold(store, q, own[2].strip()) + f" Their words are kept as {mid} too: sort it, what only answers goes to left_out."
     if q:
         store.answered(q["id"], own[2].strip())
-        return (f"The owner answered {q['id']} ({q['text']}) in their own words, kept as {mid}. {pass_on(q) or 'Act on it as they say, also where it fits none of the options.'} "
+        return (f"The owner answered {q['id']} ({q['text']}) in their own words, kept as {mid}. {pass_on(q, own[2].strip()) or 'Act on it as they say, also where it fits none of the options.'} "
                 f"Then `asks sort {mid} FILE`: what only answers goes to left_out, a new wish in it becomes a request." + (f" Pictures: {', '.join(found)}" if found else ""))
     return (f"Kept as {mid}. Sort it first (`asks sort {mid} FILE`), then answer in one line." +
             (f" Pictures: {', '.join(found)}" if found else ""))

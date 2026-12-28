@@ -1,4 +1,4 @@
-import json, os, subprocess, sys, tempfile, time, unittest
+import json, os, re, subprocess, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOOKS = os.path.join(HERE, "..", "plugin", "hooks")
@@ -97,6 +97,14 @@ class Hooks(unittest.TestCase):
 
     def guard(self, tool, **given):
         return guard.verdict(tool, given, self.s, self.cwd)
+
+    def test_an_answer_goes_on_with_its_question(self):
+        for n, said in enumerate(("Q1: 2", 'Q2: Graph, but "blue"'), 1):
+            self.s.ask(f"Which card {n}?", ["List", "Graph"], who="cart", key=f"1:needs:{n}")
+            told = hear.hear(said, self.s)
+            words = json.loads(re.search(r'adding nothing: (".*?[^\\]")\. ', told)[1])
+            self.assertIn(f"Your question: Which card {n}?", words)
+            self.assertTrue(words.endswith("word for word: " + ("Graph" if n == 1 else 'Graph, but "blue"')), words)
 
     def test_a_note_of_pooltimes_is_not_kept(self):
         self.assertIsNone(hear.hear("[pooltime] This session moved from a to b. Your folder is `x`.", self.s))
