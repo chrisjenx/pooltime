@@ -109,8 +109,15 @@ class NewsTest {
     fun unseenNewsIsCountedAndSearchFindsIt() {
         val all = listOf(row, row.seen(), row.copy(news = null), row.copy(state = SessionState.Blocked), row.copy(automated = Automated()))
         assertEquals(2, counts(Snapshot(sessions = all)).news)
+        assertEquals(3, counts(Snapshot(sessions = all, offlineSessions = listOf(row, row.seen()))).news)
         assertTrue(Filter.parse("test build").matches(row))
         assertFalse(Filter.parse("test build").matches(row.copy(news = null)))
+    }
+
+    @Test
+    fun onAnOfflineMachineUnseenNewsStaysUnderWhereItIs() {
+        assertEquals(NewsLine("", NEWS, unseen = true, under = true), newsLine(row, ViewMode.State, away = true))
+        assertNull(newsLine(row.seen(), ViewMode.State, away = true))
     }
 
     @Test

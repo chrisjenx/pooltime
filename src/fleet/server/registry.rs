@@ -513,7 +513,10 @@ impl Registry {
     pub fn set_needs_you(&mut self, session_id: &str, flag: Option<NeedsYou>) {
         match flag {
             Some(f) => {
-                self.outdate_news(session_id);
+                // In the same words it is the same flag: nothing newer.
+                if self.needs_you.get(session_id).map(|o| &o.what) != Some(&f.what) {
+                    self.outdate_news(session_id);
+                }
                 self.needs_you.insert(session_id.to_owned(), f)
             }
             None => self.needs_you.remove(session_id),
@@ -546,13 +549,18 @@ impl Registry {
         seen
     }
 
+    /// When `session_id` told what it told last.
+    pub fn news_at(&self, session_id: &str) -> Option<u64> {
+        self.news.get(session_id).map(Told::at)
+    }
+
     /// Whether the owner has still to see the news `session_id` told at `at`.
     pub fn news_unseen(&self, session_id: &str, at: u64) -> bool {
         self.news.get(session_id).is_some_and(|t| t.has_unseen(at))
     }
 
     /// `session_id` has something newer to show than its news.
-    fn outdate_news(&mut self, session_id: &str) {
+    pub fn outdate_news(&mut self, session_id: &str) {
         if self.news.get_mut(session_id).is_some_and(Told::outdate) {
             self.note_news(session_id);
         }
@@ -787,18 +795,22 @@ impl Registry {
     /// board that takes another flag from before a shell's.
     fn note_shown(&mut self, now: Instant) {
         let boards = self.boards(now);
-        let shown: Vec<(String, Option<String>)> = (self.rows(now).into_iter())
+        let shown: Vec<(String, Option<(String, u64)>)> = (self.rows(now).into_iter())
             .map(|r| r.info)
             .filter(|s| !s.shell_waits.is_empty() || self.shown_shells.contains_key(&s.session_id))
             .map(|s| {
                 let (flag, _) = self.flag(s, &s.shell_waits, &boards);
-                (s.session_id.clone(), flag.and_then(|f| f.shell_id))
+                let shell = flag.and_then(|f| Some((f.shell_id?, f.since)));
+                (s.session_id.clone(), shell)
             })
             .collect();
         for (id, shell) in shown {
             match shell {
-                Some(shell) => {
-                    if self.shown_shells.get(&id) != Some(&shell) {
+                Some((shell, since)) => {
+                    // After a restart one that is older than the news shows as if it were new.
+                    let told = self.news.get(&id).map(Told::at);
+                    let newer = told.is_some_and(|at| since.saturating_mul(1000) > at);
+                    if newer && self.shown_shells.get(&id) != Some(&shell) {
                         self.outdate_news(&id);
                     }
                     self.shown_shells.insert(id, shell)

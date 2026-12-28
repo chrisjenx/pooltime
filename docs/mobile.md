@@ -458,7 +458,7 @@ nothing: **Undo** shows for 5 seconds, and leaving the screen or the app sends i
 ## News
 
 What a session last told you ([news](push.md#flags-and-news)) is its row's line: bright, on up to two lines, until you
-have seen it, then grey on one. A question, a flag or a move keeps its own line, with unseen news under it. The counts
+have seen it, then grey on one. A question, a flag, a move or an offline machine keeps its own line, with unseen news under it. The counts
 over the list say how many sessions have news you have not seen (`2 news`).
 
 With another screen open, news shows as a banner: the session's name, what it told and **Open**; none while the

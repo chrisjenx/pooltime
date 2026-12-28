@@ -395,6 +395,7 @@ impl FleetState {
             }
         }
         self.registry().set_needs_you(session_id, new);
+        self.write_news(store);
         self.bump();
         Ok(())
     }

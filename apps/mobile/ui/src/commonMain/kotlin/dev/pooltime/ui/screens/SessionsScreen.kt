@@ -650,7 +650,7 @@ private fun SessionRow(
                 // A move (running, or lately ended) says where it is in place of the summary.
                 val move = s.moving?.let(::moveNote)
                 // What it last told its owner: the row's line, or one more under what it asks.
-                val news = if (offline != null) null else newsLine(s, mode)
+                val news = newsLine(s, mode, away = offline != null)
                 if (offline != null) {
                     // Where its machine is, in place of what it was doing (not known while away).
                     Text(

@@ -216,7 +216,7 @@ fun counts(snap: Snapshot): Counts {
             Group.Automated, Group.Offline -> {}
         }
     }
-    return Counts(b, w, c, i, sc, auto, news = snap.sessions.count { it.automated == null && it.news?.seen == false })
+    return Counts(b, w, c, i, sc, auto, news = (snap.sessions + snap.offlineSessions).count { it.automated == null && it.news?.seen == false })
 }
 
 /** Search terms: plain words match name or summary; `s:<state>` and `n:<text>` narrow. */
@@ -306,15 +306,15 @@ data class NewsLine(
     val text: String,
     /** Bright, and up to two lines; else grey, on one. */
     val unseen: Boolean,
-    /** Under what the session asks or needs, or where it moves; else it is the row's own line. */
+    /** Under what the session asks or needs, or where it moves or is offline; else it is the row's own line. */
     val under: Boolean,
 )
 
-/** The row's words for the news of [s]; null without any, and where something newer has the row. */
-fun newsLine(s: FleetSession, mode: ViewMode): NewsLine? {
+/** The row's words for the news of [s]; null without any, and where something newer has the row. [away]: its machine is offline. */
+fun newsLine(s: FleetSession, mode: ViewMode, away: Boolean = false): NewsLine? {
     val news = s.news?.takeIf { s.automated == null } ?: return null
     val text = oneLine(news.text).ifEmpty { return null }
-    val under = asks(s) || s.needsYou != null || boardAsks(s) > 0 || s.moving != null
+    val under = away || asks(s) || s.needsYou != null || boardAsks(s) > 0 || s.moving != null
     if (under) return if (news.seen) null else NewsLine("", text, unseen = true, under = true)
     val waits = if (activityOf(s) == ActivityKind.Idle) null else activityLabel(s)
     val lead = listOfNotNull(if (mode == ViewMode.Folder) stateLabel(s) else null, waits).joinToString("") { "$it · " }

@@ -484,6 +484,8 @@ pub struct Counts {
     pub scheduled: usize,
     /// Listed under Automated, and in none of the others.
     pub automated: usize,
+    /// Those with news the owner has not seen, whatever else they count as.
+    pub news: usize,
 }
 
 pub fn counts(snap: &Snapshot) -> Counts {
@@ -493,6 +495,8 @@ pub fn counts(snap: &Snapshot) -> Counts {
 /// [`counts`] of the sessions `profile` shows.
 pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
     let mut c = Counts::default();
+    let mine = snap.sessions.iter().filter(|s| profile.matches(&s.info));
+    c.news = mine.filter(|s| super::news::unseen(&s.info)).count();
     for s in snap
         .sessions
         .iter()
@@ -684,6 +688,7 @@ impl Filter {
             || summary(s).to_lowercase().contains(&self.text)
             || (s.info.needs_you.as_ref())
                 .is_some_and(|f| plain(&f.what).to_lowercase().contains(&self.text))
+            || super::news::of(&s.info).is_some_and(|(t, ..)| t.to_lowercase().contains(&self.text))
     }
 }
 
@@ -701,6 +706,31 @@ fn state_word(state: SessionState) -> &'static str {
 /// The row's text: the question a waiting session asks, else what it is doing, led by why it
 /// is not simply working when it is not (`waiting on 2 subagents · Running the tests`).
 pub fn summary(s: &FleetSession) -> String {
+    summary_after(s, activity_label(&s.info))
+}
+
+/// [`summary`] on a row in `mode`: under the Idle header it doesn't say "idle" too.
+pub fn row_summary(s: &FleetSession, mode: ViewMode) -> String {
+    let said = mode == ViewMode::State && row_group(s) == Group::Idle;
+    let label = activity_label(&s.info);
+    summary_after(s, label.filter(|_| !said || !is_idle(&s.info)))
+}
+
+fn is_idle(info: &SessionInfo) -> bool {
+    activity_of(info) == Some(ActivityKind::Idle)
+}
+
+/// What a row says before its session's news: in the folder view its state, and what it waits on,
+/// each followed by ` · `.
+pub fn news_lead(s: &FleetSession, mode: ViewMode) -> String {
+    let state = (mode == ViewMode::Folder).then(|| state_label(&s.info).to_owned());
+    let label = activity_label(&s.info).filter(|_| !is_idle(&s.info));
+    let lead = state.into_iter().chain(label);
+    lead.map(|t| format!("{t} · ")).collect()
+}
+
+/// [`summary`] with the session's activity as `label` says it.
+fn summary_after(s: &FleetSession, label: Option<String>) -> String {
     let text = if asks(&s.info) {
         s.info.needs.as_deref().or(s.info.detail.as_deref())
     } else {
@@ -724,7 +754,7 @@ pub fn summary(s: &FleetSession) -> String {
         (None, None) => None,
     });
     let note = board_note(&s.info);
-    [note, held, activity_label(&s.info), Some(text)]
+    [note, held, label, Some(text)]
         .into_iter()
         .flatten()
         .filter(|t| !t.is_empty())
@@ -1180,12 +1210,15 @@ pub fn badge_rgb(name: &str) -> Option<(u8, u8, u8)> {
 
 /// First row of the list window: the selected line sits mid-screen once the list outgrows the
 /// screen, and the end of the list scrolls up `SCROLL_PAD` lines clear of the input.
-pub fn scroll_offset(selected: usize, total: usize, height: usize) -> usize {
+/// The first line shown of `total` in `height`, with the selected row, which is on the lines from
+/// `selected` to `last`, all in view.
+pub fn scroll_offset(selected: usize, last: usize, total: usize, height: usize) -> usize {
     if total <= height {
         return 0;
     }
     let max = total + SCROLL_PAD - height;
-    selected.saturating_sub(height / 2).min(max)
+    let at = selected.saturating_sub(height / 2).min(max);
+    at.max((last + 1).saturating_sub(height)).min(selected)
 }
 
 pub fn truncate(s: &str, width: usize) -> String {
@@ -2318,6 +2351,7 @@ mod tests {
         assert_eq!(
             counts(&s),
             Counts {
+                news: 0,
                 blocked: 2,
                 working: 4,
                 idle: 1,
@@ -2485,12 +2519,12 @@ mod tests {
 
     #[test]
     fn the_list_window_centres_the_selection_and_pads_the_end() {
-        assert_eq!(scroll_offset(5, 10, 20), 0);
-        assert_eq!(scroll_offset(0, 100, 20), 0);
-        assert_eq!(scroll_offset(9, 100, 20), 0);
-        assert_eq!(scroll_offset(50, 100, 20), 40);
+        assert_eq!(scroll_offset(5, 5, 10, 20), 0);
+        assert_eq!(scroll_offset(0, 0, 100, 20), 0);
+        assert_eq!(scroll_offset(9, 9, 100, 20), 0);
+        assert_eq!(scroll_offset(50, 50, 100, 20), 40);
         // The last line stays SCROLL_PAD rows above the bottom of the window.
-        let off = scroll_offset(99, 100, 20);
+        let off = scroll_offset(99, 99, 100, 20);
         assert_eq!(off, 100 + SCROLL_PAD - 20);
         assert_eq!(20 - (99 - off) - 1, SCROLL_PAD);
     }

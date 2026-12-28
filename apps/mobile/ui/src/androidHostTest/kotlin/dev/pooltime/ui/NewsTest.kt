@@ -265,6 +265,21 @@ class NewsTest {
     }
 
     @Test
+    fun anOfflineSessionKeepsItsNewsUntilItIsSeen() {
+        val news = told(BUILD)
+        val photo = fleet.sessions.first { it.sessionId == "photo" }.copy(news = news, offlineSince = now - 5 * min)
+        server.snapshot = only(null).copy(sessions = listOf(fleet.sessions.first { it.sessionId == "coupon" }), offlineSessions = listOf(photo))
+        show()
+        rule.onNodeWithText("1 news").assertIsDisplayed()
+        assertTrue(bounds(rule.onNode(hasText("reconnecting", substring = true), useUnmergedTree = true)).bottom <= bounds(row(BUILD)).top)
+        shot("list-offline-dark")
+        later(5_000)
+        touch()
+        until("the server hears") { seen("photo", news) in server.sent }
+        assertTrue(rule.onAllNodesWithText(BUILD).fetchSemanticsNodes().isEmpty())
+    }
+
+    @Test
     fun aMoveKeepsItsLine() {
         server.snapshot = fleet.copy(sessions = fleet.sessions.map { if (it.sessionId == "photo") it.copy(moving = Moving(to = "mini-2", from = "mini-1", step = MoveStep.Uploading)) else it })
         show()

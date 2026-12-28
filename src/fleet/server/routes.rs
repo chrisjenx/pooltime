@@ -1582,7 +1582,12 @@ async fn session_action(
     }
     let out = match command {
         command @ Command::Reply { .. } => {
-            view_reply(&state, machine, &session_id, command, &answers, wait).await
+            let told = state.registry().news_at(&session_id);
+            let out = view_reply(&state, machine, &session_id, command, &answers, wait).await;
+            if out.as_ref().is_ok_and(|o| o.result.ok) {
+                state.wrote_to(&session_id, told);
+            }
+            out
         }
         command => run_command_for(&state, machine, command, wait).await,
     };

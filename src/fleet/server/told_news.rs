@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::needs_you::NeedsYouStore;
 use super::push::gate;
 use super::FleetState;
 use crate::fleet::proto::SessionNews;
@@ -135,17 +136,362 @@ impl FleetState {
         super::push::news_seen(self, session_id, at).await;
     }
 
+    /// The owner wrote to `session_id`, whose last news was told at `at`: once seen, that is over.
+    pub(super) fn wrote_to(&self, session_id: &str, at: Option<u64>) {
+        let mut registry = self.registry();
+        if at.is_none() || registry.news_at(session_id) != at {
+            return;
+        }
+        registry.outdate_news(session_id);
+        drop(registry);
+        self.keep_news();
+        self.bump();
+    }
+
     /// Write down what changed of the sessions' news.
     pub(super) fn keep_news(&self) {
         // Held from reading what changed to writing it, so an older state never goes last.
-        let store = self.needs_you();
+        self.write_news(self.needs_you().as_ref());
+    }
+
+    /// [`FleetState::keep_news`] into `store`, whose lock the caller holds.
+    pub(super) fn write_news(&self, store: Option<&NeedsYouStore>) {
         let changed = self.registry().news_changed();
-        let Some(store) = store.as_ref() else {
+        let Some(store) = store else {
             return;
         };
         for (id, told) in changed {
             if let Err(e) = store.put_news(&id, told.as_ref()) {
                 tracing::warn!("a session's news won't outlast a restart: {e:#}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(t: &Told) -> Option<(String, bool)> {
+        t.shown().map(|n| (n.text, n.seen))
+    }
+
+    fn is(text: &str, seen: bool) -> Option<(String, bool)> {
+        Some((text.to_owned(), seen))
+    }
+
+    #[test]
+    fn several_unseen_are_one_the_newest_first_and_each_is_seen_up_to_its_time() {
+        let one = Told::new(None, "one", false);
+        let two = Told::new(Some(&one), "two", false);
+        assert!(two.at() > one.at(), "never the same time twice");
+        assert_eq!(text(&two), is("two · one", false));
+        // A view that had only the first: the second is still unseen.
+        let mut t = two.clone();
+        assert!(t.see(one.at()));
+        assert_eq!(text(&t), is("two", false));
+        assert!(!t.see(one.at()), "nothing new to say");
+        assert!(t.see(two.at()));
+        assert_eq!(text(&t), is("two", true));
+        // Said again in the same words, it is there once, and unseen again.
+        let again = Told::new(Some(&two), "one", false);
+        assert_eq!(text(&again), is("one · two", false));
+        let again = Told::new(Some(&t), "two", false);
+        assert_eq!(text(&again), is("two", false));
+    }
+
+    /// `busy`, `asks` and `has_text` of one report.
+    type Reported = (bool, bool, bool);
+
+    #[test]
+    fn seen_news_goes_for_something_newer_and_unseen_news_waits_for_the_owner() {
+        // What is reported next (busy, asks, has a text), and whether it is newer than the news.
+        let cases: [(&str, &[Reported], bool); 9] = [
+            ("it works on", &[(true, false, true)], false),
+            ("it ends with a result", &[(false, false, true)], true),
+            ("it ends without a word", &[(false, false, false)], false),
+            (
+                "a prompt after that",
+                &[(false, false, false), (true, false, false)],
+                true,
+            ),
+            ("it asks", &[(false, true, false)], true),
+            ("it asks while it works", &[(true, true, false)], true),
+            (
+                "it asks, and is answered",
+                &[(false, true, false), (true, false, false)],
+                true,
+            ),
+            ("nothing changes", &[(true, false, false); 3], false),
+            (
+                "it stays ended",
+                &[(false, false, false), (false, false, true)],
+                false,
+            ),
+        ];
+        for (what, reports, newer) in cases {
+            let mut unseen = Told::new(None, "news", false);
+            let mut seen = unseen.clone();
+            seen.see(seen.at());
+            for (busy, asks, has_text) in reports {
+                unseen.reported(*busy, *asks, *has_text);
+                seen.reported(*busy, *asks, *has_text);
+            }
+            assert_eq!(text(&unseen), is("news", false), "{what}");
+            assert_eq!(seen.shown().is_none(), newer, "{what}");
+            assert_eq!(seen.is_done(), newer, "{what}");
+            unseen.see(unseen.at());
+            assert_eq!(unseen.shown().is_none(), newer, "{what}, then seen");
+        }
+    }
+
+    #[test]
+    fn news_told_at_a_question_outlasts_its_answer() {
+        let mut t = Told::new(None, "news", true);
+        t.see(t.at());
+        t.reported(false, true, false);
+        t.reported(true, false, false);
+        assert_eq!(text(&t), is("news", true));
+    }
+
+    #[test]
+    fn at_most_a_hundred_unseen_are_kept() {
+        let mut t = Told::new(None, "0", false);
+        for n in 1..=UNSEEN_MAX {
+            t = Told::new(Some(&t), &n.to_string(), false);
+        }
+        assert_eq!(t.unseen.len(), UNSEEN_MAX);
+        assert_eq!(t.unseen[0].text, "1");
+    }
+
+    mod served {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use axum::http::StatusCode;
+
+        use super::*;
+        use crate::fleet::proto::{
+            Automated, MachineReport, NewsOutcome, SessionInfo, SessionState, ShellWait,
+        };
+        use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role};
+        use crate::fleet::server::{push, Settings};
+
+        fn open(dir: &Path) -> Arc<FleetState> {
+            let db = dir.join("fleet.db");
+            FleetState::new(
+                FleetAuth::open(&db).unwrap(),
+                Settings {
+                    fleet_db: Some(db),
+                    stale_after: Duration::from_secs(3600),
+                    ..Settings::default()
+                },
+            )
+        }
+
+        fn info(state: SessionState) -> SessionInfo {
+            SessionInfo {
+                session_id: "s1".into(),
+                state,
+                detail: Some("Fixing it".into()),
+                ..Default::default()
+            }
+        }
+
+        /// `m1` reports `s1` so, as the route does.
+        fn report(state: &FleetState, info: SessionInfo) {
+            let r = MachineReport {
+                sessions: vec![info],
+                ..Default::default()
+            };
+            state.registry().report("m1", r, std::time::Instant::now());
+            state.keep_news();
+        }
+
+        fn news(state: &FleetState) -> Option<(String, bool)> {
+            let snap = state.snapshot();
+            let news = snap.sessions[0].info.news.clone();
+            news.map(|n| (n.text, n.seen))
+        }
+
+        async fn tell(state: &FleetState, text: &str) -> NewsOutcome {
+            push::news(state, "s1", text).await
+        }
+
+        async fn see(state: &FleetState) {
+            let at = state.registry().news_at("s1").unwrap();
+            state.see_news("s1", at).await;
+        }
+
+        #[tokio::test]
+        async fn it_shows_with_push_off_and_outlasts_a_restart() {
+            let d = tempfile::tempdir().unwrap();
+            let state = open(d.path());
+            report(&state, info(SessionState::Working));
+            assert_eq!(tell(&state, "The build is\nup").await, NewsOutcome::Shown);
+            assert_eq!(news(&state), is("The build is up", false));
+            // What an agent reports there is ignored.
+            let mut said = info(SessionState::Working);
+            said.news = Some(SessionNews {
+                text: "made up".into(),
+                ..Default::default()
+            });
+            report(&state, said);
+            assert_eq!(news(&state), is("The build is up", false));
+            drop(state);
+
+            let state = open(d.path());
+            report(&state, info(SessionState::Working));
+            assert_eq!(news(&state), is("The build is up", false));
+            see(&state).await;
+            assert_eq!(news(&state), is("The build is up", true));
+            drop(state);
+
+            let state = open(d.path());
+            report(&state, info(SessionState::Working));
+            assert_eq!(news(&state), is("The build is up", true));
+            // Its result, and that is so after another restart too.
+            report(&state, info(SessionState::Done));
+            assert_eq!(news(&state), None);
+            drop(state);
+            let state = open(d.path());
+            report(&state, info(SessionState::Done));
+            assert_eq!(news(&state), None);
+        }
+
+        #[tokio::test]
+        async fn a_flag_is_newer_in_new_words_only_and_that_is_kept_at_once() {
+            let d = tempfile::tempdir().unwrap();
+            let state = open(d.path());
+            report(&state, info(SessionState::Working));
+            state.raise_flag("s1", "Plug it in", false).unwrap();
+            tell(&state, "one").await;
+            see(&state).await;
+            // It only says that it can do nothing else now.
+            state.raise_flag("s1", "Plug it in", true).unwrap();
+            state.settle_flag("s1").unwrap();
+            assert_eq!(news(&state), is("one", true));
+            state.raise_flag("s1", "Unlock it", false).unwrap();
+            assert_eq!(news(&state), None);
+            drop(state);
+            // With no report since.
+            let state = open(d.path());
+            report(&state, info(SessionState::Working));
+            assert_eq!(news(&state), None);
+        }
+
+        #[tokio::test]
+        async fn a_scripts_flag_from_before_the_news_is_not_newer_after_a_restart() {
+            let d = tempfile::tempdir().unwrap();
+            let state = open(d.path());
+            let now = crate::util::now_ms();
+            let waits = |since: u64| {
+                let mut s = info(SessionState::Working);
+                s.shell_waits = vec![ShellWait {
+                    shell_id: "b1".into(),
+                    what: "Look at it".into(),
+                    since,
+                    ..Default::default()
+                }];
+                s
+            };
+            report(&state, waits(now - 60_000));
+            tell(&state, "one").await;
+            see(&state).await;
+            drop(state);
+            let state = open(d.path());
+            report(&state, waits(now - 60_000));
+            assert_eq!(news(&state), is("one", true));
+            drop(state);
+            let state = open(d.path());
+            report(&state, waits(now + 60_000));
+            assert_eq!(news(&state), None);
+        }
+
+        #[tokio::test]
+        async fn an_automated_session_shows_none_and_a_removed_one_leaves_none() {
+            let d = tempfile::tempdir().unwrap();
+            let state = open(d.path());
+            report(&state, info(SessionState::Working));
+            tell(&state, "one").await;
+            let tag = |t| state.registry().set_automated("s1", t);
+            tag(Some(Automated::default()));
+            assert_eq!(news(&state), None);
+            assert_eq!(tell(&state, "two").await, NewsOutcome::Off);
+            tag(None);
+            assert_eq!(news(&state), is("one", false));
+            state.forget_flag("s1").unwrap();
+            assert_eq!(news(&state), None);
+            drop(state);
+            let state = open(d.path());
+            report(&state, info(SessionState::Working));
+            assert_eq!(news(&state), None);
+        }
+
+        #[tokio::test]
+        async fn the_owners_words_are_newer_than_what_was_told_before_them() {
+            let d = tempfile::tempdir().unwrap();
+            let state = open(d.path());
+            report(&state, info(SessionState::Working));
+            state.wrote_to("s1", None);
+            tell(&state, "one").await;
+            let before = state.registry().news_at("s1");
+            tell(&state, "two").await;
+            see(&state).await;
+            // Told while the words were on their way.
+            state.wrote_to("s1", before);
+            assert_eq!(news(&state), is("two", true));
+            let last = state.registry().news_at("s1");
+            state.wrote_to("s1", last);
+            assert_eq!(news(&state), None);
+        }
+
+        #[tokio::test]
+        async fn a_view_says_what_was_seen_and_a_machine_cant() {
+            use tower::ServiceExt;
+            let d = tempfile::tempdir().unwrap();
+            let state = open(d.path());
+            report(&state, info(SessionState::Working));
+            tell(&state, "one").await;
+            let at = state.registry().news_at("s1").unwrap();
+            let token = |role, name: &str| {
+                let (ttl, url) = (Duration::from_secs(60), "https://fleet.example");
+                let code = state
+                    .auth
+                    .create_join_code(role, name, ttl, url, CodeTrust::System)
+                    .unwrap();
+                let code = JoinCode::decode(&code).unwrap().code;
+                state.auth.redeem(&code).unwrap().0
+            };
+            let post = async |token: &str, id: &str, body: String| {
+                let r = axum::http::Request::post(format!("/fleet/v1/sessions/{id}/news"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .header(
+                        crate::fleet::proto::VERSION_HEADER,
+                        crate::fleet::proto::PROTOCOL_VERSION,
+                    )
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+                let app = crate::fleet::server::router(state.clone());
+                app.oneshot(r).await.unwrap().status()
+            };
+            let (view, machine) = (token(Role::View, "v"), token(Role::Machine, "m1"));
+            let body = format!(r#"{{"seen": {at}}}"#);
+            assert_eq!(
+                post(&machine, "s1", body.clone()).await,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                post(&view, "s1", "{}".into()).await,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(post(&view, "no", body.clone()).await, StatusCode::NOT_FOUND);
+            assert_eq!(news(&state), is("one", false));
+            for _ in 0..2 {
+                assert_eq!(post(&view, "s1", body.clone()).await, StatusCode::OK);
+                assert_eq!(news(&state), is("one", true));
             }
         }
     }

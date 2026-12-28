@@ -1444,6 +1444,8 @@ pub struct PtyIo<'a> {
     pub open: Option<OpenLink<'a>>,
     /// The ids links name the open session by: a click on one does nothing.
     pub own: &'a [String],
+    /// What sessions told their owner, for the bottom row.
+    pub news: Option<super::news::Line<'a>>,
 }
 
 /// See [`PtyIo::open`].
@@ -1636,7 +1638,9 @@ fn pump(
         paste,
         open,
         own,
+        news,
     } = io;
+    let mut news = news.map(super::news::Bottom::new);
     let mut buf = vec![0u8; 65536];
     let started = Instant::now();
     let (lead, on_view_screen, mut interstitial) = match hold {
@@ -1718,6 +1722,9 @@ fn pump(
         let busy = reveal.busy() || nudge.busy();
         let mut wait = if busy { 10 } else { 200 };
         if notice.is_some() || pasting.is_some() {
+            wait = wait.min(NOTICE_EVERY.as_millis() as i32);
+        }
+        if news.as_ref().is_some_and(super::news::Bottom::waits) {
             wait = wait.min(NOTICE_EVERY.as_millis() as i32);
         }
         if let Some(due) = replies.due() {
@@ -1843,9 +1850,24 @@ fn pump(
                 }
             }
         }
+        if let Some(b) = news.as_mut() {
+            if out.waiting() || notice.is_some() || pasting.is_some() {
+                b.hidden();
+            } else {
+                let (rows, cols) = screen.screen().size();
+                match b.turn(now, (rows.get(), cols.get())) {
+                    Some(Ok(bytes)) => out.overlay(&bytes)?,
+                    Some(Err(())) => out.overlay(&own_bottom_line(screen.screen()))?,
+                    None => {}
+                }
+            }
+        }
         let hold_keys = pasting.as_ref().is_some_and(PasteNote::sending) && !unlinked;
         if fds[0].revents != 0 {
             let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
+            if let Some(b) = news.as_mut() {
+                b.typed(&buf[..n], now);
+            }
             if n == 0 || is_detach(&buf[..n]) {
                 return Ok((End::Detached, false));
             }
@@ -1997,6 +2019,9 @@ fn pump(
                 let holding_first = reveal.hold_until.is_some();
                 reveal.output(now, screen.screen());
                 out.pass(data)?;
+                if let Some(b) = news.as_mut() {
+                    b.wrote();
+                }
                 if holding_first {
                     out.end_unless(reveal.hold_until.or(nudge.until))?;
                 }
@@ -2652,6 +2677,7 @@ pub fn attach(
     links: Option<&Target>,
     own: &[String],
     paste: Option<PasteImage>,
+    news: Option<super::news::Line>,
     mut interstitial: Option<Interstitial>,
 ) -> io::Result<End> {
     // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
@@ -2679,6 +2705,7 @@ pub fn attach(
         paste,
         open: crate::cli::client::may_open_browser().then_some(&open_here as OpenLink),
         own,
+        news,
     };
     let size = winsize(0);
     let res = launch
@@ -2856,6 +2883,7 @@ mod tests {
             paste: None,
             open: None,
             own: &[],
+            news: None,
         }
     }
 
@@ -3677,6 +3705,7 @@ mod tests {
                     paste: None,
                     open: None,
                     own: &[],
+                    news: None,
                 };
                 // As the view opens a session: with an opening screen up meanwhile, a slow start
                 // doesn't end the hold.
@@ -4394,6 +4423,74 @@ mod tests {
         assert_eq!(wait_for_file(&got), "abc");
         assert!(matches!(joined(h).unwrap(), End::Exited(_)));
         assert!(!text_of(&out).contains("PARTIAL"));
+    }
+
+    /// Another session's news comes up on the bottom row under what the session goes on drawing,
+    /// and the session's own row is back once it was seen elsewhere.
+    #[test]
+    fn news_is_on_the_bottom_row_until_it_is_seen() {
+        use super::super::model::ProfileFilter;
+        use super::super::news::{Board, Line};
+        use crate::fleet::proto::{FleetSession, SessionInfo, SessionNews, Snapshot};
+        let dir = tempfile::tempdir().unwrap();
+        let (go, end) = (dir.path().join("go"), dir.path().join("end"));
+        let script = format!(
+            "stty raw -echo; printf 'top\\033[24;1Hown row\\033[1;1H'; {}; \
+             printf '\\033[24;1Hown again\\033[1;1H'; {}",
+            wait_for(&go),
+            wait_for(&end),
+        );
+        let board = Board::default();
+        let list = |seen| Snapshot {
+            sessions: vec![FleetSession {
+                machine: "mini-1".into(),
+                info: SessionInfo {
+                    session_id: "s1".into(),
+                    name: "photo upload".into(),
+                    news: Some(SessionNews {
+                        text: "The build is up".into(),
+                        at: 5,
+                        seen,
+                    }),
+                    ..Default::default()
+                },
+                offline_since: None,
+                placement: None,
+            }],
+            ..Default::default()
+        };
+        let run = spawn_pty(&sh(&script), None, None).unwrap();
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let of = board.clone();
+        let h = std::thread::spawn(move || {
+            let io = PtyIo {
+                news: Some(Line {
+                    board: &of,
+                    profile: &ProfileFilter::All,
+                    own: "other",
+                }),
+                ..plain_io(i, o)
+            };
+            relay(run, io, None, None, "")
+        });
+        let out = collect(output.r);
+        let bottom = || {
+            let mut p = vt100::Parser::new(dim(24, 24), dim(80, 80), 0);
+            p.process(&out.lock().unwrap());
+            let row = p.screen().rows(0, 80).nth(23).unwrap_or_default();
+            row.trim_end().to_owned()
+        };
+        wait_until(|| bottom() == "own row");
+        board.listed(&list(false), Instant::now());
+        wait_until(|| bottom().ends_with("photo upload  The build is up"));
+        std::fs::write(&go, "").unwrap();
+        wait_until(|| text_of(&out).contains("own again"));
+        wait_until(|| bottom().ends_with("photo upload  The build is up"));
+        board.listed(&list(true), Instant::now());
+        wait_until(|| bottom() == "own again");
+        std::fs::write(&end, "").unwrap();
+        joined(h).unwrap();
     }
 
     /// The helper gives up: its reason comes back as how the attach ended.

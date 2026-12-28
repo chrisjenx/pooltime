@@ -6684,7 +6684,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn news_nobody_takes_is_off() {
+    async fn news_no_phone_takes_is_in_the_views_only() {
         let fake = fake::fake_fcm().await;
         let off = |change: fn(&mut PushCfg), prefs: PushPrefs| {
             let d = tempfile::tempdir().unwrap();
@@ -6705,7 +6705,7 @@ mod tests {
             (|_| {}, no_needs),
         ] {
             let (_d, state) = off(change, prefs);
-            assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Off);
+            assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Shown);
         }
         let (_d, state) = off(|_| {}, all);
         assert_eq!(news(&state, "gone", "one").await, NewsOutcome::Off);
