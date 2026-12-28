@@ -3,7 +3,7 @@
 import json, os, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
-from store import same_answer, BUILT_IN, Refused, Store, UNSORTED_AMBER, now  # noqa: E402
+from store import same_answer, BUILT_IN, Refused, Store, UNSORTED_AMBER, in_dialog, now  # noqa: E402
 
 HELP = """asks show [R|--all|--unsorted|--short]    what is open
 asks cards              the open questions as dialogs, one by one: for the owner on the phone

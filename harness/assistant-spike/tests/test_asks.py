@@ -42,6 +42,20 @@ class Asks(unittest.TestCase):
         end("no longer asked there")
         self.assertTrue(ask("1:d:0")[1])  # a look had missed it
 
+    def test_a_question_stays_listed_when_its_session_cant_be_freed(self):
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        settle = lambda: subprocess.run([ASKS, "settle", "Q1", "--why", "Overtaken"], env=env, capture_output=True, text=True)  # noqa: E731
+        self.s.ask("Install it?", ["Yes", "No"], who="a", key="1:d:0")
+        row = {"id": "1", "name": "a", "running": ["local_bash"], "dialogs": ["d"]}
+        self.s.write("sessions.json", {"sessions": [row]})
+        done = settle()
+        self.assertTrue(done.returncode)
+        self.assertIn("local_bash would end", done.stdout + done.stderr)
+        self.assertTrue(self.s.read("questions.json", [])[0]["open"])
+        self.s.write("sessions.json", {"sessions": [{**row, "running": []}]})
+        self.assertEqual(settle().returncode, 0)
+        self.assertFalse(self.s.read("questions.json", [])[0]["open"])
+
     def test_sort_refuses_words_not_in_message(self):
         mid, _ = self.s.hear("make it blue")
         with self.assertRaises(Refused):
