@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::fleet::proto::valid_github_project;
 use crate::fleet::proto::{
     ActivityKind, CommandInfo, FleetSession, MachineInfo, MachineLocation, MoveStep, Moving,
@@ -47,7 +49,7 @@ const NAME_WORDS: usize = 5;
 pub const SCROLL_PAD: usize = 2;
 const SPINNER: [char; 6] = ['✻', '✽', '✶', '✳', '✢', '·'];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Group {
     Pinned,
     NeedsInput,
@@ -384,7 +386,7 @@ pub fn activity_label(info: &SessionInfo) -> Option<String> {
 }
 
 /// How the list is grouped (ctrl+s switches): by state, or by the folder a session runs in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
     #[default]
     State,
@@ -396,7 +398,7 @@ pub enum ViewMode {
 }
 
 /// A group header's stable identity: what folding remembers and the cursor rests on.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GroupKey {
     /// A state group; the pinned group in every view.
     State(Group),
@@ -419,7 +421,7 @@ impl std::fmt::Display for GroupKey {
 }
 
 /// A row of the list the cursor, the mouse and folding can point at.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RowId {
     /// A group header.
     Header(GroupKey),
@@ -516,7 +518,7 @@ pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
 }
 
 /// Which Claude Code profile's sessions the view shows.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProfileFilter {
     #[default]
     All,

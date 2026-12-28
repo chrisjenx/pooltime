@@ -579,6 +579,11 @@ pooltime view
 `pooltime view --json` prints the fleet snapshot (machines and sessions) as JSON and exits. It
 shows the same profile's sessions as the view would (below).
 
+An open view starts itself again when pooltime is upgraded under it (Homebrew or an installed binary; not a
+build of your own): in the same terminal, with the same cursor, folds and find, and only while you are at the
+list with nothing typed, open or being sent. A session you have open stays open; the view follows once you leave
+it. When the new version can't take over, the header says that it is installed: quit and open the view again.
+
 A view follows the fleet over `GET /fleet/v1/events`: Server-Sent Events, each a `snapshot` with the
 whole list, sent on every change (at most every 250 ms). `?encoding=zstd` asks for the stream
 compressed (`Content-Encoding: zstd`): one zstd frame for the whole stream, flushed after each event,
