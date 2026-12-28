@@ -100,8 +100,8 @@ class BoardReader(
         return here.firstOrNull { boardOf(it) != null } ?: here.firstOrNull() ?: snap.offlineSessions.firstOrNull { boardKey(it) == key }
     }
 
-    /** That session, while what is known of it is the server's and current. */
-    private fun live(key: String): FleetSession? {
+    /** That session (the one that publishes board [key]), while what is known of it is the server's and current. */
+    fun live(key: String): FleetSession? {
         val f = fleet.value
         if (f.link != Link.Live || f.cached) return null
         return session(key)?.takeIf { s -> f.snapshot?.sessions?.any { it.sessionId == s.sessionId } == true }

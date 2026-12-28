@@ -384,15 +384,17 @@ place of what it is doing (the Sessions badge counts the session once), and it o
 - One tap answers. The next question shows at once, and for 5 seconds a bar says "“Yes” goes to shop
   in 4 s" with **Undo**. Answering the next one, or leaving the questions, sends it at once; leaving the
   app too, which stays connected for up to 9 seconds for that. What can't go by then goes when you
-  open the app again, and the questions say so. For half a second after another question took the
-  place of the one shown, taps on answers don't count: they were meant for the one before.
+  open the app again, and the questions say so. For half a second after a question came to stand
+  there by itself, taps on its answers don't count: they were meant for what stood there before.
 - An answer is a message to the session and goes
   [as every message does](#messages-the-session-doesnt-show-yet): kept on the phone until the session
   has it. Then its question says "shop has “Yes” and reads it at its next step" (or that its machine
-  keeps it until the session runs), until a newer list comes without the question. When the list still
-  asks after 5 minutes, the question is shown again with what you answered. **Send again** is there only for an answer that may not have arrived, and
-  one that didn't go brings its question back with the reason, **Try again** and your words. Both have
-  their 5 seconds to take back.
+  keeps it until the session runs), until a newer list comes without the question. When the
+  session has read it (it has ended a turn since) and its newest list still asks 5 minutes later, the
+  question is shown again with what you answered. **Send again** is there only for an answer that may
+  not have arrived, and one that didn't go brings its question back with the reason, **Try again** and
+  your words. Both have their 5 seconds to take back. When the app is closed in those, an answer
+  given before that may have arrived stands there again, and a line says that the new one wasn't sent.
 - An answer goes only to the question you read: the app holds it until the newest list is read (also
   after a lost connection, and with the screen closed) and still has that question, word for word, with
   that answer. Otherwise nothing is sent, and a line says so until you close it. When only the

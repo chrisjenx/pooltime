@@ -141,7 +141,7 @@ class BoardViewModel(
     private var selected: String? = null
     private var live = false
 
-    /** What [BoardUi.current] shows, and when ([ticks]) it took the place of something else. */
+    /** What [BoardUi.current] shows, and when ([ticks]) it came there without its owner's doing. */
     private var showing: List<Any?>? = null
     private var changed: Long? = null
     private var restored = false
@@ -211,7 +211,7 @@ class BoardViewModel(
         val way = mutableListOf<BoardItem>()
         for (q in questions) if (q.open) {
             val a = given.of(q.id)
-            if (a?.underWay == true && !a.askedStill(clock())) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a)
+            if (a?.underWay == true && !answers.asksAgain(key, a)) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a)
         }
         return asks.sortedBy { !it.question!!.prepared } +
             // The same words may have been typed for two questions of one id.
@@ -227,7 +227,8 @@ class BoardViewModel(
         return order.drop(at + 1).firstOrNull { it.id in asks }?.id ?: asks.firstOrNull()
     }
 
-    private fun refresh() {
+    /** [own]: its owner asked for what shows now, so their next tap is meant for it. */
+    private fun refresh(own: Boolean = false) {
         val reading = reader.reading(key).value
         reading.board?.takeIf { it !== board }?.let(::onBoard)
         val items = items()
@@ -237,8 +238,8 @@ class BoardViewModel(
         // Until the list is there, the one to show is only remembered.
         if (board != null) selected = current?.id
         val shows = current?.let { listOf(it.id, it.asked, it.question?.at, it.question?.look) }
-        if (shows != showing && showing != null) changed = ticks()
-        if (shows != null) showing = shows
+        if (own) changed = null else if (shows != showing && shows != null) changed = ticks()
+        showing = shows
         askLater(items)
         val info = boardOf(session)
         val snap = repo.state.value.snapshot
@@ -263,10 +264,8 @@ class BoardViewModel(
     /** Look again when the session has had an answer for so long that its owner is asked again. */
     private fun askLater(items: List<BoardItem>) {
         later?.cancel()
-        val next = items.filter { it.stand == Stand.OnItsWay }.mapNotNull { it.answer }
-            .filter { it.step == AnswerStep.Sent || it.step == AnswerStep.AtMachine || it.step == AnswerStep.NotSeen }.minOfOrNull { it.at } ?: return
-        // One whose time has come is among the questions already.
-        val wait = (next + BoardAnswers.ASKED_STILL_MS - clock()).takeIf { it > 0 } ?: return
+        // One whose time has come waits for its board, not for the clock.
+        val wait = items.filter { it.stand == Stand.OnItsWay }.mapNotNull { it.answer?.againAt?.minus(clock()) }.filter { it > 0 }.minOrNull() ?: return
         later = viewModelScope.launch {
             delay(wait)
             refresh()
@@ -283,7 +282,12 @@ class BoardViewModel(
     /** Show the item [id]; null for whatever needs its owner first. */
     fun select(id: String?) {
         selected = id
-        refresh()
+        refresh(own = true)
+    }
+
+    /** What stood over the question shown went (the session's own question, say): taps were meant for that until now. */
+    fun uncovered() {
+        changed = ticks()
     }
 
     /** One item on or back ([by] 1 or -1). */
@@ -300,8 +304,7 @@ class BoardViewModel(
 
     /**
      * The next question shows at once, while this answer can still be taken back. False when it
-     * wasn't taken: nothing can go now, or another question took the place of the one they were
-     * tapping on this very moment.
+     * wasn't taken: nothing can go now, or the question came under their finger this very moment.
      */
     private fun answered(question: String, give: () -> Unit): Boolean {
         if (_ui.value.offline || changed?.let { ticks() - it < SETTLE_MS } == true) return false
@@ -355,7 +358,7 @@ class BoardViewModel(
     private fun key(q: BoardQuestion, p: BoardPicture) = PictureKey(key, p.path, "${q.id}@${q.at}:${q.text}")
 
     companion object {
-        /** So long after another question took the place of the one shown, a tap was still meant for that. */
+        /** So long after a question came to stand there by itself, a tap was still meant for what stood there before. */
         const val SETTLE_MS = 500L
     }
 }

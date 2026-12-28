@@ -26,14 +26,12 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
             AnswerStep.Failed -> "Not sent: ${a.why}"
             AnswerStep.Unsure -> if (a.why == null) "The connection dropped while ${quoted(a.label)} was sent. It may have arrived." else "${quoted(a.label)} may have arrived. The last try did not: ${a.why}"
             AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)} and still asks this"
-            AnswerStep.AtMachine -> "$name doesn't have ${quoted(a.label)} yet: ${a.why}"
-            AnswerStep.NotSeen -> "$name took ${quoted(a.label)}, but its chat doesn't show it"
             else -> if (item.question?.prepared == false) "Asked by ${askerOf(item.question)} itself, not prepared by $name" else null
         }
         Stand.OnItsWay -> when (a?.step) {
             AnswerStep.Holding -> "${quoted(a.label)} goes to $name in ${secondsLeft(a.at, now)} s"
             // That it was read shows only once the question is off the list.
-            AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)} and reads it ${a.why ?: "at its next step"}"
+            AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" + if (a.read == null) " and reads it ${a.why ?: "at its next step"}" else ""
             AnswerStep.AtMachine -> "Its machine keeps ${quoted(a.label)} for $name: ${a.why}"
             AnswerStep.NotSeen -> "$name took ${quoted(a.label)}, but its chat doesn't show it"
             AnswerStep.Waiting -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and goes to $name again ${a.why}" else "${quoted(a.label)} is kept on this phone and goes to $name ${a.why}"
@@ -64,10 +62,12 @@ fun standWord(item: BoardItem): String? = when (item.stand) {
 /** What became of an answer that was not sent, for its owner. */
 fun noticeLine(n: BoardNotice): String {
     val what = "${quoted(n.label)} was not sent"
-    val kept = if (n.words && n.why != Dropped.Options) "$what, and is kept in the list" else what
+    val kept = if (n.words && (n.why == Dropped.Gone || n.why == Dropped.Changed)) "$what, and is kept in the list" else what
     return when (n.why) {
         Dropped.Gone -> "$kept. No longer asked: ${n.asked}"
         Dropped.Changed -> "$kept. The question has changed: ${n.asked}"
+        Dropped.Closed -> "$what, the app was closed first: ${n.asked}"
+        Dropped.NotKept -> "$what, this phone's storage is full: ${n.asked}"
         Dropped.Options -> "$kept. The answers to this have changed: ${n.asked}"
     }
 }

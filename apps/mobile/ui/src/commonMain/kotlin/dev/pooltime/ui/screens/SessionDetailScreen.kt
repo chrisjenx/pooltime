@@ -53,6 +53,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -232,6 +233,12 @@ fun SessionDetailScreen(
     // Its own open question takes the place of the board's, unless they are writing there or opened one.
     val asking = transcript.question != null || transcript.plan != null
     val dialog = asking && !forYou.focus.focused && !forYou.past
+    // It went by itself from over a question of the board: a tap on its answers was not for that one.
+    val stood = remember(boardVm) { booleanArrayOf(false) }
+    SideEffect {
+        if (stood[0] && !asking) boardVm.uncovered()
+        stood[0] = dialog
+    }
     // A file reference opens on the session's machine: absolute, `~/…` (the machine's home) or
     // relative to the session's folder.
     val links = remember(s?.machine, s?.cwd, s?.projectDir) {
