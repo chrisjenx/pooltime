@@ -4783,6 +4783,10 @@ pub enum Command {
         from_name: String,
         hop: u32,
         line: String,
+        /// One of pooltime's own notices that is worth starting a sleeping session for; the others
+        /// go only to a running one. Means nothing for a session's message, which always is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wakes: bool,
     },
     /// What an older server sends for `fleet_fetch` and `fleet_show_app`, removed now that
     /// `pooltime ssh` does both: answered with an error saying so (never sent).
@@ -7740,8 +7744,15 @@ mod tests {
             from_name: "api".into(),
             hop: 1,
             line: "{\"type\":\"user\"}".into(),
+            wakes: false,
         };
-        for cmd in [peers, deliver] {
+        // Left out when not set, as an older server sends it and an older agent knows it.
+        assert!(!serde_json::to_string(&deliver).unwrap().contains("wakes"));
+        let mut wakes = deliver.clone();
+        if let Command::PeerDeliver { wakes, .. } = &mut wakes {
+            *wakes = true;
+        }
+        for cmd in [peers, deliver, wakes] {
             let v = serde_json::to_value(&cmd).unwrap();
             assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
         }
@@ -7761,6 +7772,7 @@ mod tests {
             from_name: String::new(),
             hop: 0,
             line: String::new(),
+            wakes: false,
         };
         assert_eq!(peers.capability(), Some(capability::PEERS));
         assert_eq!(deliver.capability(), Some(capability::PEERS));

@@ -103,6 +103,7 @@ async fn send(
         from_name,
         hop: 1,
         line: req.line,
+        wakes: false,
     };
     match state.call(&to_machine, command, SEND_WAIT).await {
         Ok(r) if r.ok => Ok(Json(json!({ "ok": true })).into_response()),
@@ -302,6 +303,7 @@ mod tests {
                 from_name: "api".into(),
                 hop: 1,
                 line: LINE.into(),
+                wakes: false,
             }]
         );
     }

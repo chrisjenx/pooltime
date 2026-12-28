@@ -4785,6 +4785,20 @@ saves what is worth keeping and removes the rest; unsaved work it never throws a
 - A process that works in one (an editor, a dev server) doesn't count as somebody using it here; the
   notice asks the assistant to check for that before it removes one.
 
+**Sessions that do nothing.** One that did nothing for 7 days still keeps its worktree, often with work
+that is out of date by then. The fleet server asks it to save what is worth keeping (a pushed branch, a
+draft pull request, the issue tracker) and to remove itself, worktree and all; it asks you first when
+something needs your decision. A sleeping session is started for it: at most one on each machine every
+5 minutes, the longest idle first.
+
+- Left out: a session that waits for you (a question, a permission prompt, `fleet_needs_you`), a pinned
+  one, one with a schedule or something running, one that keeps a [board](#a-sessions-board) (a project's
+  assistant), an [automated](#automated-sessions-fleet_tag) one (it goes by itself), one you stopped, one
+  that failed, one at a terminal, and one outside a `.claude/worktrees/`.
+- Each is asked once, and again only after it worked and then did nothing for another 7 days. One that
+  couldn't be asked is tried again a day later. What was asked is kept in `fleet.db`.
+- Nothing is removed by the server: a session that says why it should stay, stays.
+
 **No-project folders** (`@home`): only direct children of `sessions_root` that carry a
 `.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a
 `sessions_root` that is a symlink is left alone). A folder goes to `sessions_root/.trash/` when its

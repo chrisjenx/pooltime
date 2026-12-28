@@ -28,8 +28,8 @@ use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
     capability, server_capability, Automated, Command, CommandResult, FlagSource, FleetSession,
-    MachineInfo, MachineReport, Moving, NeedsYou, Placement, QueuedCommand, SessionInfo, ShellWait,
-    Snapshot, StartOn, With,
+    MachineInfo, MachineReport, Moving, NeedsYou, PeerEntry, Placement, QueuedCommand, SessionInfo,
+    ShellWait, Snapshot, StartOn, With,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -923,6 +923,18 @@ impl Registry {
         let mut found = (boards.iter()).filter(|b| theirs.iter().any(|s| b.manages(s)));
         let first = found.next()?.keeper().to_owned();
         found.next().is_none().then_some(first)
+    }
+
+    /// The id that `s` on `machine` takes messages under: the one its process runs with, which a
+    /// `/clear` or a move changes.
+    pub fn runs_as(&self, machine: &str, s: &SessionInfo) -> String {
+        let peers = self.machines.get(machine).map(|e| &e.report.peers);
+        let its = |p: &&PeerEntry| {
+            s.profile.as_ref() == Some(&p.profile)
+                && (s.is(&p.session_id) || (!s.job_id.is_empty() && s.job_id == p.job_id))
+        };
+        let found = peers.and_then(|p| p.iter().find(its));
+        found.map_or(&s.session_id, |p| &p.session_id).clone()
     }
 
     /// Whether `machine` reported within [`BOARDS_REPORTED`]: a poll is no report.

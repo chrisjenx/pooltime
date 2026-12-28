@@ -2287,6 +2287,7 @@ mod tests {
             from_name: "api".into(),
             hop: 1,
             line: "hi".into(),
+            wakes: false,
         };
         for cmd in [peers, deliver] {
             let (r, _) = tokio::join!(

@@ -6904,6 +6904,7 @@ esac
                 from_name: "remote".into(),
                 hop: 1,
                 line: "{}".into(),
+                wakes: false,
             };
             run(cfg, "cmd-2", deliver).await;
             let r = results.lock().unwrap()[1].clone();
