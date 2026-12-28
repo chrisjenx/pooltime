@@ -132,7 +132,8 @@ internal fun rememberNow(counting: Boolean): Long {
 fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, modifier: Modifier = Modifier, viewer: Boolean = false) {
     val item = ui.current
     Column(modifier.fillMaxWidth()) {
-        if (!typing) NewsBars(ui, actions)
+        // Under a picture only what can be done something about: it needs the room.
+        if (!typing) NewsBars(if (viewer) ui.copy(notice = null) else ui, actions)
         if (item == null) return@Column
         Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
             AskPanel(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).testTag(ANSWERS)) {
@@ -232,7 +233,7 @@ private fun Others(others: List<BoardOption>, pencil: Boolean, showDescription: 
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val whole = with(LocalDensity.current) { (maxWidth - if (pencil) PencilWidth + Spacing.s else 0.dp).roundToPx() }
         val gap = with(LocalDensity.current) { Spacing.s.roundToPx() }
-        val sides = with(LocalDensity.current) { (OptionSides * 2).roundToPx() }
+        val sides = with(LocalDensity.current) { (CentredSides * 2).roundToPx() }
         val rows = remember(others, whole, style, showDescription) {
             fun short(o: BoardOption) = (!showDescription || o.description.isBlank()) && measurer.measure(o.label, style).size.width <= (whole - gap) / 2 - sides
             val out = mutableListOf<List<BoardOption>>()
@@ -265,6 +266,7 @@ private fun Others(others: List<BoardOption>, pencil: Boolean, showDescription: 
 
 private val PencilWidth = 56.dp
 private val OptionSides = 18.dp
+private val CentredSides = 10.dp
 
 @Composable
 private fun optionStyle() = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
@@ -293,13 +295,14 @@ private fun Option(
         border = if (marked) BorderStroke(2.dp, c.error) else if (filled) null else BorderStroke(1.dp, c.outline),
         modifier = modifier.heightIn(min = 48.dp),
     ) {
+        val centred = tag == null && (!showDescription || o.description.isBlank())
         Column(
-            Modifier.padding(horizontal = OptionSides, vertical = 10.dp),
+            Modifier.padding(horizontal = if (centred) CentredSides else OptionSides, vertical = 10.dp),
             verticalArrangement = Arrangement.Center,
-            horizontalAlignment = if (tag != null || (showDescription && o.description.isNotBlank())) Alignment.Start else Alignment.CenterHorizontally,
+            horizontalAlignment = if (centred) Alignment.CenterHorizontally else Alignment.Start,
         ) {
             val label = @Composable { m: Modifier ->
-                Text(o.label, m, style = MaterialTheme.typography.bodyLarge, fontWeight = if (filled) FontWeight.SemiBold else FontWeight.Medium, textAlign = if (tag == null && (!showDescription || o.description.isBlank())) TextAlign.Center else null)
+                Text(o.label, m, style = MaterialTheme.typography.bodyLarge, fontWeight = if (filled) FontWeight.SemiBold else FontWeight.Medium, textAlign = if (centred) TextAlign.Center else null)
             }
             if (tag == null) {
                 label(Modifier)

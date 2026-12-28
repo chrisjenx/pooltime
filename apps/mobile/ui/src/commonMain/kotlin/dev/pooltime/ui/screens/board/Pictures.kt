@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -51,6 +52,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.board.BoardPicture
@@ -69,10 +72,17 @@ const val PICTURE_VIEWER = "board-viewer"
 /** A small picture is decoded at about its size on screen: ten full screenshots would fill the memory. */
 private const val SMALL_PIXELS = 600_000
 
-/** A question's pictures side by side, their tops showing; a tap opens the one tapped. */
+/** Wider by [side] at both ends than the place it is given: what scrolls runs to the edge of the screen. */
+private fun Modifier.pastSides(side: Dp): Modifier = layout { m, c ->
+    val more = (side * 2).roundToPx()
+    val p = m.measure(c.copy(maxWidth = c.maxWidth + more, minWidth = c.minWidth))
+    layout(p.width - more, p.height) { p.place(-more / 2, 0) }
+}
+
+/** A question's pictures side by side, their tops showing; a tap opens the one tapped. [side]: the margins it runs over. */
 @Composable
-fun PictureStrip(q: BoardQuestion, picture: (BoardQuestion, BoardPicture) -> StateFlow<PictureState>, onOpen: (Int) -> Unit, modifier: Modifier = Modifier) {
-    LazyRow(modifier.fillMaxWidth().testTag(PICTURE_STRIP), horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+fun PictureStrip(q: BoardQuestion, picture: (BoardQuestion, BoardPicture) -> StateFlow<PictureState>, onOpen: (Int) -> Unit, modifier: Modifier = Modifier, side: Dp = 0.dp) {
+    LazyRow(modifier.pastSides(side).fillMaxWidth().testTag(PICTURE_STRIP), contentPadding = PaddingValues(horizontal = side), horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
         itemsIndexed(q.pictures) { i, p ->
             val state by remember(q.id, q.at, p.path) { picture(q, p) }.collectAsStateWithLifecycle()
             Box(

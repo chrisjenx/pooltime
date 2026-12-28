@@ -235,7 +235,7 @@ fun QuestionBody(
             if (q.pictures.isNotEmpty()) {
                 Column {
                     Label(boardTag(q).orEmpty())
-                    PictureStrip(q, picture, onPicture, Modifier.padding(top = Spacing.xs))
+                    PictureStrip(q, picture, onPicture, Modifier.padding(top = Spacing.xs), side = Spacing.edge)
                 }
             }
             for (p in remember(q.detail) { detailParts(q.detail) }) when (p) {

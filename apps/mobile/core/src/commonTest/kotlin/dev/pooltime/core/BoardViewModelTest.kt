@@ -298,6 +298,26 @@ class BoardViewModelTest {
     }
 
     @Test
+    fun wordsChangedAfterAFailureAreWhatGoesAgain() = runTest {
+        val f = Fleet(this)
+        val vm = f.open()
+        f.replyStatus = HttpStatusCode.BadRequest
+        f.replyBody = """{"error":"mini-1 did not take it"}"""
+        vm.say(vm.question("Q1"), "make it blue")
+        vm.leave()
+        runCurrent()
+        f.replyStatus = HttpStatusCode.OK
+        f.replyBody = """{"machine":"mini-1","result":{"ok":true}}"""
+        vm.type("Q1", "make it green")
+        vm.again("Q1")
+        vm.leave()
+        runCurrent()
+        assertEquals(listOf("Q1: make it blue", "Q1: make it green"), f.replies)
+        assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step)
+        assertEquals("make it green", vm.words("Q1"))
+    }
+
+    @Test
     fun anAnswerThatCannotGoYetIsKeptAndGoesByItself() = runTest {
         val f = Fleet(this)
         val vm = f.open()
@@ -436,6 +456,13 @@ class BoardViewModelTest {
         f.writes(q("Q3"))
         assertEquals("Q3", vm.shown)
         assertEquals("No longer asked: Q1?", vm.now.notice)
+        f.writes(q("Q1"), q("Q3"))
+        assertNull(vm.now.notice, "it is asked again")
+        f.writes(q("Q3"))
+        assertNull(vm.now.notice, "not the one shown")
+        vm.select("Q3")
+        f.writes(q("Q5"))
+        assertEquals("No longer asked: Q3?", vm.now.notice)
         vm.noticed()
         assertNull(vm.now.notice)
     }

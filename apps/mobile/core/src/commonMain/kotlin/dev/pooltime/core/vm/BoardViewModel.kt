@@ -135,6 +135,9 @@ class BoardViewModel(
     private var error: String? = null
     private var notice: String? = null
 
+    /** The question [notice] is about. */
+    private var noticeOf: String? = null
+
     /** The question shown, by id: a list that changes doesn't move its owner to another one. */
     private var selected: String? = null
     private var loading: Job? = null
@@ -246,13 +249,19 @@ class BoardViewModel(
         val now = items()
         // The one shown went: its words when some were typed, else the next one in line (not the first).
         val left = shown?.takeIf { now.none { i -> i.id == it.id } }?.let { s -> now.firstOrNull { it.unsent?.question == s.id } }
+        // Asked again: it isn't gone after all.
+        if (noticeOf in open) notice = null
         dropped.lastOrNull { it.question != left?.unsent?.question }?.let {
+            noticeOf = it.question
             notice = when {
                 it.question in open -> "“${it.label}” was not sent, as this was asked again: ${it.asked}"
                 it.words != null -> "${noLongerAsked(it.asked)} Your words are kept in the list."
                 else -> noLongerAsked(it.asked)
             }
-        } ?: gone?.takeIf { left == null }?.let { notice = noLongerAsked(it.asked) }
+        } ?: gone?.takeIf { left == null }?.let {
+            noticeOf = it.id
+            notice = noLongerAsked(it.asked)
+        }
         if (shown != null && now.none { it.id == shown.id }) selected = left?.id ?: after(shown.id, order)
         refresh()
     }
@@ -344,7 +353,14 @@ class BoardViewModel(
     /** The questions are left (another screen, the chat, the app): what was answered goes now. */
     fun leave() = answers.sendNow(sessionId, follower.id)
 
-    fun again(question: String) = answers.again(sessionId, question, follower.id)
+    /** Send the answer to [question] again; words changed since are what goes. */
+    fun again(question: String) {
+        val item = _ui.value.items.firstOrNull { it.id == question }
+        val q = item?.question
+        val typed = words(question).trim()
+        if (q != null && item.stand == Stand.Asks && item.answer?.words != null && typed.isNotEmpty() && typed != item.answer.words) say(q, typed)
+        else answers.again(sessionId, question, follower.id)
+    }
 
     fun words(question: String): String = answers.words(sessionId, question)
 
