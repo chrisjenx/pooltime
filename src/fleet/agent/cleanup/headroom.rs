@@ -577,7 +577,14 @@ const MEASURED: &[(&str, &[&str], bool)] = &[
 /// The sizes of the folders builds and tools fill under `home`, of the worktrees in `repos` and
 /// of the conversations in `profiles`, largest first; those of nothing are left out. Slow: it
 /// walks them all.
-pub fn measure(home: &Path, repos: &[PathBuf], profiles: &[PathBuf]) -> Vec<DiskUse> {
+pub fn measure(
+    home: &Path,
+    repos: &[PathBuf],
+    profiles: &[PathBuf],
+    policy: &CleanupConfig,
+) -> Vec<DiskUse> {
+    // Nothing is trimmed by itself where its cleaner is off or only reports.
+    let cleans = |id: &str| policy.enabled && policy.mode_of(id) == CleanupMode::On;
     let sum = |dirs: Vec<PathBuf>| -> u64 {
         dirs.iter()
             .filter(|p| p.is_dir())
@@ -590,13 +597,13 @@ pub fn measure(home: &Path, repos: &[PathBuf], profiles: &[PathBuf]) -> Vec<Disk
         .map(|(name, rels, trimmed)| DiskUse {
             name: (*name).into(),
             bytes: sum(rels.iter().map(|r| home.join(r)).collect()),
-            trimmed: *trimmed,
+            trimmed: *trimmed && cleans("caches"),
         })
         .collect();
     out.push(DiskUse {
         name: "Worktrees".into(),
         bytes: sum(inside(repos, ".claude/worktrees")),
-        trimmed: true,
+        trimmed: cleans("worktrees"),
     });
     out.push(DiskUse {
         name: "Claude Code conversations".into(),

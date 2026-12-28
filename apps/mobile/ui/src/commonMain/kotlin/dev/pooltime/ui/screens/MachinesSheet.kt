@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.pooltime.core.machines.byNeed
 import dev.pooltime.core.machines.cleanedLine
 import dev.pooltime.core.machines.diskView
 import dev.pooltime.core.proto.MachineInfo
@@ -54,7 +55,7 @@ fun MachinesSheet(machines: List<MachineInfo>, now: Long, onDismiss: () -> Unit)
             verticalArrangement = Arrangement.spacedBy(Spacing.s),
         ) {
             Text("Machines", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = Spacing.xs))
-            machines.forEach { MachineCard(it, now) }
+            byNeed(machines).forEach { MachineCard(it, now) }
         }
     }
 }
@@ -86,7 +87,7 @@ private fun MachineCard(m: MachineInfo, now: Long) {
     }
 }
 
-/** What is used, with a mark at half: the share pooltime keeps free. The text above says the same. */
+/** What is used, with a mark at half. The text above says the same. */
 @Composable
 private fun DiskBar(used: Float, color: Color) {
     Box(

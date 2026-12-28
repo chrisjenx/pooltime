@@ -49,6 +49,10 @@ fun diskView(m: MachineInfo): DiskView? {
     )
 }
 
+/** Disks that need a look first, then as they came, offline ones last. */
+fun byNeed(machines: List<MachineInfo>): List<MachineInfo> =
+    machines.sortedBy { if (!it.online) 2 else if (diskView(it)?.low == true) 0 else 1 }
+
 /** What the title line adds about disks that need a look: `mini-4 disk low`, `2 disks low`. */
 fun lowDisks(machines: List<MachineInfo>): String? {
     val low = machines.filter { diskView(it)?.low == true }
@@ -70,8 +74,11 @@ fun cleanedLine(cleaned: List<Cleanup>, nowMs: Long): String? {
     return "Cleaned $total${last.path.substringAfterLast('/')} ${age(nowMs, last.at)} ago ($what)"
 }
 
+/** A line never breaks between a name and its size. */
+private const val NBSP = '\u00A0'
+
 private fun names(uses: List<DiskUse>): String? =
-    uses.sortedByDescending { it.bytes }.joinToString(" · ") { "${it.name} ${diskSize(it.bytes)}" }.ifEmpty { null }
+    uses.sortedByDescending { it.bytes }.joinToString(" · ") { "${it.name} ${diskSize(it.bytes)}".replace(' ', NBSP) }.ifEmpty { null }
 
 /** In whole percent. Just under a limit never reads as the limit. */
 private fun percent(share: Double): Int {

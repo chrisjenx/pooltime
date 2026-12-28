@@ -1,8 +1,7 @@
 package dev.pooltime.ui
 
 import androidx.activity.compose.setContent
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -12,7 +11,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.unit.Density
+import androidx.compose.ui.text.TextLayoutResult
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.notify.AppForeground
 import dev.pooltime.core.proto.Cleanup
@@ -24,6 +23,7 @@ import dev.pooltime.core.util.nowMs
 import dev.pooltime.ui.screens.MACHINES_LINK
 import dev.pooltime.ui.screens.MACHINES_SHEET
 import org.junit.After
+import org.junit.Assert.assertFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -84,17 +84,19 @@ class MachinesSheetTest {
         AppForeground.set(false)
     }
 
-    private fun show(machines: List<MachineInfo>, theme: ThemeMode, fontScale: Float = 1f) {
+    private fun show(machines: List<MachineInfo>, theme: ThemeMode) {
         koin = koinApplication { modules(FakeServer(FakeFleet.snapshot().copy(machines = machines)).modules(theme)) }
-        rule.activityRule.scenario.onActivity {
-            it.setContent {
-                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
-                    KoinIsolatedContext(koin) { PooltimeApp() }
-                }
-            }
-        }
+        rule.activityRule.scenario.onActivity { it.setContent { KoinIsolatedContext(koin) { PooltimeApp() } } }
         rule.waitUntil("the list", 10_000) { rule.onAllNodesWithTag(MACHINES_LINK).fetchSemanticsNodes().isNotEmpty() }
         rule.waitForIdle()
+    }
+
+    /** All of the title line is on screen: nothing of it was cut. */
+    private fun titleIsWhole(text: String) {
+        val out = mutableListOf<TextLayoutResult>()
+        rule.onNodeWithText(text, useUnmergedTree = true).assertIsDisplayed().fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult].action?.invoke(out)
+        assertFalse(text, out.single().hasVisualOverflow)
     }
 
     private fun open(name: String) {
@@ -112,7 +114,7 @@ class MachinesSheetTest {
         open("half")
         rule.onNodeWithText("46% free").assertIsDisplayed()
         rule.onNodeWithText("453 GB free of 994 GB").assertIsDisplayed()
-        rule.onNodeWithText("Gradle 129 GB · Worktrees 126 GB · Xcode builds 5 GB").assertIsDisplayed()
+        rule.onNodeWithText("Gradle 129 GB · Worktrees 126 GB · Xcode builds 5 GB".replace(Regex("(?<!·) (?!·)"), "\u00A0")).assertIsDisplayed()
         // The one with half its disk free has no lists.
         rule.onNodeWithText("52% free").performScrollTo().assertIsDisplayed()
         rule.onAllNodesWithText("pooltime clears").assertCountEquals(1)
@@ -120,18 +122,23 @@ class MachinesSheetTest {
 
     @Test
     fun a_low_disk_shows_without_a_tap() {
-        show(listOf(low, free, away), ThemeMode.Dark)
+        show(listOf(away, free, low), ThemeMode.Dark)
         captureScreenRoboImage("build/outputs/roborazzi/machines/low-title.png")
-        rule.onNodeWithText("Live · 2/3 machines · mini-4 disk low").assertIsDisplayed()
+        titleIsWhole("Live · 2/3 machines · mini-4 disk low")
         open("low")
         rule.onAllNodesWithText("disk low").assertCountEquals(1)
         rule.onNodeWithText("offline").performScrollTo().assertIsDisplayed()
     }
 
+    /** The system's font size, so that the sheet's own window has it too. */
     @Test
+    @Config(fontScale = 1.8f)
     fun at_a_large_font() {
-        show(listOf(low, half), ThemeMode.Light, 1.8f)
+        show(listOf(half, low), ThemeMode.Light)
+        captureScreenRoboImage("build/outputs/roborazzi/machines/large-font-title.png")
+        titleIsWhole("Live · 2/2 machines · mini-4 disk low")
         open("large-font")
         rule.onNodeWithText("6% free").assertIsDisplayed()
+        rule.onNodeWithText("mini-4").assertIsDisplayed()
     }
 }

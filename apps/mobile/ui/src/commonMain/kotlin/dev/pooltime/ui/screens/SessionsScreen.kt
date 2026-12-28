@@ -212,7 +212,8 @@ fun SessionsScreen(
                         IconButton(onClick = { searching = !searching }) { Icon(Icons.Default.Search, "Search") }
                         IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
                     },
-                    expandedHeight = barHeight(),
+                    // A low disk's name wraps under the count instead of being cut off.
+                    expandedHeight = barHeight(lines = if (ui.link == Link.Live && lowDisks(ui.machines) != null) 3 else 2),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 LinkBanner(ui.link, vm::reconnect)
@@ -460,7 +461,7 @@ private fun SessionsTitle(ui: SessionsUi, onMachines: () -> Unit) {
         }
     }
     Box(Modifier.testTag(MACHINES_LINK).clickable(onClickLabel = "Show the machines", role = Role.Button, onClick = onMachines)) {
-        BarTitle("Sessions", sub, underlined = text.indexOf("· ") + 2 until text.length)
+        BarTitle("Sessions", sub, subtitleLines = if (low != null) 2 else 1, underlined = text.indexOf("· ") + 2 until text.length)
     }
 }
 

@@ -12706,6 +12706,14 @@ fn machines_say_what_takes_the_disk_under_half_free() {
 }
 
 #[test]
+fn sizes_round_once() {
+    let gb = |v: f64| super::machines::short_bytes((v * f64::from(1 << 30)) as u64);
+    assert_eq!(gb(15.46), "15 GB");
+    assert_eq!(gb(3.1), "3.1 GB");
+    assert_eq!(gb(5.0), "5 GB");
+}
+
+#[test]
 fn a_half_free_disk_adds_no_lines_and_a_full_one_is_amber() {
     let text = machines_page(&with_disk(500), 130).join("\n");
     assert!(text.contains("disk 500 GB free"), "{text}");

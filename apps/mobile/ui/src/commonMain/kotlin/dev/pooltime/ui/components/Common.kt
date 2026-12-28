@@ -474,7 +474,7 @@ fun DetailPlaceholder(text: String) {
 }
 
 /**
- * The height of a top app bar whose title has [lines] lines (a title and a subtitle): Material's
+ * The height of a top app bar whose title has [lines] lines (a title and its subtitle's): Material's
  * 64 dp (48 dp when [compact], while typing, D52) or what the text needs plus a margin, whichever is
  * taller. Material's bar grows to fit a taller title on its own, but then the lines touch its edges
  * and the content below; this keeps a margin at large font scales.
@@ -483,7 +483,7 @@ fun DetailPlaceholder(text: String) {
 fun barHeight(lines: Int = 2, compact: Boolean = false): Dp {
     val t = MaterialTheme.typography
     val need = with(LocalDensity.current) {
-        lineHeightDp(t.titleLarge) + (if (lines > 1) lineHeightDp(t.labelMedium) + Spacing.xs else 0.dp)
+        lineHeightDp(t.titleLarge) + (if (lines > 1) lineHeightDp(t.labelMedium) * (lines - 1) + Spacing.xs else 0.dp)
     } + Spacing.l
     val base = if (compact) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight
     return max(base, need)
@@ -500,9 +500,9 @@ private fun Density.lineHeightDp(style: TextStyle): Dp = style.fontSize.toDp() *
 fun BarTitle(title: String, subtitle: String? = null, subtitleColor: Color = Color.Unspecified) =
     BarTitle(title, AnnotatedString(subtitle.orEmpty()), subtitleColor)
 
-/** The same with a styled subtitle, and dots under the [underlined] part of it: it can be tapped. */
+/** The same with a styled subtitle of up to [subtitleLines] lines, and dots under the [underlined] part of it: it can be tapped. */
 @Composable
-fun BarTitle(title: String, subtitle: AnnotatedString, subtitleColor: Color = Color.Unspecified, underlined: IntRange? = null) {
+fun BarTitle(title: String, subtitle: AnnotatedString, subtitleColor: Color = Color.Unspecified, underlined: IntRange? = null, subtitleLines: Int = 1) {
     val color = if (subtitleColor == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else subtitleColor
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     Column {
@@ -512,7 +512,7 @@ fun BarTitle(title: String, subtitle: AnnotatedString, subtitleColor: Color = Co
                 subtitle,
                 style = MaterialTheme.typography.labelMedium,
                 color = color,
-                maxLines = 1,
+                maxLines = subtitleLines,
                 overflow = TextOverflow.Ellipsis,
                 onTextLayout = { layout = it },
                 modifier = Modifier.drawBehind {

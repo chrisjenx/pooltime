@@ -1,5 +1,6 @@
 package dev.pooltime.core
 
+import dev.pooltime.core.machines.byNeed
 import dev.pooltime.core.machines.cleanedLine
 import dev.pooltime.core.machines.diskSize
 import dev.pooltime.core.machines.diskView
@@ -39,8 +40,9 @@ class DiskTest {
         val d = diskView(machine(460))!!
         assertEquals("46% free", d.share)
         assertEquals("460 GB free of 1000 GB", d.free)
-        assertEquals("Gradle 129 GB · Worktrees 126 GB", d.clears)
-        assertEquals("Android emulators 29 GB", d.keeps)
+        // No-break spaces inside an entry: a line never breaks between a name and its size.
+        assertEquals("Gradle\u00A0129\u00A0GB · Worktrees\u00A0126\u00A0GB", d.clears)
+        assertEquals("Android\u00A0emulators\u00A029\u00A0GB", d.keeps)
         assertFalse(d.low)
         assertEquals("49% free", diskView(machine(499))!!.share)
     }
@@ -60,6 +62,12 @@ class DiskTest {
         assertNull(lowDisks(listOf(machine(100), machine(20, online = false))))
         assertEquals("mini-4 disk low", lowDisks(listOf(machine(460), machine(60, "mini-4"))))
         assertEquals("2 disks low", lowDisks(listOf(machine(60), machine(60, "mini-4"))))
+    }
+
+    @Test
+    fun aLowDiskComesFirstAndAnOfflineMachineLast() {
+        val all = listOf(machine(460, "a", online = false), machine(460, "b"), machine(460, "c"), machine(60, "d"))
+        assertEquals(listOf("d", "b", "c", "a"), byNeed(all).map { it.name })
     }
 
     @Test

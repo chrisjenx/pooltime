@@ -312,16 +312,22 @@ fn percent(share: f64) -> u64 {
         .map_or(near, |(_, pct)| pct - 1)
 }
 
-/// `29 GB`, `3.1 GB`, `5 GB`: a decimal only where it says something.
-fn short_bytes(n: u64) -> String {
-    let text = human_bytes(n, true);
-    let Some((value, unit)) = text.split_once(' ') else {
-        return text;
-    };
-    match value.parse::<f64>() {
-        Ok(v) if v >= 10.0 || value.ends_with(".0") => format!("{v:.0} {unit}"),
-        _ => text,
+/// `29 GB`, `3.1 GB`, `5 GB`: a decimal only where it says something (the app's `diskSize`).
+pub(super) fn short_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
     }
+    let tenths = (v * 10.0).round() as u64;
+    let text = if tenths >= 100 || tenths % 10 == 0 {
+        format!("{}", v.round())
+    } else {
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
+    format!("{text} {}", UNITS[unit])
 }
 
 fn amber_if(on: bool) -> Style {
