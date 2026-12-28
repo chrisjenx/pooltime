@@ -219,6 +219,8 @@ data class FleetSession(
     val state: SessionState = SessionState.Unknown,
     val status: SessionStatus? = null,
     @SerialName("waiting_for") val waitingFor: String? = null,
+    /** The question dialog open in it that takes an answer from here (its call's id); null from older agents. */
+    @SerialName("dialog_hook") val dialogHook: String? = null,
     @SerialName("started_at") val startedAt: Long? = null,
     val detail: String? = null,
     val needs: String? = null,

@@ -53,7 +53,7 @@ class OutboxTest {
             answer()
         }
 
-    private fun Outbox.put(text: String, images: List<PastedImage> = emptyList()) = add(OutMessage(id(), "s1", "j1", text, createdAt = 0), images)
+    private fun Outbox.put(text: String, images: List<PastedImage> = emptyList()) = add(OutMessage(id(), "s1", "j1", text = text, createdAt = 0), images)
     private val Outbox.states get() = messages.value.map { it.state }
 
     private val timeout = ApiError.Server(504, "machine mini-1 did not answer in time")
@@ -249,7 +249,7 @@ class OutboxTest {
     fun anAnswerSentAgainIsWordsForTheSession() = runTest {
         val box = outbox()
         answer = { throw ApiError.Server(409, "moved on", "moved_on") }
-        box.add(OutMessage(box.id(), "s1", "j1", "Red", createdAt = 0, card = "t1", dialog = "t1"))
+        box.add(OutMessage(box.id(), "s1", "j1", text = "Red", createdAt = 0, card = "t1", dialog = "t1"))
         runCurrent()
         val m = box.messages.value.single()
         assertEquals(OutState.Refused to Outbox.OVER, m.state to m.why)

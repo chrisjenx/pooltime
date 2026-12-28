@@ -8,6 +8,7 @@ import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.Link
+import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.repo.SessionsState
 import dev.pooltime.core.sessions.FOLLOW_GRACE_MS
 import dev.pooltime.core.sessions.offlineMark
@@ -94,10 +95,7 @@ class Outbox(
      */
     fun add(message: OutMessage, images: List<PastedImage> = emptyList()): OutMessage {
         val m = message.copy(images = images.size)
-        db.transaction {
-            q.saveMessage(m.id, m.session, m.createdAt, json.encodeToString(OutMessage.serializer(), m))
-            for (i in images) q.saveImage(m.id, i.id.toLong(), i.ext, i.data)
-        }
+        store(m, images)
         _messages.value += m
         kick(m.session)
         return m
@@ -124,7 +122,7 @@ class Outbox(
         }
         val images = imagesOf(id)
         val fresh = OutMessage(
-            newId(), m.session, m.job, m.text, createdAt = clock(),
+            newId(), m.session, m.job, m.name, m.text, createdAt = clock(),
             // Not an answer any more: its question may be over. Now it is words for the session.
             known = m.known + known, after = after ?: m.after,
         )
@@ -140,6 +138,30 @@ class Outbox(
         }
         due.remove(id)
         _messages.value = _messages.value.filterNot { it.id == id }
+    }
+
+    /** Take message [id] back from here, with its images: null once it is on its way or with the session. */
+    fun takeBack(id: String): Kept? {
+        val m = find(id)?.takeIf { it.state != OutState.Sending } ?: return null
+        val out = Kept(m, imagesOf(id))
+        delete(id)
+        return out
+    }
+
+    /** Put back what [takeBack] took, as it was. */
+    fun putBack(kept: Kept) {
+        if (find(kept.message.id) != null) return
+        store(kept.message, kept.images)
+        _messages.value = (_messages.value + kept.message).sortedBy { it.createdAt }
+        kick(kept.message.session)
+    }
+
+    /** A message taken out of the outbox, whole. */
+    class Kept(val message: OutMessage, val images: List<PastedImage>)
+
+    private fun store(m: OutMessage, images: List<PastedImage>) = db.transaction {
+        q.saveMessage(m.id, m.session, m.createdAt, json.encodeToString(OutMessage.serializer(), m))
+        for (i in images) q.saveImage(m.id, i.id.toLong(), i.ext, i.data)
     }
 
     /** The conversation of [session] shows these messages, each as the row it is mapped to. */
@@ -203,7 +225,9 @@ class Outbox(
         val woken = wake.getOrPut(session) { Channel(Channel.CONFLATED) }
         senders[session] = scope.launch {
             while (true) {
-                val m = _messages.value.firstOrNull { it.session == session && it.state == OutState.Waiting } ?: break
+                val waiting = _messages.value.filter { it.session == session && it.state == OutState.Waiting }
+                // An answer goes before what waits for its question.
+                val m = waiting.firstOrNull { !heldByQuestion(it, session(session)) } ?: break
                 if (!mayGo(m)) break // Until the sessions' state changes.
                 val wait = (due[m.id] ?: 0) - clock()
                 if (wait > 0) {
@@ -280,6 +304,13 @@ class Outbox(
         update(m.id, change)
     }
 
+    /** Try message [id] now, not when its wait is over. */
+    fun now(id: String) {
+        val m = find(id)?.takeIf { it.state == OutState.Waiting } ?: return
+        due.remove(id)
+        kick(m.session)
+    }
+
     companion object {
         /** [OutMessage.why] of a message whose session is no longer in the fleet. */
         const val GONE = "gone"
@@ -290,3 +321,9 @@ class Outbox(
         private val BACKOFF = longArrayOf(1_000, 3_000, 10_000, 30_000, 60_000)
     }
 }
+
+/** The outbox of the sessions in [repo]. */
+fun Outbox(driver: SqlDriver, repo: SessionsRepository, scope: CoroutineScope, clock: () -> Long = ::nowMs): Outbox =
+    Outbox(driver, repo.state, scope, clock) { m, images, ago ->
+        repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null })
+    }

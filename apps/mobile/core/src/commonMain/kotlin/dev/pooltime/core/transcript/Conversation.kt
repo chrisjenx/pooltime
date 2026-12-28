@@ -1,5 +1,6 @@
 package dev.pooltime.core.transcript
 
+import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.TranscriptEntry
 import kotlinx.serialization.json.JsonArray
@@ -16,7 +17,7 @@ sealed interface Item {
     /**
      * [uuid]: the prompt's transcript row (what a rewind names); empty when the row had none.
      * [queued]: sent while Claude was working and handed to it mid-turn. [pending]: sent from this
-     * device and not in the transcript yet (see [unseenReplies]). [person]: a person's prompt, not
+     * device and not in the transcript yet ([kept] says where it is). [person]: a person's prompt, not
      * words the harness wrote in the user's turn.
      */
     data class UserText(
@@ -28,6 +29,8 @@ sealed interface Item {
         val queued: Boolean = false,
         val pending: Boolean = false,
         val person: Boolean = true,
+        /** Where it is, for a message this device keeps until the conversation shows it. */
+        val kept: KeptUi? = null,
     ) : Item
     data class AssistantText(override val key: String, val text: String, val truncated: Boolean) : Item
     data class Thinking(override val key: String, val text: String) : Item
@@ -50,6 +53,21 @@ sealed interface Item {
         val truncated: Boolean = false,
     ) : Item
 }
+
+/**
+ * How a message this device keeps is shown. [id] names it in the outbox. [count]: how many messages
+ * before it, and it, are at the same point ([delivery]), said once under the last; 0 under the others.
+ */
+data class KeptUi(
+    val id: String,
+    val delivery: Delivery,
+    /** It is an answer to a question or plan card. */
+    val answer: Boolean = false,
+    val plan: Boolean = false,
+    val count: Int = 1,
+    /** The session's machine, for the words. */
+    val machine: String = "",
+)
 
 /** What a [Item.Notice] is. A [TaskNote] is a notification about no one task; its [Item.Notice.from] is the summary. */
 enum class NoticeKind { Reminder, Command, CommandOutput, CommandError, Interrupted, AgentMessage, TaskNote }

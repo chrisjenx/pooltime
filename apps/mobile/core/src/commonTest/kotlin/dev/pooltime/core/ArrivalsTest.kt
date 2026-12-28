@@ -6,9 +6,11 @@ import dev.pooltime.core.outbox.Failure
 import dev.pooltime.core.outbox.OutMessage
 import dev.pooltime.core.outbox.OutState
 import dev.pooltime.core.outbox.arrivals
+import dev.pooltime.core.outbox.commandRan
 import dev.pooltime.core.outbox.dialogAnswers
 import dev.pooltime.core.outbox.failureOf
 import dev.pooltime.core.transcript.Item
+import dev.pooltime.core.transcript.NoticeKind
 import dev.pooltime.core.transcript.Picks
 import dev.pooltime.core.transcript.Question
 import dev.pooltime.core.transcript.QuestionOption
@@ -17,6 +19,8 @@ import dev.pooltime.core.transcript.ToolResult
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 /** A message goes from the device only for the prompt that is it: anything else would lose it. */
 class ArrivalsTest {
@@ -103,5 +107,30 @@ class ArrivalsTest {
         assertEquals(Failure.Final, failureOf(ApiError.Server(400, "too long")))
         assertEquals(Failure.Over, failureOf(ApiError.Server(409, "moved on", "moved_on")))
         assertEquals(Failure.NotSent, failureOf(ApiError.Unauthorized("x")))
+    }
+
+    @Test
+    fun imageTagsDoNotStopAMatch() {
+        assertEquals(mapOf("m1" to "u1"), arrivals(listOf(m("m1", "[Image #1]\nHere is how it looks")), listOf(a0, said("u1", "Here is how it looks", images = 1))))
+        // Only an image: as an image, or as the tag an older agent wrote for it; never any prompt.
+        assertEquals(mapOf("m1" to "u1"), arrivals(listOf(m("m1", "[Image #1]")), listOf(a0, said("u1", "", images = 1))))
+        assertEquals(mapOf("m1" to "u1"), arrivals(listOf(m("m1", "[Image #1]")), listOf(a0, said("u1", "[Image #1] [Image: source: /tmp/x/ab-1.jpg]"))))
+        assertEquals(emptyMap(), arrivals(listOf(m("m1", "[Image #1]")), listOf(a0, said("u1", "Stop"))))
+    }
+
+    @Test
+    fun aSlashCommandArrivesAsItsNoteAndOneThatLeavesNothingRan() {
+        val c = m("m1", "/compact keep the plan").copy(takenAt = t0)
+        assertEquals(mapOf("m1" to "c1"), arrivals(listOf(c), listOf(a0, Item.Notice("c1", NoticeKind.Command, "/compact keep the plan"))))
+        assertTrue(commandRan(c, busy = false, now = t0 + 30_000))
+        // Not while the session works or waits for something first, and nothing else ever goes this way.
+        assertFalse(commandRan(c, busy = true, now = t0 + 600_000))
+        assertFalse(commandRan(m("m1", "Compact it").copy(takenAt = t0), busy = false, now = t0 + 600_000))
+    }
+
+    @Test
+    fun onlyAPersonsWordsAreIt() {
+        val rows = listOf(a0, Item.AssistantText("a1", "ship it", false), Item.Notice("n1", NoticeKind.TaskNote, "ship it"), said("h1", "ship it").copy(person = false))
+        assertEquals(emptyMap(), arrivals(listOf(m("m1", "ship it")), rows))
     }
 }

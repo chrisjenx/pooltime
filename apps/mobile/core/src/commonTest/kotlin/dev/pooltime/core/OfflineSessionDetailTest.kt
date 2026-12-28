@@ -2,6 +2,9 @@ package dev.pooltime.core
 
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.outbox.Delivery
+import dev.pooltime.core.outbox.WaitsOn
+import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
@@ -39,7 +42,7 @@ import kotlin.test.assertTrue
 
 /**
  * An open session whose machine goes offline stays open, marked offline (then reconnecting once
- * the machine is back), refuses to send, and goes live again by itself when the snapshot lists the
+ * the machine is back), keeps what is sent to it until then, and goes live again by itself when the snapshot lists the
  * same id in `sessions` again.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -96,7 +99,10 @@ class OfflineSessionDetailTest {
         advanceUntilIdle()
         assertEquals(emptyList(), sent)
         assertTrue(messages.isNotEmpty() && messages.all { it.startsWith("mini-2 is offline since ") && it.endsWith("reconnects when it's back") }, "$messages")
-        assertEquals("are you there?", vm.ui.value.reply, "the draft stays")
+        // The message is kept and says why it waits.
+        assertEquals("", vm.ui.value.reply)
+        fun kept() = vm.transcript.value.items.filterIsInstance<Item.UserText>().mapNotNull { it.kept?.delivery }
+        assertEquals(listOf<Delivery>(Delivery.Waiting(WaitsOn.Machine("mini-2"))), kept())
         // Long past the grace for a missing session: an offline one is not gone.
         advanceTimeBy(60_000)
         advanceUntilIdle()
@@ -107,15 +113,14 @@ class OfflineSessionDetailTest {
         advanceUntilIdle()
         assertEquals(true, vm.ui.value.offline?.reconnecting)
 
-        // Listed again under the same id: live, still open, the transcript followed, replies go.
+        // Listed again under the same id: live, still open, the transcript followed, the kept message goes.
         repo.refresh()
         advanceUntilIdle()
         assertNull(vm.ui.value.offline)
         assertEquals("s1", vm.ui.value.session?.sessionId)
         assertFalse(vm.ui.value.gone)
-        vm.sendReply()
-        advanceUntilIdle()
+        // By itself, and once.
         assertEquals(listOf("/fleet/v1/sessions/s1/reply"), sent)
-        assertEquals("", vm.ui.value.reply)
+        assertEquals(1, kept().size)
     }
 }

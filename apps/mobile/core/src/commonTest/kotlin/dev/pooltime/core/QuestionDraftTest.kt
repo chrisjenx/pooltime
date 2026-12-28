@@ -89,15 +89,15 @@ class QuestionDraftTest {
     }
 
     @Test
-    fun sendingTheAnswerForgetsThePicks() = runTest {
+    fun thePicksStayWhileTheirAnswerIsOnItsWay() = runTest {
         val f = fleet()
         val vm = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts)
         vm.saveQuestion("toolu_1", Picks().toggle(store, 0, "Files"), page = 0)
         advanceUntilIdle()
         vm.answer("Files")
         advanceUntilIdle()
-        assertNull(vm.questionDraft("toolu_1"))
-        assertNull(f.drafts.questionDraft("s1"))
+        // They go once the question is no longer open: until then the answer can be taken back.
+        assertEquals(Picks().toggle(store, 0, "Files"), vm.questionDraft("toolu_1")?.picks)
     }
 
     @Test

@@ -33,6 +33,9 @@ sealed interface WaitsOn {
     data object Connection : WaitsOn
     data class Machine(val name: String) : WaitsOn
 
+    /** The session asks a question by now, which this must not answer. */
+    data object Question : WaitsOn
+
     /** The last try failed; [why] in the server's words. */
     data class Another(val why: String?) : WaitsOn
 }
@@ -84,6 +87,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
     )
     OutState.Waiting -> when {
         at.offline != null -> Delivery.Waiting(WaitsOn.Machine(at.offline.machine))
+        heldByQuestion(m, at.session) -> Delivery.Waiting(WaitsOn.Question)
         m.tries == 0 -> Delivery.Sending
         at.link != Link.Live -> Delivery.Waiting(WaitsOn.Connection)
         else -> Delivery.Waiting(WaitsOn.Another(m.why))
@@ -101,6 +105,12 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
         }
     }
 }
+
+/**
+ * Whether [m] has to stay here for now: the session has a question open that [m] wasn't written for,
+ * and would take it as the answer.
+ */
+fun heldByQuestion(m: OutMessage, session: FleetSession?): Boolean = m.card == null && session?.dialogHook != null
 
 private fun approval(s: FleetSession): Boolean =
     s.waitingFor?.contains("permission", ignoreCase = true) == true || s.needs?.trim()?.startsWith("approve", ignoreCase = true) == true

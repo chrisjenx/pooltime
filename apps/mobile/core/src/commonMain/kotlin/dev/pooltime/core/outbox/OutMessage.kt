@@ -47,6 +47,8 @@ data class OutMessage(
     val session: String,
     /** The session's job, by which it is found when its id changed. */
     val job: String = "",
+    /** The session's name, for when it is no longer listed. */
+    val name: String = "",
     val text: String,
     /** How many images go with it (kept apart, see [Outbox.imagesOf]). */
     val images: Int = 0,
@@ -61,6 +63,8 @@ data class OutMessage(
     val why: String? = null,
     /** The question or plan it answers, whose card stays away meanwhile. */
     val card: String? = null,
+    /** [card] is a plan. */
+    val plan: Boolean = false,
     /** The question dialog it is for, and the answer to each of its questions. */
     val dialog: String? = null,
     val answers: List<DialogAnswer> = emptyList(),
@@ -198,8 +202,9 @@ fun arrivals(messages: List<OutMessage>, items: List<Item>): Map<String, String>
     return out
 }
 
-/** Only images: a prompt with none is not it. */
-private fun hasImages(m: OutMessage, row: Item): Boolean = norm(m.text).isNotEmpty() || (row is Item.UserText && row.images > 0)
+/** Only images: a prompt with none (nor an older agent's tag for one) is not it. */
+private fun hasImages(m: OutMessage, row: Item): Boolean =
+    norm(m.text).isNotEmpty() || (row is Item.UserText && (row.images > 0 || IMAGE_TAG.containsMatchIn(row.text)))
 
 /** The row of the question [m] answers, once its result has what [m] said. */
 private fun answerRow(m: OutMessage, items: List<Item>): String? {
@@ -215,3 +220,12 @@ private fun answerRow(m: OutMessage, items: List<Item>): String? {
 fun reaches(m: OutMessage, items: List<Item>): Boolean =
     (m.after != null && items.any { it.key == m.after }) ||
         items.firstNotNullOfOrNull(::atOf)?.let { it < m.createdAt - SKEW_MS } == true
+
+/** Whether [m] is a slash command the session ran: it may leave nothing in the conversation. */
+fun commandRan(m: OutMessage, busy: Boolean, now: Long): Boolean =
+    m.state == OutState.Taken && m.card == null && m.text.startsWith("/") && !busy && now - (m.takenAt ?: now) >= COMMAND_SETTLES_MS
+
+/** The conversation shows [m]'s question answered, and not by [m]: it can't be the answer any more. */
+fun answeredElsewhere(m: OutMessage, items: List<Item>): Boolean =
+    m.dialog != null && (m.state == OutState.Waiting || m.state == OutState.Unsure) &&
+        items.any { it is Item.Tool && it.call.id == m.dialog && !it.call.running }
