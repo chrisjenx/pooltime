@@ -449,25 +449,27 @@ and outlined, and the line under it says where it is; what it says first is whet
 | --- | --- |
 | Sending… | on its way |
 | Not sent yet · … | no connection, the session's machine is offline or can't be reached: it goes by itself |
+| Not sent yet · sends once this conversation shows its question is still open | an answer that waited, where the machine can't say itself which question or plan is open: open the session and it goes, or says that it is too late |
+| Not confirmed yet · … | it may have arrived; the app asks again by itself, which delivers it only once |
 | Not sent yet · sends after you answer Claude's question | a question opened before it went, which it would have answered: it goes after your answer |
-| Sent · … | the session has it, and reads it at its next step, or after you answered its question or an approval in a terminal |
+| Sent · … | the session has it (or its machine, until the session starts), and reads it at its next step, or after you answered its question or an approval in a terminal |
 | Not delivered · … | it can't be delivered, and why: **Send again**, **Edit** or **Delete** (**Copy** where the session is gone) |
 | Can't tell if it arrived · … | the connection broke while it was sent, or the machine reported an error, and nothing can say whether it got there: **Send again** or **Delete** |
 | Sent, but it never showed up here · … | the session took it 30 seconds ago, does nothing else and doesn't show it: **Send again** or **Delete**. A slash command may leave nothing to show |
 | Sent · this session was removed before it showed up here | **Delete** or **Copy** |
 
 A long press offers what else can be done, such as **Send now** or **Edit** for one that waits;
-Edit puts it back in the composer, and a deletion can be undone. Messages to one session go one at a
+Edit puts it back in the composer, and a deletion can be undone (one the session has only goes from the app). Messages to one session go one at a
 time, in order. Each carries an id, so one that is tried again is delivered once; where the server
 or the machine is too old to know the id (`reply_once`), one that may have arrived is not tried
-again by itself. One that waited goes only once the server has said how the session is doing now: an
-answer whose question is over, or whose session asks something else by then, is not sent and says so,
-and a message is held while a question is open that it wasn't written for. (On a machine whose pooltime
-plugin doesn't report open questions the app goes by the session's state, which can miss one.) The app
+again by itself. Nothing goes before the server has said how the session is doing now: an answer whose
+question is over, or whose session asks something else by then, is not sent and says so, and a message
+is held while a question is open that it wasn't written for. (On a machine whose pooltime plugin
+doesn't report open questions the app goes by the session's state, which can miss one.) The app
 sends only while it runs: what still waits when it is closed goes when you
-open it again. A message its session took is forgotten a week after that session was removed. You can write to a session whose machine is offline, too. The session list marks the
+open it again. A message its session took is forgotten a week after the app saw that session gone. You can write to a session whose machine is offline, too. The session list marks the
 rows of sessions with such messages, and a bar on top says when one needs you, also for a session
-that was removed.
+that was removed; should that session come back, its messages go after all.
 
 A compaction (`/compact` or automatic) is one row like a tool call, as in the terminal: "Conversation
 compacted", auto or manual and the tokens before and after (`auto · 167.8k → 12.4k`). Tap it for

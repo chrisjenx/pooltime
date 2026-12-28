@@ -63,7 +63,7 @@ class ComposerVsQuestionTest {
         val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
         val repo = SessionsRepository(conn, backgroundScope)
         val drafts = DraftStore(testDriver(), backgroundScope)
-        val vm = SessionDetailViewModel("s1", repo, conn, drafts, compute = StandardTestDispatcher(testScheduler))
+        val vm = SessionDetailViewModel("s1", repo, conn, drafts, compute = StandardTestDispatcher(testScheduler), outbox = liveOutbox(repo, backgroundScope))
 
         // The user types in the composer while the card is open…
         vm.onComposer("Also check the tests", 20)

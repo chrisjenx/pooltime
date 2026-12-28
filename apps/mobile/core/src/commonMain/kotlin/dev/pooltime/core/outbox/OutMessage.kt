@@ -61,8 +61,12 @@ data class OutMessage(
     /** A try before this one may have arrived. */
     val maybe: Boolean = false,
     @SerialName("taken_at") val takenAt: Long? = null,
-    /** Why the last try failed, or what the machine said about one it took. */
+    /** Why the last try failed. */
     val why: String? = null,
+    /** What the machine said about one it took. */
+    val note: String? = null,
+    /** Since when the session that took it has been out of the fleet. */
+    @SerialName("gone_at") val goneAt: Long? = null,
     /** The question or plan it answers, whose card stays away meanwhile. */
     val card: String? = null,
     /** [card] is a plan. */
@@ -83,6 +87,9 @@ fun mayBeThere(m: OutMessage): Boolean = m.maybe || m.state == OutState.Sending 
 
 /** What the plan card sends for its Approve. */
 const val PLAN_APPROVED = "Yes, go ahead with the plan."
+
+/** What it sends before the owner's words for Keep planning. */
+const val PLAN_REFUSED = "No, keep planning: "
 
 /** [picks] as an answer to each of [questions] that has one. */
 fun dialogAnswers(questions: List<Question>, picks: Picks): List<DialogAnswer> = questions.mapIndexedNotNull { i, q ->
@@ -159,10 +166,10 @@ private fun atOf(item: Item): Long? = when (item) {
     else -> null
 }?.let { runCatching { Instant.parse(it).toEpochMilliseconds() }.getOrNull() }
 
-/** The prompts of [items] that say [text]. */
+/** The prompts of [items] that say [text], also masked or shortened. */
 fun saying(items: List<Item>, text: String): Set<String> {
     val want = norm(text)
-    return items.filter { promptText(it)?.let(::norm) == want }.mapTo(HashSet()) { it.key }
+    return items.filter { i -> promptText(i)?.let { norm(it) == want || rewritten(text, it) } == true }.mapTo(HashSet()) { it.key }
 }
 
 /**
@@ -212,7 +219,9 @@ private const val CUT_WORDS = 100
  * Which of [messages] (one session's, oldest first) the conversation [items] shows, each with the
  * row that is it. Only what the session may have can be there. A row counts once, and never one
  * from before the message was sent: rows after [OutMessage.after], or, where that one isn't loaded,
- * rows no older than the message; and for one that waited first, none from before it went.
+ * rows no older than the message (the two clocks may differ, so for one the session surely has, a
+ * little older too); and for one that waited first, none from before it went. Prompts that waited
+ * for a session together arrive as one.
  */
 fun arrivals(messages: List<OutMessage>, items: List<Item>): Map<String, String> {
     val sent = messages.filter(::mayBeThere)
@@ -222,7 +231,8 @@ fun arrivals(messages: List<OutMessage>, items: List<Item>): Map<String, String>
     val out = LinkedHashMap<String, String>()
     fun rows(m: OutMessage): List<Item> {
         val at = m.after?.let(index::get)
-        val new = if (at != null) items.subList(at + 1, items.size) else items.filter { i -> atOf(i)?.let { it >= m.createdAt - SKEW_MS } == true }
+        val from = m.createdAt - if (m.state == OutState.Taken) SKEW_MS else 0
+        val new = if (at != null) items.subList(at + 1, items.size) else items.filter { i -> atOf(i)?.let { it >= from } == true }
         val went = m.firstTry?.takeIf { it - m.createdAt > SKEW_MS }
         return new.filter { i ->
             i.key !in m.known && i.key !in out.values && promptText(i) != null && (went == null || atOf(i)?.let { it >= went - SKEW_MS } != false)
@@ -232,7 +242,27 @@ fun arrivals(messages: List<OutMessage>, items: List<Item>): Map<String, String>
     // A message's own words first, so none takes another's prompt.
     for (m in sent) if (m.id !in out) rows(m).firstOrNull { norm(promptText(it)!!) == norm(m.text) && hasImages(m, it) }?.let { out[m.id] = it.key }
     for (m in sent) if (m.id !in out) rows(m).firstOrNull { rewritten(m.text, promptText(it)!!) }?.let { out[m.id] = it.key }
+    val left = sent.filter { it.id !in out && norm(it.text).isNotEmpty() }
+    for (i in left.indices) {
+        if (left[i].id in out) continue
+        for (row in rows(left[i])) {
+            val n = joined(left.subList(i, left.size), norm(promptText(row)!!))
+            if (n > 0) for (m in left.subList(i, i + n)) out[m.id] = row.key
+            if (n > 0) break
+        }
+    }
     return out
+}
+
+/** How many of [messages], from the first and at least two, make up [row] one after the other; 0 when they don't. */
+private fun joined(messages: List<OutMessage>, row: String): Int {
+    var text = ""
+    for ((i, m) in messages.withIndex()) {
+        text = if (i == 0) norm(m.text) else "$text ${norm(m.text)}"
+        if (!row.startsWith(text)) return 0
+        if (row.length == text.length) return if (i > 0) i + 1 else 0
+    }
+    return 0
 }
 
 /** Only images: a prompt with none (nor an older agent's tag for one) is not it. */
@@ -244,7 +274,10 @@ private fun answerRow(m: OutMessage, items: List<Item>): String? {
     val row = items.lastOrNull { it is Item.Tool && it.call.id == m.card } as? Item.Tool ?: return null
     val result = row.call.result ?: return null
     // A plan's result doesn't repeat an approval.
-    if (m.plan) return row.key.takeIf { m.state == OutState.Taken || norm(m.text) in norm(result.text) }
+    if (m.plan) {
+        val words = m.text.removePrefix(PLAN_REFUSED).trim()
+        return row.key.takeIf { if (m.text == PLAN_APPROVED) m.state == OutState.Taken else norm(words) in norm(result.text) }
+    }
     if (result.truncated && m.state == OutState.Taken) return row.key
     val given = answersIn(norm(result.text), questionsOf(row.call.input).map { norm(it.question) })
     val mine = if (m.answers.isEmpty()) {

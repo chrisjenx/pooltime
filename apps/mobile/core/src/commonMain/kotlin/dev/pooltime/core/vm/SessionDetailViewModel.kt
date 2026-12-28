@@ -378,19 +378,27 @@ class SessionDetailViewModel(
     /** The messages whose time to show up is being waited for. */
     private val timed = HashSet<String>()
 
+    /** The rows last looked through for the words of kept messages, and those messages. */
+    private var looked: List<Item>? = null
+    private var lookedFor: Set<String> = emptySet()
+
     /** Older pages loaded to find a kept message. */
     private var lookedBack = 0
 
     /** Let go of the kept messages the conversation shows, and look further back for the others. */
     private fun settle(items: List<Item>, sent: List<OutMessage>, t: TranscriptState) {
+        val open = (openQuestion(items) ?: openPlan(items))?.id
+        outbox.shows(currentId, open.takeIf { t.loaded && !t.cached && t.link == Link.Live })
         if (sent.isEmpty()) return
         val arrived = arrivals(sent, items)
         for ((session, of) in sent.filter { it.id in arrived }.groupBy { it.session }) outbox.arrived(session, of.associate { it.id to arrived.getValue(it.id) })
         val left = sent.filter { it.id !in arrived }
         for (m in left) {
-            if (!mayBeThere(m)) outbox.notThese(m.id, saying(items, m.text))
+            if (!mayBeThere(m) && (items !== looked || m.id !in lookedFor)) outbox.notThese(m.id, saying(items, m.text))
             if (t.loaded && !t.cached && answeredElsewhere(m, items)) outbox.over(m)
         }
+        looked = items
+        lookedFor = left.mapTo(HashSet()) { it.id }
         // Sent long ago: it may be on an older page.
         val tried = left.filter { it.tries > 0 && it.state != OutState.Refused }
         if (t.loaded && !t.cached && t.before != null && !t.loadingOlder && t.olderError == null && lookedBack < LOOK_BACK && tried.any { !reaches(it, items) }) {
@@ -530,6 +538,7 @@ class SessionDetailViewModel(
         if (upload?.composer === uploadComposer) upload.composer = null
         forgetAll()
         drafts.flush()
+        outbox.shows(currentId, null)
     }
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages: SharedFlow<String> = _messages
@@ -691,7 +700,8 @@ class SessionDetailViewModel(
     val undo: SharedFlow<Undo> = _undo
 
     fun deleteKept(id: String) {
-        val kept = outbox.takeBack(id, neverShown(id)) ?: return tooLate()
+        // One the session took only leaves this device, and Undo doesn't send it.
+        val kept = outbox.takeBack(id, taken = true) ?: return tooLate()
         _undo.tryEmit(Undo("Message deleted") { outbox.putBack(kept) })
     }
 
@@ -710,7 +720,7 @@ class SessionDetailViewModel(
      */
     fun editKept(id: String) {
         val m = outbox.messages.value.firstOrNull { it.id == id } ?: return
-        if (m.state == OutState.Sending || (m.state == OutState.Taken && !neverShown(id))) return tooLate()
+        if (m.state == OutState.Sending || (mayBeThere(m) && !neverShown(id))) return tooLate()
         val kept = Outbox.Kept(m, outbox.imagesOf(id))
         // The card still has the picks; an approval has no words to edit.
         val onCard = if (m.plan) m.text == PLAN_APPROVED else m.answers.isNotEmpty() && questionDraft(m.card.orEmpty()) != null

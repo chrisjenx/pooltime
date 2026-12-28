@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlin.time.TimeSource
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -38,6 +39,9 @@ import kotlin.uuid.Uuid
  * and machine that deliver a message once ([Capability.REPLY_ONCE]) are sent it again; otherwise
  * it is [OutState.Unsure] and the owner decides.
  *
+ * Nothing goes on what was known of a session before: only while the fleet's stream is live, and an
+ * answer only while its own question or plan is known to be open ([stillAsked]).
+ *
  * One thread owns it: [scope]'s, which its callers are on too (the main thread, as
  * [dev.pooltime.core.drafts.DraftStore]'s).
  */
@@ -49,6 +53,8 @@ class Outbox(
     private val scope: CoroutineScope,
     private val clock: () -> Long = ::nowMs,
     private val newId: () -> String = { Uuid.random().toString() },
+    /** Counts ms for waits, whatever the wall clock does. */
+    private val ticks: () -> Long = clock,
     /** Sends a message with its images; how long ago (ms) it was first tried, when it was. */
     private val send: suspend (OutMessage, List<PastedImage>, Long?) -> CommandOutcome,
 ) {
@@ -67,10 +73,8 @@ class Outbox(
     /** When each may go again (ms); at once when it isn't here. */
     private val due = HashMap<String, Long>()
 
-    /** When the owner sent each, or wanted it sent now: for a moment it goes whatever is known of the session. */
-    private val asked = HashMap<String, Long>()
-
-    private fun justAsked(id: String): Boolean = asked[id]?.let { clock() - it < JUST_MS } == true
+    /** The question or plan each session's conversation shows open now, where its screen follows it. */
+    private val open = HashMap<String, String>()
 
     /** Since when a session has been missing from the live list. */
     private val missing = HashMap<String, Long>()
@@ -104,7 +108,6 @@ class Outbox(
         val m = message.copy(images = images.size)
         store(m, images)
         _messages.value += m
-        if (m.tries == 0) asked[m.id] = clock()
         kick(m.session)
         return m
     }
@@ -124,9 +127,9 @@ class Outbox(
         val m = find(id) ?: return
         if (m.state == OutState.Sending) return
         due.remove(id)
-        if (m.state == OutState.Waiting || (m.state == OutState.Unsure && once(m.session))) {
+        // Not known (its machine is away): it waits under its own id until it is.
+        if (m.state == OutState.Waiting || (m.state == OutState.Unsure && once(m.session) != false)) {
             save(m.copy(state = OutState.Waiting, why = null))
-            asked[id] = clock()
             kick(m.session)
             return
         }
@@ -140,18 +143,20 @@ class Outbox(
 
     /** Forget message [id]: the owner took it back, or its session's conversation shows it. */
     fun delete(id: String) {
-        db.transaction {
-            q.deleteImages(id)
-            q.deleteMessage(id)
+        // Left on the disk when that fails: it is found in the conversation again.
+        runCatching {
+            db.transaction {
+                q.deleteImages(id)
+                q.deleteMessage(id)
+            }
         }
         due.remove(id)
-        asked.remove(id)
         _messages.value = _messages.value.filterNot { it.id == id }
     }
 
     /**
      * Take message [id] back from here, with its images: null once it is on its way or with the
-     * session. [taken]: also one the session took, since it never showed up there.
+     * session. [taken]: also one the session took.
      */
     fun takeBack(id: String, taken: Boolean = false): Kept? {
         val m = find(id)?.takeIf { it.state != OutState.Sending && (taken || it.state != OutState.Taken) } ?: return null
@@ -191,6 +196,13 @@ class Outbox(
         if (!m.known.containsAll(rows)) save(m.copy(known = m.known + rows))
     }
 
+    /** [session]'s conversation, followed live, shows question or plan [card] open (none when null). */
+    fun shows(session: String, card: String?) {
+        if (open[session] == card) return
+        if (card == null) open.remove(session) else open[session] = card
+        if (card != null) kick(session)
+    }
+
     /** The question [m] answers was answered by someone else, or the session went on without it. */
     fun over(m: OutMessage) {
         if (find(m.id)?.state != OutState.Sending) update(m.id) { it.copy(state = OutState.Refused, why = OVER) }
@@ -207,7 +219,7 @@ class Outbox(
         senders.values.forEach { it.cancel() }
         senders.clear()
         due.clear()
-        asked.clear()
+        open.clear()
         db.transaction {
             q.deleteAllImages()
             q.deleteAllMessages()
@@ -221,14 +233,17 @@ class Outbox(
         find(id)?.let { save(change(it)) }
     }
 
-    private fun save(m: OutMessage) {
-        q.updateMessage(m.session, json.encodeToString(OutMessage.serializer(), m), m.id)
+    /** False when it couldn't be written (a full disk); it is known here all the same. */
+    private fun save(m: OutMessage): Boolean {
         _messages.value = _messages.value.map { if (it.id == m.id) m else it }
+        return runCatching { q.updateMessage(m.session, json.encodeToString(OutMessage.serializer(), m), m.id) }.isSuccess
     }
 
     /** A session whose id changed keeps its messages. */
     private fun follow(snap: Snapshot) {
         for (m in _messages.value) {
+            // It was only away.
+            if (m.state == OutState.Refused && m.why == GONE && snap.sessions.any { it.sessionId == m.session }) save(m.copy(state = OutState.Waiting, why = null))
             if (m.job.isEmpty() || snap.sessions.any { it.sessionId == m.session } || offlineMark(snap, m.session) != null) continue
             val now = snap.sessions.filter { it.jobId == m.job }.singleOrNull() ?: continue
             save(m.copy(session = now.sessionId))
@@ -238,8 +253,13 @@ class Outbox(
     /** One a session took goes some time after that session did: nobody can look it up there any more. */
     private fun forget(snap: Snapshot) {
         for (m in _messages.value) {
-            if (m.state != OutState.Taken || clock() - (m.takenAt ?: m.createdAt) < FORGET_MS) continue
-            if (snap.sessions.none { it.sessionId == m.session } && offlineMark(snap, m.session) == null) delete(m.id)
+            if (m.state != OutState.Taken) continue
+            val gone = snap.sessions.none { it.sessionId == m.session } && offlineMark(snap, m.session) == null
+            when {
+                !gone -> if (m.goneAt != null) save(m.copy(goneAt = null))
+                m.goneAt == null -> save(m.copy(goneAt = clock()))
+                clock() - m.goneAt >= FORGET_MS -> delete(m.id)
+            }
         }
     }
 
@@ -259,15 +279,17 @@ class Outbox(
         senders[session] = scope.launch {
             while (true) {
                 val waiting = _messages.value.filter { it.session == session && it.state == OutState.Waiting }
-                val late = session(session)?.let { s -> waiting.firstOrNull { answerTooLate(it, s, first = justAsked(it.id)) } }
-                if (late != null && fresh()) {
+                if (waiting.isEmpty() || !mayGo(session)) break // Until the sessions' state changes.
+                val s = session(session) ?: break
+                // What the conversation shows is newer than the session's state.
+                val late = waiting.firstOrNull { it.card != open[session] && answerTooLate(it, s) }
+                if (late != null) {
                     over(late)
                     continue
                 }
                 // An answer goes before what waits for its question.
-                val m = waiting.firstOrNull { !heldByQuestion(it, session(session)) } ?: break
-                if (!mayGo(m)) break // Until the sessions' state changes.
-                val wait = (due[m.id] ?: 0) - clock()
+                val m = waiting.firstOrNull { if (it.card != null) stillAsked(it, s) else !heldByQuestion(it, s, clock()) } ?: break
+                val wait = (due[m.id] ?: 0) - ticks()
                 if (wait > 0) {
                     withTimeoutOrNull(wait) { woken.receive() }
                     continue
@@ -279,35 +301,38 @@ class Outbox(
 
     private fun session(id: String): FleetSession? = fleet.value.snapshot?.sessions?.firstOrNull { it.sessionId == id }
 
-    /** Whether the server and the session's machine deliver a message once, however often it is sent. */
-    private fun once(session: String): Boolean {
-        val snap = fleet.value.snapshot ?: return false
-        val machine = session(session)?.machine ?: return false
-        return Capability.REPLY_ONCE in snap.serverCapabilities &&
-            snap.machines.any { it.name == machine && Capability.REPLY_ONCE in it.capabilities }
+    /**
+     * Whether the question or plan [m] answers is surely the one open now: its machine or its
+     * conversation says so, or the machine refuses the answer to any other (which it can't for a plan).
+     */
+    private fun stillAsked(m: OutMessage, s: FleetSession): Boolean =
+        m.card == s.dialogHook || m.card == open[m.session] || (m.dialog != null && once(m.session) == true)
+
+    /** Whether the server and the session's machine deliver a message once, however often it is sent; null when that isn't known now. */
+    private fun once(session: String): Boolean? {
+        val snap = fleet.value.snapshot ?: return null
+        val machine = (snap.sessions + snap.offlineSessions).firstOrNull { it.sessionId == session }?.machine ?: return null
+        val on = snap.machines.firstOrNull { it.name == machine } ?: return null
+        return Capability.REPLY_ONCE in snap.serverCapabilities && Capability.REPLY_ONCE in on.capabilities
     }
 
-    private fun mayGo(m: OutMessage): Boolean {
-        val s = fleet.value
-        if (offlineMark(s.snapshot, m.session) != null) return false
-        // Its owner has just sent it, seeing the session. Any other waits for the server's word on
-        // the session: it may ask something by now, or have moved.
-        if (!fresh()) return justAsked(m.id)
-        if (session(m.session) != null) {
-            missing.remove(m.session)
+    private fun mayGo(session: String): Boolean {
+        if (offlineMark(fleet.value.snapshot, session) != null || !fresh()) return false
+        if (session(session) != null) {
+            missing.remove(session)
             return true
         }
         // Gone, unless it shows up again in a moment (under a new id, or on another machine).
-        val since = missing.getOrPut(m.session) { clock() }
-        val left = FOLLOW_GRACE_MS - (clock() - since)
+        val since = missing.getOrPut(session) { ticks() }
+        val left = FOLLOW_GRACE_MS - (ticks() - since)
         if (left > 0) {
             scope.launch {
                 delay(left)
-                kick(m.session)
+                kick(session)
             }
         } else {
-            missing.remove(m.session)
-            for (w in _messages.value) if (w.session == m.session && w.state == OutState.Waiting) save(w.copy(state = OutState.Refused, why = GONE))
+            missing.remove(session)
+            for (w in _messages.value) if (w.session == session && w.state == OutState.Waiting) save(w.copy(state = OutState.Refused, why = GONE))
         }
         return false
     }
@@ -316,25 +341,27 @@ class Outbox(
     private fun fresh(): Boolean = fleet.value.let { it.link == Link.Live && !it.cached }
 
     private suspend fun attempt(m: OutMessage) {
-        asked.remove(m.id)
-        if (m.maybe && !once(m.session)) {
+        if (m.maybe && once(m.session) == false) {
             save(m.copy(state = OutState.Unsure))
             return
         }
         val now = clock()
         // Until it is answered it may have arrived, also when the app is killed meanwhile.
-        save(m.copy(state = OutState.Sending, tries = m.tries + 1, firstTry = m.firstTry?.takeIf { m.maybe } ?: now, maybe = true))
+        if (!save(m.copy(state = OutState.Sending, tries = m.tries + 1, firstTry = m.firstTry?.takeIf { m.maybe } ?: now, maybe = true))) {
+            // Sent now, a restart could send it again.
+            return later(m.copy(tries = BACKOFF.size)) { m.copy(why = "this phone's storage is full") }
+        }
         try {
             val ago = m.firstTry?.takeIf { m.maybe }?.let { maxOf(0, now - it) }
             val out = send(m, imagesOf(m.id), ago)
-            update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = out.result.error, maybe = false) }
+            update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = null, note = out.result.error, maybe = false) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val why = reasonOf(e)
             when (failureOf(e)) {
                 Failure.NotSent -> later(m) { it.copy(state = OutState.Waiting, why = why, maybe = m.maybe) }
-                Failure.Maybe -> if (once(m.session)) later(m) { it.copy(state = OutState.Waiting, why = why) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
+                Failure.Maybe -> if (once(m.session) != false) later(m) { it.copy(state = OutState.Waiting, why = why) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
                 Failure.Final -> update(m.id) { it.copy(state = OutState.Refused, why = why, maybe = m.maybe) }
                 Failure.Over -> update(m.id) { it.copy(state = OutState.Refused, why = OVER, maybe = m.maybe) }
             }
@@ -342,7 +369,7 @@ class Outbox(
     }
 
     private fun later(m: OutMessage, change: (OutMessage) -> OutMessage) {
-        due[m.id] = clock() + BACKOFF[minOf(m.tries, BACKOFF.lastIndex)]
+        due[m.id] = ticks() + BACKOFF[minOf(m.tries, BACKOFF.lastIndex)]
         update(m.id, change)
     }
 
@@ -350,7 +377,6 @@ class Outbox(
     fun now(id: String) {
         val m = find(id)?.takeIf { it.state == OutState.Waiting } ?: return
         due.remove(id)
-        asked[id] = clock()
         kick(m.session)
     }
 
@@ -361,7 +387,6 @@ class Outbox(
         /** [OutMessage.why] of a message the server didn't take because it doesn't know this device any more. */
         const val LOCKED = "locked"
 
-        private const val JUST_MS = 10_000L
         private const val FORGET_MS = 7 * 24 * 3_600_000L
 
         /** [OutMessage.why] of a message its session took and the conversation doesn't show. */
@@ -385,6 +410,6 @@ private fun reasonOf(e: Exception): String? = when (e) {
 
 /** The outbox of the sessions in [repo]. */
 fun Outbox(driver: SqlDriver, repo: SessionsRepository, scope: CoroutineScope, clock: () -> Long = ::nowMs): Outbox =
-    Outbox(driver, repo.state, scope, clock) { m, images, ago ->
+    Outbox(driver, repo.state, scope, clock, ticks = TimeSource.Monotonic.markNow().let { t -> { t.elapsedNow().inWholeMilliseconds } }) { m, images, ago ->
         repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null })
     }

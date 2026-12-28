@@ -103,6 +103,7 @@ import dev.pooltime.core.transcript.SuggestionKind
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.outbox.PLAN_APPROVED
+import dev.pooltime.core.outbox.PLAN_REFUSED
 import dev.pooltime.core.outbox.dialogAnswers
 import dev.pooltime.core.transcript.answerText
 import dev.pooltime.core.transcript.questionsOf
@@ -524,7 +525,7 @@ fun PlanCard(
             confirmButton = {
                 TextButton(enabled = f.isNotBlank(), onClick = {
                     feedback = null
-                    onAnswer("No, keep planning: $f", emptyList())
+                    onAnswer(PLAN_REFUSED + f, emptyList())
                 }) { Text("Send") }
             },
             dismissButton = { TextButton(onClick = { feedback = null }) { Text("Cancel") } },

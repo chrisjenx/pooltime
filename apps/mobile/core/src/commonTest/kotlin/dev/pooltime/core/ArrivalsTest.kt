@@ -8,6 +8,7 @@ import dev.pooltime.core.outbox.OutState
 import dev.pooltime.core.outbox.answeredElsewhere
 import dev.pooltime.core.outbox.arrivals
 import dev.pooltime.core.outbox.isCommand
+import dev.pooltime.core.outbox.saying
 import dev.pooltime.core.outbox.dialogAnswers
 import dev.pooltime.core.outbox.failureOf
 import dev.pooltime.core.transcript.Item
@@ -122,6 +123,34 @@ class ArrivalsTest {
         val went = waits.copy(maybe = true, firstTry = t0 + 3_600_000)
         assertEquals(emptyMap(), arrivals(listOf(went), listOf(a0, said("u1", "continue"))))
         assertEquals(mapOf("m1" to "u2"), arrivals(listOf(went), listOf(a0, said("u1", "continue"), said("u2", "continue", at = "2026-12-01T11:00:02Z"))))
+    }
+
+    /** The same word was typed in a terminal two minutes before, and this device hadn't loaded that yet. */
+    @Test
+    fun aPromptFromJustBeforeIsNotOneThatMayNotHaveArrived() {
+        val before = said("u1", "continue", at = "2026-12-01T09:58:00Z")
+        for (s in listOf(OutState.Sending, OutState.Unsure)) {
+            assertEquals(emptyMap(), arrivals(listOf(m("m1", "continue", after = null, state = s)), listOf(before, a0)))
+        }
+        // The session has it: the clocks differ.
+        assertEquals(mapOf("m1" to "u1"), arrivals(listOf(m("m1", "continue", after = null)), listOf(before, a0)))
+        // On screen when it was sent, masked: not it either.
+        assertEquals(setOf("u2"), saying(listOf(said("u2", "Use ••• here")), "Use sk-made-up here"))
+    }
+
+    @Test
+    fun whatWaitedTogetherArrivesAsOnePrompt() {
+        val three = listOf(m("m1", "One"), m("m2", "Two"), m("m3", "Three"))
+        assertEquals(mapOf("m1" to "u1", "m2" to "u1"), arrivals(three, listOf(a0, said("u1", "One\nTwo"))))
+        assertEquals(emptyMap(), arrivals(three, listOf(a0, said("u1", "One Two and more"))))
+    }
+
+    @Test
+    fun wordsOnAPlanAreThereOnlyWhereItsResultHasThem() {
+        fun plan(result: String) = Item.Tool("p", ToolCall("t1", "ExitPlanMode", JsonObject(emptyMap()), ToolResult(result, false, 0, null, false)))
+        val no = m("m1", "No, keep planning: start with the tests").copy(card = "t1", plan = true)
+        assertEquals(emptyMap(), arrivals(listOf(no), listOf(a0, plan("User has approved your plan."))))
+        assertEquals(mapOf("m1" to "p"), arrivals(listOf(no), listOf(a0, plan("The user said: start with the tests"))))
     }
 
     @Test

@@ -119,10 +119,11 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
     val machine = k.machine.ifEmpty { "the machine" }
     return when (val d = k.delivery) {
         Delivery.Sending -> "Sending…" to null
-        is Delivery.Waiting -> notYet to when (val on = d.on) {
+        is Delivery.Waiting -> (if (d.maybe) (if (many) "${k.count} messages not confirmed yet" else "Not confirmed yet") else notYet) to when (val on = d.on) {
             WaitsOn.Connection -> "no connection, $sends when you're back online"
             is WaitsOn.Machine -> "$sends when ${on.name} is back online"
             WaitsOn.Question -> "$sends after you answer Claude's question"
+            WaitsOn.Conversation -> "$sends once this conversation shows its question is still open"
             is WaitsOn.Another -> "${on.why ?: "couldn't reach $machine"}, trying again"
         }
         is Delivery.Held -> sent to when (val by = d.by) {
@@ -130,6 +131,7 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
             HeldBy.Question -> "Claude reads $it after you answer its question"
             is HeldBy.Approval -> by.needs?.takeIf { n -> n.isNotBlank() }?.let { n -> "Claude reads $it after you answer in a terminal: “$n”" }
                 ?: "Claude is waiting for you in a terminal first"
+            is HeldBy.Machine -> by.why.trim().trimEnd('.')
             HeldBy.Start -> null
         }
         is Delivery.Refused -> "Not delivered" to when (val why = d.why) {
@@ -145,7 +147,8 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
 
 private fun toneOf(d: Delivery): Tone = when (d) {
     is Delivery.Refused -> Tone.Failed
-    is Delivery.Unsure, Delivery.NotSeen, Delivery.Waiting(WaitsOn.Question) -> Tone.Yours
+    is Delivery.Unsure, Delivery.NotSeen -> Tone.Yours
+    is Delivery.Waiting -> if (d.on == WaitsOn.Question) Tone.Yours else Tone.Calm
     is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) Tone.Yours else Tone.Calm
     else -> Tone.Calm
 }
@@ -186,15 +189,15 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
     }
     val menuActs = when {
         actions == null -> emptyList()
-        // Not before its owner answers the question.
-        d == Delivery.Waiting(WaitsOn.Question) -> listOf(copy, edit, delete)
-        d is Delivery.Waiting -> listOf(copy, again("Send now"), edit, delete)
+        // Now: only where nothing but the time is in the way. Edited, one that may have arrived could come twice.
+        d is Delivery.Waiting -> listOfNotNull(copy, again("Send now").takeIf { d.on is WaitsOn.Another }, edit.takeIf { !d.maybe }, delete)
         d.stuck -> listOf(copy) + buttons.filter { it.label != copy.label }.reversed()
+        d is Delivery.Held -> listOf(copy, delete)
         else -> listOf(copy)
     }
     val (verdict, rest) = keptWords(k)
     val said = if (rest == null) verdict else "$verdict · $rest"
-    val question = actions?.onQuestion?.takeIf { d == Delivery.Held(HeldBy.Question) || d == Delivery.Waiting(WaitsOn.Question) }
+    val question = actions?.onQuestion?.takeIf { d == Delivery.Held(HeldBy.Question) || (d is Delivery.Waiting && d.on == WaitsOn.Question) }
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalAlignment = Alignment.End) {
         Box {
@@ -229,23 +232,18 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
             DropdownMenu(menu, { menu = false }) {
                 for (a in menuActs) {
                     DropdownMenuItem(
-                        text = { Text(a.label, color = if (a.destroys) MaterialTheme.colorScheme.error else Color.Unspecified) },
+                        text = {
+                            Column {
+                                Text(a.label, color = if (a.destroys) MaterialTheme.colorScheme.error else Color.Unspecified)
+                                if (a.destroys && d is Delivery.Held) {
+                                    Text("Only here: the session has it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        },
                         onClick = {
                             menu = false
                             a.run()
                         },
-                    )
-                }
-                if (d is Delivery.Held && actions != null) {
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text("Delete")
-                                Text("The session already has it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        },
-                        enabled = false,
-                        onClick = {},
                     )
                 }
             }

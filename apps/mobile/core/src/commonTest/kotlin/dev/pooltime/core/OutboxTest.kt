@@ -276,6 +276,103 @@ class OutboxTest {
         assertEquals(listOf("Blue"), sent.map { it.text })
     }
 
+    /** No machine says which plan is open, and one without the hook not which question: the conversation does. */
+    @Test
+    fun anAnswerGoesOnlyWhileItsPlanOrQuestionIsKnownToBeOpen() = runTest {
+        state.value = fleet(once = false, sessions = listOf(s1.copy(state = SessionState.Blocked, status = SessionStatus.Waiting)))
+        val box = outbox()
+        box.reply("Yes, go ahead with the plan.", "planA")
+        advanceTimeBy(3_600_000)
+        assertEquals(listOf(OutState.Waiting) to 0, box.states to sent.size)
+        // Another one by now.
+        box.shows("s1", "planB")
+        advanceTimeBy(60_000)
+        assertEquals(0, sent.size)
+        box.shows("s1", "planA")
+        runCurrent()
+        assertEquals(1, sent.size)
+        // A machine that refuses the answer to any other question needs no such word.
+        state.value = fleet(sessions = listOf(s1.copy(state = SessionState.Blocked, status = SessionStatus.Waiting)))
+        box.reply("Red", "t5")
+        runCurrent()
+        assertEquals(listOf("Yes, go ahead with the plan.", "Red"), sent.map { it.text })
+    }
+
+    @Test
+    fun aMessageJustWrittenWaitsForTheServersWordToo() = runTest {
+        state.value = fleet(link = Link.Connecting)
+        val box = outbox()
+        box.put("Also rename the tab")
+        box.now("m1")
+        advanceTimeBy(60_000)
+        assertEquals(0, sent.size)
+        state.value = fleet(sessions = listOf(s1.copy(state = SessionState.Blocked, dialogHook = "t9")))
+        advanceTimeBy(60_000)
+        assertEquals(0, sent.size)
+        state.value = fleet()
+        runCurrent()
+        assertEquals(1, sent.size)
+    }
+
+    /** The machine went away with it: it is known to deliver once, so the message waits under its id. */
+    @Test
+    fun aMachineThatWentOfflineWithAMessageGetsItAgainUnderTheSameId() = runTest {
+        val box = outbox()
+        answer = { state.value = fleet(sessions = emptyList(), offline = listOf(s1)); throw timeout }
+        box.put("Hello")
+        runCurrent()
+        assertEquals(listOf(OutState.Waiting), box.states)
+        assertTrue(box.messages.value.single().maybe)
+        box.again("m1")
+        answer = { ok }
+        state.value = fleet()
+        advanceTimeBy(60_000)
+        assertEquals(listOf("m1", "m1"), sent.map { it.id })
+        assertEquals(listOf(OutState.Taken), box.states)
+    }
+
+    @Test
+    fun oneForASessionThatComesBackGoesAfterAll() = runTest {
+        answer = { throw offlineError }
+        val box = outbox()
+        box.put("Hello")
+        runCurrent()
+        state.value = fleet(sessions = emptyList())
+        advanceTimeBy(60_000)
+        assertEquals(listOf(OutState.Refused), box.states)
+        answer = { ok }
+        state.value = fleet()
+        advanceTimeBy(60_000)
+        assertEquals(listOf(OutState.Taken), box.states)
+    }
+
+    /** The phone's clock is set back a day while a message waits for its next try. */
+    @Test
+    fun theWallClockDoesNotStretchAWait() = runTest {
+        var wall = 100 * 24 * 3_600_000L
+        val box = Outbox(testDriver(), state, backgroundScope, clock = { wall }, newId = { "m${++ids}" }, ticks = { testScheduler.currentTime }) { m, images, ago ->
+            sent += Sent(m.id, m.session, m.text, images.size, ago)
+            answer()
+        }
+        answer = { throw offlineError }
+        box.put("Hello")
+        runCurrent()
+        wall -= 24 * 3_600_000L
+        answer = { ok }
+        advanceTimeBy(5_000)
+        assertEquals(2, sent.size)
+    }
+
+    @Test
+    fun whatTheMachineSaidOfOneItTookIsKept() = runTest {
+        val box = outbox()
+        answer = { CommandOutcome("mini-1", CommandResult(ok = true, error = "it is sent when the session next starts")) }
+        box.put("Hello")
+        runCurrent()
+        box.unseen("m1", true)
+        assertEquals("it is sent when the session next starts", box.messages.value.single().note)
+    }
+
     /** The app comes back: what it knows of the session is from before it went away. */
     @Test
     fun oneThatWaitsGoesOnlyOnTheServersWord() = runTest {
@@ -322,6 +419,12 @@ class OutboxTest {
         state.value = fleet(sessions = listOf(s1.copy(detail = "still there")))
         runCurrent()
         assertEquals(listOf(OutState.Taken), box.states)
+        state.value = fleet(sessions = emptyList())
+        advanceTimeBy(6 * 24 * 3_600_000L)
+        state.value = fleet(sessions = listOf(s1.copy(sessionId = "other", jobId = "other")))
+        runCurrent()
+        assertEquals(listOf(OutState.Taken), box.states)
+        advanceTimeBy(2 * 24 * 3_600_000L)
         state.value = fleet(sessions = emptyList())
         runCurrent()
         assertEquals(emptyList(), box.states)

@@ -19,9 +19,10 @@ import dev.pooltime.core.store.MemoryStore
 import dev.pooltime.core.vm.SessionDetailViewModel
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import io.ktor.utils.io.ByteChannel
+import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
@@ -68,11 +69,13 @@ class OfflineSessionDetailTest {
         val engine = testEngine(testScheduler) { req ->
             val path = req.url.encodedPath
             when {
-                // refresh() also starts the stream: it stays quiet, the test hands snapshots out.
-                path.endsWith("/events") -> awaitCancellation()
+                // The stream starts with a snapshot and stays quiet: the test starts it anew for the next.
+                path.endsWith("/events") -> {
+                    val stream = ByteChannel(autoFlush = true)
+                    stream.writeStringUtf8("event: snapshot\ndata: ${FleetJson.encodeToString(Snapshot.serializer(), snaps.removeFirst())}\n\n")
+                    respond(stream, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
+                }
                 path.endsWith("/transcript") -> awaitCancellation()
-                req.method == HttpMethod.Get && path.endsWith("/sessions") ->
-                    respond(FleetJson.encodeToString(Snapshot.serializer(), snaps.removeFirst()), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
                 else -> {
                     sent += path
                     respond("""{"machine":"mini-2","result":{"ok":true}}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
@@ -87,7 +90,8 @@ class OfflineSessionDetailTest {
         backgroundScope.launch { vm.messages.collect { messages += it } }
 
         // Its machine is offline: the session stays open, marked, and nothing is sent or followed.
-        repo.refresh()
+        repo.start()
+        advanceTimeBy(1_000)
         advanceUntilIdle()
         assertEquals(OfflineMark("mini-2", 1_000, reconnecting = false), vm.ui.value.offline)
         assertEquals("s1", vm.ui.value.session?.sessionId)
@@ -109,12 +113,16 @@ class OfflineSessionDetailTest {
         assertFalse(vm.ui.value.gone)
 
         // The machine is back, the session not listed again yet: reconnecting.
-        repo.refresh()
+        repo.stop()
+        repo.start()
+        advanceTimeBy(1_000)
         advanceUntilIdle()
         assertEquals(true, vm.ui.value.offline?.reconnecting)
 
         // Listed again under the same id: live, still open, the transcript followed, the kept message goes.
-        repo.refresh()
+        repo.stop()
+        repo.start()
+        advanceTimeBy(1_000)
         advanceUntilIdle()
         assertNull(vm.ui.value.offline)
         assertEquals("s1", vm.ui.value.session?.sessionId)

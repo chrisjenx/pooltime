@@ -12,8 +12,8 @@ import dev.pooltime.core.sessions.runningTurn
 sealed interface Delivery {
     data object Sending : Delivery
 
-    /** Not sent yet; it goes by itself. */
-    data class Waiting(val on: WaitsOn) : Delivery
+    /** It goes by itself; [maybe]: again, as nothing said yet whether it arrived. */
+    data class Waiting(val on: WaitsOn, val maybe: Boolean = false) : Delivery
 
     /** The session has it and reads it once it gets to it. */
     data class Held(val by: HeldBy) : Delivery
@@ -41,6 +41,9 @@ sealed interface WaitsOn {
     /** The session asks a question by now, which this must not answer. */
     data object Question : WaitsOn
 
+    /** An answer, until the conversation shows that its question is still open. */
+    data object Conversation : WaitsOn
+
     /** The last try failed; [why] in the server's words, when it said something. */
     data class Another(val why: String?) : WaitsOn
 }
@@ -54,6 +57,9 @@ sealed interface HeldBy {
 
     /** An approval comes first, which only a terminal gives; [needs] in the session's words (`approve Bash`). */
     data class Approval(val needs: String?) : HeldBy
+
+    /** Its machine keeps it for now; [why] in the machine's words. */
+    data class Machine(val why: String) : HeldBy
 
     /** It was just handed over. */
     data object Start : HeldBy
@@ -94,13 +100,19 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
             else -> Why.Said(m.why ?: "the server refused it")
         },
     )
-    OutState.Waiting -> when {
-        at.offline != null -> Delivery.Waiting(WaitsOn.Machine(at.offline.machine))
-        heldByQuestion(m, at.session) -> Delivery.Waiting(WaitsOn.Question)
-        m.tries == 0 && !m.maybe -> Delivery.Sending
-        m.why == Outbox.LOCKED -> Delivery.Waiting(WaitsOn.Another("this phone's access was revoked"))
-        at.link != Link.Live -> Delivery.Waiting(WaitsOn.Connection)
-        else -> Delivery.Waiting(WaitsOn.Another(m.why))
+    OutState.Waiting -> {
+        fun waits(on: WaitsOn) = Delivery.Waiting(on, m.maybe)
+        val new = m.tries == 0 && !m.maybe
+        when {
+            at.offline != null -> waits(WaitsOn.Machine(at.offline.machine))
+            m.card == null && at.session?.let { heldByQuestion(m, it, at.now) } == true -> waits(WaitsOn.Question)
+            new && at.link == Link.Connecting -> Delivery.Sending
+            m.why == Outbox.LOCKED -> waits(WaitsOn.Another("this phone's access was revoked"))
+            at.link != Link.Live -> waits(WaitsOn.Connection)
+            m.card != null && m.why == null && m.card != at.open && m.card != at.session?.dialogHook -> waits(WaitsOn.Conversation)
+            new && m.why == null -> Delivery.Sending
+            else -> waits(WaitsOn.Another(m.why))
+        }
     }
     OutState.Taken -> {
         val s = at.session
@@ -114,6 +126,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
             m.card != null && (m.card == at.open || needsInput(s)) -> if (late) Delivery.NotSeen else Delivery.Held(HeldBy.Start)
             at.question || needsInput(s) -> Delivery.Held(HeldBy.Question)
             runningTurn(s) -> Delivery.Held(HeldBy.Work)
+            m.note != null -> Delivery.Held(HeldBy.Machine(m.note))
             late -> Delivery.NotSeen
             else -> Delivery.Held(HeldBy.Start)
         }
@@ -121,17 +134,19 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
 }
 
 /**
- * Whether [m] has to stay here for now: the session asks something that [m] wasn't written for, and
- * would take it as the answer.
+ * Whether plain message [m] has to stay here for now: [session] asks something, and would take it as
+ * the answer. One just written to a session that asked is meant for that, where no card says what.
  */
-fun heldByQuestion(m: OutMessage, session: FleetSession?): Boolean =
-    m.card == null && session != null && (session.dialogHook != null || (!m.asked && asksOwner(session)))
+fun heldByQuestion(m: OutMessage, session: FleetSession, now: Long): Boolean =
+    session.dialogHook != null || (asksOwner(session) && !(m.asked && now - m.createdAt in 0 until JUST_MS))
 
-/** Whether what [m] answers is over, as far as its session's state tells: another question is open, or the turn ended. */
-fun answerTooLate(m: OutMessage, session: FleetSession, first: Boolean): Boolean {
+private const val JUST_MS = 10_000L
+
+/** Whether what [m] answers is over, as its session's state tells: another question is open, or the turn ended. */
+fun answerTooLate(m: OutMessage, session: FleetSession): Boolean {
     if (m.card == null) return false
     session.dialogHook?.let { return it != m.card }
-    return !first && !needsInput(session) && session.state != SessionState.Working && session.state != SessionState.Unknown
+    return !needsInput(session) && session.state != SessionState.Working && session.state != SessionState.Unknown
 }
 
 /**

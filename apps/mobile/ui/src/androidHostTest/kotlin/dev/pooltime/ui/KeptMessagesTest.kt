@@ -112,6 +112,7 @@ class KeptMessagesTest {
         kept("Skip the slow tests", Delivery.Waiting(WaitsOn.Connection)),
         kept("Rebase it first", Delivery.Waiting(WaitsOn.Machine("mini-2"))),
         kept("Then open a PR", Delivery.Waiting(WaitsOn.Another(null))),
+        kept("Update the notes too", Delivery.Waiting(WaitsOn.Another("mini-2 did not answer in time"), maybe = true)),
         kept("Also rename the tab", Delivery.Held(HeldBy.Work)),
         kept("And bump the version", Delivery.Held(HeldBy.Question)),
         kept("Start with the login page", Delivery.Held(HeldBy.Approval("approve Bash"))),
@@ -139,7 +140,7 @@ class KeptMessagesTest {
         rule.onAllNodesWithText("Delete").fetchSemanticsNodes().let { assertEquals(0, it.size) }
         shot("by-itself")
         // What can be done is a long press away.
-        rule.onNodeWithText("Skip the slow tests").performTouchInput { longClick() }
+        rule.onNodeWithText("Then open a PR").performTouchInput { longClick() }
         rule.onNodeWithText("Send now").assertIsDisplayed()
         screen("menu")
         rule.onNodeWithText("Edit").performClick()
@@ -148,8 +149,14 @@ class KeptMessagesTest {
         rule.onNodeWithText("Copy").assertIsDisplayed()
         rule.onNodeWithText("Send now").assertDoesNotExist()
         rule.onNodeWithText("Edit").performClick()
+        // One that may have arrived isn't edited: it could come twice.
+        rule.onNodeWithText("Not confirmed yet · mini-2 did not answer in time, trying again").assertIsDisplayed()
+        rule.onNodeWithText("Update the notes too").performTouchInput { longClick() }
+        rule.onNodeWithText("Send now").assertIsDisplayed()
+        rule.onNodeWithText("Edit").assertDoesNotExist()
+        rule.onNodeWithText("Copy").performClick()
         rule.onNodeWithText("Not sent yet · sends after you answer Claude's question").performClick()
-        assertEquals(listOf("edit Skip the slow tests", "edit Keep the old endpoint", "question"), did)
+        assertEquals(listOf("edit Then open a PR", "edit Keep the old endpoint", "question"), did)
     }
 
     @Test
@@ -169,7 +176,7 @@ class KeptMessagesTest {
 
     @Test
     fun inTheDark() {
-        bubbles(calm[1], calm[4], calm[6], stuck[0], stuck[4], theme = ThemeMode.Dark)
+        bubbles(calm[1], calm[5], calm[7], stuck[0], stuck[4], theme = ThemeMode.Dark)
         shot("dark")
     }
 
