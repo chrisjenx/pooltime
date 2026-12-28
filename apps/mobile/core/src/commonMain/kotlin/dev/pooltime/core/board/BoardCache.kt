@@ -13,17 +13,17 @@ class BoardCache(private val files: FileCache) {
     @Serializable
     data class Saved(val text: String = "", val version: String = "", val at: Long = 0)
 
-    private fun name(sessionId: String) = PREFIX + sessionId.filter { it.isLetterOrDigit() || it == '-' }.take(64) + ".json"
+    private fun name(board: String) = PREFIX + board.filter { it.isLetterOrDigit() || it == '-' }.take(64) + ".json"
 
-    fun load(sessionId: String): Saved? =
-        files.read(name(sessionId))?.let { runCatching { FleetJson.decodeFromString(Saved.serializer(), it) }.getOrNull() }
+    fun load(board: String): Saved? =
+        files.read(name(board))?.let { runCatching { FleetJson.decodeFromString(Saved.serializer(), it) }.getOrNull() }
             ?.takeIf { it.text.isNotEmpty() }
 
-    /** Keep [saved] for [sessionId], and drop the boards of sessions the fleet no longer lists ([listed]). */
-    fun save(sessionId: String, saved: Saved, listed: Collection<String>) {
-        val keep = (listed + sessionId).mapTo(HashSet(), ::name)
+    /** Keep [saved] as [board]'s ([boardKey]), and drop those the fleet no longer lists ([listed]). */
+    fun save(board: String, saved: Saved, listed: Collection<String>) {
+        val keep = (listed + board).mapTo(HashSet(), ::name)
         files.names().filter { it.startsWith(PREFIX) && it !in keep }.forEach(files::delete)
-        files.write(name(sessionId), FleetJson.encodeToString(Saved.serializer(), saved))
+        files.write(name(board), FleetJson.encodeToString(Saved.serializer(), saved))
     }
 
     /** Leaving the fleet leaves none of its content behind. */

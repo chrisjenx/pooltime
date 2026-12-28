@@ -15,6 +15,7 @@ import dev.pooltime.core.board.parseBoard
 import dev.pooltime.core.board.slow
 import dev.pooltime.core.board.standLine
 import dev.pooltime.core.board.waitingSessions
+import dev.pooltime.core.outbox.BoardRef
 import dev.pooltime.core.proto.Automated
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
@@ -56,14 +57,14 @@ class BoardTest {
     }
 
     @Test
-    fun aReplyTheLabelDoesNotTellIsSaid() {
+    fun aReplyThatIsMoreThanItsLabelIsSaid() {
         val q = parseBoard(
-            """{"v":1,"questions":[{"id":"Q1","text":"Go?","own_words":"Q1:","options":[
+            """{"v":1,"questions":[{"id":"Q1","text":"Go?","own_words":"Q1: ","options":[
                 {"label":"Yes","send":"Q1: 1"},{"label":""},{"label":"No","send":"Q1: 2"},{"label":"No","send":"Q1: Nothing at all"},
-                {"label":"Later","send":"Q1: Later, please"},{"label":"Never"},{"label":"Wait","send":"Q2: 7"}]},
-              {"id":"Q2","text":"And?","own_words":"Q1: yes. Q2: "}, {"id":"Q3","text":"So?"}]}""",
+                {"label":"Later","send":"Q1: Later, and delete the shop"},{"label":"Never"},{"label":"Wait","send":"Q1: Wait"},{"label":"Stop","send":"Stop"},{"label":"Go","send":"Q2: 7"}]},
+              {"id":"Q2","text":"And?","own_words":"Q1: yes. Q2: "}, {"id":"Q3","text":"So?","own_words":"Q3:"}]}""",
         ).questions
-        assertEquals(listOf(null, "Q1: 2", "Q1: Nothing at all", null, null, "Q2: 7"), q[0].options.map(q[0]::sends))
+        assertEquals(listOf(null, "Q1: 2", "Q1: Nothing at all", "Q1: Later, and delete the shop", null, null, null, "Q2: 7"), q[0].options.map(q[0]::sends))
         assertEquals(listOf(null, "Q1: yes. Q2:", null), q.map { it.sendsBefore })
     }
 
@@ -83,6 +84,30 @@ class BoardTest {
         val q = b.questions.single()
         assertEquals("Good?", q.text)
         assertEquals("Q4: Yes", q.reply(q.options.single()), "an option without its reply is answered by its label")
+        // The others are counted, by id where they have one.
+        assertEquals(listOf(null, null, "Q3", "Q4"), b.unread)
+        assertTrue(b.mayHide("Q3") && b.mayHide("Q77"), "one of them may be any question")
+        assertTrue(!parseBoard("""{"v":1,"questions":[{"id":"Q3"}]}""").mayHide("Q77"))
+    }
+
+    @Test
+    fun oddFieldsDoNotHideAQuestion() {
+        val q = parseBoard(
+            """{"v":"1","title":7,"questions":[{"id":29,"text":"Go?","detail":["x"],"why":{"a":1},"at":"100","prepared":"false","state":null,"from":"Shop: cards",
+                "options":["Yes",{"label":"No","pick":"true"},{"label":"Both","send":["Q29: 1","Q29: 2"]}],"own_words":3,"pictures":["/home/user/1.png",5.5,{"path":null}],
+                "said":["bigger",{"text":"smaller"}],"page":{},"answer":[]}, {"id":"Q30","text":"And?","options":"Yes","pictures":{},"said":7,"at":{}}]}""",
+        ).also { assertEquals(emptyList(), it.unread) }.questions
+        assertEquals("29", q[0].id)
+        assertEquals(100_000L, q[0].at)
+        assertTrue(q[0].open && !q[0].prepared && q[1].open && q[1].prepared)
+        assertEquals("Shop: cards", q[0].from?.name)
+        // One whose reply can't be read is not offered.
+        assertEquals(listOf("Yes", "No"), q[0].options.map { it.label })
+        assertEquals(listOf(1, 2), q[0].options.map { it.number })
+        assertTrue(q[0].options[1].pick)
+        assertEquals("/home/user/1.png", q[0].pictures.first().path)
+        assertEquals(listOf("bigger", "smaller"), q[0].said.map { it.text })
+        assertTrue(q[1].options.isEmpty() && q[1].at == null)
     }
 
     @Test
@@ -174,14 +199,15 @@ class BoardTest {
     fun saysOnlyWhatIsKnownOfAnAnswer() {
         val q = BoardQuestion("Q1", "Go?", from = dev.pooltime.core.board.Asker("Shop: cards"))
         fun way(step: AnswerStep, at: Long, label: String = "Yes") =
-            standLine(BoardItem("Q1", "Go?", Stand.OnItsWay, q, BoardAnswer("Q1", "Go?", null, "Q1: 1", label, step = step, at = at)), "shop", 1_000) { 0 }
+            standLine(BoardItem("Q1", "Go?", Stand.OnItsWay, q, BoardAnswer(BoardRef("j1", "a1", "Q1", "Go?", option = label, send = "Q1: 1"), step = step, at = at)), "shop", 1_000) { 0 }
         assertEquals("“Yes” goes to shop in 5 s", way(AnswerStep.Holding, 6_000))
         assertEquals("“Yes” goes to shop in 1 s", way(AnswerStep.Holding, 1_000))
         assertEquals("“Yes” is on its way to shop", way(AnswerStep.Sending, 0))
-        assertEquals("“Yes” is on its way to shop since 00:00", way(AnswerStep.Sent, 0))
+        assertEquals("shop has “Yes” since 00:00 and reads it at its next step", way(AnswerStep.Sent, 0))
+        assertEquals("shop took “Yes”, but its chat doesn't show it", way(AnswerStep.NotSeen, 0))
         assertEquals("“first line…” is on its way to shop", way(AnswerStep.Sending, 0, "first line\nsecond"))
         fun asks(a: BoardAnswer?, of: BoardQuestion = q) = standLine(BoardItem("Q1", "Go?", Stand.Asks, of, a), "shop", 0)
-        val a = BoardAnswer("Q1", "Go?", null, "Q1: 1", "Yes")
+        val a = BoardAnswer(BoardRef("j1", "a1", "Q1", "Go?", option = "Yes", send = "Q1: 1"))
         assertEquals("Not sent: mini-1 is offline", asks(a.copy(step = AnswerStep.Failed, why = "mini-1 is offline")))
         assertEquals("The connection dropped while “Yes” was sent. It may have arrived.", asks(a.copy(step = AnswerStep.Unsure)))
         assertNull(asks(null))

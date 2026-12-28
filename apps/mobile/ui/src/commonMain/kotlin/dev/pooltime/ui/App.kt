@@ -110,6 +110,8 @@ private fun Main() {
     // killed in the background.
     val sessions = koinInject<SessionsRepository>()
     val drafts = koinInject<DraftStore>()
+    // Answers on boards go, or don't, whatever screen is open.
+    koinInject<dev.pooltime.core.board.Boards>()
     LifecycleStartEffect(sessions) {
         sessions.start()
         onStopOrDispose {

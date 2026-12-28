@@ -58,11 +58,8 @@ object DraftKeys {
     /** The picks on a session's open question card ([QuestionDraft]). */
     fun question(sessionId: String) = "question:$sessionId"
 
-    /** The owner's own words for question [question] of a session's board. */
-    fun board(sessionId: String, question: String) = "board:$sessionId:$question"
-
-    /** What was answered on a session's board and is not known to have arrived. */
-    fun boardAnswers(sessionId: String) = "board-answers:$sessionId"
+    /** What was typed and answered on the board of job [job] and is not known to have arrived. */
+    fun board(job: String) = "board:$job"
     const val NEW_SESSION = "new-session"
 }
 
@@ -103,15 +100,14 @@ class DraftStore(
         }
     }
 
-    /** Write every pending draft now. */
-    fun flush() {
-        for (key in pending.keys.toList()) write(key)
-    }
+    /** Write every pending draft now; false when one couldn't be (a full disk): it stays pending. */
+    fun flush(): Boolean = pending.keys.toList().map(::write).all { it }
 
     fun clear(key: String) {
         pending.remove(key)
         jobs.remove(key)?.cancel()
-        q.deleteDraft(key)
+        // An empty one is written later where that fails.
+        if (runCatching { q.deleteDraft(key) }.isFailure) pending[key] = Draft()
     }
 
     fun keys(): List<String> = q.draftKeys().executeAsList()
@@ -124,9 +120,11 @@ class DraftStore(
         q.deleteAllDrafts()
     }
 
-    private fun write(key: String) {
-        val d = pending.remove(key) ?: return
+    private fun write(key: String): Boolean {
+        val d = pending[key] ?: return true
         jobs.remove(key)?.cancel()
-        if (d.isEmpty) q.deleteDraft(key) else q.saveDraft(key, d.text, json.encodeToString(imagesSer, d.images), clock(), d.selStart.toLong(), d.selEnd.toLong(), json.encodeToString(filesSer, d.files))
+        return runCatching {
+            if (d.isEmpty) q.deleteDraft(key) else q.saveDraft(key, d.text, json.encodeToString(imagesSer, d.images), clock(), d.selStart.toLong(), d.selEnd.toLong(), json.encodeToString(filesSer, d.files))
+        }.onSuccess { pending.remove(key) }.isSuccess
     }
 }

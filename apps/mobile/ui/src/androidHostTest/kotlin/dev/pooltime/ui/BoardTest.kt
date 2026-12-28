@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -49,6 +50,7 @@ import dev.pooltime.ui.screens.board.PLACE
 import dev.pooltime.ui.screens.board.QUESTIONS_SHEET
 import dev.pooltime.ui.screens.board.QUESTION_LIST
 import dev.pooltime.ui.screens.board.QUESTION_PANE
+import dev.pooltime.ui.screens.board.UNREAD
 import dev.pooltime.ui.screens.transcript.QUESTION_CARD
 import kotlinx.serialization.json.Json
 import org.junit.After
@@ -141,10 +143,12 @@ class BoardTest {
 
     private fun show(theme: ThemeMode = ThemeMode.Light, open: Boolean = true) {
         koin = koinApplication { modules(server.modules(theme)) }
-        rule.activityRule.scenario.onActivity { it.setContent { KoinIsolatedContext(koin) { PooltimeApp() } } }
+        content()
         shown("shop assistant")
         if (open) DeepLinks.handle("pooltime://session/shop")
     }
+
+    private fun content() = rule.activityRule.scenario.onActivity { it.setContent { KoinIsolatedContext(koin) { PooltimeApp() } } }
 
     /** The session writes its board, and the server tells. */
     private var version = 1
@@ -217,7 +221,8 @@ class BoardTest {
         tap("Yes, build it")
         rule.mainClock.advanceTimeBy(300)
         rule.onNodeWithTag(HOLD_BAR).assertIsDisplayed()
-        inside(HOLD_BAR, "“Yes, build it” goes to shop in").assertIsDisplayed()
+        // Read out once: the seconds are only for the eye.
+        rule.onNode(hasContentDescription("“Yes, build it” goes to shop in 5 seconds") and hasAnyAncestor(hasTestTag(HOLD_BAR))).assertIsDisplayed()
         // The next one is there already.
         rule.onNodeWithText("Fix these three tickets now?").assertIsDisplayed()
         rule.onNodeWithText("1 of 2").assertIsDisplayed()
@@ -235,10 +240,12 @@ class BoardTest {
         // Sent is not taken, and says so until a newer list drops it.
         rule.onNodeWithTag(FOR_YOU_TAB).performClick()
         rule.onNodeWithTag(PLACE).performClick()
-        shown("“Yes, build it” is on its way to shop since")
+        shown("shop has “Yes, build it” since")
         rule.onNodeWithText("Build the cart card like this?").performClick()
         gone(QUESTIONS_SHEET)
-        rule.onNodeWithText("On its way").assertIsDisplayed()
+        rule.onNodeWithText("Sent").assertIsDisplayed()
+        // The session has it: sent again it would have it twice.
+        rule.onNodeWithText("Send again").assertDoesNotExist()
         shot("on-its-way-light")
         writes(tickets, unprepared)
         until("taken") { rule.onAllNodesWithText("Build the cart card like this?").fetchSemanticsNodes().isEmpty() }
@@ -285,8 +292,16 @@ class BoardTest {
         shown("Only with the price on top")
         shot("failed-question-light")
         server.refusal = null
-        rule.onNode(hasText("Send again") or hasText("Try again")).performClick()
+        tap("Try again")
+        // It can be taken back as well, and then it is as it was.
+        tagged(HOLD_BAR)
+        inside(HOLD_BAR, "Undo").performClick()
+        shown("Not sent: ")
+        assertEquals(1, replies.size)
+        tap("Try again")
+        rule.onNodeWithTag(CHAT_TAB).performClick()
         until("again") { replies.size == 2 }
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
         assertEquals(listOf("Q1: Only with the price on top", "Q1: Only with the price on top"), replies)
         writes(tickets, unprepared)
         until("taken") { rule.onAllNodesWithText("Build the cart card like this?").fetchSemanticsNodes().isEmpty() }
@@ -312,6 +327,79 @@ class BoardTest {
     }
 
     @Test
+    fun anAnswerCanBeTakenBackWhileTyping() {
+        show()
+        shown("Build the cart card like this?")
+        rule.mainClock.autoAdvance = false
+        tap("Yes, build it")
+        rule.mainClock.advanceTimeBy(300)
+        rule.onNodeWithTag(OWN_WORDS).performTextInput("Only the first")
+        rule.activityRule.scenario.onActivity { a ->
+            val ime = androidx.core.view.WindowInsetsCompat.Builder().setInsets(androidx.core.view.WindowInsetsCompat.Type.ime(), androidx.core.graphics.Insets.of(0, 0, 0, 800)).build()
+            androidx.core.view.ViewCompat.dispatchApplyWindowInsets(a.window.decorView, ime)
+        }
+        rule.mainClock.advanceTimeBy(300)
+        rule.onNodeWithText("Later").assertDoesNotExist()
+        inside(HOLD_BAR, "Undo").assertIsDisplayed()
+        shot("hold-typing-light")
+        inside(HOLD_BAR, "Undo").performClick()
+        rule.mainClock.autoAdvance = true
+        shown("Build the cart card like this?")
+        assertEquals(emptyList<String>(), replies)
+    }
+
+    @Test
+    fun aTurnedPhoneKeepsTheAnswerAndTheBackgroundSendsIt() {
+        show()
+        shown("Build the cart card like this?")
+        rule.mainClock.autoAdvance = false
+        tap("Yes, build it")
+        rule.mainClock.advanceTimeBy(300)
+        rule.activityRule.scenario.recreate()
+        rule.mainClock.autoAdvance = true
+        content()
+        // Still to be taken back, and to be answered.
+        tagged(HOLD_BAR)
+        assertEquals(emptyList<String>(), replies)
+        rule.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+        rule.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        until("sent") { replies.isNotEmpty() }
+        assertEquals(listOf("Q1: 1"), replies)
+    }
+
+    @Test
+    fun aQuestionThatCannotBeShownIsSaidAndTheChatIsOneTapAway() {
+        server.with("""{"id":"Q7"}""")
+        server.snapshot = snapshot(waiting = 1)
+        show()
+        tagged(UNREAD)
+        inside(UNREAD, "1 question can’t be shown here").assertIsDisplayed()
+        rule.onNodeWithText("Nothing waits for you").assertDoesNotExist()
+        shot("unread-light")
+        inside(UNREAD, "Open chat").performClick()
+        shown("Three things need you.")
+        writes(cards, """{"id":"Q7"}""")
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        shown("Build the cart card like this?")
+        rule.onNodeWithTag(PLACE).performClick()
+        tagged(QUESTIONS_SHEET)
+        inside(UNREAD, "1 question can’t be shown here").assertIsDisplayed()
+    }
+
+    @Test
+    fun aQuestionThatChangedHasAnEmptyField() {
+        server.with(tickets)
+        show()
+        shown("Fix these three tickets now?")
+        rule.onNodeWithTag(OWN_WORDS).performTextInput("Only the first")
+        writes(tickets.replace("Fix these three tickets now?", "Delete these three tickets?"))
+        shown("Delete these three tickets?")
+        inside(NOTICE_BAR, "“Only the first” was not sent, and is kept in the list").assertIsDisplayed()
+        rule.onNode(hasTestTag(OWN_WORDS) and hasText("Only the first")).assertDoesNotExist()
+        rule.onNodeWithText("In my own words…", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
     fun nothingWaitingIsCalmAndHasTheComposer() {
         server.with()
         server.snapshot = snapshot(waiting = 0)
@@ -334,11 +422,12 @@ class BoardTest {
         shown("answers are off")
         rule.onNodeWithText("Build the cart card like this?").assertIsDisplayed()
         rule.onNodeWithText("No").assertIsNotEnabled()
-        rule.onNodeWithTag(OWN_WORDS).performTextInput("Later")
+        rule.onNodeWithTag(OWN_WORDS).performTextInput("Only on Mondays")
         shot("offline-light")
         server.push(snapshot())
         until("on") { rule.onAllNodesWithText("answers are off", substring = true).fetchSemanticsNodes().isEmpty() }
-        rule.onNodeWithText("Later", substring = false, useUnmergedTree = true).let { shown("Later") }
+        rule.onNodeWithText("No").assertIsEnabled()
+        rule.onNode(hasTestTag(OWN_WORDS) and hasText("Only on Mondays")).assertIsDisplayed()
         assertEquals(emptyList<String>(), replies)
     }
 

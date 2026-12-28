@@ -29,8 +29,9 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
         }
         Stand.OnItsWay -> when (a?.step) {
             AnswerStep.Holding -> "${quoted(a.label)} goes to $name in ${secondsLeft(a.at, now)} s"
-            // Sent is not taken: that shows only once the question is off the list.
-            AnswerStep.Sent -> "${quoted(a.label)} is on its way to $name since ${clockTime(a.at, now, offset)}"
+            // That it was read shows only once the question is off the list.
+            AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)} and reads it at its next step"
+            AnswerStep.NotSeen -> "$name took ${quoted(a.label)}, but its chat doesn't show it"
             AnswerStep.Waiting -> "${quoted(a.label)} is kept on this phone and goes to $name ${a.why}"
             else -> "${quoted(a?.label.orEmpty())} is on its way to $name"
         }
@@ -42,8 +43,19 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
     }
 }
 
+/** What became of an answer that was not sent, for its owner. */
+fun noticeLine(n: BoardNotice): String {
+    val what = "${quoted(n.label)} was not sent"
+    val kept = if (n.words && n.why != Dropped.Options) "$what, and is kept in the list" else what
+    return when (n.why) {
+        Dropped.Gone -> "$kept. No longer asked: ${n.asked}"
+        Dropped.Changed -> "$kept. The question has changed: ${n.asked}"
+        Dropped.Options -> "$kept. The answers to this have changed: ${n.asked}"
+    }
+}
+
 /** Who asks [q], for a sentence. */
 fun askerOf(q: BoardQuestion?): String = q?.from?.name?.ifBlank { null } ?: "the session"
 
-/** Sent long ago for a session that takes its messages: its chat may say why. */
+/** The session has had it for long and its list still asks: its chat may say why. */
 fun slow(a: BoardAnswer?, now: Long): Boolean = a?.step == AnswerStep.Sent && now - a.at >= BoardAnswers.SLOW_MS

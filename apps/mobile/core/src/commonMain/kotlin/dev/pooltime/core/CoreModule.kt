@@ -75,13 +75,15 @@ val coreModule: Module = module {
     // kept with the drafts, on the main thread like them.
     single {
         val main = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val fleet = get<SessionsRepository>().state
+        val reader = dev.pooltime.core.board.BoardReader(fleet, get(), dev.pooltime.core.board.BoardCache(get()), main)
         dev.pooltime.core.board.Boards(
-            dev.pooltime.core.board.BoardAnswers(dev.pooltime.core.board.AnswerSender(get(), get<SessionsRepository>().state), get(), main),
-            dev.pooltime.core.board.BoardCache(get()),
+            dev.pooltime.core.board.BoardAnswers(dev.pooltime.core.board.AnswerSender(get(), fleet), reader, get(), main),
+            reader,
             dev.pooltime.core.board.BoardPictures(get(), main),
         )
     }
-    viewModel { (id: String) -> dev.pooltime.core.vm.BoardViewModel(id, get(), get(), get()) }
+    viewModel { (id: String) -> dev.pooltime.core.vm.BoardViewModel(id, get(), get()) }
     single<TunnelSessionFactory> { fleetTunnels { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.tunnel.BrowserWebData(get()) }
     viewModel { (machine: String, session: String, port: Int) ->

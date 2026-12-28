@@ -55,6 +55,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -72,6 +74,7 @@ import dev.pooltime.core.board.BoardAnswers
 import dev.pooltime.core.board.BoardOption
 import dev.pooltime.core.board.BoardQuestion
 import dev.pooltime.core.board.Unsent
+import dev.pooltime.core.board.quoted
 import dev.pooltime.core.board.slow
 import dev.pooltime.core.board.standLine
 import dev.pooltime.core.util.nowMs
@@ -99,8 +102,8 @@ const val STAND = "board-stand"
 class AnswerActions(
     val onPick: (BoardQuestion, BoardOption) -> Unit,
     val onSay: (BoardQuestion, String) -> Unit,
-    val words: (questionId: String) -> String,
-    val onType: (questionId: String, words: String) -> Unit,
+    val words: (BoardQuestion) -> String,
+    val onType: (BoardQuestion, words: String) -> Unit,
     val onUndo: () -> Unit,
     val onAgain: (questionId: String) -> Unit,
     val onSelect: (itemId: String) -> Unit,
@@ -133,7 +136,7 @@ fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocus, typing
     val item = ui.current
     Column(modifier.fillMaxWidth()) {
         // Under a picture only what can be done something about: it needs the room.
-        if (!typing) NewsBars(if (viewer) ui.copy(notice = null) else ui, actions)
+        NewsBars(if (viewer) ui.copy(notice = null) else ui, actions, heldOnly = typing)
         if (item == null) return@Column
         Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
             AskPanel(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).testTag(ANSWERS)) {
@@ -209,7 +212,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
             if (picked != null) {
                 // Not at its intrinsic height: that leaves out the line its tag wraps to.
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s), verticalAlignment = Alignment.CenterVertically) {
-                    Option(picked, on, filled = true, marked = given?.option == picked.label, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.weight(1f), showDescription = !viewer, sends = q.sends(picked)) { actions.onPick(q, picked) }
+                    Option(picked, on, filled = true, marked = given?.to?.option == picked.label, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.weight(1f), showDescription = !viewer, sends = q.sends(picked)) { actions.onPick(q, picked) }
                     if (!writing) Pencil { writing = true }
                 }
             }
@@ -218,7 +221,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
             }
             if (others.isNotEmpty() || (picked == null && !writing)) {
                 Others(q, others, pencil = picked == null && !writing, showDescription = !viewer, onWrite = { writing = true }) { o, m ->
-                    Option(o, on, filled = false, marked = given?.option == o.label, modifier = m, showDescription = !viewer, sends = q.sends(o)) { actions.onPick(q, o) }
+                    Option(o, on, filled = false, marked = given?.to?.option == o.label, modifier = m, showDescription = !viewer, sends = q.sends(o)) { actions.onPick(q, o) }
                 }
             }
         }
@@ -332,8 +335,9 @@ private fun Option(
 /** The owner's own answer: kept as it is typed, and until the session is known to have it. */
 @Composable
 private fun OwnWords(q: BoardQuestion, on: Boolean, actions: AnswerActions, focus: ComposerFocus, takeFocus: Boolean) {
-    var text by rememberSaveable(q.id, stateSaver = TextFieldValue.Saver) {
-        mutableStateOf(actions.words(q.id).let { TextFieldValue(it, TextRange(it.length)) })
+    // Another question under the same id starts with an empty field.
+    var text by rememberSaveable(q.id, q.text, q.at, stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(actions.words(q).let { TextFieldValue(it, TextRange(it.length)) })
     }
     if (takeFocus) LaunchedEffect(q.id) { focus.request() }
     Column {
@@ -342,7 +346,7 @@ private fun OwnWords(q: BoardQuestion, on: Boolean, actions: AnswerActions, focu
             BasicTextField(
                 value = text,
                 onValueChange = {
-                    if (it.text != text.text) actions.onType(q.id, it.text)
+                    if (it.text != text.text) actions.onType(q, it.text)
                     text = it
                 },
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
@@ -390,12 +394,13 @@ private fun StandPanel(ui: BoardUi, item: BoardItem, actions: AnswerActions) {
         verticalArrangement = Arrangement.spacedBy(Spacing.s),
     ) {
         Text(standLine(item, ui.name, now).orEmpty(), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.testTag(STAND))
-        (a?.words ?: item.unsent?.words ?: item.question?.answer?.takeIf { it.length > 48 })?.let { Quote(it) }
+        (a?.to?.words ?: item.unsent?.words ?: item.question?.answer?.takeIf { it.length > 48 })?.let { Quote(it) }
         when {
             a?.step == AnswerStep.Holding -> TextButton(onClick = actions.onUndo, modifier = Modifier.align(Alignment.End)) { Text("Undo") }
-            slow(a, now) -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End)) {
+            a?.step == AnswerStep.NotSeen || slow(a, now) -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End)) {
                 TextButton(onClick = actions.onOpenChat) { Text("Open chat") }
-                OutlinedButton(onClick = { actions.onAgain(item.id) }, enabled = !ui.offline) { Text("Send again") }
+                // Never for one that the session has: it would get it twice.
+                if (a?.mayGoAgain == true) OutlinedButton(onClick = { actions.onAgain(item.id) }, enabled = !ui.offline) { Text("Send again") }
             }
             item.unsent != null -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End)) {
                 val u = item.unsent!!
@@ -423,25 +428,27 @@ internal fun Quote(text: String, modifier: Modifier = Modifier, maxLines: Int = 
 
 /**
  * What became of answers to other questions than the one shown, and of a question that went: one line
- * at a time, the one with something to do first.
+ * at a time, the one with something to do first. [heldOnly]: only an answer that can still be taken
+ * back, which can't wait until the keyboard is gone.
  */
 @Composable
-fun NewsBars(ui: BoardUi, actions: AnswerActions, modifier: Modifier = Modifier) {
+fun NewsBars(ui: BoardUi, actions: AnswerActions, modifier: Modifier = Modifier, heldOnly: Boolean = false) {
     val held = ui.holding?.takeIf { it.id != ui.current?.id }
-    val failed = ui.failedElsewhere
-    val notice = ui.notice
+    val failed = ui.failedElsewhere.takeIf { !heldOnly }
+    val notice = ui.notice.takeIf { !heldOnly }
     when {
         held != null -> {
             val a = held.answer!!
             val now = rememberNow(counting = true)
-            Bar(modifier.testTag(HOLD_BAR)) {
+            Bar(modifier.testTag(HOLD_BAR), spoken = false) {
                 CircularProgressIndicator(
                     progress = { ((a.at - now).toFloat() / BoardAnswers.HOLD_MS).coerceIn(0f, 1f) },
                     modifier = Modifier.size(18.dp),
                     strokeWidth = 2.5.dp,
                     trackColor = Color.Transparent,
                 )
-                BarText(standLine(held, ui.name, now).orEmpty())
+                // Read out once, not each second.
+                BarText(standLine(held, ui.name, now).orEmpty(), spoken = "${quoted(a.label)} goes to ${ui.name} in ${BoardAnswers.HOLD_MS / 1000} seconds")
                 TextButton(onClick = actions.onUndo) { Text("Undo", maxLines = 1) }
             }
         }
@@ -457,16 +464,19 @@ fun NewsBars(ui: BoardUi, actions: AnswerActions, modifier: Modifier = Modifier)
 }
 
 @Composable
-private fun Bar(modifier: Modifier, content: @Composable RowScope.() -> Unit) {
+private fun Bar(modifier: Modifier, spoken: Boolean = true, content: @Composable RowScope.() -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = MaterialTheme.shapes.medium,
-        modifier = modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)).padding(horizontal = Spacing.m, vertical = Spacing.xs).semantics { liveRegion = LiveRegionMode.Polite },
+        modifier = modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)).padding(horizontal = Spacing.m, vertical = Spacing.xs).then(if (spoken) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier),
     ) {
         Row(Modifier.heightIn(min = 48.dp).padding(start = Spacing.m, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically, content = content)
     }
 }
 
 @Composable
-private fun RowScope.BarText(text: String, color: Color = Color.Unspecified) =
-    Text(text, Modifier.weight(1f).padding(horizontal = Spacing.m, vertical = Spacing.xs), color = color, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+private fun RowScope.BarText(text: String, color: Color = Color.Unspecified, spoken: String? = null) =
+    Text(text, (if (spoken == null) Modifier else Modifier.clearAndSetSemantics {
+        contentDescription = spoken
+        liveRegion = LiveRegionMode.Polite
+    }).weight(1f).padding(horizontal = Spacing.m, vertical = Spacing.xs), color = color, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)

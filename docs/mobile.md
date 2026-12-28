@@ -380,16 +380,22 @@ place of what it is doing (the Sessions badge counts the session once), and it o
   session asks by itself come last and say so.
 - The answers stand where the message field is: the session's pick as the filled button with its
   reason, the other options, and **In my own words**, whose text is kept per question. An option that
-  sends something else than its label or number says what it sends.
+  sends anything but its label or number says what it sends.
 - One tap answers. The next question shows at once, and for 5 seconds a bar says "“Yes” goes to shop
   in 4 s" with **Undo**. Answering the next one, or leaving the questions, sends it at once.
 - An answer is a message to the session and goes
   [as every message does](#messages-the-session-doesnt-show-yet): kept on the phone until the session
-  has it. "On its way" means sent and not taken; only a newer board without the question says that it
-  was taken. After 2 minutes **Open chat** and **Send again** stand beside it. One that didn't go
-  brings its question back with the reason, **Try again** and your words.
-- Words typed for a question that is no longer asked stay in the list as "Not sent", to put in the
-  chat or discard.
+  has it. Then its question says "shop has “Yes” and reads it at its next step", until a newer list
+  comes without the question. **Send again** is there only for an answer that may not have arrived, and
+  one that didn't go brings its question back with the reason, **Try again** and your words. Both have
+  their 5 seconds to take back.
+- An answer goes only to the question you read: the app holds it until the newest list is read (also
+  after a lost connection, and with the screen closed) and still has that question, word for word, with
+  that answer. Otherwise nothing is sent, and a line says so until you close it.
+- Words typed for a question that is no longer asked, or that changed, stay in the list as "Not sent",
+  to put in the chat or discard.
+- A question the app can't read is counted under the list ("1 question can't be shown here"), with
+  **Open chat**.
 - Pictures open full screen, to swipe and zoom, with the answers under them. One that can't be opened
   (its session ended, say) says so in its place and offers the session it comes from.
 - When nothing waits, the message field is back under "Nothing waits for you".
@@ -400,7 +406,8 @@ On a wide window the list stands beside the question (or the chat), over the who
 takes the list's place, so the answers stay beside it. While the session has a question or plan of
 its own open, that comes first.
 
-The app fetches the file when the version on the session changes, and never polls.
+The app fetches the file when the version on the session changes, and never polls. What you typed and
+answered belongs to the session's job, so it stays when the session gets another id.
 
 ## Sessions that need you
 

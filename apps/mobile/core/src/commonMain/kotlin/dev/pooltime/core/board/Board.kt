@@ -1,5 +1,6 @@
 package dev.pooltime.core.board
 
+import dev.pooltime.core.outbox.BoardRef
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.sessions.Group
@@ -7,20 +8,18 @@ import dev.pooltime.core.sessions.groupOf
 import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.core.proto.Snapshot
 import kotlinx.serialization.KSerializer
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.Transient
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 
 /** What a session's row says of the board it publishes: the questions it keeps for its owner. */
 @Serializable
@@ -43,10 +42,31 @@ internal object VersionText : KSerializer<String> {
         ((decoder as? JsonDecoder)?.decodeJsonElement() as? JsonPrimitive)?.contentOrNull.orEmpty()
 }
 
-/** A session's board (`board.json`, version 1). */
-data class Board(val title: String, val questions: List<BoardQuestion>)
+/**
+ * A session's board (`board.json`, version 1). [unread]: the questions in it that can't be shown,
+ * by id where that much could be read.
+ */
+data class Board(val title: String, val questions: List<BoardQuestion>, val unread: List<String?> = emptyList()) {
+    /** Question [id], or null when it isn't open here. */
+    fun open(id: String): BoardQuestion? = questions.firstOrNull { it.id == id && it.open }
 
-@Serializable
+    /** Whether [id] may be one of those that can't be shown. */
+    fun mayHide(id: String): Boolean = unread.any { it == null || it == id }
+
+    /** Whether this board asks exactly what [ref] answers, and would take that answer; null when nothing can tell. */
+    fun asks(ref: BoardRef): Boolean? = when {
+        questions.any { it.id == ref.question } -> open(ref.question)?.let { ref.fits(it) } == true
+        else -> if (mayHide(ref.question)) null else false
+    }
+}
+
+/** Whether [q] is the question this answers: not another one, nor the same one changed, under its id. */
+fun BoardRef.sameAs(q: BoardQuestion): Boolean = q.id == question && q.text == asked && q.at == at
+
+/** Whether this is still an answer to [q]: the same question, with this option or these words sent the same way. */
+fun BoardRef.fits(q: BoardQuestion): Boolean =
+    sameAs(q) && if (option != null) q.options.any { it.label == option && q.reply(it) == send } else q.reply(words.orEmpty()) == send
+
 data class BoardQuestion(
     val id: String,
     val text: String,
@@ -54,7 +74,7 @@ data class BoardQuestion(
     val detail: String = "",
     /** Why the picked option. */
     val why: String = "",
-    /** When it was asked: Unix ms ([parseBoard] turns the file's seconds into them). */
+    /** When it was asked: Unix ms (the file has seconds). */
     val at: Long? = null,
     val from: Asker? = null,
     /** False: another session asks the owner itself, and the board's session has not looked at it. */
@@ -62,7 +82,7 @@ data class BoardQuestion(
     val state: String = OPEN,
     val options: List<BoardOption> = emptyList(),
     /** What goes before the owner's own words in the reply. */
-    @SerialName("own_words") val ownWords: String? = null,
+    val ownWords: String? = null,
     val pictures: List<BoardPicture> = emptyList(),
     val said: List<Said> = emptyList(),
     /** An HTML page with more to see. */
@@ -82,11 +102,11 @@ data class BoardQuestion(
     fun reply(words: String): String = (ownWords?.takeIf { it.isNotBlank() } ?: "$id: ") + words.trim()
 
     /**
-     * What picking [option] sends, where its label doesn't tell: the two come from the file and need
-     * not agree. Null for the option's number after the question's id, or a reply with the label in it.
+     * What picking [option] sends, where that is anything but its label or its number after the
+     * question's id: the two come from the file and need not agree.
      */
     fun sends(option: BoardOption): String? =
-        reply(option).trim().takeUnless { it == "$id: ${option.number}" || it.hasWords(option.label.trim()) }
+        reply(option).trim().takeUnless { it == "$id: ${option.number}" || it == "$id: ${option.label}" || it == option.label }
 
     /** What goes before the owner's own words, where it is more than the question's id. */
     val sendsBefore: String? get() = ownWords?.trim()?.takeUnless { it.isEmpty() || it == "$id:" }
@@ -97,20 +117,6 @@ data class BoardQuestion(
     }
 }
 
-/** Whether [words] stand in this text as whole words: "No" isn't in "Nothing". */
-private fun String.hasWords(words: String): Boolean {
-    var i = indexOf(words)
-    while (i >= 0) {
-        val end = i + words.length
-        val cutsBefore = i > 0 && this[i - 1].isLetterOrDigit() && words.first().isLetterOrDigit()
-        val cutsAfter = end < length && this[end].isLetterOrDigit() && words.last().isLetterOrDigit()
-        if (!cutsBefore && !cutsAfter) return true
-        i = indexOf(words, i + 1)
-    }
-    return false
-}
-
-@Serializable
 data class BoardOption(
     val label: String = "",
     /** The exact reply that picks it. */
@@ -119,14 +125,12 @@ data class BoardOption(
     val pick: Boolean = false,
     val description: String = "",
     /** Its place in the file, from 1; 0 when that isn't known. */
-    @Transient val number: Int = 0,
+    val number: Int = 0,
 )
 
 /** The session that asks. */
-@Serializable
 data class Asker(val name: String = "", val session: String = "")
 
-@Serializable
 data class BoardPicture(
     val path: String = "",
     val caption: String = "",
@@ -135,20 +139,20 @@ data class BoardPicture(
 )
 
 /** Words the owner said before, and where. */
-@Serializable
 data class Said(val text: String = "", val where: String = "")
 
 /** The board file can't be shown; [message] says why, for people. */
 class BoardUnreadable(message: String, cause: Throwable? = null) : Exception(message, cause)
 
-private const val VERSION = 1
+private const val VERSION = 1L
 
 /** Unix times below this are seconds (in ms it would be 1973). */
 private const val SECONDS_BELOW = 100_000_000_000L
 
 /**
- * The board in [text]. Unknown fields are ignored and missing ones have a default; a question
- * without an id or a text is left out rather than spoiling the others.
+ * The board in [text], read as far as it goes: unknown fields are ignored, missing and odd ones have
+ * a default. A question without an id or a text, or with the id of one before it, can't be shown:
+ * [Board.unread] says that it is there.
  */
 fun parseBoard(text: String): Board {
     val top = try {
@@ -156,20 +160,58 @@ fun parseBoard(text: String): Board {
     } catch (e: Exception) {
         throw BoardUnreadable("the list is not readable", e)
     } ?: throw BoardUnreadable("the list is not readable")
-    val v = runCatching { top["v"]?.jsonPrimitive?.intOrNull }.getOrNull()
-    if (v != VERSION) throw BoardUnreadable("this list is made for a newer app: update pooltime on this phone")
-    val questions = (top["questions"] as? JsonArray).orEmpty().mapNotNull { e ->
-        runCatching { FleetJson.decodeFromJsonElement(BoardQuestion.serializer(), e) }.getOrNull()
-    }.filter { it.id.isNotBlank() && it.text.isNotBlank() }.distinctBy { it.id }.map { q ->
-        q.copy(
-            at = q.at?.takeIf { it > 0 }?.let { if (it < SECONDS_BELOW) it * 1000 else it },
-            options = q.options.mapIndexed { i, o -> o.copy(number = i + 1) }.filter { it.label.isNotBlank() },
-            pictures = q.pictures.filter { it.path.isNotBlank() },
-            said = q.said.filter { it.text.isNotBlank() },
-        )
+    if (top.number("v")?.toLong() != VERSION) throw BoardUnreadable("this list is made for a newer app: update pooltime on this phone")
+    val list = top["questions"]
+    if (list != null && list !is JsonArray && list !is JsonNull) throw BoardUnreadable("the list is not readable")
+    val questions = mutableListOf<BoardQuestion>()
+    val unread = mutableListOf<String?>()
+    for (e in (list as? JsonArray).orEmpty()) {
+        val q = (e as? JsonObject)?.let(::question)
+        if (q != null && questions.none { it.id == q.id }) questions += q else unread += (e as? JsonObject)?.text("id")?.ifBlank { null }
     }
-    return Board((top["title"] as? JsonPrimitive)?.contentOrNull.orEmpty().trim(), questions)
+    return Board(top.text("title").orEmpty().trim(), questions, unread)
 }
+
+private fun question(o: JsonObject): BoardQuestion? = BoardQuestion(
+    id = o.text("id")?.ifBlank { null } ?: return null,
+    text = o.text("text")?.ifBlank { null } ?: return null,
+    detail = o.text("detail").orEmpty(),
+    why = o.text("why").orEmpty(),
+    at = o.number("at")?.toLong()?.takeIf { it > 0 }?.let { if (it < SECONDS_BELOW) it * 1000 else it },
+    from = when (val f = o["from"]) {
+        is JsonObject -> Asker(f.text("name").orEmpty(), f.text("session").orEmpty())
+        else -> o.text("from")?.let { Asker(it) }
+    },
+    prepared = o.text("prepared") != "false",
+    state = o.text("state") ?: BoardQuestion.OPEN,
+    // Its number is its place in the file, whatever stands before it.
+    options = o.list("options").mapIndexedNotNull { i, e ->
+        when (e) {
+            is JsonObject -> {
+                val send = e["send"]
+                // One whose reply can't be read is no answer: its label could stand for anything.
+                if (send != null && send !is JsonPrimitive) return@mapIndexedNotNull null
+                BoardOption(e.text("label").orEmpty(), e.text("send"), e.text("pick") == "true", e.text("description").orEmpty(), i + 1)
+            }
+            else -> BoardOption((e as? JsonPrimitive)?.contentOrNull.orEmpty(), number = i + 1)
+        }
+    }.filter { it.label.isNotBlank() },
+    ownWords = o.text("own_words"),
+    pictures = o.list("pictures").map { e ->
+        if (e is JsonObject) BoardPicture(e.text("path").orEmpty(), e.text("caption").orEmpty(), e.text("said").orEmpty())
+        else BoardPicture((e as? JsonPrimitive)?.contentOrNull.orEmpty())
+    }.filter { it.path.isNotBlank() },
+    said = o.list("said").map { e ->
+        if (e is JsonObject) Said(e.text("text").orEmpty(), e.text("where").orEmpty()) else Said((e as? JsonPrimitive)?.contentOrNull.orEmpty())
+    }.filter { it.text.isNotBlank() },
+    page = o.text("page"),
+    answer = o.text("answer"),
+)
+
+/** Field [name] as text, whether it came as a string, a number or a yes or no; null for anything else. */
+private fun JsonObject.text(name: String): String? = (this[name] as? JsonPrimitive)?.contentOrNull
+private fun JsonObject.number(name: String): Double? = text(name)?.toDoubleOrNull()
+private fun JsonObject.list(name: String): List<JsonElement> = (this[name] as? JsonArray).orEmpty()
 
 /** The board of [s], when it publishes one that can be fetched. */
 fun boardOf(s: FleetSession?): BoardInfo? = s?.board?.takeIf { it.path.isNotBlank() }

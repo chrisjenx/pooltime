@@ -398,7 +398,7 @@ fun SessionDetailScreen(
     // The composer where For you has it: what became of the answers stands over it.
     val composerForYou: @Composable (Modifier) -> Unit = { mod ->
         Column(mod) {
-            if (!typing && forYou.tab == BoardTab.ForYou) NewsBars(board, answerActions)
+            if (forYou.tab == BoardTab.ForYou) NewsBars(board, answerActions, heldOnly = typing)
             composerBox(Modifier)
         }
     }

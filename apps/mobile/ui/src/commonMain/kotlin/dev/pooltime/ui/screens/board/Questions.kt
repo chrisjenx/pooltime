@@ -92,6 +92,7 @@ const val QUESTION = "board-question"
 const val PLACE = "board-place"
 const val QUESTION_LIST = "board-list"
 const val CALM = "board-calm"
+const val UNREAD = "board-unread"
 
 /** A rule down the leading edge, with the text clear of it: words someone said. */
 internal fun Modifier.leadingRule(color: Color): Modifier = drawBehind {
@@ -167,7 +168,7 @@ fun QuestionHead(ui: BoardUi, item: BoardItem, now: Long, onList: () -> Unit, on
 /** `1 of 7` among those that need an answer, else how it stands. */
 internal fun placeOf(ui: BoardUi, item: BoardItem): String = when (item.stand) {
     Stand.Asks -> "${ui.asks.indexOfFirst { it.id == item.id } + 1} of ${ui.asks.size}"
-    Stand.OnItsWay -> "On its way"
+    Stand.OnItsWay -> if (item.answer?.step == AnswerStep.Sent) "Sent" else "On its way"
     Stand.Kept -> "Kept"
     Stand.Unsent -> "Not sent"
 }
@@ -234,7 +235,7 @@ fun QuestionBody(
             if (q == null) return@Column
             if (q.pictures.isNotEmpty()) {
                 Column {
-                    Label(boardTag(q).orEmpty())
+                    Label(remember(q) { boardTag(q) }.orEmpty())
                     PictureStrip(q, picture, onPicture, Modifier.padding(top = Spacing.xs), side = Spacing.edge)
                 }
             }
@@ -309,10 +310,20 @@ private fun TicketList(rows: List<Ticket>, links: LinkHandler) {
  * the countdown of the answer just given is on screen already.
  */
 @Composable
-fun QuestionList(ui: BoardUi, now: Long, selected: String?, onSelect: (String) -> Unit, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(), barShown: Boolean = false, header: (@Composable () -> Unit)? = null) {
+fun QuestionList(ui: BoardUi, now: Long, selected: String?, onSelect: (String) -> Unit, onOpenChat: () -> Unit, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(), barShown: Boolean = false, header: (@Composable () -> Unit)? = null) {
     LazyColumn(modifier.fillMaxWidth().testTag(QUESTION_LIST), contentPadding = contentPadding) {
         if (header != null) item(key = "header") { header() }
         items(ui.items, key = { it.id }) { item -> QuestionRow(ui, item, now, item.id == selected, quiet = barShown && item.answer?.step == AnswerStep.Holding) { onSelect(item.id) } }
+        if (ui.unread > 0) item(key = "unread") { UnreadLine(ui.unread, onOpenChat) }
+    }
+}
+
+/** Questions the list has and this app can't show: they can be answered in the chat. */
+@Composable
+private fun UnreadLine(n: Int, onOpenChat: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(start = Spacing.edge, end = Spacing.xs, top = Spacing.xs, bottom = Spacing.xs).testTag(UNREAD), verticalAlignment = Alignment.CenterVertically) {
+        Text(if (n == 1) "1 question can’t be shown here" else "$n questions can’t be shown here", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        TextButton(onClick = onOpenChat) { Text("Open chat") }
     }
 }
 
@@ -336,7 +347,8 @@ private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boole
             }
             Column(Modifier.padding(start = Spacing.m), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
                 Text(age(now, item.question?.at), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                if (item.stand == Stand.Asks) item.question?.let(::boardTag)?.let {
+                val tag = remember(item.question) { item.question?.let(::boardTag) }
+                if (item.stand == Stand.Asks) tag?.let {
                     Surface(shape = RoundedCornerShape(50), color = Color.Transparent, contentColor = MaterialTheme.colorScheme.onSurfaceVariant, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
                         Text(it, Modifier.padding(horizontal = 7.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall, maxLines = 1)
                     }
@@ -355,6 +367,8 @@ private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boole
 fun CalmHeader(ui: BoardUi, modifier: Modifier = Modifier) {
     val status = LocalStatusColors.current
     val waits = ui.waiting
+    // The list says what there is instead: nothing here can tell that nothing waits.
+    if (waits == 0 && ui.unread > 0) return
     Row(modifier.fillMaxWidth().padding(horizontal = Spacing.edge, vertical = Spacing.l).testTag(CALM), verticalAlignment = Alignment.CenterVertically) {
         if (waits == 0) {
             Box(Modifier.size(36.dp).clip(CircleShape).background(status.done.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {

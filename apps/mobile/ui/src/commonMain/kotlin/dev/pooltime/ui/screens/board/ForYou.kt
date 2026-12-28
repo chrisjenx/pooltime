@@ -95,6 +95,7 @@ class ForYou internal constructor(
     fun showChat() {
         vm.leave()
         viewing = null
+        listOpen = false
         tab = BoardTab.Chat
     }
 
@@ -203,7 +204,7 @@ fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkH
         val item = ui.current
         when {
             !ui.loaded -> NoListYet(ui, vm::reload)
-            dialog || forYou.calm || item == null -> QuestionList(ui, now, null, forYou::select, barShown = true, header = { ListLead(ui, dialog) })
+            dialog || forYou.calm || item == null -> QuestionList(ui, now, null, forYou::select, forYou::showChat, barShown = true, header = { ListLead(ui, dialog) })
             else -> {
                 if (!typing) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = vm::step, onOpenSession = onOpenSession)
                 QuestionBody(ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, Modifier.weight(1f))
@@ -220,7 +221,7 @@ fun QuestionsPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, modifier: Mod
         if (!ui.loaded) return@Column NoListYet(ui, vm::reload)
         val bottom = WindowInsets.navigationBars.only(WindowInsetsSides.Bottom).asPaddingValues()
         QuestionList(
-            ui, now, ui.current?.id.takeIf { !forYou.chatBeside }, forYou::select, contentPadding = bottom, barShown = true,
+            ui, now, ui.current?.id.takeIf { !forYou.chatBeside }, forYou::select, forYou::showChat, contentPadding = bottom, barShown = true,
             header = if (forYou.calm) { { CalmHeader(ui) } } else null,
         )
     }
@@ -231,7 +232,7 @@ fun QuestionsPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, modifier: Mod
 @Composable
 fun QuestionsSheet(ui: BoardUi, forYou: ForYou) {
     ModalBottomSheet(onDismissRequest = { forYou.listOpen = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), modifier = Modifier.testTag(QUESTIONS_SHEET)) {
-        QuestionList(ui, rememberNow(counting(ui)), ui.current?.id, forYou::select, contentPadding = PaddingValues(bottom = Spacing.l))
+        QuestionList(ui, rememberNow(counting(ui)), ui.current?.id, forYou::select, forYou::showChat, contentPadding = PaddingValues(bottom = Spacing.l))
     }
 }
 

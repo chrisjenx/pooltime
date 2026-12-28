@@ -19,8 +19,11 @@ sealed interface PictureState {
     data class Failed(val why: String? = null) : PictureState
 }
 
-/** Which file, for which question ([stamp]): the same path may hold another picture for a later one. */
-data class PictureKey(val machine: String, val session: String, val path: String, val stamp: String)
+/** Which file of which [board], for which question ([stamp]): the same path may hold another picture for a later one. */
+data class PictureKey(val board: String, val path: String, val stamp: String)
+
+/** Where a board's session runs now: its pictures are fetched from there. */
+data class PictureSource(val machine: String, val session: String)
 
 /**
  * The pictures of boards' questions, fetched from their machine when first shown and kept in memory
@@ -36,7 +39,7 @@ class BoardPictures(
     private val kept = LinkedHashMap<PictureKey, MutableStateFlow<PictureState>>()
     private val turns = Semaphore(3)
 
-    fun of(key: PictureKey): StateFlow<PictureState> {
+    fun of(key: PictureKey, from: PictureSource): StateFlow<PictureState> {
         val state = kept.remove(key)
         if (state != null) {
             kept[key] = state
@@ -44,19 +47,19 @@ class BoardPictures(
         }
         return MutableStateFlow<PictureState>(PictureState.Loading).also {
             kept[key] = it
-            load(key, it)
+            load(key, from, it)
         }.asStateFlow()
     }
 
-    /** Fetch those that failed again (the connection is back, or someone asked). */
-    fun retry(which: (PictureKey) -> Boolean = { true }) {
+    /** Fetch those that failed again (the connection is back, the session moved, or someone asked). */
+    fun retry(from: PictureSource, which: (PictureKey) -> Boolean) {
         for ((k, s) in kept.entries.toList()) if (s.value is PictureState.Failed && which(k)) {
             s.value = PictureState.Loading
-            load(k, s)
+            load(k, from, s)
         }
     }
 
-    private fun load(key: PictureKey, into: MutableStateFlow<PictureState>) {
+    private fun load(key: PictureKey, from: PictureSource, into: MutableStateFlow<PictureState>) {
         // The agent refuses these anyway.
         if (sensitivePath(key.path)) {
             into.value = PictureState.Failed()
@@ -64,7 +67,7 @@ class BoardPictures(
         }
         scope.launch {
             into.value = try {
-                turns.withPermit { PictureState.Loaded((connection.api() ?: error("not joined")).file(key.machine, key.path, key.session)) }
+                turns.withPermit { PictureState.Loaded((connection.api() ?: error("not joined")).file(from.machine, key.path, from.session)) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

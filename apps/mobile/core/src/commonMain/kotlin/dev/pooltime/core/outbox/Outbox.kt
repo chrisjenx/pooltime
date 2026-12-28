@@ -84,7 +84,16 @@ class Outbox(
     private var link: Link = Link.Idle
 
     /** Told of a message the conversation shows, and as which row, before it goes ([arrived]). */
-    var onShown: (id: String, row: String) -> Unit = { _, _ -> }
+    var onShown: (message: OutMessage, row: String) -> Unit = { _, _ -> }
+
+    /** Whether the newest board is known to ask what a message answers there ([OutMessage.board]). Until something can tell, none goes. */
+    var mayAnswer: (OutMessage) -> Boolean = { false }
+
+    /** Message [m] waits until its board is known to ask for it. */
+    fun held(m: OutMessage): Boolean = m.board != null && !mayAnswer(m)
+
+    /** What [mayAnswer] says may have changed. */
+    fun recheck() = kickAll(false)
 
     init {
         scope.launch {
@@ -141,7 +150,7 @@ class Outbox(
             return
         }
         val images = imagesOf(id)
-        val now = OutMessage(newId(), m.session, m.job, m.name, m.text, createdAt = clock(), known = m.known + known, after = after ?: m.after)
+        val now = OutMessage(newId(), m.session, m.job, m.name, m.text, createdAt = clock(), known = m.known + known, after = after ?: m.after, board = m.board)
         // Otherwise not an answer any more, but words for the session.
         val fresh = if (m.card != null && m.card == open) now.copy(card = m.card, plan = m.plan, dialog = m.dialog, answers = m.answers) else now
         add(fresh, images)
@@ -195,7 +204,7 @@ class Outbox(
     fun arrived(session: String, rows: Map<String, String>) {
         if (rows.isEmpty()) return
         for ((id, row) in rows) {
-            onShown(id, row)
+            find(id)?.let { onShown(it, row) }
             delete(id)
         }
         // The rows are theirs: no other message of the same words is one of them.
@@ -218,11 +227,12 @@ class Outbox(
 
     /**
      * The question or plan [m] answers was answered by someone else, or the session went on without
-     * it. A plan doesn't say whose answer it was: nothing can tell then of one that may have arrived.
+     * it. A plan doesn't say whose answer it was, nor does a board: nothing can tell then of one that
+     * may have arrived.
      */
     fun over(m: OutMessage) {
         val at = find(m.id)?.takeIf { it.state != OutState.Sending } ?: return
-        val unsure = at.plan && mayBeThere(at)
+        val unsure = (at.plan || at.board != null) && mayBeThere(at)
         val next = if (unsure) at.copy(state = OutState.Unsure, why = "the session has gone on since") else at.copy(state = OutState.Refused, why = OVER)
         if (next != at) save(next)
     }
@@ -307,7 +317,7 @@ class Outbox(
                     continue
                 }
                 // An answer goes before what waits for its question.
-                val m = waiting.firstOrNull { if (it.card != null) stillAsked(it, s) else !heldByQuestion(it, s, clock()) } ?: break
+                val m = waiting.firstOrNull { if (it.card != null) stillAsked(it, s) else !held(it) && !heldByQuestion(it, s, clock()) } ?: break
                 val wait = (due[m.id] ?: 0) - ticks()
                 if (wait > 0) {
                     withTimeoutOrNull(wait) { woken.receive() }
