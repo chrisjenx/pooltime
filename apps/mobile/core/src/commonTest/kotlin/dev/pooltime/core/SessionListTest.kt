@@ -106,12 +106,12 @@ class SessionListTest {
         val s = sess("setup", SessionState.Blocked, 1).copy(needs = "Which bundle id?", with = lead.copy(name = "shop lead that looks after every page"))
         fun at(width: Int) = summaryIn(s) { it.length <= width }
         assertEquals(summary(s), at(100))
-        assertEquals("→ shop lead that l… · Which bundle id?", at(38))
+        assertEquals("→ shop lead that looks after… · Which bundle id?", at(48))
         // The room for the name has an end.
-        assertEquals("→ shop lead t… · Which bundle id?", at(5))
-        assertEquals("shop lead t… first · Which bundle id?", summaryIn(s.copy(with = s.with!!.copy(pending = true))) { false })
+        assertEquals("→ shop lead that looks af… · Which bundle id?", at(5))
+        assertEquals("shop lead that looks af… first · Which bundle id?", summaryIn(s.copy(with = s.with!!.copy(pending = true))) { false })
         assertEquals("→ shop lead · Which bundle id?", summaryIn(s.copy(with = lead)) { false })
-        assertEquals("Plug in · → shop lead t… · Which bundle id?", flagLine(s.copy(needsYou = NeedsYou(what = "Plug in", since = 1)), true)!!.text)
+        assertEquals("Plug in · → shop lead that looks af… · Which bundle id?", flagLine(s.copy(needsYou = NeedsYou(what = "Plug in", since = 1)), true)!!.text)
         assertEquals("asked by shop lead that looks after every page · Which bundle id?", summarySpoken(s))
         assertEquals(null, summarySpoken(s.copy(with = null)))
     }

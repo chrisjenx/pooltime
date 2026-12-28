@@ -71,7 +71,7 @@ private fun cut(text: String, room: Int): String {
 }
 
 /** The name of the session that has the question keeps this many characters on a row, or the end of the row is cut. */
-private const val NAME_LEAST = 12
+private const val NAME_LEAST = 24
 
 /**
  * [s] by what it does, where it waits for its owner only by Claude Code's reading of its text while
