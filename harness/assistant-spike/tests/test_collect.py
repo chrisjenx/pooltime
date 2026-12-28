@@ -223,6 +223,15 @@ class Collect(unittest.TestCase):
         self.s.write("sessions.json", {"sessions": [{**self.s.read("sessions.json", {})["sessions"][0], "prompt": {"what": "Bash"}}]})
         self.assertEqual(ask("look").returncode, 0)  # at a permission prompt it can't ask
 
+    def test_a_question_asked_again_comes_with_what_they_said(self):
+        ask = lambda key: {"key": key, "questions": [{"question": "Merge it?", "options": [{"label": "Yes"}, {"label": "No"}]}]}  # noqa: E731
+        self.took(session(needs="input", dialogs=[ask("d1")]))
+        self.assertNotIn("answered it lately", self.events()[-1])
+        self.s.answered("Q1", "Yes")
+        self.took(session(needs="input", dialogs=[ask("d2")]))
+        self.assertIn("Q1 Merge it? → Yes", self.events()[-1])
+        self.assertIn("asks pick Q2 N", self.events()[-1])
+
     def test_still(self):
         old = int(time.time()) - 5 * 3600
         self.took(session(tempo="idle", written=old))

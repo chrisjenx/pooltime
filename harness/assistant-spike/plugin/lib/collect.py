@@ -145,7 +145,7 @@ class Collector:
                 keys.add(key)
                 qid, new = self.store.ask(q.get("question", ""), [o.get("label", "") for o in q.get("options", [])], who=s["name"], key=key, more={**self.seen(s, q), "stuck": s.get("takes") is False})
                 if new:
-                    self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(q.get('question'))}", urgent=True, key=f"asks:{key}")
+                    self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(q.get('question'))}{self.said_before(s, qid)}", urgent=True, key=f"asks:{key}")
         if self.stands(state, s):  # its other questions stay as they are: it can't ask them while the prompt is open
             return keys | {q["key"] for q in self.store.read("questions.json", []) if q["open"] and (q.get("key") or "").startswith(f"{s['id']}:")}
         needs = s["needs"] or (s["detail"] if s["state"] == "blocked" and s["tempo"] != "active" else None)
@@ -162,6 +162,14 @@ class Collector:
                               f"this project, and it only wants to know: `asks question … --from \"{s['name']}\"`. One it needs their own yes for (to push, merge, build, spend): tell it to ask "
                               f"that with AskUserQuestion, and it comes onto the list by itself. Else leave it, or tell the session what they decided before.", urgent=True, key=f"waits:{key}")
         return keys
+
+    def said_before(self, s, qid):
+        """What the owner answered this session here lately: a session that wants their own yes asks the same again in its dialog."""
+        had = [q for q in self.store.read("questions.json", []) if q["id"] != qid and q.get("answer") and now() - (q.get("answered_at") or 0) < 2 * 3600 and (q.get("key") or "").startswith(f"{s['id']}:")]
+        if not had:
+            return ""
+        return (f". Here they answered it lately: {'; '.join(q['id'] + ' ' + one_line(q['text'], 80) + ' → ' + one_line(q['answer'], 80) for q in had[-3:])}. "
+                f"Is it the same again? Then `asks pick {qid} N` that answer, with a why that starts with \"You said this already\" and says why one more press is needed.")
 
     def stands(self, state, s):
         """Whether it stands still at a permission prompt. Only the owner can allow it: the list says so until they did."""

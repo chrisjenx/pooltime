@@ -171,7 +171,9 @@ class Hooks(unittest.TestCase):
         send, begin = (lambda to: self.guard("SendMessage", to=to)), (lambda **g: self.guard("mcp__f__fleet_start", **g))
         for to in ("a", "a (m2)"):
             self.assertIsNone(send(to), to)
-        for to in ("someone else", "a [3fa9c1]", "uds:/tmp/x"):
+        self.s.write("settings.json", {"project": "o/shop", "maker": "tools"})
+        self.assertIsNone(send("tools [051a7e]"))
+        for to in ("someone else", "tools x", "a [3fa9c1]", "uds:/tmp/x"):
             self.assertTrue(send(to), to)
         self.assertIsNone(begin(project="O/Shop", name="new", automated=True, model="sonnet"))
         self.assertIsNone(begin(project="shop", name="new", automated=False, model="opus"))

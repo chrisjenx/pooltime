@@ -225,7 +225,7 @@ def tagging(given, store):
 
 def writing(given, store):
     to = str(given.get("to", ""))
-    if to and to == store.settings().get("maker"):
+    if to and re.sub(r" \[[0-9a-f]+\]$", "", to) == store.settings().get("maker"):
         return None  # who mends these tools
     if any(to in (s["name"], s["id"]) or to == f"{s['name']} ({s['machine']})" for s in known(store)):
         return None
