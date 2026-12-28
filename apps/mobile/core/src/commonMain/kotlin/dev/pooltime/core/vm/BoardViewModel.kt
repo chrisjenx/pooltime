@@ -368,12 +368,6 @@ class BoardViewModel(
 
     fun discard(unsent: Unsent) = answers.discard(sessionId, unsent)
 
-    /**
-     * The session waits at a dialog of its own, which would take the next reply as its answer. Where
-     * its machine tells such a dialog, the outbox holds the answer back by itself.
-     */
-    fun dialogOpen(open: Boolean) = answers.dialogOpen(sessionId, open && session?.dialogHook == null)
-
     fun noticed() {
         notice = null
         refresh()

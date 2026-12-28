@@ -231,7 +231,6 @@ fun SessionDetailScreen(
     // Its own open question takes the place of the board's, unless they are writing there.
     val asking = transcript.question != null || transcript.plan != null
     val dialog = asking && !forYou.focus.focused
-    androidx.compose.runtime.SideEffect { boardVm.dialogOpen(asking) }
     // A file reference opens on the session's machine: absolute, `~/…` (the machine's home) or
     // relative to the session's folder.
     val links = remember(s?.machine, s?.cwd, s?.projectDir) {

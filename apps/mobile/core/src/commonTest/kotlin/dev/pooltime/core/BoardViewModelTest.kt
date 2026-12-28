@@ -535,18 +535,6 @@ class BoardViewModelTest {
     }
 
     @Test
-    fun aDialogOfTheSessionsOwnDoesNotGetTheAnswer() = runTest {
-        val f = Fleet(this)
-        val vm = f.open()
-        vm.yes("Q1")
-        vm.dialogOpen(true)
-        advanceTimeBy(5_100)
-        runCurrent()
-        assertEquals(emptyList(), f.replies)
-        assertEquals(AnswerStep.Failed, vm.answer("Q1")?.step)
-    }
-
-    @Test
     fun theUnpreparedComeLastAndKeptOnesNeedNothing() = runTest {
         val f = Fleet(this)
         f.file = board(q("Q1", ""","prepared":false"""), q("Q2", ""","state":"kept","answer":"Yes""""), q("Q3"))

@@ -91,9 +91,6 @@ class BoardAnswers(
     private val states = HashMap<String, MutableStateFlow<SessionAnswers>>()
     private val timers = HashMap<String, Job>()
 
-    /** Sessions at a dialog of their own: the next reply would answer that, not the board's question. */
-    private val atDialog = HashSet<String>()
-
     init {
         sender.onShown = ::shown
         scope.launch { sender.changes.collect { states.keys.toList().forEach(::follow) } }
@@ -221,16 +218,9 @@ class BoardAnswers(
 
     fun discard(sessionId: String, unsent: Unsent) = change(sessionId) { it.copy(unsent = it.unsent - unsent) }
 
-    fun dialogOpen(sessionId: String, open: Boolean) {
-        if (open) atDialog += sessionId else atDialog -= sessionId
-    }
-
     /** [a] leaves for its session; from here it can no longer be taken back. */
     private fun post(sessionId: String, to: String, a: BoardAnswer) {
         val out = a.copy(step = AnswerStep.Sending, at = clock(), why = null)
-        if (sessionId in atDialog) {
-            return put(sessionId, out.copy(step = AnswerStep.Failed, why = "it has a question of its own open, and would take this as the answer"))
-        }
         val id = try {
             sender.send(to, a.send, a.rows)
         } catch (e: Exception) {
@@ -289,7 +279,6 @@ class BoardAnswers(
         timers.values.forEach { it.cancel() }
         timers.clear()
         states.clear()
-        atDialog.clear()
     }
 
     companion object {

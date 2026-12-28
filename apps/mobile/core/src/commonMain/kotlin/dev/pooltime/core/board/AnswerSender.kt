@@ -70,8 +70,8 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
                 Why.QuestionOver -> "it moved on"
                 is Why.Said -> why.text
             }
-            Delivery.Unsure -> AnswerStep.Unsure to null
-            is Delivery.Held, Delivery.NotSeen -> AnswerStep.Sent to null
+            is Delivery.Unsure -> AnswerStep.Unsure to null
+            is Delivery.Held, Delivery.NotSeen, Delivery.Ended -> AnswerStep.Sent to null
         }
     }
 
