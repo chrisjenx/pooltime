@@ -44,8 +44,9 @@ When you change the Assistant's judge (its prompt, schema, seeded rules, stall d
 rules), measure it with `scripts/assistant-backtest/` (see its README; needs the owner's transcripts
 and uses the subscription, so not part of CI).
 
-CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on macOS and Linux
-(arm64 and x86_64).
+CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on Linux (arm64 and
+x86_64). macOS runs clippy, the docs check and the tests, for a pull request only some of them (next
+section).
 
 ### macOS in CI
 
@@ -61,7 +62,7 @@ can find something:
   checks on Linux only; `scripts/ci-needs-macos.sh` has the list, and everything not on it runs on
   macOS too.
 - For a pull request, macOS leaves out the tests of parts that are the same on every system (the
-  view's screens, the Assistant, push, the API translation); Linux runs them. The list is
+  view's screens, the Assistant, push and the API translation, among others); Linux runs them. The list is
   `profile.ci-macos` in `.config/nextest.toml`. On `main`, macOS runs every test, so a failure only
   macOS shows in a listed part comes up there, before the release.
 - On `main`, a macOS check that still waits gives way to a newer merge's, and shows as cancelled;

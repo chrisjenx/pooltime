@@ -1,4 +1,4 @@
-# Test runner settings for `cargo nextest run` (CI uses `--profile ci`).
+# Test runner settings for `cargo nextest run` (CI uses the profiles `ci` and `ci-macos`).
 #
 # Every test runs in its own process, so a test that hangs or leaks a child can't stall the
 # others, and a slow one is named while it runs. Most tests take well under a second and the
@@ -28,9 +28,9 @@ final-status-level = "slow"
 filter = 'test(docs_commands_run_and_name_real_subcommands)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "5s" }
 
-# Measures its own computing time, so nothing runs beside it.
+# These have a tight limit on their time, so nothing runs beside them.
 [[profile.ci.overrides]]
-filter = 'test(/^fleet::claude::passage::tests::odd_texts_are_read_in_time$/)'
+filter = 'test(=fleet::claude::passage::tests::odd_texts_are_read_in_time) or test(=attach::e2e::keystroke_echo_is_fast)'
 threads-required = 'num-test-threads'
 
 [profile.ci.junit]
@@ -38,16 +38,19 @@ path = "junit.xml"
 
 # Pull requests on macOS (`.github/workflows/ci.yml`): all but the tests of parts that are the same
 # on every system, which Linux runs. On main macOS runs everything. A new part runs on macOS until it
-# is listed here; `scripts/check-macos-skips.py` fails when a listed one has code for macOS.
+# is listed here. Before listing one, see that neither its tests nor the code they run depend on the
+# system; `scripts/check-macos-skips.py` finds only the plain cases (code for one system in its files).
+# The one view test kept resolves paths, and macOS has /tmp and /var behind links.
 [profile.ci-macos]
 inherits = "ci"
 default-filter = '''
 not (
   package(pooltime) and (
     (kind(lib) and test(/^(fleet::view::(tests|assistant|app|model)|fleet::server::(assistant|push|routes|mcp|registry)|fleet::proto|providers|analytics|routing|models)::/))
-    or (kind(test) and test(/^(accounts_transfer|analytics|codex_discovery|codex_translate_req|codex_translate_stream|compression|count_tokens|docs|import_bro|mcp|mgmt_api|mobile_fixtures|models_route|proxy_anthropic|proxy_openai|routing|routing_preview)::/))
+    or (kind(test) and test(/^(accounts_transfer|analytics|codex_discovery|codex_translate_req|codex_translate_stream|compression|count_tokens|docs|mcp|mgmt_api|mobile_fixtures|models_route|proxy_anthropic|proxy_openai|routing|routing_preview)::/))
   )
 )
+or test(=fleet::view::tests::env_dir_variants_resolve_to_the_same_id)
 '''
 
 [profile.ci-macos.junit]
