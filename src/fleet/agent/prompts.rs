@@ -275,7 +275,7 @@ impl Prompts {
             transcript: PathBuf::new(),
             tool: "Bash".into(),
             input: Value::Null,
-            before: HashSet::new(),
+            before: Some(HashSet::new()),
             unseen,
         };
         let held = Held {
@@ -300,8 +300,9 @@ struct Watch {
     transcript: PathBuf,
     tool: String,
     input: Value,
-    /// The same call from before: over and done with when the prompt came.
-    before: HashSet<String>,
+    /// The same call from before: over and done with when the prompt came. `None` when that couldn't be
+    /// read: which result is this one's can't be told then.
+    before: Option<HashSet<String>>,
     /// It is a subagent's: the session's own status says nothing of it.
     unseen: bool,
 }
@@ -322,16 +323,23 @@ impl Watch {
         self.process().await.is_some_and(|p| p.unwatched)
     }
 
-    /// The call's row with a result, when one came since.
-    async fn done(&self) -> Option<peek::CallDone> {
-        let rows = calls(&self.transcript, &self.tool, &self.input).await?;
-        let new = |d: &peek::CallDone| !self.before.contains(&d.id);
+    /// The call's rows that came since, and how many of it are open. `None` when that couldn't be read.
+    async fn rows(&self) -> Option<CallRows> {
+        let mut rows = calls(&self.transcript, &self.tool, &self.input).await?;
+        let before = |d: &peek::CallDone| self.before.as_ref().is_some_and(|b| b.contains(&d.id));
+        rows.done.retain(|d| !before(d));
+        Some(rows)
+    }
+
+    /// Whether the call has a result since.
+    async fn done(&self) -> bool {
+        let rows = self.rows().await;
         // One of two alike that is still open could be this one.
-        rows.done.into_iter().find(new).filter(|_| rows.open == 0)
+        rows.is_some_and(|r| r.open == 0 && !r.done.is_empty())
     }
 
     async fn over(&self) -> bool {
-        (!self.unseen && self.waits().await == Some(false)) || self.done().await.is_some()
+        (!self.unseen && self.waits().await == Some(false)) || self.done().await
     }
 
     /// Resolves when a prompt that the session doesn't show has to be shown there: the owner doesn't
@@ -376,7 +384,7 @@ impl Watch {
                 true => idle + 1,
                 false => 0,
             };
-            if idle > 1 || (watch.changed(&self.transcript) && self.done().await.is_some()) {
+            if idle > 1 || (watch.changed(&self.transcript) && self.done().await) {
                 return;
             }
             // Nothing can be told there any more.
@@ -400,32 +408,36 @@ impl Watch {
 
     /// What became of an answer that the hook printed.
     async fn confirmed(&self, allow: bool, within: Duration) -> CommandResult {
-        let start = Instant::now();
-        let until = start + within;
+        let until = Instant::now() + within;
         let mut goes_on: Option<Instant> = None;
         let ok = || CommandResult {
             ok: true,
             ..CommandResult::default()
         };
         while Instant::now() < until {
-            if let Some(d) = self.done().await {
+            let began = Instant::now();
+            let rows = self.rows().await.filter(|_| self.before.is_some());
+            if let Some(r) = rows.as_ref().filter(|r| r.open == 0 && !r.done.is_empty()) {
                 // The owner may have been faster in the session: Claude Code takes theirs then.
-                let ours = match allow {
+                let ours = |d: &peek::CallDone| match allow {
                     true => !d.refused(),
                     false => d.failed && d.text.contains(DENIED),
                 };
-                return if ours {
-                    ok()
-                } else {
-                    CommandResult::err(ANSWERED_FIRST)
+                // Of two alike, which one is this can't be told.
+                return match r.done.iter().filter(|d| ours(d)).count() {
+                    0 => CommandResult::err(ANSWERED_FIRST),
+                    n if n == r.done.len() => ok(),
+                    _ => CommandResult::err(ANSWER_UNSURE),
                 };
             }
+            // Only a look that worked says that there is no refusal.
+            let clear = rows.is_some_and(|r| !r.done.iter().any(peek::CallDone::refused));
             // What runs now has no result yet. A session that went on may have been told so, or no, by
             // the owner there; a No would be in the transcript soon, and leave most sessions idle. One
             // that the session didn't show nobody else could answer, unless that shows it now.
             let on = (self.process().await).is_some_and(|p| !p.waits && (p.busy || self.unseen));
             goes_on = on.then(|| goes_on.unwrap_or_else(Instant::now));
-            if allow && goes_on.is_some_and(|at| at.elapsed() >= SETTLE) {
+            if allow && clear && goes_on.is_some_and(|at| began >= at + SETTLE) {
                 return ok();
             }
             tokio::time::sleep(LOOK.min(Duration::from_millis(200))).await;
@@ -486,7 +498,35 @@ fn subagent(transcript: &Path, agent: &str) -> Option<PathBuf> {
 
 async fn calls(transcript: &Path, tool: &str, input: &Value) -> Option<CallRows> {
     let (path, tool, input) = (transcript.to_owned(), tool.to_owned(), input.clone());
-    in_time(move || peek::calls(&path, &tool, &input)).await
+    let look = move || match places(&path)?.as_slice() {
+        [one] => peek::calls(one, &tool, &input),
+        _ => None,
+    };
+    in_time(look).await
+}
+
+/// The ids of the call's results so far. A conversation that isn't written down yet has none.
+async fn before(transcript: &Path, tool: &str, input: &Value) -> Option<HashSet<String>> {
+    let path = transcript.to_owned();
+    if in_time(move || places(&path)).await?.is_empty() {
+        return Some(HashSet::new());
+    }
+    let rows = calls(transcript, tool, input).await?;
+    Some(rows.done.into_iter().map(|d| d.id).collect())
+}
+
+/// Where the conversation at `path`, a session's or a subagent's, is now. Claude Code moves it to the
+/// folder of another project when the session enters a worktree. `None` when that can't be looked up.
+fn places(path: &Path) -> Option<Vec<PathBuf>> {
+    if path.exists() {
+        return Some(vec![path.to_owned()]);
+    }
+    // `<projects>/<project>/<session>.jsonl`, or further down.
+    let projects = path.ancestors().find(|p| p.ends_with("projects"))?;
+    let its: PathBuf = path.strip_prefix(projects).ok()?.iter().skip(1).collect();
+    let all = std::fs::read_dir(projects).ok()?.flatten();
+    let there = all.map(|d| d.path().join(&its)).filter(|p| p.exists());
+    Some(there.collect())
 }
 
 /// What `look` finds, a look at files. `None` when that takes too long.
@@ -533,15 +573,13 @@ pub(super) async fn serve(
             its
         }
     };
-    let before = calls(&transcript, tool, input).await;
+    let before = before(&transcript, tool, input).await;
     let watch = Watch {
         sessions: asked.dir.join("sessions"),
         runs: runs.unwrap_or_default().to_owned(),
         tool: tool.to_owned(),
         input: input.clone(),
-        before: (before.into_iter().flat_map(|r| r.done))
-            .map(|d| d.id)
-            .collect(),
+        before,
         transcript,
         unseen: agent.is_some(),
     };
@@ -694,6 +732,7 @@ mod tests {
             let agents = transcript.with_extension("").join("subagents");
             std::fs::create_dir_all(agents).unwrap();
             std::fs::write(&transcript, "").unwrap();
+            std::fs::write(super::subagent(&transcript, AGENT).unwrap(), "").unwrap();
             let profiles = Arc::new(f.set());
             let fleet = f.root().join("private/fleet");
             let server = Arc::new(Mutex::new(Server::Lists));
@@ -963,6 +1002,151 @@ mod tests {
             };
             let (r, ()) = tokio::join!(watch.confirmed(true, SETTLE * 8), session);
             assert_eq!(error(&r), want, "{status} {row:?}");
+        }
+    }
+
+    /// What wasn't read doesn't say that there is no refusal.
+    #[tokio::test]
+    async fn an_allow_is_never_said_to_be_taken_without_a_look_at_the_transcript() {
+        let no = Some((true, "The user doesn't want to proceed with this tool use."));
+        let ok = Some((false, "ok"));
+        type Then = fn(&Rig) -> Option<Stuck>;
+        let gone: Then = |r| {
+            std::fs::remove_file(&r.transcript).unwrap();
+            None
+        };
+        let hangs: Then = |r| Some(Stuck::at(r.transcript.clone()));
+        // Which of the two folders it is in can't be told.
+        let twice: Then = |r| {
+            for p in ["-w-one", "-w-two"] {
+                let dir = r.f.dir(1).join("projects").join(p);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(r.transcript.file_name().unwrap()), "").unwrap();
+            }
+            std::fs::remove_file(&r.transcript).unwrap();
+            None
+        };
+        let there: Then = |_| None;
+        for (what, then, rows, want) in [
+            ("gone", gone, vec![], ANSWER_UNSURE),
+            ("hangs", hangs, vec![], ANSWER_UNSURE),
+            ("in two folders", twice, vec![], ANSWER_UNSURE),
+            // The same call twice, side by side.
+            (
+                "no, one open",
+                there,
+                vec![("t1", no), ("t2", None)],
+                ANSWER_UNSURE,
+            ),
+            (
+                "no and yes",
+                there,
+                vec![("t1", no), ("t2", ok)],
+                ANSWER_UNSURE,
+            ),
+            (
+                "yes and no",
+                there,
+                vec![("t1", ok), ("t2", no)],
+                ANSWER_UNSURE,
+            ),
+            (
+                "no and no",
+                there,
+                vec![("t1", no), ("t2", no)],
+                ANSWERED_FIRST,
+            ),
+            ("yes and yes", there, vec![("t1", ok), ("t2", ok)], "none"),
+            (
+                "yes, one open",
+                there,
+                vec![("t1", ok), ("t2", None)],
+                "none",
+            ),
+            ("nothing yet", there, vec![], "none"),
+        ] {
+            let rig = Rig::new().await;
+            rig.status("waiting", true);
+            let (_c, _) = rig.waiting(false).await;
+            let watch = {
+                let held = rig.profiles.prompts().held();
+                held.values().next().unwrap().watch.clone()
+            };
+            let _stuck = then(&rig);
+            for (id, result) in rows {
+                rig.ran("git push", id, false, result);
+            }
+            rig.status("busy", true);
+            let r = watch.confirmed(true, SETTLE * 8).await;
+            assert_eq!(error(&r), want, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conversation_that_isnt_written_down_yet_has_nothing_before() {
+        let rig = Rig::new().await;
+        let input = json!({"command": "git push"});
+        let at = rig.transcript.clone();
+        let of = async || super::before(&at, "Bash", &input).await.map(|b| b.len());
+        assert_eq!(of().await, Some(0));
+        rig.ran("git push", "t0", false, Some((false, "ok")));
+        assert_eq!(of().await, Some(1));
+        std::fs::remove_file(&at).unwrap();
+        assert_eq!(of().await, Some(0));
+        let _stuck = Stuck::at(at.clone());
+        assert_eq!(of().await, None);
+    }
+
+    /// Then a result from long ago could be taken for this one's.
+    #[tokio::test]
+    async fn nothing_is_sure_where_what_was_before_could_not_be_read() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        rig.ran("git push", "t0", false, Some((false, "ok")));
+        let (_c, _) = rig.waiting(false).await;
+        let mut watch = {
+            let held = rig.profiles.prompts().held();
+            held.values().next().unwrap().watch.clone()
+        };
+        watch.before = None;
+        rig.status("busy", true);
+        for allow in [true, false] {
+            let r = watch.confirmed(allow, SETTLE * 4).await;
+            assert_eq!(error(&r), ANSWER_UNSURE);
+        }
+    }
+
+    /// As when it enters a worktree. The turn may be over right after.
+    #[tokio::test]
+    async fn a_conversation_that_moves_to_another_folder_is_followed() {
+        for (subagent, failed, want) in [
+            (false, None, ANSWER_UNSURE),
+            (false, Some((false, "ok")), "none"),
+            (
+                false,
+                Some((true, "The user doesn't want to proceed")),
+                ANSWERED_FIRST,
+            ),
+            (true, Some((false, "ok")), "none"),
+        ] {
+            let mut rig = Rig::new().await;
+            rig.status(if subagent { "busy" } else { "waiting" }, true);
+            rig.ran("git push", "t0", subagent, Some((false, "ok")));
+            let (_c, _) = rig.waiting(subagent).await;
+            let watch = {
+                let held = rig.profiles.prompts().held();
+                held.values().next().unwrap().watch.clone()
+            };
+            let to = rig.f.dir(1).join("projects/-w-shop-two");
+            let from = rig.transcript.parent().unwrap().to_owned();
+            std::fs::rename(from, &to).unwrap();
+            rig.transcript = to.join(rig.transcript.file_name().unwrap());
+            if let Some(result) = failed {
+                rig.ran("git push", "t1", subagent, Some(result));
+            }
+            rig.status(if subagent { "busy" } else { "idle" }, true);
+            let r = watch.confirmed(true, SETTLE * 8).await;
+            assert_eq!(error(&r), want, "subagent: {subagent}, {failed:?}");
         }
     }
 

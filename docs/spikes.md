@@ -524,3 +524,6 @@ and may change in a release.
 15. After a No at the terminal the session is `idle` within 0.1 s, or `busy` when words go with it, as after a Yes. The
     refused row ("The user doesn't want to proceed with this tool use. …") is in the transcript 0.1 s later still. After a Yes there
     is no row until the call is done.
+16. A session that enters a worktree of another folder has its transcript moved there, to
+    `projects/<that folder>/<session>.jsonl`, within 0.1 s of the Yes and before the call's result, which comes 0.1 s later.
+    The old file is gone. After a No it stays where it was.
