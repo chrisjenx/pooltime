@@ -800,8 +800,9 @@ The pooltime plugin's hook gives the answer, for that one time, and only when al
   `.claude/worktrees/` of the main checkout or of another such worktree.
 - The folder the session was started in is the top of one of these. A session started in a subfolder, or in a worktree
   somewhere else, keeps its prompt, and so does one started in another project that is checked out inside this one.
-  The exception is a clone right in this project's `.claude/worktrees/` that has git list it as a worktree here (a
-  session in it can do that): it can't be told from one.
+  One exception is a clone right in this project's `.claude/worktrees/` that has git list it as a worktree here (a
+  session in it can do that): it can't be told from one. Another is a session that moves this project's whole checkout
+  to where it was started itself, and repairs git's list.
 
 In any other case the prompt stays as it is, for you: also when git is missing, fails or takes over 5 s, when the
 settings can't be read, and in the `dontAsk` mode, where Claude Code refuses instead of asking.
