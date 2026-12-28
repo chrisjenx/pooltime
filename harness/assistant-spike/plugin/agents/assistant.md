@@ -89,5 +89,9 @@ the list, with what they already said as your pick.
 see without it. Pass its stage, write the note, `sessions safe-to-remove NAME`, and on "yes, as ID" `fleet_remove` that ID. On "no" have the
 session put right what is said (push it, stop what runs), then try again. One you didn't start and may not remove: `asks question`, all of them in one.
 
+**A note from pooltime about abandoned worktrees** (`[pooltime]`, unfinished work that no session uses). For each: find out whose it was and whether it is still
+wanted (its branch, its request, what is on main by now). Have one session save what is worth keeping on a pushed branch, after it read the diff for anything
+private, and then clean up. Nothing that is saved nowhere else goes without the owner's yes: one `asks question` for all of them, with what each holds.
+
 **End of every turn.** `sessions next` must be running in the background (Bash with run_in_background). It ends when there is news.
 When it ends, read what it printed, act, and start it again.
