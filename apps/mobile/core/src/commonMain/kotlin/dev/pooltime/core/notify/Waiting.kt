@@ -87,9 +87,12 @@ private class Question(val dialog: String?, val needs: String?) {
     fun same(other: Question): Boolean = if (dialog != null && other.dialog != null) dialog == other.dialog else needs == other.needs
 }
 
-/** Null while it asks nothing. No id while nobody knows which dialog it shows: several are open, or two ids are given. */
+/**
+ * Null while it asks nothing, also by a guess ([FleetSession.guess]). No id while nobody knows which
+ * dialog it shows: several are open, or two ids are given.
+ */
 private fun questionOf(s: FleetSession): Question? {
-    if (!asks(s)) return null
+    if (!asks(s)) return s.guess?.let { Question(null, it) }
     val dialog = if (s.dialogs || (s.dialog != null && s.dialogHook != null && s.dialog != s.dialogHook)) null else s.dialog ?: s.dialogHook
     return Question(dialog, s.needs)
 }
@@ -100,8 +103,8 @@ private const val FORGET_AFTER_MS = 60 * 60_000L
 /** A flag its agent raised this shortly before or after the first question came on its board is the same news. */
 private const val SAME_NEWS_MS = 2 * 60_000L
 
-/** A board that is gone this long at most may come back with the questions it had. */
-private const val BOARD_GONE_MS = 5 * 60_000L
+/** A board that is stale or gone for less than this comes back with the questions it had, whatever became of it meanwhile. */
+private const val BOARD_AWAY_MS = 5 * 60_000L
 
 /**
  * Turns the stream of snapshots into "started waiting" alerts, as the server's pushes go
@@ -116,15 +119,21 @@ private const val BOARD_GONE_MS = 5 * 60_000L
  * question before.
  */
 class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
-    /** The questions on a session's board: one wait, however many join. Kept while the board is stale or just gone, to know them again. */
+    /** The questions on a session's board: one wait, however many join. Kept while the board is away (stale or gone), to know them again. */
     private class Asked(
         /** When the first one came, where that was seen, until a flag shared the alert for it. */
         val first: Long?,
-        /** Since when the board is gone. */
-        val gone: Long? = null,
-        /** What Claude Code read in the session's text beside the live board, while it still says so. */
-        val guess: String? = null,
-    )
+        /** The board they were on when it was last live, or first seen. */
+        val version: String,
+        val live: Boolean,
+        /** Since when the board is away, where that was seen. */
+        val away: Long? = null,
+    ) {
+        fun justAway(at: Long) = away != null && at - away < BOARD_AWAY_MS
+
+        /** Whether the board, live now with [version], is this one still. */
+        fun isKnown(version: String?, at: Long) = live || justAway(at) || this.version == version
+    }
 
     private class Wait(
         /** With a question of its own for its owner. */
@@ -162,14 +171,12 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
         for (s in snap.sessions) {
             val was = before?.get(s.sessionId)
             val alerts = s.automated == null
-            val had = was?.board?.takeIf { b -> b.gone == null || at - b.gone < BOARD_GONE_MS }
+            val had = was?.board
             val open = questionsOf(s)
             val onBoard = boardAsks(s) > 0
-            val boardFirst = onBoard && had == null
-            // Read beside the live board, it speaks of the questions there, also once that is stale.
-            val ofBoard = !onBoard && had?.guess != null && had.guess == s.needs && s.board?.waiting != 0
-            val asks = s.state == SessionState.Blocked && s.with == null
-            val blocked = asks && !ofBoard
+            val knownBoard = had?.takeIf { it.isKnown(s.board?.version, at) }
+            val boardFirst = onBoard && knownBoard == null
+            val blocked = s.state == SessionState.Blocked && s.with == null
             val question = questionOf(s)
             val told = was?.told?.takeIf { s.unsettled || question?.same(it) == true }
             val flags = flagsOf(s, was)
@@ -179,21 +186,23 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
             fun recent(t: Long?) = t != null && at - t <= SAME_NEWS_MS
             // Its agent's flag just told the owner to look; and the other way round.
             val flagTold = boardFirst && flag == null && agents && recent(flagUp)
-            val boardTold = onBoard && had != null && agents && recent(had.first)
+            val boardTold = onBoard && knownBoard != null && agents && recent(knownBoard.first)
             val board = when {
                 onBoard -> Asked(
-                    first = (if (had == null) at.takeIf { before != null } else had.first).takeIf { flag == null && !flagTold },
-                    guess = s.guess,
+                    first = (if (knownBoard == null) at.takeIf { before != null } else knownBoard.first).takeIf { flag == null && !flagTold },
+                    version = s.board?.version.orEmpty(),
+                    live = true,
                 )
                 open == 0 && s.board != null -> null
                 // Seen stale at the start, it is known as any other wait.
-                had == null -> if (before == null && open > 0) Asked(first = null) else null
-                else -> Asked(had.first, gone = if (s.board == null) had.gone ?: at else null, guess = had.guess.takeIf { ofBoard })
+                had == null -> s.board?.takeIf { before == null }?.let { Asked(first = null, it.version, live = false) }
+                else -> Asked(had.first, had.version, live = false, away = if (had.live) at else had.away)
             }
             val w = Wait(
                 blocked, flags, flagUp, alerts, board,
-                open = open > 0 || board?.gone != null,
-                told = if (blocked && alerts) question else told,
+                open = open > 0 || board?.justAway(at) == true,
+                // A guess speaks of what is on the live board, so the alert for that told of it.
+                told = if (alerts && (blocked || (onBoard && s.guess != null))) question else told,
                 at = at,
             )
             now[s.sessionId] = w

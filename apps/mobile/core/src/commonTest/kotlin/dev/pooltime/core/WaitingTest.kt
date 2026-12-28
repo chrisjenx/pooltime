@@ -75,8 +75,8 @@ class WaitingTest {
     private val works = s("a", SessionState.Working)
 
     /** With [n] questions on its board. */
-    private fun FleetSession.asking(n: Int, live: Boolean = true) =
-        copy(board = dev.pooltime.core.board.BoardInfo("shop", n, "v$n", "/home/user/board.json", live = live))
+    private fun FleetSession.asking(n: Int, live: Boolean = true, version: String = "v$n") =
+        copy(board = dev.pooltime.core.board.BoardInfo("shop", n, version, "/home/user/board.json", live = live))
 
     @Test
     fun aBoardAlertsOnceWhenItsQuestionsGoFromNoneToSome() {
@@ -90,6 +90,15 @@ class WaitingTest {
         assertEquals(setOf("a"), f.w.waiting)
         now += 30 * 60_000
         assertEquals(emptyList(), f.next(works.asking(1)))
+        // Nor are others after a moment.
+        f.next(works.asking(1, live = false))
+        now += 4 * 60_000
+        assertEquals(emptyList(), f.next(works.asking(3)))
+        // After long they are: whoever keeps it was away.
+        f.next(works.asking(3, live = false))
+        now += 30 * 60_000
+        assertEquals(emptyList(), f.next(works.asking(2, live = false)))
+        assertEquals(listOf("2 questions"), f.next(works.asking(2)))
         assertEquals(listOf("ended"), f.next(works.asking(0)))
         assertEquals(emptySet(), f.w.waiting)
         assertEquals(listOf("1 question"), f.next(works.asking(1)))
@@ -107,6 +116,8 @@ class WaitingTest {
             assertEquals(setOf("a"), f.w.waiting)
             assertEquals(emptyList(), f.next(works.asking(2)))
         }
+        // Since when it was, nobody knows: another one is news.
+        assertEquals(listOf("3 questions"), Follow(works.asking(2, live = false)).next(works.asking(3)))
         // One that is first seen later, or comes with its session, is news once it is live.
         val f = Follow(works.asking(0))
         assertEquals(emptyList(), f.next(works.asking(2, live = false)))
@@ -120,7 +131,8 @@ class WaitingTest {
         assertEquals(emptyList(), f.next(works))
         assertEquals(setOf("a"), f.w.waiting)
         now += 4 * 60_000
-        assertEquals(emptyList(), f.next(works.asking(1)))
+        // With whatever questions.
+        assertEquals(emptyList(), f.next(works.asking(2)))
         f.next(works)
         now += 5 * 60_000
         assertEquals(listOf("ended"), f.next(works))
@@ -129,6 +141,25 @@ class WaitingTest {
         f.snap(Snapshot())
         now += 50 * 60_000
         assertEquals(emptyList(), f.next(works.asking(1)))
+    }
+
+    @Test
+    fun aBoardThatWasAwayForLongIsNewsOnlyWhenItIsAnother() {
+        // Stale first or gone first, it is away from then on.
+        for (away in listOf(listOf(works), listOf(works.asking(2, live = false)), listOf(works, works.asking(2, live = false)), listOf(works.asking(2, live = false), works))) {
+            for ((back, alerts) in listOf(works.asking(2) to emptyList(), works.asking(2, version = "v9") to listOf("2 questions"))) {
+                val f = Follow(works.asking(0))
+                f.next(works.asking(2))
+                for (s in away) {
+                    f.next(s)
+                    now += 3 * 60_000
+                }
+                now += 3 * 60_000
+                f.next(away.last())
+                assertEquals(alerts, f.next(back), "$away, back as ${back.board?.version}")
+                assertEquals(setOf("a"), f.w.waiting)
+            }
+        }
     }
 
     @Test
@@ -157,12 +188,42 @@ class WaitingTest {
         assertEquals(emptyList(), f.next(guess(false)))
         assertEquals(emptyList(), f.next(guess(true)))
         assertEquals(emptyList(), f.next(guess(false)))
-        // Another question is news, and so are the same words after another turn.
-        assertEquals(listOf("Which zone?"), f.next(guess(false, "Which zone?")))
-        f.next(guess(true))
-        f.next(guess(false))
+        // The same words after another turn are news, and so are others.
         f.next(works.asking(1, live = false))
         assertEquals(listOf("Answer on the board"), f.next(guess(false)))
+        f.next(guess(true))
+        assertEquals(listOf("Which zone?"), f.next(guess(false, "Which zone?")))
+        // Also when the board is gone for long.
+        val g = Follow(works.asking(0))
+        g.next(guess(true))
+        val alone = guess(false).copy(board = null)
+        repeat(3) {
+            assertEquals(emptyList(), g.next(alone))
+            now += 6 * 60_000
+        }
+        assertEquals(setOf("a"), g.w.waiting)
+        // An automated session's board told nobody.
+        val auto = Follow(works.asking(0))
+        auto.next(guess(true).copy(automated = dev.pooltime.core.proto.Automated()))
+        auto.next(guess(false).copy(automated = dev.pooltime.core.proto.Automated(), with = lead))
+        assertEquals(listOf("Answer on the board"), auto.next(guess(false)))
+    }
+
+    /** Beside a board with nothing on it nobody was told of the guess, until it counts. */
+    @Test
+    fun aGuessBesideAnEmptyBoardAlertsOnceForEachTurn() {
+        fun guess(live: Boolean) =
+            dev.pooltime.core.sessions.byItsBoard(s("a", SessionState.Blocked, "Shall I go on?").asking(0, live).copy(guessed = live))
+        val f = Follow(works.asking(0))
+        repeat(2) {
+            f.next(works.asking(0))
+            assertEquals(emptyList(), f.next(guess(true)))
+            assertEquals(listOf("Shall I go on?"), f.next(guess(false)))
+            repeat(3) {
+                assertEquals(listOf("ended"), f.next(guess(true)))
+                assertEquals(emptyList(), f.next(guess(false)))
+            }
+        }
     }
 
     private fun flag(what: String = "Plug in your iPhone", source: dev.pooltime.core.proto.FlagSource = dev.pooltime.core.proto.FlagSource.Agent) =
@@ -201,6 +262,14 @@ class WaitingTest {
             f.next(up.asking(0))
             assertEquals(emptyList(), f.next(up.asking(1)))
             assertEquals(listOf("Needs you: Unlock it"), f.next(other.asking(1)))
+        }
+        // Also of a board that is news as it was away for long.
+        Follow(works.asking(0)).let { f ->
+            f.next(works.asking(1))
+            f.next(works)
+            now += 6 * 60_000
+            assertEquals(listOf("2 questions"), f.next(works.asking(2)))
+            assertEquals(emptyList(), f.next(up.asking(2)))
         }
         // A waiting script's is no word of its agent's.
         Follow(works.asking(0)).let { f ->

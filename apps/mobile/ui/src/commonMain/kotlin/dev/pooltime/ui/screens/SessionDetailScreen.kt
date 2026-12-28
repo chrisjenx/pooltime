@@ -830,7 +830,7 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi, flagCard: Boolean 
     }
 }
 
-/** What a session waits on its owner for. */
+/** What a session waits on its owner for. One that opens another session looks as every link does. */
 @Composable
 private fun WaitCard(title: String, text: String, color: Color, spoken: String? = null, onOpen: (() -> Unit)? = null) {
     Gap(16)
@@ -839,7 +839,7 @@ private fun WaitCard(title: String, text: String, color: Color, spoken: String? 
         colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.12f)),
     ) {
         Column(Modifier.padding(16.dp).fillMaxWidth()) {
-            Text(title, Modifier.semantics { if (spoken != null) contentDescription = spoken }, style = MaterialTheme.typography.labelLarge, color = color, fontWeight = FontWeight.SemiBold)
+            Text(title, Modifier.semantics { if (spoken != null) contentDescription = spoken }, style = MaterialTheme.typography.labelLarge, color = if (onOpen != null) MaterialTheme.colorScheme.primary else color, fontWeight = FontWeight.SemiBold)
             Gap(6)
             Text(text, style = MaterialTheme.typography.bodyLarge)
         }

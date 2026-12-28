@@ -422,11 +422,11 @@ that is on its way there). It can still be answered in its own chat; a tap on it
 details opens the session that has it. The fleet server decides which those are.
 
 The app tells of a board as the server's pushes do: once when its questions go from none to some
-(`3 questions`), not for each one more, nor when a board that nobody kept for a while is kept again. A
-flag has an alert of its own, but one that comes within two minutes of the board's first question
-shares that one's. The notification stays while questions stand on the board. A question you were told
-of is no news when it comes back from another session's board, or when its session was away for less
-than an hour.
+(`3 questions`), not for each one more, nor when a board comes back that nobody kept for less than five
+minutes, or that is unchanged. A flag has an alert of its own, but one that comes within two minutes
+of the board's first question shares that one's. The notification stays while questions stand on the
+board. A question you were told of is no news when it comes back from another session's board, or
+when its session was away for less than an hour.
 
 While someone keeps its board, a session is there only for the questions on it, an open question
 dialog or permission prompt of its own, or a [flag](#sessions-that-need-you). What Claude Code reads as
