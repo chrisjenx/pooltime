@@ -58,6 +58,8 @@ pub struct What {
     pub waits_for_input: bool,
     /// The shell Claude Code runs a command in, or a subshell of it.
     pub wrapper: bool,
+    /// The randomly named temporary folder in which a shell waits for a file ([`waits_in`]).
+    pub waits_in: Option<PathBuf>,
     /// An emulator nobody can be looking at.
     pub windowless: bool,
     /// The device id, for the first process of a simulator.
@@ -98,6 +100,48 @@ fn waits_for_input(base: &str, argv: &[&str]) -> bool {
     }
 }
 
+/// The folder of the file that `sh -c script` waits for, when the script's only loop does nothing
+/// but sleep until that file is there, and the folder is a temporary one with a random name
+/// (`.tmpXXXXXX`, `tmp.XXXXXX`): once gone, no other gets that name, and the file never comes.
+fn waits_in(argv: &[&str]) -> Option<PathBuf> {
+    let [_, "-c", script, ..] = argv else {
+        return None;
+    };
+    let words = script.split(|c: char| !c.is_ascii_alphanumeric());
+    if words
+        .filter(|w| matches!(*w, "while" | "until" | "for"))
+        .count()
+        != 1
+    {
+        return None;
+    }
+    let test = ["while [ ! -", "until [ -"]
+        .iter()
+        .find_map(|l| Some(script.split_once(l)?.1))?;
+    let (file, rest) = test
+        .strip_prefix(['e', 'f', 's'])?
+        .strip_prefix(' ')?
+        .split_once(" ]; do sleep ")?;
+    let (pause, _) = rest.split_once("; done")?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
+    let number = |c: char| c.is_ascii_digit() || c == '.';
+    if !file.starts_with('/') || !file.chars().all(plain) || !pause.chars().all(number) {
+        return None;
+    }
+    let random = |name: &str| {
+        let rest = name
+            .strip_prefix(".tmp")
+            .or_else(|| name.strip_prefix("tmp."));
+        rest.is_some_and(|r| r.len() >= 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()))
+    };
+    // The file itself is no folder.
+    let folders = Path::new(file).parent()?.ancestors();
+    folders
+        .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(random))
+        .last()
+        .map(Path::to_owned)
+}
+
 /// A program's name as it may be reported: short, and nothing that could be an argument.
 fn plain_name(path: &str) -> String {
     let base = path.rsplit('/').next().unwrap_or(path);
@@ -122,6 +166,7 @@ pub(super) fn classify<'a>(
 ) -> What {
     let base = exe.rsplit('/').next().unwrap_or(exe);
     let has = |s: &str| argv.iter().any(|a| a.contains(s));
+    let shell = matches!(base, "zsh" | "bash" | "sh" | "dash");
     let after = |flag: &str| {
         argv.iter()
             .position(|a| *a == flag)
@@ -196,7 +241,8 @@ pub(super) fn classify<'a>(
         warning,
         waits_for_input: waits_for_input(base, argv),
         windowless: argv.contains(&"-no-window") || base.ends_with("-headless"),
-        wrapper: matches!(base, "zsh" | "bash" | "sh") && has("/shell-snapshots/"),
+        wrapper: shell && has("/shell-snapshots/"),
+        waits_in: waits_in(argv).filter(|_| shell),
     }
 }
 

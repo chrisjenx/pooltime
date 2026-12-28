@@ -416,3 +416,74 @@ fn one_simulator_is_shut_down_a_pass() {
     let stops = judge(&procs, &sessions).stops;
     assert_eq!(stops.iter().map(|s| s.id.0).collect::<Vec<_>>(), [50, 80]);
 }
+
+/// A shell with parent 1 that waits for a file in `folder`, and its pause number `n`.
+fn lost_shell(folder: &std::path::Path, n: u32) -> Vec<Proc> {
+    let mut shell = proc(10, 1, "sh", "live");
+    shell.what.waits_in = Some(folder.to_owned());
+    vec![shell, proc(100 + n, 10, "sleep", "live")]
+}
+
+/// The pids stopped over 31 looks, a minute apart, of what `look` gives.
+fn over_half_an_hour(look: impl Fn(u32) -> Vec<Proc>) -> Vec<u32> {
+    let mut reaper = Reaper::default();
+    let start = Instant::now();
+    let mut stopped = Vec::new();
+    for n in 0..=30 {
+        let now = start + Duration::from_secs(60) * n;
+        let plan = reaper.plan(&look(n), &sessions(), |_| None, now, NOW);
+        assert!(
+            n == 30 || plan.stops.is_empty(),
+            "stopped after {n} minutes"
+        );
+        stopped.extend(plan.stops.iter().map(|s| s.id.0));
+    }
+    stopped
+}
+
+#[test]
+fn a_shell_left_waiting_in_a_folder_that_is_gone_goes_after_half_an_hour() {
+    let temp = tempfile::tempdir().unwrap();
+    let gone = temp.path().join(".tmpAbC123");
+    assert_eq!(over_half_an_hour(|n| lost_shell(&gone, n)), [10]);
+}
+
+#[test]
+fn a_waiting_shell_stays_when_its_file_may_come_or_it_does_more() {
+    let temp = tempfile::tempdir().unwrap();
+    let gone = temp.path().join(".tmpAbC123");
+    let spared = |what: &str, change: &dyn Fn(u32, &mut Vec<Proc>)| {
+        let got = over_half_an_hour(|n| {
+            let mut procs = lost_shell(&gone, n);
+            change(n, &mut procs);
+            procs
+        });
+        assert!(got.is_empty(), "{what}");
+    };
+    spared("its folder is there", &|_, p| {
+        p[0].what.waits_in = Some(temp.path().to_owned());
+    });
+    spared("the volume is away", &|_, p| {
+        p[0].what.waits_in = Some(temp.path().join("away/.tmpAbC123"));
+    });
+    spared("what started it runs", &|_, p| {
+        p[0].ppid = 5;
+        p.push(proc(5, 1, "cargo", "live"));
+    });
+    spared("no session's", &|_, p| p[0].what.session = None);
+    spared("a session's own command", &|_, p| p[0].what.wrapper = true);
+    spared("something works under it", &|_, p| {
+        p.push(proc(50, 10, "rsync", "live"))
+    });
+    spared("it worked a while ago", &|n, p| {
+        if n == 10 {
+            p.push(proc(50, 10, "rsync", "live"));
+        }
+    });
+    spared("one long sleep", &|_, p| {
+        p[1] = proc(100, 10, "sleep", "live")
+    });
+    spared("it waits for nothing known", &|_, p| {
+        p[0].what.waits_in = None
+    });
+}
