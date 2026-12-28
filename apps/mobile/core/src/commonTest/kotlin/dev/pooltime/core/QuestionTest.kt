@@ -143,5 +143,7 @@ class QuestionTest {
     fun aChoiceFillsTheReply() {
         assertEquals("Leave it", withChoice("", "Leave it"))
         assertEquals("I think\nLeave it", withChoice("I think  ", "Leave it"))
+        // Tapped twice.
+        assertEquals("Leave it", withChoice("Leave it", "Leave it"))
     }
 }

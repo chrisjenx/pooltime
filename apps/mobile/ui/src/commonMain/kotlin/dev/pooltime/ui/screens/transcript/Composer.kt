@@ -101,6 +101,8 @@ import androidx.compose.material3.DropdownMenuItem
 import dev.pooltime.core.transcript.Suggestion
 import dev.pooltime.core.transcript.SuggestionKind
 import dev.pooltime.core.transcript.ToolCall
+import dev.pooltime.core.outbox.DialogAnswer
+import dev.pooltime.core.outbox.dialogAnswers
 import dev.pooltime.core.transcript.answerText
 import dev.pooltime.core.transcript.questionsOf
 import dev.pooltime.ui.components.ComposerField
@@ -132,7 +134,7 @@ fun AskOrReply(
     plan: ToolCall?,
     busy: Boolean,
     onLink: LinkHandler,
-    onAnswer: (String) -> Unit,
+    onAnswer: (String, List<DialogAnswer>) -> Unit,
     startFolded: Boolean = false,
     onReplyInChat: () -> Unit = {},
     savedPicks: (callId: String) -> QuestionDraft? = { null },
@@ -185,7 +187,7 @@ fun QuestionCard(
     onReplyInChat: (() -> Unit)? = null,
     savedPicks: (callId: String) -> QuestionDraft? = { null },
     onPicks: (QuestionDraft) -> Unit = {},
-    onAnswer: (String) -> Unit,
+    onAnswer: (String, List<DialogAnswer>) -> Unit,
 ) {
     val questions = remember(call.id) { questionsOf(call.input) }
     // Kept through folding and rotating here, and past this card (another session opened, the app
@@ -298,7 +300,7 @@ fun QuestionCard(
                     OutlinedButton(onClick = { page = i + 1 }, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 44.dp)) { Text("Next question", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
                 Button(
-                    onClick = { onAnswer(answerText(questions, picks)) },
+                    onClick = { onAnswer(answerText(questions, picks), dialogAnswers(questions, picks)) },
                     enabled = !busy && complete,
                     modifier = Modifier.weight(1f).heightIn(min = 44.dp).testTag(QUESTION_SUBMIT),
                 ) {
@@ -482,7 +484,7 @@ fun PlanCard(
     onLink: LinkHandler,
     fold: MutableState<Boolean> = rememberSaveable(call.id) { mutableStateOf(false) },
     onReplyInChat: (() -> Unit)? = null,
-    onAnswer: (String) -> Unit,
+    onAnswer: (String, List<DialogAnswer>) -> Unit,
 ) {
     var feedback by remember(call.id) { mutableStateOf<String?>(null) }
     val accent = LocalStatusColors.current.needsInput
@@ -505,7 +507,7 @@ fun PlanCard(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 6.dp),
             ) {
                 OutlinedButton(onClick = { feedback = "" }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Keep planning") }
-                Button(onClick = { onAnswer("Yes, go ahead with the plan.") }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Approve") }
+                Button(onClick = { onAnswer("Yes, go ahead with the plan.", emptyList()) }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Approve") }
             }
         }
     }
@@ -517,7 +519,7 @@ fun PlanCard(
             confirmButton = {
                 TextButton(enabled = f.isNotBlank(), onClick = {
                     feedback = null
-                    onAnswer("No, keep planning: $f")
+                    onAnswer("No, keep planning: $f", emptyList())
                 }) { Text("Send") }
             },
             dismissButton = { TextButton(onClick = { feedback = null }) { Text("Cancel") } },

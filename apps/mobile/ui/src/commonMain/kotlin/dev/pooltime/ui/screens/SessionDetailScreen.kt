@@ -1,5 +1,12 @@
 package dev.pooltime.ui.screens
 
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
+import dev.pooltime.core.transcript.Item
+import dev.pooltime.ui.screens.transcript.KeptActions
+import dev.pooltime.ui.screens.transcript.KeptBubble
+import dev.pooltime.ui.screens.transcript.KeptMessages
+import dev.pooltime.ui.screens.transcript.LocalKeptActions
 import dev.pooltime.ui.screens.transcript.BackgroundBar
 import dev.pooltime.ui.screens.transcript.BackgroundSheetContent
 import dev.pooltime.core.util.webLink
@@ -156,7 +163,18 @@ fun SessionDetailScreen(
     val rewind by vm.rewind.ui.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
+    LaunchedEffect(vm) {
+        vm.undo.collect { u ->
+            // Its time runs from now: not behind another message.
+            snackbar.currentSnackbarData?.dismiss()
+            launch { if (snackbar.showSnackbar(u.said, actionLabel = "Undo", duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) u.undo() }
+        }
+    }
     LaunchedEffect(vm) { vm.closed.collect { onBack() } }
+    val copied = rememberCoroutineScope()
+    val keptActions = remember(vm) {
+        KeptActions(vm::sendAgain, vm::editKept, vm::deleteKept) { copied.launch { snackbar.showSnackbar("Copied") } }
+    }
     val dismissed by vm.dismissed.collectAsStateWithLifecycle()
     DismissedFlag(dismissed, vm.refusedDismissals, snackbar, onUndo = vm::undoDismiss, onLeave = vm::sendDismissed)
     // The live transcript follows the screen: paused in the background or under another screen.
@@ -268,16 +286,16 @@ fun SessionDetailScreen(
                 plan = transcript.plan,
                 busy = ui.busy,
                 onLink = links,
-                onAnswer = { haptics.confirm(); vm.answer(it) },
+                onAnswer = { text, answers -> haptics.confirm(); vm.answer(text, answers) },
                 startFolded = focus.focused,
-                onReplyInChat = { if (canReply && !ui.gone && offline == null) focus.request() },
+                onReplyInChat = { if (canReply && !ui.gone) focus.request() },
                 // Kept by the session, not the screen: opening another session and back keeps them.
                 savedPicks = vm::questionDraft,
                 onPicks = { vm.saveQuestion(it.callId, it.picks, it.page) },
                 noCard = {
                     BackgroundBar(transcript.background, transcript.live) { focus.leave(); background = true }
                     if (transcript.choices.isNotEmpty()) {
-                        ChoiceChips(transcript.choices, enabled = canReply && !ui.gone && offline == null) { haptics.tap(); vm.useChoice(it) }
+                        ChoiceChips(transcript.choices, enabled = canReply && !ui.gone) { haptics.tap(); vm.useChoice(it) }
                     }
                 },
             ) { showField, top ->
@@ -294,12 +312,12 @@ fun SessionDetailScreen(
                     attachments = ui.attachments,
                     onAttachment = { focus.leave(); openTag = it },
                     sendBlocked = ui.sendBlocked,
-                    busy = ui.busy,
-                    enabled = canReply && !ui.gone && offline == null,
+                    busy = false,
+                    // Also while its machine is away: what is sent then waits here for it.
+                    enabled = canReply && !ui.gone,
                     hint = when {
                         ui.gone -> "This session is no longer in the fleet"
-                        offline != null && offline.reconnecting -> "Reconnecting to ${offline.machine}…"
-                        offline != null -> "${offline.machine} is offline"
+                        offline != null -> "Message · sends when ${offline.machine} is back"
                         !canReply -> "This machine's agent can't take replies (update pooltime there)"
                         transcript.question != null -> "Message (the question above is still open)"
                         s.state == SessionState.Blocked -> "Answer ${s.name}…"
@@ -448,6 +466,7 @@ fun SessionDetailScreen(
     ) { pad ->
         if (s == null) {
             CenteredMessage(if (ui.gone) "Session gone" else "Loading…", if (ui.gone) "It was removed or its machine went offline." else null, loading = !ui.gone)
+            CompositionLocalProvider(LocalKeptActions provides keptActions) { KeptMessages(transcript.items, links, Modifier.padding(pad)) }
             return@Scaffold
         }
         if (offlineText != null && !transcript.loaded) {
@@ -455,6 +474,7 @@ fun SessionDetailScreen(
             Column(Modifier.padding(pad).fillMaxSize()) {
                 CenteredMessage(if (offline != null && offline.reconnecting) "Reconnecting…" else "Offline", "The conversation loads once ${s.machine} is back.")
             }
+            CompositionLocalProvider(LocalKeptActions provides keptActions) { KeptMessages(transcript.items, links, Modifier.padding(pad)) }
             return@Scaffold
         }
         if (transcript.unsupported) {
@@ -463,11 +483,14 @@ fun SessionDetailScreen(
                 // The bar above has the flag.
                 SessionInfo(s, ui, flagCard = false)
                 Gap(12)
+                CompositionLocalProvider(LocalKeptActions provides keptActions) {
+                    transcript.items.filterIsInstance<Item.UserText>().forEach { i -> i.kept?.let { KeptBubble(i, it, links) } }
+                }
                 Text("Update pooltime on ${s.machine} to read this session's conversation here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             return@Scaffold
         }
-        CompositionLocalProvider(LocalPromptActions provides promptActions) {
+        CompositionLocalProvider(LocalPromptActions provides promptActions, LocalKeptActions provides keptActions) {
             TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize(), onRetryOlder = vm::retryOlder, onRetry = vm::retryTranscript)
         }
     }

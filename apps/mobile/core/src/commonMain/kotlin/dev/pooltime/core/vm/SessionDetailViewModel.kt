@@ -1017,5 +1017,6 @@ private fun listed(snap: dev.pooltime.core.proto.Snapshot): List<FleetSession> =
 /** What a command that failed while its session was missing from the fleet says. */
 const val GONE_MESSAGE = "This session is no longer in the fleet: it was removed or its machine went offline."
 
+/** [reply] with [choice] on a line of its own, once: a second tap on its chip adds nothing. */
 fun withChoice(reply: String, choice: String): String =
-    if (reply.isBlank()) choice else reply.trimEnd() + "\n" + choice
+    if (reply.isBlank()) choice else if (reply.lines().any { it.trim() == choice.trim() }) reply else reply.trimEnd() + "\n" + choice

@@ -27,6 +27,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.OlderCheck
 import dev.pooltime.core.transcript.PREFETCH_ROWS
@@ -88,6 +89,7 @@ fun TranscriptList(
         Box(modifier) {
             if (error != null) CenteredMessage("Couldn't load the conversation", error, "Retry", onRetry)
             else CenteredMessage("Loading the conversation…", null, loading = true)
+            KeptMessages(ui.items, onLink, Modifier.align(Alignment.BottomCenter))
         }
         return
     }
@@ -151,6 +153,8 @@ fun TranscriptList(
         val added = if (lastKey == null) ui.items.size else if (at < 0) 0 else ui.items.size - 1 - at
         lastKey = ui.items.lastOrNull()?.key
         if (added <= 0) return@LaunchedEffect
+        // What was just sent from here is what its owner looks for.
+        if ((ui.items.lastOrNull() as? Item.UserText)?.kept?.delivery == Delivery.Sending) stick = true
         if (stick) list.animateScrollToItem(end) else unread += added
     }
     // The server's history replaced the rows (a rewind's reset, a reconnect from scratch): the old
@@ -173,7 +177,7 @@ fun TranscriptList(
     // The first frame with rows (debug log only): with the open-time lines from the repository,
     // where opening a session spends its time.
     LaunchedEffect(Unit) { debugLog("transcript first frame: ${ui.rows.size} rows" + if (ui.cached) " (cached copy)" else "") }
-    CompositionLocalProvider(LocalParsedMarkdown provides ui.markdown, LocalTranscriptLive provides ui.live, LocalTranscriptWorking provides ui.working) {
+    CompositionLocalProvider(LocalParsedMarkdown provides ui.markdown, LocalTranscriptLive provides ui.live) {
     Box(modifier) {
         LazyColumn(state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp), modifier = Modifier.fillMaxWidth()) {
             // Only once nothing older is left: a header at the top while pages can still come would
