@@ -518,3 +518,6 @@ and may change in a release.
     question dialogs in `docs/fleet.md`).
 13. The matcher is a JavaScript regular expression once it has other characters than letters, digits, `_` and `|`:
     `^(?!AskUserQuestion$|ExitPlanMode$)` leaves those two out.
+14. Of two hooks beside one prompt the first yes counts, at once: with one that allows an `EnterWorktree` and another
+    that sleeps 40 s, the worktree was entered within 2 s, for the session's own call and for a subagent's. The second
+    hook isn't stopped. It runs to its end, and nobody waits for it.

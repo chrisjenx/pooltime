@@ -937,6 +937,22 @@ mod tests {
             assert!(r.ok, "{r:?}");
             until(|| rig.list().is_empty()).await;
         }
+        // An Allow that came second allowed nothing.
+        let other = Rig::new().await;
+        other.status("waiting", true);
+        for n in [0, 1] {
+            let (c, p) = other.waiting(false).await;
+            let allowed = p.asked_before.map(|a| (a.times, a.allowed_at));
+            assert_eq!(allowed, (n > 0).then_some((1, None)));
+            let session = async {
+                heard(c).await;
+                let no = "The user doesn't want to proceed with this tool use.";
+                other.ran("git push", &format!("t{n}"), false, Some((true, no)));
+            };
+            let (r, ()) = tokio::join!(other.answer(&p, true), session);
+            assert_eq!(error(&r), ANSWERED_FIRST);
+            until(|| other.list().is_empty()).await;
+        }
         // Another call, another folder, another session.
         let _c = rig.hook(&rig.input("git pull", false)).await;
         until(|| !rig.list().is_empty()).await;
