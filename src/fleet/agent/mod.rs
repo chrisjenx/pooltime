@@ -123,8 +123,8 @@ pub async fn join(
     tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
     save_cert(&cert, joined.pem.as_deref())?;
-    let cfg = joined_config(AgentConfig::load(fleet_dir).ok(), &joined, cert);
-    cfg.save(fleet_dir)?;
+    // The file as it is now, not as it was before the code was redeemed: a setting changed meanwhile stays.
+    let cfg = AgentConfig::update_or_new(fleet_dir, |old| Ok(joined_config(old, &joined, cert)))?;
     Ok((cfg, joined.inference))
 }
 

@@ -1043,6 +1043,31 @@ impl AgentConfig {
             }
         }
     }
+
+    /// Change `agent.toml` as it is now: lock, read it again, let `change` set what that command is about and
+    /// nothing else, write it, and give back what was written. A command that read its config earlier and
+    /// saved it would bring back what another changed meanwhile (`agent set --own-worktrees off`, say).
+    pub fn update(
+        fleet_dir: &Path,
+        change: impl FnOnce(&mut AgentConfig) -> anyhow::Result<()>,
+    ) -> anyhow::Result<AgentConfig> {
+        let _lock = Self::lock(fleet_dir)?;
+        let mut cfg = Self::load(fleet_dir)?;
+        change(&mut cfg)?;
+        cfg.save(fleet_dir)?;
+        Ok(cfg)
+    }
+
+    /// [`Self::update`] for a file that may not be there (or not read): `make` gets what is there, if anything.
+    pub fn update_or_new(
+        fleet_dir: &Path,
+        make: impl FnOnce(Option<AgentConfig>) -> anyhow::Result<AgentConfig>,
+    ) -> anyhow::Result<AgentConfig> {
+        let _lock = Self::lock(fleet_dir)?;
+        let cfg = make(Self::load(fleet_dir).ok())?;
+        cfg.save(fleet_dir)?;
+        Ok(cfg)
+    }
 }
 
 /// How long a command that changes `agent.toml` waits for another to finish.
@@ -1407,6 +1432,51 @@ mod tests {
         std::fs::write(&path, "server = ").unwrap();
         assert!(AgentConfig::save_prompts(dir.path(), &change).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "server = ");
+    }
+
+    #[test]
+    fn update_changes_the_file_as_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.prompts.own_worktrees = OwnWorktrees::All(true);
+        c.save(dir.path()).unwrap();
+        // What a command read before another changed the file.
+        let stale = AgentConfig::load(dir.path()).unwrap();
+        assert!(!stale.prompts.own_worktrees.is_off());
+        let after = AgentConfig::update(dir.path(), |c| {
+            c.prompts.own_worktrees = OwnWorktrees::All(false);
+            Ok(())
+        })
+        .unwrap();
+        assert!(after.prompts.own_worktrees.is_off());
+        // Its own change goes on the new file, and what the other set stays.
+        let after = AgentConfig::update(dir.path(), |c| {
+            c.share.seed = true;
+            Ok(())
+        })
+        .unwrap();
+        let now = AgentConfig::load(dir.path()).unwrap();
+        assert!(now.share.seed && now.prompts.own_worktrees.is_off());
+        assert!(after == now);
+        // A change that fails writes nothing; a missing file is an error, not a new one.
+        let err = AgentConfig::update(dir.path(), |_| anyhow::bail!("no")).unwrap_err();
+        assert!(format!("{err:#}").contains("no"));
+        assert!(AgentConfig::load(dir.path()).unwrap() == now);
+        let empty = tempfile::tempdir().unwrap();
+        assert!(AgentConfig::update(empty.path(), |_| Ok(())).is_err());
+        assert!(!AgentConfig::path(empty.path()).exists());
+        // `update_or_new` makes one from what it finds.
+        let made = AgentConfig::update_or_new(empty.path(), |old| {
+            assert!(old.is_none());
+            Ok(AgentConfig::new(
+                "s".into(),
+                "t".into(),
+                "m".into(),
+                "/c".into(),
+            ))
+        })
+        .unwrap();
+        assert!(AgentConfig::load(empty.path()).unwrap() == made);
     }
 
     #[test]

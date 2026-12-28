@@ -1123,6 +1123,99 @@ fn set_prompts_beside_other_flags_saves_both_and_two_at_once_lose_neither() {
     }
 }
 
+/// A command that changes one setting of `agent.toml` while `agent set --own-worktrees off` runs: both stay.
+/// (Before, a command that had read the file earlier saved it whole and brought back what was switched off.)
+#[test]
+fn commands_that_save_agent_toml_keep_what_agent_set_changed_at_once() {
+    use pooltime::fleet::agent::config::OwnWorktrees;
+    use pooltime::fleet::agent::mcp::BrokerMode;
+    type Check = fn(&AgentConfig) -> bool;
+    let cases: [(&[&str], Check); 6] = [
+        (&["credentials", "adopt", "--auto", "off"], |c| {
+            !c.credentials.adopt
+        }),
+        (&["mcp", "adopt", "--auto", "off"], |c| !c.mcp_broker.adopt),
+        (&["mcp", "use", "off"], |c| {
+            c.mcp_broker.mode == BrokerMode::Off
+        }),
+        (&["share", "--server", "--seed"], |c| {
+            c.share.server && c.share.seed
+        }),
+        (&["share", "--off"], |c| !c.share.server),
+        (&["share", "--secrets-profile", "claude-x"], |c| {
+            c.share.secrets_profile == "claude-x"
+        }),
+    ];
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    std::fs::create_dir_all(&fleet).unwrap();
+    let run = |args: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env("POOLTIME_HOME", home.path())
+            .env("HOME", home.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .args(["agent"])
+            .args(args);
+        c.spawn().unwrap()
+    };
+    for (args, done) in cases {
+        for round in 0..8 {
+            let mut cfg = AgentConfig::new(
+                "https://fleet.example".into(),
+                "t".into(),
+                "mini".into(),
+                "cert.pem".into(),
+            );
+            cfg.prompts.own_worktrees = OwnWorktrees::All(true);
+            cfg.credentials.adopt = true;
+            cfg.mcp_broker.adopt = true;
+            cfg.share.server = true;
+            cfg.save(&fleet).unwrap();
+            let mut a = run(args);
+            let mut b = run(&["set", "--own-worktrees", "off"]);
+            a.wait().unwrap();
+            assert!(b.wait().unwrap().success());
+            let cfg = AgentConfig::load(&fleet).unwrap();
+            assert!(
+                cfg.prompts.own_worktrees.is_off(),
+                "{args:?} round {round}: own_worktrees came back"
+            );
+            assert!(done(&cfg), "{args:?} round {round}: its own change is gone");
+        }
+    }
+}
+
+/// `agent join` writes the file as it is when the code has been redeemed, not as it was before.
+#[tokio::test]
+async fn join_keeps_what_agent_set_changed_at_once() {
+    use pooltime::fleet::agent::config::OwnWorktrees;
+    let server = Server::new();
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    for round in 0..6 {
+        let code = server.code(Role::Machine, "mini");
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.stdin(std::process::Stdio::null())
+            .env("POOLTIME_HOME", home.path())
+            .args(["agent", "set", "--own-worktrees", "off"]);
+        if round == 0 {
+            agent::join(&fleet, &code).await.unwrap();
+            continue;
+        }
+        let mut cfg = AgentConfig::load(&fleet).unwrap();
+        cfg.prompts.own_worktrees = OwnWorktrees::All(true);
+        cfg.save(&fleet).unwrap();
+        let mut set = c.spawn().unwrap();
+        agent::join(&fleet, &code).await.unwrap();
+        assert!(set.wait().unwrap().success());
+        let cfg = AgentConfig::load(&fleet).unwrap();
+        assert!(cfg.prompts.own_worktrees.is_off(), "round {round}");
+    }
+}
+
 #[test]
 fn setup_writes_env_keeping_other_settings_and_never_prints_the_token() {
     let dir = tempfile::tempdir().unwrap();
