@@ -332,6 +332,10 @@ impl PrScanner {
             let Some(path) = transcript else { continue };
             let scan = files.entry(path.clone()).or_default();
             scan.refresh(path);
+            if scan.offset > 0 {
+                let has = scan.crons.current().is_some();
+                info.scheduled = Some(has || info.scheduled == Some(true));
+            }
             if let (Some(a), Some(cron)) = (info.activity.as_mut(), scan.crons.current()) {
                 super::activity::add_schedule(a, cron);
             }
@@ -1315,6 +1319,49 @@ mod tests {
         let repos = scanner.repos.lock().unwrap();
         assert_eq!(repos.keys().collect::<Vec<_>>(), ["/nowhere/b"]);
         assert_eq!(scanner.projects.lock().unwrap().len(), 1);
+    }
+
+    /// A sleeping session has no process whose activity could tell.
+    #[test]
+    fn a_sleeping_sessions_schedule_is_told_from_its_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let scanner = PrScanner::default();
+        let look = |known: Option<bool>, path: &Path| {
+            let info = SessionInfo {
+                scheduled: known,
+                ..Default::default()
+            };
+            let mut s = [(info, Some(path.to_owned()))];
+            scanner.apply(dir.path(), &mut s);
+            s[0].0.scheduled
+        };
+        let call = |id: &str, name: &str, input: serde_json::Value| {
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": name, "input": input}]}})
+        };
+        let result = |id: &str, text: &str| {
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": text}]}})
+        };
+        let mut text = "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n".to_owned();
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(look(None, &path), Some(false));
+        assert_eq!(look(Some(true), &path), Some(true), "its job file says so");
+        let set = call(
+            "t1",
+            "CronCreate",
+            serde_json::json!({"cron": "0 9 14 1 *", "prompt": "look", "recurring": false}),
+        );
+        let done = result("t1", "Scheduled one-shot job 0c0a8e34 (0 9 14 1 *)");
+        text += &format!("{set}\n{done}\n");
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(look(None, &path), Some(true));
+        let cancel = call("t2", "CronDelete", serde_json::json!({"id": "0c0a8e34"}));
+        text += &format!("{cancel}\n{}\n", result("t2", "Cancelled job 0c0a8e34."));
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(look(None, &path), Some(false));
+        assert_eq!(look(None, &dir.path().join("gone.jsonl")), None, "unread");
     }
 
     #[test]

@@ -926,15 +926,22 @@ impl Registry {
     }
 
     /// The id that `s` on `machine` takes messages under: the one its process runs with, which a
-    /// `/clear` or a move changes.
-    pub fn runs_as(&self, machine: &str, s: &SessionInfo) -> String {
-        let peers = self.machines.get(machine).map(|e| &e.report.peers);
+    /// `/clear` or a move changes. A sleeping one is started by its own id. `None` when another
+    /// session goes by that id: it would get what is meant for `s`.
+    pub fn runs_as(&self, machine: &str, s: &SessionInfo) -> Option<String> {
+        let report = &self.machines.get(machine)?.report;
         let its = |p: &&PeerEntry| {
-            s.profile.as_ref() == Some(&p.profile)
-                && (s.is(&p.session_id) || (!s.job_id.is_empty() && s.job_id == p.job_id))
+            let same = match s.job_id.is_empty() || p.job_id.is_empty() {
+                true => s.is(&p.session_id),
+                false => s.job_id == p.job_id,
+            };
+            same && s.profile.as_ref() == Some(&p.profile)
         };
-        let found = peers.and_then(|p| p.iter().find(its));
-        found.map_or(&s.session_id, |p| &p.session_id).clone()
+        let peer = report.peers.iter().find(its).filter(|_| s.status.is_some());
+        let id = peer.map_or(&s.session_id, |p| &p.session_id);
+        let others = |o: &&SessionInfo| o.session_id != s.session_id && o.profile == s.profile;
+        let taken = (report.sessions.iter().filter(others)).any(|o| o.session_id == *id);
+        (!taken).then(|| id.clone())
     }
 
     /// Whether `machine` reported within [`BOARDS_REPORTED`]: a poll is no report.

@@ -4,7 +4,7 @@
 //! is asked to save its work and remove itself, worktree and all. What was told is kept, so that a restart
 //! of the server doesn't say it again.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -270,6 +270,7 @@ fn did_nothing_since(s: &FleetSession, now_ms: u64) -> Option<u64> {
         _ => None,
     }?;
     let waits = covers::asks(i)
+        || i.needs.is_some()
         || i.needs_you.is_some()
         || i.with.is_some()
         || i.dialogs
@@ -281,6 +282,8 @@ fn did_nothing_since(s: &FleetSession, now_ms: u64) -> Option<u64> {
         || i.moving.is_some()
         || i.automated.is_some()
         || i.board.is_some()
+        // Its machine has to say that it has none.
+        || i.scheduled != Some(false)
         || activity.is_some_and(|a| a.wake.is_some());
     let has_worktree = i.cwd.contains("/.claude/worktrees/") && i.cleaned.is_none();
     let can_be_asked = s.offline_since.is_none() && !i.degraded && !i.job_id.is_empty();
@@ -297,12 +300,13 @@ fn about_idle(s: &SessionInfo, idle_ms: u64) -> String {
          1. Save what is worth keeping where it lasts: commit it and push the branch (unfinished work \
          as a draft pull request), and put open ends in the project's issue tracker. Read it for \
          anything private first. Look at `git status --ignored` too, and for a paused rebase or \
-         merge: removing you deletes the whole folder, with all that is only there.\n\
+         merge: removing you can delete the whole folder, with all that is only there.\n\
          2. Then remove yourself: the `fleet_remove` tool with your own id (`echo \
          $CLAUDE_CODE_SESSION_ID`). That is final, so make it the last thing you do.\n\
          If your user has to decide something first (work you would throw away, a `.env` that is \
          nowhere else, something only they can finish), ask them with AskUserQuestion and wait. If \
-         something still speaks for keeping you, say what in a sentence and stay. You are asked once, \
+         you have a schedule (see `CronList`), or something else speaks for keeping you, say what in a \
+         sentence and stay. If your user has written to you since, ignore this. You are asked once, \
          and again only after you worked and then did nothing for another week.",
         crate::util::human_duration(Duration::from_millis(idle_ms)),
         plain(&s.cwd),
@@ -313,6 +317,31 @@ fn about_idle(s: &SessionInfo, idle_ms: u64) -> String {
 struct Teller {
     told: Told,
     wait: Duration,
+    /// Per machine, the idle session asked last, and when.
+    asked: Mutex<HashMap<String, (String, u64)>>,
+}
+
+impl Teller {
+    fn new(told: Told, wait: Duration) -> Teller {
+        Teller {
+            told,
+            wait,
+            asked: Mutex::default(),
+        }
+    }
+
+    /// The machines where the idle session asked last still runs: it is at it, or waits for its
+    /// user. For a day at most.
+    fn at_it(&self, snap: &Snapshot, now_ms: u64) -> HashSet<String> {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        asked.retain(|_, (_, at)| now_ms.saturating_sub(*at) < DAY.as_millis() as u64);
+        let runs = |machine: &str, id: &str| {
+            let its = |s: &&FleetSession| s.machine == machine && s.info.session_id == id;
+            (snap.sessions.iter().find(its)).is_some_and(|s| s.info.status.is_some())
+        };
+        let still = asked.iter().filter(|(m, (id, _))| runs(m, id));
+        still.map(|(m, _)| m.clone()).collect()
+    }
 }
 
 impl Teller {
@@ -369,17 +398,18 @@ impl Teller {
     }
 
     /// Ask the sessions that did nothing for [`IDLE`] to save their work and remove themselves: one
-    /// on each machine at a look, as it may have to be started for it. Each once, until it has done
+    /// at a time on each machine, as it may have to be started for it. Each once, until it has done
     /// something since; one that couldn't be asked again after a day.
     async fn ask_idle(&self, state: &FleetState, now_ms: u64) -> anyhow::Result<()> {
         let day = DAY.as_millis() as u64;
-        let mut quiet: Vec<(u64, FleetSession)> = (state.snapshot().sessions.into_iter())
+        let snap = state.snapshot();
+        let mut skip = self.at_it(&snap, now_ms);
+        let mut quiet: Vec<(u64, FleetSession)> = (snap.sessions.into_iter())
             .filter_map(|s| Some((did_nothing_since(&s, now_ms)?, s)))
             .collect();
         quiet.sort_by_key(|(since, _)| *since);
-        let mut asked_on = HashSet::new();
         for (since, s) in quiet {
-            if asked_on.contains(&s.machine) {
+            if skip.contains(&s.machine) {
                 continue;
             }
             let about = format!("idle:{}", s.info.session_id);
@@ -404,14 +434,17 @@ impl Teller {
             if !now.any(|n| n.machine == s.machine && did_nothing_since(n, now_ms) == Some(since)) {
                 continue;
             }
-            asked_on.insert(s.machine.clone());
+            skip.insert(s.machine.clone());
             // Kept before it goes, as in [`Teller::look`].
             let asked = (about.clone(), now_ms.to_string());
             self.told.put(&[asked], now_ms)?;
             let text = about_idle(&s.info, now_ms.saturating_sub(since));
             if self.tell(state, &s, &text, true).await {
                 tracing::info!(session = %id, "asked an idle session to save its work and go");
+                let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                asked.insert(s.machine.clone(), (id.clone(), now_ms));
             } else {
+                tracing::info!(session = %id, "an idle session couldn't be asked to go; again in a day");
                 let failed = (about, format!("{FAILED}{now_ms}"));
                 self.told.put(&[failed], now_ms)?;
             }
@@ -428,12 +461,14 @@ impl Teller {
                     .iter()
                     .any(|c| c == capability::PEERS_INBOUND)
         });
-        let Some(profile) = to.info.profile.clone().filter(|_| takes) else {
+        let to_session = state.registry().runs_as(&to.machine, &to.info);
+        let (Some(profile), Some(to_session), true) = (to.info.profile.clone(), to_session, takes)
+        else {
             return false;
         };
         let command = Command::PeerDeliver {
             profile,
-            to_session: state.registry().runs_as(&to.machine, &to.info),
+            to_session,
             from_machine: to.machine.clone(),
             from_session: FROM.to_owned(),
             from_name: "pooltime".to_owned(),
@@ -475,7 +510,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                 return;
             }
         };
-        let teller = Teller { told, wait: WAIT };
+        let teller = Teller::new(told, WAIT);
         loop {
             tokio::time::sleep(LOOK_EVERY).await;
             let Some(state) = weak.upgrade() else { return };

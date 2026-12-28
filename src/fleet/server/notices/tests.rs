@@ -79,10 +79,18 @@ async fn run(
     answer: Option<CommandResult>,
     idle: bool,
 ) -> (Vec<(String, String)>, Vec<bool>) {
-    let teller = Teller {
-        told: Told::open(st.settings.fleet_db.as_deref(), now).unwrap(),
-        wait: Duration::from_millis(200),
-    };
+    let told = Told::open(st.settings.fleet_db.as_deref(), now).unwrap();
+    let teller = Teller::new(told, Duration::from_millis(200));
+    run_with(&teller, st, now, answer, idle).await
+}
+
+async fn run_with(
+    teller: &Teller,
+    st: &Arc<FleetState>,
+    now: u64,
+    answer: Option<CommandResult>,
+    idle: bool,
+) -> (Vec<(String, String)>, Vec<bool>) {
     let may_wake = Arc::new(Mutex::new(Vec::new()));
     let wakes_out = may_wake.clone();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -383,10 +391,10 @@ async fn a_notice_its_machine_never_fetched_is_sent_again() {
     let d = tempfile::tempdir().unwrap();
     let st = state(d.path());
     report(&st, vec![lead(), worker()], vec![wt("one", NOW - HOUR)]);
-    let teller = Teller {
-        told: Told::open(st.settings.fleet_db.as_deref(), NOW).unwrap(),
-        wait: Duration::from_millis(20),
-    };
+    let teller = Teller::new(
+        Told::open(st.settings.fleet_db.as_deref(), NOW).unwrap(),
+        Duration::from_millis(20),
+    );
     teller.look(&st, NOW).await.unwrap();
     assert!(st.registry().take_commands("m1").is_empty());
     assert_eq!(look(&st, NOW + HOUR, ok()).await.len(), 1);
@@ -441,6 +449,7 @@ fn left(id: &str) -> SessionInfo {
         cwd: format!("/r/app/.claude/worktrees/{id}"),
         status: None,
         finished_at: Some(NOW - 8 * DAYS),
+        scheduled: Some(false),
         ..session(id, "a", "acme/app")
     }
 }
@@ -512,6 +521,34 @@ async fn one_that_could_not_be_asked_is_asked_again_a_day_later_and_holds_up_no_
 }
 
 #[tokio::test]
+async fn the_next_one_on_a_machine_waits_until_the_last_is_through_a_day_at_most() {
+    let d = tempfile::tempdir().unwrap();
+    let st = state(d.path());
+    let told = Told::open(st.settings.fleet_db.as_deref(), NOW).unwrap();
+    let teller = Teller::new(told, Duration::from_millis(200));
+    let first = |status| SessionInfo {
+        finished_at: Some(NOW - 9 * DAYS),
+        status,
+        ..left("s1")
+    };
+    let idle = Some(SessionStatus::Idle);
+    let at = |now| run_with(&teller, &st, now, ok(), true);
+    report(&st, vec![first(None), left("s2"), left("s3")], vec![]);
+    assert_eq!(at(NOW).await.0[0].0, "s1");
+    report(&st, vec![first(idle), left("s2"), left("s3")], vec![]);
+    assert!(at(NOW + HOUR).await.0.is_empty(), "s1 still runs");
+    report(&st, vec![first(None), left("s2"), left("s3")], vec![]);
+    assert_eq!(at(NOW + 2 * HOUR).await.0[0].0, "s2");
+    let second = SessionInfo {
+        status: idle,
+        ..left("s2")
+    };
+    report(&st, vec![second, left("s3")], vec![]);
+    assert!(at(NOW + 25 * HOUR).await.0.is_empty());
+    assert_eq!(at(NOW + 27 * HOUR).await.0[0].0, "s3");
+}
+
+#[tokio::test]
 async fn a_session_is_told_under_the_id_it_runs_with() {
     let d = tempfile::tempdir().unwrap();
     let st = state(d.path());
@@ -532,8 +569,24 @@ async fn a_session_is_told_under_the_id_it_runs_with() {
         peer("a", "other-job", "job-s2"),
         peer("a", "after-clear", "job-s1"),
     ];
-    st.registry().report("m1", r, Instant::now());
-    assert_eq!(ask(&st, NOW, ok()).await, ["after-clear"]);
+    st.registry().report("m1", r.clone(), Instant::now());
+    r.sessions[0].status = Some(SessionStatus::Idle);
+    let to = |r: &MachineReport| {
+        st.registry().report("m1", r.clone(), Instant::now());
+        st.registry().runs_as("m1", &r.sessions[0])
+    };
+    assert_eq!(to(&r).as_deref(), Some("after-clear"));
+    // By its job alone, though another job runs under an id of its own.
+    r.sessions[0].other_ids = vec!["other-job".into()];
+    assert_eq!(to(&r).as_deref(), Some("after-clear"));
+    // Asleep: it is started by its own id.
+    r.sessions[0].status = None;
+    assert_eq!(to(&r).as_deref(), Some("s1"));
+    assert_eq!(ask(&st, NOW, ok()).await, ["s1"]);
+    // Never under one that is another session's.
+    r.sessions[0].status = Some(SessionStatus::Idle);
+    r.sessions.push(left("after-clear"));
+    assert_eq!(to(&r), None);
 }
 
 #[test]
@@ -681,6 +734,27 @@ fn whoever_has_a_reason_to_stay_is_not_asked() {
             SessionInfo {
                 activity: doing(ActivityKind::Background, None),
                 ..l()
+            },
+        ),
+        (
+            "a schedule while it sleeps",
+            SessionInfo {
+                scheduled: Some(true),
+                ..l()
+            },
+        ),
+        (
+            "an older agent",
+            SessionInfo {
+                scheduled: None,
+                ..l()
+            },
+        ),
+        (
+            "idle but needs an answer",
+            SessionInfo {
+                needs: Some("which?".into()),
+                ..working(doing(ActivityKind::Idle, None))
             },
         ),
         (

@@ -861,6 +861,11 @@ pub struct SessionInfo {
     /// of the session's agent blocks it then. As with `shell_waits`, not sent on to views.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub only_shell: bool,
+    /// Whether it set a schedule or wake-up that it hasn't cancelled (one that fired already may
+    /// count), also while it sleeps, when its `activity` can't tell. `None`: not known, or an older
+    /// agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<bool>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -950,6 +955,7 @@ impl Default for SessionInfo {
             needs_you: None,
             shell_waits: Vec::new(),
             only_shell: false,
+            scheduled: None,
             pid: None,
             background: Default::default(),
             extra: serde_json::Map::new(),
