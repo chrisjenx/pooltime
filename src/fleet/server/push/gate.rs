@@ -91,7 +91,12 @@ pub struct Queue {
     pub not_before: Option<Instant>,
     /// While its session waits on the owner, whom a push told of that, it goes no earlier.
     pub behind_wait: Option<Instant>,
+    /// The held wait that is for ([`Item::at`]).
+    pub behind: Option<Instant>,
 }
+
+/// The most messages kept of a session: the oldest go first.
+const QUEUE_MAX: usize = 100;
 
 /// The longest text of several news in one push, in bytes: FCM takes 4 KB in all, and some
 /// messages carry the text twice.
@@ -205,6 +210,7 @@ impl Held {
                 messages: Vec::new(),
                 not_before: None,
                 behind_wait: None,
+                behind: None,
             });
         q.name = n.name;
         q.profile_label = n.profile_label;
@@ -224,6 +230,11 @@ impl Held {
             }
             s.add(&n.session_id, &self.news[&n.session_id])
         });
+        let all = &self.news[&n.session_id].messages;
+        if all.len() > QUEUE_MAX {
+            let first = all[all.len() - QUEUE_MAX].at;
+            self.drop_news(&n.session_id, |m| m.at < first);
+        }
     }
 
     /// What device `token` has not been told of `session` yet, as one, the newest first.
@@ -258,11 +269,15 @@ impl Held {
         let Some(q) = self.news.get_mut(session) else {
             return;
         };
+        let mut got = Vec::new();
         for m in q.messages.iter_mut().filter(|m| m.at <= at) {
-            m.done.insert(token.to_owned());
+            if m.done.insert(token.to_owned()) {
+                got.push(m.at);
+            }
         }
         if let Some(q) = self.news.get(session) {
-            self.stored(|s| s.set_done(session, q));
+            let got = q.messages.iter().filter(|m| got.contains(&m.at));
+            self.stored(|s| s.set_done(session, got));
         }
     }
 
@@ -386,8 +401,11 @@ impl Held {
         let mut out = Vec::new();
         for (id, q) in &mut self.news {
             let goes = |i: &Item| waits(i.transition.event) && i.unknown_since.is_none();
-            // Once: one that a device can't get stays held, and must not keep the news back longer.
-            if q.behind_wait.is_none() && self.items.get(id).is_some_and(goes) {
+            // Once for each: one that a device can't get stays held, and must not keep the news back
+            // longer.
+            let held = self.items.get(id).filter(|i| goes(i)).map(|i| i.at);
+            if held.is_some() && q.behind != held {
+                q.behind = held;
                 q.behind_wait = Some(now + BEHIND_WAIT);
             }
             let early = |t: Option<Instant>| t.is_some_and(|t| now < t);
@@ -713,7 +731,22 @@ mod tests {
         h.hold(t("s1", PushEvent::NeedsInput), t0);
         assert!(h.due_news(t0, |_| true).is_empty());
         assert!(h.due_news(t0 + BEHIND_WAIT / 2, |_| true).is_empty());
-        assert_eq!(h.due_news(t0 + BEHIND_WAIT, |_| true), ["s1"]);
+        let later = t0 + BEHIND_WAIT;
+        assert_eq!(h.due_news(later, |_| true), ["s1"]);
+        // Another question, held while the same news still waits, gets its own time.
+        h.hold(t("s1", PushEvent::NeedsInput), later);
+        assert!(h.due_news(later, |_| true).is_empty());
+        assert_eq!(h.due_news(later + BEHIND_WAIT, |_| true), ["s1"]);
+    }
+
+    #[test]
+    fn a_session_s_queue_has_an_end() {
+        let mut h = Held::default();
+        for i in 0..QUEUE_MAX + 5 {
+            tell(&mut h, &format!("n{i}"));
+        }
+        let q = &h.news["s1"].messages;
+        assert_eq!((q.len(), q[0].text.as_str()), (QUEUE_MAX, "n5"));
     }
 
     #[test]

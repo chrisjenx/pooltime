@@ -190,7 +190,7 @@ send it.
   `min_interval` and the limits delay it too. A send that fails is tried again, at longer and longer intervals.
   Only what no phone took for a week is forgotten.
 - What a phone has not got yet of a session's news comes as one, the newest first ("and 2 more" for what there is
-  no room for).
+  no room for: read those in the session). The newest 100 are kept.
 - When the session asks a question or raises a flag while news waits, that goes first, and the news once it is
   over, or 10 minutes later in its place. News told after the question goes at once, with what waited.
 - It outlasts a restart of the fleet server, and goes also when its session has been removed. Tagging the session

@@ -71,6 +71,7 @@ impl NewsStore {
                 messages: Vec::new(),
                 not_before: Some(now + SETTLE),
                 behind_wait: Some(now + BEHIND_WAIT),
+                behind: None,
             });
             queue.name = r.get(2)?;
             queue.profile_label = r.get(3)?;
@@ -103,14 +104,20 @@ impl NewsStore {
         Ok(())
     }
 
-    /// Note which devices have the messages of `session_id`'s `q`.
-    pub fn set_done(&self, session_id: &str, q: &Queue) -> anyhow::Result<()> {
-        for m in &q.messages {
-            self.conn.execute(
+    /// Note which devices have `messages` of `session_id`.
+    pub fn set_done<'a>(
+        &self,
+        session_id: &str,
+        messages: impl Iterator<Item = &'a Message>,
+    ) -> anyhow::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for m in messages {
+            tx.execute(
                 "UPDATE push_news SET done = ?3 WHERE session_id = ?1 AND at = ?2",
                 params![session_id, m.at as i64, serde_json::to_string(&m.done)?],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
