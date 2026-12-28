@@ -5,8 +5,9 @@ import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.outbox.Failure
 import dev.pooltime.core.outbox.OutMessage
 import dev.pooltime.core.outbox.OutState
+import dev.pooltime.core.outbox.answeredElsewhere
 import dev.pooltime.core.outbox.arrivals
-import dev.pooltime.core.outbox.commandRan
+import dev.pooltime.core.outbox.isCommand
 import dev.pooltime.core.outbox.dialogAnswers
 import dev.pooltime.core.outbox.failureOf
 import dev.pooltime.core.transcript.Item
@@ -16,6 +17,7 @@ import dev.pooltime.core.transcript.Question
 import dev.pooltime.core.transcript.QuestionOption
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.transcript.ToolResult
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -77,14 +79,62 @@ class ArrivalsTest {
 
     @Test
     fun anAnswerIsInItsQuestionsResult() {
-        fun asked(result: String?) = Item.Tool("q", ToolCall("t1", "AskUserQuestion", JsonObject(emptyMap()), result?.let { ToolResult(it, false, 0, null, false) }))
-        val mine = m("m1", "Red").copy(dialog = "t1", answers = listOf(DialogAnswer("Which color?", listOf("Red"))))
+        fun asked(result: String?, question: String = "Which color?") = Item.Tool("q", ToolCall("t1", "AskUserQuestion", asking(question), result?.let { ToolResult(it, false, 0, null, false) }))
+        val mine = m("m1", "Red").copy(card = "t1", dialog = "t1", answers = listOf(DialogAnswer("Which color?", listOf("Red"))))
         assertEquals(emptyMap(), arrivals(listOf(mine), listOf(a0, asked(null))))
         assertEquals(mapOf("m1" to "q"), arrivals(listOf(mine), listOf(a0, asked("""The user answered: "Which color?"="Red""""))))
         // Answered in a terminal with something else: this one did not arrive.
         assertEquals(emptyMap(), arrivals(listOf(mine), listOf(a0, asked("""The user answered: "Which color?"="Blue""""))))
+        assertEquals(emptyMap(), arrivals(listOf(mine), listOf(a0, asked("""The user answered: "Which color?"="Dark Red""""))))
+        // Nor when the question names what this one says.
+        val or = "Deploy to Staging or Production?"
+        val staging = mine.copy(text = "Staging", answers = listOf(DialogAnswer(or, listOf("Staging"))))
+        assertEquals(emptyMap(), arrivals(listOf(staging), listOf(a0, asked("""The user answered: "$or"="Production"""", or))))
+        assertEquals(mapOf("m1" to "q"), arrivals(listOf(staging), listOf(a0, asked("""The user answered: "$or"="Production, Staging"""", or))))
+        // Typed in the composer while it was open.
+        val typed = m("m1", "Neither, stop").copy(card = "t1", dialog = "t1")
+        assertEquals(mapOf("m1" to "q"), arrivals(listOf(typed), listOf(a0, asked("""The user answered: "Which color?"="Neither, stop""""))))
         // It was queued instead, and handed over later.
         assertEquals(mapOf("m1" to "u1"), arrivals(listOf(mine), listOf(a0, asked("Blue"), said("u1", "Red"))))
+    }
+
+    private fun asking(question: String) = Json.decodeFromString<JsonObject>("""{"questions":[{"question":"$question","options":[]}]}""")
+
+    @Test
+    fun aPlansAnswerIsThereOnceThePlanIsSettled() {
+        fun plan(result: String?) = Item.Tool("p", ToolCall("t1", "ExitPlanMode", JsonObject(emptyMap()), result?.let { ToolResult(it, false, 0, null, false) }))
+        val yes = m("m1", "Yes, go ahead with the plan.").copy(card = "t1", plan = true)
+        assertEquals(emptyMap(), arrivals(listOf(yes), listOf(a0, plan(null))))
+        assertEquals(mapOf("m1" to "p"), arrivals(listOf(yes), listOf(a0, plan("User has approved your plan."))))
+        // One that never went was not what settled it.
+        val waits = yes.copy(state = OutState.Waiting)
+        assertEquals(emptyMap(), arrivals(listOf(waits), listOf(a0, plan("User has approved your plan."))))
+        assertTrue(answeredElsewhere(waits, listOf(a0, plan("User has approved your plan."))))
+    }
+
+    /** A message that never left the device isn't in the conversation, whatever someone typed there. */
+    @Test
+    fun whatNeverWentIsNeverThere() {
+        val waits = m("m1", "continue", state = OutState.Waiting)
+        assertEquals(emptyMap(), arrivals(listOf(waits), listOf(a0, said("u1", "continue"))))
+        assertEquals(emptyMap(), arrivals(listOf(waits.copy(state = OutState.Refused)), listOf(a0, said("u1", "continue"))))
+        // It waited for an hour before it went: what was typed until then isn't it.
+        val went = waits.copy(maybe = true, firstTry = t0 + 3_600_000)
+        assertEquals(emptyMap(), arrivals(listOf(went), listOf(a0, said("u1", "continue"))))
+        assertEquals(mapOf("m1" to "u2"), arrivals(listOf(went), listOf(a0, said("u1", "continue"), said("u2", "continue", at = "2026-12-01T11:00:02Z"))))
+    }
+
+    @Test
+    fun muchTheSameIsNotTheSame() {
+        fun shows(text: String, row: String) = arrivals(listOf(m("m1", text)), listOf(a0, said("u1", row))).isNotEmpty()
+        assertFalse(shows("yes", "use •••"))
+        assertFalse(shows("Use the old key for this", "Use ••• for that"))
+        assertTrue(shows("Use sk-made-up-1 and then sk-made-up-2 here", "Use ••• and then ••• here"))
+        // One word of eleven is another.
+        val eleven = "Run the whole suite on staging now and tell me about"
+        assertFalse(shows("$eleven failures", "$eleven successes"))
+        // A file's tag, with where it landed.
+        assertTrue(shows("Please look at [File #1: a.mp4] and say what is wrong with it today", "Please look at [File #1: .pooltime-uploads/a.mp4] and say what is wrong with it today"))
     }
 
     @Test
@@ -105,6 +155,7 @@ class ArrivalsTest {
         assertEquals(Failure.Maybe, failureOf(ApiError.Server(200, "mini-1: could not send the reply")))
         assertEquals(Failure.Maybe, failureOf(ApiError.Unreachable(Exception("timeout"))))
         assertEquals(Failure.Final, failureOf(ApiError.Server(400, "too long")))
+        assertEquals(Failure.Final, failureOf(ApiError.Server(409, "mini-1 is too old for this")))
         assertEquals(Failure.Over, failureOf(ApiError.Server(409, "moved on", "moved_on")))
         assertEquals(Failure.NotSent, failureOf(ApiError.Unauthorized("x")))
     }
@@ -119,13 +170,11 @@ class ArrivalsTest {
     }
 
     @Test
-    fun aSlashCommandArrivesAsItsNoteAndOneThatLeavesNothingRan() {
+    fun aSlashCommandArrivesAsItsNote() {
         val c = m("m1", "/compact keep the plan").copy(takenAt = t0)
         assertEquals(mapOf("m1" to "c1"), arrivals(listOf(c), listOf(a0, Item.Notice("c1", NoticeKind.Command, "/compact keep the plan"))))
-        assertTrue(commandRan(c, busy = false, now = t0 + 30_000))
-        // Not while the session works or waits for something first, and nothing else ever goes this way.
-        assertFalse(commandRan(c, busy = true, now = t0 + 600_000))
-        assertFalse(commandRan(m("m1", "Compact it").copy(takenAt = t0), busy = false, now = t0 + 600_000))
+        assertTrue(isCommand("/compact keep the plan") && isCommand("/clear") && isCommand("/plugin:do-it now"))
+        assertFalse(isCommand("/tmp/shot.png looks wrong") || isCommand("Compact it") || isCommand("/ is the root"))
     }
 
     @Test

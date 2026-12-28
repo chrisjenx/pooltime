@@ -67,6 +67,10 @@ data class KeptUi(
     val count: Int = 1,
     /** The session's machine, for the words. */
     val machine: String = "",
+    /** A slash command, which may leave nothing in the conversation. */
+    val command: Boolean = false,
+    /** The session's name when it was sent, for where the session itself is gone. */
+    val session: String = "",
 )
 
 /** What a [Item.Notice] is. A [TaskNote] is a notification about no one task; its [Item.Notice.from] is the summary. */

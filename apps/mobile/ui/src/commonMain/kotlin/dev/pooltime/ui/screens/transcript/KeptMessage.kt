@@ -2,6 +2,7 @@ package dev.pooltime.ui.screens.transcript
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,6 +54,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onLongClick
@@ -64,8 +66,11 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.coerceAtMost
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.outbox.HeldBy
 import dev.pooltime.core.outbox.WaitsOn
@@ -81,7 +86,15 @@ import dev.pooltime.ui.theme.Spacing
 import kotlin.math.roundToInt
 
 /** What can be done with a kept message, by its id. */
-class KeptActions(val onAgain: (String) -> Unit, val onEdit: (String) -> Unit, val onDelete: (String) -> Unit, val onCopied: () -> Unit = {})
+class KeptActions(
+    val onAgain: (String) -> Unit,
+    val onEdit: (String) -> Unit,
+    val onDelete: (String) -> Unit,
+    /** Shows the question a message waits for; null when none is open here. */
+    val onQuestion: (() -> Unit)? = null,
+    val onHold: () -> Unit = {},
+    val onCopied: () -> Unit = {},
+)
 
 /** Set by the session screen; null elsewhere (kept messages then offer nothing). */
 val LocalKeptActions = compositionLocalOf<KeptActions?> { null }
@@ -110,7 +123,7 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
             WaitsOn.Connection -> "no connection, $sends when you're back online"
             is WaitsOn.Machine -> "$sends when ${on.name} is back online"
             WaitsOn.Question -> "$sends after you answer Claude's question"
-            is WaitsOn.Another -> "couldn't reach $machine, trying again"
+            is WaitsOn.Another -> "${on.why ?: "couldn't reach $machine"}, trying again"
         }
         is Delivery.Held -> sent to when (val by = d.by) {
             HeldBy.Work -> "Claude reads $it at its next step"
@@ -124,14 +137,15 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
             Why.QuestionOver -> "that question was already answered"
             is Why.Said -> why.text.trim().trimEnd('.').ifEmpty { "this session can't take it" }
         }
-        Delivery.Unsure -> "Can't tell if it arrived" to "not sent again, so Claude doesn't get it twice"
-        Delivery.NotSeen -> "Sent, but it never showed up here" to "Claude may have missed it"
+        is Delivery.Unsure -> "Can't tell if it arrived" to (d.why?.let { w -> "$w; " }.orEmpty() + "not sent again, so Claude doesn't get it twice")
+        Delivery.NotSeen -> "Sent, but it never showed up here" to if (k.command) "a command may leave nothing to show" else "Claude may have missed it"
+        Delivery.Ended -> "Sent" to "this session was removed before it showed up here"
     }
 }
 
 private fun toneOf(d: Delivery): Tone = when (d) {
     is Delivery.Refused -> Tone.Failed
-    Delivery.Unsure, Delivery.NotSeen, Delivery.Waiting(WaitsOn.Question) -> Tone.Yours
+    is Delivery.Unsure, Delivery.NotSeen, Delivery.Waiting(WaitsOn.Question) -> Tone.Yours
     is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) Tone.Yours else Tone.Calm
     else -> Tone.Calm
 }
@@ -165,19 +179,22 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
     fun again(label: String) = Act(label) { actions?.onAgain?.invoke(k.id) }
     val buttons = when {
         actions == null || !d.stuck -> emptyList()
-        d is Delivery.Refused && d.why == Why.Gone -> listOf(delete, copy)
+        d == Delivery.Ended || (d is Delivery.Refused && d.why == Why.Gone) -> listOf(delete, copy)
         d is Delivery.Refused && d.why == Why.QuestionOver -> listOf(delete, edit, again("Send as a message"))
         d is Delivery.Refused -> listOf(delete, edit, again("Send again"))
         else -> listOf(delete, again("Send again"))
     }
     val menuActs = when {
         actions == null -> emptyList()
+        // Not before its owner answers the question.
+        d == Delivery.Waiting(WaitsOn.Question) -> listOf(copy, edit, delete)
         d is Delivery.Waiting -> listOf(copy, again("Send now"), edit, delete)
         d.stuck -> listOf(copy) + buttons.filter { it.label != copy.label }.reversed()
         else -> listOf(copy)
     }
     val (verdict, rest) = keptWords(k)
     val said = if (rest == null) verdict else "$verdict · $rest"
+    val question = actions?.onQuestion?.takeIf { d == Delivery.Held(HeldBy.Question) || d == Delivery.Waiting(WaitsOn.Question) }
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalAlignment = Alignment.End) {
         Box {
@@ -188,10 +205,10 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
                     .border(1.dp, outline, MaterialTheme.shapes.large)
                     .then(
                         if (menuActs.isEmpty()) Modifier
-                        else Modifier.pointerInput(k.id) { detectTapGestures(onLongPress = { menu = true }) },
+                        else Modifier.pointerInput(k.id) { detectTapGestures(onLongPress = { actions?.onHold?.invoke(); menu = true }) },
                     )
                     .semantics(mergeDescendants = true) {
-                        stateDescription = said
+                        stateDescription = "Your message: $said"
                         if (menuActs.isNotEmpty()) {
                             onLongClick("Message actions") { menu = true; true }
                             customActions = menuActs.map { a -> CustomAccessibilityAction(a.label) { a.run(); true } }
@@ -235,14 +252,21 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
         }
         if (k.count > 0) {
             Row(
-                Modifier.widthIn(max = 340.dp).padding(top = Spacing.xs).testTag(KEPT_LINE)
-                    .semantics(mergeDescendants = true) { if (d.stuck) liveRegion = LiveRegionMode.Polite },
+                Modifier.widthIn(max = 340.dp)
+                    .then(if (question == null) Modifier else Modifier.clickable(onClickLabel = "Show the question", onClick = question).heightIn(min = 48.dp))
+                    .padding(top = Spacing.xs).testTag(KEPT_LINE)
+                    .semantics(mergeDescendants = true) {
+                        // The bubble says the same; here for what changes for the worse, and for the tap.
+                        if (d.stuck) liveRegion = LiveRegionMode.Polite else if (question == null) hideFromAccessibility()
+                    },
             ) {
                 // Beside the first line at any font scale.
                 // A line that wraps leaves room at its start: the mark moves up to its words.
                 var start by remember { mutableStateOf(0f) }
+                // As large as the words, up to a point.
+                val markSize = with(LocalDensity.current) { 14.sp.toDp() }.coerceAtMost(24.dp)
                 val lineHeight = with(LocalDensity.current) { MaterialTheme.typography.labelMedium.lineHeight.toDp() }
-                Box(Modifier.offset { IntOffset(start.roundToInt(), 0) }.heightIn(min = lineHeight).width(14.dp), contentAlignment = Alignment.Center) { Mark(d, color) }
+                Box(Modifier.offset { IntOffset(start.roundToInt(), 0) }.heightIn(min = lineHeight).width(markSize), contentAlignment = Alignment.Center) { Mark(d, color, markSize) }
                 Spacer(Modifier.width(6.dp))
                 Text(
                     buildAnnotatedString {
@@ -257,28 +281,31 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
                 )
             }
         }
-        if (buttons.isNotEmpty()) KeptButtons(buttons, item.text)
+        if (buttons.isNotEmpty()) {
+            KeptButtons(buttons, item.text.ifBlank { if (item.images == 1) "1 image" else "${item.images} images" })
+        }
     }
 }
 
 @Composable
-private fun Mark(d: Delivery, color: Color) {
+private fun Mark(d: Delivery, color: Color, size: Dp) {
     val icon: ImageVector = when (d) {
-        Delivery.Sending -> return CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+        Delivery.Sending -> return CircularProgressIndicator(Modifier.size(size * 0.85f), color = color, strokeWidth = 1.5.dp)
         is Delivery.Waiting -> when (d.on) {
-            is WaitsOn.Machine -> return OfflineGlyph(size = 10)
-            WaitsOn.Question -> return Dot(color)
+            is WaitsOn.Machine -> return OfflineGlyph(size = (size.value * 0.7f).toInt())
+            WaitsOn.Question -> return Dot(color, size * 0.65f)
             else -> Icons.Default.Refresh
         }
-        is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) return Dot(color) else Icons.Default.Check
+        is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) return Dot(color, size * 0.65f) else Icons.Default.Check
         is Delivery.Refused -> Icons.Default.Warning
-        Delivery.Unsure, Delivery.NotSeen -> Icons.Default.Info
+        is Delivery.Unsure, Delivery.NotSeen -> Icons.Default.Info
+        Delivery.Ended -> Icons.Default.Check
     }
-    Icon(icon, null, Modifier.size(14.dp), tint = color)
+    Icon(icon, null, Modifier.size(size), tint = color)
 }
 
 @Composable
-private fun Dot(color: Color) = Box(Modifier.size(9.dp).clip(CircleShape).background(color))
+private fun Dot(color: Color, size: Dp) = Box(Modifier.size(size).clip(CircleShape).background(color))
 
 /** The buttons in a row that wraps; under each other where a large font leaves few words to a line. */
 @OptIn(ExperimentalLayoutApi::class)
@@ -288,10 +315,11 @@ private fun KeptButtons(acts: List<Act>, text: String) {
         TextButton(
             onClick = a.run,
             // The same buttons under several messages: a screen reader says whose they are.
-            modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "${a.label}: ${text.take(30)}" },
+            modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "${a.label}: ${if (text.length > 30) text.take(30) + "…" else text}" },
         ) { Text(a.label, maxLines = 1, color = if (a.destroys) MaterialTheme.colorScheme.error else Color.Unspecified) }
     }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
+    // The last label ends where the bubble does.
+    BoxWithConstraints(Modifier.fillMaxWidth().offset(x = 12.dp)) {
         if (maxWidth / LocalDensity.current.fontScale < 260.dp) {
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) { for (a in acts) button(a) }
         } else {

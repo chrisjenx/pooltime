@@ -2,6 +2,7 @@ package dev.pooltime.core.outbox
 
 import app.cash.sqldelight.db.SqlDriver
 import dev.pooltime.core.db.PooltimeDb
+import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.FleetSession
@@ -66,6 +67,11 @@ class Outbox(
     /** When each may go again (ms); at once when it isn't here. */
     private val due = HashMap<String, Long>()
 
+    /** When the owner sent each, or wanted it sent now: for a moment it goes whatever is known of the session. */
+    private val asked = HashMap<String, Long>()
+
+    private fun justAsked(id: String): Boolean = asked[id]?.let { clock() - it < JUST_MS } == true
+
     /** Since when a session has been missing from the live list. */
     private val missing = HashMap<String, Long>()
     private var link: Link = Link.Idle
@@ -77,6 +83,7 @@ class Outbox(
                 link = s.link
                 if (back) due.clear()
                 s.snapshot?.let(::follow)
+                if (link == Link.Live && !s.cached) s.snapshot?.let(::forget)
                 kickAll(back)
             }
         }
@@ -97,6 +104,7 @@ class Outbox(
         val m = message.copy(images = images.size)
         store(m, images)
         _messages.value += m
+        if (m.tries == 0) asked[m.id] = clock()
         kick(m.session)
         return m
     }
@@ -109,23 +117,23 @@ class Outbox(
     /**
      * Send message [id] again because the owner says so. One that may have arrived keeps its id
      * where that makes sure it is delivered once; any other is a new message, for words that are not
-     * yet in the conversation ([known], and [after] its last row).
+     * yet in the conversation ([known], and [after] its last row). It stays the answer to question
+     * [open] when that is still the one it was for.
      */
-    fun again(id: String, known: Set<String> = emptySet(), after: String? = null) {
+    fun again(id: String, known: Set<String> = emptySet(), after: String? = null, open: String? = null) {
         val m = find(id) ?: return
         if (m.state == OutState.Sending) return
         due.remove(id)
         if (m.state == OutState.Waiting || (m.state == OutState.Unsure && once(m.session))) {
             save(m.copy(state = OutState.Waiting, why = null))
+            asked[id] = clock()
             kick(m.session)
             return
         }
         val images = imagesOf(id)
-        val fresh = OutMessage(
-            newId(), m.session, m.job, m.name, m.text, createdAt = clock(),
-            // Not an answer any more: its question may be over. Now it is words for the session.
-            known = m.known + known, after = after ?: m.after,
-        )
+        val now = OutMessage(newId(), m.session, m.job, m.name, m.text, createdAt = clock(), known = m.known + known, after = after ?: m.after)
+        // Otherwise not an answer any more, but words for the session.
+        val fresh = if (m.card != null && m.card == open) now.copy(card = m.card, plan = m.plan, dialog = m.dialog, answers = m.answers) else now
         add(fresh, images)
         delete(id)
     }
@@ -137,12 +145,16 @@ class Outbox(
             q.deleteMessage(id)
         }
         due.remove(id)
+        asked.remove(id)
         _messages.value = _messages.value.filterNot { it.id == id }
     }
 
-    /** Take message [id] back from here, with its images: null once it is on its way or with the session. */
-    fun takeBack(id: String): Kept? {
-        val m = find(id)?.takeIf { it.state != OutState.Sending } ?: return null
+    /**
+     * Take message [id] back from here, with its images: null once it is on its way or with the
+     * session. [taken]: also one the session took, since it never showed up there.
+     */
+    fun takeBack(id: String, taken: Boolean = false): Kept? {
+        val m = find(id)?.takeIf { it.state != OutState.Sending && (taken || it.state != OutState.Taken) } ?: return null
         val out = Kept(m, imagesOf(id))
         delete(id)
         return out
@@ -173,9 +185,21 @@ class Outbox(
         for (m in _messages.value) if (m.session == session && !m.known.containsAll(taken)) save(m.copy(known = m.known + taken))
     }
 
+    /** These rows said the same as message [id] before the session could have it: none is it. */
+    fun notThese(id: String, rows: Set<String>) {
+        val m = find(id)?.takeUnless(::mayBeThere) ?: return
+        if (!m.known.containsAll(rows)) save(m.copy(known = m.known + rows))
+    }
+
     /** The question [m] answers was answered by someone else, or the session went on without it. */
     fun over(m: OutMessage) {
         if (find(m.id)?.state != OutState.Sending) update(m.id) { it.copy(state = OutState.Refused, why = OVER) }
+    }
+
+    /** Whether the conversation, read since, still lacks message [id] though it should have it: the session list says so too. */
+    fun unseen(id: String, yes: Boolean) {
+        val m = find(id)?.takeIf { it.state == OutState.Taken && (it.why == UNSEEN) != yes } ?: return
+        save(m.copy(why = if (yes) UNSEEN else null))
     }
 
     /** Leaving the fleet forgets everything meant for it. */
@@ -183,6 +207,7 @@ class Outbox(
         senders.values.forEach { it.cancel() }
         senders.clear()
         due.clear()
+        asked.clear()
         db.transaction {
             q.deleteAllImages()
             q.deleteAllMessages()
@@ -210,6 +235,14 @@ class Outbox(
         }
     }
 
+    /** One a session took goes some time after that session did: nobody can look it up there any more. */
+    private fun forget(snap: Snapshot) {
+        for (m in _messages.value) {
+            if (m.state != OutState.Taken || clock() - (m.takenAt ?: m.createdAt) < FORGET_MS) continue
+            if (snap.sessions.none { it.sessionId == m.session } && offlineMark(snap, m.session) == null) delete(m.id)
+        }
+    }
+
     private fun kickAll(wakeUp: Boolean) {
         for (s in _messages.value.filter { it.state == OutState.Waiting }.mapTo(LinkedHashSet()) { it.session }) {
             if (wakeUp) wake[s]?.trySend(Unit)
@@ -226,6 +259,11 @@ class Outbox(
         senders[session] = scope.launch {
             while (true) {
                 val waiting = _messages.value.filter { it.session == session && it.state == OutState.Waiting }
+                val late = session(session)?.let { s -> waiting.firstOrNull { answerTooLate(it, s, first = justAsked(it.id)) } }
+                if (late != null && fresh()) {
+                    over(late)
+                    continue
+                }
                 // An answer goes before what waits for its question.
                 val m = waiting.firstOrNull { !heldByQuestion(it, session(session)) } ?: break
                 if (!mayGo(m)) break // Until the sessions' state changes.
@@ -252,9 +290,10 @@ class Outbox(
     private fun mayGo(m: OutMessage): Boolean {
         val s = fleet.value
         if (offlineMark(s.snapshot, m.session) != null) return false
-        // The first try goes whatever is known of the connection; later ones while the app looks.
-        if (s.link == Link.Idle) return m.tries == 0
-        if (s.link != Link.Live || s.cached || session(m.session) != null) {
+        // Its owner has just sent it, seeing the session. Any other waits for the server's word on
+        // the session: it may ask something by now, or have moved.
+        if (!fresh()) return justAsked(m.id)
+        if (session(m.session) != null) {
             missing.remove(m.session)
             return true
         }
@@ -268,33 +307,36 @@ class Outbox(
             }
         } else {
             missing.remove(m.session)
-            save(m.copy(state = OutState.Refused, why = GONE))
-            kickAll(false)
+            for (w in _messages.value) if (w.session == m.session && w.state == OutState.Waiting) save(w.copy(state = OutState.Refused, why = GONE))
         }
         return false
     }
 
+    /** What is known of the sessions is the server's, and current. */
+    private fun fresh(): Boolean = fleet.value.let { it.link == Link.Live && !it.cached }
+
     private suspend fun attempt(m: OutMessage) {
+        asked.remove(m.id)
         if (m.maybe && !once(m.session)) {
             save(m.copy(state = OutState.Unsure))
             return
         }
         val now = clock()
         // Until it is answered it may have arrived, also when the app is killed meanwhile.
-        save(m.copy(state = OutState.Sending, tries = m.tries + 1, firstTry = m.firstTry ?: now, maybe = true))
+        save(m.copy(state = OutState.Sending, tries = m.tries + 1, firstTry = m.firstTry?.takeIf { m.maybe } ?: now, maybe = true))
         try {
-            val ago = m.firstTry?.takeIf { m.tries > 0 }?.let { maxOf(0, now - it) }
+            val ago = m.firstTry?.takeIf { m.maybe }?.let { maxOf(0, now - it) }
             val out = send(m, imagesOf(m.id), ago)
             update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = out.result.error, maybe = false) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val why = e.message
+            val why = reasonOf(e)
             when (failureOf(e)) {
                 Failure.NotSent -> later(m) { it.copy(state = OutState.Waiting, why = why, maybe = m.maybe) }
                 Failure.Maybe -> if (once(m.session)) later(m) { it.copy(state = OutState.Waiting, why = why) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
-                Failure.Final -> update(m.id) { it.copy(state = OutState.Refused, why = why) }
-                Failure.Over -> update(m.id) { it.copy(state = OutState.Refused, why = OVER) }
+                Failure.Final -> update(m.id) { it.copy(state = OutState.Refused, why = why, maybe = m.maybe) }
+                Failure.Over -> update(m.id) { it.copy(state = OutState.Refused, why = OVER, maybe = m.maybe) }
             }
         }
     }
@@ -308,6 +350,7 @@ class Outbox(
     fun now(id: String) {
         val m = find(id)?.takeIf { it.state == OutState.Waiting } ?: return
         due.remove(id)
+        asked[id] = clock()
         kick(m.session)
     }
 
@@ -315,11 +358,29 @@ class Outbox(
         /** [OutMessage.why] of a message whose session is no longer in the fleet. */
         const val GONE = "gone"
 
+        /** [OutMessage.why] of a message the server didn't take because it doesn't know this device any more. */
+        const val LOCKED = "locked"
+
+        private const val JUST_MS = 10_000L
+        private const val FORGET_MS = 7 * 24 * 3_600_000L
+
+        /** [OutMessage.why] of a message its session took and the conversation doesn't show. */
+        const val UNSEEN = "unseen"
+
         /** [OutMessage.why] of an answer to a question that is over. */
         const val OVER = "over"
 
         private val BACKOFF = longArrayOf(1_000, 3_000, 10_000, 30_000, 60_000)
     }
+}
+
+/** What the server or the machine said about a failed try; null when none of them said anything. */
+private fun reasonOf(e: Exception): String? = when (e) {
+    is ApiError.Unauthorized -> Outbox.LOCKED
+    // "mini-1: could not send the reply": where is plain from the session.
+    is ApiError.Server -> e.message?.let { if (e.status == 200) it.substringAfter(": ") else it }?.trim()?.trimEnd('.')
+    is ApiError.Forbidden -> e.message
+    else -> null
 }
 
 /** The outbox of the sessions in [repo]. */

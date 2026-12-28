@@ -5,6 +5,9 @@ import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.outbox.HeldBy
+import dev.pooltime.core.outbox.KeptNote
+import dev.pooltime.core.outbox.Outbox
+import dev.pooltime.core.outbox.keptNotes
 import dev.pooltime.core.outbox.WaitsOn
 import dev.pooltime.core.outbox.Why
 import dev.pooltime.core.repo.ConnectionRepository
@@ -28,7 +31,6 @@ import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -71,21 +73,26 @@ class PendingReplyTest {
         val sent = ArrayList<JsonObject>()
         var answer: suspend MockRequestHandleScope.() -> HttpResponseData = { respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, json) }
         val messages = ArrayList<String>()
+        val undos = ArrayList<SessionDetailViewModel.Undo>()
+        private fun snapshot(): String {
+            val caps = if (once) """["reply","reply_once"]""" else """["reply"]"""
+            return """{"machines":[{"name":"mini-1","online":true,"capabilities":$caps}],"server_capabilities":$caps,"sessions":[{"session_id":"s1","job_id":"j1","machine":"mini-1","name":"tidy-up",$session}]}"""
+        }
         private val engine = testEngine(scope.testScheduler) { req ->
             val path = req.url.encodedPath
-            val caps = if (once) """["reply","reply_once"]""" else """["reply"]"""
             when {
-                path.endsWith("/events") -> awaitCancellation()
+                path.endsWith("/events") -> {
+                    val stream = ByteChannel(autoFlush = true)
+                    stream.writeStringUtf8("event: snapshot\ndata: ${snapshot()}\n\n")
+                    respond(stream, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
+                }
                 path.endsWith("/transcript") -> {
                     // Stays open, as the server's does.
                     val stream = ByteChannel(autoFlush = true)
                     stream.writeStringUtf8("event: history\ndata: {\"entries\":[${rows.joinToString(",")}]}\n\n")
                     respond(stream, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
                 }
-                req.method == HttpMethod.Get -> respond(
-                    """{"machines":[{"name":"mini-1","online":true,"capabilities":$caps}],"server_capabilities":$caps,"sessions":[{"session_id":"s1","job_id":"j1","machine":"mini-1","name":"tidy-up",$session}]}""",
-                    HttpStatusCode.OK, json,
-                )
+                req.method == HttpMethod.Get -> respond(snapshot(), HttpStatusCode.OK, json)
                 else -> {
                     sent += Json.parseToJsonElement((req.body as OutgoingContent.ByteArrayContent).bytes().decodeToString()).jsonObject
                     answer()
@@ -95,10 +102,14 @@ class PendingReplyTest {
         private val conn = ConnectionRepository(CredentialStore(MemoryStore()).apply { save(creds) }) { s, _, t -> FleetApi(engine, s, t) }
         val repo = SessionsRepository(conn, scope.backgroundScope, clock = { scope.testScheduler.currentTime })
         private val drafts = DraftStore(testDriver(), scope.backgroundScope)
-        val vm = SessionDetailViewModel("s1", repo, conn, drafts, compute = StandardTestDispatcher(scope.testScheduler), clock = { scope.testScheduler.currentTime })
+        val outbox = Outbox(testDriver(), repo, scope.backgroundScope) { scope.testScheduler.currentTime }
+        val vm = SessionDetailViewModel(
+            "s1", repo, conn, drafts, compute = StandardTestDispatcher(scope.testScheduler), clock = { scope.testScheduler.currentTime }, outbox = outbox,
+        )
 
         init {
             scope.backgroundScope.launch { vm.messages.collect { messages += it } }
+            scope.backgroundScope.launch { vm.undo.collect { undos += it } }
         }
 
         suspend fun open() {
@@ -108,9 +119,15 @@ class PendingReplyTest {
         }
 
         /** The next snapshot, once a reply's own guess at the session's state is over. */
-        suspend fun report() {
+        fun report() {
             settle(5_000)
-            repo.refresh()
+            again()
+        }
+
+        /** The stream anew: it starts with a snapshot. */
+        fun again() {
+            repo.stop()
+            repo.start()
             settle()
         }
 
@@ -200,6 +217,8 @@ class PendingReplyTest {
         assertEquals(1, kept.size)
         settle(120_000)
         assertEquals(Delivery.NotSeen, kept.single().kept!!.delivery)
+        // The session list says so too.
+        assertEquals(KeptNote.Kind.Unsure, keptNotes(outbox.messages.value).values.single().kind)
         assertEquals(1, sent.size)
         // Sent again by its owner.
         vm.sendAgain(kept.single().kept!!.id)
@@ -224,8 +243,7 @@ class PendingReplyTest {
         assertEquals(0, sent.size)
         assertEquals(Delivery.Waiting(WaitsOn.Question), kept.single().kept!!.delivery)
         session = """"state":"working""""
-        repo.refresh()
-        settle()
+        again()
         assertEquals("Also rename the tab", sent.single()["text"]!!.jsonPrimitive.content)
         assertNull(sent.single()["dialog"])
     }
@@ -237,13 +255,13 @@ class PendingReplyTest {
         scope.backgroundScope.launch { vm.undo.collect { undo += it } }
         send("Ship it")
         settle()
-        assertEquals(Delivery.Unsure, kept.single().kept!!.delivery)
+        assertEquals(Delivery.Unsure("no"), kept.single().kept!!.delivery)
         vm.deleteKept(kept.single().kept!!.id)
         settle(1)
         assertEquals(emptyList(), kept)
         undo.single().undo()
         settle()
-        assertEquals(listOf("Ship it" to Delivery.Unsure), kept.map { it.text to it.kept!!.delivery })
+        assertEquals(listOf("Ship it" to Delivery.Unsure("no")), kept.map { it.text to it.kept!!.delivery })
         assertEquals(1, sent.size)
     }
 
@@ -268,6 +286,39 @@ class PendingReplyTest {
         settle(1)
         assertEquals("[Image #1] also", vm.ui.value.reply)
         assertEquals("[Image #1] as in this", kept.single().text)
+    }
+
+    private val offline: suspend MockRequestHandleScope.() -> HttpResponseData =
+        { respond("""{"error":"machine mini-1 is offline (or still reconnecting)"}""", HttpStatusCode.NotFound, json) }
+
+    /** Words typed while a question was open are not on its card: they must not go with it. */
+    @Test
+    fun editingWhatWasTypedToAQuestionPutsItInTheComposer() = rig(listOf(asks), """"state":"blocked"""") {
+        answer = offline
+        send("Neither, do the logo first")
+        settle(1)
+        vm.editKept(kept.single().kept!!.id)
+        settle(1)
+        assertEquals("Neither, do the logo first", vm.ui.value.reply)
+        assertEquals(emptyList(), kept)
+        assertNotNull(vm.transcript.value.question)
+    }
+
+    @Test
+    fun undoingAnEditIsOverOnceItIsSent() = rig {
+        answer = offline
+        send("One")
+        settle(1)
+        vm.onComposer("Two", 3)
+        vm.editKept(kept.single().kept!!.id)
+        settle(1)
+        assertEquals("One\n\nTwo", vm.ui.value.reply)
+        vm.sendReply()
+        settle(1)
+        undos.single().undo()
+        settle(1)
+        assertEquals("", vm.ui.value.reply)
+        assertEquals(listOf("One\n\nTwo"), kept.map { it.text })
     }
 
     @Test

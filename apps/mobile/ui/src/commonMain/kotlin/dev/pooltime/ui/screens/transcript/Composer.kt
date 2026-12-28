@@ -102,6 +102,7 @@ import dev.pooltime.core.transcript.Suggestion
 import dev.pooltime.core.transcript.SuggestionKind
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.outbox.DialogAnswer
+import dev.pooltime.core.outbox.PLAN_APPROVED
 import dev.pooltime.core.outbox.dialogAnswers
 import dev.pooltime.core.transcript.answerText
 import dev.pooltime.core.transcript.questionsOf
@@ -126,7 +127,8 @@ import androidx.compose.foundation.layout.FlowRow
  * with [top] above its field, the field shown only when `showField`. [onReplyInChat] runs once the
  * field is back (to focus it). [startFolded]: a card that appears while the user types in the
  * composer starts folded, so the field does not vanish under their fingers. [savedPicks] and
- * [onPicks] keep the question's picks outside the card (see [QuestionCard]).
+ * [onPicks] keep the question's picks outside the card (see [QuestionCard]). Raising [unfold] opens a
+ * folded card.
  */
 @Composable
 fun AskOrReply(
@@ -139,12 +141,15 @@ fun AskOrReply(
     onReplyInChat: () -> Unit = {},
     savedPicks: (callId: String) -> QuestionDraft? = { null },
     onPicks: (QuestionDraft) -> Unit = {},
+    unfold: Int = 0,
     noCard: @Composable () -> Unit = {},
     composer: @Composable (showField: Boolean, top: @Composable () -> Unit) -> Unit,
 ) {
     val card = question ?: plan
     val fold = rememberSaveable(card?.id) { mutableStateOf(startFolded) }
     val open = card != null && !fold.value
+    val asked = remember { unfold }
+    if (unfold > asked) LaunchedEffect(unfold) { fold.value = false }
     var replyAsked by remember { mutableIntStateOf(0) }
     val reply: () -> Unit = {
         fold.value = true
@@ -507,7 +512,7 @@ fun PlanCard(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 6.dp),
             ) {
                 OutlinedButton(onClick = { feedback = "" }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Keep planning") }
-                Button(onClick = { onAnswer("Yes, go ahead with the plan.", emptyList()) }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Approve") }
+                Button(onClick = { onAnswer(PLAN_APPROVED, emptyList()) }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Approve") }
             }
         }
     }

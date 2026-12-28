@@ -7,6 +7,7 @@ import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.NoticeKind
 import dev.pooltime.core.transcript.Picks
 import dev.pooltime.core.transcript.Question
+import dev.pooltime.core.transcript.questionsOf
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -55,6 +56,7 @@ data class OutMessage(
     @SerialName("created_at") val createdAt: Long,
     val state: OutState = OutState.Waiting,
     val tries: Int = 0,
+    /** When it was first sent in a way that may have arrived. */
     @SerialName("first_try") val firstTry: Long? = null,
     /** A try before this one may have arrived. */
     val maybe: Boolean = false,
@@ -68,11 +70,19 @@ data class OutMessage(
     /** The question dialog it is for, and the answer to each of its questions. */
     val dialog: String? = null,
     val answers: List<DialogAnswer> = emptyList(),
+    /** The session waited for its owner when this was written, so it may be meant for that. */
+    val asked: Boolean = false,
     /** Prompts it can't be: those that said the same before it was sent, or were another message. */
     val known: Set<String> = emptySet(),
-    /** The conversation's last row when it was sent; null when none was loaded. */
+    /** The conversation's last row when it was sent; null when the server's wasn't loaded. */
     val after: String? = null,
 )
+
+/** Whether the session may have [m]: only then can its conversation show it. */
+fun mayBeThere(m: OutMessage): Boolean = m.maybe || m.state == OutState.Sending || m.state == OutState.Unsure || m.state == OutState.Taken
+
+/** What the plan card sends for its Approve. */
+const val PLAN_APPROVED = "Yes, go ahead with the plan."
 
 /** [picks] as an answer to each of [questions] that has one. */
 fun dialogAnswers(questions: List<Question>, picks: Picks): List<DialogAnswer> = questions.mapIndexedNotNull { i, q ->
@@ -106,7 +116,7 @@ fun failureOf(e: Throwable): Failure = when {
         e.code == MOVED_ON || e.code == ANSWERED_FIRST -> Failure.Over
         // The session isn't listed: its machine may be on its way back ([Outbox] says when it is gone).
         e.status == 404 || e.status == 429 -> Failure.NotSent
-        e.status == 200 || e.status == 408 || e.status == 409 || e.status >= 500 -> Failure.Maybe
+        e.status == 200 || e.status == 408 || e.status >= 500 -> Failure.Maybe
         else -> Failure.Final
     }
     else -> Failure.Maybe
@@ -119,8 +129,11 @@ private const val ANSWERED_FIRST = "answered_first"
 /** How much this device's clock and a machine's may differ. */
 private const val SKEW_MS = 5 * 60_000L
 
-/** A slash command may leave nothing in the conversation: this long after it was taken, it ran. */
-const val COMMAND_SETTLES_MS = 30_000L
+/** `/compact keep the plan`, not `/tmp/shot.png looks wrong`. */
+private val COMMAND = Regex("""^/[A-Za-z][\w:.-]*(\s|$)""")
+
+/** Whether [text] is a slash command, which may leave nothing in the conversation. */
+fun isCommand(text: String): Boolean = COMMAND.containsMatchIn(text)
 
 /** Text as compared between a message and the conversation: image tags out, whitespace collapsed. */
 private fun norm(text: String): String =
@@ -154,38 +167,55 @@ fun saying(items: List<Item>, text: String): Set<String> {
 
 /**
  * Whether the prompt [row] is [text] as Claude Code or the agent wrote it differently: with a
- * secret masked, a long paste cut short, or a word changed (a tag's path). Two messages that only
- * say much the same are not: one of them would be taken for delivered.
+ * secret masked, a long paste cut short, or a tag's path changed. Two messages that only say much
+ * the same are not: one of them would be taken for delivered.
  */
 private fun rewritten(text: String, row: String): Boolean {
-    val said = norm(text).split(' ').filter { it.isNotEmpty() }
-    val there = norm(row).split(' ').filter { it.isNotEmpty() }
+    val said = norm(text)
+    val there = norm(row)
     if (said.isEmpty() || there.isEmpty()) return false
-    val left = said.groupingBy { it }.eachCount().toMutableMap()
-    val same = there.count { w ->
-        val n = left[w] ?: 0
-        if (n > 0) left[w] = n - 1
-        n > 0
-    }
-    val most = maxOf(said.size, there.size)
-    return when {
-        HIDDEN in row -> same * 10 >= there.size * 5 || most <= 3
-        there.size >= CUT_WORDS && said.size > there.size -> same * 10 >= there.size * 9
-        else -> most >= 10 && same * 10 >= most * 9
-    }
+    if (HIDDEN in there) return masked(said, there)
+    val a = said.split(' ')
+    val b = there.split(' ')
+    if (b.size >= CUT_WORDS && a.size > b.size) return a.subList(0, b.size - 1) == b.subList(0, b.size - 1)
+    val left = HashMap<String, Int>()
+    for (w in a) left[w] = (left[w] ?: 0) + 1
+    for (w in b) left[w] = (left[w] ?: 0) - 1
+    val differ = left.filterValues { it != 0 }
+    // Only what stands for a file.
+    return a.size >= 3 && differ.values.sumOf { if (it < 0) -it else it } * 4 <= a.size + b.size &&
+        differ.keys.all { w -> w.any { it == '/' || it == '[' || it == ']' } }
 }
+
+/** Whether [there] is [said] with parts of it masked: what isn't masked is all there, in order. */
+private fun masked(said: String, there: String): Boolean {
+    val parts = there.split(HIDDEN)
+    if (parts.all { it.isBlank() }) return ' ' !in said && said.length >= SECRET_LENGTH
+    if (!said.startsWith(parts.first())) return false
+    var at = parts.first().length
+    for (p in parts.drop(1).dropLast(1)) {
+        val i = said.indexOf(p, at + 1)
+        if (i < 0) return false
+        at = i + p.length
+    }
+    val end = parts.last()
+    return said.length > at + end.length && said.endsWith(end)
+}
+
+/** Nothing shorter is masked as a secret. */
+private const val SECRET_LENGTH = 8
 
 /** No shorter text is cut short. */
 private const val CUT_WORDS = 100
 
 /**
  * Which of [messages] (one session's, oldest first) the conversation [items] shows, each with the
- * row that is it. Only what was sent at least once can be there. A row counts once, and never one
+ * row that is it. Only what the session may have can be there. A row counts once, and never one
  * from before the message was sent: rows after [OutMessage.after], or, where that one isn't loaded,
- * rows no older than the message.
+ * rows no older than the message; and for one that waited first, none from before it went.
  */
 fun arrivals(messages: List<OutMessage>, items: List<Item>): Map<String, String> {
-    val sent = messages.filter { it.tries > 0 }
+    val sent = messages.filter(::mayBeThere)
     if (sent.isEmpty() || items.isEmpty()) return emptyMap()
     val index = HashMap<String, Int>(items.size)
     items.forEachIndexed { i, it -> index[it.key] = i }
@@ -193,9 +223,12 @@ fun arrivals(messages: List<OutMessage>, items: List<Item>): Map<String, String>
     fun rows(m: OutMessage): List<Item> {
         val at = m.after?.let(index::get)
         val new = if (at != null) items.subList(at + 1, items.size) else items.filter { i -> atOf(i)?.let { it >= m.createdAt - SKEW_MS } == true }
-        return new.filter { it.key !in m.known && it.key !in out.values && promptText(it) != null }
+        val went = m.firstTry?.takeIf { it - m.createdAt > SKEW_MS }
+        return new.filter { i ->
+            i.key !in m.known && i.key !in out.values && promptText(i) != null && (went == null || atOf(i)?.let { it >= went - SKEW_MS } != false)
+        }
     }
-    for (m in sent) if (m.dialog != null) answerRow(m, items)?.let { out[m.id] = it }
+    for (m in sent) if (m.card != null) answerRow(m, items)?.let { out[m.id] = it }
     // A message's own words first, so none takes another's prompt.
     for (m in sent) if (m.id !in out) rows(m).firstOrNull { norm(promptText(it)!!) == norm(m.text) && hasImages(m, it) }?.let { out[m.id] = it.key }
     for (m in sent) if (m.id !in out) rows(m).firstOrNull { rewritten(m.text, promptText(it)!!) }?.let { out[m.id] = it.key }
@@ -206,14 +239,41 @@ fun arrivals(messages: List<OutMessage>, items: List<Item>): Map<String, String>
 private fun hasImages(m: OutMessage, row: Item): Boolean =
     norm(m.text).isNotEmpty() || (row is Item.UserText && (row.images > 0 || IMAGE_TAG.containsMatchIn(row.text)))
 
-/** The row of the question [m] answers, once its result has what [m] said. */
+/** The row of the question or plan [m] answers, once its result has what [m] said. */
 private fun answerRow(m: OutMessage, items: List<Item>): String? {
-    val row = items.lastOrNull { it is Item.Tool && it.call.id == m.dialog } as? Item.Tool ?: return null
+    val row = items.lastOrNull { it is Item.Tool && it.call.id == m.card } as? Item.Tool ?: return null
     val result = row.call.result ?: return null
-    val there = norm(result.text)
-    val said = if (m.answers.isEmpty()) listOf(m.text) else m.answers.flatMap { it.picked + listOfNotNull(it.words) }
-    val all = said.all { norm(it) in there }
-    return row.key.takeIf { all || (result.truncated && m.state == OutState.Taken) }
+    // A plan's result doesn't repeat an approval.
+    if (m.plan) return row.key.takeIf { m.state == OutState.Taken || norm(m.text) in norm(result.text) }
+    if (result.truncated && m.state == OutState.Taken) return row.key
+    val given = answersIn(norm(result.text), questionsOf(row.call.input).map { norm(it.question) })
+    val mine = if (m.answers.isEmpty()) {
+        given.isNotEmpty() && given.values.any { says(it, norm(m.text)) }
+    } else {
+        m.answers.all { a ->
+            val its = given[norm(a.question)] ?: return@all false
+            (a.picked + listOfNotNull(a.words)).all { says(its, norm(it)) }
+        }
+    }
+    return row.key.takeIf { mine }
+}
+
+/** What [result] says was answered to each of [questions]: `"Which color?"="Red"`. */
+private fun answersIn(result: String, questions: List<String>): Map<String, String> {
+    val starts = questions.mapNotNull { q -> "\"$q\"=".let { k -> result.indexOf(k).takeIf { it >= 0 }?.let { Triple(q, it, it + k.length) } } }.sortedBy { it.second }
+    return starts.mapIndexed { i, (q, _, from) -> q to result.substring(from, starts.getOrNull(i + 1)?.second ?: result.length) }.toMap()
+}
+
+/** Whether the answer [its] has [words] as one of its parts: `Red` in `"Blue, Red"`, not in `"Dark Red"`. */
+private fun says(its: String, words: String): Boolean {
+    if (HIDDEN in its) return true
+    var i = its.indexOf(words)
+    while (i >= 0) {
+        val end = i + words.length
+        if ((i == 0 || its[i - 1] == '"' || its.startsWith(", ", i - 2)) && (end == its.length || its[end] == '"' || its[end] == ',')) return true
+        i = its.indexOf(words, i + 1)
+    }
+    return false
 }
 
 /** Whether [items] reach back to when [m] was sent, so that it would be there if it had arrived. */
@@ -221,11 +281,7 @@ fun reaches(m: OutMessage, items: List<Item>): Boolean =
     (m.after != null && items.any { it.key == m.after }) ||
         items.firstNotNullOfOrNull(::atOf)?.let { it < m.createdAt - SKEW_MS } == true
 
-/** Whether [m] is a slash command the session ran: it may leave nothing in the conversation. */
-fun commandRan(m: OutMessage, busy: Boolean, now: Long): Boolean =
-    m.state == OutState.Taken && m.card == null && m.text.startsWith("/") && !busy && now - (m.takenAt ?: now) >= COMMAND_SETTLES_MS
-
 /** The conversation shows [m]'s question answered, and not by [m]: it can't be the answer any more. */
 fun answeredElsewhere(m: OutMessage, items: List<Item>): Boolean =
-    m.dialog != null && (m.state == OutState.Waiting || m.state == OutState.Unsure) &&
-        items.any { it is Item.Tool && it.call.id == m.dialog && !it.call.running }
+    m.card != null && (m.state == OutState.Waiting || m.state == OutState.Unsure) &&
+        items.any { it is Item.Tool && it.call.id == m.card && !it.call.running }

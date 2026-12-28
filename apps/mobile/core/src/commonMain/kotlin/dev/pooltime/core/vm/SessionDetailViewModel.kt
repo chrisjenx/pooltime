@@ -69,11 +69,15 @@ import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.outbox.OutMessage
 import dev.pooltime.core.outbox.OutState
 import dev.pooltime.core.outbox.Outbox
+import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.outbox.SHOWS_WITHIN_MS
 import dev.pooltime.core.outbox.Surroundings
 import dev.pooltime.core.outbox.answeredElsewhere
 import dev.pooltime.core.outbox.arrivals
-import dev.pooltime.core.outbox.commandRan
+import dev.pooltime.core.outbox.PLAN_APPROVED
+import dev.pooltime.core.outbox.asksOwner
+import dev.pooltime.core.outbox.mayBeThere
+import dev.pooltime.core.outbox.stuck
 import dev.pooltime.core.outbox.deliveryOf
 import dev.pooltime.core.outbox.keptItems
 import dev.pooltime.core.outbox.reaches
@@ -266,6 +270,10 @@ class SessionDetailViewModel(
     /** Bumped when a kept message's words may change with nothing but time passing. */
     private val tick = MutableStateFlow(0)
 
+    /** The session has left the fleet, as [ui] says. */
+    @kotlin.concurrent.Volatile
+    private var goneNow = false
+
     /** Of [all] kept messages, this session's. */
     private fun mine(all: List<OutMessage>): List<OutMessage> = all.filter { it.session == currentId || it.session == sessionId }
 
@@ -322,7 +330,7 @@ class SessionDetailViewModel(
         val offlineAt = offlineMark(sessions.snapshot, follower.id)
         val waiting = keptItems(kept, session?.machine ?: follower.last?.machine.orEmpty()) { m ->
             val reaches = t.loaded && !t.cached && (t.before == null || reaches(m, items))
-            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now))
+            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now, goneNow))
         }
         run {
             val subs = b.subagents
@@ -359,6 +367,11 @@ class SessionDetailViewModel(
         .stateIn(viewModelScope, SharingStarted.Eagerly, TranscriptUi())
 
     init {
+        viewModelScope.launch {
+            transcript.collect { t ->
+                for (i in t.items) if (i is Item.UserText) i.kept?.let { outbox.unseen(it.id, it.delivery == Delivery.NotSeen) }
+            }
+        }
         viewModelScope.launch { combine(built, outbox.messages, transcriptRepo.state, repo.state, tick) { b, all, t, _, _ -> Triple(b, mine(all), t) }.collect { (b, sent, t) -> settle(b.items, sent, t) } }
     }
 
@@ -374,11 +387,9 @@ class SessionDetailViewModel(
         val arrived = arrivals(sent, items)
         for ((session, of) in sent.filter { it.id in arrived }.groupBy { it.session }) outbox.arrived(session, of.associate { it.id to arrived.getValue(it.id) })
         val left = sent.filter { it.id !in arrived }
-        val s = repo.state.value.snapshot?.let { follower.peek(listed(it)) }
-        val busy = s == null || needsInput(s) || runningTurn(s)
         for (m in left) {
-            if (commandRan(m, busy, clock())) outbox.delete(m.id)
-            else if (t.loaded && !t.cached && answeredElsewhere(m, items)) outbox.over(m)
+            if (!mayBeThere(m)) outbox.notThese(m.id, saying(items, m.text))
+            if (t.loaded && !t.cached && answeredElsewhere(m, items)) outbox.over(m)
         }
         // Sent long ago: it may be on an older page.
         val tried = left.filter { it.tries > 0 && it.state != OutState.Refused }
@@ -540,6 +551,10 @@ class SessionDetailViewModel(
         val offline = found.session?.let { offlineMark(s.snapshot, it) }
         // Missing but not gone yet: still shown as last seen (its new id may come next snapshot).
         val session = found.session ?: follower.last.takeUnless { found.gone }
+        if (goneNow != found.gone) {
+            goneNow = found.gone
+            tick.update { it + 1 }
+        }
         val machine = session?.let { ss -> s.snapshot?.machines?.firstOrNull { it.name == ss.machine } }
         val attachments = attachmentsOf(l.images, l.files, live) { upload?.canRetry(it) == true }
         l.copy(
@@ -645,7 +660,9 @@ class SessionDetailViewModel(
                     outbox.id(), currentId, s?.jobId.orEmpty(), s?.name.orEmpty(), text, createdAt = clock(),
                     card = t.question?.id ?: t.plan?.id, plan = t.question == null && t.plan != null,
                     dialog = t.question?.id, answers = answers,
-                    known = saying(items, text), after = items.lastOrNull()?.key,
+                    asked = s?.let(::asksOwner) == true,
+                    // This device's own copy may lack what came since: the time tells then.
+                    known = saying(items, text), after = items.lastOrNull()?.key?.takeIf { t.loaded && !t.cached },
                 ),
                 images,
             )
@@ -662,7 +679,8 @@ class SessionDetailViewModel(
         val m = outbox.messages.value.firstOrNull { it.id == id } ?: return
         if (m.state == OutState.Waiting) return outbox.now(id)
         val items = shown()
-        outbox.again(id, saying(items, m.text), items.lastOrNull()?.key)
+        val t = transcript.value
+        outbox.again(id, saying(items, m.text), items.lastOrNull()?.key?.takeIf { t.loaded && !t.cached }, (openQuestion(items) ?: openPlan(items))?.id)
     }
 
     private val _undo = MutableSharedFlow<Undo>(extraBufferCapacity = 4)
@@ -673,18 +691,30 @@ class SessionDetailViewModel(
     val undo: SharedFlow<Undo> = _undo
 
     fun deleteKept(id: String) {
-        val kept = outbox.takeBack(id) ?: return
+        val kept = outbox.takeBack(id, neverShown(id)) ?: return tooLate()
         _undo.tryEmit(Undo("Message deleted") { outbox.putBack(kept) })
+    }
+
+    /** Whether the session took kept message [id] and never showed it. */
+    private fun neverShown(id: String): Boolean =
+        transcript.value.items.any { it is Item.UserText && it.kept?.id == id && it.kept.delivery.stuck }
+
+    /** It went while its menu was open. */
+    private fun tooLate() {
+        _messages.tryEmit("Too late: it has just been sent")
     }
 
     /**
      * Edit kept message [id]: its words and images go in the composer, above what is typed there.
-     * An answer whose question is still open goes back to its card instead, with its picks.
+     * What was picked for a question that is still open goes back to its card instead.
      */
     fun editKept(id: String) {
-        val kept = outbox.takeBack(id) ?: return
-        val m = kept.message
-        if (m.card != null && m.card == (openQuestion(shown()) ?: openPlan(shown()))?.id) return
+        val m = outbox.messages.value.firstOrNull { it.id == id } ?: return
+        if (m.state == OutState.Sending || (m.state == OutState.Taken && !neverShown(id))) return tooLate()
+        val kept = Outbox.Kept(m, outbox.imagesOf(id))
+        // The card still has the picks; an approval has no words to edit.
+        val onCard = if (m.plan) m.text == PLAN_APPROVED else m.answers.isNotEmpty() && questionDraft(m.card.orEmpty()) != null
+        if (onCard && m.card == (openQuestion(shown()) ?: openPlan(shown()))?.id) return outbox.delete(id)
         val before = local.value
         var next = nextAttachmentId(before.images.map { it.id }, before.files.map { it.id }, setAside())
         var text = m.text
@@ -701,10 +731,15 @@ class SessionDetailViewModel(
                 images = (it.images + images).sortedBy { i -> i.id }, replyEdit = it.replyEdit + 1,
             )
         }
+        // In the draft first, so it is on the disk all the time.
         saveNow()
+        outbox.delete(id)
         _focusComposer.tryEmit(Unit)
+        val after = local.value.reply
         if (typed.isNotBlank()) _undo.tryEmit(
             Undo("Added above what you were typing") {
+                // Sent, or written on, since.
+                if (local.value.reply != after) return@Undo
                 outbox.putBack(kept)
                 local.update { it.copy(reply = before.reply, selStart = before.selStart, selEnd = before.selEnd, images = before.images, files = before.files, replyEdit = it.replyEdit + 1) }
                 saveNow()

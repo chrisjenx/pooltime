@@ -97,7 +97,7 @@ class KeptMessagesTest {
 
     @Composable
     private fun Bubbles(items: List<Item.UserText>) {
-        CompositionLocalProvider(LocalKeptActions provides KeptActions({ did += "again $it" }, { did += "edit $it" }, { did += "delete $it" })) {
+        CompositionLocalProvider(LocalKeptActions provides KeptActions({ did += "again $it" }, { did += "edit $it" }, { did += "delete $it" }, onQuestion = { did += "question" })) {
             Column(Modifier.background(MaterialTheme.colorScheme.background).fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                 for (i in items) KeptBubble(i, i.kept!!, LinkHandler { })
             }
@@ -111,7 +111,7 @@ class KeptMessagesTest {
         kept("Use the staging database", Delivery.Sending),
         kept("Skip the slow tests", Delivery.Waiting(WaitsOn.Connection)),
         kept("Rebase it first", Delivery.Waiting(WaitsOn.Machine("mini-2"))),
-        kept("Then open a PR", Delivery.Waiting(WaitsOn.Another("mini-2: no answer"))),
+        kept("Then open a PR", Delivery.Waiting(WaitsOn.Another(null))),
         kept("Also rename the tab", Delivery.Held(HeldBy.Work)),
         kept("And bump the version", Delivery.Held(HeldBy.Question)),
         kept("Start with the login page", Delivery.Held(HeldBy.Approval("approve Bash"))),
@@ -123,7 +123,7 @@ class KeptMessagesTest {
         kept("Rebase onto main", Delivery.Refused(Why.QuestionOver), answer = true),
         kept("Ship it", Delivery.Refused(Why.Gone)),
         kept("Here are the logs", Delivery.Refused(Why.Said("the message is too long"))),
-        kept(long, Delivery.Unsure, id = "long"),
+        kept(long, Delivery.Unsure(), id = "long"),
         kept("Are you done?", Delivery.NotSeen),
     )
 
@@ -143,7 +143,13 @@ class KeptMessagesTest {
         rule.onNodeWithText("Send now").assertIsDisplayed()
         screen("menu")
         rule.onNodeWithText("Edit").performClick()
-        assertEquals(listOf("edit Skip the slow tests"), did)
+        // One that waits for the question's answer can't go before it; its line shows the question.
+        rule.onNodeWithText("Keep the old endpoint").performTouchInput { longClick() }
+        rule.onNodeWithText("Copy").assertIsDisplayed()
+        rule.onNodeWithText("Send now").assertDoesNotExist()
+        rule.onNodeWithText("Edit").performClick()
+        rule.onNodeWithText("Not sent yet · sends after you answer Claude's question").performClick()
+        assertEquals(listOf("edit Skip the slow tests", "edit Keep the old endpoint", "question"), did)
     }
 
     @Test
@@ -158,7 +164,7 @@ class KeptMessagesTest {
         assertEquals(listOf("again Rebase onto main", "delete Ship it", "edit Here are the logs", "again Are you done?"), did)
         // A screen reader hears where it is with the message itself.
         val said = rule.onAllNodesWithTag(KEPT_BUBBLE).fetchSemanticsNodes().map { it.config.getOrNull(SemanticsProperties.StateDescription) }
-        assertTrue("$said", said.contains("Can't tell if it arrived · not sent again, so Claude doesn't get it twice"))
+        assertTrue("$said", said.contains("Your message: Can't tell if it arrived · not sent again, so Claude doesn't get it twice"))
     }
 
     @Test
@@ -250,6 +256,7 @@ class KeptMessagesTest {
             server.push(fleet)
             rule.onAllNodesWithText("Sent · Claude reads it after you answer in a terminal: “approve Bash”").fetchSemanticsNodes().isNotEmpty()
         }
+        rule.onNodeWithText("Message · read after the approval in a terminal").assertIsDisplayed()
         screen("answer-kept")
     }
 
@@ -279,6 +286,7 @@ class KeptMessagesTest {
         shown("Check your message: it may not have arrived")
         shown("Your message is waiting to send")
         rule.onNodeWithTag(KEPT_BAR).assertIsDisplayed()
+        rule.onNodeWithText("Messages to api refactor and 1 other session may not have arrived").assertIsDisplayed()
         screen("list")
     }
 
@@ -289,6 +297,7 @@ class KeptMessagesTest {
         rule.onNodeWithText("Open").performClick()
         shown("Not delivered · this session was removed")
         rule.onNodeWithText("Session gone").assertIsDisplayed()
+        rule.onNodeWithText("old session").assertIsDisplayed()
         rule.onNodeWithText("Copy").assertIsDisplayed()
         screen("removed")
         rule.onNodeWithText("Delete").performClick()

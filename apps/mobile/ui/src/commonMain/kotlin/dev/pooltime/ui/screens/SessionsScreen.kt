@@ -67,6 +67,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.proto.FleetSession
@@ -283,7 +284,7 @@ private fun KeptLine(n: KeptNote) {
         KeptNote.Kind.Waiting -> Triple(Icons.Default.Refresh, MaterialTheme.colorScheme.onSurfaceVariant, if (many) "${n.count} messages are waiting to send" else "Your message is waiting to send")
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, null, Modifier.size(12.dp), tint = color)
+        Icon(icon, null, Modifier.size(with(LocalDensity.current) { 12.sp.toDp() }), tint = color)
         Spacer(Modifier.width(6.dp))
         Text(text, style = MaterialTheme.typography.bodyMedium, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
@@ -298,8 +299,10 @@ private fun KeptBar(notes: List<KeptNote>, onOpen: (KeptNote) -> Unit) {
     val color = LocalStatusColors.current.needsInput
     val first = notes.firstOrNull { it.kind == KeptNote.Kind.NotDelivered } ?: notes.first()
     val name = first.name.ifEmpty { "a session" }
+    // Named first: the one it opens.
     val text = when {
-        notes.size > 1 -> "Messages to ${notes.size} sessions may not have arrived"
+        notes.size > 1 -> "Messages to $name and ${if (notes.size == 2) "1 other session" else "${notes.size - 1} other sessions"} " +
+            if (notes.all { it.kind == KeptNote.Kind.NotDelivered }) "weren't delivered" else "may not have arrived"
         first.kind == KeptNote.Kind.NotDelivered -> "Your message to $name wasn't delivered"
         else -> "Your message to $name may not have arrived"
     }

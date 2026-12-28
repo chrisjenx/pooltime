@@ -16,7 +16,7 @@ fun keptItems(messages: List<OutMessage>, machine: String, at: (OutMessage) -> D
         if (!more) run = 0
         Item.UserText(
             "pending:${m.id}", m.text.trim(), m.images, null, pending = true,
-            kept = KeptUi(m.id, d, answer = m.card != null, plan = m.plan, count = count, machine = machine),
+            kept = KeptUi(m.id, d, answer = m.card != null, plan = m.plan, count = count, machine = machine, session = m.name, command = isCommand(m.text)),
         )
     }
 }
@@ -35,7 +35,7 @@ fun keptNotes(messages: List<OutMessage>): Map<String, KeptNote> = messages.grou
         of.count(which).takeIf { it > 0 }?.let { KeptNote(kind, it, session, of.last().name) }
     (
         note(KeptNote.Kind.NotDelivered) { it.state == OutState.Refused }
-            ?: note(KeptNote.Kind.Unsure) { it.state == OutState.Unsure }
+            ?: note(KeptNote.Kind.Unsure) { it.state == OutState.Unsure || (it.state == OutState.Taken && it.why == Outbox.UNSEEN) }
             ?: note(KeptNote.Kind.Waiting) { it.state == OutState.Waiting }
         )?.let { session to it }
 }.toMap()

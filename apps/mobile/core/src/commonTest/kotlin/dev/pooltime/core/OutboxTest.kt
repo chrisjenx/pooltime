@@ -10,6 +10,8 @@ import dev.pooltime.core.proto.CommandResult
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsState
@@ -85,7 +87,7 @@ class OutboxTest {
         box.put("Hello")
         runCurrent()
         assertEquals(OutState.Waiting, box.messages.value.single().state)
-        assertEquals(timeout.message, box.messages.value.single().why)
+        assertEquals("machine mini-1 did not answer in time", box.messages.value.single().why)
         answer = { ok }
         advanceTimeBy(1_500)
         runCurrent()
@@ -243,6 +245,109 @@ class OutboxTest {
         runCurrent()
         box.arrived("s1", mapOf("m1" to "u1"))
         assertEquals(setOf("u1"), box.messages.value.single().known)
+    }
+
+    private fun Outbox.reply(text: String, card: String) = add(OutMessage(id(), "s1", "j1", text = text, createdAt = 0, card = card, dialog = card))
+
+    /** It waited for the machine, and the session asks something else by then. */
+    @Test
+    fun anAnswerThatWaitedNeverAnswersAnotherQuestion() = runTest {
+        state.value = fleet(sessions = emptyList(), offline = listOf(s1))
+        val box = outbox()
+        box.reply("Yes, go ahead with the plan.", "t1")
+        advanceTimeBy(60_000)
+        state.value = fleet(sessions = listOf(s1.copy(state = SessionState.Blocked, dialogHook = "t2")))
+        advanceTimeBy(60_000)
+        assertEquals(0, sent.size)
+        assertEquals(OutState.Refused to Outbox.OVER, box.messages.value.single().let { it.state to it.why })
+        // Nor one whose session has ended its turn meanwhile.
+        state.value = fleet(sessions = emptyList(), offline = listOf(s1))
+        box.reply("Red", "t3")
+        advanceTimeBy(60_000)
+        state.value = fleet(sessions = listOf(s1.copy(state = SessionState.Done)))
+        advanceTimeBy(60_000)
+        assertEquals(0, sent.size)
+        // Its own question is still open: it goes.
+        state.value = fleet(sessions = emptyList(), offline = listOf(s1))
+        box.reply("Blue", "t4")
+        advanceTimeBy(60_000)
+        state.value = fleet(sessions = listOf(s1.copy(state = SessionState.Blocked, dialogHook = "t4")))
+        runCurrent()
+        assertEquals(listOf("Blue"), sent.map { it.text })
+    }
+
+    /** The app comes back: what it knows of the session is from before it went away. */
+    @Test
+    fun oneThatWaitsGoesOnlyOnTheServersWord() = runTest {
+        answer = { throw offlineError }
+        val box = outbox()
+        box.put("Also rename the tab")
+        runCurrent()
+        state.value = fleet(link = Link.Idle)
+        answer = { ok }
+        advanceTimeBy(600_000)
+        state.value = fleet(link = Link.Connecting)
+        advanceTimeBy(60_000)
+        assertEquals(1, sent.size)
+        // A question opened meanwhile, on a machine with a hook or without one.
+        for (asks in listOf(s1.copy(state = SessionState.Blocked, dialogHook = "t9"), s1.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, needs = "Which color?"))) {
+            state.value = fleet(sessions = listOf(asks))
+            advanceTimeBy(60_000)
+            assertEquals(1, sent.size)
+        }
+        state.value = fleet(sessions = listOf(s1.copy(state = SessionState.Working)))
+        runCurrent()
+        assertEquals(2, sent.size)
+        // The first try surely went nowhere, so there is nothing to look for.
+        assertNull(sent.last().ago)
+    }
+
+    @Test
+    fun allOfARemovedSessionsMessagesSaySo() = runTest {
+        answer = { throw offlineError }
+        val box = outbox()
+        for (t in listOf("One", "Two", "Three")) box.put(t)
+        runCurrent()
+        state.value = fleet(sessions = emptyList())
+        advanceTimeBy(60_000)
+        assertEquals(List(3) { OutState.Refused to Outbox.GONE }, box.messages.value.map { it.state to it.why })
+    }
+
+    @Test
+    fun oneItsSessionTookIsForgottenAWeekAfterTheSession() = runTest {
+        val box = outbox()
+        box.put("Hello")
+        runCurrent()
+        advanceTimeBy(8 * 24 * 3_600_000L)
+        state.value = fleet(sessions = listOf(s1.copy(detail = "still there")))
+        runCurrent()
+        assertEquals(listOf(OutState.Taken), box.states)
+        state.value = fleet(sessions = emptyList())
+        runCurrent()
+        assertEquals(emptyList(), box.states)
+    }
+
+    @Test
+    fun oneWithTheSessionCanNotBeTakenBack() = runTest {
+        val box = outbox()
+        box.put("Hello")
+        runCurrent()
+        assertNull(box.takeBack("m1"))
+        assertEquals("Hello", box.takeBack("m1", taken = true)?.message?.text)
+    }
+
+    @Test
+    fun anUnsureAnswerSentAgainStaysTheAnswerWhileItsQuestionIsOpen() = runTest {
+        state.value = fleet(once = false, sessions = listOf(s1.copy(state = SessionState.Blocked, dialogHook = "t1")))
+        val box = outbox()
+        answer = { throw timeout }
+        box.reply("Red", "t1")
+        runCurrent()
+        assertEquals(listOf(OutState.Unsure), box.states)
+        answer = { ok }
+        box.again("m1", open = "t1")
+        runCurrent()
+        assertEquals("t1" to OutState.Taken, box.messages.value.single().let { it.card to it.state })
     }
 
     @Test
