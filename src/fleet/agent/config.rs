@@ -981,7 +981,7 @@ impl AgentConfig {
     }
 
     /// Set keys of `[prompts]` in the file itself, as it is written: no other setting and no comment of it
-    /// changes, as `save` would (it writes the whole config anew). Atomic, and the file keeps its mode.
+    /// changes, as `save` would (it writes the whole config anew). Atomic, and mode 0600 as `save` makes it.
     pub fn save_prompts(fleet_dir: &Path, change: &PromptsChange) -> anyhow::Result<()> {
         let path = Self::path(fleet_dir);
         let text = crate::fsutil::read_own_file(&path)
@@ -990,11 +990,22 @@ impl AgentConfig {
         // The result must still be a config this agent can load.
         toml::from_str::<AgentConfig>(&next)
             .with_context(|| format!("{} would not parse after the edit", path.display()))?;
-        let mode = std::fs::metadata(&path).map_or(0o600, |m| {
-            use std::os::unix::fs::PermissionsExt;
-            m.permissions().mode() & 0o777
-        });
-        atomic_write(&path, next.as_bytes(), mode).context("write agent.toml")
+        // 0600 as `save` writes it: the file holds this machine's token.
+        atomic_write(&path, next.as_bytes(), 0o600).context("write agent.toml")
+    }
+
+    /// Hold this while changing `agent.toml` from load to write, so that two `pooltime agent set` (or one beside
+    /// another command that saves) don't each write from what they read before the other's change. A lock on a
+    /// file of its own: `agent.toml` is replaced by a rename, and a lock on it would be on the old file.
+    /// `None` when the folder isn't there (`load` then says what is wrong).
+    pub fn lock(fleet_dir: &Path) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
+        if !fleet_dir.is_dir() {
+            return Ok(None);
+        }
+        let path = fleet_dir.join("agent.toml.lock");
+        crate::fsutil::FileLock::acquire(&path)
+            .map(Some)
+            .with_context(|| format!("lock {}", path.display()))
     }
 }
 
@@ -1292,6 +1303,20 @@ mod tests {
     }
 
     #[test]
+    fn prompts_edit_turns_crlf_into_lf_and_says_so() {
+        // Documented in docs/fleet.md: the one change besides the keys.
+        let text = MINIMAL.replace('\n', "\r\n");
+        let out = PromptsChange {
+            own_worktrees: None,
+            answers: Some(true),
+        }
+        .edit(&text)
+        .unwrap();
+        assert!(prompts_of(&out).answers);
+        assert!(!out.contains('\r'), "{out:?}");
+    }
+
+    #[test]
     fn prompts_edit_adds_a_missing_key_to_a_table_and_refuses_a_wrong_table() {
         let text = format!("{MINIMAL}\n[prompts]\nanswers = true\n");
         let out = PromptsChange {
@@ -1316,13 +1341,13 @@ mod tests {
     }
 
     #[test]
-    fn save_prompts_writes_the_file_in_place_with_its_mode() {
+    fn save_prompts_writes_the_file_in_place_and_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = AgentConfig::path(dir.path());
         let text = format!("# mine\n{MINIMAL}");
         std::fs::write(&path, &text).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let change = PromptsChange {
             own_worktrees: Some(OwnWorktrees::All(true)),
             answers: Some(true),
@@ -1332,7 +1357,8 @@ mod tests {
         assert!(now.starts_with(&text), "{now}");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o640
+            0o600,
+            "the file holds a token"
         );
         let p = AgentConfig::load(dir.path()).unwrap().prompts;
         assert!(p.answers && p.own_worktrees == OwnWorktrees::All(true));
@@ -1342,6 +1368,24 @@ mod tests {
         std::fs::write(&path, "server = ").unwrap();
         assert!(AgentConfig::save_prompts(dir.path(), &change).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "server = ");
+    }
+
+    #[test]
+    fn the_lock_on_agent_toml_is_held_by_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = AgentConfig::lock(dir.path()).unwrap().unwrap();
+        let file = dir.path().join("agent.toml.lock");
+        assert!(crate::fsutil::FileLock::try_acquire(&file)
+            .unwrap()
+            .is_none());
+        drop(first);
+        assert!(crate::fsutil::FileLock::try_acquire(&file)
+            .unwrap()
+            .is_some());
+        // No folder: nothing to lock, and `load` says what is wrong.
+        assert!(AgentConfig::lock(&dir.path().join("none"))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

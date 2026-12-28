@@ -132,7 +132,10 @@ pub fn check_own_worktrees(on: &OwnWorktrees) -> Check {
 /// Whether a view can allow or deny a permission prompt of a session here (`[prompts] answers`).
 pub fn check_prompt_answers(on: bool) -> Check {
     if on {
-        Check::ok("permission prompts: a view can allow or deny them ([prompts] answers is on)")
+        Check::ok(
+            "permission prompts: a view can allow or deny them ([prompts] answers is on; an agent \
+             started with it off needs a restart)",
+        )
     } else {
         Check {
             mark: Mark::Info,
@@ -140,6 +143,14 @@ pub fn check_prompt_answers(on: bool) -> Check {
                 .into(),
         }
     }
+}
+
+/// The checks of `[prompts]`, in the order `run` says them.
+pub fn check_prompts(cfg: &AgentConfig) -> Vec<Check> {
+    vec![
+        check_own_worktrees(&cfg.prompts.own_worktrees),
+        check_prompt_answers(cfg.prompts.answers),
+    ]
 }
 
 /// Every check, the network ones included (the fleet server, the inference endpoint).
@@ -193,8 +204,7 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     }
     lines.extend(check_shell_waits(cfg, &cc, &home).await);
     lines.extend(check_repos(cfg, &dirs, &home));
-    lines.push(check_own_worktrees(&cfg.prompts.own_worktrees));
-    lines.push(check_prompt_answers(cfg.prompts.answers));
+    lines.extend(check_prompts(cfg));
     let default_dir = dirs
         .first()
         .cloned()
@@ -906,9 +916,39 @@ mod tests {
         let on = check_prompt_answers(true);
         assert_eq!(on.mark, Mark::Ok);
         assert!(on.text.contains("[prompts] answers is on"), "{}", on.text);
+        assert!(on.text.contains("needs a restart"), "{}", on.text);
         let off = check_prompt_answers(false);
         assert_eq!(off.mark, Mark::Info);
         assert!(off.text.contains("answers is off"), "{}", off.text);
+    }
+
+    #[test]
+    fn the_prompts_of_the_config_are_both_checked() {
+        let mut cfg = AgentConfig::new(
+            "https://fleet.example".into(),
+            "t".into(),
+            "mini".into(),
+            "cert.pem".into(),
+        );
+        let says = |cfg: &AgentConfig| {
+            check_prompts(cfg)
+                .iter()
+                .map(|c| c.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let off = says(&cfg);
+        assert!(
+            off.contains("own_worktrees is off") && off.contains("answers is off"),
+            "{off}"
+        );
+        cfg.prompts.own_worktrees = crate::fleet::agent::config::OwnWorktrees::All(true);
+        cfg.prompts.answers = true;
+        let on = says(&cfg);
+        assert!(
+            on.contains("every project") && on.contains("answers is on"),
+            "{on}"
+        );
     }
 
     #[test]

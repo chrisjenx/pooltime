@@ -1044,7 +1044,12 @@ fn set_prompts_edits_only_those_keys_and_says_when_they_count() {
         o.contains("acme/shop, acme/api") && o.contains("no restart"),
         "{o}"
     );
-    assert!(o.contains("restart the agent to apply"), "{o}");
+    assert!(
+        o.contains(
+            "at once if the agent was started with it on, otherwise after the agent restarts"
+        ),
+        "{o}"
+    );
     assert!(
         !o.contains("next time the agent starts") && !e.contains("warning"),
         "{o}{e}"
@@ -1073,6 +1078,49 @@ fn set_prompts_edits_only_those_keys_and_says_when_they_count() {
         before
     );
     assert!(!set(&["--prompt-answers", "maybe"]).status.success());
+}
+
+#[test]
+fn set_prompts_beside_other_flags_saves_both_and_two_at_once_lose_neither() {
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    std::fs::create_dir_all(&fleet).unwrap();
+    let text =
+        "server = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"mini\"\ncert = \"/c\"\n";
+    let path = AgentConfig::path(&fleet);
+    let start = |args: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env("POOLTIME_HOME", home.path())
+            .args(["agent", "set"])
+            .args(args);
+        c.spawn().unwrap()
+    };
+    // A setting that isn't `[prompts]` is saved, too.
+    std::fs::write(&path, text).unwrap();
+    assert!(start(&["--own-worktrees", "acme/shop", "--peers", "off"])
+        .wait()
+        .unwrap()
+        .success());
+    let cfg = AgentConfig::load(&fleet).unwrap();
+    assert!(!cfg.peers.enabled && !cfg.prompts.own_worktrees.is_off());
+    // Two at once, one a full rewrite and one an edit in place: both changes stay.
+    for round in 0..12 {
+        std::fs::write(&path, format!("{text}[prompts]\nanswers = true\n")).unwrap();
+        let mut a = start(&["--prompt-answers", "off"]);
+        let mut b = start(&["--peers", "off"]);
+        let mut c = start(&["--own-worktrees", "all"]);
+        assert!(a.wait().unwrap().success() && b.wait().unwrap().success());
+        assert!(c.wait().unwrap().success());
+        let cfg = AgentConfig::load(&fleet).unwrap();
+        assert!(
+            !cfg.prompts.answers && !cfg.peers.enabled && !cfg.prompts.own_worktrees.is_off(),
+            "round {round}: {cfg:?}",
+            cfg = (cfg.prompts, cfg.peers.enabled)
+        );
+    }
 }
 
 #[test]

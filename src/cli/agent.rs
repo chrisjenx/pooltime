@@ -182,8 +182,9 @@ pub enum AgentCmd {
         #[arg(long, value_name = "off|all|OWNER/REPO[,...]", value_parser = parse_own_worktrees)]
         own_worktrees: Option<crate::fleet::agent::config::OwnWorktrees>,
         /// Let a view allow or deny a permission prompt (`on`) or not (`off`, the default). Off
-        /// counts from the next prompt on; on needs the agent restarted. See "Allow and Deny
-        /// from a view" in docs/fleet.md.
+        /// counts from the next prompt on, and lets one that waits go within 3 s. On counts at
+        /// once if the agent was started with it on, otherwise after the agent restarts. See
+        /// "Allow and Deny from a view" in docs/fleet.md.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         prompt_answers: Option<bool>,
     },
@@ -2320,28 +2321,15 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             own_worktrees,
             prompt_answers,
         } => {
+            // From the read to the write: another `agent set` at once would otherwise write from what it
+            // read before this one's change, and undo it.
+            let _lock = AgentConfig::lock(&dir)?;
             let mut cfg = AgentConfig::load(&dir)?;
+            let before = cfg.clone();
             let prompts = agent::config::PromptsChange {
                 own_worktrees,
                 answers: prompt_answers,
             };
-            // Only these: the file is edited as written, with its comments (`save` writes it anew).
-            let only_prompts = !prompts.is_empty()
-                && claude.is_none()
-                && claude_config_dir.is_none()
-                && ssh.is_none()
-                && repos.is_empty()
-                && repo_roots.is_empty()
-                && probe.is_none()
-                && profiles.is_empty()
-                && share_hidden.is_empty()
-                && project_colors.is_empty()
-                && role.is_none()
-                && location.is_none()
-                && capacity.is_none()
-                && auto_update.is_none()
-                && auto_respawn.is_none()
-                && peers.is_none();
             if let Some(on) = &prompts.own_worktrees {
                 cfg.prompts.own_worktrees = on.clone();
             }
@@ -2419,6 +2407,13 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 let home = crate::config::home_dir().context("HOME is not set")?;
                 set_share_hidden(&mut cfg, share_hidden, &home)?;
             }
+            // Nothing but `[prompts]` differs: the file is edited as written, with its comments (`save`
+            // writes it anew). Compared, not listed by flag: a setting added later is never dropped.
+            let only_prompts = !prompts.is_empty() && {
+                let mut rest = cfg.clone();
+                rest.prompts = before.prompts.clone();
+                rest == before
+            };
             if only_prompts {
                 AgentConfig::save_prompts(&dir, &prompts)?;
             } else {
@@ -2430,10 +2425,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             match prompts.answers {
                 Some(true) => println!(
-                    "prompt answers on: a view can allow or deny a permission prompt (restart the agent to apply)"
+                    "prompt answers on: a view can allow or deny a permission prompt (at once if the agent was started with it on, otherwise after the agent restarts)"
                 ),
                 Some(false) => println!(
-                    "prompt answers off: a prompt is the session's again from the next one on, no restart needed"
+                    "prompt answers off: a prompt is the session's again from the next one on, and one that waits goes within 3 s; no restart needed"
                 ),
                 None => {}
             }
@@ -2685,6 +2680,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             print,
             yes,
         }) => {
+            let _lock = AgentConfig::lock(&dir)?;
             let mut cfg = AgentConfig::load(&dir)?;
             // A service does not inherit this shell's Claude Code profile: keep it in agent.toml.
             if cfg.claude_config_dir.is_none() {

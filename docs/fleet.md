@@ -283,7 +283,7 @@ other hard links is refused. The folder it is in is resolved once, when the file
 the agent goes by that folder from then on, so a link on the way that is repointed later changes
 nothing.
 
-`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
+`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts, except `--own-worktrees` and `--prompt-answers` (see [Entering a worktree without asking](#entering-a-worktree-without-asking) and [Allow and Deny from a view](#allow-and-deny-from-a-view)).
 
 `pooltime secrets setup` is optional on a fleet Mac: once the fleet server has the Bitwarden
 login for [deploy keys](secrets.md) (`pooltime server secrets-login set`, or
@@ -306,6 +306,8 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
 | `--project-color PROJECT=COLOR` | the colour new sessions in a repo (its folder, or its remote like `github.com/acme/app`) or in any other folder get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by project](#default-colours-by-project) |
+| `--own-worktrees off\|all\|OWNER/REPO[,...]` | answer yes when a session enters a worktree of its own project: `off`, `all` (every project on the machine) or a list of GitHub projects (replaces the list). Counts from the next prompt on, with no restart. See [Entering a worktree without asking](#entering-a-worktree-without-asking) |
+| `--prompt-answers on\|off` | let a view allow or deny a permission prompt. Off counts from the next prompt on; on counts at once if the agent was started with it on, otherwise after a restart. See [Allow and Deny from a view](#allow-and-deny-from-a-view) |
 
 A session refuses to start in a folder whose Claude Code trust prompt nobody accepted.
 `pooltime agent trust NAME ...` (or `--all` for every `--repo`) accepts it for each repo in every
@@ -798,7 +800,8 @@ list is a convenience and no guard against a session that does. A repository who
 `.github`, can't be listed. It is off until you set it, and a change counts from the
 next prompt on, without a restart. `pooltime agent doctor` says what it covers, and names what is no project.
 `pooltime agent set --own-worktrees off|all|OWNER/REPO[,OWNER/REPO...]` sets it (a list replaces the one there; it
-refuses what is no project) and, given alone, leaves the rest of the file, its comments too, as it is.
+refuses what is no project). With no other setting beside it, the rest of the file stays as it is, its comments too,
+but for two things: a comment inside a multi-line list, and CRLF line ends, which become LF.
 
 **What you give up.** Entering a worktree gives the session write access there and loads that folder's `CLAUDE.md`,
 settings and hooks. A stranger's pull request that somebody checked out is a worktree of your project, too: with this
@@ -839,8 +842,10 @@ machine, and the agent restarted, the owner's views can answer without opening t
 answers = true
 ```
 
-`pooltime agent set --prompt-answers on|off` sets it, and `pooltime agent doctor` says where it stands. It is off until
-you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
+`pooltime agent set --prompt-answers on|off` sets it (the same way as `--own-worktrees` above), and
+`pooltime agent doctor` says where it stands. It is off until you turn it on, and the agent has to run with it on:
+turned on in the file, it counts once the agent restarts, but at once if the agent was started with it on (and
+turned off since). Turned off again, it counts at once, without a restart: the hook looks here first, and
 once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far this is the agent's and the server's part: `pooltime view` and the phone app
 don't have the two buttons yet, and only name the session as one that needs input, as always.
 
