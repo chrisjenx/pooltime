@@ -71,6 +71,17 @@ val coreModule: Module = module {
     single { dev.pooltime.core.upload.Uploads(get(), { get<ConnectionRepository>().api() }, get()) }
     viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get(), uploads = getOrNull(), outbox = get()) }
     viewModel { (machine: String, path: String, session: String) -> FileViewerViewModel(machine, path, get(), session, getOrNull(), getOrNull()) }
+    // A session's board: answers outlive the screen (one still held goes when it is left), and are
+    // kept with the drafts, on the main thread like them.
+    single {
+        val main = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        dev.pooltime.core.board.Boards(
+            dev.pooltime.core.board.BoardAnswers(dev.pooltime.core.board.ReplySender(get()), get(), main),
+            dev.pooltime.core.board.BoardCache(get()),
+            dev.pooltime.core.board.BoardPictures(get(), main),
+        )
+    }
+    viewModel { (id: String) -> dev.pooltime.core.vm.BoardViewModel(id, get(), get(), get()) }
     single<TunnelSessionFactory> { fleetTunnels { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.tunnel.BrowserWebData(get()) }
     viewModel { (machine: String, session: String, port: Int) ->

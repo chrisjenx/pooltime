@@ -267,6 +267,8 @@ data class FleetSession(
     @SerialName("model_info") val modelInfo: ModelInfo? = null,
     /** What it needs its owner to do; null when nothing, and from older servers. */
     @SerialName("needs_you") val needsYou: NeedsYou? = null,
+    /** The questions it keeps for its owner; null when it publishes no board, and from older agents. */
+    val board: dev.pooltime.core.board.BoardInfo? = null,
     /** The flag taken off [needsYou] because it was dismissed here, while the server still lists it. */
     @Transient val dismissed: NeedsYou? = null,
 )

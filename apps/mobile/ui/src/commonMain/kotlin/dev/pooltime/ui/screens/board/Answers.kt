@@ -1,0 +1,416 @@
+package dev.pooltime.ui.screens.board
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxRowHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import dev.pooltime.core.board.AnswerStep
+import dev.pooltime.core.board.BoardAnswers
+import dev.pooltime.core.board.BoardOption
+import dev.pooltime.core.board.BoardQuestion
+import dev.pooltime.core.board.Unsent
+import dev.pooltime.core.board.slow
+import dev.pooltime.core.board.standLine
+import dev.pooltime.core.util.nowMs
+import dev.pooltime.core.vm.BoardItem
+import dev.pooltime.core.vm.BoardUi
+import dev.pooltime.core.vm.Stand
+import dev.pooltime.ui.components.ComposerFocus
+import dev.pooltime.ui.components.composerFocus
+import dev.pooltime.ui.components.windowShare
+import dev.pooltime.ui.screens.transcript.AskPanel
+import dev.pooltime.ui.screens.transcript.FoldedRow
+import dev.pooltime.ui.theme.LocalStatusColors
+import dev.pooltime.ui.theme.Spacing
+import kotlinx.coroutines.delay
+
+/** Test tags of the answers, and of the lines over them. */
+const val ANSWERS = "board-answers"
+const val OWN_WORDS = "board-own-words"
+const val HOLD_BAR = "board-hold"
+const val FAILED_BAR = "board-failed"
+const val NOTICE_BAR = "board-notice"
+const val STAND = "board-stand"
+
+/** What the answers' buttons do. */
+class AnswerActions(
+    val onPick: (BoardQuestion, BoardOption) -> Unit,
+    val onSay: (BoardQuestion, String) -> Unit,
+    val words: (questionId: String) -> String,
+    val onType: (questionId: String, words: String) -> Unit,
+    val onUndo: () -> Unit,
+    val onAgain: (questionId: String) -> Unit,
+    val onSelect: (itemId: String) -> Unit,
+    val onNoticed: () -> Unit,
+    val onOpenChat: () -> Unit,
+    val onToChat: (Unsent) -> Unit,
+    val onDiscard: (Unsent) -> Unit,
+)
+
+/** The time, ticking: often while an answer counts down, else every few seconds. */
+@Composable
+internal fun rememberNow(counting: Boolean): Long {
+    var now by remember { mutableLongStateOf(nowMs()) }
+    LaunchedEffect(counting) {
+        while (true) {
+            now = nowMs()
+            delay(if (counting) 200 else 10_000)
+        }
+    }
+    return now
+}
+
+/**
+ * The bottom of the questions, in the composer's place: what happens to the answer just given, then
+ * the answers to the question shown. [viewer]: under a picture, so with the question over them, and
+ * folding to one line.
+ */
+@Composable
+fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, modifier: Modifier = Modifier, viewer: Boolean = false) {
+    val item = ui.current
+    Column(modifier.fillMaxWidth()) {
+        if (!typing) NewsBars(ui, actions)
+        if (item == null) return@Column
+        Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
+            AskPanel(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).testTag(ANSWERS)) {
+                val q = item.question
+                if (item.stand == Stand.Asks && q != null) Answers(ui, item, q, actions, focus, typing, viewer) else StandPanel(ui, item, actions)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, viewer: Boolean) {
+    var hidden by rememberSaveable(q.id, viewer) { mutableStateOf(false) }
+    // Under a picture the field shows once asked for: the picture needs the room.
+    var writing by rememberSaveable(q.id, viewer) { mutableStateOf(!viewer) }
+    if (viewer && hidden) {
+        FoldedRow("${ui.name} is asking", q.text, "Show the answers") { hidden = false }
+        return
+    }
+    if (viewer && !typing) {
+        Row(Modifier.fillMaxWidth().padding(start = Spacing.edge, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "${ui.name} is asking",
+                style = MaterialTheme.typography.labelLarge,
+                color = LocalStatusColors.current.needsInput,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { hidden = true }) {
+                Text("Hide", color = LocalStatusColors.current.needsInput)
+                Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(20.dp), tint = LocalStatusColors.current.needsInput)
+            }
+        }
+    }
+    val picked = q.options.firstOrNull { it.pick }
+    val others = q.options.filter { it !== picked }
+    val given = item.answer
+    val on = !ui.offline
+    // Never more than this much of the screen: past it the answers scroll, none is cut.
+    val most = windowShare(if (viewer) 0.5f else 0.6f, max = Dp.Infinity, min = 140.dp)
+    Column(
+        Modifier.fillMaxWidth().heightIn(max = most).verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp).padding(top = if (viewer) 0.dp else 10.dp, bottom = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(Spacing.s),
+    ) {
+        if (viewer && !typing) {
+            Text(q.text, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = Spacing.xxs))
+        }
+        if (given != null) {
+            // It came back: why, and the same answer again. Nothing typed is gone.
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    standLine(item, ui.name, nowMs()).orEmpty(),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f).padding(horizontal = Spacing.xs).testTag(STAND),
+                )
+                TextButton(onClick = { actions.onAgain(q.id) }, enabled = on) { Text(if (given.step == AnswerStep.Unsure) "Send again" else "Try again", maxLines = 1) }
+            }
+        }
+        if (!on) {
+            Text(
+                "No connection: answers are off, what you type is kept.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = Spacing.xs),
+            )
+        }
+        // The keyboard takes half the screen: the question stays, the options are back with it gone.
+        if (!typing) {
+            if (picked != null) {
+                Option(picked, on, filled = true, marked = given?.option == picked.label, tag = if (q.prepared) "${ui.name}'s pick" else "Suggested", modifier = Modifier.fillMaxWidth(), showDescription = !viewer) { actions.onPick(q, picked) }
+            }
+            if (q.why.isNotBlank() && !viewer) {
+                Text(q.why, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Spacing.xs))
+            }
+            if (others.isNotEmpty() || !writing) {
+                // Two short ones share a row; a long one has its own and wraps.
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.s),
+                    maxItemsInEachRow = if (writing) 2 else 3,
+                ) {
+                    others.forEach { o ->
+                        Option(o, on, filled = false, marked = given?.option == o.label, modifier = Modifier.weight(1f).fillMaxRowHeight(), showDescription = !viewer) { actions.onPick(q, o) }
+                    }
+                    if (!writing) {
+                        Surface(
+                            onClick = { writing = true },
+                            shape = OptionShape,
+                            color = Color.Transparent,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.heightIn(min = 48.dp).width(56.dp).fillMaxRowHeight(),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.Edit, "In my own words", Modifier.size(20.dp)) }
+                        }
+                    }
+                }
+            }
+        }
+        if (writing) OwnWords(q, on, actions, focus, takeFocus = viewer)
+    }
+}
+
+private val OptionShape = RoundedCornerShape(24.dp)
+
+/** One option: its whole label, however long, and what it means when it says so. */
+@Composable
+private fun Option(
+    o: BoardOption,
+    enabled: Boolean,
+    filled: Boolean,
+    marked: Boolean,
+    modifier: Modifier = Modifier,
+    tag: String? = null,
+    showDescription: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val c = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = OptionShape,
+        color = if (!filled) Color.Transparent else if (enabled) c.primary else c.surfaceContainerHighest,
+        contentColor = (if (filled && enabled) c.onPrimary else c.onSurface).copy(alpha = if (enabled) 1f else 0.5f),
+        border = if (marked) BorderStroke(2.dp, c.error) else if (filled) null else BorderStroke(1.dp, c.outline),
+        modifier = modifier.heightIn(min = 48.dp),
+    ) {
+        Column(
+            Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = if (tag != null || (showDescription && o.description.isNotBlank())) Alignment.Start else Alignment.CenterHorizontally,
+        ) {
+            val label = @Composable { m: Modifier ->
+                Text(o.label, m, style = MaterialTheme.typography.bodyLarge, fontWeight = if (filled) FontWeight.SemiBold else FontWeight.Medium, textAlign = if (tag == null && (!showDescription || o.description.isBlank())) TextAlign.Center else null)
+            }
+            if (tag == null) {
+                label(Modifier)
+            } else {
+                // Beside the label, or under it where that leaves the label too little.
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+                    label(Modifier.padding(end = Spacing.m))
+                    Text(tag, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            if (showDescription && o.description.isNotBlank()) Text(o.description, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+/** The owner's own answer: kept as it is typed, and until the session is known to have it. */
+@Composable
+private fun OwnWords(q: BoardQuestion, on: Boolean, actions: AnswerActions, focus: ComposerFocus, takeFocus: Boolean) {
+    var text by rememberSaveable(q.id, stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(actions.words(q.id).let { TextFieldValue(it, TextRange(it.length)) })
+    }
+    if (takeFocus) LaunchedEffect(q.id) { focus.request() }
+    Column {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Icon(Icons.Default.Edit, null, Modifier.padding(start = Spacing.xs, bottom = 14.dp).size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            BasicTextField(
+                value = text,
+                onValueChange = {
+                    if (it.text != text.text) actions.onType(q.id, it.text)
+                    text = it
+                },
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp, max = windowShare(0.35f, max = Dp.Infinity, min = 72.dp)).composerFocus(focus).testTag(OWN_WORDS),
+                decorationBox = { inner ->
+                    Box(Modifier.padding(horizontal = Spacing.m, vertical = Spacing.m), contentAlignment = Alignment.CenterStart) {
+                        if (text.text.isEmpty()) Text("In my own words…", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        inner()
+                    }
+                },
+            )
+            if (text.text.isNotBlank()) {
+                FilledIconButton(
+                    onClick = {
+                        focus.release()
+                        actions.onSay(q, text.text)
+                    },
+                    enabled = on,
+                    modifier = Modifier.padding(vertical = Spacing.xs).size(40.dp),
+                ) { Icon(Icons.Default.Send, "Send", Modifier.size(20.dp)) }
+            }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+    }
+}
+
+/** In place of the answers: how the one given stands, for a question that needs none now. */
+@Composable
+private fun StandPanel(ui: BoardUi, item: BoardItem, actions: AnswerActions) {
+    val a = item.answer
+    val now = rememberNow(a?.step == AnswerStep.Holding)
+    Column(
+        Modifier.fillMaxWidth().heightIn(max = windowShare(0.6f, max = Dp.Infinity, min = 140.dp)).verticalScroll(rememberScrollState())
+            .padding(horizontal = Spacing.edge, vertical = Spacing.m),
+        verticalArrangement = Arrangement.spacedBy(Spacing.s),
+    ) {
+        Text(standLine(item, ui.name, now).orEmpty(), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.testTag(STAND))
+        (a?.words ?: item.unsent?.words ?: item.question?.answer?.takeIf { it.length > 48 })?.let { Quote(it) }
+        when {
+            a?.step == AnswerStep.Holding -> TextButton(onClick = actions.onUndo, modifier = Modifier.align(Alignment.End)) { Text("Undo") }
+            slow(a, now) -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End)) {
+                TextButton(onClick = actions.onOpenChat) { Text("Open chat") }
+                OutlinedButton(onClick = { actions.onAgain(item.id) }, enabled = !ui.offline) { Text("Send again") }
+            }
+            item.unsent != null -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End)) {
+                val u = item.unsent!!
+                TextButton(onClick = { actions.onDiscard(u) }) { Text("Discard") }
+                OutlinedButton(onClick = { actions.onToChat(u) }) { Text("Put in chat") }
+            }
+        }
+    }
+}
+
+/** Words as said, with a rule beside them. */
+@Composable
+internal fun Quote(text: String, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE, onCut: ((Boolean) -> Unit)? = null) {
+    val rule = MaterialTheme.colorScheme.outlineVariant
+    Text(
+        text,
+        style = MaterialTheme.typography.bodyLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = maxLines,
+        overflow = TextOverflow.Ellipsis,
+        onTextLayout = { onCut?.invoke(it.hasVisualOverflow) },
+        modifier = modifier.fillMaxWidth().leadingRule(rule),
+    )
+}
+
+/**
+ * What became of answers to other questions than the one shown, and of a question that went: one line
+ * at a time, the one with something to do first.
+ */
+@Composable
+internal fun NewsBars(ui: BoardUi, actions: AnswerActions) {
+    val held = ui.holding?.takeIf { it.id != ui.current?.id }
+    val failed = ui.failedElsewhere
+    val notice = ui.notice
+    when {
+        held != null -> {
+            val a = held.answer!!
+            val now = rememberNow(counting = true)
+            Bar(Modifier.testTag(HOLD_BAR)) {
+                CircularProgressIndicator(
+                    progress = { ((a.at - now).toFloat() / BoardAnswers.HOLD_MS).coerceIn(0f, 1f) },
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.5.dp,
+                    trackColor = Color.Transparent,
+                )
+                BarText(standLine(held, ui.name, now).orEmpty())
+                TextButton(onClick = actions.onUndo) { Text("Undo", maxLines = 1) }
+            }
+        }
+        failed != null -> Bar(Modifier.testTag(FAILED_BAR)) {
+            BarText(standLine(failed, ui.name, nowMs()).orEmpty(), MaterialTheme.colorScheme.error)
+            TextButton(onClick = { actions.onSelect(failed.id) }) { Text("Show", maxLines = 1) }
+        }
+        notice != null -> Bar(Modifier.testTag(NOTICE_BAR)) {
+            BarText(notice)
+            IconButton(onClick = actions.onNoticed) { Icon(Icons.Default.Close, "Dismiss", Modifier.size(20.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun Bar(modifier: Modifier, content: @Composable RowScope.() -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = MaterialTheme.shapes.medium,
+        modifier = modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)).padding(horizontal = Spacing.m, vertical = Spacing.xs).semantics { liveRegion = LiveRegionMode.Polite },
+    ) {
+        Row(Modifier.heightIn(min = 48.dp).padding(start = Spacing.m, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically, content = content)
+    }
+}
+
+@Composable
+private fun RowScope.BarText(text: String, color: Color = Color.Unspecified) =
+    Text(text, Modifier.weight(1f).padding(horizontal = Spacing.m, vertical = Spacing.xs), color = color, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)

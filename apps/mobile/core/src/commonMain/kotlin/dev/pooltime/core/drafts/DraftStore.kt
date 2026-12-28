@@ -57,6 +57,12 @@ object DraftKeys {
 
     /** The picks on a session's open question card ([QuestionDraft]). */
     fun question(sessionId: String) = "question:$sessionId"
+
+    /** The owner's own words for question [question] of a session's board. */
+    fun board(sessionId: String, question: String) = "board:$sessionId:$question"
+
+    /** What was answered on a session's board and is not known to have arrived. */
+    fun boardAnswers(sessionId: String) = "board-answers:$sessionId"
     const val NEW_SESSION = "new-session"
 }
 

@@ -195,7 +195,7 @@ class FileViewerMediaTest {
 
     @Test
     fun aGifDecodesToAnAnimatedPainter() {
-        val p = decodePainter(twoFrameGif)
+        val p = decodePainter(twoFrameGif, dev.pooltime.ui.platform.MAX_PIXELS)
         assertEquals(Size(1f, 1f), p.intrinsicSize)
         assertTrue("animated, not a still bitmap: ${p::class.simpleName}", p !is BitmapPainter)
     }

@@ -21,6 +21,7 @@ class SettingsViewModel(
     private val transcripts: dev.pooltime.core.repo.TranscriptCache,
     private val profileFilter: dev.pooltime.core.repo.ProfileFilterStore,
     private val outbox: dev.pooltime.core.outbox.Outbox,
+    private val boards: dev.pooltime.core.board.Boards,
 ) : ViewModel() {
     val push: StateFlow<dev.pooltime.core.push.PushStatus> = pushRegistrar.status
 
@@ -48,6 +49,7 @@ class SettingsViewModel(
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                 sessions.reset()
                 chat.clearAll()
+                boards.clearAll()
                 drafts.clearAll()
                 outbox.clearAll()
                 transcripts.clearAll()
