@@ -458,6 +458,10 @@ pub struct App {
     pub(super) ask_done: HashSet<String>,
     /// How many answers went out to a prompt, of those that nobody knows the fate of.
     pub(super) ask_out: HashMap<String, usize>,
+    /// The prompts an answer is on its way to.
+    pub(super) ask_flying: HashSet<String>,
+    /// Since when what a prompt asks is being fetched.
+    pub(super) ask_fetch: Option<Instant>,
     /// The reply typed in the peek box.
     pub reply: Input,
     /// The list row under the mouse pointer.
@@ -600,6 +604,8 @@ impl App {
             ask_known: Vec::new(),
             ask_done: HashSet::new(),
             ask_out: HashMap::new(),
+            ask_flying: HashSet::new(),
+            ask_fetch: None,
             reply: Input::default(),
             hover: None,
             input_images: Vec::new(),
@@ -1011,7 +1017,7 @@ impl App {
                 }
             }
         }
-        self.peek &= self.ask.is_some() || self.selected_session().is_some();
+        self.peek &= self.ask_in() || self.selected_session().is_some();
         let renamed = self.renaming.as_ref().map(|(id, _)| id.as_str());
         if renamed != self.selected.as_ref().and_then(RowId::session_id) {
             self.renaming = None;
@@ -1706,7 +1712,7 @@ impl App {
             self.set_status("an image can only go in a prompt or a reply", true, now);
             return;
         }
-        if self.ask.is_some() {
+        if self.ask_in() {
             self.set_status("only words can go with a Deny", true, now);
             return;
         }
@@ -1995,7 +2001,7 @@ impl App {
     }
 
     fn key_in_view(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
-        if self.peek && self.ask.is_some() {
+        if self.ask_in() {
             return match self.ask_key(key, now) {
                 Some(a) => a,
                 None => self.list_key(key, now, second_esc),
@@ -2446,6 +2452,10 @@ impl App {
             return self.machines_key(key, now, second_esc);
         }
         match key.code {
+            KeyCode::Tab if self.ask.is_some() && self.input.is_empty() && !self.finding => {
+                self.ask_step_in(true, now);
+                Action::None
+            }
             KeyCode::Char('o') if ctrl => {
                 self.open_place_pick(now);
                 Action::None
@@ -2529,8 +2539,14 @@ impl App {
             KeyCode::Enter => self.dispatch(alt, now),
             KeyCode::Esc => self.escape(second_esc, now),
             KeyCode::Char(' ') if self.input.is_empty() && !self.finding => {
+                // The box beside the list, if any, is the cursor's.
+                self.ask_sync();
                 self.peek = self.selected_session().is_some();
                 self.help = false;
+                // A reply that was begun goes on.
+                if !self.reply.is_empty() {
+                    self.ask = None;
+                }
                 Action::None
             }
             KeyCode::Char('?') if self.input.is_empty() && !self.finding => {
