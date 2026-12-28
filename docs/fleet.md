@@ -534,6 +534,9 @@ enabled = true                    # false: not offered here; views then use ssh 
 [dialogs]                         # see "Each question of a dialog its own answer"
 answers = true                    # false: an answer from a view goes as one text, for all questions
 
+[prompts]                         # see "Entering a worktree without asking"
+own_worktrees = false             # true: entering a worktree of the same project needs no yes
+
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
 allow_from = []                   # who may open one here ("NAME", "view:NAME"); empty: every fleet machine
@@ -762,6 +765,35 @@ deploy, a server, a tunnel, a timer or another session is a no.
 `agent` or `shell` and `since` in Unix milliseconds. `POST /fleet/v1/sessions/{id}/needs-you` with
 `{"dismiss": true}` (view token) dismisses the flag that shows. Add `"since": <the flag's>` to name it: when
 another flag shows by then, or none, nothing changes and the answer is still 200.
+
+### Entering a worktree without asking
+
+Claude Code asks before a session or its subagent enters a worktree that it "can't confirm as its own", such as one
+in another worktree's `.claude/worktrees/`. The session stands still until you answer. To have that question
+answered with yes on a machine, set this in its `agent.toml`:
+
+```toml
+[prompts]
+own_worktrees = true
+```
+
+It is off until you do, and a change counts from the next prompt on, without a restart. `pooltime agent doctor` says
+how it stands. The pooltime plugin's hook gives the answer, for that one time, and only when all of this holds:
+
+- The call names an existing folder by its full path, and nothing else. (A call without a path makes a new worktree.)
+- With its links resolved, the folder lies in `.claude/worktrees/` of the project's main checkout, or in another
+  worktree there. A path with `..` in it, or a `.claude/worktrees` that is itself a link, doesn't count.
+- Git lists it as a worktree of the same repository that the session works in and was started in, and the folder
+  still belongs to that repository.
+
+In any other case the prompt stays as it is, for you: also when git is missing, fails or takes over 5 s, when the
+settings can't be read, and in the `dontAsk` mode, where Claude Code refuses instead of asking.
+
+Entering a worktree gives the session write access there and loads that folder's `CLAUDE.md` and settings. Leave this
+off where a project's worktrees hold code you don't trust.
+
+It needs the pooltime plugin in the profile. A session that runs already gets the hook once it is restarted or you type
+`/reload-plugins` there.
 
 ### Keys
 

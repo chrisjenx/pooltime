@@ -4094,6 +4094,74 @@ fn the_dialog_hook_says_nothing_where_pooltime_is_missing_old_or_has_no_agent() 
     quiet("no agent");
 }
 
+/// The plugin's hook for the prompt to enter a worktree, as Claude Code runs it: with no agent there,
+/// a yes for the project's own once that is turned on, and nothing else.
+#[test]
+fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let entry = &v["hooks"]["PermissionRequest"][1];
+    assert_eq!(entry["matcher"], "EnterWorktree");
+    let command = entry["hooks"][0]["command"].as_str().unwrap();
+
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let (repo, bin, fleet) = (root.join("shop"), root.join("bin"), root.join("fleet"));
+    for dir in [&repo, &bin, &fleet] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pooltime"), bin.join("pooltime")).unwrap();
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.arg("-C").arg(&repo);
+        c.args(["-c", "user.name=T", "-c", "user.email=user@example.com"]);
+        let out = procs::output(c.args(args));
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    let own = repo.join(".claude/worktrees/own");
+    let outside = root.join("outside");
+    for at in [&own, &outside] {
+        git(&["worktree", "add", "-q", "--detach", at.to_str().unwrap()]);
+    }
+    let said = |path: &Path| {
+        let input = json!({"session_id": "s", "cwd": repo, "permission_mode": "auto",
+            "agent_id": "a1", "hook_event_name": "PermissionRequest",
+            "tool_name": "EnterWorktree", "tool_input": {"path": path}});
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", command])
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", &root)
+            .env("POOLTIME_HOME", &root)
+            .env("CLAUDE_PROJECT_DIR", &repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = procs::spawn(&mut c);
+        let mut to = child.stdin.take().unwrap();
+        to.write_all(input.to_string().as_bytes()).unwrap();
+        drop(to);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(said(&own), "", "no agent was ever set up");
+    let toml = "server = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"mini\"\n\
+                cert = \"cert.pem\"\n";
+    std::fs::write(fleet.join("agent.toml"), toml).unwrap();
+    assert_eq!(said(&own), "", "not turned on");
+    let on = format!("{toml}[prompts]\nown_worktrees = true\n");
+    std::fs::write(fleet.join("agent.toml"), on).unwrap();
+    let yes: Value = serde_json::from_str(&said(&own)).unwrap();
+    let decision = &yes["hookSpecificOutput"]["decision"];
+    assert_eq!(decision, &json!({"behavior": "allow"}));
+    assert_eq!(said(&outside), "", "a worktree somewhere else");
+}
+
 /// Claude Code went away without a word to the hook, which waits on an agent that says nothing: it
 /// is not left behind.
 #[test]

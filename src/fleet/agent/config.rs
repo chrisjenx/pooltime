@@ -127,6 +127,9 @@ pub struct AgentConfig {
     /// `[dialogs]`: answers to each question of a session's dialog ([`super::dialogs`]).
     #[serde(default, skip_serializing_if = "DialogsConfig::is_default")]
     pub dialogs: DialogsConfig,
+    /// `[prompts]`: Claude Code's permission prompts ([`super::own_worktree`]).
+    #[serde(default, skip_serializing_if = "PromptsConfig::is_default")]
+    pub prompts: PromptsConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -375,6 +378,22 @@ impl Default for DialogsConfig {
 impl DialogsConfig {
     fn is_default(&self) -> bool {
         *self == DialogsConfig::default()
+    }
+}
+
+/// `[prompts]`: what the pooltime plugin's hook may do with Claude Code's permission prompts
+/// (`docs/fleet.md`, "Entering a worktree without asking"). Read by the hook each time, so a change
+/// counts at once.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptsConfig {
+    /// Entering a worktree of the session's own project is answered yes ([`super::own_worktree`]).
+    pub own_worktrees: bool,
+}
+
+impl PromptsConfig {
+    fn is_default(&self) -> bool {
+        *self == PromptsConfig::default()
     }
 }
 
@@ -684,6 +703,7 @@ impl AgentConfig {
             loaded_from: LoadedFrom::default(),
             inference: InferenceConfig::default(),
             dialogs: DialogsConfig::default(),
+            prompts: PromptsConfig::default(),
             report_every: default_report_every(),
         }
     }

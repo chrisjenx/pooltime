@@ -85,6 +85,22 @@ impl Report {
     }
 }
 
+/// Whether the prompt to enter a worktree of the same project is answered here (`[prompts]`).
+pub fn check_own_worktrees(on: bool) -> Check {
+    if on {
+        return Check::ok(
+            "entering a worktree of the same project: yes without asking you \
+             ([prompts] own_worktrees)",
+        );
+    }
+    Check {
+        mark: Mark::Info,
+        text: "entering a worktree of the same project: asks you when Claude Code does \
+               ([prompts] own_worktrees = true answers yes)"
+            .into(),
+    }
+}
+
 /// Every check, the network ones included (the fleet server, the inference endpoint).
 pub async fn run(cfg: &AgentConfig) -> Report {
     let home = crate::config::home_dir().unwrap_or_default();
@@ -136,6 +152,7 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     }
     lines.extend(check_assistant(cfg, &cc, &home).await);
     lines.extend(check_repos(cfg, &dirs, &home));
+    lines.push(check_own_worktrees(cfg.prompts.own_worktrees));
     let default_dir = dirs
         .first()
         .cloned()
