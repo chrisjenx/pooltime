@@ -90,8 +90,8 @@ class SessionsRepositoryTest {
     }
 
     @Test
-    fun aSessionWithALiveBoardIsTakenByWhatItDoes() = runTest {
-        val row = """{"session_id":"lead","state":"blocked","status":"idle","needs":"Tell me when it may go out","board":{"waiting":0,"version":"1","path":"/b","live":true}}"""
+    fun aGuessedWaitIsTakenByWhatTheSessionDoes() = runTest {
+        val row = """{"session_id":"lead","state":"blocked","status":"idle","needs":"Tell me when it may go out","guessed":true,"board":{"waiting":0,"version":"1","path":"/b","live":true}}"""
         val engine = testEngine(testScheduler) {
             respond(ByteReadChannel("event: snapshot\ndata: {\"sessions\":[$row]}\n\n"), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
         }

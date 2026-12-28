@@ -83,6 +83,7 @@ val coreModule: Module = module {
             dev.pooltime.core.board.BoardPictures(get(), main),
         )
     }
+    single { dev.pooltime.core.repo.Presence(get(), get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main), getOrNull()) }
     viewModel { (id: String) -> dev.pooltime.core.vm.BoardViewModel(id, get(), get()) }
     single<TunnelSessionFactory> { fleetTunnels { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.tunnel.BrowserWebData(get()) }

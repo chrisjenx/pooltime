@@ -34,6 +34,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -45,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
 import dev.pooltime.core.board.Unsent
+import dev.pooltime.core.vm.BoardItem
 import dev.pooltime.core.vm.BoardUi
 import dev.pooltime.core.vm.BoardViewModel
 import dev.pooltime.core.vm.Stand
@@ -74,6 +76,7 @@ class ForYou internal constructor(
     list: MutableState<Boolean>,
     /** The own-words field's. */
     val focus: ComposerFocus,
+    past: MutableState<String?>,
     /** There is room for the list beside the question (or the chat). */
     val wide: Boolean,
     /** Nothing needs its owner, so the composer is back. */
@@ -88,6 +91,17 @@ class ForYou internal constructor(
     /** The list is open over the question (it stands beside it where there is room). */
     var listOpen by list
 
+    /** The question they opened though the session's own comes first, by id. */
+    private var pastIt by past
+
+    /** The question shown was opened though the session has one of its own open. */
+    val past: Boolean get() = pastIt != null && pastIt == vm.ui.value.current?.id
+
+    /** Back to the session's own question. */
+    fun toDialog() {
+        pastIt = null
+    }
+
     /** On a wide window: the chat stands beside the list, not the question. */
     val chatBeside: Boolean get() = tab == BoardTab.Chat || beside.value || calm
 
@@ -96,6 +110,7 @@ class ForYou internal constructor(
         vm.leave()
         viewing = null
         listOpen = false
+        pastIt = null
         tab = BoardTab.Chat
     }
 
@@ -104,8 +119,15 @@ class ForYou internal constructor(
         beside.value = false
     }
 
+    /** One item on or back ([by] 1 or -1). */
+    fun step(by: Int) {
+        val items = vm.ui.value.items
+        items.getOrNull(items.indexOfFirst { it.id == vm.ui.value.current?.id } + by)?.let { select(it.id) }
+    }
+
     fun select(id: String) {
         vm.select(id)
+        pastIt = id
         viewing = null
         listOpen = false
         showQuestions()
@@ -114,12 +136,18 @@ class ForYou internal constructor(
 
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
-fun rememberForYou(ui: BoardUi, vm: BoardViewModel, chatFocus: ComposerFocus): ForYou {
+fun rememberForYou(ui: BoardUi, vm: BoardViewModel, chatFocus: ComposerFocus, dialog: String?): ForYou {
     val tab = rememberSaveable { mutableStateOf(BoardTab.ForYou) }
     val beside = rememberSaveable { mutableStateOf(false) }
     val list = rememberSaveable { mutableStateOf(false) }
+    // The question shown is again after the app was stopped. What is saved for one is under its own
+    // key: the inputs of rememberSaveable are not looked at when it is restored.
+    var shown by rememberSaveable { mutableStateOf<String?>(null) }
+    remember(vm) { vm.restore(shown) }
+    LaunchedEffect(ui.loaded, ui.current?.id) { if (ui.loaded) shown = ui.current?.id }
     // A picture belongs to its question.
-    val picture = rememberSaveable(ui.current?.id) { mutableStateOf<Int?>(null) }
+    val picture = key(questionKey(ui.current)) { rememberSaveable { mutableStateOf<Int?>(null) } }
+    val past = key(dialog) { rememberSaveable { mutableStateOf<String?>(null) } }
     val focus = rememberComposerFocus()
     val wide = calculatePaneScaffoldDirective(currentWindowAdaptiveInfo()).maxHorizontalPartitions > 1
     // A question that comes while they type in the composer doesn't take it away.
@@ -132,22 +160,24 @@ fun rememberForYou(ui: BoardUi, vm: BoardViewModel, chatFocus: ComposerFocus): F
     LifecycleStartEffect(vm) {
         onStopOrDispose { if (!remade()) vm.leave() }
     }
-    val forYou = remember(vm, picture, focus, wide, calm) { ForYou(vm, tab, beside, picture, list, focus, wide, calm) }
+    val forYou = remember(vm, picture, past, focus, wide, calm) { ForYou(vm, tab, beside, picture, list, focus, past, wide, calm) }
     // One that needs nothing was opened from the calm list: back there first.
+    BackPress(enabled = dialog != null && forYou.past && forYou.tab == BoardTab.ForYou) { forYou.toDialog() }
     BackPress(enabled = ui.info != null && forYou.tab == BoardTab.ForYou && ui.asks.isEmpty() && ui.current != null && ui.current?.stand != Stand.Unsent) { vm.select(null) }
     return forYou
 }
+
+/** Which question an item is: what was typed, folded or opened for one is no other's. */
+internal fun questionKey(item: BoardItem?): String? = item?.let { "${it.id}@${it.question?.at}:${it.asked}" }
 
 /** What the answers do, [putInChat] with the words of a question that is no longer asked. */
 @Composable
 fun rememberAnswerActions(vm: BoardViewModel, forYou: ForYou, haptics: Haptics, putInChat: (String) -> Unit): AnswerActions = AnswerActions(
     onPick = { q, o ->
-        haptics.confirm()
-        vm.pick(q, o)
+        if (vm.pick(q, o)) haptics.confirm()
     },
     onSay = { q, words ->
-        haptics.confirm()
-        vm.say(q, words)
+        vm.say(q, words).also { if (it) haptics.confirm() }
     },
     words = vm::words,
     onType = vm::type,
@@ -157,8 +187,7 @@ fun rememberAnswerActions(vm: BoardViewModel, forYou: ForYou, haptics: Haptics, 
         forYou.showQuestions()
     },
     onAgain = {
-        haptics.confirm()
-        vm.again(it)
+        if (vm.again(it)) haptics.confirm()
     },
     onSelect = forYou::select,
     onNoticed = vm::noticed,
@@ -206,7 +235,7 @@ fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkH
             !ui.loaded -> NoListYet(ui, vm::reload)
             dialog || forYou.calm || item == null -> QuestionList(ui, now, null, forYou::select, forYou::showChat, barShown = true, header = { ListLead(ui, dialog) })
             else -> {
-                if (!typing) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = vm::step, onOpenSession = onOpenSession)
+                if (!typing) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = forYou::step, onOpenSession = onOpenSession)
                 QuestionBody(ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, Modifier.weight(1f))
             }
         }
@@ -221,7 +250,7 @@ fun QuestionsPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, modifier: Mod
         if (!ui.loaded) return@Column NoListYet(ui, vm::reload)
         val bottom = WindowInsets.navigationBars.only(WindowInsetsSides.Bottom).asPaddingValues()
         QuestionList(
-            ui, now, ui.current?.id.takeIf { !forYou.chatBeside }, forYou::select, forYou::showChat, contentPadding = bottom, barShown = true,
+            ui, now, ui.current?.id.takeIf { !forYou.chatBeside || forYou.past }, forYou::select, forYou::showChat, contentPadding = bottom, barShown = true, beside = true,
             header = if (forYou.calm) { { CalmHeader(ui) } } else null,
         )
     }

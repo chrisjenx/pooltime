@@ -70,6 +70,7 @@ import dev.pooltime.core.board.Ticket
 import dev.pooltime.core.board.boardTag
 import dev.pooltime.core.board.detailParts
 import dev.pooltime.core.board.standLine
+import dev.pooltime.core.board.standWord
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.util.clockTime
 import dev.pooltime.core.util.nowMs
@@ -168,9 +169,7 @@ fun QuestionHead(ui: BoardUi, item: BoardItem, now: Long, onList: () -> Unit, on
 /** `1 of 7` among those that need an answer, else how it stands. */
 internal fun placeOf(ui: BoardUi, item: BoardItem): String = when (item.stand) {
     Stand.Asks -> "${ui.asks.indexOfFirst { it.id == item.id } + 1} of ${ui.asks.size}"
-    Stand.OnItsWay -> if (item.answer?.step == AnswerStep.Sent) "Sent" else "On its way"
-    Stand.Kept -> "Kept"
-    Stand.Unsent -> "Not sent"
+    else -> standWord(item).orEmpty()
 }
 
 @Composable
@@ -222,7 +221,7 @@ fun QuestionBody(
     padding: PaddingValues = PaddingValues(),
 ) {
     // Another question starts at its top; a new list or a fold keeps the place.
-    key(item.id) {
+    key(questionKey(item)) {
         val q = item.question
         Column(
             modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal = Spacing.edge).padding(top = Spacing.xs, bottom = Spacing.l).testTag(QUESTION),
@@ -231,7 +230,8 @@ fun QuestionBody(
             if (item.stand == Stand.Asks && q?.prepared == false) {
                 Text(standLine(item.copy(answer = null), ui.name, 0).orEmpty(), style = MaterialTheme.typography.labelLarge, color = LocalStatusColors.current.needsInput)
             }
-            MarkdownText(item.asked, links, style = MaterialTheme.typography.titleMedium.copy(fontSize = MaterialTheme.typography.bodyLarge.fontSize * 1.06f, lineHeight = MaterialTheme.typography.bodyLarge.lineHeight, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface))
+            // Plain, as everywhere: only its detail is markdown.
+            Text(item.asked, style = MaterialTheme.typography.titleMedium.copy(fontSize = MaterialTheme.typography.bodyLarge.fontSize * 1.06f, lineHeight = MaterialTheme.typography.bodyLarge.lineHeight, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface))
             if (q == null) return@Column
             if (q.pictures.isNotEmpty()) {
                 Column {
@@ -243,7 +243,7 @@ fun QuestionBody(
                 is DetailPart.Markdown -> MarkdownText(p.text, links, style = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface))
                 is DetailPart.Tickets -> TicketList(p.rows, links)
             }
-            for (s in q.said) {
+            for ((i, s) in q.said.withIndex()) key(i, s.text) {
                 Column {
                     Label(if (s.where.isBlank()) "What you said" else "What you said · in ${s.where}")
                     LongQuote(s.text)
@@ -268,7 +268,7 @@ internal fun Label(text: String, modifier: Modifier = Modifier) =
 /** Words that may run long: a few lines, all of them on a tap. */
 @Composable
 private fun LongQuote(text: String) {
-    var open by rememberSaveable(text) { mutableStateOf(false) }
+    var open by rememberSaveable { mutableStateOf(false) }
     var cut by remember(text) { mutableStateOf(false) }
     val toggle = Modifier.clickable(onClickLabel = if (open) "Show less" else "Show all") { open = !open }
     Column(Modifier.padding(top = Spacing.xs).then(if (cut || open) toggle else Modifier)) {
@@ -307,13 +307,15 @@ private fun TicketList(rows: List<Ticket>, links: LinkHandler) {
 
 /**
  * Every question, those that need an answer first, each with what there is to look at. [barShown]:
- * the countdown of the answer just given is on screen already.
+ * the countdown of the answer just given is on screen already. [beside]: so is the question picked,
+ * with all that is to say about its answer.
  */
 @Composable
-fun QuestionList(ui: BoardUi, now: Long, selected: String?, onSelect: (String) -> Unit, onOpenChat: () -> Unit, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(), barShown: Boolean = false, header: (@Composable () -> Unit)? = null) {
+fun QuestionList(ui: BoardUi, now: Long, selected: String?, onSelect: (String) -> Unit, onOpenChat: () -> Unit, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(), barShown: Boolean = false, beside: Boolean = false, header: (@Composable () -> Unit)? = null) {
     LazyColumn(modifier.fillMaxWidth().testTag(QUESTION_LIST), contentPadding = contentPadding) {
         if (header != null) item(key = "header") { header() }
-        items(ui.items, key = { it.id }) { item -> QuestionRow(ui, item, now, item.id == selected, quiet = barShown && item.answer?.step == AnswerStep.Holding) { onSelect(item.id) } }
+        // A question's id can be any word, these too.
+        items(ui.items, key = { "item:${it.id}" }) { item -> QuestionRow(ui, item, now, item.id == selected, quiet = barShown && item.answer?.step == AnswerStep.Holding, brief = beside && item.id == selected) { onSelect(item.id) } }
         if (ui.unread > 0) item(key = "unread") { UnreadLine(ui.unread, onOpenChat) }
     }
 }
@@ -328,9 +330,9 @@ private fun UnreadLine(n: Int, onOpenChat: () -> Unit) {
 }
 
 @Composable
-private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boolean, quiet: Boolean, onClick: () -> Unit) {
+private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boolean, quiet: Boolean, brief: Boolean, onClick: () -> Unit) {
     val status = LocalStatusColors.current
-    val failed = item.stand == Stand.Asks && item.answer != null
+    val failed = item.stand == Stand.Asks && item.answer?.underWay == false
     Column(Modifier.selectable(selected, role = Role.Button, onClick = onClick).background(if (selected) status.selected else Color.Transparent)) {
         Row(Modifier.padding(start = Spacing.edge, end = Spacing.edge, top = 10.dp, bottom = 10.dp)) {
             val line = with(LocalDensity.current) { MaterialTheme.typography.bodyLarge.lineHeight.toDp() }
@@ -341,7 +343,7 @@ private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boole
             Spacer(Modifier.width(Spacing.m))
             Column(Modifier.weight(1f)) {
                 Text(item.asked, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                if (!quiet) standLine(item, ui.name, now)?.let {
+                if (!quiet) (if (brief) standWord(item) else standLine(item, ui.name, now))?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = if (failed || item.stand == Stand.Unsent) status.failed else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

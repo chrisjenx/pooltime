@@ -1042,6 +1042,11 @@ impl State {
         all.collect()
     }
 
+    /// Each session's last machine.
+    pub fn last_on_all(&self) -> std::collections::HashMap<String, String> {
+        self.last_on.clone()
+    }
+
     /// [`State::forget`]. (`x` refuses while there are words, so no key gets here with them.)
     pub fn let_go(&mut self, id: i64) {
         self.forget(id);

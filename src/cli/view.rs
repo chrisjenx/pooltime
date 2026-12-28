@@ -50,9 +50,12 @@ pub enum ViewCmd {
         #[command(flatten)]
         signin: crate::cli::accounts::SignInFlags,
     },
-    /// What the fleet server's assistant holds for you, its levels, and the pause. Prints Needs
-    /// you, To check and Projects, then exits.
-    Assistant(AssistantCmd),
+    /// Removed: says so, whatever follows it.
+    #[command(hide = true, disable_help_flag = true)]
+    Assistant {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<std::ffi::OsString>,
+    },
     /// Start a session in REPO with PROMPT and print its id (for scripts and smoke tests). The
     /// server places it unless `--machine` says where; `--profile` starts it in that profile.
     Start {
@@ -130,6 +133,9 @@ pub enum ViewCmd {
         give_up_secs: u64,
     },
 }
+
+const ASSISTANT_REMOVED: &str = "the Assistant and `pooltime view assistant` were removed:\n\
+     https://github.com/chrisjenx/pooltime/issues/482";
 
 #[derive(Debug, Args)]
 pub struct AssistantCmd {
@@ -254,6 +260,10 @@ fn care_arg(s: &str) -> Result<Field<Care>, String> {
 }
 
 pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
+    if let Some(ViewCmd::Assistant { .. }) = args.cmd {
+        eprintln!("{ASSISTANT_REMOVED}");
+        return Ok(1);
+    }
     let dir = paths.fleet_dir();
     if let Some(ViewCmd::Join { code }) = args.cmd {
         let cfg = view::join(&dir, &code).await?;
@@ -300,9 +310,6 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         &home,
     );
     let cmd = match args.cmd {
-        Some(ViewCmd::Assistant(cmd)) => {
-            return run_assistant(&Client::new(&cfg)?, profile.filter.id(), cmd).await;
-        }
         Some(ViewCmd::StartOn { place }) => {
             let client = Client::new(&cfg)?;
             let was = client.snapshot().await?.start_on;
@@ -364,7 +371,9 @@ fn start_on_words(was: Option<StartOn>, set: Option<StartOn>) -> anyhow::Result<
 }
 
 /// `pooltime view assistant …`. `profile` is the profile the view is scoped to (`--profile`, or
-/// the one `CLAUDE_CONFIG_DIR` names): the routes are asked for it alone.
+/// the one `CLAUDE_CONFIG_DIR` names): the routes are asked for it alone. Nothing runs it any
+/// more ([`ASSISTANT_REMOVED`]); it goes with the Assistant's code.
+#[allow(dead_code)]
 async fn run_assistant(
     client: &Client,
     profile: Option<&str>,
@@ -906,13 +915,34 @@ mod tests {
         view: ViewArgs,
     }
 
+    /// The removed `pooltime view assistant`, while its code is still here.
+    #[derive(Parser)]
+    struct Old {
+        #[command(flatten)]
+        assistant: AssistantCmd,
+    }
+
     fn assistant(args: &[&str]) -> AssistantCmd {
-        let mut argv = vec!["pooltime", "assistant"];
-        argv.extend_from_slice(args);
-        match Cli::try_parse_from(argv).unwrap().view.cmd {
-            Some(ViewCmd::Assistant(a)) => a,
-            other => panic!("not the assistant: {other:?}"),
+        let argv = ["assistant"].iter().chain(args);
+        Old::try_parse_from(argv).unwrap().assistant
+    }
+
+    #[test]
+    fn the_assistant_is_said_to_be_removed_whatever_follows_it() {
+        use clap::CommandFactory;
+        for rest in [
+            &[][..],
+            &["--json"],
+            &["--help"],
+            &["level", "o/shop", "safe", "--care", "strict"],
+            &["no-such-thing", "--profile", "x"],
+        ] {
+            let argv = ["pooltime", "assistant"].iter().chain(rest);
+            let cmd = Cli::try_parse_from(argv).unwrap().view.cmd;
+            assert!(matches!(cmd, Some(ViewCmd::Assistant { .. })), "{rest:?}");
         }
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.to_lowercase().contains("assistant"), "{help}");
     }
 
     #[test]
@@ -984,7 +1014,7 @@ mod tests {
 
     #[test]
     fn cli_rejects_unknown_levels_and_cares_and_knows_pause_resume_and_json() {
-        let err = Cli::try_parse_from(["pooltime", "assistant", "level", "x", "sometimes"])
+        let err = Old::try_parse_from(["assistant", "level", "x", "sometimes"])
             .err()
             .unwrap()
             .to_string();
@@ -992,18 +1022,10 @@ mod tests {
             err.contains("off, watch, shadow, safe, autopilot or default"),
             "{err}"
         );
-        let err = Cli::try_parse_from([
-            "pooltime",
-            "assistant",
-            "level",
-            "x",
-            "safe",
-            "--care",
-            "wild",
-        ])
-        .err()
-        .unwrap()
-        .to_string();
+        let err = Old::try_parse_from(["assistant", "level", "x", "safe", "--care", "wild"])
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("strict, normal, relaxed or default"), "{err}");
         assert!(matches!(
             assistant(&["pause"]).cmd,
@@ -1077,8 +1099,8 @@ mod tests {
             &["ask", "twelve"],
             &["ask"],
         ] {
-            let argv = ["pooltime", "assistant"].iter().chain(bad);
-            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+            let argv = ["assistant"].iter().chain(bad);
+            assert!(Old::try_parse_from(argv).is_err(), "{bad:?}");
         }
     }
 
@@ -1123,48 +1145,22 @@ mod tests {
     }
 
     #[test]
-    fn profile_may_come_before_or_after_assistant() {
-        for argv in [
-            &[
-                "pooltime",
-                "--profile",
-                "claude-work",
-                "assistant",
-                "level",
-                "x",
-                "safe",
-            ][..],
-            &[
-                "pooltime",
-                "assistant",
-                "--profile",
-                "claude-work",
-                "level",
-                "x",
-                "safe",
-            ],
-            &[
-                "pooltime",
-                "assistant",
-                "level",
-                "x",
-                "safe",
-                "--profile",
-                "claude-work",
-            ],
+    fn profile_may_come_before_or_after_a_subcommand() {
+        let work = ["--profile", "claude-work"];
+        let start = ["start", "app", "fix it"];
+        for args in [
+            [&work[..], &start].concat(),
+            [&start[..1], &work, &start[1..]].concat(),
+            [&start[..], &work].concat(),
         ] {
+            let argv = [&["pooltime"], &args[..]].concat();
             let v = Cli::try_parse_from(argv).unwrap().view;
-            assert_eq!(v.profile.as_deref(), Some("claude-work"), "{argv:?}");
-            assert!(matches!(v.cmd, Some(ViewCmd::Assistant(_))), "{argv:?}");
+            assert_eq!(v.profile.as_deref(), Some("claude-work"), "{args:?}");
+            assert!(matches!(v.cmd, Some(ViewCmd::Start { .. })), "{args:?}");
         }
-        let v = Cli::try_parse_from(["pooltime", "assistant", "--all-profiles"])
-            .unwrap()
-            .view;
-        assert!(v.all_profiles);
-        assert!(
-            Cli::try_parse_from(["pooltime", "assistant", "--all-profiles", "--profile", "x"])
-                .is_err()
-        );
+        let all = [&["pooltime"], &start[..], &["--all-profiles"]].concat();
+        assert!(Cli::try_parse_from(&all).unwrap().view.all_profiles);
+        assert!(Cli::try_parse_from([&all[..], &work].concat()).is_err());
     }
 
     #[test]

@@ -105,39 +105,27 @@ class SessionListTest {
     }
 
     @Test
-    fun aSessionWithALiveBoardGoesByThatNotByWhatClaudeCodeReadsInItsText() {
+    fun aGuessedWaitBesideALiveBoardGoesByWhatTheSessionDoes() {
         val board = BoardInfo("shop", 0, "v1", "/home/user/board.json", live = true)
-        val s = sess("lead", SessionState.Blocked, 1).copy(needs = "Tell me when the cart may go out", detail = "Looking after the shop", status = SessionStatus.Idle, board = board)
+        val s = sess("lead", SessionState.Blocked, 1).copy(needs = "Tell me when the cart may go out", detail = "Looking after the shop", status = SessionStatus.Idle, board = board, guessed = true)
         val read = byItsBoard(s)
         assertEquals(Group.Idle, stateGroup(read))
         assertEquals("Idle", stateLabel(read))
         assertEquals("idle · Looking after the shop", summary(read))
         assertTrue(!asks(read) && !pulses(read))
-        assertEquals(Group.Idle, stateGroup(byItsBoard(s.copy(status = null))))
         // What it does decides, where that is known.
-        assertEquals(Group.Working, stateGroup(byItsBoard(s.copy(status = SessionStatus.Busy))))
-        assertTrue(pulses(byItsBoard(s.copy(status = SessionStatus.Busy))))
-        assertEquals(Group.Working, stateGroup(byItsBoard(s.copy(activity = Activity(ActivityKind.Background, "waiting on 2 subagents")))))
+        val busy = byItsBoard(s.copy(activity = Activity(ActivityKind.Background, "waiting on 2 subagents")))
+        assertEquals(Group.Working to "Working", stateGroup(busy) to stateLabel(busy))
+        assertEquals("waiting on 2 subagents · Looking after the shop", summary(busy))
+        assertTrue(pulses(busy))
+        assertEquals(Group.Scheduled, stateGroup(byItsBoard(s.copy(activity = Activity(ActivityKind.Scheduled)))))
         // Its owner is needed for what is on the board, or for a flag.
         assertEquals(Group.NeedsInput, stateGroup(byItsBoard(s.copy(board = board.copy(waiting = 2)))))
         assertEquals(Group.NeedsInput, stateGroup(byItsBoard(s.copy(needsYou = NeedsYou(what = "Plug in the phone", since = 1)))))
-        // And for a dialog or a prompt, or what may be one.
-        for (open in listOf(
-            s.copy(status = SessionStatus.Waiting),
-            s.copy(dialogHook = "t1"),
-            s.copy(dialog = "t1"),
-            s.copy(dialogs = true),
-            s.copy(needs = "answer: Which layout? (A / B)"),
-            s.copy(needs = "Claude wants to run a command"),
-            s.copy(needs = "Allow this edit?"),
-            s.copy(waitingFor = "permission prompt"),
-            s.copy(needs = null),
-        )) {
-            assertEquals(open, byItsBoard(open))
-            assertEquals(Group.NeedsInput, stateGroup(byItsBoard(open)))
-        }
-        // Without a live board all is as it was.
-        for (b in listOf(null, board.copy(live = false))) assertEquals(Group.NeedsInput, stateGroup(byItsBoard(s.copy(board = b))))
+        // Not a guess (a dialog, a prompt, no live board), or an older server: as it was.
+        val asks = s.copy(guessed = false)
+        assertEquals(asks, byItsBoard(asks))
+        assertEquals(Group.NeedsInput, stateGroup(asks))
     }
 
     @Test

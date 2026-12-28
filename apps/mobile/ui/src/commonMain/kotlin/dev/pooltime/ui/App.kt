@@ -110,12 +110,14 @@ private fun Main() {
     // killed in the background.
     val sessions = koinInject<SessionsRepository>()
     val drafts = koinInject<DraftStore>()
-    // Answers on boards go, or don't, whatever screen is open.
-    koinInject<dev.pooltime.core.board.Boards>()
-    LifecycleStartEffect(sessions) {
-        sessions.start()
+    // Answers on boards go, or don't, whatever screen is open. What was just sent when the app is
+    // left still goes: the stream stays until then.
+    val presence = koinInject<dev.pooltime.core.repo.Presence>()
+    val remade = dev.pooltime.ui.platform.rememberBeingRemade()
+    LifecycleStartEffect(presence) {
+        presence.opened()
         onStopOrDispose {
-            sessions.stop()
+            presence.left(returning = remade())
             drafts.flush()
         }
     }

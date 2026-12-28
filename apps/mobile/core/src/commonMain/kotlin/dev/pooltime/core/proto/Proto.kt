@@ -230,10 +230,8 @@ data class FleetSession(
     @SerialName("waiting_for") val waitingFor: String? = null,
     /** The question dialog open in it that takes an answer from here (its call's id); null from older agents. */
     @SerialName("dialog_hook") val dialogHook: String? = null,
-    /** The question dialog it waits at (its call's id), where exactly one is open; null from older agents. */
-    val dialog: String? = null,
-    /** Several question dialogs are open: which one it waits at, nobody knows. */
-    val dialogs: Boolean = false,
+    /** Only Claude Code's reading of its text says that it waits, while it keeps a live board; the server's to say. */
+    val guessed: Boolean = false,
     /** Another session has what this one waits for on its board; null from older servers. */
     val with: With? = null,
     @SerialName("started_at") val startedAt: Long? = null,

@@ -2,7 +2,6 @@ package dev.pooltime.core.sessions
 
 import dev.pooltime.core.board.boardAsks
 import dev.pooltime.core.board.boardLine
-import dev.pooltime.core.board.boardOf
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FlagSource
@@ -60,30 +59,18 @@ fun withLine(s: FleetSession): String? = s.with?.let {
 }
 
 /**
- * [s] by what it does, where it waits for its owner only by Claude Code's reading of its text
- * (blocked, but at no prompt) while it keeps a live board: what it asks stands there, so that
- * reading says nothing. Any other session as it is.
+ * [s] by what it does, where it waits for its owner only by Claude Code's reading of its text while
+ * it keeps a live board ([FleetSession.guessed], the server's to say): what it asks stands there, so
+ * that reading says nothing. Any other session as it is.
  */
 fun byItsBoard(s: FleetSession): FleetSession {
-    if (s.state != SessionState.Blocked || boardOf(s)?.live != true || !readFromText(s)) return s
-    // Agents don't say what a blocked session does; its process does.
-    val doing = s.activity ?: Activity(if (s.status == SessionStatus.Busy) ActivityKind.Active else ActivityKind.Idle)
-    return s.copy(state = SessionState.Working, needs = null, waitingFor = null, activity = doing)
-}
-
-/** Whether a blocked session's question is in its text: no dialog, no permission prompt, nor anything that may be one (the server's `covers::wait`). */
-private fun readFromText(s: FleetSession): Boolean {
-    val needs = s.needs?.trim().orEmpty()
-    return needs.isNotEmpty() && s.status != SessionStatus.Waiting && s.dialogHook == null && s.dialog == null && !s.dialogs &&
-        !needs.startsWith(DIALOG) && !speaksOfApproval(needs) && !speaksOfApproval(s.waitingFor.orEmpty())
+    if (!s.guessed || s.state != SessionState.Blocked) return s
+    // Where nobody says what it does, its turn is over.
+    return s.copy(state = SessionState.Working, needs = null, waitingFor = null, activity = s.activity ?: Activity(ActivityKind.Idle))
 }
 
 /** How Claude Code puts an open dialog in what a session needs; the question and its options follow. */
 private const val DIALOG = "answer:"
-
-private val APPROVAL = Regex("\\b(permission|approve|approval|wants to (run|use))\\b|^\\W*allow\\b", RegexOption.IGNORE_CASE)
-
-private fun speaksOfApproval(text: String): Boolean = APPROVAL.containsMatchIn(text)
 
 /** What [s] asks, as another session's list has it where that is where it is asked. */
 fun question(s: FleetSession): String? =
