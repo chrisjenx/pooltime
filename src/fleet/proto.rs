@@ -795,6 +795,10 @@ pub struct SessionInfo {
     /// one open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// Several question dialogs of it are open: which of them it waits at, nobody
+    /// knows. A hook may still wait beside one ([`SessionInfo::dialog_hook`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialogs: bool,
     /// Another session has what this one waits for on its board, or may put it there soon
     /// ([`With::pending`]): it doesn't need its owner for that itself. The server's to say: what an
     /// agent reports here is ignored.
@@ -894,6 +898,7 @@ impl Default for SessionInfo {
             dialog_hook: None,
             board: None,
             dialog: None,
+            dialogs: false,
             with: None,
             needs_you: None,
             shell_waits: Vec::new(),

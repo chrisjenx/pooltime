@@ -19,8 +19,10 @@ pub const EVENT: &str = "PermissionRequest";
 
 /// How Claude Code puts an open dialog in what a session `needs`: the question and its options
 /// follow.
+pub const LINE: &str = "answer:";
+
 pub fn is_line(needs: &str) -> bool {
-    needs.trim_start().starts_with("answer:")
+    needs.trim_start().starts_with(LINE)
 }
 
 /// The answer to one question of a dialog. A question that is skipped has none.

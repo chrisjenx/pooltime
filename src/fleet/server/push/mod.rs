@@ -752,7 +752,7 @@ impl Dispatcher {
             |id| needs.owner.contains(id),
             live,
             |id| live(id) || needs.away.contains(id),
-            |id| open_item(state, id),
+            |id| open_item(state, snap, id),
             |id| needs.flags.contains_key(id) && !needs.early.contains(id),
         )
     }
@@ -1292,7 +1292,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                         .iter()
                         .map(|s| s.info.session_id.as_str())
                         .collect();
-                    let item_open = |id: &str| open_item(&state, id);
+                    let item_open = |id: &str| open_item(&state, &snap, id);
                     if !active && !held.is_empty() {
                         // With no cool-off a view's input says nothing.
                         let seen = |at| !cfg.idle_after.is_zero() && state.presence.input_after(at);
@@ -1401,29 +1401,8 @@ pub fn spawn(state: &Arc<FleetState>) {
                     now,
                 );
                 if cfg.events.contains(&PushEvent::NeedsInput) && !waits.is_empty() {
-                    let mut sender = sender.lock().await;
-                    let Sender {
-                        limiter,
-                        dispatcher,
-                        held,
-                    } = &mut *sender;
-                    let tally = remind(
-                        &state.auth,
-                        &cfg,
-                        &waits,
-                        CatchUp {
-                            held,
-                            reminders: &mut reminders,
-                            limiter,
-                            dispatcher,
-                        },
-                        profile_count(&snap),
-                    )
-                    .await;
-                    // Before the next look: the question may be on a board by then.
-                    for id in dispatcher.told_questions.drain(..) {
-                        detector.told_question(&id);
-                    }
+                    let tally =
+                        remind_round(&state, &snap, &waits, &mut reminders, &mut detector).await;
                     if tally != Tally::default() {
                         tracing::info!(
                             sent = tally.sent,
@@ -1467,7 +1446,7 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
     }
     let snap = state.snapshot();
     let session = (snap.sessions.iter()).find(|s| s.info.session_id == session_id);
-    if session.is_some_and(watch::covered) {
+    if session.is_some_and(watch::covered) && !open_item(state, &snap, session_id) {
         return;
     }
     let profile_label = session.and_then(watch::profile_label_of);
@@ -1915,8 +1894,14 @@ async fn send_clears(
 }
 
 /// Whether the assistant still has an open item for session `id` (its held push still
-/// matters); false without an assistant.
-fn open_item(state: &FleetState, id: &str) -> bool {
+/// matters); false without an assistant. Not one about a question that another session has on its
+/// board, which is about to close.
+fn open_item(state: &FleetState, snap: &Snapshot, id: &str) -> bool {
+    let mut covered = snap.sessions.iter().filter(|s| watch::covered(s));
+    if let Some(s) = covered.find(|s| s.info.session_id == id) {
+        let a = state.assistant.as_ref();
+        return a.is_some_and(|a| super::assistant::run::has_item_of_another(a, s));
+    }
     state
         .assistant
         .as_ref()
@@ -2161,6 +2146,37 @@ async fn catch_up(
         if !short {
             held.sent(&t.session_id, t.event);
         }
+    }
+    tally
+}
+
+/// [`remind`], and note which questions that told the owner of: before the next look, as one may be
+/// on another session's board by then.
+async fn remind_round(
+    state: &FleetState,
+    snap: &Snapshot,
+    waits: &[(Wait, Transition)],
+    reminders: &mut Reminders,
+    detector: &mut Detector,
+) -> Tally {
+    let Some(sender) = state.push.sender.as_ref() else {
+        return Tally::default();
+    };
+    let mut sender = sender.lock().await;
+    let Sender {
+        limiter,
+        dispatcher,
+        held,
+    } = &mut *sender;
+    let c = CatchUp {
+        held,
+        reminders,
+        limiter,
+        dispatcher,
+    };
+    let tally = remind(&state.auth, &state.push.cfg, waits, c, profile_count(snap)).await;
+    for id in dispatcher.told_questions.drain(..) {
+        detector.told_question(&id);
     }
     tally
 }
@@ -4523,6 +4539,96 @@ mod tests {
             a_tick().await;
             assert_eq!(asked(&fake), 1, "item: {item}");
         }
+    }
+
+    /// The board takes the question right when they leave, before the assistant closes its item.
+    #[tokio::test]
+    async fn an_open_item_for_a_question_on_a_board_does_not_push() {
+        use crate::fleet::proto::With;
+        use crate::fleet::server::assistant::store::{tests::held as item, Item};
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), &fake, true, |_| {});
+        let store = state.assistant.as_ref().unwrap().store();
+        let still = |needs: &str, covered: bool| {
+            let mut s = info("s0", SessionState::Blocked, "claude-work", "Work");
+            s.needs = Some(needs.into());
+            s.with = covered.then(With::default);
+            let snap = snap_of(vec![s]);
+            let mut t = Transition {
+                session_id: "s0".into(),
+                ..transition(PushEvent::Held, "fix-login")
+            };
+            let open = |id: &str| open_item(&state, &snap, id);
+            still_waits(&mut t, &Needs::of(&snap), &HashSet::from(["s0"]), open)
+        };
+        let (text, dialog) = ("Which one?", "answer: Which one? (A / B)");
+        store.insert_item(&item("s0", "fp-1")).unwrap();
+        for needs in [text, dialog] {
+            assert_eq!(still(needs, false), Still::Waits);
+            assert_eq!(still(needs, true), Still::Done);
+        }
+        // Another question, in its text beside the dialog.
+        let beside = Item {
+            in_text: true,
+            ..item("s0", "fp-2")
+        };
+        store.insert_item(&beside).unwrap();
+        assert_eq!(still(dialog, true), Still::Waits);
+        assert_eq!(still(text, true), Still::Done);
+    }
+
+    #[tokio::test]
+    async fn which_pushes_tell_of_a_question() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        let dispatcher = &mut sender.dispatcher;
+        let flag = |t: Transition, asks| Transition {
+            what: Some(PLUG.into()),
+            asks,
+            ..t
+        };
+        let of = |event| transition(event, "fix-login");
+        for (t, tells) in [
+            (of(PushEvent::NeedsInput), true),
+            (flag(of(PushEvent::NeedsInput), true), true),
+            (of(PushEvent::Held), true),
+            (of(PushEvent::Reminder), true),
+            (flag(of(PushEvent::NeedsInput), false), false),
+            (flag(of(PushEvent::Reminder), false), false),
+            (of(PushEvent::Finished), false),
+        ] {
+            dispatcher.note(&t, "live-token", &Outcome::Failed("no".into()));
+            assert!(dispatcher.told_questions.is_empty(), "it reached nobody");
+            dispatcher.note(&t, "live-token", &Outcome::Sent);
+            let told = !std::mem::take(&mut dispatcher.told_questions).is_empty();
+            assert_eq!(told, tells, "{t:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_a_reminder_told_of_does_not_push_when_it_comes_back() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        let at = |covered: bool| {
+            let mut s = info("s0", SessionState::Blocked, "claude-work", "Work");
+            s.needs = Some("Which one?".into());
+            s.with = covered.then(crate::fleet::proto::With::default);
+            snap_of(vec![s])
+        };
+        let mut detector = Detector::default();
+        let mut reminders = Reminders::default();
+        // There when the server started, so without a push of its own.
+        let long_ago = Instant::now() - Duration::from_secs(3600);
+        assert!(detector.next(&at(false), long_ago).is_empty());
+        let waits = detector.waits().to_vec();
+        let tally = remind_round(&state, &at(false), &waits, &mut reminders, &mut detector).await;
+        assert_eq!(tally.sent, 1);
+        assert!(detector.next(&at(true), Instant::now()).is_empty());
+        assert!(detector.next(&at(false), Instant::now()).is_empty());
     }
 
     #[tokio::test]

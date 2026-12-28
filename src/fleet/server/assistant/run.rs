@@ -291,6 +291,27 @@ fn asked_stands(i: &Item, s: &FleetSession, replied: Option<u64>, another: Optio
     }
 }
 
+/// Whether the open item `i` is about something else than what session `s` waits for, which another
+/// session has on its board: a question in its text beside a dialog, or what it was asked for.
+fn of_another(a: &Assistant, s: &FleetSession, i: &Item) -> bool {
+    let sid = &s.info.session_id;
+    let replied = a.owner_replied_on(sid, &i.fingerprint);
+    let beside = matches!(covers::wait(&s.info), Some(covers::Wait::Dialog(_)));
+    beside && waits_in_text(i, replied)
+        || asked_stands(i, s, replied, a.owner_answered_another(sid, &i.fingerprint))
+}
+
+/// Whether the owner is still to hear of an open item of session `s`, which waits for something
+/// another session has on its board: not of one about that. True when the store cannot be read, as
+/// with [`Assistant::has_open_item`].
+pub(crate) fn has_item_of_another(a: &Assistant, s: &FleetSession) -> bool {
+    let items = a.store.open_items_for_session(&s.info.session_id);
+    items.map_or(true, |all| {
+        all.iter()
+            .any(|i| about_a_stall(i.kind) && of_another(a, s, i))
+    })
+}
+
 /// Mark `item`'s ask as `to`. The owner was not told of the item while its session was at work on
 /// the ask: they are now, at a level that sends and in a session they don't drive.
 async fn settle_ask(
@@ -470,10 +491,8 @@ impl Supervisor {
                 asked_stands(i, s, replied(i), another)
             };
             if watch::covered(s) {
-                // Another session has its question, so the owner is not asked here. One in its text
-                // beside a dialog is another one.
-                let beside = matches!(covers::wait(&s.info), Some(covers::Wait::Dialog(_)));
-                let lent = survey.held_of(sid, |i| !(beside && in_text(i)) && !stands(i));
+                // Another session has its question, so the owner is not asked here.
+                let lent = survey.held_of(sid, |i| !of_another(&self.a, s, i));
                 // It is held again if it comes back, and told of unless a push had got through.
                 self.unsee(lent.iter()).await;
                 self.untell(&lent).await;
@@ -950,10 +969,6 @@ impl Supervisor {
             let Some(kind) = stall::suspect(&row.session) else {
                 continue;
             };
-            // Another session has it: over here, and a new wait if it comes back.
-            if watch::covered(&row.session) {
-                continue;
-            }
             let sid = row.session.info.session_id.clone();
             if row.level.sends() && !row.driving && row.peeks {
                 claimable.insert(sid.clone(), stall_key(&row.session, kind));

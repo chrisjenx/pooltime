@@ -35,6 +35,13 @@ pub fn asks(s: &SessionInfo) -> bool {
         || (s.state == SessionState::Working && s.status == Some(SessionStatus::Waiting))
 }
 
+/// The id of the dialog `s` waits at. A hook's word counts only while no other dialog may be the
+/// one it shows.
+pub fn dialog(s: &SessionInfo) -> Option<String> {
+    let hook = s.dialog_hook.clone().filter(|_| !s.dialogs);
+    s.dialog.clone().or(hook)
+}
+
 /// What `s` waits for, if it [`asks`].
 pub fn wait(s: &SessionInfo) -> Option<Wait> {
     if !asks(s) {
@@ -45,7 +52,7 @@ pub fn wait(s: &SessionInfo) -> Option<Wait> {
         return Some(Wait::Prompt);
     }
     if is_dialog(needs) {
-        return Some(Wait::Dialog(s.dialog.clone().or(s.dialog_hook.clone())));
+        return Some(Wait::Dialog(dialog(s)));
     }
     // Claude Code's process waits at a prompt; with a question in its text the turn is over.
     let turn_over = s.status != Some(SessionStatus::Waiting);
@@ -218,6 +225,12 @@ mod tests {
             ..at_dialog("s1", None)
         };
         assert_eq!(with(&l, &hook), Some(on.clone()));
+        // Not with another one open beside it: that may be the one it shows.
+        let two = SessionInfo {
+            dialogs: true,
+            ..hook
+        };
+        assert_eq!(with(&l, &two), None);
         // By any id the session goes by.
         let resumed = SessionInfo {
             other_ids: vec!["s1".into()],

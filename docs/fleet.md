@@ -1329,8 +1329,8 @@ too.
 A session can keep a list of questions for its owner, its **board**, by writing `board.json` in its
 job folder's `tmp` (`$CLAUDE_JOB_DIR/tmp/board.json`). To change it, write a new file beside it and
 rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` lists
-a session with open questions on its board under Needs input (`7 questions for you`), but does not
-show the questions yet.
+a session with open questions on its board under Needs input (`7 questions`), but does not show the
+questions yet.
 
 ```json
 {
@@ -1427,12 +1427,15 @@ The fleet server decides this, once for every view. A session whose question is 
 `"with": {"name": "shop lead", "session": "<session id>"}`, with `"pending": true` during those 3
 minutes, and a covered flag is left out of `needs_you`. Such a session isn't under Needs input,
 isn't counted, pushes nothing, isn't reminded of and isn't held by the Assistant. In `pooltime view`
-it is under Idle when it waits for an answer, with `on shop lead's list` before its question
-(`shop lead sees its question first` while pending); one whose flag alone is covered stays where its work
-puts it. A question that comes back pushes, unless a push had already reached a phone with it before it was covered: then
-only the reminders go on. A push that was still held back (you were at a view) is dropped when the
-question is covered, and made anew when it comes back. The Assistant holds it again too, but not where it had held it at `safe` or
-`autopilot` (a reply may have gone out for it). A view that doesn't know `with` shows a covered question as before.
+it is under Idle when it waits for an answer, with `→ shop lead` before its question
+(`shop lead first` while pending); one whose flag alone is covered stays where its work
+puts it, with the same arrow. A question that comes back pushes, unless a push had already reached a
+phone with it before it was covered: then only the reminders go on. A push that was still held back
+(you were at a view) is dropped when the question is covered, and made anew when it comes back. A
+restart of the server forgets who was told, so a covered question that comes back after one may push
+once more. The Assistant holds it again too, but not where it had held it at `safe` or `autopilot`
+(a reply may have gone out for it). A view that doesn't know `with` shows a covered question as
+before.
 
 A move does not carry the board (it is in the job's `tmp`), nor counts it among the files the session
 should save first (another file of that name does count): the session writes it again on the new machine. The text of a board is never logged.

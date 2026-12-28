@@ -121,7 +121,7 @@ struct Question {
 impl Question {
     fn of(s: &SessionInfo) -> Option<Question> {
         covers::asks(s).then(|| Question {
-            dialog: s.dialog.clone().or(s.dialog_hook.clone()),
+            dialog: covers::dialog(s),
             needs: s.needs.clone(),
         })
     }

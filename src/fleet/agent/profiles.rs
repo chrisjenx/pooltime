@@ -185,7 +185,11 @@ impl ProfileSet {
             if !p.dir.is_dir() {
                 return (p, None);
             }
-            (p, Some(p.cli.list().await))
+            let res = match p.cli.list().await {
+                Ok(list) => Ok(list),
+                Err(e) => Err((e, self.last_rows(p).await)),
+            };
+            (p, Some(res))
         });
         let results = futures_util::future::join_all(runs).await;
         let mut out = Listing::default();
@@ -209,12 +213,9 @@ impl ProfileSet {
                         }
                         rows.extend(list);
                     }
-                    Some(Err(e)) => {
+                    Some(Err((e, old))) => {
                         tracing::warn!(profile = %p.id, "claude agents failed: {e:#}");
                         out.failed.push(p.id.clone());
-                        let mut old = last.get(&p.id).map(|(_, l)| l.clone()).unwrap_or_default();
-                        // What a board says, and whether it is live, is as its file is now.
-                        p.cli.boards.apply(&p.dir, &mut old);
                         rows.extend(old);
                     }
                 }
@@ -251,6 +252,25 @@ impl ProfileSet {
         }
         out.sessions = rows;
         out
+    }
+
+    /// The last good listing of `p`, but what a board says, and whether it is live, is as its file
+    /// is now.
+    async fn last_rows(&self, p: &ProfileCli) -> Vec<SessionInfo> {
+        let last = || {
+            let all = locked(&self.last_good);
+            all.get(&p.id).map(|(_, l)| l.clone()).unwrap_or_default()
+        };
+        let (mut rows, boards, dir) = (last(), p.cli.boards.clone(), p.dir.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            boards.apply(&dir, &mut rows);
+            rows
+        });
+        read.await.unwrap_or_else(|_| {
+            let mut rows = last();
+            rows.iter_mut().for_each(|s| s.board = None);
+            rows
+        })
     }
 
     /// The profile `session_id` is in: per the latest listing (or a dispatch's record), else

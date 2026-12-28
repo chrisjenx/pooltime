@@ -106,17 +106,14 @@ impl Dialogs {
         self.listening.load(Ordering::Relaxed)
     }
 
-    /// Say on each session which dialog of it a hook waits beside. Nothing where hooks wait beside
-    /// several: which of them the session shows, nobody knows.
+    /// Say on each session which dialog of it a hook waits beside: one of them where hooks wait
+    /// beside several, and that there are several.
     pub fn mark(&self, sessions: &mut [SessionInfo]) {
         let held = self.held();
-        for s in sessions {
-            let waits = |h: &Held| h.give.is_some() && s.is(&h.session);
-            let mut of_it = held.iter().filter(|(_, h)| waits(h)).map(|(id, _)| id);
-            s.dialog_hook = match (of_it.next(), of_it.next()) {
-                (Some(id), None) => Some(id.clone()),
-                _ => None,
-            };
+        for (id, h) in held.iter().filter(|(_, h)| h.give.is_some()) {
+            if let Some(s) = sessions.iter_mut().find(|s| s.is(&h.session)) {
+                s.dialogs |= s.dialog_hook.replace(id.clone()).is_some();
+            }
         }
     }
 
@@ -601,14 +598,20 @@ mod tests {
             c
         }
 
-        /// The dialog the session is reported with.
-        fn marked(&self) -> Option<String> {
+        /// The session as it is reported.
+        fn reported(&self) -> SessionInfo {
             let mut all = [SessionInfo {
                 session_id: SID.into(),
                 ..SessionInfo::default()
             }];
             self.profiles.dialogs().mark(&mut all);
-            all[0].dialog_hook.clone()
+            let [s] = all;
+            s
+        }
+
+        /// The dialog the session is reported with.
+        fn marked(&self) -> Option<String> {
+            self.reported().dialog_hook
         }
 
         async fn answer(&self, id: &str, answers: &[DialogAnswer]) -> CommandResult {
@@ -669,7 +672,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_with_hooks_beside_two_dialogs_is_marked_with_neither() {
+    async fn a_session_with_hooks_beside_two_dialogs_says_so() {
         let rig = Rig::new(true).await;
         rig.opens("t1");
         let _first = rig.waiting("t1").await;
@@ -680,9 +683,11 @@ mod tests {
         input["tool_input"]["questions"] = other;
         let second = rig.hook(&input).await;
         until(|| rig.profiles.dialogs().held().len() == 2).await;
-        assert_eq!(rig.marked(), None);
+        let s = rig.reported();
+        assert!(s.dialogs && s.dialog_hook.is_some(), "one can be answered");
         drop(second);
-        until(|| rig.marked().as_deref() == Some("t1")).await;
+        until(|| !rig.reported().dialogs).await;
+        assert_eq!(rig.marked().as_deref(), Some("t1"));
     }
 
     #[tokio::test]

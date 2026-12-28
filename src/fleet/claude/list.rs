@@ -315,6 +315,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         dialog_hook: None,
         board: None,
         dialog: None,
+        dialogs: false,
         with: None,
         needs_you: None,
         shell_waits: Vec::new(),

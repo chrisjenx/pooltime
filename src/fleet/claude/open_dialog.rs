@@ -12,8 +12,11 @@ use crate::fleet::proto::SessionInfo;
 /// changed.
 #[derive(Debug, Default)]
 pub struct OpenDialogs {
-    read: Mutex<HashMap<PathBuf, (Version, Option<String>)>>,
+    read: Mutex<HashMap<PathBuf, (Version, Open)>>,
 }
+
+/// The dialog that is open, where it is one, and whether several are.
+type Open = (Option<String>, bool);
 
 impl OpenDialogs {
     /// Set the open dialog of each of `rows` (a session and its transcript), all those of a
@@ -32,16 +35,17 @@ impl OpenDialogs {
             let Ok(now) = std::fs::metadata(path).map(|m| version(&m)) else {
                 continue;
             };
-            s.dialog = match read.get(path) {
-                Some((then, id)) if *then == now => id.clone(),
+            (s.dialog, s.dialogs) = match read.get(path) {
+                Some((then, open)) if *then == now => open.clone(),
                 _ => {
                     let open = super::peek::dialogs(path).map_or_else(Vec::new, |d| d.open);
                     let id = match open.as_slice() {
                         [(id, _)] if !id.is_empty() => Some(id.clone()),
                         _ => None,
                     };
-                    read.insert(path.clone(), (now, id.clone()));
-                    id
+                    let open = (id, open.len() > 1);
+                    read.insert(path.clone(), (now, open.clone()));
+                    open
                 }
             };
             there.insert(path.clone());
@@ -81,17 +85,20 @@ mod tests {
             };
             let mut rows = [(s, Some(path.clone()))];
             dialogs.apply(&mut rows);
-            rows[0].0.dialog.clone()
+            let s = &rows[0].0;
+            (s.dialog.clone(), s.dialogs)
         };
         let needs = Some("answer: Which one? (A / B)");
-        assert_eq!(look(needs, &[ask("d1")]).as_deref(), Some("d1"));
-        assert_eq!(look(needs, &[ask("d1"), answer("d1")]), None);
+        let one = |id: &str| (Some(id.to_owned()), false);
+        assert_eq!(look(needs, &[ask("d1")]), one("d1"));
+        assert_eq!(look(needs, &[ask("d1"), answer("d1")]), (None, false));
         let next = [ask("d1"), answer("d1"), ask("d2")];
-        assert_eq!(look(needs, &next).as_deref(), Some("d2"));
-        assert_eq!(look(needs, &[ask("d1"), ask("d2")]), None, "which one?");
+        assert_eq!(look(needs, &next), one("d2"));
+        let two = [ask("d1"), ask("d2")];
+        assert_eq!(look(needs, &two), (None, true), "which one?");
         // Only for a session that is at a dialog.
         for other in [None, Some("approve Bash"), Some("Which one?")] {
-            assert_eq!(look(other, &[ask("d1")]), None);
+            assert_eq!(look(other, &[ask("d1")]), (None, false));
         }
         assert!(dialogs.read.lock().unwrap().is_empty());
     }

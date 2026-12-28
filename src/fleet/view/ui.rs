@@ -260,6 +260,8 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     } else {
         name_style(s, st.selected)
     };
+    // What the text starts with that the cut leaves whole.
+    let mut note = String::new();
     let (text, text_style) = if st.armed {
         (ARMED.to_owned(), Style::new().fg(ROSE))
     } else if let Some(note) = super::model::offline_note(s, &app.snap, app.local_machine(), now_ms)
@@ -285,10 +287,15 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
                 grey()
             },
         )
-    } else if app.mode == ViewMode::Folder {
-        (format!("{} · {}", state_label(&s.info), summary(s)), grey())
     } else {
-        (summary(s), grey())
+        let lead = match app.mode {
+            ViewMode::Folder => format!("{} · ", state_label(&s.info)),
+            _ => String::new(),
+        };
+        if let Some(n) = super::model::board_note(&s.info) {
+            note = format!("{lead}{n}");
+        }
+        (format!("{lead}{}", summary(s)), grey())
     };
     let mut spans = vec![
         Span::styled(
@@ -302,7 +309,10 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         Span::styled(name.clone(), name_style),
         Span::raw(" ".repeat(cols.name.saturating_sub(name.chars().count()) + 2)),
         Span::styled(
-            pad(&truncate(&text, cols.summary), cols.summary),
+            pad(
+                &super::model::truncate_after(&note, &text, cols.summary),
+                cols.summary,
+            ),
             text_style,
         ),
     ];

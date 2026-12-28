@@ -1041,10 +1041,7 @@ fn a_covered_question_is_on_the_other_sessions_line() {
     });
     assert_eq!(group(&a, "push setup"), "Idle");
     let push = row(&a, "push setup", 120);
-    assert!(
-        push.contains(" on shop lead's list · Which bundle id"),
-        "{push}"
-    );
+    assert!(push.contains(" → shop lead · Which bundle id"), "{push}");
     let after = counts(&a.snap);
     assert_eq!(
         (after.blocked, after.idle),
@@ -1057,7 +1054,7 @@ fn a_covered_question_is_on_the_other_sessions_line() {
     assert_eq!(group(&a, "push setup"), "Idle");
     let push = row(&a, "push setup", 120);
     assert!(
-        push.contains(" shop lead sees its question first · "),
+        push.contains(" shop lead first · Which bundle id"),
         "{push}"
     );
     // A flag that is not on that list asks for the owner all the same.
@@ -1074,7 +1071,7 @@ fn a_covered_question_is_on_the_other_sessions_line() {
     with(&mut a, "map tiles", |i| i.with = Some(lead));
     assert_eq!(group(&a, "map tiles"), "Working");
     let tiles = row(&a, "map tiles", 120);
-    assert!(tiles.contains(" on shop lead's list · Reading"), "{tiles}");
+    assert!(tiles.contains(" → shop lead · Reading"), "{tiles}");
 }
 
 #[test]
@@ -1090,16 +1087,96 @@ fn a_session_with_questions_on_its_board_needs_you_once() {
     with(&mut a, "map tiles", |i| i.board = board(7, true));
     assert_eq!(group(&a, "map tiles"), "Needs input");
     let tiles = row(&a, "map tiles", 120);
-    assert!(tiles.contains(" 7 questions for you · Reading"), "{tiles}");
+    assert!(tiles.contains(" 7 questions · Reading"), "{tiles}");
     let s = a.snap.sessions.iter().find(|s| s.info.name == "map tiles");
     assert!(!needs_owner(&s.unwrap().info), "no push: only the list");
     with(&mut a, "map tiles", |i| i.board = board(1, true));
     let tiles = row(&a, "map tiles", 120);
-    assert!(tiles.contains(" 1 question for you · "), "{tiles}");
+    assert!(tiles.contains(" 1 question · Reading"), "{tiles}");
     // Nobody keeps it any more, or nothing is open on it.
     for b in [board(7, false), board(0, true)] {
         with(&mut a, "map tiles", |i| i.board = b);
         assert_eq!(group(&a, "map tiles"), "Working");
-        assert!(!row(&a, "map tiles", 120).contains("for you"));
+        assert!(!row(&a, "map tiles", 120).contains("question"));
+    }
+}
+
+#[test]
+fn a_covered_dialog_reads_as_its_question_and_as_idle() {
+    let mut a = flagged_app();
+    let lead = |pending| {
+        Some(crate::fleet::proto::With {
+            name: "shop lead".into(),
+            session: "lead".into(),
+            pending,
+        })
+    };
+    let ask = "answer: Which layout? (A / B)";
+    for (had, status, want) in [
+        (
+            lead(false),
+            Some(SessionStatus::Waiting),
+            " → shop lead · Which layout? (A / B) ",
+        ),
+        (
+            lead(true),
+            Some(SessionStatus::Waiting),
+            " shop lead first · Which layout? (A / B) ",
+        ),
+        // Its process may be gone.
+        (lead(false), None, " → shop lead · Which layout? (A / B) "),
+        // The owner's again.
+        (
+            None,
+            Some(SessionStatus::Waiting),
+            " answer: Which layout? (A / B) ",
+        ),
+    ] {
+        let idle = had.is_some();
+        with(&mut a, "push setup", |i| {
+            i.needs_you = None;
+            i.needs = Some(ask.into());
+            i.status = status;
+            i.with = had;
+        });
+        let push = row(&a, "push setup", 120);
+        assert!(push.contains(want), "{push}");
+        assert_eq!(push.trim_start().starts_with('◦'), idle, "{push}");
+    }
+}
+
+#[test]
+fn a_cut_ends_at_the_note_about_a_board_rather_than_right_after_it() {
+    use crate::fleet::view::model::truncate_after;
+    let (note, text) = ("→ shop lead", "→ shop lead · Which layout?");
+    for (width, want) in [
+        (10, "→ shop le…"),
+        (11, note),
+        (12, note),
+        (15, note),
+        (16, "→ shop lead · W…"),
+        (27, text),
+    ] {
+        assert_eq!(truncate_after(note, text, width), want, "{width}");
+    }
+    assert_eq!(truncate_after("", text, 15), "→ shop lead · …");
+    assert_eq!(truncate_after(note, note, 11), note);
+    // As the row has it, also where that starts with its state.
+    let mut a = flagged_app();
+    with(&mut a, "map tiles", |i| {
+        i.board = Some(crate::fleet::proto::SessionBoard {
+            waiting: 3,
+            live: true,
+            ..Default::default()
+        });
+    });
+    for mode in [ViewMode::State, ViewMode::Folder] {
+        a.mode = mode;
+        let rows: Vec<String> = (50..110).map(|w| row(&a, "map tiles", w)).collect();
+        assert!(rows.iter().any(|r| r.contains("3 questions  ")), "{mode:?}");
+        for r in &rows {
+            let nothing_after = r.contains("3 questions · …") || r.contains("3 questions…");
+            assert!(!nothing_after, "{mode:?}: {r}");
+        }
     }
 }

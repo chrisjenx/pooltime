@@ -248,17 +248,40 @@ pub fn board_asks(info: &SessionInfo) -> u32 {
 /// What a row says of a session with questions on its board.
 fn board_words(n: u32) -> String {
     match n {
-        1 => "1 question for you".to_owned(),
-        n => format!("{n} questions for you"),
+        1 => "1 question".to_owned(),
+        n => format!("{n} questions"),
     }
 }
 
-/// What a row says of a session whose wait another one has.
+/// What a row says of a session whose wait another one has: an arrow to it once it is on its list.
 fn with_words(with: &With) -> String {
     let name = plain(&with.name);
     match with.pending {
-        true => format!("{name} sees its question first"),
-        false => format!("on {name}'s list"),
+        true => format!("{name} first"),
+        false => format!("→ {name}"),
+    }
+}
+
+/// What a row starts with, where that is about a board: the session's own, or the one that has its
+/// wait.
+pub fn board_note(info: &SessionInfo) -> Option<String> {
+    let questions = board_asks(info);
+    let own = (questions > 0).then(|| board_words(questions));
+    let note: Vec<String> = own
+        .into_iter()
+        .chain(info.with.as_ref().map(with_words))
+        .collect();
+    (!note.is_empty()).then(|| note.join(" · "))
+}
+
+/// `text` cut to `width`. Where that would leave nothing of what follows `note`, which it starts
+/// with, it ends there: `→ shop lead`, not `→ shop lead · …`.
+pub fn truncate_after(note: &str, text: &str, width: usize) -> String {
+    let (n, all) = (note.chars().count(), text.chars().count());
+    let bare = n + " · …".chars().count();
+    match n > 0 && all > width && (n..=bare).contains(&width) {
+        true => note.to_owned(),
+        false => truncate(text, width),
     }
 }
 
@@ -678,8 +701,14 @@ pub fn summary(s: &FleetSession) -> String {
     } else {
         s.info.detail.as_deref()
     };
+    let text = text.unwrap_or("");
+    // Not the owner's to answer here.
+    let elsewhere = asks(&s.info) && s.info.with.is_some();
     let text = text
-        .unwrap_or("")
+        .trim_start()
+        .strip_prefix(crate::fleet::dialog::LINE)
+        .filter(|_| elsewhere)
+        .unwrap_or(text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -689,10 +718,8 @@ pub fn summary(s: &FleetSession) -> String {
         (None, Some(why)) => Some(format!("not removed: {why}")),
         (None, None) => None,
     });
-    let questions = board_asks(&s.info);
-    let board = (questions > 0).then(|| board_words(questions));
-    let with = s.info.with.as_ref().map(with_words);
-    [board, held, with, activity_label(&s.info), Some(text)]
+    let note = board_note(&s.info);
+    [note, held, activity_label(&s.info), Some(text)]
         .into_iter()
         .flatten()
         .filter(|t| !t.is_empty())
@@ -1041,7 +1068,8 @@ pub fn process_alive(info: &SessionInfo) -> bool {
 pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match state_group(info) {
         Group::Scheduled => return '↻',
-        Group::Idle if process_alive(info) => return '◦',
+        // At a question another session has, too, whatever became of its process.
+        Group::Idle if process_alive(info) || asks(info) => return '◦',
         Group::NeedsInput if still_working(info) => return spinner(tick),
         // Only for the questions on its board: it goes on meanwhile.
         Group::NeedsInput if !needs_owner(info) && work_group(info) == Group::Working => {
