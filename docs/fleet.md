@@ -6160,12 +6160,10 @@ that open the server's API, with `pooltime secrets guard` (or `pooltime agent do
   that profile's sessions on every machine, not just the ones it started. Likewise any machine can
   message sessions on every machine with `inbound` on, in the profiles both serve; set
   `inbound = false` where that is not wanted.
-- **Starts are bounded**, because sessions can start sessions that start sessions: each machine may
-  start 3 sessions a minute and 20 an hour (the tool answers with a message Claude can read), and
-  at most 8 sessions started through `fleet_start` may run in the fleet at once. A start counts
-  from its request, stays counted for 2 minutes whatever its state, and then only while the session
-  is working or blocked. A session that finished its turn and is waiting no longer counts toward
-  the 8; neither does a stopped one. A start whose request got lost frees its slot after 6 minutes.
+- **Starts are rate-limited**, because sessions can start sessions that start sessions: a loop is
+  slowed to 3 a minute and 20 an hour for each machine (the tool answers with a message Claude can
+  read; a start that fails counts too). Nothing limits how many run at once: when the machines are
+  full, add a machine.
 - **Limits.** One line is at most 1 MiB; at most 16 connections to a stand-in at once; the server
   remembers sessions it saw for 30 seconds; a message id is delivered once (the last 1024 ids in
   10 minutes).
