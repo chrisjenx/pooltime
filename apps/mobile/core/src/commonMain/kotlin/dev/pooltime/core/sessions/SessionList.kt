@@ -598,8 +598,11 @@ fun atWork(s: FleetSession): Boolean {
 fun asksItself(s: FleetSession): Boolean =
     s.dialogHook != null || (asks(s) && processAlive(s) && s.status != SessionStatus.Idle)
 
-/** Whether [s] neither works on a turn nor asks something itself: it has read all that it was sent. */
-fun isQuiet(s: FleetSession): Boolean = !runningTurn(s) && !asksItself(s)
+/**
+ * Whether [s] neither works on a turn nor asks something itself: it has read all that it was sent.
+ * One listed as done may still do either, which only its status says.
+ */
+fun isQuiet(s: FleetSession): Boolean = (!processAlive(s) || s.status == SessionStatus.Idle) && !runningTurn(s) && !asksItself(s)
 
 /** Whether [s] is running a turn right now (the transcript shows "working…" at its end). */
 fun runningTurn(s: FleetSession): Boolean {

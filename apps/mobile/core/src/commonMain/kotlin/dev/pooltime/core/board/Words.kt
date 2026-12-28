@@ -34,8 +34,7 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
         }
         Stand.OnItsWay -> when (a?.step) {
             AnswerStep.Holding -> "${quoted(a.label)} goes to $name in ${secondsLeft(a.at, now)} s"
-            // That it was read shows only once the question is off the list.
-            AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" + item.reads?.let { " and reads it $it" }.orEmpty()
+            AnswerStep.Sent -> "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" + item.reads?.takeIf { !a.read }?.let { " and reads it $it" }.orEmpty()
             AnswerStep.AtMachine -> "Its machine keeps ${quoted(a.label)} for $name: ${a.why}"
             AnswerStep.NotSeen -> "$name took ${quoted(a.label)}, but its chat doesn't show it"
             AnswerStep.Waiting -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and goes to $name again ${a.why}" else "${quoted(a.label)} is kept on this phone and goes to $name ${a.why}"
