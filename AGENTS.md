@@ -19,8 +19,9 @@ cargo build --profile debugging               # full debug info for a debugger (
 cargo run -q -p pooltime --bin pooltime -- --help
 ```
 
-Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib + bin) and
-`harness/`.
+Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib + bin),
+`harness/` and, under `crates/`, `pooltime-plugin` (the plugin protocol), `pooltime-plugin-slack` and
+`pooltime-release-sign`.
 
 ## Gates (all green before every commit)
 
@@ -28,7 +29,7 @@ Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib 
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-scripts/check-docs.sh                         # runs ```sh run doc blocks, checks every documented subcommand exists
+scripts/check-docs.sh                         # doc blocks tagged `sh run`, subcommands, links and anchors, config keys
 scripts/check-private-info.sh --staged        # no private IPs, home paths, emails, keys or private terms in added lines
 ```
 
@@ -101,7 +102,7 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 
 ## Invariants (do not break)
 
-- Platforms: macOS arm64/x86_64, Linux x86_64/arm64 (musl release builds). No Windows code paths.
+- Platforms: macOS arm64 (no Intel Mac build), Linux x86_64/arm64 (musl release builds). No Windows code paths.
 - Binary/command `pooltime`. Data dir `~/.pooltime` (override `POOLTIME_HOME`), mode 0700;
   credentials, DB and config 0600.
 - Env overrides use the `POOLTIME_` prefix only; generic `PORT`/`HOST` are ignored.
@@ -152,7 +153,8 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 - Header-less 429 from Anthropic is passed through (`x-pool-upstream-rejected: 1`): no bench,
   no failover, no cross-provider hop.
 - Management API and MCP are local-key protected; `Host`/`Origin` must be `127.0.0.1:<port>` or
-  `localhost:<port>`; no CORS. The MCP token is never the management key. `/v1/*` refuses any
+  `localhost:<port>`, except for an `/api/*` call with no `Origin` that carries the remote admin key from an
+  allowed source; no CORS. The MCP token is never the management key. `/v1/*` refuses any
   `Origin` and (on a loopback bind) a non-loopback `Host`; the proxy key `connect` generates is
   enforced at once.
 - Import is read-only on bro's files and Keychain items.
@@ -283,6 +285,7 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
 
 User docs live in `README.md`, `llms.txt` and `docs/*.md`. They must describe what the code does:
 every command must exist in `pooltime <cmd> --help` (checked by `scripts/check-docs.sh`; flags
-are checked by hand against `--help`), every config key must match `src/config.rs`.
+are checked by hand against `--help`), every config key must match `src/config.rs` (the script checks that each is named
+in `docs/configuration.md`, and that relative links and anchors resolve).
 Tag a ```sh block `run` only if it is offline-safe (no network, browser, service install or real
 home); `scripts/check-docs.sh` executes those blocks against a temp home.
