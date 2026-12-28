@@ -680,7 +680,7 @@ class SessionDetailViewModel(
                 OutMessage(
                     outbox.id(), currentId, s?.jobId.orEmpty(), s?.name.orEmpty(), text, createdAt = clock(),
                     card = t.question?.id ?: t.plan?.id, plan = t.question == null && t.plan != null,
-                    dialog = t.question?.id, answers = answers,
+                    dialog = t.question?.id ?: t.plan?.id, answers = answers,
                     asked = s?.let(::asksOwner) == true,
                     // This device's own copy may lack what came since: the time tells then.
                     known = saying(items, text), after = items.lastOrNull()?.key?.takeIf { t.loaded && !t.cached },

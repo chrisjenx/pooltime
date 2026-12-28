@@ -71,7 +71,7 @@ data class OutMessage(
     val card: String? = null,
     /** [card] is a plan. */
     val plan: Boolean = false,
-    /** The question dialog it is for, and the answer to each of its questions. */
+    /** The question dialog (or plan) it is for, and the answer to each of its questions. */
     val dialog: String? = null,
     val answers: List<DialogAnswer> = emptyList(),
     /** The session waited for its owner when this was written, so it may be meant for that. */
@@ -121,6 +121,8 @@ fun failureOf(e: Throwable): Failure = when {
     e is ApiError.Forbidden -> Failure.Final
     e is ApiError.Server -> when {
         e.code == MOVED_ON || e.code == ANSWERED_FIRST -> Failure.Over
+        // Its session moves or restarts, or its machine is away: nothing was taken.
+        e.code == TRY_AGAIN -> Failure.NotSent
         // The session isn't listed: its machine may be on its way back ([Outbox] says when it is gone).
         e.status == 404 || e.status == 429 -> Failure.NotSent
         e.status == 200 || e.status == 408 || e.status >= 500 -> Failure.Maybe
@@ -132,6 +134,9 @@ fun failureOf(e: Throwable): Failure = when {
 /** The server's codes for an answer to a question that is over. */
 private const val MOVED_ON = "moved_on"
 private const val ANSWERED_FIRST = "answered_first"
+
+/** And for a message that can't be taken just now. */
+private const val TRY_AGAIN = "try_again"
 
 /** How much this device's clock and a machine's may differ. */
 private const val SKEW_MS = 5 * 60_000L

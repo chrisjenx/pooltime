@@ -188,6 +188,8 @@ class ArrivalsTest {
         assertEquals(Failure.Maybe, failureOf(ApiError.Unreachable(Exception("timeout"))))
         assertEquals(Failure.Final, failureOf(ApiError.Server(400, "too long")))
         assertEquals(Failure.Final, failureOf(ApiError.Server(409, "mini-1 is too old for this")))
+        assertEquals(Failure.NotSent, failureOf(ApiError.Server(409, "the session is moving", "try_again")))
+        assertEquals(Failure.Final, failureOf(ApiError.Server(409, "a picked label has a hidden part", "hidden_label")))
         assertEquals(Failure.Over, failureOf(ApiError.Server(409, "moved on", "moved_on")))
         assertEquals(Failure.NotSent, failureOf(ApiError.Unauthorized("x")))
     }

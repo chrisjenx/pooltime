@@ -309,7 +309,7 @@ class PendingReplyTest {
 
     /** The connection was away while the plan was refused in a terminal and another one came. */
     @Test
-    fun anApprovalThatWaitedDoesNotApproveTheNextPlan() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
+    fun anApprovalThatWaitedDoesNotApproveTheNextPlan() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""", once = false) {
         assertEquals("planA", vm.transcript.value.plan?.id)
         vm.stopTranscript()
         repo.stop()
@@ -325,6 +325,16 @@ class PendingReplyTest {
         settle(60_000)
         assertEquals(0, sent.size)
         assertEquals("planB", vm.transcript.value.plan?.id)
+        assertEquals(Delivery.Refused(Why.QuestionOver), kept.single().kept!!.delivery)
+    }
+
+    /** Where the machine takes an approval only for its own plan, it needs no open screen, and says which plan. */
+    @Test
+    fun anApprovalNamesItsPlan() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
+        answer = { respond("""{"error":"another plan is open","code":"moved_on"}""", HttpStatusCode.Conflict, json) }
+        vm.answer("Yes, go ahead with the plan.")
+        settle()
+        assertEquals("planA", sent.single()["dialog"]!!.jsonPrimitive.content)
         assertEquals(Delivery.Refused(Why.QuestionOver), kept.single().kept!!.delivery)
     }
 

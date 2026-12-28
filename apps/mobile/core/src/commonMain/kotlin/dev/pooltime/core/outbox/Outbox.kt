@@ -316,7 +316,7 @@ class Outbox(
 
     /**
      * Whether the question or plan [m] answers is surely the one open now: its machine or its
-     * conversation says so, or the machine refuses the answer to any other (which it can't for a plan).
+     * conversation says so, or the machine refuses the answer to any other.
      */
     private fun stillAsked(m: OutMessage, s: FleetSession): Boolean =
         m.card == s.dialogHook || m.card == open[m.session] || machineChecks(m)
