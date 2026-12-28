@@ -63,7 +63,8 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
                 WaitsOn.Connection -> "once this phone is connected again"
                 is WaitsOn.Machine -> "once ${on.name} is back"
                 WaitsOn.Question -> "once its own question is answered"
-                is WaitsOn.Another -> "with the next try"
+                // Only what answers a question of its own waits for its conversation.
+                WaitsOn.Conversation, is WaitsOn.Another -> "with the next try"
             }
             is Delivery.Refused -> AnswerStep.Failed to when (val why = d.why) {
                 Why.Gone -> "the session is gone"

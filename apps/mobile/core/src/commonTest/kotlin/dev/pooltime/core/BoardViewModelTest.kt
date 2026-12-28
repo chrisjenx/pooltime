@@ -108,7 +108,9 @@ class BoardViewModelTest {
         var once = false
         var hook: String? = null
         var outbox = outbox()
-        private fun outbox() = Outbox(driver, repo, scope.backgroundScope, clock)
+        private fun outbox() = Outbox(driver, repo.state, scope.backgroundScope, clock) { m, images, ago ->
+            repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null })
+        }
 
         init {
             Dispatchers.setMain(StandardTestDispatcher(scope.testScheduler))
