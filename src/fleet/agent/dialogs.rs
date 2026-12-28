@@ -53,6 +53,19 @@ pub(super) const LOOK: Duration = if cfg!(test) {
 };
 /// How long the session may take to go on once the hook printed its answer.
 pub(super) const CONFIRM: Duration = Duration::from_secs(10);
+/// How often a hook beside a permission prompt hears that this agent is still at it: it may hide the
+/// prompt, and goes when it hears nothing for [`SILENT`].
+const BEAT: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(3)
+};
+/// How long such a hook waits for the next word.
+pub const SILENT: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(10)
+};
 /// Hooks served at once. One more is let go: its dialog takes one text, as without a hook.
 const MAX_HOOKS: usize = 256;
 
@@ -61,7 +74,26 @@ pub fn socket(fleet_dir: &Path) -> PathBuf {
     fleet_dir.join("hook.sock")
 }
 
-/// What a hook says first, on one line. The answer is one line too: a [`Given`].
+/// The socket for a hook to connect to: this user's own, in a folder that no other user can put one
+/// in ([`bind`] makes no other).
+pub fn own_socket(fleet_dir: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let path = socket(fleet_dir);
+    let at = std::fs::symlink_metadata(&path).ok()?;
+    let own = at.file_type().is_socket() && at.uid() == crate::fsutil::uid();
+    (own && private(fleet_dir)).then_some(path)
+}
+
+/// Whether only this user gets into the fleet folder: by itself, or as the pooltime home around it
+/// is private, whatever an older version made of this one.
+fn private(fleet_dir: &Path) -> bool {
+    use crate::fsutil::is_private_dir;
+    is_private_dir(fleet_dir) || fleet_dir.parent().is_some_and(is_private_dir)
+}
+
+/// What a hook says first, on one line. The answer is one line too: a [`Given`], or a
+/// [`prompt::Verdict`] beside a permission prompt. There an empty line comes at once, and again every
+/// [`BEAT`], until then.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Hello {
     /// Claude Code's input to the hook, as it is.
@@ -290,10 +322,9 @@ impl Drop for Off<'_> {
 }
 
 fn bind(fleet_dir: &Path, path: &Path) -> anyhow::Result<UnixListener> {
-    use crate::fsutil::{ensure_private_dir, is_private_dir};
     use std::os::unix::fs::PermissionsExt;
-    // The pooltime home around it is private as well, whatever an older version made of this one.
-    if !ensure_private_dir(fleet_dir) && !fleet_dir.parent().is_some_and(is_private_dir) {
+    crate::fsutil::ensure_private_dir(fleet_dir);
+    if !private(fleet_dir) {
         anyhow::bail!("{} is not private to this user", fleet_dir.display());
     }
     let l = UnixListener::bind(path).with_context(|| format!("listen on {}", path.display()))?;
@@ -322,11 +353,28 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
     let dirs = profiles.all().iter().map(|p| p.dir.clone()).collect();
     if prompt::call(&hook).is_some() {
         let Some(reach) = on.prompts else { return };
-        let whose = move || whose(&hook, dirs).map(|asked| (hook, asked));
-        if let Ok(Some((hook, asked))) = tokio::task::spawn_blocking(whose).await {
-            let prompts = profiles.prompts().clone();
-            let (gone, ways) = (gone(&mut read), (&reach, changed));
-            super::prompts::serve(&prompts, asked, &hook, &mut write, gone, ways).await;
+        if !prompt::plain(&line) {
+            return;
+        }
+        let write = tokio::sync::Mutex::new(write);
+        let held = async {
+            let whose = move || whose(&hook, dirs).map(|asked| (hook, asked));
+            if let Some((hook, asked)) = super::prompts::in_time(whose).await {
+                let prompts = profiles.prompts().clone();
+                let (gone, ways) = (gone(&mut read), (&reach, changed));
+                super::prompts::serve(&prompts, asked, &hook, &write, gone, ways).await;
+            }
+        };
+        // In the same task: an agent that hangs is silent.
+        let beats = async {
+            while write.lock().await.write_all(b"\n").await.is_ok() {
+                tokio::time::sleep(BEAT).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = held => {}
+            () = beats => {}
         }
         return;
     }

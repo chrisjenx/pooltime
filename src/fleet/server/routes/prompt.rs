@@ -235,6 +235,7 @@ mod tests {
             digest: "d1".into(),
             tool: "Bash".into(),
             input: vec![PromptField {
+                kind: Default::default(),
                 name: "command".into(),
                 text: "git push".into(),
             }],
@@ -351,7 +352,7 @@ mod tests {
             let (status, v) = f.ask(AT, &view, None).await;
             assert_eq!(status, 200);
             let want = json!([{"id": "p1", "digest": "d1", "tool": "Bash",
-                "input": [{"name": "command", "text": "git push"}], "cwd": "", "asked_at": 0,
+                "input": [{"name": "command", "type": "string", "text": "git push"}], "cwd": "", "asked_at": 0,
                 "allowable": true}]);
             assert_eq!(v["prompts"], want);
             for allow in [true, false] {

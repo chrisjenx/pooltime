@@ -6701,6 +6701,122 @@ esac
             assert!(r["error"].as_str().unwrap().contains("messages"), "{r}");
         }
 
+        /// A command, run as one handed out by the server.
+        async fn run_one(
+            f: &FakeProfiles,
+            set: &Arc<ProfileSet>,
+            server: &str,
+            (id, command): (&str, Command),
+        ) {
+            let cfg = f.cfg();
+            let link = link_to(server.to_owned());
+            let moves = Arc::new(crate::fleet::agent::moves::Moves::load(
+                &state_dir(&cfg),
+                Arc::new(crate::fleet::agent::update::Shared::default()),
+            ));
+            let resend = Arc::new(Notify::new());
+            let mctx = move_ctx(&cfg, set, &link, &moves, &resend, &state_dir(&cfg));
+            execute(
+                &cfg,
+                set,
+                &link,
+                QueuedCommand {
+                    id: id.into(),
+                    command,
+                },
+                &ClientRefs::default(),
+                &Ledger::new(&f.root().join("fleet")),
+                &PortWatch::default(),
+                &Arc::new(mctx),
+                None,
+            )
+            .await;
+        }
+
+        /// What ends a session's process, or takes it elsewhere, first lets the hooks beside its
+        /// prompts go.
+        #[tokio::test]
+        async fn what_ends_a_session_lets_its_prompts_go() {
+            // Moves are marked for the whole process.
+            const SID: &str = "lets-its-prompts-go";
+            let (server, _) = serve("/fleet/v1/commands/{id}/result", vec![]).await;
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let set = Arc::new(f.set());
+            let command = |mut v: serde_json::Value| -> Command {
+                v["session_id"] = SID.into();
+                serde_json::from_value(v).unwrap()
+            };
+            for (v, goes) in [
+                (serde_json::json!({"kind": "stop"}), true),
+                (serde_json::json!({"kind": "remove"}), true),
+                (serde_json::json!({"kind": "respawn"}), true),
+                (
+                    serde_json::json!({"kind": "set_model", "model": "opus"}),
+                    true,
+                ),
+                (
+                    serde_json::json!({"kind": "rewind", "message_uuid": "m1", "mode": "both"}),
+                    true,
+                ),
+                (
+                    serde_json::json!({"kind": "rewind", "message_uuid": "m1", "mode": "both", "dry_run": true}),
+                    false,
+                ),
+                (
+                    serde_json::json!({"kind": "move_start", "move_id": "mv1", "to": "mini-1"}),
+                    true,
+                ),
+                (serde_json::json!({"kind": "prompts"}), false),
+                (serde_json::json!({"kind": "reply", "text": "hi"}), false),
+            ] {
+                set.prompts().let_go(SID, false);
+                for (session, unseen) in [(SID, true), (SID, false), ("s2", true)] {
+                    set.prompts().hold(session, unseen);
+                }
+                let id = v.to_string();
+                run_one(&f, &set, &server, (&id, command(v))).await;
+                let left = set.prompts().list(SID).len();
+                assert_eq!(left, if goes { 0 } else { 2 }, "{id}");
+                assert!(
+                    !set.prompts().list("s2").is_empty(),
+                    "another session: {id}"
+                );
+            }
+            crate::fleet::claude::lock::clear_moving(SID);
+        }
+
+        /// Handed out again, an answer is not given again: another prompt may be there by now.
+        #[tokio::test]
+        async fn an_answer_to_a_prompt_runs_once() {
+            use crate::fleet::claude::lock;
+            use crate::fleet::proto::{MOVED_ON, STOPPED_FOR_MOVE};
+            // Moves are marked for the whole process.
+            const SID: &str = "a77ac422-0000-0000-0000-000000000001";
+            let (server, results) = serve("/fleet/v1/commands/{id}/result", vec![]).await;
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let cwd = f.root().to_string_lossy().into_owned();
+            f.sessions(0, &[("a77ac422", SID, &cwd)]);
+            let set = Arc::new(f.set());
+            let answer = || Command::AnswerPrompt {
+                session_id: SID.into(),
+                prompt: "p1".into(),
+                digest: "d".into(),
+                allow: true,
+            };
+            run_one(&f, &set, &server, ("cmd-1", answer())).await;
+            // It would come to something else now.
+            lock::set_moving(SID, "mini-1");
+            lock::set_move_stopped(SID);
+            for id in ["cmd-1", "cmd-2"] {
+                run_one(&f, &set, &server, (id, answer())).await;
+            }
+            lock::clear_moving(SID);
+            let results = results.lock().unwrap();
+            let said: Vec<_> = results.iter().map(|r| r["error"].as_str()).collect();
+            let (first, now) = (Some(MOVED_ON), Some(STOPPED_FOR_MOVE));
+            assert_eq!(said, [first, first, now]);
+        }
+
         fn ledger_has(dir: &Path, id: &str) -> bool {
             std::fs::read_dir(dir)
                 .into_iter()

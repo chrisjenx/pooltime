@@ -3164,6 +3164,7 @@ dependencies = [
  "humantime-serde",
  "hyper",
  "hyper-util",
+ "icu_properties",
  "insta",
  "libc",
  "memchr",

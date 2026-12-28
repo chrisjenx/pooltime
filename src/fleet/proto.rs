@@ -4764,7 +4764,16 @@ pub struct PermissionPrompt {
     /// Why it can't be.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gap: Option<PromptGap>,
+    /// What is easily overlooked in it, though it is all there: [`HINT_BLANK_RUN`],
+    /// [`HINT_MIXED_SCRIPTS`], or one that a newer agent knows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
 }
+
+/// Three blank lines or 40 columns of blanks in a row: what comes after may be out of sight.
+pub const HINT_BLANK_RUN: &str = "blank_run";
+/// A word with letters of two scripts, such as a Cyrillic one in a Latin word.
+pub const HINT_MIXED_SCRIPTS: &str = "mixed_scripts";
 
 /// What it asks stays out of logs.
 impl std::fmt::Debug for PermissionPrompt {
@@ -4781,8 +4790,24 @@ impl std::fmt::Debug for PermissionPrompt {
 #[serde(default)]
 pub struct PromptField {
     pub name: String,
+    /// What it is: a text `5` and the number look the same in `text`.
+    #[serde(rename = "type")]
+    pub kind: PromptType,
     /// A text as it is, anything else as JSON.
     pub text: String,
+}
+
+/// The JSON type of a [`PromptField`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptType {
+    #[default]
+    String,
+    Number,
+    Boolean,
+    Null,
+    Array,
+    Object,
 }
 
 /// What a [`PermissionPrompt`] lacks.

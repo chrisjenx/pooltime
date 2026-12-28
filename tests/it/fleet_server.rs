@@ -4203,7 +4203,12 @@ fn a_dialog_hook_ends_when_its_parent_is_gone() {
         ("Bash", json!({"command": "git push"})),
     ] {
         let d = tempfile::tempdir().unwrap();
+        let own = std::os::unix::fs::PermissionsExt::from_mode(0o700);
         std::fs::create_dir(d.path().join("fleet")).unwrap();
+        std::fs::set_permissions(d.path().join("fleet"), own).unwrap();
+        let toml = "server = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"m\"\n\
+                    cert = \"cert.pem\"\n[prompts]\nanswers = true\n";
+        std::fs::write(d.path().join("fleet/agent.toml"), toml).unwrap();
         let listener = UnixListener::bind(d.path().join("fleet/hook.sock")).unwrap();
         let input = d.path().join("input");
         let hook = json!({"session_id": "s", "hook_event_name": "PermissionRequest",
@@ -4234,6 +4239,15 @@ fn a_dialog_hook_ends_when_its_parent_is_gone() {
             .unwrap();
         let mut said = [0; 1024];
         assert!(hook.read(&mut said).unwrap() > 0, "it says what it is for");
+        if tool == "Bash" {
+            // The agent is well, which it has to say there.
+            let mut agent = hook.try_clone().unwrap();
+            std::thread::spawn(move || {
+                while agent.write_all(b"\n").is_ok() {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            });
+        }
         let _ = parent.stdin.take().unwrap().write_all(b"\n");
         parent.wait().unwrap();
         // An error here is the time limit: the hook is still there. (It ends with this connection.)
@@ -4402,6 +4416,8 @@ async fn a_permission_prompt_is_allowed_or_denied_end_to_end() {
     };
     let mut cfg = m.join(&f, "mini", &[".claude-personal"]).await;
     cfg.prompts.answers = true;
+    // The hook looks there as well.
+    cfg.save(&m.fleet_dir()).unwrap();
     let agent = crate::fleet_agent::spawn_agent_with(cfg, m.cli());
     let socket = m.fleet_dir().join("hook.sock");
     soon("the agent listening", async || socket.exists()).await;
@@ -4441,7 +4457,7 @@ async fn a_permission_prompt_is_allowed_or_denied_end_to_end() {
         let at = format!("/fleet/v1/sessions/{sid}/prompt");
         let p = get_json(&f, &at, &view).await["prompts"][0].clone();
         assert_eq!(p["id"], row["prompt_hooks"][0]);
-        let whole = json!([{"name": "command", "text": "git push"}]);
+        let whole = json!([{"name": "command", "type": "string", "text": "git push"}]);
         assert_eq!((&p["input"], &p["allowable"]), (&whole, &json!(true)));
         // Claude Code: it goes on, or tells Claude that it may not.
         let session = tokio::task::spawn_blocking({
@@ -4481,6 +4497,58 @@ async fn a_permission_prompt_is_allowed_or_denied_end_to_end() {
         assert_eq!(r.status(), 409);
     }
     agent.stop().await;
+}
+
+/// The agent has a listener for either kind of hook, and serves and reports only what is turned on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_serves_only_the_hooks_that_are_turned_on() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (dialogs, prompts) in [(true, false), (false, true)] {
+        let f = start(Settings::default()).await;
+        let view = f.join(Role::View, "laptop").await;
+        let m = Machine::new(&[".claude-personal"]);
+        m.pooled(".claude-personal");
+        let repo = m.repo("o/shop-app");
+        m.session(".claude-personal", "aaaa1111", "cart", &repo, true);
+        let sid = session_id("aaaa1111");
+        let mut cfg = m.join(&f, "mini", &[".claude-personal"]).await;
+        assert!(cfg.dialogs.answers && !cfg.prompts.answers, "the defaults");
+        (cfg.dialogs.answers, cfg.prompts.answers) = (dialogs, prompts);
+        let agent = crate::fleet_agent::spawn_agent_with(cfg, m.cli());
+        let socket = m.fleet_dir().join("hook.sock");
+        let mut caps = Value::Null;
+        soon("the agent's report", async || {
+            let snap = get_json(&f, "/fleet/v1/sessions", &view).await;
+            caps = snap["machines"][0]["capabilities"].clone();
+            let here = snap["sessions"][0]["session_id"] == sid.as_str();
+            here && socket.exists() && caps.to_string().contains("_answers")
+        })
+        .await;
+        let has = |c: &str| caps.as_array().unwrap().iter().any(|x| x == c);
+        let on = (has("dialog_answers"), has("prompt_answers"));
+        assert_eq!(on, (dialogs, prompts), "{caps}");
+        let r = f
+            .req(
+                "GET",
+                &format!("/fleet/v1/sessions/{sid}/prompt"),
+                Some(&view),
+                None,
+            )
+            .await;
+        assert_eq!(r.status(), if prompts { 200 } else { 409 });
+
+        // Whether the agent takes one is what it says at once, whoever asks.
+        let mut c = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let hook = json!({"session_id": sid, "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash", "tool_input": {"command": "git push"}});
+        let line = format!("{}\n", json!({"hook": hook}));
+        c.write_all(line.as_bytes()).await.unwrap();
+        let mut said = Vec::new();
+        let read = tokio::time::timeout(E2E_WAIT, c.read_to_end(&mut said));
+        read.await.expect("let go").unwrap();
+        assert_eq!(!said.is_empty(), prompts);
+        agent.stop().await;
+    }
 }
 
 #[tokio::test]

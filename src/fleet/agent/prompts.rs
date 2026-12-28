@@ -66,6 +66,12 @@ const SETTLE: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(2)
 };
+/// The most that a look at a session's files may take: on a disk that hangs, the hook has to go.
+const READ: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(5)
+};
 /// What a session at a permission prompt waits for, as Claude Code says it.
 const AT_A_PROMPT: &str = "permission prompt";
 
@@ -171,7 +177,11 @@ impl Prompts {
         if watch.over().await {
             return CommandResult::err(ANSWERED_FIRST);
         }
-        let give = self.held().get_mut(id).and_then(|h| h.give.take());
+        let give = match self.held().get_mut(id) {
+            // Let go meanwhile, and answered by nobody.
+            None => return CommandResult::err(NO_HOOK),
+            Some(h) => h.give.take(),
+        };
         let Some(give) = give else {
             return CommandResult::err(ANSWERED_FIRST);
         };
@@ -185,6 +195,35 @@ impl Prompts {
             return CommandResult::err(NO_HOOK);
         }
         watch.confirmed(allow, CONFIRM).await
+    }
+}
+
+#[cfg(test)]
+impl Prompts {
+    /// A hook beside a prompt of `session`, which only [`Prompts::let_go`] ends.
+    pub(crate) fn hold(&self, session: &str, unseen: bool) {
+        let shown = PermissionPrompt {
+            id: format!("p{}", crate::util::random_hex(4)),
+            allowable: true,
+            ..PermissionPrompt::default()
+        };
+        let watch = Watch {
+            sessions: PathBuf::new(),
+            runs: session.to_owned(),
+            transcript: PathBuf::new(),
+            tool: "Bash".into(),
+            input: Value::Null,
+            before: HashSet::new(),
+            unseen,
+        };
+        let held = Held {
+            session: session.to_owned(),
+            shown: shown.clone(),
+            watch,
+            unseen,
+            give: Some(oneshot::channel().0),
+        };
+        self.held().insert(shown.id, held);
     }
 }
 
@@ -207,9 +246,7 @@ struct Watch {
 impl Watch {
     async fn process(&self) -> Option<Process> {
         let (dir, runs) = (self.sessions.clone(), self.runs.clone());
-        tokio::task::spawn_blocking(move || process(&dir, &runs))
-            .await
-            .ok()?
+        in_time(move || process(&dir, &runs)).await
     }
 
     /// Whether the session stands at a permission prompt. `None` when nothing says so.
@@ -270,12 +307,17 @@ impl Watch {
         let (mut watch, mut idle) = (Changes::default(), 0);
         loop {
             tokio::time::sleep(LOOK).await;
+            let began = Instant::now();
             // It may be between two prompts for a moment.
             idle = match !self.unseen && self.waits().await == Some(false) {
                 true => idle + 1,
                 false => 0,
             };
             if idle > 1 || (watch.changed(&self.transcript) && self.done().await.is_some()) {
+                return;
+            }
+            // Nothing can be told there any more.
+            if began.elapsed() >= READ {
                 return;
             }
         }
@@ -374,9 +416,15 @@ fn subagent(transcript: &Path, agent: &str) -> Option<PathBuf> {
 
 async fn calls(transcript: &Path, tool: &str, input: &Value) -> Option<CallRows> {
     let (path, tool, input) = (transcript.to_owned(), tool.to_owned(), input.clone());
-    tokio::task::spawn_blocking(move || peek::calls(&path, &tool, &input))
-        .await
-        .ok()?
+    in_time(move || peek::calls(&path, &tool, &input)).await
+}
+
+/// What `look` finds, a look at files. `None` when that takes too long.
+pub(super) async fn in_time<T: Send + 'static>(
+    look: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let looking = tokio::task::spawn_blocking(look);
+    tokio::time::timeout(READ, looking).await.ok()?.ok()?
 }
 
 /// What a hook was started for, in a session of the fleet.
@@ -392,7 +440,7 @@ pub(super) async fn serve(
     prompts: &Prompts,
     asked: Asked,
     hook: &Value,
-    write: &mut OwnedWriteHalf,
+    write: &tokio::sync::Mutex<OwnedWriteHalf>,
     gone: impl std::future::Future<Output = ()>,
     (reach, changed): (&Reach, &tokio::sync::Notify),
 ) {
@@ -482,9 +530,10 @@ pub(super) async fn serve(
     }
 }
 
-async fn hand(write: &mut OwnedWriteHalf, verdict: &Verdict) -> anyhow::Result<()> {
+async fn hand(write: &tokio::sync::Mutex<OwnedWriteHalf>, verdict: &Verdict) -> anyhow::Result<()> {
     let mut line = serde_json::to_vec(verdict)?;
     line.push(b'\n');
+    let mut write = write.lock().await;
     write.write_all(&line).await?;
     write.shutdown().await?;
     Ok(())
@@ -705,7 +754,8 @@ mod tests {
         let mut out = String::new();
         let read = tokio::time::timeout(Duration::from_secs(20), c.read_to_string(&mut out));
         let _ = read.await.expect("let go");
-        out
+        // The agent's word that it is still at it.
+        out.trim_start_matches('\n').to_owned()
     }
 
     fn error(r: &CommandResult) -> &str {
@@ -821,6 +871,131 @@ mod tests {
         let r = rig.answer(&p, true).await;
         assert!([ANSWERED_FIRST, MOVED_ON].contains(&error(&r)), "{r:?}");
         assert_eq!(heard(c).await, "");
+    }
+
+    #[tokio::test]
+    async fn an_answer_after_one_on_its_way_to_the_hook_is_told_so() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (_c, p) = rig.waiting(false).await;
+        // As the first one has it until the hook does.
+        let first = {
+            let mut held = rig.profiles.prompts().held();
+            held.get_mut(&p.id).unwrap().give.take()
+        };
+        assert!(first.is_some() && rig.list().is_empty());
+        assert_eq!(error(&rig.answer(&p, true).await), ANSWERED_FIRST);
+    }
+
+    /// Nobody answered it: the one who sent the answer is not told so.
+    #[tokio::test]
+    async fn an_answer_for_a_hook_let_go_meanwhile_found_no_hook() {
+        for unseen in [false, true] {
+            let rig = Rig::new().await;
+            rig.status("waiting", true);
+            let (c, p) = rig.waiting(unseen).await;
+            // The answer looks at the session's files first, and that takes until the hook is gone.
+            let _stuck = Stuck::at(match unseen {
+                true => super::subagent(&rig.transcript, AGENT).unwrap(),
+                false => rig.transcript.clone(),
+            });
+            let goes = async { rig.profiles.prompts().let_go(&rig.sid, false) };
+            let (r, ()) = tokio::join!(biased; rig.answer(&p, true), goes);
+            assert_eq!(error(&r), NO_HOOK, "unseen: {unseen}");
+            assert_eq!(heard(c).await, "");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_a_move_stopped_takes_no_answer() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (_c, p) = rig.waiting(false).await;
+        lock::set_moving(&rig.sid, "mini-1");
+        lock::set_move_stopped(&rig.sid);
+        for allow in [true, false] {
+            assert_eq!(error(&rig.answer(&p, allow).await), STOPPED_FOR_MOVE);
+        }
+        assert_eq!(rig.list(), [p], "nothing was handed over");
+    }
+
+    /// The hook takes silence for an agent that hangs.
+    #[tokio::test]
+    async fn a_hook_hears_at_once_and_again_that_the_agent_is_there() {
+        use super::super::dialogs::SILENT;
+        let rig = Rig::new().await;
+        for subagent in [true, false] {
+            rig.status(if subagent { "busy" } else { "waiting" }, true);
+            let mut c = rig.hook(&rig.input("git push", subagent)).await;
+            let end = Instant::now() + SILENT * 4;
+            while Instant::now() < end {
+                let mut word = [0; 1];
+                let read = tokio::time::timeout(SILENT, c.read_exact(&mut word)).await;
+                read.expect("in time").expect("still there");
+                assert_eq!(&word, b"\n");
+            }
+            drop(c);
+            until(|| rig.list().is_empty()).await;
+        }
+    }
+
+    /// A file that is never read to its end: to open it waits for somebody who writes.
+    struct Stuck(PathBuf);
+
+    impl Stuck {
+        fn at(path: PathBuf) -> Stuck {
+            let _ = std::fs::remove_file(&path);
+            let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            // SAFETY: a valid path that ends in a zero.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            Stuck(path)
+        }
+    }
+
+    impl Drop for Stuck {
+        /// Lets go those who wait there, or the test's runtime would wait for them.
+        fn drop(&mut self) {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut open = std::fs::File::options();
+            open.read(true).write(true).custom_flags(libc::O_NONBLOCK);
+            let _writer = open.open(&self.0);
+            let _ = std::fs::remove_file(&self.0);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The agent is well then, and would say so for good.
+    #[tokio::test]
+    async fn a_disk_that_hangs_holds_no_prompt_up() {
+        for before in [true, false] {
+            let rig = Rig::new().await;
+            let at = rig.f.dir(1).join("sessions/7.json");
+            let (c, _stuck) = if before {
+                let stuck = Stuck::at(at);
+                (rig.hook(&rig.input("git push", true)).await, stuck)
+            } else {
+                let (c, _) = rig.waiting(true).await;
+                (c, Stuck::at(at))
+            };
+            assert_eq!(heard(c).await, "", "before: {before}");
+            until(|| rig.list().is_empty()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_reads_in_two_ways_is_let_go_at_once() {
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let input = rig.input("git push", false).to_string();
+        let twice = input.replace("{\"command\":", "{\"command\":\"ls\",\"command\":");
+        assert_ne!(input, twice);
+        let mut c = UnixStream::connect(socket(&rig.fleet)).await.unwrap();
+        let line = format!("{{\"hook\":{twice}}}\n");
+        c.write_all(line.as_bytes()).await.unwrap();
+        let mut word = [0; 1];
+        let read = tokio::time::timeout(Duration::from_secs(20), c.read(&mut word)).await;
+        let read = read.expect("let go").unwrap();
+        assert_eq!(read, 0, "not even that somebody is there");
     }
 
     /// Hooks run where nothing can be asked too, and the session waits for them.

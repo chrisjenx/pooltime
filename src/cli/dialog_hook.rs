@@ -16,7 +16,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::fleet::agent::dialogs::{socket, Hello, MAX_LINE};
+use crate::fleet::agent::config::AgentConfig;
+use crate::fleet::agent::dialogs::{own_socket, Hello, MAX_LINE, SILENT};
 use crate::fleet::agent::own_worktree;
 use crate::fleet::dialog::{self, Given};
 use crate::fleet::prompt::{self, Verdict};
@@ -76,6 +77,13 @@ fn respond(input: impl Read, fleet_dir: &Path, there: &AtomicBool) -> Option<Str
     input.take(MAX_LINE).read_to_string(&mut text).ok()?;
     let hook: serde_json::Value = serde_json::from_str(&text).ok()?;
     let tool = hook.get("tool_name").and_then(|t| t.as_str());
+    if tool == Some(dialog::TOOL) {
+        return answer(text.as_bytes(), &own_socket(fleet_dir)?, there);
+    }
+    // Here a yes may come of it: it has to be clear to what.
+    if !prompt::plain(&text) {
+        return None;
+    }
     if tool == Some(own_worktree::TOOL) {
         let project = std::env::var_os("CLAUDE_PROJECT_DIR");
         let yes = own_worktree::answer(&hook, fleet_dir, project);
@@ -83,40 +91,77 @@ fn respond(input: impl Read, fleet_dir: &Path, there: &AtomicBool) -> Option<Str
             return yes;
         }
     }
-    // Claude Code may show the prompt only once this is done: no wait for one nothing can answer.
-    if tool != Some(dialog::TOOL) && prompt::call(&hook).is_none() {
+    // Claude Code may show the prompt only once this is done: no wait for one that nothing can answer
+    // or where that is off, whatever listens at the socket.
+    prompt::call(&hook)?;
+    if !AgentConfig::load(fleet_dir).ok()?.prompts.answers {
         return None;
     }
-    answer(text.as_bytes(), &socket(fleet_dir), there)
+    allowed(&hook, &own_socket(fleet_dir)?, there)
 }
 
 /// What to print: the dialog's answer, once the agent at `socket` has one. `None` when there is
-/// none to be had. Says when the agent is `there` and has the input.
+/// none to be had. Says when the agent is `there` and has the input: the dialog can be used meanwhile,
+/// so that is all it takes to wait.
 fn answer(input: impl Read, socket: &Path, there: &AtomicBool) -> Option<String> {
     // No agent, or one that doesn't listen: nothing to read the input for.
     let mut conn = UnixStream::connect(socket).ok()?;
     let mut text = String::new();
     input.take(MAX_LINE).read_to_string(&mut text).ok()?;
     let hook: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let mut line = serde_json::to_vec(&Hello { hook: hook.clone() }).ok()?;
-    line.push(b'\n');
-    conn.write_all(&line).ok()?;
+    hand_over(&mut conn, &hook)?;
     there.store(true, Ordering::Relaxed);
     let mut said = Vec::new();
     conn.take(MAX_LINE).read_to_end(&mut said).ok()?;
     // Whole, or not at all.
-    let line = said.strip_suffix(b"\n")?;
-    if prompt::call(&hook).is_some() {
-        let verdict: Verdict = serde_json::from_slice(line).ok()?;
-        return Some(prompt::output(&hook, &verdict)?.to_string());
-    }
-    let given: Given = serde_json::from_slice(line).ok()?;
+    let given: Given = serde_json::from_slice(said.strip_suffix(b"\n")?).ok()?;
     Some(dialog::output(hook.get("tool_input")?, &given)?.to_string())
+}
+
+/// What to print to allow or deny the call, once the agent at `socket` says so. The prompt may be
+/// hidden until then, so the agent has to say again and again that it is `there`. `None` once it is
+/// silent for [`SILENT`]: a connection alone doesn't tell, the system makes that for an agent that
+/// hangs.
+fn allowed(hook: &serde_json::Value, socket: &Path, there: &AtomicBool) -> Option<String> {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    let mut conn = UnixStream::connect(socket).ok()?;
+    // Now: macOS refuses it once the agent has closed its end, with its answer still to be read.
+    conn.set_read_timeout(Some(SILENT / 10)).ok()?;
+    hand_over(&mut conn, hook)?;
+    let mut until = Instant::now() + SILENT;
+    let (mut said, mut some) = (Vec::new(), [0; 1024]);
+    loop {
+        while let Some(end) = said.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = said.drain(..=end).collect();
+            if end > 0 {
+                let verdict: Verdict = serde_json::from_slice(&line).ok()?;
+                return Some(prompt::output(hook, &verdict)?.to_string());
+            }
+            there.store(true, Ordering::Relaxed);
+            until = Instant::now() + SILENT;
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        match conn.read(&mut some) {
+            Ok(n) if n > 0 && said.len() < some.len() => said.extend_from_slice(&some[..n]),
+            Err(e) if [Interrupted, WouldBlock, TimedOut].contains(&e.kind()) => {}
+            // It is gone, silent, or says what no agent does.
+            _ => return None,
+        }
+    }
+}
+
+fn hand_over(conn: &mut UnixStream, hook: &serde_json::Value) -> Option<()> {
+    let mut line = serde_json::to_vec(&Hello { hook: hook.clone() }).ok()?;
+    line.push(b'\n');
+    conn.write_all(&line).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::agent::dialogs::socket;
     use serde_json::{json, Value};
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
@@ -192,56 +237,214 @@ mod tests {
             "tool_input": {"command": "git push"}})
     }
 
+    /// A fleet folder whose agent has these settings, and a listener at its socket.
+    fn fleet(prompts: &str) -> (tempfile::TempDir, UnixListener) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let own = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(d.path(), own).unwrap();
+        let toml = format!(
+            "server = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"m\"\n\
+             cert = \"cert.pem\"\n{prompts}\n"
+        );
+        std::fs::write(AgentConfig::path(d.path()), toml).unwrap();
+        let l = UnixListener::bind(socket(d.path())).unwrap();
+        (d, l)
+    }
+
+    const ON: &str = "[prompts]\nanswers = true";
+
+    /// What the hook prints for `input`, whose agent does `then` once it has the input.
+    fn beside(input: &str, then: impl FnOnce(&mut UnixStream) + Send + 'static) -> Option<String> {
+        let (d, l) = fleet(ON);
+        let agent = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut line = String::new();
+            let mut from = BufReader::new(c.try_clone().unwrap());
+            from.read_line(&mut line).unwrap();
+            then(&mut c);
+        });
+        let out = respond(input.as_bytes(), d.path(), &AtomicBool::default());
+        agent.join().unwrap();
+        out
+    }
+
+    fn verdict(allow: bool, digest: &str) -> String {
+        format!("{}\n", json!({"allow": allow, "digest": digest}))
+    }
+
     #[test]
     fn a_verdict_is_printed_for_the_very_call_it_is_for() {
         let own = prompt::digest(&bash()).unwrap();
-        let said = |allow: bool, digest: &str| -> &'static str {
-            let line = json!({"allow": allow, "digest": digest});
-            Box::leak(format!("{line}\n").into_boxed_str())
+        let printed = |reply: String| {
+            beside(&bash().to_string(), move |c| {
+                let _ = c.write_all(reply.as_bytes());
+            })
         };
-        let printed = |reply| against(reply, &bash().to_string()).0;
         for (allow, behavior) in [(true, "allow"), (false, "deny")] {
-            let out: Value = serde_json::from_str(&printed(said(allow, &own)).unwrap()).unwrap();
-            let decision = &out["hookSpecificOutput"]["decision"];
-            assert_eq!(decision["behavior"], behavior);
+            for beats in ["", "\n", "\n\n\n"] {
+                let out = printed(format!("{beats}{}", verdict(allow, &own))).unwrap();
+                let out: Value = serde_json::from_str(&out).unwrap();
+                let decision = &out["hookSpecificOutput"]["decision"];
+                assert_eq!(decision["behavior"], behavior);
+            }
         }
         for reply in [
-            said(true, "another"),
-            "{\"allow\":true}\n",
-            "{\"answers\":{\"Which color?\":\"Red\"}}\n",
-            "true\n",
-            "",
+            verdict(true, "another"),
+            "{\"allow\":true}\n".into(),
+            "{\"answers\":{\"Which color?\":\"Red\"}}\n".into(),
+            "true\n".into(),
+            "\n".into(),
+            String::new(),
+            // Cut short, too long, and one after a line that is none.
+            verdict(true, &own).trim_end().into(),
+            format!("{}{}", " ".repeat(4096), verdict(true, &own)),
+            format!("no\n{}", verdict(true, &own)),
         ] {
-            assert_eq!(printed(reply), None, "{reply}");
+            assert_eq!(printed(reply.clone()), None, "{reply:.60}");
         }
-        // Cut short.
-        assert_eq!(printed(said(true, &own).trim_end()), None);
     }
 
     /// The agent is asked about nothing that it can't answer, which would only hold the prompt up.
     #[test]
     fn what_nothing_can_answer_never_reaches_the_agent() {
-        let d = tempfile::tempdir().unwrap();
-        let l = UnixListener::bind(socket(d.path())).unwrap();
+        let (d, l) = fleet(ON);
         l.set_nonblocking(true).unwrap();
         let with = |k: &str, v: Value| {
             let mut hook = bash();
             hook[k] = v;
             hook.to_string()
         };
+        let calls = |input: &str| {
+            bash()
+                .to_string()
+                .replace("{\"command\":\"git push\"}", input)
+        };
         for input in [
             String::new(),
             "{".into(),
+            "{}".into(),
+            "[]".into(),
             "{\"tool_name\": \"EnterWorktree\",".into(),
             with("tool_name", json!("ExitPlanMode")),
             with("permission_mode", json!("dontAsk")),
             with("hook_event_name", json!("PreToolUse")),
             with("tool_input", Value::Null),
+            // Not the same to everybody.
+            calls(r#"{"command": "ls", "command": "rm"}"#),
+            calls(r#"{"a": {"$serde_json::private::RawValue": "1"}}"#),
+            calls(r#"{"a": {"\u0024serde_json::private::Number": "1"}}"#),
         ] {
             let there = AtomicBool::default();
             assert_eq!(respond(input.as_bytes(), d.path(), &there), None, "{input}");
             assert!(l.accept().is_err(), "{input}");
         }
+        let one = calls(r#"{"a": 1}"#);
+        let digest = prompt::digest(&serde_json::from_str(&one).unwrap()).unwrap();
+        let out = beside(&one, move |c| {
+            let _ = c.write_all(verdict(true, &digest).as_bytes());
+        });
+        assert!(out.is_some(), "any other does");
+    }
+
+    /// Off is off, whatever listens there and says yes.
+    #[test]
+    fn where_it_is_off_the_prompt_is_as_it_is_without_pooltime() {
+        for prompts in [
+            "",
+            "[prompts]\nown_worktrees = true",
+            "[prompts]\nanswers = false",
+            "[prompts]\nanswers = \"yes\"",
+            "[prompts",
+        ] {
+            let (d, l) = fleet(prompts);
+            l.set_nonblocking(true).unwrap();
+            let input = bash().to_string();
+            let began = Instant::now();
+            let out = respond(input.as_bytes(), d.path(), &AtomicBool::default());
+            assert_eq!(out, None, "{prompts}");
+            assert!(l.accept().is_err(), "it isn't even asked: {prompts}");
+            assert!(began.elapsed() < SILENT, "{prompts}");
+        }
+        let (d, l) = fleet(ON);
+        std::fs::remove_file(AgentConfig::path(d.path())).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let input = bash().to_string();
+        let out = respond(input.as_bytes(), d.path(), &AtomicBool::default());
+        assert_eq!(out, None);
+        assert!(l.accept().is_err(), "no settings");
+    }
+
+    /// The system takes the connection and the input for it, and the prompt may be hidden.
+    #[test]
+    fn an_agent_that_hangs_holds_no_prompt_up() {
+        let own = prompt::digest(&bash()).unwrap();
+        let ended = |d: tempfile::TempDir| {
+            let (say, said) = mpsc::channel();
+            let at = d.path().to_owned();
+            std::thread::spawn(move || {
+                let there = AtomicBool::default();
+                let out = respond(bash().to_string().as_bytes(), &at, &there);
+                say.send((out, there.load(Ordering::Relaxed)))
+            });
+            let (out, there) = said.recv_timeout(SILENT * 20).expect("it lets go");
+            assert_eq!(out, None);
+            there
+        };
+        // It never takes the connection.
+        let (d, _l) = fleet(ON);
+        assert!(!ended(d), "nobody was there");
+        // It takes it, and hangs before its first word, or after some.
+        for beats in [0, 3] {
+            let (d, l) = fleet(ON);
+            let (done, wait) = mpsc::channel::<()>();
+            let agent = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                for _ in 0..beats {
+                    c.write_all(b"\n").unwrap();
+                }
+                let _ = wait.recv();
+            });
+            assert_eq!(ended(d), beats > 0);
+            drop(done);
+            agent.join().unwrap();
+        }
+        // One that is only slow has the time it needs.
+        let out = beside(&bash().to_string(), move |c| {
+            for _ in 0..8 {
+                std::thread::sleep(SILENT / 4);
+                c.write_all(b"\n").unwrap();
+            }
+            c.write_all(verdict(true, &own).as_bytes()).unwrap();
+        });
+        assert!(out.unwrap().contains("allow"));
+    }
+
+    #[test]
+    fn a_socket_that_another_user_could_have_put_there_is_not_asked() {
+        use std::os::unix::fs::PermissionsExt;
+        let open = |d: &Path| {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for input in [bash().to_string(), input()] {
+            let (d, l) = fleet(ON);
+            l.set_nonblocking(true).unwrap();
+            let inner = d.path().join("fleet");
+            std::fs::create_dir(&inner).unwrap();
+            for f in ["agent.toml", "hook.sock"] {
+                std::fs::rename(d.path().join(f), inner.join(f)).unwrap();
+            }
+            open(&inner);
+            assert!(own_socket(&inner).is_some(), "the folder around it is ours");
+            open(d.path());
+            assert_eq!(own_socket(&inner), None);
+            let out = respond(input.as_bytes(), &inner, &AtomicBool::default());
+            assert_eq!(out, None);
+            assert!(l.accept().is_err(), "{input}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(socket(d.path()), "").unwrap();
+        assert_eq!(own_socket(d.path()), None, "no socket");
     }
 
     /// [`watched`] over `ask`, or "still there" long after it should have ended.

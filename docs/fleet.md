@@ -823,7 +823,8 @@ machine, and the agent restarted, the owner's views can answer without opening t
 answers = true
 ```
 
-It is off until you turn it on. So far this is the agent's and the server's part: `pooltime view` and the phone app
+It is off until you turn it on. Turned off again, it is off with the next prompt, without a restart: the hook looks here
+first, and ends at once. So far this is the agent's and the server's part: `pooltime view` and the phone app
 don't have the two buttons yet, and only name the session as one that needs input, as always.
 
 As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
@@ -833,16 +834,22 @@ ask. That a view gets when it asks (`prompt_answers` in `server_capabilities`):
 ```
 GET /fleet/v1/sessions/{id}/prompt
 {"prompts": [{"id": "p3f…", "digest": "9c1…", "tool": "Bash",
-              "input": [{"name": "command", "text": "git push"}, {"name": "description", "text": "Push it"}],
+              "input": [{"name": "command", "type": "string", "text": "git push"},
+                        {"name": "timeout", "type": "number", "text": "5"}],
               "cwd": "/home/me/shop", "agent": "general-purpose", "asked_at": 1798421486885, "allowable": true}]}
 ```
 
 - `input` is the whole call, field by field: a text as it is, anything else as JSON. Show all of it, line ends and runs
-  of spaces too. `agent` is the kind of subagent that asks, left out for the session itself.
+  of spaces too. `type` tells a text `5` from the number, and a text with JSON in it from an object: `string`, `number`,
+  `boolean`, `null`, `array` or `object`. `agent` is the kind of subagent that asks, left out for the session itself.
 - Claude Code's reason for asking isn't there: it tells the hook none.
 - `allowable: false` means that this is not all of it, and `gap` says why: `hidden` (something looks like a credential
   and is masked), `unseen` (it has characters that don't show, or not as what they are) or `cut` (over 32 KB). Then it
   can only be denied, or answered in the session.
+- `hints`, left out when there are none, names what is easily overlooked in a call that is all there: `blank_run` (three
+  blank lines or 40 columns of blanks in a row, so the rest may be out of sight) and `mixed_scripts` (a word with
+  letters of two scripts, such as a Cyrillic `а` in `paypal`). Say so beside the prompt, also for one you don't know.
+- A call that not everybody reads the same, with a key twice in an object, say, isn't offered here at all.
 
 The answer names the prompt and its digest, and nothing else is taken:
 
@@ -853,6 +860,10 @@ POST /fleet/v1/sessions/{id}/prompt
 
 Allow is for this one call: no rule is kept and no mode changes. Deny tells Claude `The user denied this in pooltime.`,
 and it goes on without. The first answer counts, here or in the session.
+
+`200` means that the session took the answer. For a denied call, Claude was told so. For an allowed one, it has a result, or
+the session no longer stands at a permission prompt; for a subagent's, which the session didn't show before, that is
+looked at after 2 s. It doesn't mean that the call is done, or that it worked.
 
 | Refused with | When |
 |---|---|
@@ -869,14 +880,21 @@ done, so a hook that waits hides it in the session. The hook therefore waits onl
 elsewhere: the fleet server lists it (the agent asks every 3 s), and nobody has the session open. Meanwhile the session
 is reported as one at a permission prompt, with push and reminders as for any other. The hook lets go, and the prompt
 comes up in the session, when somebody opens it, from a view or on the machine, when the server or the agent is gone,
-on any error, and when the session is stopped, restarted or moved. `claude agents` on the machine itself lists such a
+when the agent hangs (it has to say every 3 s that it is there, and the hook goes after 10 s without), on any error, and
+when the session is stopped, restarted or moved. `claude agents` on the machine itself lists such a
 session as working until you open it.
 
 **Who can answer.** Only the owner's own views and apps. There is no tool for sessions, a machine's token is refused,
 and so are the plugins'. So pooltime gives no session a way to allow what another one asks. It is no wall between
 programs of one user: on a machine where you use `pooltime view`, a program that runs as you can read the view's token,
-which the [guard rules](secrets.md) keep sessions from, and a project whose settings you trusted can bring a hook of its
-own that says yes. What a prompt says is only in memory, on its machine and on the way to a view, and is never logged.
+which the [guard rules](secrets.md) keep sessions from; one can take the place of the agent's socket
+(`~/.pooltime/fleet/hook.sock`) and say yes there; and a project whose settings you trusted can bring a hook of its own
+that says yes.
+
+**Where it goes.** What a prompt says is only in memory, on its machine and on the way to a view, and pooltime logs none
+of it. The exception is a subagent's prompt: the tool and up to 200 characters of the call, credentials masked, are what
+its session `needs`, as Claude Code says it itself of a prompt it shows. That is in the agent's report, so every view gets
+it in its list, and the [Assistant](#assistant-fleetassistant) can read and keep it as for any session that needs input.
 
 **Not answered from here:** question dialogs (they have their own way), plans (they come with a choice of mode), and
 sessions in the `dontAsk` mode, where nothing is asked.

@@ -1,13 +1,18 @@
 //! A session's permission prompt as a view is shown it, and what Claude Code's `PermissionRequest`
 //! hook prints to allow or deny it once.
 
+use std::collections::HashSet;
+
+use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory, Script};
+use icu_properties::{CodePointMapData, CodePointSetData};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::claude::peek::redact;
 use super::dialog::{self, EVENT};
-use super::looks::unseen;
-use super::proto::{PermissionPrompt, PromptField, PromptGap};
+use super::proto::{
+    PermissionPrompt, PromptField, PromptGap, PromptType, HINT_BLANK_RUN, HINT_MIXED_SCRIPTS,
+};
 
 /// The most a prompt may say for a view to be shown it, in bytes.
 pub const MAX_SHOWN: usize = 32 * 1024;
@@ -22,6 +27,49 @@ pub const DENIED: &str = "The user denied this in pooltime.";
 /// approved together with the mode it is carried out in.
 fn needs_more(tool: &str) -> bool {
     [dialog::TOOL, "ExitPlanMode"].contains(&tool)
+}
+
+/// Whether a hook's input, the JSON text `json`, is the same to everybody who reads it. Not with a
+/// key twice in an object: readers differ on which one counts. And not with one of the keys that
+/// serde_json has for itself (`arbitrary_precision`, `raw_value`): it reads such an object as what is
+/// in it, so a view would be shown another call than the tool gets.
+pub fn plain(json: &str) -> bool {
+    let b = json.as_bytes();
+    // The keys so far of each object around this place; an array has none.
+    let mut keys: Vec<HashSet<String>> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'{' | b'[' => keys.push(HashSet::new()),
+            b'}' | b']' => {
+                keys.pop();
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                let Some(text) = json.get(start..=i) else {
+                    return false;
+                };
+                let mut rest = b[i + 1..].iter();
+                if rest.find(|c| !c.is_ascii_whitespace()) == Some(&b':') {
+                    // As it reads, whatever way it is spelled.
+                    let Ok(key) = serde_json::from_str::<String>(text) else {
+                        return false;
+                    };
+                    let own = key.starts_with("$serde_json::private::");
+                    if own || !keys.last_mut().is_some_and(|k| k.insert(key)) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The owner's answer as the hook is handed it.
@@ -66,8 +114,17 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
     let (tool, input) = call(hook)?;
     let cwd = hook.get("cwd").and_then(Value::as_str).unwrap_or_default();
     let mut gap = None;
+    let mut hints = Vec::new();
     let mut left = MAX_SHOWN;
     let mut show = |text: &str| {
+        for (hint, has) in [
+            (HINT_BLANK_RUN, blank_run(text)),
+            (HINT_MIXED_SCRIPTS, mixed_scripts(text)),
+        ] {
+            if has && !hints.iter().any(|h| h == hint) {
+                hints.push(hint.to_owned());
+            }
+        }
         let (text, why) = whole(text, left);
         left = left.saturating_sub(text.len());
         gap = gap.or(why);
@@ -87,7 +144,15 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
             Value::String(s) => show(s),
             v => show(&v.to_string()),
         };
-        all.push(PromptField { name, text });
+        let kind = match value {
+            Value::String(_) => PromptType::String,
+            Value::Number(_) => PromptType::Number,
+            Value::Bool(_) => PromptType::Boolean,
+            Value::Null => PromptType::Null,
+            Value::Array(_) => PromptType::Array,
+            Value::Object(_) => PromptType::Object,
+        };
+        all.push(PromptField { name, kind, text });
     }
     if fields.len() > MAX_FIELDS {
         gap = gap.or(Some(PromptGap::Cut));
@@ -102,6 +167,7 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
         asked_at: now,
         allowable: gap.is_none(),
         gap,
+        hints,
     })
 }
 
@@ -141,22 +207,69 @@ fn whole(text: &str, room: usize) -> (String, Option<PromptGap>) {
     (said, gap)
 }
 
-/// Whether a character shows as itself. Not one that shows as nothing, turns the text around, or
-/// looks like a plain space or line end and is none.
+/// Whether a character shows as itself. Not one that shows as nothing, turns the text around, looks
+/// like a plain space or line end and is none, or means something only here or in a later Unicode.
 fn seen(c: char) -> bool {
+    use GeneralCategory as Is;
     match c {
-        '\n' | '\t' | ' ' => true,
-        _ => {
-            !(c.is_control()
-                || c.is_whitespace()
-                || unseen(c)
-                || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
-                    | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{2800}' | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffd}'
-                    | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                    | '\u{e0000}'..='\u{e0fff}'))
-        }
+        '\n' | '\t' | ' ' => return true,
+        // Blank, though symbols and a mark by category; and two that stand for something else.
+        '\u{2800}' | '\u{1d159}' | '\u{16fe4}' | '\u{fffc}' | '\u{fffd}' => return false,
+        _ => {}
     }
+    let hidden = matches!(
+        CodePointMapData::<Is>::new().get(c),
+        Is::Control
+            | Is::Format
+            | Is::Surrogate
+            | Is::PrivateUse
+            | Is::Unassigned
+            | Is::LineSeparator
+            | Is::ParagraphSeparator
+            | Is::SpaceSeparator
+    );
+    !hidden && !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
+}
+
+/// Whether there is a run of blanks in `text` that may push what follows out of sight.
+fn blank_run(text: &str) -> bool {
+    let (mut columns, mut lines) = (0, 0);
+    text.chars().any(|c| {
+        match c {
+            ' ' => columns += 1,
+            '\t' => columns += 8,
+            '\n' => (columns, lines) = (0, lines + 1),
+            _ => (columns, lines) = (0, 0),
+        }
+        columns >= 40 || lines > 3
+    })
+}
+
+/// Whether a word in `text` has letters of two scripts. Those of Chinese, Japanese and Korean count
+/// for none: they stand beside each other and beside Latin ones in plain text.
+fn mixed_scripts(text: &str) -> bool {
+    let scripts = CodePointMapData::<Script>::new();
+    let mut word = None;
+    text.chars().any(|c| {
+        let its = scripts.get(c);
+        if its == Script::Common {
+            // Digits and the like are in a word, everything else ends it.
+            word = word.filter(|_| c.is_alphanumeric());
+            return false;
+        }
+        let beside = [
+            Script::Inherited,
+            Script::Han,
+            Script::Hiragana,
+            Script::Katakana,
+            Script::Bopomofo,
+            Script::Hangul,
+        ];
+        if beside.contains(&its) {
+            return false;
+        }
+        word.replace(its).is_some_and(|before| before != its)
+    })
 }
 
 /// What the hook prints for its input `hook` to give the owner's `verdict`: for this one time, with
@@ -264,6 +377,152 @@ mod tests {
         let size: usize = p.input.iter().map(|f| f.name.len() + f.text.len()).sum();
         assert!(size <= MAX_SHOWN, "{size}");
         assert_eq!(needs(&p).chars().count(), MAX_NEEDS);
+    }
+
+    #[test]
+    fn a_character_that_doesnt_show_is_never_taken_as_shown() {
+        for range in [
+            0x00..=0x08,
+            0x0b..=0x1f,
+            0x7f..=0xa0,
+            0xad..=0xad,
+            0x34f..=0x34f,
+            0x600..=0x605,
+            0x61c..=0x61c,
+            0x6dd..=0x6dd,
+            0x70f..=0x70f,
+            0x8e2..=0x8e2,
+            0x115f..=0x1160,
+            0x1680..=0x1680,
+            0x17b4..=0x17b5,
+            0x180b..=0x180f,
+            0x2000..=0x200f,
+            0x2028..=0x202f,
+            0x205f..=0x206f,
+            0x2800..=0x2800,
+            0x3000..=0x3000,
+            0x3164..=0x3164,
+            // Private use.
+            0xe000..=0xf8ff,
+            0xfdd0..=0xfdef,
+            0xfe00..=0xfe0f,
+            0xfeff..=0xfeff,
+            0xffa0..=0xffa0,
+            0xfff0..=0xffff,
+            0x110bd..=0x110bd,
+            0x13430..=0x1343f,
+            0x16fe4..=0x16fe4,
+            0x1bca0..=0x1bca3,
+            0x1d159..=0x1d159,
+            0x1d173..=0x1d17a,
+            0x1fffe..=0x1ffff,
+            // Not assigned.
+            0x50000..=0x500ff,
+            0xe0000..=0xe0fff,
+            0xf0000..=0xf00ff,
+            0x10ff00..=0x10ffff,
+        ] {
+            for c in range.filter_map(char::from_u32) {
+                assert!(!seen(c), "U+{:04X}", c as u32);
+            }
+        }
+        for c in "\n\t aZ0~é ü ñ я Ω א ب 你 好 か 한 ก ा 🙂 — … “ € → │ ".chars()
+        {
+            assert!(seen(c), "{c:?}");
+        }
+        let p = shown(&bash("rm a\u{206a}b"), "p", 0).unwrap();
+        assert_eq!((p.allowable, p.gap), (false, Some(PromptGap::Unseen)));
+    }
+
+    /// What serde_json makes of its own keys is not what the tool gets.
+    #[test]
+    fn a_call_that_reads_in_two_ways_is_nobodys() {
+        let number = r#"{"$serde_json::private::Number": "5"}"#;
+        let raw = r#"{"$serde_json::private::RawValue": "\"ls\""}"#;
+        assert!(serde_json::from_str::<Value>(number).unwrap().is_number());
+        assert!(serde_json::from_str::<Value>(raw).unwrap().is_string());
+        for text in [
+            number,
+            raw,
+            r#"{"a": [1, {"\u0024serde_json::private::RawValue" : "1"}]}"#,
+            r#"{"a": {"b": "\"", "\u0024serde_json::priv\u0061te::Number":"1"}}"#,
+            r#"{"x": 1, "$serde_json::private::Number": "5"}"#,
+            r#"{"command": "ls", "command": "rm"}"#,
+            r#"{"command": "ls", "c\u006fmmand": "rm"}"#,
+            r#"[{"a": {"b": 1}, "c": [], "a": 2}]"#,
+            "{\"a",
+            "\"a\\",
+        ] {
+            assert!(!plain(text), "{text}");
+        }
+        for text in [
+            "{}",
+            r#"{"a": {"a": [{"a": 1}, {"a": 2}], "b": "a"}, "b": ["a", "a", "a"]}"#,
+            // In a text it is just that.
+            r#"{"command": "echo '$serde_json::private::Number'", "b": "\"a\": {"}"#,
+            r#"{"é": "\\", "e\u0301": "\\\""}"#,
+        ] {
+            assert!(serde_json::from_str::<Value>(text).is_ok(), "{text}");
+            assert!(plain(text), "{text}");
+        }
+        assert!(plain(&bash("a \"b\": {} \\").to_string()));
+    }
+
+    #[test]
+    fn what_looks_the_same_is_told_apart_by_its_type() {
+        let h = hook(
+            "T",
+            json!({"a": "5", "b": 5, "c": "{}", "d": {}, "e": "null", "f": null,
+                "g": "true", "h": true, "i": []}),
+        );
+        let p = serde_json::to_value(shown(&h, "p", 0).unwrap()).unwrap();
+        let of = |f: &Value| [f["type"].clone(), f["text"].clone()];
+        let all: Vec<_> = p["input"].as_array().unwrap().iter().map(of).collect();
+        assert_eq!(
+            json!(all),
+            json!([
+                ["string", "5"],
+                ["number", "5"],
+                ["string", "{}"],
+                ["object", "{}"],
+                ["string", "null"],
+                ["null", "null"],
+                ["string", "true"],
+                ["boolean", "true"],
+                ["array", "[]"]
+            ])
+        );
+    }
+
+    #[test]
+    fn what_is_easily_overlooked_is_hinted_at() {
+        let blank = [HINT_BLANK_RUN];
+        let mixed = [HINT_MIXED_SCRIPTS];
+        let both = [HINT_BLANK_RUN, HINT_MIXED_SCRIPTS];
+        let far = format!("ls{}; rm x", " ".repeat(40));
+        let long = format!("{far}{}", "x".repeat(MAX_SHOWN));
+        for (command, hints) in [
+            ("ls\n\n\n\nrm x", &blank[..]),
+            ("ls\n \n\t\n \nrm x", &blank[..]),
+            (&far, &blank[..]),
+            ("ls\t\t\t\t\t; rm x", &blank[..]),
+            // The part that is cut off, too.
+            (&long, &blank[..]),
+            ("curl p\u{430}ypal.com", &mixed[..]),
+            ("ls r\u{435}2", &mixed[..]),
+            ("ls \u{3b1}b\n\n\n\n", &both[..]),
+            ("ls\n\n\nrm x", &[]),
+            ("if a:\n                        b", &[]),
+            ("git commit -m 'Привет, мир: fix ü' # Ωμέγα x", &[]),
+            ("echo 日本語textの ファイルname 한국어x µs 10µ", &[]),
+        ] {
+            let p = shown(&bash(command), "p", 0).unwrap();
+            assert_eq!(p.hints, hints, "{command:.60?}");
+        }
+        // Wherever it is.
+        let p = shown(&hook("T", json!({"p\u{430}th": 1})), "p", 0).unwrap();
+        assert_eq!(p.hints, mixed);
+        assert!(p.allowable, "a hint is no gap");
     }
 
     #[test]

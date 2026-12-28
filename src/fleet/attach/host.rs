@@ -727,6 +727,33 @@ mod tests {
         assert!(e.to_string().contains("unknown session"), "{e}");
     }
 
+    /// Whoever opens the session is to see what a subagent of it asks, which a hook hides. One that it
+    /// shows anyway stays answerable from a view.
+    #[tokio::test]
+    async fn a_view_that_opens_a_session_gets_its_hidden_prompts() {
+        let fp = FakeProfiles::new(&[".claude-a"]);
+        let cwd = fp.root().to_string_lossy().into_owned();
+        let sid = "a77ac411-0000-0000-0000-000000000001";
+        fp.sessions(0, &[("a77ac411", sid, &cwd)]);
+        let set = fp.set();
+        for (session, unseen) in [(sid, true), (sid, false), ("another", true)] {
+            set.prompts().hold(session, unseen);
+        }
+        let start = Start {
+            session: sid.into(),
+            cols: 80,
+            rows: 24,
+            view: ViewTerm {
+                term: "xterm".into(),
+                ..ViewTerm::default()
+            },
+        };
+        let open = spawn(&set, &start).await;
+        assert!(open.is_ok(), "{:?}", open.err());
+        assert_eq!(set.prompts().list(sid).len(), 1);
+        assert_eq!(set.prompts().list("another").len(), 1);
+    }
+
     #[tokio::test]
     async fn attach_is_refused_while_the_session_is_moving() {
         let fp = FakeProfiles::new(&[".claude-a"]);
