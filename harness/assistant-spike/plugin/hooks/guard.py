@@ -2,7 +2,7 @@
 import os, re, shlex, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
-from store import squash  # noqa: E402
+from store import settled_here, squash  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
@@ -140,17 +140,46 @@ def known(store):
     return store.read("sessions.json", {"sessions": []})["sessions"]
 
 
+def stopping(given, store):
+    """To take away a dialog whose questions are all settled: a stopped session keeps its conversation, and a message wakes it. Any other stop is as strict as a removal."""
+    refused, session = whose(given, store)
+    if refused:
+        return refused
+    dialogs = session.get("dialogs") or []
+    if not dialogs or session.get("prompt"):
+        return safe(session, store)
+    if session.get("running"):
+        return "Something still runs in it."
+    asked = [q for q in store.read("questions.json", []) if (q.get("key") or "").startswith(f"{session['id']}:")]
+    for dialog in dialogs:
+        its = [q for q in asked if q["key"].startswith(f"{session['id']}:{dialog}:")]
+        if not its or not all(settled_here(q) for q in its):
+            return "Its dialog holds a question to the owner that isn't settled. Only when every one of them is outdated: `asks settle Q --why …`, then stop it."
+    if any(q["open"] for q in asked):
+        return "The owner still has a question from it on the list."
+
+
 def removing(given, store):
     """A session it started, named by its id, seen to be safe in the last two minutes."""
+    refused, session = whose(given, store)
+    return refused or safe(session, store)
+
+
+def whose(given, store):
+    """Why it may not touch this session, or the session."""
     which = str(given.get("session", ""))
     session = next((s for s in known(store) if which in (s["id"], s.get("job"))), None)
     if not session:
         named = [s for s in known(store) if s["name"] == which]
-        return f"Name it by its id: {', '.join(s['id'] for s in named)}" if named else "No session of this project has that id."
+        return (f"Name it by its id: {', '.join(s['id'] for s in named)}" if named else "No session of this project has that id."), None
     if session["id"] not in store.read("started.json", []) and not store.settings().get("removes_all"):
-        return "You didn't start this session. Ask the owner with `asks question`."
+        return "You didn't start this session. Ask the owner with `asks question`.", None
     if session.get("active"):
-        return "It is working."
+        return "It is working.", None
+    return None, session
+
+
+def safe(session, store):
     seen = store.read("safe.json", {}).get(session["id"])
     if not seen or not seen["safe"] or time.time() - seen["at"] > 120:
         return f"Run `sessions safe-to-remove \"{session['name']}\"` first."
@@ -247,7 +276,9 @@ def verdict(tool, given, store, cwd):
         return None
     if tool.startswith("mcp__"):
         name = tool.split("__")[-1]
-        if name in ("fleet_stop", "fleet_remove"):
+        if name == "fleet_stop":
+            return stopping(given, store)
+        if name == "fleet_remove":
             return removing(given, store)
         if name == "fleet_tag":
             return tagging(given, store)

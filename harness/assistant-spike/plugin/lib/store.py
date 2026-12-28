@@ -5,6 +5,7 @@ DONE_FOR = 24 * 3600
 QUIET = 4 * 3600
 UNSORTED_AMBER = 600
 QUEUED = 900  # seconds an answer may wait in the busy assistant's queue before its question shows again
+GONE = "no longer asked there"
 ON_ITS_WAY = 300  # seconds an answer may take to reach the session that asked
 LONG = 200  # characters from which words typed in another session have to be sorted
 TITLE = 30
@@ -30,6 +31,11 @@ def about(question):
 
 def in_dialog(q):
     return q["who"] != "assistant" and ":needs:" not in (q.get("key") or "")
+
+
+def settled_here(q):
+    """Ended by the assistant with a reason, not by the session that asked."""
+    return not q["open"] and q.get("settled") not in (None, GONE)
 
 
 def squash(text):
@@ -421,6 +427,10 @@ class Store:
                         q["stuck"] = more["stuck"]
                         self.write("questions.json", asked)
                     return q["id"], False
+            if key and in_dialog({"who": who, "key": key}):
+                over = next((q for q in asked if q.get("key") == key and settled_here(q)), None)
+                if over:
+                    return over["id"], False  # the assistant settled it, and the session still shows its dialog: the same question, not a new one
             if key and in_dialog({"who": who, "key": key}) and any(q.get("key") == key and q.get("given") for q in asked):
                 more = {**(more or {}), "stuck": True, "failed": True}  # answered here before, and still open there: it can't be handed over
             qid = f"Q{len(asked) + 1}"

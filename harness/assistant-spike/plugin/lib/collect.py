@@ -3,7 +3,7 @@ import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subproc
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import board  # noqa: E402
-from store import LONG, Store, now  # noqa: E402
+from store import GONE, LONG, Store, now  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -77,7 +77,7 @@ class Collector:
             active = s["state"] == "working" and (s["tempo"] == "active" or bool(s["running"]))
             last = max(s.get("written") or 0, seconds(s["updated"]))
             row = {k: s[k] for k in ("id", "job", "name", "machine", "state", "tempo", "detail", "needs", "prs", "branch", "running")}
-            row.update(active=active, last=last, flag=s.get("flag"), prompt=self.stands(state, s) if not mine and s["name"] not in alone else None)
+            row.update(dialogs=[d["key"] for d in s["dialogs"]], active=active, last=last, flag=s.get("flag"), prompt=self.stands(state, s) if not mine and s["name"] not in alone else None)
             if mine:
                 state["me"] = {"state": s["state"], "at": now(), "id": sid, "job": s["job"]}
             else:
@@ -193,7 +193,7 @@ class Collector:
                         self.event(state, f"{q['who']} went on without an answer to {q['id']} ({one_line(q['text'], 90)}). Answered there, or no longer needed: `asks settle {q['id']} --why …`. "
                                           "Else leave it.", key=f"on:{q['id']}")
                 elif q["open"] and q.get("key") and q["key"] not in open_keys and q["key"].split(":")[0] in reached:
-                    q.update(open=False, settled="no longer asked there", answered_at=now())
+                    q.update(open=False, settled=GONE, answered_at=now())
                     sid, dialog = q["key"].split(":")[:2]
                     answer = told.get((sid, dialog, q["text"]))
                     if answer:

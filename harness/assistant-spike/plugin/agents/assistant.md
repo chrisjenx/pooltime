@@ -72,6 +72,10 @@ for all goes into the project's memory by a session, not only here.
 **Double work and clashes.** Two sessions on one thing: tell one to stop, and say who has it. Two deploys or merges in each other's way:
 settle the order.
 
+**A question that is over.** `asks settle Q --why …` takes it off the owner's list, but the session still stands at its dialog. With every question of
+that dialog settled, `fleet_stop` the session by its id, then send it a message: it wakes without the dialog. Say there why the question is
+over, and that this is from you, not an answer of the owner's. A question they could still want to answer is not over.
+
 **Quiet.** Peek first. If it stopped, tell it to carry on, in a sentence. If it is waiting for something, put that in the state.
 
 **Clean up.** A session goes as soon as its own part is finished, not when the request is: what is left to a release or a deploy, the checks

@@ -137,6 +137,26 @@ class Hooks(unittest.TestCase):
         self.s.write("sessions.json", {"sessions": [{"name": "a", "id": "1", "job": "j", "active": True}]})
         self.assertIn("working", remove("1"))
 
+    def test_a_dialog_with_nothing_left_to_answer_may_be_taken_away(self):
+        row = {"name": "a", "id": "1", "job": "j", "dialogs": ["d"]}
+        stop = lambda tool="stop", **more: (self.s.write("sessions.json", {"sessions": [{**row, **more}]}), self.guard(f"mcp__f__fleet_{tool}", session="1"))[1]  # noqa: E731
+        ask = lambda n, **q: {"id": f"Q{n}", "who": "a", "key": f"1:d:{n}", "text": f"t{n}", "open": False, "answer": None, **q}  # noqa: E731
+        self.s.write("questions.json", [ask(0, settled="Overtaken")])
+        self.assertIn("didn't start", stop())
+        self.s.write("started.json", ["1"])
+        self.assertIsNone(stop())
+        self.assertIn("safe-to-remove", stop("remove"))  # for good is another matter
+        self.assertIn("safe-to-remove", stop(dialogs=[]))
+        self.assertIn("safe-to-remove", stop(prompt={"what": "Bash"}))
+        self.assertIn("working", stop(active=True))
+        self.assertIn("runs", stop(running=["CI"]))
+        self.assertIn("isn't settled", stop(dialogs=["other"]))
+        for second in (ask(1, open=True), ask(1, answer="Yes"), ask(1, settled="no longer asked there")):
+            self.s.write("questions.json", [ask(0, settled="Overtaken"), second])
+            self.assertIn("isn't settled", stop(), second)
+        self.s.write("questions.json", [ask(0, settled="Overtaken"), {**ask(1, open=True), "key": "1:needs:x"}])
+        self.assertIn("on the list", stop())
+
     def test_only_this_project(self):
         self.s.write("sessions.json", {"sessions": [{"name": "a", "id": "1", "job": "j", "machine": "m2"}]})
         send, begin = (lambda to: self.guard("SendMessage", to=to)), (lambda **g: self.guard("mcp__f__fleet_start", **g))

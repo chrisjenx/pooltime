@@ -31,6 +31,17 @@ class Asks(unittest.TestCase):
             with open(path, "rb") as f:
                 self.s.write("settings.json", {"approved": [hashlib.sha256(f.read()).hexdigest()]})
 
+    def test_a_settled_question_does_not_come_back(self):
+        ask = lambda key: self.s.ask("Install it?", ["Yes", "No"], who="a", key=key)  # noqa: E731
+        qid, new = ask("1:d:0")
+        self.assertTrue(new)
+        end = lambda why: self.s.write("questions.json", [{**q, "open": False, "settled": why} for q in self.s.read("questions.json", [])])  # noqa: E731
+        end("Overtaken")
+        self.assertEqual(ask("1:d:0"), (qid, False))  # its dialog still stands there
+        self.assertTrue(ask("1:e:0")[1])  # asked anew: a new question
+        end("no longer asked there")
+        self.assertTrue(ask("1:d:0")[1])  # a look had missed it
+
     def test_sort_refuses_words_not_in_message(self):
         mid, _ = self.s.hear("make it blue")
         with self.assertRaises(Refused):
