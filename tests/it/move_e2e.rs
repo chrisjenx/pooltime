@@ -19,7 +19,10 @@
 //! when that bundle can't apply on the mini, through the rig's bare remote on a temporary
 //! branch the mini asks for (`e2e_commits_through_the_remote`). And a session cleared since it
 //! started, there and back (`e2e_a_cleared_session_moves_and_comes_home`).
+//!
+//! The same rig tries replies to a session ([`replies`]).
 
+mod replies;
 mod rig;
 
 use std::path::{Path, PathBuf};
