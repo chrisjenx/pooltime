@@ -1291,6 +1291,8 @@ async fn rename_order_and_reply_route_to_the_holder_and_check_capability_and_bod
                 text: "go on".into(),
                 images: vec![],
                 dialog: None,
+                send_id: None,
+                tried_ms_ago: None,
             },
         ),
     ];

@@ -178,7 +178,7 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     ) {
         lines.push(c);
     }
-    lines.extend(check_assistant(cfg, &cc, &home).await);
+    lines.extend(check_shell_waits(cfg, &cc, &home).await);
     lines.extend(check_repos(cfg, &dirs, &home));
     lines.push(check_own_worktrees(&cfg.prompts.own_worktrees));
     let default_dir = dirs
@@ -226,16 +226,13 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     Report { lines }
 }
 
-/// The profiles in which every Assistant run would fail for how this machine is set up, and why.
-/// Nothing when all is well: the agent doesn't know whether the fleet uses the Assistant.
-async fn check_assistant(
+/// The profiles in which no waiting shell can be checked ([`super::shell_waits`]) for how this
+/// machine is set up, and why. Nothing when all is well.
+async fn check_shell_waits(
     cfg: &AgentConfig,
     base: &crate::fleet::claude::ClaudeCli,
     home: &Path,
 ) -> Vec<Check> {
-    if let Err(e) = super::profiles::assistant_folder(cfg) {
-        return vec![Check::warn(format!("the Assistant can't run here: {e:#}"))];
-    }
     // A set that can't be made stops the agent itself, which says why.
     let Ok(set) = super::profiles::ProfileSet::new(cfg, base, home) else {
         return Vec::new();
@@ -245,7 +242,7 @@ async fn check_assistant(
     for p in set.all().iter().filter(|p| p.dir.is_dir()) {
         if let Err(e) = super::judge::ready(&p.cli, &work).await {
             out.push(Check::warn(format!(
-                "the Assistant can't run in profile {}: {e:#}",
+                "can't tell in profile {} whether a waiting shell needs you: {e:#}",
                 p.id
             )));
         }
@@ -1031,29 +1028,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doctor_says_why_no_assistant_run_can_work() {
+    async fn doctor_says_why_no_waiting_shell_can_be_checked() {
         let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
         let (mut cfg, home) = (f.cfg(), f.home());
-        assert_eq!(check_assistant(&cfg, &f.base(), &home).await, []);
+        assert_eq!(check_shell_waits(&cfg, &f.base(), &home).await, []);
         std::fs::write(f.dir(1).join("settings.json"), "{SECRET").unwrap();
-        let said = check_assistant(&cfg, &f.base(), &home).await;
+        let said = check_shell_waits(&cfg, &f.base(), &home).await;
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].mark, Mark::Warn);
         assert!(said[0].text.contains("claude-b") && said[0].text.contains("settings.json"));
         assert!(!said[0].text.contains("SECRET"));
-
-        cfg.claude_profiles.clear();
-        cfg.claude = vec!["sh".into(), "/opt/my-wrapper".into()];
-        let said = check_assistant(&cfg, &f.base(), &home).await;
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].text.contains("--claude-config-dir"), "{said:?}");
+        assert!(!said[0].text.contains("Assistant"), "{said:?}");
 
         // Told the folder, but the script picks its own.
+        cfg.claude_profiles.clear();
         cfg.claude = vec![f.pinning_wrapper(0)];
         cfg.claude_config_dir = Some(f.dir(0));
         let mut base = f.base();
         base.argv = cfg.claude.clone();
-        let said = check_assistant(&cfg, &base, &home).await;
+        let said = check_shell_waits(&cfg, &base, &home).await;
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].text.contains("CLAUDE_CONFIG_DIR"), "{said:?}");
     }
