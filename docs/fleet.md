@@ -296,7 +296,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
 | `--ssh [USER@]HOST` | how a view on another machine reaches this one over ssh. Only needed when this machine runs a pooltime older than the attach relay (see [Opening a session](#opening-a-session)) and for `pooltime fleet onboard`; a current agent opens sessions through the fleet server with no ssh |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
-| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (set `--claude-config-dir` too: the [Assistant](#profiles-are-separate-tenants) needs it) |
+| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (name the folder it uses with `--claude-config-dir` too) |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
@@ -331,8 +331,8 @@ started with a `--settings` of its own. To keep a server off, name it in `disabl
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
 pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
 inference from the default profile's `settings.json`, and that the default profile's id is one the
-other machines serve. It warns when no [Assistant](#profiles-are-separate-tenants) run can work in a profile
-because of its settings or the `claude` command. On a machine that isn't `light` it warns when config sync is off or secrets
+other machines serve. It warns when [waiting shells](#sessions-that-need-you-while-they-work) can't be checked in a
+profile because of its settings or the `claude` command. On a machine that isn't `light` it warns when config sync is off or secrets
 go nowhere (or into another profile than the default); it says whether the
 [pool's MCP](#the-pools-mcp-server-on-every-machine) is set up here or why not, and names (never the
 values) the MCP servers [kept on this machine](#mcp-servers-kept-on-one-machine) because they hold a
@@ -712,8 +712,7 @@ goes back to its group by itself. If it stays, or was wrong, press `Opt+D`. The 
 take it back` for 5 seconds, then the dismissal is sent. Quitting or opening the session sends it
 at once. The session isn't told: reply to it for that. Dismissing doesn't answer a question the session also
 asks, and works while its machine is offline. The
-[phone app](mobile.md#sessions-that-need-you) has the same flags, and on the Assistant's pages they are
-[to-dos](#in-pooltime-view).
+[phone app](mobile.md#sessions-that-need-you) has the same flags.
 
 The phone gets one push for a new flag, and up to three reminders, only while the session has nothing else to do
 ([push.md](push.md#flags-and-news)).
@@ -747,7 +746,7 @@ whether it waits for something only you can do. Only a sure yes raises a flag. A
 deploy, a server, a tunnel, a timer or another session is a no.
 
 - **It runs** as `claude -p` in the session's own profile, with no tools, one check at a time. It counts in the pool's
-  usage, also with the Assistant off. A check that fails is tried twice more, 5 minutes apart.
+  usage. A check that fails is tried twice more, 5 minutes apart.
 - **The model reads** the shell's command and its description, the start of the script it runs (8 KB), and what the
   session said last (4 KB).
 - **Masked** first: in the command and the script, values given to names like `API_KEY` or `password`, `Authorization` and
@@ -2302,7 +2301,7 @@ sender_id = "123456789012"
 |---|---|---|
 | `enabled` | `false` | send pushes |
 | `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
-| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting), put a [flag](#sessions-that-need-you-while-they-work) up, or has news for you (`PushNotification`). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push, which waits while the assistant may still answer and goes late if the assistant lets go of the stall without holding or replying, or if its deadline, `grace` plus a minute after the stall was first suspected, passes with no judge running; a server restart inside that window can lose a held-back generic push) |
+| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting), put a [flag](#sessions-that-need-you-while-they-work) up, or has news for you (`PushNotification`). `finished`: a working session ended done or failed. `held` still parses but does nothing: it was the removed [Assistant](#assistant-fleetassistant)'s. A list with only `held` sends no `needs_input` pushes |
 | `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title (at most 60 characters) and what happened as the body ("Needs your input"), with the session's profile label as subtitle and group when the fleet's sessions span more than one profile (apps that draw nothing themselves show "Work · fix-login needs your input"). A flag's words ("Needs you: Plug in your iPhone") and the message of a `PushNotification` are then shown too, so they can be on the lock screen. Never question or file text |
 | `min_interval` | `60s` | at most one push per device, session and event this often. A repeated question or finish within it is dropped; a flag or news waits until it has passed |
 | `idle_after` | `5m` | pushes wait while you are at a pooltime view (a key or mouse input less than this long ago) and go, what still matters, once you have been away this long. `"0s"`: never held ([push.md](push.md)) |
@@ -2368,12 +2367,6 @@ wait out a backoff and a device's full cap (20 in ten minutes) but do not count 
 so they never use up what new questions need; one held back is sent on a later check, not
 dropped, and only reminders sent count toward the three.
 
-With the [assistant](#assistant-fleetassistant) on, a session it is handling (its generic push
-held back while it may answer, at `safe` or above) gets no reminders: you have not been told yet.
-Once the assistant holds the item for you (the `held` push) or lets go of it (the late generic
-push), reminders count from then, not from when the wait began. A `held` push is a Needs you
-notice: a device with Needs you off gets neither it nor the late generic push.
-
 **Routes** (view or admin token; machine tokens get 403; errors are `{"error": "..."}`):
 
 - `GET /fleet/v1/push`: `{"enabled": true, "events": ["needs_input", "finished"], "android":
@@ -2405,6 +2398,12 @@ unregistered token`). It says so when pushes are disabled, the service account i
 VIEW has no registered devices (register in the app under Settings > Notifications).
 
 ## Assistant (`[fleet.assistant]`)
+
+> **Removed.** Nothing described in this part runs any more, whatever the config says: no levels, no answers, no
+> held-back pushes, no `ctrl+n` screen; the `view assistant` command only says so. Assistant sessions, one per project, replace it. A
+> `[fleet.assistant]` table still loads and is kept when the config is saved; the fleet server logs once at start that
+> `enabled` does nothing. What the Assistant stored is still deleted after `retention`. The text below goes together
+> with the code ([#482](https://github.com/chrisjenx/pooltime/issues/482)).
 
 The fleet server can supervise background sessions that stall: notice them, judge what to do, and (only
 where you allow it) answer. It is off by default. With `enabled = false` the server, agents, pushes, views and
@@ -2540,8 +2539,8 @@ those missing from a stall it holds for you, the assistant can ask the session f
 - The message is fixed text in code that names which of the three are missing. Nothing the judge or the session
   wrote goes into it. It starts with `[pooltime Assistant]`, says it isn't from you, and that it is no answer and
   no approval.
-- **At `shadow` nothing is sent**: the Assistant's screens suggest it (below), `pooltime view assistant` says what
-  it would ask for, and `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
+- **At `shadow` nothing is sent**: the Assistant's screens suggest it (below), `view assistant` says what
+  it would ask for, and `view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
   question named; what only an earlier look found missing still holds the item, and is yours to ask for.
 - Once per question: not again until you have written in that session yourself, by the command neither.
 - Never into an open question dialog or a permission prompt (it would count as the answer). One exception, only when
@@ -3847,7 +3846,7 @@ question, when the session still shows it).
 
 The same from the command line, for a script or a quick change:
 
-```sh
+```text
 pooltime view assistant                  # Needs you, To check and Projects (one line for no project), then exit
 pooltime view assistant --json           # the server's answers, {"overview": ..., "projects": ...}
 pooltime view assistant level shop-app safe --care strict
@@ -3891,7 +3890,7 @@ counts as a tracker's.
 `level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
 `--care`, a care); a care you do not name is left alone. To scope it to one profile, add `--profile ID`
-(`pooltime view assistant --profile ID …`, or before `assistant`); without it, `CLAUDE_CONFIG_DIR`
+(`view assistant --profile ID …`, or before `assistant`); without it, `CLAUDE_CONFIG_DIR`
 decides, as for the view.
 
 ### Raising a project, pausing
@@ -3900,7 +3899,7 @@ Levels and care live on the fleet server, per profile and project (and per sessi
 and every change is logged in the activity feed (`GET /fleet/v1/assistant/activity`). Change them from the view (`l` / `L` / `c` in the Assistant mode)
 or the command line (any view client can also use `PUT /fleet/v1/assistant/settings`):
 
-```sh
+```text
 pooltime view assistant level o/homelab shadow            # judge and show, send nothing
 pooltime view assistant level o/homelab safe --care relaxed
 pooltime view --profile claude-work assistant level o/shop-app safe --care strict
@@ -4009,7 +4008,7 @@ The assistant's files are in the fleet server's `assistant` folder, beside `flee
 - `rules/<profile>.md`: your standing rules for one profile, in plain markdown (`## Never ask`,
   `## Always ask`, and `### owner/repo` headings for rules that apply to one project only). Each is
   made on first use: the pooled profile's with the personal starting rules, every other profile's
-  with the always-ask list alone. See and change them with `pooltime view assistant rules` (an admin
+  with the always-ask list alone. See and change them with `view assistant rules` (an admin
   view; each change is in the activity feed, without its words for a profile that keeps no text), or in any editor; the next judge run reads the change.
   A session's `rules add` [only proposes the rule](#the-item-card) until you accept it. A rule
   backs an answer only in the file's own form: a list item under `## Never ask`, or under a project's
@@ -6078,8 +6077,7 @@ Code refuses (commits on no remote), the session stays and says why; it is tried
 has worked again. A removal that fails any other way (no answer, a timeout) is tried again an hour
 later. Only machines on this version or later are asked.
 
-Tagged sessions send no phone pushes and raise no flags, and the Assistant leaves them alone: it doesn't look at them,
-answer them or count them under "need you".
+Tagged sessions send no phone pushes and raise no flags.
 
 The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
 tag of a session no machine has listed for 90 days is forgotten.
@@ -6089,7 +6087,7 @@ tag of a session no machine has listed for 90 days is forgotten.
 `fleet_answer { session, dialog, answers, skipped, from }` puts your answer into the question dialog that another
 session of the same profile has open, on any machine. It is for a session that shows you the questions of
 others: you pick there, and it passes on what you chose, in your words. The tool tells sessions never to answer
-from their own judgement; the server can't check that. It works whatever the Assistant's level is, and with the Assistant off.
+from their own judgement; the server can't check that.
 
 - `session`: its id, job id or exact name.
 - `dialog`: the `tool_use` id (`toolu_…`) of the `AskUserQuestion` call in that session's transcript. Refused when
@@ -6113,10 +6111,6 @@ message. The caller hears one of these:
 | nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or no hook waits. Where part of the question is hidden (`•••`) or no hook waits, open the session and answer there |
 | it was answered already | you or another view were first; this answer was not used |
 | not sure | nothing confirmed it: look at the session before sending it again |
-
-With the Assistant on, it counts as your answer from a view: the dialog's own item is closed as answered, with what you
-said, and the session's other questions stay listed. The activity says that it came through a session, and on which
-machine; such an answer never counts in [the figures](#figures-and-suggestions) that a raise of the level goes by.
 
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 
@@ -6606,12 +6600,12 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
   makes a machine local: a machine reporting the view's host name is still opened remotely, through
   the server when it reports `attach` and the server relays it, else over ssh.
   PR links open only when they are plain `http(s)://` URLs.
-- **Assistant text on the server.** With the assistant on (`[fleet.assistant] enabled`), the server
-  stores text derived from sessions at level `watch` and above: the question a session is stuck on,
+- **Assistant text on the server.** While the [removed Assistant](#assistant-fleetassistant) was on, the server
+  stored text derived from sessions at level `watch` and above: the question a session is stuck on,
   the replies it would send or sent, the assistant's reasons, two lines on where each project stands (from
   `shadow`), and the decision log
   (`fleet/assistant/decisions.md`). It lives in `fleet.db` (mode 0600) and is deleted after
-  `retention` once the assistant is turned off. Sessions at `off` store none, and neither does a
+  `retention`. Sessions at `off` stored none, and neither did a
   profile with `store_text = false`: its rows keep only ids, levels and outcomes, and its
   `decisions.md` lines hold no text.
 - **Port tunnels** reach only a machine's own loopback, on ports its sessions listen on unless the
@@ -6735,7 +6729,7 @@ pooltime agent run
 ```
 
 A wrapper script works too. Name its folder with `--claude-config-dir` all the same, and have the script keep
-the folder it is given, or the Assistant can't run on this machine:
+the folder it is given, or this machine can't check whether a [waiting shell](#sessions-that-need-you-while-they-work) needs you:
 
 ```sh
 cat > ~/bin/claude-fleet <<'EOF'

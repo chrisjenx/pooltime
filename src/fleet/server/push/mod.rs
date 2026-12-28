@@ -2980,6 +2980,36 @@ mod tests {
         assert_eq!(sent[1]["notification"]["body"], "A session finished");
     }
 
+    /// A server whose config still has the removed Assistant on, at `safe`.
+    #[tokio::test]
+    async fn the_old_assistants_config_holds_no_push_back() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let mut push = fake.cfg(d.path());
+        push.events = vec![PushEvent::NeedsInput, PushEvent::Held];
+        let cfg = crate::config::FleetCfg {
+            push,
+            assistant: AssistantCfg {
+                enabled: true,
+                default_level: crate::config::Level::Safe,
+                ..AssistantCfg::default()
+            },
+            ..Default::default()
+        };
+        let hosted = crate::fleet::server::Hosted::open(d.path(), &cfg).unwrap();
+        fake::register_phone_with(&hosted.auth, None);
+        let state = FleetState::new(hosted.auth, hosted.settings);
+        s0(&state, SessionState::Working);
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await; // the baseline
+        s0(&state, SessionState::Blocked);
+        assert!(!claims(&state, "s0", None));
+        fake.wait_for(1).await;
+        a_tick().await;
+        let sent = [("needs_input".to_string(), "s0".to_string())];
+        assert_eq!(fake.events(), sent, "at once, and once");
+    }
+
     #[test]
     fn held_back_splits_what_deferred_drops() {
         let t = |id: &str, event| Transition {

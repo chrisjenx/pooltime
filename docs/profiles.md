@@ -217,19 +217,7 @@ time, the repo's line is shown alone.
 - **Undone:** when the repo drops its line, and by `disconnect` (for the profile's repos); a file
   that held only the wrapper is removed.
 
-With the fleet assistant on, the line also gets a short clause after the pool segment:
-
-```text
-pool 6/8 · wk 3.7 used · 5.0 left │ ✻ 3 need you · shadow · strict
-```
-
-`✻ 3 need you` is the number of items waiting on you in this profile (`--wrap <profile-id>`; a bare
-`pooltime statusline` speaks for `default`), so a `claude-work` line counts only `claude-work`
-items. `shadow · strict` is this session's level (from `shadow` up) and care (left out when
-`normal`), and `paused` appears while the assistant is paused. The agent keeps the numbers in
-`~/.pooltime/fleet/assistant-status.json` from the server's answers to its reports (counts, session
-ids, levels and care only, never text), and the line makes no network call. With nothing to say, the
-assistant off, or no fresh file (older than 150 s), there is no clause. To print the segment alone:
+To print the segment alone:
 
 ```sh run
 pooltime statusline

@@ -61,7 +61,8 @@ pub struct Settings {
     pub sse_keepalive: Duration,
     /// `[fleet.push]`: remote push notifications.
     pub push: crate::config::PushCfg,
-    /// `[fleet.assistant]`: the supervising assistant. Off by default.
+    /// `[fleet.assistant]`: the old Assistant, which was removed. [`Hosted::open`] never enables
+    /// it; only tests do, until its code goes too.
     pub assistant: AssistantCfg,
     /// The assistant's folder (rules files, `decisions.md`), beside the `fleet.db` whose tables
     /// it shares. `None`: no assistant, whatever `assistant` says.
@@ -1561,6 +1562,14 @@ impl Hosted {
                 0o600,
             )?;
         }
+        // Its `retention` still counts: what it stored ages out (`prune_while_off`).
+        let mut assistant = cfg.assistant.clone().bounded();
+        if std::mem::take(&mut assistant.enabled) {
+            tracing::warn!(
+                "[fleet.assistant] does nothing any more: the Assistant was removed; use an \
+                 assistant session, one per project, instead"
+            );
+        }
         Ok(Hosted {
             auth: FleetAuth::open(&fleet_dir.join("fleet.db"))?,
             addr: SocketAddr::new(cfg.bind, cfg.port),
@@ -1569,7 +1578,7 @@ impl Hosted {
             settings: Settings {
                 inference_url: cfg.inference_url.clone(),
                 push: cfg.push.clone(),
-                assistant: cfg.assistant.clone().bounded(),
+                assistant,
                 adopt_refused_profiles: cfg.mcp_adopt_refuse.clone(),
                 assistant_dir: Some(fleet_dir.join("assistant")),
                 uploads: Some(uploads::UploadSettings::under(uploads::dir_under(
@@ -2341,17 +2350,92 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn open_passes_the_assistant_config_and_folder() {
-        let d = tempfile::tempdir().unwrap();
+    /// What is logged while `f` runs.
+    fn logged(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        crate::test_support::ensure_callsites_stay_enabled();
+        let own = Sink::default();
+        let to = own.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || to.clone())
+            .finish();
+        tracing::subscriber::with_default(sub, f);
+        let out = own.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// The config of a server that ran the old Assistant at `safe`.
+    fn old_assistant() -> FleetCfg {
         let mut cfg = FleetCfg::default();
         cfg.assistant.enabled = true;
-        let hosted = Hosted::open(d.path(), &cfg).unwrap();
-        assert!(hosted.settings.assistant.enabled);
+        cfg.assistant.default_level = crate::config::Level::Safe;
+        cfg.assistant.retention = Duration::from_secs(7 * 86400);
+        cfg
+    }
+
+    #[test]
+    fn open_leaves_the_removed_assistant_off_and_says_so_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut state = None;
+        let said = logged(|| {
+            let hosted = Hosted::open(d.path(), &old_assistant()).unwrap();
+            state = Some(FleetState::new(hosted.auth, hosted.settings));
+        });
         assert_eq!(
-            hosted.settings.assistant_dir.as_deref(),
-            Some(d.path().join("assistant").as_path())
+            said.matches("the Assistant was removed").count(),
+            1,
+            "{said}"
         );
+        let state = state.unwrap();
+        assert!(state.assistant.is_none());
+        let snap = state.snapshot();
+        assert!(snap.assistant.is_none());
+        let caps = snap.server_capabilities;
+        assert!(!caps.iter().any(|c| c.contains("assistant")), "{caps:?}");
+
+        let d = tempfile::tempdir().unwrap();
+        let said = logged(|| drop(Hosted::open(d.path(), &FleetCfg::default()).unwrap()));
+        assert!(!said.contains("Assistant"), "{said}");
+    }
+
+    /// What it stored is still dropped once past the config's `retention`.
+    #[tokio::test]
+    async fn what_the_removed_assistant_stored_ages_out() {
+        use assistant::store::{tests::held, AssistantStore, Item};
+        let d = tempfile::tempdir().unwrap();
+        let store =
+            AssistantStore::open(&d.path().join("fleet.db"), &d.path().join("assistant")).unwrap();
+        let days_ago = |n: u64| crate::util::now_ms() - n * 86_400_000;
+        let add = |sid: &str, created_at| {
+            let item = Item {
+                created_at,
+                ..held(sid, sid)
+            };
+            store.insert_item(&item).unwrap()
+        };
+        let (old, new) = (add("s1", days_ago(8)), add("s2", days_ago(6)));
+        let hosted = Hosted::open(d.path(), &old_assistant()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let serving = tokio::spawn(hosted.serve_on(listener));
+        for _ in 0..1000 {
+            if store.item(old).unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        serving.abort();
+        assert!(store.item(old).unwrap().is_none(), "never pruned");
+        assert!(store.item(new).unwrap().is_some());
     }
 
     #[test]

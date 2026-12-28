@@ -205,8 +205,7 @@ out on it too.
 - While active, nothing is pushed and reminders wait. Once you have been away `idle_after`, the
   server catches up: one push for each session that still needs input or has a flag up (never dropped, only
   delayed; one past a device's limit goes on a later tick; one whose machine is offline waits
-  for it to come back, for up to an hour), each assistant item still open (even for a session
-  that finished), and each finish or "Moved to" you did
+  for it to come back, for up to an hour), and each finish or "Moved to" you did
   not see at a view (no input there since), and news in the same way. A session you answered meanwhile gets nothing. Only
   the first push of a catch-up sounds. A wait's reminders count from the catch-up.
 - **An update that failed** on a machine of the fleet ([one machine at a
@@ -223,8 +222,7 @@ out on it too.
 Every push for a session replaces the one before it (needs input, flag, news, reminder and finished share one
 entry), and the shade groups them in one stack (one per profile when the title names sessions).
 When a session no longer needs input (answered anywhere) and has no flag up, or is gone, the server sends the phone a
-silent message that removes its notification (an assistant item's "Needs you" goes when the item
-is closed or the session is gone); when you come to a view it removes the "finished" ones, which
+silent message that removes its notification; when you come to a view it removes the "finished" ones, which
 the view shows. A removal held back by an FCM backoff or a failure is tried again on a later tick. A server
 restart forgets what the phones show: what was up before it goes when you open the app or tap it. The Android app from this change draws these notifications itself
 (it registers `draws` and `clears`): grouped with a summary, the profile under the title. On

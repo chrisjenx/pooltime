@@ -1481,14 +1481,13 @@ fn qr_text(code: &str) -> anyhow::Result<String> {
         .build())
 }
 
-/// `[fleet.push]` from `config.toml`; a broken config only turns pushes off.
-/// The config file's `[fleet]`, for its push and assistant sections. An unreadable file turns
-/// both off rather than failing the server.
+/// The config file's `[fleet]`, for its push section and more. An unreadable file turns pushes
+/// off rather than failing the server.
 fn file_fleet_cfg(paths: &Paths) -> FleetCfg {
     match crate::config::Config::load_file(paths) {
         Ok(c) => c.fleet,
         Err(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "config unreadable; fleet push notifications and the assistant are off");
+            tracing::warn!(error = %format!("{e:#}"), "config unreadable; fleet push notifications are off");
             Default::default()
         }
     }

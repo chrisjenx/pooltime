@@ -2023,9 +2023,14 @@ fn budget_text(b: &Budget) -> String {
 // ---- the app's side ----
 
 impl App {
-    /// The server runs the assistant: it says so and sends its brief.
+    /// The Assistant was removed (#482): never on, also when an older server still runs it and
+    /// says so. Only the view's tests can switch it on, until its code goes too.
     pub fn assistant_on(&self) -> bool {
-        self.snap.assistant.is_some()
+        #[cfg(not(test))]
+        let old = false;
+        #[cfg(test)]
+        let old = self.old_assistant;
+        old && self.snap.assistant.is_some()
             && self
                 .snap
                 .server_capabilities
