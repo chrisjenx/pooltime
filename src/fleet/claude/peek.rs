@@ -154,12 +154,34 @@ pub struct DialogRows {
 #[derive(Debug)]
 pub struct DialogDone {
     pub id: String,
+    /// Its questions, as the tool was called with.
+    pub raw: Value,
     failed: bool,
     /// What each question was answered, by its text.
     answers: Option<serde_json::Map<String, Value>>,
 }
 
 impl DialogDone {
+    /// Whether it was `given`, for sure, that answered it: an answer sent a second time was not
+    /// too late. An image is saved under another name each time.
+    pub fn was(&self, given: &crate::fleet::dialog::Given) -> bool {
+        let bare = |v: &Value| {
+            let text = v.as_str().unwrap_or_default();
+            let without = text.split("[Image: source: ").enumerate();
+            let parts = without.map(|(i, p)| match p.split_once(']') {
+                Some((_, rest)) if i > 0 => rest.trim(),
+                _ => p.trim(),
+            });
+            parts.collect::<String>()
+        };
+        let all = |m: &serde_json::Map<String, Value>| {
+            let all = m.iter().map(|(k, v)| (k.clone(), bare(v)));
+            all.filter(|(_, v)| !v.is_empty())
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        (self.answers.as_ref()).is_some_and(|a| all(a) == all(&given.answers))
+    }
+
     /// Whether it was `given` that answered it.
     pub fn is(&self, given: &crate::fleet::dialog::Given) -> bool {
         let trimmed = |m: &serde_json::Map<String, Value>| {
@@ -215,9 +237,10 @@ pub fn dialogs(path: &Path) -> Option<DialogRows> {
                     let Some(at) = out.open.iter().position(|(open, _)| open == id) else {
                         continue;
                     };
-                    out.open.remove(at);
+                    let (_, raw) = out.open.remove(at);
                     out.done.push(DialogDone {
                         id: id.to_owned(),
+                        raw,
                         failed: c.get("is_error").and_then(Value::as_bool) == Some(true),
                         answers: row
                             .pointer("/toolUseResult/answers")

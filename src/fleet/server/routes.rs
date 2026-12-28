@@ -1168,6 +1168,33 @@ struct ReplyRequest {
     text: String,
     #[serde(default)]
     images: Vec<PastedImage>,
+    /// The view's own id for it, the same each time it is sent.
+    #[serde(default)]
+    send_id: Option<String>,
+    /// It was sent before, first this long ago.
+    #[serde(default)]
+    tried_ms_ago: Option<u64>,
+    /// The open dialog it is for, and no other.
+    #[serde(default)]
+    dialog: Option<String>,
+    /// An answer to each of that dialog's questions. `text` says the same, for a machine where
+    /// they can't go in one by one.
+    #[serde(default)]
+    answers: Vec<crate::fleet::dialog::DialogAnswer>,
+}
+
+/// `id` as a reply's own id, or a 400.
+fn send_id(id: Option<String>) -> Result<Option<String>, ApiError> {
+    let fits = |id: &String| {
+        (1..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    match id {
+        Some(id) if !fits(&id) => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "send_id must be 1 to 64 letters, digits or dashes",
+        )),
+        id => Ok(id),
+    }
 }
 
 /// `body` as `T`, or a 400 naming the expected shape.
@@ -1330,6 +1357,7 @@ async fn session_action(
     if action == "pin_order" {
         return move_pin(&state, &session_id, &body).await.map(Json);
     }
+    let mut answers = Vec::new();
     let command = match action.as_str() {
         "stop" => Command::Stop {
             session_id: session_id.clone(),
@@ -1391,11 +1419,20 @@ async fn session_action(
         "reply" => {
             let req: ReplyRequest = json_body(&body, r#"{"text": "your reply"}"#)?;
             not_blank(&req.text, "a reply")?;
+            if !req.answers.is_empty() && req.dialog.as_deref().unwrap_or_default().is_empty() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "answers need the dialog they are for",
+                ));
+            }
+            answers = req.answers;
             Command::Reply {
                 session_id: session_id.clone(),
                 text: req.text,
                 images: req.images,
-                dialog: None,
+                dialog: req.dialog,
+                send_id: send_id(req.send_id)?,
+                tried_ms_ago: req.tried_ms_ago,
             }
         }
         "rewind" => {
@@ -1454,7 +1491,39 @@ async fn session_action(
             .await
             .map(|p| (a.clone(), p, text.clone()));
     }
-    let out = run_command_for(&state, machine, command, wait).await;
+    let out = match &command {
+        Command::Reply {
+            dialog: Some(dialog),
+            images,
+            ..
+        } => {
+            let given = if answers.is_empty() {
+                Ok(false)
+            } else {
+                let answers = (&answers[..], &images[..]);
+                assistant::give_answers(&state, &machine, &session_id, answers, dialog).await
+            };
+            match given {
+                Ok(true) => Ok(Json(CommandOutcome {
+                    machine,
+                    result: CommandResult {
+                        ok: true,
+                        session_id: Some(session_id.clone()),
+                        ..CommandResult::default()
+                    },
+                    placement: None,
+                })),
+                Ok(false) => match run_command_for(&state, machine, command.clone(), wait).await {
+                    Ok(Json(o)) if crate::fleet::server::assistant::run::moved_on(&o.result) => {
+                        Err(assistant::dialog_over())
+                    }
+                    out => out,
+                },
+                Err(e) => Err(e),
+            }
+        }
+        _ => run_command_for(&state, machine, command, wait).await,
+    };
     if repinned && out.as_ref().is_ok_and(|o| o.result.ok) {
         if let Err(e) = state.forget_pin_place(&session_id) {
             tracing::warn!("a pin's old place: {e:#}");

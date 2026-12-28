@@ -3420,6 +3420,8 @@ impl Recorder<'_> {
             text,
             images: Vec::new(),
             dialog: stall::expects(&s, &p),
+            send_id: None,
+            tried_ms_ago: None,
         };
         let wait = self.state.settings.command_wait;
         let sent = self.state.call(self.job.machine(), command, wait).await;
@@ -3596,6 +3598,8 @@ impl Recorder<'_> {
             text: text.clone(),
             images: Vec::new(),
             dialog,
+            send_id: None,
+            tried_ms_ago: None,
         };
         let sent = self
             .state
@@ -9868,6 +9872,8 @@ mod tests {
             text: TEXT.into(),
             images: vec![],
             dialog: None,
+            send_id: None,
+            tried_ms_ago: None,
         };
         let sent = state.call("m1", command, Duration::from_millis(100)).await;
         assert!(matches!(sent, Err(CallError::Timeout)));

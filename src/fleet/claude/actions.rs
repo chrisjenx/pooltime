@@ -460,6 +460,18 @@ impl ClaudeCli {
             .await
     }
 
+    /// [`Self::reply_to_dialog`], for one of which some of [`REPLY_DEADLINE`] is gone already.
+    pub(crate) async fn reply_with(
+        &self,
+        session_id: &str,
+        text: &str,
+        dialog: Option<&str>,
+        left: std::time::Duration,
+    ) -> Result<()> {
+        self.reply_session_within(session_id, text, dialog, left)
+            .await
+    }
+
     /// [`Self::reply_session`], answering within `budget`. Logs one line per reply: how long
     /// each step took, what the service answered to each request, and how it ended (never the
     /// text).
@@ -650,7 +662,7 @@ impl ClaudeCli {
             res
         });
         match tokio::time::timeout(wait, restart).await {
-            Ok(done) => done?.map_err(|e| {
+            Ok(done) => done.map_err(Into::into).flatten().map_err(|e| {
                 anyhow::anyhow!(
                     "{REPLY_QUEUED} but the session did not restart ({e:#}); it is sent when the \
                      session next starts"

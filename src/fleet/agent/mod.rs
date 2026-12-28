@@ -26,6 +26,7 @@ pub mod moves;
 pub mod peer_settings;
 pub mod peers;
 pub mod profiles;
+pub mod replies;
 pub mod report;
 pub mod resources;
 pub mod runner;

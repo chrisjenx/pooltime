@@ -1073,6 +1073,8 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
   lists files in the session's
   folder (only from machines whose agent lists files; a path with a space goes in as `@"a b.md"`).
   The list shows in the box under the reply. `Esc` hides it; a second `Esc` closes the box.
+- **Reply to a question:** while a dialog with one question waits, a reply is its answer (see
+  [A reply reaches its session, once](#a-reply-reaches-its-session-once)).
 - **Pin:** `Ctrl+T` pins in Claude Code's own pin list on the session's machine, so `claude agents`
   there shows the pin too. Pinned sessions list first.
 - **Reorder:** `Shift+↑`/`↓` swaps a session with its neighbour, on any machine. No view keeps an
@@ -1309,6 +1311,47 @@ every other rule holds: credentials are still refused, and a named file in a hid
 it (`~/.mytool/.cache/…`, `~/.mytool/.git/config`) still is. A named file refused because it is in
 a hidden folder that could be shared says how, ending ``…; to open files in ~/.mytool, run
 `pooltime agent set --share-hidden ~/.mytool` on MACHINE``. A running agent picks the list up when it restarts.
+
+### A reply reaches its session, once
+
+`POST /fleet/v1/sessions/{id}/reply` sends a session its user's next message, for every view and the
+phone app:
+
+```json
+{"text": "Blue", "send_id": "6f1c2a90-reply", "tried_ms_ago": 4200,
+ "dialog": "toolu_…", "answers": [{"question": "Which color?", "picked": ["Blue"]}]}
+```
+
+Only `text` is needed (and `images` when it has any).
+
+**Into the open question.** While a dialog with one question is open, and the pooltime plugin's hook
+[waits beside it](#each-question-of-a-dialog-its-own-answer), the machine hands the reply to that hook.
+Claude Code's background service would answer the dialog with it too, but not while something else is
+open in front of it, such as a subagent's permission prompt: Claude Code then queues the message
+behind the question, which goes on waiting. Slash commands, replies to a dialog of several questions
+and those with no hook to take them go through the background service, as before.
+
+- `dialog` is the id of the dialog the reply is for. When another one is open by now, or none,
+  nothing is sent: `409`, `code: "moved_on"`.
+- `answers` has [an answer to each question](#each-question-of-a-dialog-its-own-answer) of that
+  dialog. `text` says the same and goes in their place where no hook waits, the machine is too old
+  for them, or they don't fit the dialog as the machine has it. `409`, `code: "answered_first"`: the
+  dialog had another answer already. `409`, `code: "hidden_label"`: a picked label has a hidden part, so
+  a text can't say which it is.
+
+**Once.** `send_id` is the sender's own id for the reply: 1 to 64 letters, digits or dashes, the same
+each time it is sent. `tried_ms_ago` says that it was sent before, and how long ago the first time was.
+Where both the server (`server_capabilities`) and the session's machine (`capabilities`) list
+`reply_once`, sending it again is always safe, whatever became of the last try:
+
+- The machine keeps what became of each id for two weeks in `~/.pooltime/fleet/replies.json` (ids and
+  times, never the words). One that the session has is answered `ok` and not sent again.
+- For one that may have arrived (the agent stopped while it sent it, Claude Code never answered, the
+  session has moved here since), it looks in the session's transcript and its queued prompt for the
+  same words from that time on, and sends it only when they aren't there.
+
+With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
+that as a note in the result's `error`: it goes when the session next starts.
 
 ### Links to other sessions
 
@@ -2882,7 +2925,8 @@ the session. The first answer counts. In place of `text`, the route above takes 
 | `409`, `code: "answered_first"` | you answered in the session first; what you sent was not used | closes at the next look |
 | `504` | the answer was handed over, and the session did not show within 10 s that it took it: look there before you send again | stays open |
 
-The assistant's own answers don't go this way: what it may send, and when, is as before.
+The assistant's own answers are one text: what it may send, and when, is as before. The machine puts
+that text into the dialog the same way, [as any reply](#a-reply-reaches-its-session-once).
 
 **Pictures** (`images`) can't be handed over as pictures, as a dialog's answers are text. The
 machine saves each and puts its path in the words or the note that name it (`[Image #1]`), so the

@@ -21,6 +21,11 @@ const BUSY_RETRIES: u32 = 10;
 // While the session restarts (`ERESPAWNING`), which takes longer, a reply retries until its
 // deadline (`ClaudeCli::reply_session`'s, inside the server's wait for the answer).
 
+/// How the error of a reply ends that nobody knows the end of: a dialog or the background service
+/// may have it. Any other error means that nothing was delivered (but
+/// [`REPLY_QUEUED`](super::actions::REPLY_QUEUED)).
+pub const REPLY_UNSURE: &str = "the reply may or may not have arrived";
+
 /// The service requests a reply made: each one's answer code (`ok`, the service's code, or
 /// `unreachable` / `no-answer`) and how long it took. Never the text or the key.
 #[derive(Debug, Default)]
@@ -323,7 +328,7 @@ async fn send(
                 error,
             } => {
                 trace.push("no-answer", took);
-                return Delivery::Failed(format!("{error}; the reply may or may not have arrived"));
+                return Delivery::Failed(format!("{error}; {REPLY_UNSURE}"));
             }
         };
         if v.get("ok").and_then(Value::as_bool) == Some(true) {

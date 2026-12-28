@@ -4186,11 +4186,34 @@ async fn handle(
             text,
             images,
             dialog,
+            send_id,
+            tried_ms_ago,
         } => {
-            let text = super::images::attach(&super::images::dir(), text, images)?;
-            cli.reply_to_dialog(session_id, &text, dialog.as_deref())
-                .await?;
-            Ok(done(session_id))
+            let reply = super::replies::Outgoing {
+                cli,
+                dialogs: profiles.dialogs(),
+                session: session_id,
+                text,
+                images,
+                dialog: dialog.as_deref(),
+                image_dir: super::images::dir(),
+            };
+            let note = match send_id {
+                Some(id) => {
+                    reply
+                        .deliver_once(&state_dir(cfg), id, *tried_ms_ago)
+                        .await?
+                }
+                None => {
+                    let budget = crate::fleet::claude::actions::REPLY_DEADLINE;
+                    reply.deliver(budget).await?;
+                    None
+                }
+            };
+            Ok(CommandResult {
+                error: note,
+                ..done(session_id)
+            })
         }
         Command::Answer {
             session_id,
@@ -5514,6 +5537,8 @@ esac
                 text: "carry on".into(),
                 images: vec![],
                 dialog: None,
+                send_id: None,
+                tried_ms_ago: None,
             }
         }
 

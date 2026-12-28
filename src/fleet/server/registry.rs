@@ -378,6 +378,7 @@ impl Registry {
                 server_capability::SESSION_MODEL,
                 server_capability::RESPAWN,
                 server_capability::SSH,
+                server_capability::REPLY_ONCE,
             ]
             .map(String::from)
             .to_vec(),

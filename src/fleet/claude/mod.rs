@@ -7,6 +7,7 @@
 pub mod actions;
 pub mod activity;
 pub mod api_stall;
+pub mod arrived;
 pub mod chain;
 pub mod commands;
 pub mod jobfiles;

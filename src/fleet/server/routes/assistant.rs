@@ -250,6 +250,8 @@ async fn send_reply(
         text,
         images,
         dialog,
+        send_id: None,
+        tried_ms_ago: None,
     };
     match state
         .call(machine, command, state.settings.command_wait)
@@ -325,6 +327,33 @@ pub(super) fn own_names<'a>(
             name.clone_from(&own.question);
         }
     }
+}
+
+/// A reply for a dialog that is not open (any more). Nothing was sent.
+pub(super) fn dialog_over() -> ApiError {
+    let said = "the session has moved on: that question is not the one open there";
+    ApiError::new(StatusCode::CONFLICT, said).coded(Refusal::MovedOn.as_str())
+}
+
+/// [`send_answers`], for a view that sends the same as one text too. `false` also when they don't
+/// fit the dialog, which that view may show in other words than the session has: the text goes.
+/// Not where it would say a label with a hidden part.
+pub(super) async fn give_answers(
+    state: &Shared,
+    machine: &str,
+    session_id: &str,
+    answers: (&[DialogAnswer], &[PastedImage]),
+    dialog: &str,
+) -> Result<bool, ApiError> {
+    let given = match send_answers(state, machine, session_id, answers, dialog).await {
+        Err(e) if e.code() == Some(Refusal::MovedOn.as_str()) => Err(dialog_over()),
+        Err(e) if e.0 == StatusCode::BAD_REQUEST => Ok(false),
+        given => given,
+    }?;
+    if !given {
+        sayable(answers.0)?;
+    }
+    Ok(given)
 }
 
 /// Send the owner's `answers` to the open `dialog`, each to its own question, through the hook that
@@ -6935,6 +6964,127 @@ mod tests {
             assert_eq!(sent, usize::from(!result.is_empty()), "{result}: once");
             assert_eq!(stored(&state, id).resolution, None);
         }
+    }
+
+    /// Posts `body` as a reply to `s1`, which has a dialog open; `answer` is what its machine says to
+    /// answers by question, and `reply` to a text. Answers what came back and what was sent.
+    async fn replied(
+        body: Value,
+        able: bool,
+        answer: CommandResult,
+        reply: CommandResult,
+    ) -> (StatusCode, Value, Vec<Command>) {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        at_a_dialog(&state, able);
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Answer { .. } => answer.clone(),
+            Command::Reply { .. } => reply.clone(),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let path = "/fleet/v1/sessions/s1/reply";
+        let (status, v) = send(&state, "POST", path, &view, Some(body)).await;
+        let mut sent = f.commands();
+        sent.retain(|c| matches!(c, Command::Answer { .. } | Command::Reply { .. }));
+        (status, v, sent)
+    }
+
+    fn with_answers() -> Value {
+        json!({"text": AS_ONE, "send_id": "a-1", "dialog": "t1", "answers": two_answers()})
+    }
+
+    #[tokio::test]
+    async fn a_views_reply_answers_the_dialog_by_question() {
+        let (status, v, sent) = replied(with_answers(), true, ok(), ok()).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            (&v["result"]["ok"], &v["machine"]),
+            (&json!(true), &json!("m1"))
+        );
+        assert!(
+            matches!(&sent[..], [Command::Answer { dialog, answers, .. }]
+                if dialog == "t1" && answers.len() == 2),
+            "{sent:?}"
+        );
+    }
+
+    /// No hook waits, the machine knows none, or the view has the questions in other words.
+    #[tokio::test]
+    async fn a_views_answers_go_as_text_where_they_cant_go_by_question() {
+        let misfit = format!("{BAD_ANSWER}: a picked label is not one of its question's");
+        for (able, why) in [(true, NO_HOOK), (false, ""), (true, &misfit)] {
+            let mut body = with_answers();
+            body["tried_ms_ago"] = json!(700);
+            let (status, v, sent) = replied(body, able, CommandResult::err(why), ok()).await;
+            assert_eq!(status, StatusCode::OK, "{why}: {v}");
+            assert_eq!(v["result"]["ok"], true);
+            let want = Command::Reply {
+                session_id: "s1".into(),
+                text: AS_ONE.into(),
+                images: vec![],
+                dialog: Some("t1".into()),
+                send_id: Some("a-1".into()),
+                tried_ms_ago: Some(700),
+            };
+            assert_eq!(sent.last(), Some(&want), "{why}");
+            assert_eq!(sent.len(), 1 + usize::from(able));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_views_reply_to_a_dialog_that_is_over_says_so_with_a_code() {
+        use crate::fleet::proto::MOVED_ON;
+        let text = json!({"text": "Red", "dialog": "t1"});
+        for (body, answer, reply, code) in [
+            (with_answers(), ANSWERED_FIRST, "", "answered_first"),
+            (with_answers(), MOVED_ON, "", "moved_on"),
+            (with_answers(), NO_HOOK, MOVED_ON, "moved_on"),
+            (text, "", MOVED_ON, "moved_on"),
+        ] {
+            let (answer, reply) = (CommandResult::err(answer), CommandResult::err(reply));
+            let (status, v, _) = replied(body, true, answer, reply).await;
+            assert_eq!(
+                (status, &v["code"]),
+                (StatusCode::CONFLICT, &json!(code)),
+                "{v}"
+            );
+        }
+        // Nobody knows whether they arrived: sent again, they are looked for.
+        let unsure = CommandResult::err(ANSWER_UNSURE);
+        let (status, _, sent) = replied(with_answers(), true, unsure, ok()).await;
+        assert_eq!((status, sent.len()), (StatusCode::GATEWAY_TIMEOUT, 1));
+        // A hidden label as a text would name no option.
+        let mut hidden = with_answers();
+        hidden["answers"][0]["picked"] = json!(["Use •••"]);
+        let no = CommandResult::err(NO_HOOK);
+        let (status, v, _) = replied(hidden, true, no, ok()).await;
+        assert_eq!(
+            (status, &v["code"]),
+            (StatusCode::CONFLICT, &json!("hidden_label"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replys_id_and_answers_are_checked() {
+        let long = "a".repeat(65);
+        for body in [
+            json!({"text": "Go on.", "send_id": ""}),
+            json!({"text": "Go on.", "send_id": "a b"}),
+            json!({"text": "Go on.", "send_id": "a/b"}),
+            json!({"text": "Go on.", "send_id": long}),
+            json!({"text": "Red", "answers": two_answers()}),
+        ] {
+            let (status, v, sent) = replied(body, true, ok(), ok()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+            assert!(sent.is_empty());
+        }
+        let plain = json!({"text": "Go on.", "send_id": "A-1"});
+        let (status, _, sent) = replied(plain, true, ok(), ok()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            matches!(&sent[..], [Command::Reply { send_id: Some(id), dialog: None, .. }] if id == "A-1")
+        );
     }
 
     /// A label with a hidden part is no answer the session would know: only its machine can fill it
