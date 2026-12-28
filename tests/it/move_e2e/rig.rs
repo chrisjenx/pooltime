@@ -89,7 +89,7 @@ fn event(name: &str, data: Value) -> (Duration, String) {
 }
 
 /// A whole answer of `text`, streamed or not as asked.
-fn answer(text: &str, stream: bool) -> Reply {
+pub fn answer(text: &str, stream: bool) -> Reply {
     let usage = json!({"input_tokens": 1, "output_tokens": 1});
     if !stream {
         return Reply::json(
@@ -122,6 +122,48 @@ fn answer(text: &str, stream: bool) -> Reply {
         event(
             "message_delta",
             json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                   "usage": {"output_tokens": 1}}),
+        ),
+        event("message_stop", json!({"type": "message_stop"})),
+    ])
+}
+
+/// An answer that calls the tool `name` with `input`, streamed or not as asked.
+pub fn tool_call(id: &str, name: &str, input: &Value, stream: bool) -> Reply {
+    let usage = json!({"input_tokens": 1, "output_tokens": 1});
+    if !stream {
+        return Reply::json(
+            200,
+            &json!({"id": format!("msg_{id}"), "type": "message", "role": "assistant",
+                    "model": "claude", "content": [
+                        {"type": "tool_use", "id": id, "name": name, "input": input}],
+                    "stop_reason": "tool_use", "usage": usage}),
+        );
+    }
+    Reply::sse(vec![
+        event(
+            "message_start",
+            json!({"type": "message_start", "message": {"id": format!("msg_{id}"),
+                   "type": "message", "role": "assistant", "model": "claude", "content": [],
+                   "usage": usage}}),
+        ),
+        event(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+        ),
+        event(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+        ),
+        event(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        event(
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
                    "usage": {"output_tokens": 1}}),
         ),
         event("message_stop", json!({"type": "message_stop"})),
