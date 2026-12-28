@@ -4215,13 +4215,11 @@ async fn handle(
             tried_ms_ago,
             text,
         } => {
-            let path = cli.transcript_file(session_id, None).await?;
             let answers = super::replies::Answers {
                 cli,
                 text: text.as_deref(),
                 dialogs: profiles.dialogs(),
                 session: session_id,
-                transcript: &path,
                 dialog,
                 answers,
                 images,

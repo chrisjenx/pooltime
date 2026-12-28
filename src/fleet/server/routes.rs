@@ -1585,12 +1585,15 @@ async fn view_reply(
             Ok(false) => {}
             // Unless it was their text that answered it: the machine knows.
             Err(e) if again && assistant::is_over(&e) => over = Some(e),
-            // It says nothing of an earlier try.
-            Err(e) if again && e.code() == Some(assistant::TRY_AGAIN) => {
-                return Err(unsure(e.message()))
+            Err(e) if again && assistant::not_looked_for(&e) => return Err(unsure(e.message())),
+            // As a text that the machine could not deliver.
+            Err(e) if e.0 == StatusCode::BAD_GATEWAY => {
+                return Ok(Json(CommandOutcome {
+                    machine,
+                    result: CommandResult::err(e.message()),
+                    placement: None,
+                }))
             }
-            // The machine did not say what became of them.
-            Err(e) if once && e.0 == StatusCode::BAD_GATEWAY => return Err(unsure(e.message())),
             Err(e) => return Err(e),
         }
     }

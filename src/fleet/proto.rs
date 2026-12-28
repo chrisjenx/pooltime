@@ -4106,10 +4106,10 @@ pub fn valid_move_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// How an agent's answer begins to a command it was running when it stopped: it may have run.
 /// What an agent says of an image that it takes from nobody, whenever it comes. Nothing was sent.
 pub const IMAGE_REFUSED: &str = "an image can't be taken";
 
+/// How an agent's answer begins to a command it was running when it stopped: it may have run.
 pub const INTERRUPTED: &str = "it was interrupted";
 
 /// An agent's refusal of a [`Command::Reply`] whose dialog is not the one that is open: nothing was

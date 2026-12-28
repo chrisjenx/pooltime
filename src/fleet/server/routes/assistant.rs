@@ -34,8 +34,8 @@ use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::looks::Tracker;
 use crate::fleet::proto::{
     Command, FleetSession, OptionMeans, PastedImage, ProjectSummary, ReportAnswer, SaidAt,
-    SessionState, Snapshot, StallKind, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, NO_HOOK,
-    STOPPED_FOR_MOVE,
+    SessionState, Snapshot, StallKind, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, INTERRUPTED,
+    NO_HOOK, STOPPED_FOR_MOVE,
 };
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::dialogs;
@@ -385,6 +385,15 @@ pub(super) async fn give_answers(
     Ok(given)
 }
 
+const OFFLINE: &str = "the session's machine is offline";
+const STOPPED: &str =
+    "the session is stopped while it moves to another machine: see what it asks once it runs there";
+
+/// Whether answers were refused before anyone looked for an earlier try of them.
+pub(super) fn not_looked_for(e: &ApiError) -> bool {
+    e.code() == Some(TRY_AGAIN) && [OFFLINE, STOPPED].contains(&e.message())
+}
+
 /// Whether the dialog that an answer was for is over: it had another one, or this one before.
 pub(super) fn is_over(e: &ApiError) -> bool {
     e.code() == Some(Refusal::MovedOn.as_str()) || e.code() == Some(FIRST)
@@ -409,16 +418,12 @@ async fn send_answers(
         text: (its.tried_ms_ago.and(its.text)).map(str::to_owned),
     };
     let sent = state.call(machine, command, state.settings.command_wait);
+    let try_again = |why: &str| ApiError::new(StatusCode::CONFLICT, why).coded(TRY_AGAIN);
     let r = match sent.await {
         Ok(r) if r.ok => return Ok(true),
         Ok(r) => r,
         Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => return Ok(false),
-        Err(CallError::Enqueue(EnqueueError::Offline(_))) => {
-            return Err(
-                ApiError::new(StatusCode::CONFLICT, "the session's machine is offline")
-                    .coded(TRY_AGAIN),
-            )
-        }
+        Err(CallError::Enqueue(EnqueueError::Offline(_))) => return Err(try_again(OFFLINE)),
         Err(CallError::Timeout) => {
             return Err(ApiError::new(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -431,11 +436,7 @@ async fn send_answers(
     }
     Err(match r.error.as_deref().unwrap_or_default() {
         NO_HOOK => return Ok(false),
-        STOPPED_FOR_MOVE => ApiError::new(
-            StatusCode::CONFLICT,
-            "the session is stopped while it moves to another machine: see what it asks once it runs there",
-        )
-        .coded(TRY_AGAIN),
+        STOPPED_FOR_MOVE => try_again(STOPPED),
         ANSWERED_FIRST => ApiError::new(
             StatusCode::CONFLICT,
             "that dialog was answered in the session first: your answer was not used",
@@ -449,6 +450,14 @@ async fn send_answers(
             StatusCode::BAD_REQUEST,
             "the session's machine could not fit the answers to that dialog",
         ),
+        e if e.contains(INTERRUPTED) => ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the machine's agent stopped meanwhile: the answers may not have been delivered",
+        ),
+        // Where a view keeps the reply; without an id nobody knows what an older agent did.
+        e if its.send_id.is_some() && super::passes(e) => {
+            try_again("the session can't take an answer right now")
+        }
         _ => ApiError::new(
             StatusCode::BAD_GATEWAY,
             "the session did not take the answers",
@@ -7130,7 +7139,7 @@ mod tests {
     #[tokio::test]
     async fn a_view_is_told_when_to_send_a_reply_again() {
         use crate::fleet::claude::{lock, reply::REPLY_UNSURE};
-        use crate::fleet::proto::{IMAGE_REFUSED, INTERRUPTED};
+        use crate::fleet::proto::IMAGE_REFUSED;
         lock::set_moving("try-again-test", "mini-1");
         lock::set_move_stopped("try-again-test");
         let moving = lock::refuse_reply_if_stopped(&["try-again-test"]).unwrap_err();
@@ -7205,6 +7214,28 @@ mod tests {
         let path = "/fleet/v1/sessions/s1/reply";
         let (status, v) = send(&state, "POST", path, &view, Some(body)).await;
         assert_eq!((status, &v["code"]), (StatusCode::CONFLICT, &Value::Null));
+        // What its machine says of the answers is no more unsure than of a text.
+        let full = "keep replies.json: No space left on device";
+        let late = "could not send: starting (gave up waiting for the session)";
+        for tried in [false, true] {
+            for (why, want) in [
+                (full, (409, json!("try_again"))),
+                (late, (409, json!("try_again"))),
+                ("something broke", (200, Value::Null)),
+            ] {
+                let mut body = with_answers();
+                if tried {
+                    body["tried_ms_ago"] = json!(5);
+                }
+                let r = CommandResult::err(why);
+                let (status, v, sent) = replied(body, true, r, ok()).await;
+                assert_eq!((status.as_u16(), v["code"].clone()), want, "{why}: {v}");
+                assert_eq!(sent.len(), 1);
+                if want.0 == 200 {
+                    assert_eq!(v["result"]["ok"], false, "{v}");
+                }
+            }
+        }
         // The machine never said: that stays unsure, also the first time.
         let gone = || CommandResult::err(crate::fleet::proto::INTERRUPTED);
         let (status, _, _) = replied(with_answers(), true, gone(), ok()).await;

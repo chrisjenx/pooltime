@@ -244,35 +244,46 @@ pub async fn present_at(sock: &Path, config_dir: &Path, job_id: &str) -> Option<
     }
 }
 
-/// Whether the service at `sock` answers a request that changes nothing, or none is there to
-/// take one.
-async fn answers_at(sock: &Path, config_dir: &Path, job_id: &str) -> bool {
+/// How the background service takes a request that changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Service {
+    /// It answers, and runs since then (Unix ms).
+    Up(u64),
+    /// It takes the request and says nothing.
+    Stuck,
+    /// None is there.
+    Gone,
+}
+
+async fn state_at(sock: &Path, config_dir: &Path, job_id: &str) -> Service {
     let body = json!({
         "proto": PROTO, "op": "has", "short": job_id, "auth": control_key(config_dir)
     });
-    let silent = |a| {
-        matches!(
-            a,
-            Answer::NoAnswer {
-                connected: true,
-                ..
-            }
-        )
-    };
-    !silent(request(sock, &body, REQUEST_TIMEOUT).await)
+    match request(sock, &body, REQUEST_TIMEOUT).await {
+        Answer::NoAnswer {
+            connected: true, ..
+        } => Service::Stuck,
+        Answer::NoAnswer { .. } => Service::Gone,
+        // It makes its socket when it starts.
+        Answer::Value(_) => {
+            let made = std::fs::metadata(sock).and_then(|m| m.modified()).ok();
+            let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            Service::Up(made.map_or(0, |t| t.as_millis() as u64))
+        }
+    }
 }
 
 impl super::ClaudeCli {
-    /// [`answers_at`] for this CLI's service, before a reply that it may have goes again.
-    pub(crate) async fn service_answers(&self, session_id: &str) -> bool {
+    /// [`state_at`] for this CLI's service, before a reply that it may have goes again.
+    pub(crate) async fn service_state(&self, session_id: &str) -> Service {
         let dir = self.resolved_config_dir();
         let Ok(sock) = self.service_socket(&dir) else {
-            return true;
+            return Service::Gone;
         };
         let (d, sid) = (dir.clone(), session_id.to_owned());
         let job = tokio::task::spawn_blocking(move || super::peek::job_for_session(&d, &sid));
         let job = job.await.ok().flatten().unwrap_or_default();
-        answers_at(&sock, &dir, &job).await
+        state_at(&sock, &dir, &job).await
     }
 
     /// The service socket to talk to: Claude Code's own for the config dir (or a test's).

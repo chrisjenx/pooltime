@@ -51,8 +51,10 @@ pub struct Other {
 /// The reply that is looked for.
 pub struct Sought<'a> {
     pub text: &'a str,
-    /// The dialog it names.
+    /// The dialog it names, or whose hook it went to.
     pub dialog: Option<&'a str>,
+    /// Whether it names that one itself: then it was sent once the dialog was there.
+    pub names: bool,
     /// Whether the session may have been given it: a try whose end nobody knows, or one that was
     /// made on another machine.
     pub given: bool,
@@ -70,11 +72,12 @@ impl ClaudeCli {
         let (dir, sid) = (self.resolved_config_dir(), session_id.to_owned());
         let (text, dialog) = (sought.text.to_owned(), sought.dialog.map(str::to_owned));
         let (since, others) = (sought.since, sought.others);
-        let (given, doubt) = (sought.given, sought.doubt);
+        let (given, doubt, names) = (sought.given, sought.doubt, sought.names);
         tokio::task::spawn_blocking(move || {
             let sought = Sought {
                 text: &text,
                 dialog: dialog.as_deref(),
+                names,
                 given,
                 doubt,
                 since,
@@ -91,6 +94,24 @@ impl ClaudeCli {
             sought.find(&rows, queued)
         })
         .await?
+    }
+}
+
+impl ClaudeCli {
+    /// When the session wrote last, going by its transcript.
+    pub async fn wrote_last(&self, session_id: &str) -> Option<u64> {
+        let (dir, sid) = (self.resolved_config_dir(), session_id.to_owned());
+        let last = tokio::task::spawn_blocking(move || {
+            let job = super::peek::job_for_session(&dir, &sid);
+            let state = job.and_then(|j| super::peek::read_state(&dir, &j));
+            let path = super::peek::transcript_path(&dir, &sid, state.as_ref())?;
+            end_from(&path, u64::MAX)
+                .ok()?
+                .lines()
+                .filter_map(written)
+                .max()
+        });
+        last.await.ok()?
     }
 }
 
@@ -128,6 +149,8 @@ struct Rows {
     dialogs: Vec<(u64, String)>,
     /// They may have approved a plan, whose result does not say so.
     approved: bool,
+    /// When the dialog that the reply names was opened.
+    asked: u64,
 }
 
 impl Sought<'_> {
@@ -192,7 +215,8 @@ impl Sought<'_> {
         });
         others.retain(|o| !take_after(&mut found.taken, o.at));
         let left = found.queued.iter().chain(&found.taken);
-        if let Some(at) = left.filter(|at| **at >= self.since).min() {
+        let since = self.since.max(found.asked);
+        if let Some(at) = left.filter(|at| **at >= since).min() {
             return Ok(Some(*at));
         }
         // What waits for a session that does not run may be one of the others too.
@@ -235,6 +259,9 @@ impl Sought<'_> {
                     let plan = is("name") == PLAN;
                     if plan || is("name") == crate::fleet::dialog::TOOL {
                         asked.insert(is("id").to_owned(), plan);
+                        if self.names && self.dialog == Some(is("id")) {
+                            out.asked = parse_iso_ms(of("timestamp")).unwrap_or_default();
+                        }
                     }
                 }
                 continue;
@@ -308,12 +335,15 @@ impl Sought<'_> {
             if !text.trim_start().starts_with(APPROVED) || !self.given {
                 return Its::No;
             }
+            let its = |o: &Other| o.named.as_deref() == Some(id);
             return match self.dialog {
                 Some(_) if !named => Its::No,
                 Some(_) if want.approve() => Its::Yes,
                 Some(_) if self.doubt && !want.decline() => Its::Perhaps,
-                // To send it now could approve something else.
-                None if want.approve() => Its::Perhaps,
+                // To send it now could approve something else. Not where it was another reply.
+                None if want.approve() && self.doubt && !self.others.iter().any(its) => {
+                    Its::Perhaps
+                }
                 _ => Its::No,
             };
         }
@@ -478,6 +508,7 @@ mod tests {
         Sought {
             text,
             dialog: None,
+            names: false,
             given: true,
             doubt: true,
             since: T0,
@@ -652,6 +683,7 @@ mod tests {
     fn named<'a>(text: &'a str, dialog: &'a str) -> Sought<'a> {
         Sought {
             dialog: Some(dialog),
+            names: true,
             ..sought(text, &[])
         }
     }
@@ -670,13 +702,29 @@ mod tests {
             let rows = ended(PLAN, "p1", json!(result));
             assert_eq!(found(&rows, text), is, "{text}");
         }
-        // One that names no plan may still have approved it: never taken for it, nor sent again.
+        // One that names no plan may still have approved it: never taken for it, nor sent again
+        // for a while.
         let yes = ended(PLAN, "p1", json!(YES));
         let unsure = |sought| {
             let e = seek(&yes, sought).unwrap_err();
             assert!(e.to_string().contains(REPLY_UNSURE), "{e}");
         };
         unsure(sought("Yes, go ahead.", &[]));
+        let late = Sought {
+            doubt: false,
+            ..sought("Yes, go ahead.", &[])
+        };
+        assert_eq!(seek(&yes, late).unwrap(), None);
+        // Another reply was for that plan, so it has approved it.
+        let to = |plan: &str| Other {
+            named: Some(plan.into()),
+            same_words: false,
+            same_letters: false,
+            ..other(0, 5)
+        };
+        let its = seek(&yes, sought("Yes, go ahead.", &[to("p1")]));
+        assert_eq!(its.unwrap(), None);
+        unsure(sought("Yes, go ahead.", &[to("p2")]));
         let ask = |text| seek(&yes, named(text, "p1"));
         assert_eq!(ask("Yes, go ahead with the plan.").unwrap(), Some(9));
         assert_eq!(ask("No, wait.").unwrap(), None);
@@ -722,6 +770,29 @@ mod tests {
         assert!(!found(&one_of, "Blue"));
         assert_eq!(seek(&one_of, named("Blue", "t1")).unwrap(), Some(9));
         assert!(!found(&question(json!({"Go on?": "Yes!"})), "Yes"));
+    }
+
+    /// The same words from before the dialog was there are not a reply to it.
+    #[test]
+    fn a_reply_that_names_a_dialog_came_after_it() {
+        for (tool, id) in [(PLAN, "p1"), (crate::fleet::dialog::TOOL, "t1")] {
+            let [mut ask, _] = ended(tool, id, json!(NO));
+            ask["timestamp"] = json!(at(10_000));
+            for before in [queued(500, "yes"), typed(500, "yes")] {
+                let mut rows = vec![before, ask.clone()];
+                assert_eq!(seek(&rows, named("yes", id)).unwrap(), None);
+                // It may have been sent before a dialog that it does not name.
+                assert_eq!(seek(&rows, sought("yes", &[])).unwrap(), Some(500));
+                rows.push(queued(15_000, "yes"));
+                assert_eq!(seek(&rows, named("yes", id)).unwrap(), Some(15_000));
+                // The older row stays that of the reply before.
+                let sought = Sought {
+                    others: vec![other(450, 600)],
+                    ..named("yes", id)
+                };
+                assert_eq!(seek(&rows, sought).unwrap(), Some(15_000));
+            }
+        }
     }
 
     /// A reply that was for a dialog is in its result or, where Claude Code queued it, a message.

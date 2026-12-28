@@ -1351,15 +1351,18 @@ Where both the server (`server_capabilities`) and the session's machine (`capabi
 - One that may have arrived (the agent stopped while it sent it, Claude Code never answered, the
   session has moved here since) is looked for in the session's transcript and its queued prompt, by the
   same words from then on. It is sent when it isn't there, 15 s after the last try ended: until then it
-  could still show. When the same words were sent more than once, each reply has a row of its own. It
-  isn't sent while the background service leaves a request that changes nothing without an answer:
-  each copy that a stuck one takes would reach the session later.
+  could still show. When the same words were sent more than once, each reply has a row of its own; for
+  one that names a dialog, those from before that dialog don't count.
+- After a try that Claude Code's background service never answered it isn't sent before the session has
+  written something since, the service was restarted, or 10 minutes are over: each copy that a stuck one
+  takes would reach the session later. Nor is it while the service answers nothing at all.
 - An answered dialog counts as having the reply only when the reply names that dialog, or when its answer
   (or what you told Claude in place of approving a plan) is the whole reply, word for word. A plan's
   approval says nothing of the words that gave it: it counts for a reply that names the plan and says yes
   and nothing else (`Yes, go ahead`). For any other reply to it, but a no, the answer is `504` for up to 10
   minutes, unless this machine knows that the session was never given it, and then `moved_on`. A bare yes
-  that names no plan stays at `504` once a plan was approved since: sent again, it could approve something else.
+  that names no plan is `504` for those 10 minutes too when a plan was approved since, unless another
+  reply was for that plan: sent again, it could approve something else.
 - **What it can't tell apart:** a reply that this machine has no note of (the first request never got
   here, or the session was on another machine) is looked for from 2 minutes before its first try. The
   same words are taken for it when they were typed in the session since then, or sent through a view
