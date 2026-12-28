@@ -17,6 +17,7 @@ import dev.pooltime.core.proto.Moving
 import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.sessions.MovePhase
 import dev.pooltime.core.sessions.movePhase
@@ -246,7 +247,7 @@ class SessionsRepository(
         dialog: String? = null,
         answers: List<DialogAnswer>? = null,
     ): CommandOutcome =
-        optimistic(id, { it.copy(state = SessionState.Working, needs = null, waitingFor = null, activity = Activity(ActivityKind.Active)) }) {
+        optimistic(id, { it.copy(state = SessionState.Working, status = SessionStatus.Busy, needs = null, waitingFor = null, activity = Activity(ActivityKind.Active)) }) {
             it.reply(id, text, images, sendId, triedMsAgo, dialog, answers)
         }
 

@@ -67,6 +67,8 @@ class Surroundings(
     val link: Link,
     /** A question card is open. */
     val question: Boolean,
+    /** The question or plan the conversation still shows as open, by its tool call. */
+    val open: String?,
     /** The conversation is the server's and reaches back to when the message was sent. */
     val reaches: Boolean,
     val now: Long,
@@ -94,13 +96,16 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
     }
     OutState.Taken -> {
         val s = at.session
+        val late = at.reaches && at.now - (m.takenAt ?: m.createdAt) >= SHOWS_WITHIN_MS
         when {
             s == null || at.offline != null -> Delivery.Held(HeldBy.Start)
             // An approval is in front of everything, a question too.
             needsInput(s) && approval(s) -> Delivery.Held(HeldBy.Approval(s.needs))
+            // The answer to the very question that is open can't wait for that question.
+            m.card != null && (m.card == at.open || needsInput(s)) -> if (late) Delivery.NotSeen else Delivery.Held(HeldBy.Start)
             at.question || needsInput(s) -> Delivery.Held(HeldBy.Question)
             runningTurn(s) -> Delivery.Held(HeldBy.Work)
-            at.reaches && at.now - (m.takenAt ?: m.createdAt) >= SHOWS_WITHIN_MS -> Delivery.NotSeen
+            late -> Delivery.NotSeen
             else -> Delivery.Held(HeldBy.Start)
         }
     }

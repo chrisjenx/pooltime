@@ -180,6 +180,18 @@ class PendingReplyTest {
         assertTrue(kept.single().kept!!.answer)
     }
 
+    /** With nothing in front of it, an answer never says it waits for the question it answers. */
+    @Test
+    fun anAnswerItsQuestionNeverTookSaysSo() = rig(listOf(asks), """"state":"blocked","status":"waiting"""") {
+        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        settle(5_000)
+        report()
+        assertEquals(Delivery.Held(HeldBy.Start), kept.single().kept!!.delivery)
+        settle(120_000)
+        assertEquals(Delivery.NotSeen, kept.single().kept!!.delivery)
+        assertEquals(1, sent.size)
+    }
+
     /** The other half: 30 seconds after it was sent to a session that did not work, it was gone. */
     @Test
     fun oneThatTheSessionNeverShowsStaysAndSaysSo() = rig(session = """"state":"done"""") {

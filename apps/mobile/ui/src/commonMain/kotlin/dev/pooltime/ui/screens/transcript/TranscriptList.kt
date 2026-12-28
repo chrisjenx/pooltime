@@ -86,10 +86,9 @@ fun TranscriptList(
     if (!ui.loaded) {
         // Never a spinner for ever: a first page that failed or is late says why, with Retry.
         val error = ui.loadError
-        Box(modifier) {
+        KeptMessages(ui.items, onLink, modifier) {
             if (error != null) CenteredMessage("Couldn't load the conversation", error, "Retry", onRetry)
             else CenteredMessage("Loading the conversation…", null, loading = true)
-            KeptMessages(ui.items, onLink, Modifier.align(Alignment.BottomCenter))
         }
         return
     }

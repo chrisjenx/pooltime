@@ -317,11 +317,12 @@ class SessionDetailViewModel(
         // A cached copy may be behind: no cards or chips from it until the server answers.
         val question = openQuestion(items)?.takeIf { live && it.id !in done && !t.cached }
         val plan = openPlan(items)?.takeIf { live && it.id !in done && !t.cached }
+        val open = (openQuestion(items) ?: openPlan(items))?.id
         val now = clock()
         val offlineAt = offlineMark(sessions.snapshot, follower.id)
         val waiting = keptItems(kept, session?.machine ?: follower.last?.machine.orEmpty()) { m ->
             val reaches = t.loaded && !t.cached && (t.before == null || reaches(m, items))
-            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, reaches, now))
+            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now))
         }
         run {
             val subs = b.subagents

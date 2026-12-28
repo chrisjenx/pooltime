@@ -243,6 +243,13 @@ class KeptMessagesTest {
         assertTrue("${server.sent}", server.sent.single().let { "\"dialog\":\"t1\"" in it && "\"picked\":[\"Onto main\"]" in it && "\"send_id\"" in it })
         server.push(fleet)
         rule.onNodeWithTag(KEPT_BUBBLE).assertIsDisplayed()
+        assertEquals(0, rule.onAllNodesWithText("after you answer its question", substring = true).fetchSemanticsNodes().size)
+        screen("answer-sent")
+        // Once the server's own word is back.
+        rule.waitUntil("what it waits for shows", 30_000) {
+            server.push(fleet)
+            rule.onAllNodesWithText("Sent · Claude reads it after you answer in a terminal: “approve Bash”").fetchSemanticsNodes().isNotEmpty()
+        }
         screen("answer-kept")
     }
 
@@ -281,6 +288,7 @@ class KeptMessagesTest {
         shown("Your message to old session wasn't delivered")
         rule.onNodeWithText("Open").performClick()
         shown("Not delivered · this session was removed")
+        rule.onNodeWithText("Session gone").assertIsDisplayed()
         rule.onNodeWithText("Copy").assertIsDisplayed()
         screen("removed")
         rule.onNodeWithText("Delete").performClick()

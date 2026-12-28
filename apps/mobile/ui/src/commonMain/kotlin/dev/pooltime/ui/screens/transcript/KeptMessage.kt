@@ -11,8 +11,10 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -62,6 +64,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.outbox.HeldBy
@@ -75,6 +78,7 @@ import dev.pooltime.ui.components.MarkdownText
 import dev.pooltime.ui.components.OfflineGlyph
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Spacing
+import kotlin.math.roundToInt
 
 /** What can be done with a kept message, by its id. */
 class KeptActions(val onAgain: (String) -> Unit, val onEdit: (String) -> Unit, val onDelete: (String) -> Unit, val onCopied: () -> Unit = {})
@@ -235,8 +239,10 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
                     .semantics(mergeDescendants = true) { if (d.stuck) liveRegion = LiveRegionMode.Polite },
             ) {
                 // Beside the first line at any font scale.
+                // A line that wraps leaves room at its start: the mark moves up to its words.
+                var start by remember { mutableStateOf(0f) }
                 val lineHeight = with(LocalDensity.current) { MaterialTheme.typography.labelMedium.lineHeight.toDp() }
-                Box(Modifier.heightIn(min = lineHeight).width(14.dp), contentAlignment = Alignment.Center) { Mark(d, color) }
+                Box(Modifier.offset { IntOffset(start.roundToInt(), 0) }.heightIn(min = lineHeight).width(14.dp), contentAlignment = Alignment.Center) { Mark(d, color) }
                 Spacer(Modifier.width(6.dp))
                 Text(
                     buildAnnotatedString {
@@ -246,6 +252,7 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.End,
+                    onTextLayout = { start = it.getLineLeft(0) },
                     modifier = Modifier.weight(1f, fill = false),
                 )
             }
@@ -293,12 +300,16 @@ private fun KeptButtons(acts: List<Act>, text: String) {
     }
 }
 
-/** The kept messages of [items] alone, for where the conversation itself can't be shown. */
+/** Where the conversation can't be shown: [instead], and at its end, as in the conversation, the kept messages of [items]. */
 @Composable
-fun KeptMessages(items: List<Item>, onLink: LinkHandler, modifier: Modifier = Modifier) {
+fun KeptMessages(items: List<Item>, onLink: LinkHandler, modifier: Modifier = Modifier, instead: @Composable () -> Unit) {
     val kept = items.filterIsInstance<Item.UserText>().filter { it.kept != null }
-    if (kept.isEmpty()) return
-    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
-        for (i in kept) KeptBubble(i, i.kept!!, onLink)
+    Column(modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f)) { instead() }
+        if (kept.isNotEmpty()) {
+            Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState(Int.MAX_VALUE)).padding(horizontal = 16.dp, vertical = 8.dp)) {
+                for (i in kept) KeptBubble(i, i.kept!!, onLink)
+            }
+        }
     }
 }

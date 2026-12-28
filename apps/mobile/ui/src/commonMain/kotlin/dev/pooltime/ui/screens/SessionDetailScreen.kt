@@ -2,6 +2,8 @@ package dev.pooltime.ui.screens
 
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarResult
+import dev.pooltime.core.outbox.Why
+import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.transcript.Item
 import dev.pooltime.ui.screens.transcript.KeptActions
 import dev.pooltime.ui.screens.transcript.KeptBubble
@@ -465,16 +467,22 @@ fun SessionDetailScreen(
         bottomBar = { if (withComposer) composerBox(Modifier) },
     ) { pad ->
         if (s == null) {
-            CenteredMessage(if (ui.gone) "Session gone" else "Loading…", if (ui.gone) "It was removed or its machine went offline." else null, loading = !ui.gone)
-            CompositionLocalProvider(LocalKeptActions provides keptActions) { KeptMessages(transcript.items, links, Modifier.padding(pad)) }
+            // A message refused because the session is gone knows it before the list does.
+            val gone = ui.gone || transcript.items.any { it is Item.UserText && it.kept?.delivery == Delivery.Refused(Why.Gone) }
+            CompositionLocalProvider(LocalKeptActions provides keptActions) {
+                KeptMessages(transcript.items, links, Modifier.padding(pad)) {
+                    CenteredMessage(if (gone) "Session gone" else "Loading…", if (gone) "It was removed or its machine went offline." else null, loading = !gone)
+                }
+            }
             return@Scaffold
         }
         if (offlineText != null && !transcript.loaded) {
             // No copy of the conversation on this device: the banner says why, and it loads once live.
-            Column(Modifier.padding(pad).fillMaxSize()) {
-                CenteredMessage(if (offline != null && offline.reconnecting) "Reconnecting…" else "Offline", "The conversation loads once ${s.machine} is back.")
+            CompositionLocalProvider(LocalKeptActions provides keptActions) {
+                KeptMessages(transcript.items, links, Modifier.padding(pad)) {
+                    CenteredMessage(if (offline != null && offline.reconnecting) "Reconnecting…" else "Offline", "The conversation loads once ${s.machine} is back.")
+                }
             }
-            CompositionLocalProvider(LocalKeptActions provides keptActions) { KeptMessages(transcript.items, links, Modifier.padding(pad)) }
             return@Scaffold
         }
         if (transcript.unsupported) {
