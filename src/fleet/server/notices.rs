@@ -440,10 +440,11 @@ impl Teller {
             self.told.put(&[asked], now_ms)?;
             let text = about_idle(&s.info, now_ms.saturating_sub(since));
             let told = self.tell(state, &s, &text, true).await;
-            // Also when it wasn't: one slow to start may come up yet.
-            let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-            asked.insert(s.machine.clone(), (id.clone(), now_ms));
-            drop(asked);
+            // One slow to start may come up yet. One that runs and can't be told holds up nobody.
+            if told || s.info.status.is_none() {
+                let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                asked.insert(s.machine.clone(), (id.clone(), now_ms));
+            }
             if told {
                 tracing::info!(session = %id, "asked an idle session to save its work and go");
             } else {
