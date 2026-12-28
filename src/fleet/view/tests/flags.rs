@@ -1145,6 +1145,58 @@ fn a_covered_dialog_reads_as_its_question_and_as_idle() {
     }
 }
 
+/// Claude Code reads a wait into its last message; its own board says what it asks.
+#[test]
+fn a_guessed_wait_beside_a_live_board_goes_by_what_the_session_does() {
+    use crate::fleet::proto::SessionBoard;
+    use crate::fleet::view::model::{glyph, state_group, state_label, summary};
+    let of = |kind: Option<ActivityKind>, live, waiting, needs: &str| {
+        let mut s = sess("1", "lead", SessionState::Blocked, 1, "");
+        s.info.needs = Some(needs.into());
+        s.info.detail = Some("Sorting the answers".into());
+        s.info.activity = kind.map(|kind| Activity {
+            kind,
+            ..Default::default()
+        });
+        s.info.board = Some(SessionBoard {
+            live,
+            waiting,
+            ..Default::default()
+        });
+        s
+    };
+    let guess = "answer the question in that session";
+    for (kind, group, label) in [
+        (None, Group::Idle, "Idle"),
+        (Some(ActivityKind::Idle), Group::Idle, "Idle"),
+        (Some(ActivityKind::Scheduled), Group::Scheduled, "Scheduled"),
+        (Some(ActivityKind::Background), Group::Working, "Working"),
+        (Some(ActivityKind::Active), Group::Working, "Working"),
+    ] {
+        let s = of(kind, true, 0, guess);
+        assert_eq!((state_group(&s.info), state_label(&s.info)), (group, label));
+        assert!(summary(&s).ends_with("Sorting the answers"), "{kind:?}");
+        let (one, next) = (glyph(&s.info, 0), glyph(&s.info, 1));
+        assert_eq!(one != next, group == Group::Working, "{kind:?}");
+    }
+    let asked = of(None, true, 1, guess);
+    assert_eq!(state_group(&asked.info), Group::NeedsInput);
+    assert_eq!(summary(&asked), "1 question · Sorting the answers");
+    // A stale board, a dialog, a prompt: as without a board.
+    for (live, needs) in [
+        (false, guess),
+        (true, "answer: Which one? (A / B)"),
+        (true, "approve Bash: ls"),
+    ] {
+        let s = of(None, live, 0, needs);
+        assert_eq!(state_group(&s.info), Group::NeedsInput);
+        assert_eq!(summary(&s), needs);
+    }
+    let mut up = of(None, true, 0, guess);
+    up.info.needs_you = Some(flag(PHONE, MIN));
+    assert_eq!(state_group(&up.info), Group::NeedsInput);
+}
+
 #[test]
 fn a_cut_ends_at_the_note_about_a_board_rather_than_right_after_it() {
     use crate::fleet::view::model::truncate_after;

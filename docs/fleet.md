@@ -1397,6 +1397,15 @@ working or blocked has its folder in that worktree, and after that only when its
 machine's repos or under a repo root. A picture in the job's own `tmp` opens for as long as the
 session is listed.
 
+**While its board is live, that says what the session asks you.** Claude Code calls a session
+`blocked` too when it only reads a question into its last message, and then it stays so until its
+next turn. With a live board such a guess doesn't count: the session is under Needs input for open
+questions on its board, for a dialog or a permission prompt of its own, and for a
+[flag](#sessions-that-need-you-while-they-work). Otherwise it goes by what it does (its `activity`)
+and pushes nothing; with a question on the board, the end of its turn still pushes. The server says so
+with `"guessed": true` on the session, whose `state` stays `blocked`. Without a live board, or once it
+is stale, the guess counts.
+
 **Questions of other sessions.** A session that looks after others may put their questions on its own
 board. It names them there, so that they don't ask for you a second time:
 

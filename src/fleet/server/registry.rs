@@ -614,6 +614,7 @@ impl Registry {
             true => covers::question(info, boards, self.dialog_age(&info.session_id, now)),
             false => has_flag,
         };
+        info.guessed = covers::guessed(info);
         if let Some(b) = &mut info.board {
             b.manages = Vec::new();
             b.covers = Vec::new();
@@ -2458,6 +2459,26 @@ mod tests {
         stale.sessions[0].board.as_mut().unwrap().live = false;
         r.report("b", stale, late);
         assert_eq!(with(&r, late), None, "stale");
+    }
+
+    #[test]
+    fn views_are_told_of_a_wait_that_is_only_guessed() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut guessed = |live, needs: &str| {
+            let mut rep = lead(vec![]);
+            let s = &mut rep.sessions[0];
+            s.state = crate::fleet::proto::SessionState::Blocked;
+            s.needs = Some(needs.into());
+            // By the server's word alone.
+            s.guessed = !live;
+            s.board.as_mut().unwrap().live = live;
+            r.report("b", rep, t0);
+            r.snapshot(t0).sessions[0].info.guessed
+        };
+        assert!(guessed(true, "answer the question in that session"));
+        assert!(!guessed(false, "answer the question in that session"));
+        assert!(!guessed(true, "answer: Which one? (A / B)"));
     }
 
     #[test]

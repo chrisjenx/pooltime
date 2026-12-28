@@ -35,7 +35,9 @@ pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(3600);
 ///
 /// [`SessionInfo::with`]: crate::fleet::proto::SessionInfo::with
 pub fn needs_input(s: &FleetSession) -> bool {
-    covers::asks(&s.info) && s.info.with.is_none()
+    let on_board = || s.info.board.as_ref().is_some_and(|b| b.waiting > 0);
+    // Its turn is over with a question on its board: that is what it waits for.
+    (covers::asks(&s.info) || covers::guessed(&s.info) && on_board()) && s.info.with.is_none()
 }
 
 /// Whether another session has the question it waits on: that may come back to the owner.
@@ -64,10 +66,13 @@ pub fn flag_blocks(s: &SessionInfo) -> bool {
     match s.activity.as_ref().map(|a| a.kind) {
         Some(ActivityKind::Idle | ActivityKind::Scheduled) => true,
         Some(ActivityKind::Active | ActivityKind::Background | ActivityKind::Stalled) => false,
-        Some(ActivityKind::Unknown) | None => matches!(
-            s.state,
-            SessionState::Done | SessionState::Stopped | SessionState::Failed
-        ),
+        Some(ActivityKind::Unknown) | None => {
+            covers::guessed(s)
+                || matches!(
+                    s.state,
+                    SessionState::Done | SessionState::Stopped | SessionState::Failed
+                )
+        }
     }
 }
 
@@ -731,6 +736,43 @@ mod tests {
         d.next(&snap(vec![sess("a", SessionState::Working)]), now);
         d.next(&asking("answer: Two?", true), now);
         assert_eq!(d.next(&asking("answer: Two?", false), now).len(), 1);
+    }
+
+    #[test]
+    fn a_guessed_wait_beside_its_live_board_pushes_only_for_what_is_on_that() {
+        use crate::fleet::proto::SessionBoard;
+        let now = Instant::now();
+        let at = |state, needs: &str, live, waiting| {
+            let mut s = sess("a", state);
+            s.info.needs = Some(needs.into());
+            s.info.board = Some(SessionBoard {
+                live,
+                waiting,
+                ..Default::default()
+            });
+            s
+        };
+        let guess = "answer the question in that session";
+        let after_work = |s: FleetSession| {
+            let mut d = Detector::default();
+            d.next(&snap(vec![at(SessionState::Working, "", true, 0)]), now);
+            let n = d.next(&snap(vec![s]), now).len();
+            (n, d.waits().len())
+        };
+        let blocked = |needs, live, waiting| at(SessionState::Blocked, needs, live, waiting);
+        assert_eq!(after_work(blocked(guess, true, 0)), (0, 0));
+        assert_eq!(after_work(blocked(guess, true, 1)), (1, 1));
+        assert_eq!(after_work(blocked(guess, false, 0)), (1, 1), "stale");
+        assert_eq!(after_work(blocked("answer: A? (A / B)", true, 0)), (1, 1));
+        assert_eq!(after_work(blocked("approve Bash: ls", true, 0)), (1, 1));
+        // Its flag pushes, and is reminded of: nothing else goes on.
+        let up = flagged(blocked(guess, true, 0), "Plug in your iPhone", 1);
+        assert_eq!(after_work(up), (1, 1));
+
+        // Once the board goes stale, the wait counts again.
+        let mut d = Detector::default();
+        d.next(&snap(vec![blocked(guess, true, 0)]), now);
+        assert_eq!(d.next(&snap(vec![blocked(guess, false, 0)]), now).len(), 1);
     }
 
     #[test]

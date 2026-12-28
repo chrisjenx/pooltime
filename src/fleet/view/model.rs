@@ -346,7 +346,12 @@ pub fn work_group(info: &SessionInfo) -> Group {
     }
     let activity = activity_of(info);
     match info.state {
-        SessionState::Blocked => Group::NeedsInput,
+        // Only by a guess, or it would ask.
+        SessionState::Blocked => match activity {
+            None | Some(ActivityKind::Idle) => Group::Idle,
+            Some(ActivityKind::Scheduled) => Group::Scheduled,
+            Some(_) => Group::Working,
+        },
         SessionState::Done if done_but_working(info) => Group::Working,
         SessionState::Done if activity == Some(ActivityKind::Scheduled) => Group::Scheduled,
         SessionState::Done | SessionState::Failed | SessionState::Stopped => Group::Completed,
@@ -1042,8 +1047,8 @@ pub fn state_label(info: &SessionInfo) -> &'static str {
         _ => {}
     }
     match info.state {
-        SessionState::Blocked => "Needs input",
-        SessionState::Working => "Working",
+        // Blocked only by a guess here: it works.
+        SessionState::Blocked | SessionState::Working => "Working",
         SessionState::Done => "Done",
         SessionState::Failed => "Failed",
         SessionState::Stopped => "Stopped",
@@ -1068,8 +1073,8 @@ pub fn process_alive(info: &SessionInfo) -> bool {
 pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match state_group(info) {
         Group::Scheduled => return '↻',
-        // At a question another session has, too, whatever became of its process.
-        Group::Idle if process_alive(info) || asks(info) => return '◦',
+        // One that Claude Code calls blocked too, whatever became of its process.
+        Group::Idle if process_alive(info) || info.state == SessionState::Blocked => return '◦',
         Group::NeedsInput if still_working(info) => return spinner(tick),
         // Only for the questions on its board: it goes on meanwhile.
         Group::NeedsInput if !needs_owner(info) && work_group(info) == Group::Working => {
@@ -1084,6 +1089,7 @@ pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match info.state {
         SessionState::Working | SessionState::Unknown => spinner(tick),
         SessionState::Done if done_but_working(info) => spinner(tick),
+        SessionState::Blocked if work_group(info) == Group::Working => spinner(tick),
         _ => '✻',
     }
 }

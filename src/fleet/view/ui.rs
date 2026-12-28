@@ -71,11 +71,11 @@ fn glyph_style(info: &crate::fleet::proto::SessionInfo) -> Style {
         Group::Scheduled => GREEN,
         Group::Offline => DARK_GREY,
         _ => match info.state {
-            SessionState::Blocked => AMBER,
             SessionState::Failed => RED,
             SessionState::Done if done_but_working(info) => GREY,
             SessionState::Done => GREEN,
-            SessionState::Stopped | SessionState::Working | SessionState::Unknown => GREY,
+            // Blocked only by a guess here: it works.
+            _ => GREY,
         },
     })
 }

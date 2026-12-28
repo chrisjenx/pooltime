@@ -4645,6 +4645,51 @@ mod tests {
         assert_eq!(fake.messages().len(), 1);
     }
 
+    /// The board has its dialog; the assistant holds the question in its text beside that.
+    #[tokio::test]
+    async fn an_item_for_another_question_pushes_while_the_dialog_is_on_a_board() {
+        use crate::fleet::proto::{Cover, SessionBoard};
+        use crate::fleet::server::assistant::store::{tests::held as item, Item};
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), &fake, true, |_| {});
+        let at_dialog = SessionInfo {
+            needs: Some("answer: Which one? (A / B)".into()),
+            dialog: Some("d1".into()),
+            ..info("s0", SessionState::Blocked, "claude-work", "Work")
+        };
+        report_on(&state, "mini-1", at_dialog);
+        let cover = Cover {
+            session: "s0".into(),
+            dialog: Some("d1".into()),
+            ..Default::default()
+        };
+        let board = SessionBoard {
+            live: true,
+            covers: vec![cover],
+            ..Default::default()
+        };
+        let lead = SessionInfo {
+            board: Some(board),
+            ..info("lead", SessionState::Working, "claude-work", "Work")
+        };
+        report_on(&state, "mini-9", lead);
+        let snap = state.snapshot();
+        assert!(snap.sessions.iter().any(watch::covered));
+
+        let store = state.assistant.as_ref().unwrap().store();
+        store.insert_item(&item("s0", "fp-1")).unwrap();
+        held(&state, "s0", "fix-login").await;
+        assert!(fake.messages().is_empty(), "the board has that one");
+        let in_text = Item {
+            in_text: true,
+            ..item("s0", "fp-2")
+        };
+        store.insert_item(&in_text).unwrap();
+        held(&state, "s0", "fix-login").await;
+        assert_eq!(fake.messages().len(), 1);
+    }
+
     #[tokio::test]
     async fn a_flag_and_a_question_do_not_share_the_interval() {
         let fake = fake::fake_fcm().await;

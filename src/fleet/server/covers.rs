@@ -29,22 +29,44 @@ pub enum Wait {
 }
 
 /// Whether the session waits for an answer: blocked, or working with Claude Code's status
-/// `waiting`. Whoever is to give it.
+/// `waiting`, and not only by a guess ([`guessed`]). Whoever is to give it.
 pub fn asks(s: &SessionInfo) -> bool {
+    stands(s) && !guessed(s)
+}
+
+/// [`asks`], by Claude Code's word alone.
+fn stands(s: &SessionInfo) -> bool {
     s.state == SessionState::Blocked
         || (s.state == SessionState::Working && s.status == Some(SessionStatus::Waiting))
 }
 
-/// The id of the dialog `s` waits at. A hook's word counts only while no other dialog may be the
-/// one it shows.
+/// Whether the session waits only by Claude Code's reading of its text, while it keeps a live board:
+/// what it asks its owner is there, so the reading doesn't count. Never with a dialog or a permission
+/// prompt, or what can't be told from one.
+pub fn guessed(s: &SessionInfo) -> bool {
+    s.board.as_ref().is_some_and(|b| b.live)
+        && !(s.dialogs || s.dialog.is_some() || s.dialog_hook.is_some())
+        && matches!(kind(s), Some(Wait::Text(_)))
+}
+
+/// The id of the dialog `s` waits at, by its transcript or by the hook that waits beside it. `None`
+/// while another one may be the one it shows: several are open, or the two name different ones (the
+/// transcript's may be of an older look).
 pub fn dialog(s: &SessionInfo) -> Option<String> {
-    let hook = s.dialog_hook.clone().filter(|_| !s.dialogs);
-    s.dialog.clone().or(hook)
+    match (&s.dialog, &s.dialog_hook) {
+        _ if s.dialogs => None,
+        (Some(a), Some(b)) if a != b => None,
+        (a, b) => a.as_ref().or(b.as_ref()).cloned(),
+    }
 }
 
 /// What `s` waits for, if it [`asks`].
 pub fn wait(s: &SessionInfo) -> Option<Wait> {
-    if !asks(s) {
+    kind(s).filter(|_| !guessed(s))
+}
+
+fn kind(s: &SessionInfo) -> Option<Wait> {
+    if !stands(s) {
         return None;
     }
     let needs = s.needs.as_deref().unwrap_or_default();
@@ -225,12 +247,23 @@ mod tests {
             ..at_dialog("s1", None)
         };
         assert_eq!(with(&l, &hook), Some(on.clone()));
-        // Not with another one open beside it: that may be the one it shows.
-        let two = SessionInfo {
-            dialogs: true,
-            ..hook
+        let both = |dialog: Option<&str>, hook: Option<&str>, dialogs| SessionInfo {
+            dialog_hook: hook.map(str::to_owned),
+            dialogs,
+            ..at_dialog("s1", dialog)
         };
-        assert_eq!(with(&l, &two), None);
+        let (d1, d2) = (Some("d1"), Some("d2"));
+        assert_eq!(with(&l, &both(d1, d1, false)), Some(on.clone()));
+        // Not while another one may be the one it shows: several are open, or the two differ.
+        for s in [
+            both(None, d1, true),
+            both(d1, None, true),
+            both(d1, d1, true),
+            both(d1, d2, false),
+            both(d2, d1, false),
+        ] {
+            assert_eq!(with(&l, &s), None, "{s:?}");
+        }
         // By any id the session goes by.
         let resumed = SessionInfo {
             other_ids: vec!["s1".into()],
@@ -244,6 +277,56 @@ mod tests {
             at_dialog("s2", Some("d1")),
         ] {
             assert_eq!(with(&l, &s), None, "{s:?}");
+        }
+    }
+
+    /// Its own live board says what it asks, not Claude Code's reading of its last message.
+    #[test]
+    fn a_wait_by_its_text_alone_does_not_count_beside_its_live_board() {
+        let of = |live, waiting| {
+            Some(SessionBoard {
+                live,
+                waiting,
+                ..Default::default()
+            })
+        };
+        let text = at_text("s1", "answer the question in that session");
+        for (board, counts) in [
+            (None, true),
+            (of(false, 0), true),
+            (of(true, 0), false),
+            (of(true, 1), false),
+        ] {
+            let s = SessionInfo {
+                board,
+                ..text.clone()
+            };
+            assert_eq!((asks(&s), guessed(&s)), (counts, !counts), "{s:?}");
+            assert_eq!(wait(&s).is_some(), counts);
+        }
+        // A dialog, a hook beside one, a prompt, and what can't be told from one.
+        let live = SessionInfo {
+            board: of(true, 0),
+            ..text
+        };
+        let needs = |needs: Option<&str>| SessionInfo {
+            needs: needs.map(str::to_owned),
+            ..live.clone()
+        };
+        for s in [
+            needs(Some(DIALOG)),
+            needs(Some("approve Bash: ./deploy.sh")),
+            needs(None),
+            SessionInfo {
+                status: Some(SessionStatus::Waiting),
+                ..live.clone()
+            },
+            SessionInfo {
+                dialog_hook: Some("d1".into()),
+                ..live.clone()
+            },
+        ] {
+            assert!(asks(&s), "{s:?}");
         }
     }
 

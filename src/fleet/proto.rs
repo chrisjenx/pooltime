@@ -799,6 +799,10 @@ pub struct SessionInfo {
     /// knows. A hook may still wait beside one ([`SessionInfo::dialog_hook`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialogs: bool,
+    /// `blocked` only by Claude Code's reading of its text, while its own live board says what it
+    /// asks: no wait, so go by its activity. Set by the server, for views.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guessed: bool,
     /// Another session has what this one waits for on its board, or may put it there soon
     /// ([`With::pending`]): it doesn't need its owner for that itself. The server's to say: what an
     /// agent reports here is ignored.
@@ -899,6 +903,7 @@ impl Default for SessionInfo {
             board: None,
             dialog: None,
             dialogs: false,
+            guessed: false,
             with: None,
             needs_you: None,
             shell_waits: Vec::new(),
