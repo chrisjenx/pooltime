@@ -579,7 +579,7 @@ fn only_its_own_home_is_shortened() {
         ("/Users/me/shop", "in ~/shop"),
         ("/home/me", "in ~ "),
         ("/home/you/shop", "in /home/you/shop"),
-        ("/home/mean/shop", "in /home/mean/shop"),
+        ("/home/me.old/shop", "in /home/me.old/shop"),
         ("/Users/Shared/shop", "in /Users/Shared/shop"),
         ("/srv/home/me/shop", "in /srv/home/me/shop"),
     ] {
