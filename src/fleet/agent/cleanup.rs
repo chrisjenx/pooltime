@@ -815,6 +815,9 @@ pub fn run_pass_with(
     }
     if cache_mode != CleanupMode::Off {
         let dry = dry_run || cache_mode == CleanupMode::Report;
+        if let (Some(home), false, true) = (home, dry, policy.builtin_caches) {
+            headroom::finish_left(home);
+        }
         trim_caches(policy, home, dry, now, live, &mut report);
     }
     if let Some(root) = &extras.sessions_root {

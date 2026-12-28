@@ -203,11 +203,62 @@ fn a_gradle_versions_folder_goes_whole_once_unused() {
     assert!(caches.join("9.9.2/transforms/a/out.jar").exists());
 }
 
+/// Nothing runs at the first look; then `cmd` does.
+struct Late(std::cell::Cell<bool>, &'static str);
+
+impl Live for Late {
+    fn cwds(&self) -> Option<Vec<PathBuf>> {
+        Some(vec![])
+    }
+    fn commands(&self) -> Option<Vec<String>> {
+        let started = self.0.replace(true);
+        Some(if started { vec![self.1.into()] } else { vec![] })
+    }
+    fn snapshot(&self) -> live::Snapshot {
+        quiet().snapshot()
+    }
+    fn open(&self) -> Option<OpenFiles> {
+        Some(OpenFiles::default())
+    }
+}
+
+#[test]
+fn a_tool_that_starts_meanwhile_keeps_its_folder() {
+    let (_t, home) = home();
+    let jar = put(&home, ".gradle/caches/9.8.1/transforms/a/out.jar", 5);
+    let late = Late(false.into(), "java GradleDaemon 9.8.1");
+    pass(&home, &late, ALL, false);
+    assert!(jar.exists());
+}
+
+#[test]
+fn a_cache_with_its_own_cap_keeps_the_folder_around_it() {
+    let (_t, home) = home();
+    let jar = put(&home, ".gradle/caches/9.8.1/transforms/a/out.jar", 5);
+    let policy = CleanupConfig {
+        caches: vec![CacheConfig {
+            path: "~/.gradle/caches/9.8.1/transforms".into(),
+            max_gb: 50.0,
+        }],
+        ..CleanupConfig::default()
+    };
+    let live = quiet();
+    let cx = Setup {
+        home: Some(&home),
+        worktrees: &[],
+        live: &live,
+        now: SystemTime::now(),
+        dry_run: false,
+    };
+    run(&policy, (0, ALL), &cx, &mut PassReport::default());
+    assert!(jar.exists());
+}
+
 #[test]
 fn a_folder_left_set_aside_is_finished() {
     let (_t, home) = home();
     let left = put(&home, ".gradle/caches/.pooltime-old-1-0/a", 0);
-    pass(&home, &quiet(), ALL, false);
+    finish_left(&home);
     assert!(!left.parent().unwrap().exists());
 }
 
@@ -345,22 +396,74 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-#[test]
-fn unmerged_worktrees_of_every_repo_lose_old_build_output_only() {
-    let (_t, home) = home();
+/// `home`/app with a worktree beside it for each of `names`.
+fn repo_with(home: &Path, names: &[&str]) -> PathBuf {
     let repo = home.join("app");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q"]);
     std::fs::write(repo.join(".gitignore"), "target/\nbuild/\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "base"]);
-    for name in ["idle", "used"] {
+    for name in names {
         let path = home.join(name);
         git(
             &repo,
             &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()],
         );
     }
+    repo
+}
+
+#[test]
+fn builds_that_are_open_locked_or_unknown_stay_and_a_report_frees_nothing() {
+    let (_t, home) = home();
+    let repo = repo_with(&home, &["wt"]);
+    let wt = home.join("wt");
+    let blob = put(&wt, "target/blob", 5);
+    let cached = put(&home, &key(1), 5);
+    let go = |live: &Machine, policy: &CleanupConfig, total: u64| {
+        let wts = worktrees::discover("app", &repo).unwrap();
+        assert_eq!(wts.len(), 1);
+        let cx = Setup {
+            home: Some(&home),
+            worktrees: &wts,
+            live,
+            now: SystemTime::now(),
+            dry_run: false,
+        };
+        run(policy, (0, total), &cx, &mut PassReport::default());
+    };
+    let no_caches = CleanupConfig {
+        off: vec!["caches".into()],
+        ..CleanupConfig::default()
+    };
+    let open = |open| Machine { open, ..quiet() };
+    go(&open(None), &no_caches, ALL);
+    assert!(blob.exists(), "open files unknown");
+    let paths = HashSet::from([blob.clone()]);
+    let held = OpenFiles {
+        paths,
+        ..OpenFiles::default()
+    };
+    go(&open(Some(held)), &no_caches, ALL);
+    assert!(blob.exists(), "open");
+    git(&repo, &["worktree", "lock", wt.to_str().unwrap()]);
+    go(&quiet(), &no_caches, ALL);
+    assert!(blob.exists(), "locked");
+    git(&repo, &["worktree", "unlock", wt.to_str().unwrap()]);
+    // 50 KiB is missing, less than the cache entry that is only reported.
+    let report_caches = CleanupConfig {
+        report_only: vec!["caches".into()],
+        ..CleanupConfig::default()
+    };
+    go(&quiet(), &report_caches, 100 * KIB);
+    assert!(cached.exists() && !blob.exists());
+}
+
+#[test]
+fn unmerged_worktrees_of_every_repo_lose_old_build_output_only() {
+    let (_t, home) = home();
+    let repo = repo_with(&home, &["idle", "used"]);
     let idle = home.join("idle");
     let old = put(&idle, "target/debug/deep/er/still/here/blob", 5);
     let new = put(&idle, "app/build/blob", 0);

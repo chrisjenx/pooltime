@@ -2946,7 +2946,7 @@ async fn resource_loop(
         log: Some(cleanup::log::Log::path(&state_dir(cfg))),
     };
     let mut next_measure = start + FIRST_CLEANUP_AFTER;
-    let mut measuring: Option<tokio::task::JoinHandle<Vec<crate::fleet::proto::DiskUse>>> = None;
+    let mut measuring: Option<std::sync::mpsc::Receiver<Vec<crate::fleet::proto::DiskUse>>> = None;
     // An earlier agent may have died with temporary files set aside: they go back, whatever the
     // settings say now.
     let mut recover_at = Some(next_clean);
@@ -3073,10 +3073,16 @@ async fn resource_loop(
             }
             next_scan = Instant::now() + WORKTREE_SCAN_EVERY;
         }
-        // Beside the rest: the walk takes minutes.
-        if let Some(m) = measuring.take_if(|m| m.is_finished()) {
-            if let Ok(uses) = m.await {
-                lock(tracker).set_disk_use(uses);
+        // The walk takes minutes: on a thread of its own, which nothing waits for, not even an
+        // agent that stops.
+        if let Some(m) = &measuring {
+            match m.try_recv() {
+                Ok(uses) => {
+                    lock(tracker).set_disk_use(uses);
+                    measuring = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => measuring = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         if measuring.is_none() && Instant::now() >= next_measure {
@@ -3089,9 +3095,14 @@ async fn resource_loop(
                     .collect();
                 repos.sort();
                 repos.dedup();
-                measuring = Some(tokio::task::spawn_blocking(move || {
-                    cleanup::headroom::measure(&home, &repos, &dirs)
-                }));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let started =
+                    std::thread::Builder::new()
+                        .name("disk-use".into())
+                        .spawn(move || {
+                            let _ = tx.send(cleanup::headroom::measure(&home, &repos, &dirs));
+                        });
+                measuring = started.is_ok().then_some(rx);
             }
             next_measure = Instant::now() + DISK_USE_EVERY;
         }

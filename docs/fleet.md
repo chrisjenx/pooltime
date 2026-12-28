@@ -4523,7 +4523,7 @@ unless you set `crossSessionInbound` yourself.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
-folders only when all of these hold: its work has landed (commits were made on the branch, per its
+folders, however much of the disk is free, only when all of these hold: its work has landed (commits were made on the branch, per its
 reflog, and they are in the default branch; or its upstream was deleted with nothing unpushed); it
 has no changes to tracked files; nothing changed its tracked files or index for at least an hour;
 and no session or process has its working directory inside it or names it on its command line.
@@ -4551,16 +4551,17 @@ has open.
 
 **Keeping half of the disk free.** Disks slow down and wear faster as they fill up, so each pass ends
 by looking at the free space. With less than `[cleanup] keep_free_percent` (50) of the disk free, what
-nothing wrote to for `old_days` (3) goes, oldest first, until enough is free; if that isn't enough,
+nothing wrote to for `old_days` (3) goes, caches first, until enough is free; if that isn't enough,
 what is older than a day goes too:
 
 - entries of Gradle's build cache; a Gradle version's whole folder in `~/.gradle/caches` that no build
   used that long, and the logs of Gradle daemons that are gone; Xcode's DerivedData, a project's
   folder at a time; Homebrew's downloads (installed versions stay). A folder is renamed first and then
   deleted, so its tool finds all of it or none;
-- the build output (`target/`, `build/`) of linked worktrees, merged or not, by the checks above: ignored by git, no tracked file or git checkout inside, no session or process in the
-  worktree. This covers every repo the machine offers, not only `--repo` ones. Their sources, notes and
-  commits stay, and a main checkout keeps its builds.
+- the build output of linked worktrees on that disk, merged or not, with changed files or not: a
+  `target/` or `build/` folder that git ignores, with no tracked file or git checkout inside, once no
+  session or process uses the worktree. This covers every repo the machine offers, not only `--repo`
+  ones. Sources, notes and commits stay, and a main checkout keeps its builds.
 
 Nothing goes that a process has open or names, or whose tool runs (Xcode, Homebrew, a Gradle daemon of
 that version), and nothing at all when open files can't be listed. A cache with a `[[cleanup.caches]]`

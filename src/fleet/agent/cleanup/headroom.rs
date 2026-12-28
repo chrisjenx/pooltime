@@ -6,7 +6,7 @@
 //!
 //! Also measures what takes the space ([`measure`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -147,34 +147,32 @@ fn units(home: &Path) -> Vec<Unit> {
     out
 }
 
-/// When `path` or anything in it was last written (links not followed); `None` when some of it
-/// can't be read.
-fn last_write(path: &Path) -> Option<SystemTime> {
+/// When `path` or anything in it was last written (links not followed), if that is at least
+/// `age` ago. `None` when it is more recent (found out from the top down, so a folder in use is
+/// not walked whole) or some of it can't be read. A time in the future is recent.
+fn last_write(path: &Path, now: SystemTime, age: Duration) -> Option<SystemTime> {
+    let old = |m: &std::fs::Metadata| m.modified().ok().filter(|t| older_than(*t, now, age));
     let meta = std::fs::symlink_metadata(path).ok()?;
-    let mut newest = meta.modified().ok()?;
-    let mut stack = if meta.is_dir() {
-        vec![path.to_path_buf()]
-    } else {
-        Vec::new()
-    };
-    while let Some(dir) = stack.pop() {
+    let mut newest = old(&meta)?;
+    let mut dirs = VecDeque::new();
+    if meta.is_dir() {
+        dirs.push_back(path.to_path_buf());
+    }
+    while let Some(dir) = dirs.pop_front() {
         for e in std::fs::read_dir(&dir).ok()? {
             let e = e.ok()?;
             let meta = std::fs::symlink_metadata(e.path()).ok()?;
-            newest = newest.max(meta.modified().ok()?);
+            newest = newest.max(old(&meta)?);
             if meta.is_dir() {
-                stack.push(e.path());
+                dirs.push_back(e.path());
             }
         }
     }
     Some(newest)
 }
 
-/// Written at least `age` ago. A time in the future, or one that can't be told, is recent.
-fn older_than(written: Option<SystemTime>, now: SystemTime, age: Duration) -> bool {
-    written
-        .and_then(|t| now.duration_since(t).ok())
-        .is_some_and(|d| d >= age)
+fn older_than(written: SystemTime, now: SystemTime, age: Duration) -> bool {
+    now.duration_since(written).is_ok_and(|d| d >= age)
 }
 
 /// A process has `path`, or something in it, open.
@@ -219,7 +217,7 @@ fn remove_folder(path: &Path) -> std::io::Result<()> {
 }
 
 /// Finish what an agent that was stopped in the middle left set aside.
-fn finish_left(home: &Path) {
+pub fn finish_left(home: &Path) {
     for rel in [".gradle/caches", "Library/Developer/Xcode/DerivedData"] {
         let Some(dir) = cache_dir(home, rel) else {
             continue;
@@ -247,6 +245,7 @@ fn trim_units(
     want: u64,
     why: &str,
     dry_run: bool,
+    now: SystemTime,
     live: &dyn Live,
     report: &mut PassReport,
 ) -> (Vec<Cleanup>, HashSet<PathBuf>) {
@@ -270,14 +269,17 @@ fn trim_units(
         }
         let folder = unit.path.is_dir();
         let bytes = dir_size(&unit.path);
+        if last_write(&unit.path, now, NEWEST_KEPT) != Some(written) {
+            continue;
+        }
         if folder && !dry_run {
-            // Sizing took a while.
+            // The walks took a while: what runs now, with nothing slow before the rename.
             match look() {
                 Some(s) => seen = s,
                 None => break,
             }
         }
-        if blocked(&unit, &seen.0, &seen.1) || last_write(&unit.path) != Some(written) {
+        if blocked(&unit, &seen.0, &seen.1) {
             continue;
         }
         if !dry_run {
@@ -344,7 +346,7 @@ pub fn trim_build_cache(
         .checked_sub(max_bytes)?;
     let go = all
         .into_iter()
-        .filter(|(t, _, _)| older_than(Some(*t), now, NEWEST_KEPT))
+        .filter(|(t, _, _)| older_than(*t, now, NEWEST_KEPT))
         .map(|(t, _, path)| {
             let unit = Unit {
                 path,
@@ -355,7 +357,9 @@ pub fn trim_build_cache(
         })
         .collect();
     let why = format!("over {}", crate::util::human_bytes(max_bytes, false));
-    trim_units(go, over, &why, dry_run, live, report).0.pop()
+    trim_units(go, over, &why, dry_run, now, live, report)
+        .0
+        .pop()
 }
 
 /// What [`run`] works with.
@@ -383,10 +387,7 @@ pub fn run(policy: &CleanupConfig, disk: Disk, cx: &Setup<'_>, report: &mut Pass
     }
     let mut units: Vec<(SystemTime, Unit)> = match cx.home {
         Some(home) if policy.builtin_caches && caches != CleanupMode::Off => {
-            if caches == CleanupMode::On && !cx.dry_run {
-                finish_left(home);
-            }
-            // A cache with a cap of its own keeps to that.
+            // A cache with a cap of its own keeps to that, and so does what holds one.
             let own: Vec<PathBuf> = policy
                 .caches
                 .iter()
@@ -394,8 +395,11 @@ pub fn run(policy: &CleanupConfig, disk: Disk, cx: &Setup<'_>, report: &mut Pass
                 .collect();
             units(home)
                 .into_iter()
-                .filter(|u| !own.iter().any(|o| u.path.starts_with(o)))
-                .filter_map(|u| Some((last_write(&u.path)?, u)))
+                .filter(|u| {
+                    !own.iter()
+                        .any(|o| u.path.starts_with(o) || o.starts_with(&u.path))
+                })
+                .filter_map(|u| Some((last_write(&u.path, cx.now, NEWEST_KEPT)?, u)))
                 .collect()
         }
         _ => Vec::new(),
@@ -406,14 +410,17 @@ pub fn run(policy: &CleanupConfig, disk: Disk, cx: &Setup<'_>, report: &mut Pass
         let dry = cx.dry_run || caches == CleanupMode::Report;
         let go = units
             .iter()
-            .filter(|(t, _)| older_than(Some(*t), cx.now, age))
+            .filter(|(t, _)| older_than(*t, cx.now, age))
             .cloned()
             .collect();
         let why = format!("not written to for {}", days_label(days));
-        let (done, gone) = trim_units(go, want, &why, dry, cx.live, report);
+        let (done, gone) = trim_units(go, want, &why, dry, cx.now, cx.live, report);
         units.retain(|(_, u)| !gone.contains(&u.path));
         for c in done {
-            want = want.saturating_sub(c.bytes);
+            // What a cleaner in report mode only lists frees nothing.
+            if !dry || cx.dry_run {
+                want = want.saturating_sub(c.bytes);
+            }
             if !dry {
                 tracing::info!(path = %c.path, bytes = c.bytes, reason = %c.reason, "trimmed cache");
                 report.removed.push(c.clone());
@@ -422,18 +429,27 @@ pub fn run(policy: &CleanupConfig, disk: Disk, cx: &Setup<'_>, report: &mut Pass
         }
         if policy.build_output && builds != CleanupMode::Off {
             let dry = cx.dry_run || builds == CleanupMode::Report;
-            for wt in cx.worktrees {
+            for wt in cx.worktrees.iter().filter(|w| same_disk(&w.path, cx.home)) {
                 if want == 0 {
                     return;
                 }
                 let freed = old_builds(wt, age, dry, cx, &mut seen, report);
-                want = want.saturating_sub(freed);
+                if !dry || cx.dry_run {
+                    want = want.saturating_sub(freed);
+                }
             }
         }
         if want == 0 {
             return;
         }
     }
+}
+
+/// `path` is on the volume that holds the home folder, whose space this is about.
+fn same_disk(path: &Path, home: Option<&Path>) -> bool {
+    let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    home.and_then(dev)
+        .is_some_and(|home| dev(path) == Some(home))
 }
 
 fn days_label(days: u64) -> String {
@@ -456,27 +472,26 @@ fn old_builds(
     if !wt.has_git || (wt.locked && !worktrees::stale_lock(wt)) {
         return 0;
     }
-    let old = |d: &Path| older_than(last_write(d), cx.now, age);
+    let old = |d: &Path| last_write(d, cx.now, age).is_some();
     let dirs: Vec<PathBuf> = super::build_dirs(&wt.path)
         .into_iter()
         .filter(|d| !seen.contains(d) && old(d))
         .collect();
-    if dirs.is_empty() {
-        return 0;
-    }
-    let snap = if dry_run {
-        cx.live.snapshot()
-    } else {
-        cx.live.last_look()
-    };
-    if snap.why_live(&wt.path, None, cx.now).is_some() {
-        return 0;
-    }
-    let Some(open) = cx.live.open() else {
-        return 0;
-    };
     let mut freed = 0u64;
     for dir in dirs {
+        if !super::is_build_dir(&wt.path, &dir) || !old(&dir) {
+            continue;
+        }
+        // Again for each: the one before may have taken minutes.
+        if cx
+            .live
+            .snapshot()
+            .why_live(&wt.path, None, cx.now)
+            .is_some()
+        {
+            break;
+        }
+        let Some(open) = cx.live.open() else { break };
         let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
         if is_open(&real, &open) {
             continue;
@@ -484,9 +499,6 @@ fn old_builds(
         let bytes = if dry_run {
             dir_size(&dir)
         } else {
-            if !super::is_build_dir(&wt.path, &dir) || !old(&dir) {
-                continue;
-            }
             match super::remove_counting(&dir) {
                 Ok(n) => n,
                 Err(e) => {
