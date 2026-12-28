@@ -1121,6 +1121,8 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
   lists files in the session's
   folder (only from machines whose agent lists files; a path with a space goes in as `@"a b.md"`).
   The list shows in the box under the reply. `Esc` hides it; a second `Esc` closes the box.
+- **Reply to a question:** while a dialog with one question waits, a reply is its answer (see
+  [A reply reaches its session, once](#a-reply-reaches-its-session-once)).
 - **Pin:** `Ctrl+T` pins in Claude Code's own pin list on the session's machine, so `claude agents`
   there shows the pin too. Pinned sessions list first.
 - **Reorder:** `Shift+↑`/`↓` swaps a session with its neighbour, on any machine. No view keeps an
@@ -1360,6 +1362,73 @@ every other rule holds: credentials are still refused, and a named file in a hid
 it (`~/.mytool/.cache/…`, `~/.mytool/.git/config`) still is. A named file refused because it is in
 a hidden folder that could be shared says how, ending ``…; to open files in ~/.mytool, run
 `pooltime agent set --share-hidden ~/.mytool` on MACHINE``. A running agent picks the list up when it restarts.
+
+### A reply reaches its session, once
+
+`POST /fleet/v1/sessions/{id}/reply` sends a session its user's next message, for every view and the
+phone app:
+
+```json
+{"text": "Blue", "send_id": "6f1c2a90-reply", "tried_ms_ago": 4200,
+ "dialog": "toolu_…", "answers": [{"question": "Which color?", "picked": ["Blue"]}]}
+```
+
+Only `text` is needed (and `images` when it has any).
+
+**Into the open question.** While a dialog with one question is open, and the pooltime plugin's hook
+[waits beside it](#each-question-of-a-dialog-its-own-answer), the machine hands the reply to that hook.
+Claude Code's background service would answer the dialog with it too, but not while something else is
+open in front of it, such as a subagent's permission prompt: Claude Code then queues the message
+behind the question, which goes on waiting. Slash commands, replies to a dialog of several questions
+and those with no hook to take them go through the background service, as before.
+
+- `dialog` is the id of the dialog the reply is for: a question's, or a plan's that waits to be
+  approved. When another one is open by now, or none, nothing is sent: `409`, `code: "moved_on"`. No hook
+  waits beside a plan, so a reply to one goes through the background service.
+- `answers` has [an answer to each question](#each-question-of-a-dialog-its-own-answer) of that
+  dialog. `text` says the same and goes in their place where no hook waits, the machine is too old
+  for them, or they don't fit the dialog as the machine has it. `409`, `code: "answered_first"`: the
+  dialog had another answer already. `409`, `code: "hidden_label"`: a picked label has a hidden part, so
+  a text can't say which it is.
+
+**Once.** `send_id` is the sender's own id for the reply: 1 to 64 letters, digits or dashes, the same
+each time it is sent. `tried_ms_ago` says that it was sent before, and how long ago the first time was.
+Where both the server (`server_capabilities`) and the session's machine (`capabilities`) list
+`reply_once`, sending it again is always safe, whatever became of the last try:
+
+- The machine keeps what became of each reply for two weeks in `~/.pooltime/fleet/replies.json`: ids,
+  times and a fingerprint of the words, never the words. One that the session has is answered `ok` and
+  not sent again. Where that file can't be written, no reply with a `send_id` goes.
+- One that may have arrived (the agent stopped while it sent it, Claude Code never answered, the
+  session has moved here since) is looked for in the session's transcript and its queued prompt, by the
+  same words from then on. It is sent when it isn't there, 15 s after the last try ended: until then it
+  could still show. When the same words were sent more than once, each reply has a row of its own; for
+  one that names a dialog, those from before that dialog don't count.
+- After a try that Claude Code's background service never answered it isn't sent before the session has
+  written something since, the service was restarted, or 10 minutes are over: each copy that a stuck one
+  takes would reach the session later. Nor is it while the service answers nothing at all.
+- An answered dialog counts as having the reply only when the reply names that dialog, or when its answer
+  (or what you told Claude in place of approving a plan) is the whole reply, word for word. A plan's
+  approval says nothing of the words that gave it: it counts for a reply that names the plan and says yes
+  and nothing else (`Yes, go ahead`). For any other reply to it, but a no, the answer is `504` for up to 10
+  minutes, unless this machine knows that the session was never given it, and then `moved_on`. A bare yes
+  that names no plan is `504` for those 10 minutes too when a plan was approved since, unless another
+  reply was for that plan: sent again, it could approve something else.
+- **What it can't tell apart:** a reply that this machine has no note of (the first request never got
+  here, or the session was on another machine) is looked for from 2 minutes before its first try. The
+  same words are taken for it when they were typed in the session since then, or sent through a view
+  while the session was on the other machine, whose notes stay there. It is then answered `ok` and not sent.
+
+| Answer | What it means for a reply with a `send_id` |
+|---|---|
+| `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a move, a rewind, a machine that is away |
+| `409`, `code: "refused"` (`413` for a request over 64 MB) | not delivered, and the same again would be refused again: an image of a kind that isn't taken, broken or too large |
+| `409`, any other | not delivered, and it won't be |
+| `504` | nobody knows yet whether the session has it: send it again with the same id. Also in place of `try_again` for one with `tried_ms_ago` that its machine can't look for now |
+| `200`, with `ok: false` in the result | not delivered, for the reason in `error`, which may pass or not |
+
+With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
+that as a note in the result's `error`: it goes when the session next starts.
 
 ### Links to other sessions
 
@@ -3002,11 +3071,12 @@ the session. The first answer counts. In place of `text`, the route above takes 
 | `400` | the answers don't fit the dialog: another question or label, two answers to one question, nothing in one | stays open |
 | `409`, `code: "moved_on"` | that dialog is not the one open now | stays open |
 | `409`, `code: "hidden_label"` | no hook waits, and a picked label has a hidden part (`•••`, as for a token): a message with it would not say which option. Pick it in the session, or answer in your own words | stays open |
-| `409` | the session is stopped for a move: see what it asks once it runs on the other machine (`502` from an older agent) | stays open |
+| `409`, `code: "try_again"` | the session is stopped for a move: see what it asks once it runs on the other machine (`502` from an older agent) | stays open |
 | `409`, `code: "answered_first"` | you answered in the session first; what you sent was not used | closes at the next look |
 | `504` | the answer was handed over, and the session did not show within 10 s that it took it: look there before you send again | stays open |
 
-The assistant's own answers don't go this way: what it may send, and when, is as before.
+The assistant's own answers are one text: what it may send, and when, is as before. The machine puts
+that text into the dialog the same way, [as any reply](#a-reply-reaches-its-session-once).
 
 **Pictures** (`images`) can't be handed over as pictures, as a dialog's answers are text. The
 machine saves each and puts its path in the words or the note that name it (`[Image #1]`), so the
