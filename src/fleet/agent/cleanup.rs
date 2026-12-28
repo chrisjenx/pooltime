@@ -12,6 +12,7 @@
 
 pub mod events;
 pub mod folders;
+pub mod headroom;
 pub mod live;
 pub mod log;
 pub mod open_files;
@@ -30,7 +31,7 @@ use super::config::{CacheConfig, CleanupConfig, CleanupMode};
 use super::resources::{dir_size, disk_usage, mem_total};
 use super::worktrees::{self, keep_reasons, removal_reason, Worktree};
 use crate::fleet::claude::ClaudeCli;
-use crate::fleet::proto::{Cleanup, Resources, SessionInfo, WorktreeInfo};
+use crate::fleet::proto::{Cleanup, DiskUse, Resources, SessionInfo, WorktreeInfo};
 use crate::util::human_bytes;
 
 /// Removals kept for the report, newest first.
@@ -57,6 +58,7 @@ pub struct Tracker {
     notes: VecDeque<(String, String)>,
     events: events::Events,
     pending: Vec<events::Event>,
+    disk_use: Vec<DiskUse>,
 }
 
 impl Tracker {
@@ -67,6 +69,11 @@ impl Tracker {
 
     pub fn sessions_root(&self) -> Option<PathBuf> {
         self.sessions_root.clone()
+    }
+
+    /// What takes the disk's space ([`headroom::measure`]).
+    pub fn set_disk_use(&mut self, uses: Vec<DiskUse>) {
+        self.disk_use = uses;
     }
 
     pub fn set_folder_sizes(&mut self, sizes: HashMap<PathBuf, u64>) {
@@ -208,6 +215,7 @@ impl Tracker {
                 .sum()
         });
         Resources {
+            disk_use: self.disk_use.clone(),
             disk_free_bytes: disk.map(|d| d.0),
             disk_total_bytes: disk.map(|d| d.1),
             mem_total_bytes: mem_total(),
@@ -363,6 +371,8 @@ pub struct PassReport {
     /// Build output of merged worktrees deleted (or, on a dry run, that would be).
     pub builds: Vec<Cleanup>,
     pub caches: Vec<CacheReport>,
+    /// Old cache entries that went (or would) to keep part of the disk free, one per cache.
+    pub old_caches: Vec<Cleanup>,
     /// Caches left alone this pass because the tool that fills them is running (or running
     /// processes are unknown).
     pub skipped: Vec<String>,
@@ -386,6 +396,10 @@ pub trait Live {
     /// The same for the last look just before a delete: nothing reused from earlier samples.
     fn last_look(&self) -> live::Snapshot {
         self.snapshot()
+    }
+    /// What the running processes hold open; `None` when unknown.
+    fn open(&self) -> Option<open_files::OpenFiles> {
+        None
     }
 }
 
@@ -563,6 +577,11 @@ pub struct Extras<'a> {
     pub sessions_root: Option<PathBuf>,
     /// The system's temporary folders; `None` skips their cleaner.
     pub temp: Option<temp::Setup>,
+    /// Repos beside the configured ones: their worktrees stay, but lose old build output when
+    /// the disk fills up.
+    pub more_repos: BTreeMap<String, String>,
+    /// The disk now; `None` doesn't look at it.
+    pub disk: Option<&'a dyn Fn() -> Option<headroom::Disk>>,
 }
 
 impl Default for Extras<'_> {
@@ -571,6 +590,8 @@ impl Default for Extras<'_> {
             prs: &prs::NoPrs,
             sessions_root: None,
             temp: None,
+            more_repos: BTreeMap::new(),
+            disk: None,
         }
     }
 }
@@ -664,6 +685,7 @@ pub fn run_pass_with(
     let build_mode = policy.mode_of("build-output");
     let cache_mode = policy.mode_of("caches");
     let snap = live.snapshot();
+    let mut staying: Vec<Worktree> = Vec::new();
     if wt_mode != CleanupMode::Off || build_mode != CleanupMode::Off {
         let mut wts = scan(repos);
         // A worktree made from inside another goes first.
@@ -776,6 +798,9 @@ pub fn run_pass_with(
                 let dry = dry_run || build_mode == CleanupMode::Report;
                 clean_build_output(&wt, cwds, live, dry, now, &mut report);
             }
+            if stays {
+                staying.push(wt.clone());
+            }
             if wt_mode != CleanupMode::Off {
                 report.worktrees.push(Verdict {
                     worktree: wt,
@@ -790,7 +815,10 @@ pub fn run_pass_with(
     }
     if cache_mode != CleanupMode::Off {
         let dry = dry_run || cache_mode == CleanupMode::Report;
-        trim_caches(policy, home, dry, live, &mut report);
+        if let (Some(home), false, true) = (home, dry, policy.builtin_caches) {
+            headroom::finish_left(home);
+        }
+        trim_caches(policy, home, dry, now, live, &mut report);
     }
     if let Some(root) = &extras.sessions_root {
         let cleaner = folders::SessionFolders {
@@ -827,6 +855,24 @@ pub fn run_pass_with(
     if let Some(setup) = &extras.temp {
         clean_temp(setup, now, dry_run, &snap, live, &mut report);
     }
+    // Last, with what the rest freed: whether enough of the disk is free.
+    if let Some(disk) = extras
+        .disk
+        .and_then(|d| d())
+        .filter(|d| headroom::missing(*d, policy.keep_free_percent) > 0)
+    {
+        if build_mode != CleanupMode::Off {
+            staying.extend(scan(&other_repos(repos, &extras.more_repos)));
+        }
+        let cx = headroom::Setup {
+            home,
+            worktrees: &staying,
+            live,
+            now,
+            dry_run,
+        };
+        headroom::run(policy, disk, &cx, &mut report);
+    }
     // Build output and cache entries, as their own decisions.
     let removed: std::collections::HashSet<&str> =
         report.removed.iter().map(|c| c.path.as_str()).collect();
@@ -835,7 +881,9 @@ pub fn run_pass_with(
         report
             .caches
             .iter()
-            .flat_map(|r| r.removals.iter().map(|c| ("caches", c))),
+            .flat_map(|r| r.removals.iter())
+            .chain(&report.old_caches)
+            .map(|c| ("caches", c)),
     ) {
         let action = if removed.contains(c.path.as_str()) {
             log::Action::Removed
@@ -902,6 +950,19 @@ fn clean_temp(
     }
 }
 
+/// The repos in `more` that aren't one of `repos` under another name.
+fn other_repos(
+    repos: &BTreeMap<String, String>,
+    more: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let real = |p: &String| Path::new(p).canonicalize().ok();
+    let known: Vec<PathBuf> = repos.values().filter_map(real).collect();
+    more.iter()
+        .filter(|(_, p)| real(p).is_some_and(|r| !known.contains(&r) && r.join(".git").is_dir()))
+        .map(|(n, p)| (n.clone(), p.clone()))
+        .collect()
+}
+
 fn cleaner_id(c: &dyn registry::Cleaner) -> &'static str {
     c.id()
 }
@@ -915,6 +976,7 @@ fn trim_caches(
     policy: &CleanupConfig,
     home: Option<&Path>,
     dry_run: bool,
+    now: SystemTime,
     live: &dyn Live,
     report: &mut PassReport,
 ) {
@@ -924,6 +986,19 @@ fn trim_caches(
         }
         let dir = expand(&cache.path, home);
         if let Some(why) = cache_tool(&dir).and_then(|t| tool_blocks(t, live)) {
+            // On a busy machine some Gradle always runs; this cache can be trimmed all the same.
+            if headroom::is_build_cache(&dir) && check_cache_dir(&dir, home).is_ok() {
+                let max = (cache.max_gb.max(0.0) * f64::from(1u32 << 30)) as u64;
+                let done = headroom::trim_build_cache(&dir, max, dry_run, now, live, report);
+                if let Some(c) = done {
+                    if !dry_run {
+                        tracing::info!(path = %c.path, bytes = c.bytes, reason = %c.reason, "trimmed cache");
+                        report.removed.push(c.clone());
+                    }
+                    report.old_caches.push(c);
+                }
+                continue;
+            }
             report
                 .skipped
                 .push(format!("cache {}: {why}", dir.display()));
@@ -1327,6 +1402,12 @@ impl Live for Fresh {
     fn last_look(&self) -> live::Snapshot {
         self.sample(true)
     }
+
+    fn open(&self) -> Option<open_files::OpenFiles> {
+        open_files::sample()
+            .map_err(|e| tracing::debug!("cleanup: open files unknown: {e:#}"))
+            .ok()
+    }
 }
 
 impl Fresh {
@@ -1346,6 +1427,8 @@ pub struct Options {
     pub prs: Option<std::sync::Arc<dyn prs::PrLookup>>,
     pub sessions_root: Option<PathBuf>,
     pub temp: Option<temp::Setup>,
+    /// See [`Extras::more_repos`].
+    pub more_repos: BTreeMap<String, String>,
     /// Where the cleanup log is written (never on a dry run).
     pub log: Option<PathBuf>,
 }
@@ -1390,10 +1473,14 @@ pub async fn run_once(
     let live = Fresh::new(clis);
     tokio::task::spawn_blocking(move || {
         let no = prs::NoPrs;
+        let home = crate::config::home_dir();
+        let disk = || home.as_deref().and_then(disk_usage);
         let extras = Extras {
             prs: opts.prs.as_deref().unwrap_or(&no),
             sessions_root: opts.sessions_root.clone(),
             temp: opts.temp.clone(),
+            more_repos: opts.more_repos.clone(),
+            disk: Some(&disk),
         };
         let report = run_pass_with(
             &repos,
@@ -1402,7 +1489,7 @@ pub async fn run_once(
             &known_sizes,
             dry_run,
             SystemTime::now(),
-            crate::config::home_dir().as_deref(),
+            home.as_deref(),
             &live,
             &extras,
         );
@@ -1794,6 +1881,15 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
                 r.reason
             ));
         }
+    }
+    for c in &report.old_caches {
+        lines.push(format!(
+            "{}  {}  [{}]: {}",
+            verb_of(&c.path),
+            c.path,
+            human_bytes(c.bytes, false),
+            c.reason
+        ));
     }
     for d in report
         .decisions
@@ -2943,6 +3039,7 @@ mod tests {
                 prs,
                 sessions_root: None,
                 temp: None,
+                ..Extras::default()
             },
         )
     }

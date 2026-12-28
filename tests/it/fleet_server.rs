@@ -375,6 +375,7 @@ async fn resources_and_version_reach_the_snapshot() {
     let mut r = machine("mini", &["app"], 0);
     r.pooltime_version = Some("9.9.9".into());
     r.resources = Resources {
+        disk_use: vec![],
         disk_free_bytes: Some(40 << 30),
         disk_total_bytes: Some(500 << 30),
         mem_total_bytes: Some(32 << 30),

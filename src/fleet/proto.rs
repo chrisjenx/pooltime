@@ -486,6 +486,9 @@ pub struct Resources {
     pub cleaned: Vec<Cleanup>,
     /// Sum of the sizes of the worktrees the cleanup policy would remove.
     pub reclaimable_bytes: Option<u64>,
+    /// What takes the disk's space, largest first; empty until measured, and from older agents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disk_use: Vec<DiskUse>,
     /// Slash commands and skills installed here (user, plugin, and per repo).
     pub commands: Vec<CommandInfo>,
     /// Claude Code files shared with the other machines; `None` when sharing is off.
@@ -495,6 +498,17 @@ pub struct Resources {
     /// `None` off macOS and from older agents. Never a value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secrets_login: Option<SecretsLoginStatus>,
+}
+
+/// The space one tool's files take ([`Resources::disk_use`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskUse {
+    /// `Gradle`, `Android emulators`, `Worktrees`, ...
+    pub name: String,
+    pub bytes: u64,
+    /// The cleanup removes old ones by itself.
+    pub trimmed: bool,
 }
 
 /// Where a machine's Bitwarden login for `pooltime secrets` comes from (`docs/secrets.md`).
@@ -6622,6 +6636,11 @@ mod tests {
                     reason: "merged, clean, idle 2d".into(),
                 }],
                 reclaimable_bytes: Some(1 << 20),
+                disk_use: vec![DiskUse {
+                    name: "Gradle".into(),
+                    bytes: 20 << 30,
+                    trimmed: true,
+                }],
                 commands: vec![CommandInfo {
                     name: "deploy".into(),
                     kind: "skill".into(),
