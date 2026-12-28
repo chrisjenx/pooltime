@@ -835,11 +835,56 @@ answers = true
 ```
 
 It is off until you turn it on. Turned off again, it counts at once, without a restart: the hook looks here first, and
-once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far
-this is the agent's and the server's part: `pooltime view` and the phone app don't have the two buttons yet, and only name
-the session as one that needs input, as always.
+once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. The
+phone app doesn't have the two buttons yet, and only names the session as one that needs input, as always.
 
-As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
+**In `pooltime view`.** `Space` on a session that stands at such a prompt shows who asks, the whole call, and three
+choices in place of the peek box; a click on a link to that session does too.
+
+```
+╭───────────────────────────────────────────────╮
+│ Cards wants to run a command                  │
+│ 1 of 3 · 3rd time in 10 min, the same as you  │
+│ allowed 4m ago                                │
+│                                               │
+│ git push                                      │
+│                                               │
+│ It says: Push the branch                      │
+│                                               │
+│   Allow once                                  │
+│   Deny                                        │
+│   Open the session ↗                          │
+╰───────────────────────────────────────────────╯
+  ↓ to choose · esc to close
+```
+
+| Key | |
+|---|---|
+| `↓`, `↑` | read on or back a line, and past the last line go through the choices; `↑` at the top goes to Deny |
+| `Space`, `PgDn`, `PgUp` | a page; on Deny a space is a part of your words |
+| typing, on Deny | a few words for the session, sent with the Deny; while there are any, there is no Allow |
+| `Enter` | do what is picked: the line under the box says what that is |
+| `Esc` | close it, with nothing sent |
+
+There is no undo, so nothing is quick by accident:
+
+- Nothing is picked when a prompt comes up, and `Enter` does nothing then. No letter or number answers. A click on a choice
+  is that choice and `Enter`. In the first half second nothing is sent.
+- Allow can't be picked before the last line was on the screen. In a window too small to read in there are no choices.
+- A call that can't be shown whole has no Allow, only the way to the session and Deny.
+- Lines that seem to delete something for good are red and counted, and Allow names them (`Allow once, with the 2
+  deletes`). It is a help for the eye: a line that isn't marked may still delete. Letters that may only look like others
+  are marked in amber (after the first 200 it says `and more, not marked`), and characters that don't show are spelled
+  out, as in `<U+200B>`.
+- When a prompt is answered in the session while you read it, the box says so and has no choices any more. The next one
+  comes with `Enter`, never by itself.
+
+What came of your answer is said in one line over the next prompt, and no more than is known: `taken, it works again`
+only when the session went on with it, and `sent, but nothing shows that it was taken` when that isn't sure. Where
+the machine or the fleet server is too old for this, or the setting is off, the peek box is what it always was, and
+`Enter` opens the session.
+
+**For other views.** As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
 prompt. A session has `prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
 ask. That a view gets when it asks. Do so, and show Allow and Deny, only with `prompt_answers_2` in both the
 `server_capabilities` and the `capabilities` of the session's machine. Without it, offer the way to the session as ever.
@@ -1245,6 +1290,8 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
 
 ### Quick reply, pins, order, removal
 
+- **Allow and Deny:** on a session at a permission prompt, `Space` shows what it asks, if its machine has
+  [that turned on](#allow-and-deny-from-a-view).
 - **Reply:** `Space` opens the peek box. Type and press `Enter` to send the text to the session,
   the way Claude Code's peek box does. With nothing typed, `Enter` or `→` opens the session.
   The reply completes as that session's own prompt would: `/` as its first word lists the slash

@@ -256,7 +256,7 @@ fn whole(text: &str, room: usize) -> (String, Option<PromptGap>) {
 
 /// Whether a character shows as itself. Not one that shows as nothing, turns the text around, looks
 /// like a plain space or line end and is none, or means something only here or in a later Unicode.
-fn seen(c: char) -> bool {
+pub fn seen(c: char) -> bool {
     use GeneralCategory as Is;
     match c {
         '\n' | '\t' | ' ' => return true,

@@ -697,6 +697,9 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         Some(_) => TAKE_BACK,
         None => DISMISS,
     });
+    if let Some(ask) = app.ask.as_ref().filter(|_| app.peek) {
+        return ask.footer(app.ask_has_next(), width.saturating_sub(2));
+    }
     if app.peek {
         let keys = if app.reply.is_empty() {
             "enter to open · space to close"
@@ -1056,6 +1059,11 @@ fn peek_body(s: &FleetSession, dismissed: bool, width: usize) -> Vec<Line<'stati
     }
     if let Some(c) = &s.info.cleaned {
         lines.push(Line::styled(truncate(c, width), grey()));
+    }
+    if super::allow::only_there(&s.info) {
+        let text = "Its permission prompt can only be answered in the session.";
+        let said = super::assistant::wrap(text, width);
+        lines.extend(said.into_iter().map(|l| Line::styled(l, grey())));
     }
     if let Some(c) = super::model::claude_line(&s.info) {
         lines.push(Line::styled(truncate(&c, width), grey()));
@@ -1638,6 +1646,7 @@ struct Model {
     /// None on the machines screen.
     list: Option<List>,
     peek: Option<Peek>,
+    ask: Option<super::allow::Drawn>,
     input: (Vec<Line<'static>>, (usize, usize)),
 }
 
@@ -1678,6 +1687,8 @@ pub struct Hit {
     ids: Vec<Option<RowId>>,
     /// What each line of the Assistant's screen is, and how wide the screen is.
     assistant: (Vec<Option<super::assistant::Sel>>, u16),
+    /// The choices under a permission prompt, line by line, and where those are.
+    ask: (Rect, Vec<Option<super::allow::Choice>>),
     pub links: Vec<Link>,
     /// Lines of the machines screen that don't fit.
     pub machines_overflow: usize,
@@ -1689,6 +1700,11 @@ impl Hit {
         let on = |l: &&Link| y == l.y && x >= l.x && x < l.x + l.text.chars().count() as u16;
         if let Some(l) = self.links.iter().find(on) {
             return Pointer::Link(l.url.clone());
+        }
+        let (at_ask, choices) = &self.ask;
+        if at_ask.contains((x, y).into()) {
+            let on = choices.get((y - at_ask.y) as usize).copied().flatten();
+            return on.map_or(Pointer::Nothing, Pointer::Ask);
         }
         if y < self.list.y || y >= self.list.bottom() {
             return Pointer::Nothing;
@@ -1712,8 +1728,14 @@ impl Hit {
 fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let _still = super::assistant::once::still();
     let width = area.width as usize;
-    let peeking = app.selected_session().filter(|_| app.peek);
     let inner_w = peek_inner(area.width);
+    let foot = foot_rows(app, area.width as usize);
+    let ask = app.ask.as_ref().filter(|_| app.peek).map(|a| {
+        let room = peek_room(area, foot).saturating_sub(2) as usize;
+        let next = app.ask_next_name();
+        a.draw(next.as_deref(), inner_w as usize, room, now, now_ms)
+    });
+    let peeking = app.selected_session().filter(|_| app.peek && ask.is_none());
     let peek_parts = peeking.map(|s| {
         let body = peek_body(s, app.dismissed(s).is_some(), inner_w as usize);
         (body, reply_lines(app, inner_w))
@@ -1735,6 +1757,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                 detail: c.detail.clone(),
             })
             .collect(),
+        None if ask.is_some() => Vec::new(),
         None => app.suggestions(),
     };
     // The reply's completions go in the peek box, under the reply line.
@@ -1751,7 +1774,8 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
         .as_ref()
-        .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
+        .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3)
+        .or(ask.as_ref().map(|a| a.lines.len() as u16 + 2));
     // What the Assistant mode's words can be completed with goes over the rows beside them.
     let over = app.mode == ViewMode::Assistant && choices.is_none();
     let areas = layout(
@@ -1765,6 +1789,9 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         list: areas.list,
         ..Hit::default()
     };
+    if let Some(a) = &ask {
+        hit.ask = (peek_block().inner(areas.peek), a.choices.clone());
+    }
     if app.mode == ViewMode::Machines {
         hit.machines_overflow =
             super::machines::overflow(app, width, areas.list.height as usize, now_ms);
@@ -1911,6 +1938,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         picked,
         list,
         peek,
+        ask,
         input,
     };
     (model, hit)
@@ -2054,44 +2082,56 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         }
     }
 
-    match m.peek {
-        Some(p) => {
-            frame.render_widget(peek_block(), a.peek);
-            frame.render_widget(Paragraph::new(p.body), p.text);
-            let (lines, (line, col)) = p.reply;
-            frame.render_widget(Paragraph::new(lines), p.reply_area);
-            if !p.suggestions.is_empty() && p.window > 0 {
-                frame.render_widget(
-                    Paragraph::new(suggestion_lines(
-                        &p.suggestions,
-                        app.sugg_index,
-                        p.window,
-                        p.suggestions_area.width as usize,
-                    )),
-                    p.suggestions_area,
-                );
-            }
-            let x = p.reply_area.x + col as u16;
-            frame.set_cursor_position((
-                x.min(p.reply_area.right().saturating_sub(1)),
-                p.reply_area.y + line as u16,
-            ));
+    if let (Some(d), Some(ask)) = (m.ask, &app.ask) {
+        let block = peek_block().border_style(Style::new().fg(AMBER));
+        let inner = block.inner(a.peek);
+        frame.render_widget(block, a.peek);
+        // Only what is all there counts as shown.
+        if inner.height as usize >= d.lines.len() {
+            ask.drew(&d, now);
         }
-        None => {
-            frame.render_widget(Paragraph::new(rule(area.width)), a.rule1);
-            let (lines, (cl, cc)) = m.input;
-            let skip = (cl + 1).saturating_sub(a.input.height as usize);
-            frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
-            let typed = app.mode != ViewMode::Assistant || app.assistant.on_line();
-            if !renaming_shown && typed && a.input.height > 0 {
-                let cursor_x = a.input.x + cc as u16;
-                let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
+        typed_at(frame, d.cursor, inner);
+        frame.render_widget(Paragraph::new(d.lines), inner);
+    } else {
+        match m.peek {
+            Some(p) => {
+                frame.render_widget(peek_block(), a.peek);
+                frame.render_widget(Paragraph::new(p.body), p.text);
+                let (lines, (line, col)) = p.reply;
+                frame.render_widget(Paragraph::new(lines), p.reply_area);
+                if !p.suggestions.is_empty() && p.window > 0 {
+                    frame.render_widget(
+                        Paragraph::new(suggestion_lines(
+                            &p.suggestions,
+                            app.sugg_index,
+                            p.window,
+                            p.suggestions_area.width as usize,
+                        )),
+                        p.suggestions_area,
+                    );
+                }
+                let x = p.reply_area.x + col as u16;
                 frame.set_cursor_position((
-                    cursor_x.min(a.input.right().saturating_sub(1)),
-                    cursor_y,
+                    x.min(p.reply_area.right().saturating_sub(1)),
+                    p.reply_area.y + line as u16,
                 ));
             }
-            frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
+            None => {
+                frame.render_widget(Paragraph::new(rule(area.width)), a.rule1);
+                let (lines, (cl, cc)) = m.input;
+                let skip = (cl + 1).saturating_sub(a.input.height as usize);
+                frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
+                let typed = app.mode != ViewMode::Assistant || app.assistant.on_line();
+                if !renaming_shown && typed && a.input.height > 0 {
+                    let cursor_x = a.input.x + cc as u16;
+                    let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
+                    frame.set_cursor_position((
+                        cursor_x.min(a.input.right().saturating_sub(1)),
+                        cursor_y,
+                    ));
+                }
+                frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
+            }
         }
     }
     if m.over && !m.suggestions.is_empty() {

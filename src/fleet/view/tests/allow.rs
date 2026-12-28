@@ -1,0 +1,881 @@
+//! Allow and Deny under a permission prompt ([`super::super::allow`]), as they are drawn and as the
+//! keys go.
+
+use serde_json::{json, Value};
+
+use super::super::allow::{Answer, Choice, Outcome};
+use super::super::app::{Action, Pointer};
+use super::*;
+use crate::fleet::prompt;
+use crate::fleet::proto::{capability, server_capability, AskedBefore, PermissionPrompt};
+
+/// A fleet with a prompt in each of three sessions: `p-cards`, `p-checkout` and `p-search`.
+struct Rig {
+    app: App,
+    now: Instant,
+    size: (u16, u16),
+}
+
+fn waiting(name: &str) -> FleetSession {
+    let mut s = sess("mini-2", name, SessionState::Blocked, 60, "approve Bash");
+    s.info.session_id = name.to_lowercase();
+    s.info.status = Some(SessionStatus::Waiting);
+    s.info.waiting_for = Some("permission prompt".into());
+    s.info.prompt_hooks = vec![format!("p-{}", s.info.session_id)];
+    s.info.cwd = "/home/me/shop".into();
+    s
+}
+
+fn snap() -> Snapshot {
+    let mut mini = machine("mini-2", "mini-2.local", true);
+    mini.capabilities = vec![capability::PROMPT_ANSWERS.into()];
+    Snapshot {
+        machines: vec![mini],
+        sessions: ["Cards", "Checkout", "Search"].map(waiting).to_vec(),
+        server_capabilities: vec![server_capability::PROMPT_ANSWERS.into()],
+        ..Snapshot::default()
+    }
+}
+
+fn call(tool: &str, input: Value) -> Value {
+    json!({"session_id": "s", "cwd": "/home/me/shop", "permission_mode": "default",
+        "hook_event_name": "PermissionRequest", "tool_name": tool, "tool_input": input})
+}
+
+fn bash(command: &str) -> Value {
+    call("Bash", json!({ "command": command }))
+}
+
+fn script() -> String {
+    let line = |n: usize| match n {
+        23 | 31 => format!("rm -rf \"$OUT/{n}\""),
+        n => format!("echo line-{n}"),
+    };
+    (1..=40).map(line).collect::<Vec<_>>().join("\n")
+}
+
+impl Rig {
+    fn of(snap: Snapshot, size: (u16, u16)) -> Rig {
+        let mut app = App::new(None);
+        app.connected = true;
+        app.set_snapshot(snap);
+        app.width = size.0;
+        app.select(&RowId::Session("cards".into()));
+        let now = Instant::now();
+        Rig { app, now, size }
+    }
+
+    /// The box open on the prompt of the first session, which asks `hook`, and there for a while.
+    fn asks(hook: &Value, size: (u16, u16)) -> Rig {
+        let mut r = Rig::of(snap(), size);
+        r.key(KeyCode::Char(' '));
+        r.answers_with(hook);
+        r.rest();
+        r
+    }
+
+    fn prompt(id: &str, hook: &Value) -> PermissionPrompt {
+        prompt::shown(hook, id, NOW - 60_000).unwrap()
+    }
+
+    /// The server's answer to what the view asks for next: another of the session's prompts, too.
+    fn answers_with(&mut self, hook: &Value) {
+        let (_, id) = self.app.ask_wanted(self.now).expect("it asks");
+        let all = vec![
+            Rig::prompt("p-other", &bash("other")),
+            Rig::prompt(&id, hook),
+        ];
+        self.app.ask_read(&id, Ok(all), self.now);
+    }
+
+    fn buffer(&self) -> ratatui::buffer::Buffer {
+        let (w, h) = self.size;
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| drop(render(f, &self.app, self.now, NOW)))
+            .unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn screen(&self) -> String {
+        let buf = self.buffer();
+        let row = |y| (0..self.size.0).map(|x| buf[(x, y)].symbol()).collect();
+        let rows: Vec<String> = (0..self.size.1).map(row).collect();
+        rows.join("\n")
+    }
+
+    /// The box's own rows, without its border.
+    fn boxed(&self) -> Vec<String> {
+        let screen = self.screen();
+        let rows = screen.lines().filter_map(|l| l.strip_prefix("│ "));
+        rows.map(|l| l.trim_end_matches('│').trim_end().to_owned())
+            .collect()
+    }
+
+    fn footer(&self) -> String {
+        let screen = self.screen();
+        screen.lines().last().unwrap().trim().to_owned()
+    }
+
+    /// Drawn, and long enough for the owner to have seen it.
+    fn rest(&mut self) {
+        self.screen();
+        self.now += Duration::from_millis(600);
+    }
+
+    /// One key, with no frame drawn after it.
+    fn press(&mut self, code: KeyCode) -> Action {
+        self.app
+            .handle_key(KeyEvent::new(code, KeyModifiers::NONE), self.now)
+    }
+
+    /// One key, and what it changed drawn.
+    fn key(&mut self, code: KeyCode) -> Action {
+        let a = self.press(code);
+        self.screen();
+        a
+    }
+
+    fn sent(&mut self, code: KeyCode) -> Answer {
+        match self.key(code) {
+            Action::Prompt(a, _) => a,
+            a => panic!("nothing was sent: {a:?}\n{}", self.screen()),
+        }
+    }
+
+    fn has(&self, text: &str) -> bool {
+        self.boxed().join(" ").contains(text)
+    }
+
+    fn picked(&self) -> Option<String> {
+        let rows = self.boxed();
+        rows.iter()
+            .find_map(|l| l.strip_prefix("❯ ").map(str::to_owned))
+    }
+
+    /// Take the prompt `id` off the list, as when it was answered.
+    fn gone(&mut self, session: &str, then: impl Fn(&mut SessionInfo)) {
+        let mut s = self.app.snap.clone();
+        for x in s
+            .sessions
+            .iter_mut()
+            .filter(|s| s.info.session_id == session)
+        {
+            x.info.prompt_hooks.clear();
+            x.info.status = Some(SessionStatus::Busy);
+            x.info.state = SessionState::Working;
+            x.info.waiting_for = None;
+            then(&mut x.info);
+        }
+        self.app.set_snapshot(s);
+    }
+}
+
+#[test]
+fn a_short_command_looks_like_this() {
+    let mut hook = bash("./gradlew :app:testDebugUnitTest --tests '*CardTest*'");
+    hook["tool_input"]["description"] = json!("Run the card tests");
+    let mut r = Rig::of(snap(), (49, 40));
+    r.key(KeyCode::Char(' '));
+    let (_, id) = r.app.ask_wanted(r.now).unwrap();
+    let mut p = Rig::prompt(&id, &hook);
+    p.asked_before = Some(AskedBefore {
+        times: 2,
+        allowed_at: Some(NOW - 240_000),
+    });
+    r.app.ask_read(&id, Ok(vec![p]), r.now);
+    let want = "\
+Cards wants to run a command
+1 of 3 · 3rd time in 10 min, the same as you
+allowed 4m ago
+
+./gradlew :app:testDebugUnitTest --tests
+'*CardTest*'
+
+It says: Run the card tests
+
+  Allow once
+  Deny
+  Open the session ↗";
+    assert_eq!(r.boxed().join("\n"), want);
+    assert_eq!(r.footer(), "↓ to choose · esc to close");
+    let buf = r.buffer();
+    let (x, y) = find(&buf, "╭");
+    assert_eq!(buf[(x, y)].fg, super::super::ui::AMBER);
+    r.rest();
+    r.key(KeyCode::Down);
+    assert_eq!(r.picked().as_deref(), Some("Allow once"));
+    assert_eq!(r.footer(), "enter to allow once · esc to close");
+    r.size.0 = 100;
+    assert_eq!(
+        r.footer(),
+        "enter to allow once · ↑/↓ to choose · esc to close"
+    );
+}
+
+/// There is no undo: Enter alone, a letter or a number never answers, also not in a prompt that has
+/// only just come up.
+#[test]
+fn nothing_is_picked_at_the_start_and_nothing_but_a_choice_and_enter_answers() {
+    let hook = bash("git push");
+    let mut r = Rig::asks(&hook, (100, 40));
+    assert_eq!(r.picked(), None);
+    let keys = "yYaA123nd".chars().map(KeyCode::Char);
+    let others = [KeyCode::Enter, KeyCode::Right, KeyCode::Tab, KeyCode::Home];
+    for k in keys.chain(others).chain([KeyCode::Char(' ')]) {
+        assert_eq!(r.key(k), Action::None, "{k:?}");
+        assert_eq!(r.picked(), None, "{k:?}");
+        assert!(r.app.peek && r.has("Allow once"), "{k:?}");
+    }
+    r.key(KeyCode::Down);
+    let a = r.sent(KeyCode::Enter);
+    let want = Answer {
+        session: "cards".into(),
+        id: "p-cards".into(),
+        digest: prompt::digest(&hook).unwrap(),
+        allow: true,
+        words: None,
+    };
+    assert_eq!(a, want);
+    // On its way: once is enough.
+    assert!(r.has("Allow once  sent…") && !r.has("Deny"));
+    for k in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+        assert_eq!(r.key(k), Action::None);
+    }
+    assert!(!r.has("not taken it yet"));
+    r.now += Duration::from_secs(4);
+    assert!(r.has("the session has not taken it yet"));
+
+    // Keys typed for what was there before.
+    let mut r = Rig::of(snap(), (100, 40));
+    r.key(KeyCode::Char(' '));
+    r.answers_with(&hook);
+    for k in [KeyCode::Down, KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+        assert_eq!(r.press(k), Action::None, "it was never drawn");
+    }
+    r.screen();
+    for k in [KeyCode::Down, KeyCode::Enter] {
+        assert_eq!(r.key(k), Action::None, "just drawn");
+    }
+    r.rest();
+    assert!(matches!(r.key(KeyCode::Enter), Action::Prompt(..)));
+}
+
+#[test]
+fn allow_can_be_picked_only_once_the_last_line_was_in_sight() {
+    for size in [(49, 41), (100, 40), (60, 30)] {
+        let mut r = Rig::asks(&bash(&script()), size);
+        assert!(r.has("Allow once   after the last line"), "{}", r.screen());
+        assert!(r.has("2 lines delete: 23, 31"));
+        assert_eq!(r.footer(), "↓ to read on · ↑ to Deny · esc to close");
+        assert!(r.has(" 1 echo line-1 "), "{}", r.screen());
+        // From the top, Deny is one key away; what is after it isn't Allow.
+        r.key(KeyCode::Up);
+        assert!(r.picked().unwrap().starts_with("Deny"));
+        r.key(KeyCode::Down);
+        assert_eq!(r.picked().as_deref(), Some("Open the session ↗"));
+        r.key(KeyCode::Up);
+        r.key(KeyCode::Up);
+        assert_eq!(r.picked(), None);
+        // Many keys and no frame: nobody saw those lines.
+        for _ in 0..100 {
+            r.press(KeyCode::Down);
+        }
+        r.press(KeyCode::Up);
+        assert_eq!(r.press(KeyCode::Enter), Action::None);
+        for _ in 0..100 {
+            r.press(KeyCode::PageUp);
+            r.press(KeyCode::Up);
+        }
+        assert!(r.has("Allow once   after the last line"), "{}", r.screen());
+
+        let mut r = Rig::asks(&bash(&script()), size);
+        let mut seen = 0;
+        while r.picked().is_none() {
+            let last = r.has("40 echo line-40");
+            assert_eq!(r.has("after the last line"), !last, "{}", r.screen());
+            r.key(KeyCode::Down);
+            seen += 1;
+            assert!(seen < 60, "{}", r.screen());
+        }
+        // The line after the end is Allow, and it says what it holds.
+        let allow = "Allow once, with the 2 deletes";
+        assert_eq!(r.picked().as_deref(), Some(allow));
+        assert!(r.has("of 40 · the end"));
+        assert!(r
+            .footer()
+            .starts_with("enter to allow once, with the 2 deletes"));
+        // Back at the top it still was read.
+        r.key(KeyCode::Up);
+        (0..60).for_each(|_| drop(r.key(KeyCode::PageUp)));
+        assert!(r.has(" 1 echo line-1 ") && r.has(allow));
+    }
+    // Two clicks or keys in one frame are one answer.
+    let mut r = Rig::asks(&bash("ls"), (100, 34));
+    assert!(matches!(
+        r.app.ask_choose(Choice::Allow, r.now),
+        Action::Prompt(..)
+    ));
+    for c in [Choice::Allow, Choice::Deny, Choice::Open] {
+        assert_eq!(r.app.ask_choose(c, r.now), Action::None);
+    }
+    // By the page, too.
+    let mut r = Rig::asks(&bash(&script()), (100, 34));
+    for n in 0.. {
+        if r.has("the end") {
+            break;
+        }
+        assert!(r.has("after the last line") && n < 20);
+        r.key(KeyCode::Char(' '));
+    }
+    r.key(KeyCode::Down);
+    assert!(r.sent(KeyCode::Enter).allow);
+}
+
+/// However fast the wheel turns, the call goes by on the screen, all of it.
+#[test]
+fn many_turns_of_the_wheel_in_one_frame_skip_nothing() {
+    use crossterm::event::MouseEventKind;
+    let long: Vec<String> = (1..=300).map(|n| format!("echo line-{n}.")).collect();
+    let mut r = Rig::asks(&bash(&long.join("\n")), (49, 40));
+    let mut seen = String::new();
+    for _ in 0..30 {
+        seen += &r.screen();
+        assert_eq!(r.has("after the last line"), !seen.contains("line-300."));
+        for _ in 0..500 {
+            r.app
+                .handle_mouse(MouseEventKind::ScrollDown, Pointer::Nothing, r.now);
+        }
+    }
+    for n in 1..=300 {
+        assert!(seen.contains(&format!("line-{n}.")), "line {n}");
+    }
+    assert!(!r.has("after the last line"));
+}
+
+/// Another size of the window may put what the session says into the part that scrolls.
+#[test]
+fn what_was_read_stays_read_in_a_window_of_another_size() {
+    let mut hook = bash(&script());
+    hook["tool_input"]["description"] = json!(format!("{}the-end", "word ".repeat(12)));
+    let mut r = Rig::asks(&hook, (49, 40));
+    assert!(r.has("the-end"));
+    while r.has("after the last line") {
+        r.key(KeyCode::Down);
+    }
+    for h in 20..60 {
+        r.size.1 = h;
+        r.screen();
+        for _ in 0..80 {
+            r.key(KeyCode::PageDown);
+        }
+        let small = r.has("Make the window larger");
+        assert!(
+            small || (!r.has("after the last line") && r.has("the-end")),
+            "{h}\n{}",
+            r.screen()
+        );
+    }
+}
+
+/// A window that shows less of it shows no Allow, and one that is made larger asks for it to be read.
+#[test]
+fn a_window_that_is_too_small_answers_nothing() {
+    for h in (3..60).step_by(3) {
+        for w in [20, 49] {
+            let mut r = Rig::asks(&bash(&script()), (w, h));
+            for _ in 0..40 {
+                r.key(KeyCode::PageDown);
+            }
+            r.key(KeyCode::Down);
+            // What was sent was on the screen to its end, and so was the choice.
+            let screen = r.screen();
+            if let Action::Prompt(a, _) = r.key(KeyCode::Enter) {
+                assert!(a.allow, "{w}x{h}");
+                assert!(screen.contains("❯ Allow once"), "{w}x{h}\n{screen}");
+                assert!(screen.contains("line-40"), "{w}x{h}\n{screen}");
+            } else {
+                assert!(h < 30, "{w}x{h}\n{screen}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_call_that_cant_be_shown_whole_has_no_allow() {
+    let long = format!("python3 - <<'EOF'\n{}", "x = 1\n".repeat(8000));
+    for (command, why) in [
+        (long.as_str(), "Too long to show whole here"),
+        ("rm a\u{200b}b", "It has characters that don't show"),
+        ("API_KEY=FAKE123456 x", "is hidden"),
+    ] {
+        let mut r = Rig::asks(&bash(command), (49, 40));
+        assert!(r.has(why), "{}", r.screen());
+        assert!(!r.has("Allow"), "{}", r.screen());
+        r.key(KeyCode::Up);
+        assert!(r.picked().unwrap().starts_with("Deny"));
+        assert_eq!(r.app.ask_choose(Choice::Allow, r.now), Action::None);
+        assert!(!r.sent(KeyCode::Enter).allow);
+    }
+    // How many lines it has isn't known, so it isn't said.
+    let r = Rig::asks(&bash(&long), (49, 40));
+    let count = r.boxed().into_iter().find(|l| l.starts_with("lines 1-"));
+    assert!(count.unwrap().ends_with("+ · ↓ reads on"));
+    let r = Rig::asks(&bash("rm a\u{200b}b"), (49, 40));
+    assert!(r.has("rm a<U+200B>b") && !r.has("look like"));
+    let buf = r.buffer();
+    let (x, y) = find(&buf, "<U+200B>");
+    assert_eq!(buf[(x, y)].bg, super::super::ui::AMBER);
+    // The way to the session is first there.
+    let rows = r.boxed();
+    let at = |t: &str| rows.iter().position(|l| l.trim() == t).unwrap();
+    assert!(at("Open the session ↗") < at("Deny"));
+}
+
+#[test]
+fn letters_that_may_only_look_like_others_are_marked() {
+    let mut hook = bash("curl p\u{430}ypal.com");
+    let r = Rig::asks(&hook, (100, 40));
+    assert!(r.has("1 letter may only look like another."));
+    let buf = r.buffer();
+    let (x, y) = find(&buf, "\u{430}");
+    assert_eq!(buf[(x, y)].bg, super::super::ui::AMBER);
+    assert_ne!(buf[(x - 1, y)].bg, super::super::ui::AMBER);
+
+    // In a line further on, and at the very start of a row.
+    let two = format!("ls\necho {}\u{435}x", "y".repeat(60));
+    let r = Rig::asks(&bash(&two), (49, 40));
+    let buf = r.buffer();
+    let marks = buf
+        .content
+        .iter()
+        .filter(|c| c.bg == super::super::ui::AMBER);
+    let marks: Vec<_> = marks.map(|c| c.symbol()).collect();
+    assert_eq!(marks, ["\u{435}"]);
+
+    let r = Rig::asks(&bash(&"é1 ".repeat(201)), (100, 60));
+    assert!(r.has("200 letters may only look like others, and more, not marked."));
+
+    hook = call("mcp__sh\u{43e}p__refund", json!({"\u{430}mount": 5}));
+    hook["cwd"] = json!("/home/me/sh\u{43e}p");
+    let r = Rig::asks(&hook, (100, 40));
+    let parts = "A letter in the tool's name and the folder and a field's name may only look like";
+    assert!(r.has(parts), "{}", r.screen());
+    assert!(r.has("Cards wants to use mcp__sh\u{43e}p__refund"));
+    assert!(r.has("in ~/sh\u{43e}p") && r.has("\u{430}mount: 5"));
+    let buf = r.buffer();
+    for part in ["mcp__", "~/sh", "\u{430}mount"] {
+        let (x, y) = find(&buf, part);
+        assert_eq!(buf[(x, y)].bg, super::super::ui::AMBER, "{part}");
+    }
+    let far = format!("ls{}; rm x", " ".repeat(300));
+    let r = Rig::asks(&bash(&far), (100, 40));
+    assert!(r.has("It has a long blank stretch: more comes after."));
+}
+
+/// Every field of the call, what the session says included: an Allow is for all of it.
+#[test]
+fn all_of_a_call_is_there() {
+    let hook = call(
+        "Bash",
+        json!({"command": "ls", "timeout": 5, "n": "5", "run_in_background": true,
+            "list": ["a\nb"], "blank": "", "note": "one\ntwo", "description": "Look"}),
+    );
+    let mut r = Rig::asks(&hook, (100, 50));
+    let want = "\
+ls
+timeout: 5
+n: \"5\"
+run_in_background: true
+list: [\"a\\nb\"]
+blank: (empty)
+
+note:
+ 1 one
+ 2 two
+
+It says: Look";
+    assert!(r.boxed().join("\n").contains(want), "{}", r.screen());
+
+    // Too long to be under the call, it is read with it.
+    let mut long = bash("ls");
+    long["tool_input"]["description"] = json!(format!("{}the-end", "word ".repeat(200)));
+    r = Rig::asks(&long, (49, 36));
+    assert!(r.has("after the last line") && !r.has("the-end"));
+    while !r.has("the end") {
+        r.key(KeyCode::Down);
+    }
+    assert!(r.has("the-end") && !r.has("after the last line"));
+
+    let mut sub = call(
+        "Edit",
+        json!({"file_path": "/w/a.rs", "old_string": "a", "new_string": "b"}),
+    );
+    sub["agent_id"] = json!("a1");
+    sub["agent_type"] = json!("general-purpose");
+    let r = Rig::asks(&sub, (100, 40));
+    assert!(r.has("Cards wants to change a file"));
+    assert!(r.has("1 of 3 · asked by its subagent general-purpose"));
+    let whole = "/w/a.rs\nold_string: a\nnew_string: b";
+    assert!(r.boxed().join("\n").contains(whole));
+}
+
+#[test]
+fn a_deny_takes_words_and_no_allow_goes_with_them() {
+    let mut r = Rig::asks(&bash("git push"), (49, 40));
+    r.key(KeyCode::Up);
+    assert!(r.has("❯ Deny  a few words for it, or none"));
+    assert!(r.footer().starts_with("enter to deny ·"));
+    for c in "not 1 on main".chars() {
+        assert_eq!(r.key(KeyCode::Char(c)), Action::None);
+    }
+    assert!(r.has("❯ Deny  not 1 on main"));
+    assert_eq!(r.footer(), "enter to deny with these words · esc to close");
+    assert!(r.has("Allow once   not with words for a Deny"));
+    // Up from there is no Allow.
+    r.key(KeyCode::Up);
+    assert_eq!(r.picked(), None);
+    assert_eq!(r.app.ask_choose(Choice::Allow, r.now), Action::None);
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+    r.key(KeyCode::Down);
+    assert!(r.has("❯ Deny  not 1 on main"));
+    r.app.paste(", use a\nbranch\u{1b}", r.now);
+    let a = r.sent(KeyCode::Enter);
+    assert_eq!(a.words.as_deref(), Some("not 1 on main, use a branch"));
+    assert!(!a.allow && r.app.reply.is_empty());
+
+    // Pasted text goes nowhere else, and never answers.
+    let mut r = Rig::asks(&bash("git push"), (49, 40));
+    r.app.paste("yes\n", r.now);
+    r.app.add_image("/x.png".into(), r.now);
+    assert!(r.app.reply.is_empty() && r.app.input.is_empty() && r.picked().is_none());
+    r.key(KeyCode::Up);
+    assert_eq!(r.sent(KeyCode::Enter).words, None);
+    // No more than the server takes.
+    let mut r = Rig::asks(&bash("git push"), (100, 60));
+    r.key(KeyCode::Up);
+    r.app.paste(&"x".repeat(3000), r.now);
+    r.press(KeyCode::Char('y'));
+    r.size.1 = 90;
+    r.screen();
+    assert_eq!(r.sent(KeyCode::Enter).words.unwrap().len(), 2000);
+}
+
+/// The box stays, without its choices, and the next prompt comes only after Enter.
+#[test]
+fn a_prompt_answered_meanwhile_loses_its_choices() {
+    let mut r = Rig::asks(&bash("git push"), (49, 40));
+    r.key(KeyCode::Down);
+    r.gone("cards", |_| {});
+    let want = "\
+Cards wanted to run a command
+1 of 3
+
+git push
+
+It was answered there already.
+Nothing was sent from here.
+
+❯ Next: Checkout";
+    assert_eq!(r.boxed().join("\n"), want);
+    assert_eq!(r.footer(), "enter for the next · esc to close");
+    for c in [Choice::Allow, Choice::Deny, Choice::Open] {
+        assert_eq!(r.app.ask_choose(c, r.now), Action::None);
+    }
+    assert_eq!(r.key(KeyCode::Down), Action::None);
+    // Enter, meant for Allow, sends nothing: it shows the next, with nothing picked.
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+    r.answers_with(&bash("ls"));
+    assert!(r.has("Checkout wants to run a command") && r.has("1 of 2"));
+    assert_eq!(r.picked(), None);
+    assert_eq!(r.app.selected, Some(RowId::Session("checkout".into())));
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+
+    // Never more than the list tells.
+    type Then = fn(&mut SessionInfo);
+    let still: Then = |s| {
+        s.status = Some(SessionStatus::Waiting);
+        s.waiting_for = Some("permission prompt".into());
+    };
+    let done: Then = |s| {
+        s.status = Some(SessionStatus::Idle);
+        s.state = SessionState::Done;
+    };
+    for (then, why) in [
+        (still, "It can only be answered in the session now."),
+        (done, "It no longer waits here."),
+    ] {
+        let mut r = Rig::asks(&bash("git push"), (100, 40));
+        r.gone("cards", then);
+        assert!(r.has(why) && !r.has("answered there already"), "{why}");
+    }
+    let mut r = Rig::asks(&bash("git push"), (100, 40));
+    r.app.set_snapshot(Snapshot::default());
+    assert!(r.has("The session is gone from the list.") && !r.has("Next"));
+    assert_eq!(r.footer(), "esc to close");
+    // A subagent's: the session shows it itself then, which the list says later.
+    let mut hook = bash("git push");
+    hook["agent_id"] = json!("a1");
+    let mut r = Rig::asks(&hook, (100, 40));
+    r.gone("cards", |_| {});
+    assert!(r.has("It no longer waits here."));
+    // The session is gone from the server's answer, before the list says so.
+    let mut r = Rig::of(snap(), (100, 40));
+    r.key(KeyCode::Char(' '));
+    r.app.ask_wanted(r.now).unwrap();
+    r.app.ask_read("p-cards", Ok(vec![]), r.now);
+    assert!(r.has("It no longer waits here.") && !r.has("Allow"));
+}
+
+#[test]
+fn what_came_of_an_answer_is_said_over_the_next_prompt() {
+    let answer = |r: &mut Rig, deny: bool, words: &str| {
+        r.key(if deny { KeyCode::Up } else { KeyCode::Down });
+        r.app.paste(words, r.now);
+        r.sent(KeyCode::Enter)
+    };
+    for (deny, words, said) in [
+        (false, "", "✓ Cards allowed once · taken, it works again"),
+        (true, "", "✓ Cards denied · taken"),
+        (true, "no", "✓ Cards denied, with your words · taken"),
+    ] {
+        let mut r = Rig::asks(&bash("git push"), (100, 40));
+        let a = answer(&mut r, deny, words);
+        // The list has it off before the answer is here: the box waits for that.
+        r.gone("cards", |_| {});
+        assert!(r.has("sent…"));
+        r.app.ask_answered(&a, "Cards", Outcome::Taken, r.now);
+        // Keys typed ahead answer nothing that nobody saw.
+        for k in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+            assert_eq!(r.press(k), Action::None);
+        }
+        r.answers_with(&bash(&script()));
+        for k in [KeyCode::Up, KeyCode::Enter, KeyCode::Up] {
+            assert_eq!(r.press(k), Action::None);
+        }
+        let rows = r.boxed();
+        assert_eq!(rows[0], said);
+        assert!(rows[1].starts_with("───"));
+        assert_eq!(rows[2], "Checkout wants to run a command");
+        assert!(rows[3].starts_with("1 of 2"), "{}", rows[3]);
+        assert_eq!(r.picked(), None);
+    }
+    let because = Outcome::NotSent("the fleet server can't be reached.".into());
+    for (outcome, said, over) in [
+        (
+            Outcome::Late,
+            "– Cards: it was answered there already. Yours was not used.",
+            true,
+        ),
+        (
+            Outcome::Gone,
+            "– Cards: it no longer waits there. Yours was not used.",
+            true,
+        ),
+        (
+            Outcome::NoHook,
+            "✗ Cards: not taken. It may still stand: answer it in the session.",
+            true,
+        ),
+        (
+            Outcome::Offline,
+            "✗ Cards: not taken, mini-2 can't be reached. Nothing was sent.",
+            false,
+        ),
+        (
+            Outcome::Unsupported,
+            "– Cards: answer it there, mini-2 takes no answers from here.",
+            false,
+        ),
+        (
+            Outcome::Moving,
+            "✗ Cards: not taken, it is moving to another machine.",
+            false,
+        ),
+        (
+            Outcome::Unsure,
+            "– Cards: sent, but nothing shows that it was taken. Look there first.",
+            false,
+        ),
+        (
+            because,
+            "✗ Cards: nothing was sent, the fleet server can't be reached.",
+            false,
+        ),
+    ] {
+        let mut r = Rig::asks(&bash("git push"), (100, 40));
+        let a = answer(&mut r, false, "");
+        r.app.ask_answered(&a, "Cards", outcome.clone(), r.now);
+        r.answers_with(&bash("git push"));
+        assert_eq!(r.boxed()[0], said);
+        // One that still stands is there again, from the start.
+        let next = if over { "Checkout" } else { "Cards" };
+        assert_eq!(r.boxed()[2], format!("{next} wants to run a command"));
+        assert_eq!(r.picked(), None, "{outcome:?}");
+    }
+    // The last one: only what came of it is left, and Enter does nothing.
+    let mut one = snap();
+    one.sessions.truncate(1);
+    let mut r = Rig::of(one, (100, 40));
+    r.key(KeyCode::Char(' '));
+    r.answers_with(&bash("git push"));
+    r.rest();
+    let a = answer(&mut r, false, "");
+    r.app.ask_answered(&a, "Cards", Outcome::Taken, r.now);
+    assert_eq!(r.boxed(), ["✓ Cards allowed once · taken, it works again"]);
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+    assert_eq!(r.footer(), "esc to close");
+    // Closed before the answer came: it is said all the same.
+    let mut r = Rig::asks(&bash("git push"), (100, 40));
+    let a = answer(&mut r, false, "");
+    r.key(KeyCode::Esc);
+    assert!(!r.app.peek && r.app.ask.is_none());
+    r.app.ask_answered(&a, "Cards", Outcome::Late, r.now);
+    let said = r.app.status_now(r.now).unwrap().text.clone();
+    assert!(said.contains("Yours was not used."), "{said}");
+}
+
+#[test]
+fn a_click_on_a_choice_is_that_choice_and_enter() {
+    let mut r = Rig::of(snap(), (100, 40));
+    r.key(KeyCode::Char(' '));
+    r.answers_with(&bash("git push"));
+    let at = |r: &Rig, text: &str| {
+        let (x, y) = find(&r.buffer(), text);
+        let area = ratatui::layout::Rect::new(0, 0, r.size.0, r.size.1);
+        super::super::ui::hit(&r.app, area, r.now, NOW).at(x, y)
+    };
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let allow = at(&r, "Allow once");
+    assert_eq!(allow, Pointer::Ask(Choice::Allow));
+    assert_eq!(r.app.handle_mouse(down, allow.clone(), r.now), Action::None);
+    r.rest();
+    let on_call = at(&r, "git push");
+    assert_eq!(on_call, Pointer::Nothing);
+    assert!(matches!(
+        r.app.handle_mouse(down, allow, r.now),
+        Action::Prompt(a, _) if a.allow
+    ));
+
+    // The wheel reads on; a choice that isn't there yet can't be clicked.
+    let mut r = Rig::asks(&bash(&script()), (100, 40));
+    assert_eq!(at(&r, "Allow once"), Pointer::Nothing);
+    for _ in 0..60 {
+        r.app
+            .handle_mouse(MouseEventKind::ScrollDown, Pointer::Nothing, r.now);
+        r.screen();
+    }
+    assert_eq!(r.picked(), None);
+    assert_eq!(at(&r, "Allow once"), Pointer::Ask(Choice::Allow));
+    r.key(KeyCode::Down);
+    r.key(KeyCode::Down);
+    r.key(KeyCode::Down);
+    assert!(matches!(r.key(KeyCode::Enter), Action::Attach(s) if s.info.session_id == "cards"));
+}
+
+/// The next prompt comes up by a click on its name too, with nothing picked.
+#[test]
+fn a_click_goes_on_to_the_next_prompt() {
+    let mut r = Rig::asks(&bash("git push"), (100, 40));
+    assert_eq!(r.app.ask_choose(Choice::Next, r.now), Action::None);
+    assert!(r.has("Cards wants to run a command"));
+    r.gone("cards", |_| {});
+    let (x, y) = find(&r.buffer(), "Next: Checkout");
+    let area = ratatui::layout::Rect::new(0, 0, r.size.0, r.size.1);
+    let next = super::super::ui::hit(&r.app, area, r.now, NOW).at(x, y);
+    assert_eq!(next, Pointer::Ask(Choice::Next));
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let down = MouseEventKind::Down(MouseButton::Left);
+    assert_eq!(r.app.handle_mouse(down, next, r.now), Action::None);
+    r.answers_with(&bash("ls"));
+    assert!(r.has("Checkout wants to run a command"));
+    assert_eq!(r.picked(), None);
+}
+
+/// Without both sides knowing how, there is the way to the session, as ever.
+#[test]
+fn where_it_cant_be_answered_the_box_is_the_old_one() {
+    for which in 0..4 {
+        let mut s = snap();
+        match which {
+            0 => s.server_capabilities = vec!["prompt_answers".into()],
+            1 => s.machines[0].capabilities = vec!["prompt_answers".into()],
+            2 => s.sessions[0].info.prompt_hooks.clear(),
+            _ => s.sessions[0].offline_since = Some(NOW - 1000),
+        }
+        let mut r = Rig::of(s, (100, 40));
+        r.key(KeyCode::Char(' '));
+        assert!(r.app.peek && r.app.ask.is_none(), "{which}");
+        assert_eq!(r.app.ask_wanted(r.now), None);
+        assert!(r.has("❯ reply") && !r.has("Allow"), "{which}");
+        let there = r.has("Its permission prompt can only be answered in the session.");
+        assert_eq!(there, which == 2, "{which}");
+    }
+}
+
+/// A prompt that comes up while a reply is being typed takes nothing away.
+#[test]
+fn a_reply_being_typed_stays() {
+    let mut s = snap();
+    s.sessions[0].info.prompt_hooks.clear();
+    let mut r = Rig::of(s, (100, 40));
+    r.key(KeyCode::Char(' '));
+    r.key(KeyCode::Char('a'));
+    r.app.set_snapshot(snap());
+    assert!(r.app.ask.is_none() && r.has("❯ a"));
+    r.key(KeyCode::Backspace);
+    assert!(r.app.ask.is_some());
+}
+
+#[test]
+fn a_prompt_that_cant_be_read_is_asked_for_again() {
+    let mut r = Rig::of(snap(), (100, 40));
+    r.key(KeyCode::Char(' '));
+    assert!(r.has("reading what it asks…"));
+    assert!(r.app.ask_wanted(r.now).is_some());
+    assert_eq!(r.app.ask_wanted(r.now), None, "once");
+    r.app.ask_read("p-other", Err("no".into()), r.now);
+    assert!(r.has("reading what it asks…"), "another one's");
+    r.app.ask_read("p-cards", Err("it is away".into()), r.now);
+    assert!(r.has("What it asks could not be read: it is away"));
+    assert_eq!(r.app.ask_wanted(r.now), None);
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+    r.now += Duration::from_secs(6);
+    r.answers_with(&bash("git push"));
+    assert!(r.has("Allow once"));
+    // Nothing is sent into nowhere.
+    r.rest();
+    r.app.connected = false;
+    r.key(KeyCode::Down);
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+    assert!(!r.has("sent…"));
+}
+
+/// A link to a session that stands at a prompt opens the box, not the session.
+#[test]
+fn a_link_to_a_session_at_a_prompt_opens_the_box() {
+    let mut r = Rig::of(snap(), (100, 40));
+    r.app.select(&RowId::Session("cards".into()));
+    for (id, asks) in [("checkout", true), ("search", false)] {
+        if !asks {
+            r.gone(id, |_| {});
+        }
+        r.app.peek = false;
+        r.app.ask = None;
+        let from = r.app.snap.sessions[0].clone();
+        let end = super::super::relay::End::Open(id.into());
+        r.app.follow(&from, &end, Vec::new());
+        let a = r.app.open_linked(r.now);
+        assert_eq!(matches!(a, Action::Attach(_)), !asks, "{id}");
+        assert_eq!(
+            r.app.ask.as_ref().map(|a| a.session.as_str()),
+            asks.then_some(id)
+        );
+    }
+    // On the way back it is the session that was left.
+    let from = r.app.snap.sessions[2].clone();
+    let back = vec!["cards".into()];
+    r.app
+        .follow(&from, &super::super::relay::End::Returned, back);
+    assert!(matches!(r.app.open_linked(r.now), Action::Attach(_)));
+}

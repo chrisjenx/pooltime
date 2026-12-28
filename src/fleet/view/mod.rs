@@ -1,5 +1,6 @@
 //! The fleet view: a terminal copy of Claude Code's agent view over every machine's sessions.
 
+pub mod allow;
 pub mod app;
 pub mod assistant;
 pub mod attach_pty;
@@ -172,6 +173,17 @@ enum Msg {
     },
     /// The server's word on whether the owner now drives a session.
     AssistantDriving { session_id: String, on: bool },
+    /// What a session's permission prompts ask, for the one with this id, or why that couldn't be read.
+    PromptRead {
+        id: String,
+        got: Result<Vec<crate::fleet::proto::PermissionPrompt>, String>,
+    },
+    /// What came of the owner's answer to a prompt of the session `name`.
+    PromptAnswered {
+        answer: allow::Answer,
+        name: String,
+        outcome: allow::Outcome,
+    },
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -576,6 +588,14 @@ fn ui_turns(
             });
         }
 
+        if let Some((session_id, id)) = app.ask_wanted(now) {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let got = c.prompts(&session_id).await.map_err(|e| refusal(&e));
+                let _ = tx.send(Msg::PromptRead { id, got });
+            });
+        }
+
         if let Some(req) = app.assistant_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
@@ -764,6 +784,18 @@ fn ui_turns(
             // Shown at once; sent once the keys stop ([`coalesce`]).
             Action::Reorder(changes) => places.reorder(changes, now),
             Action::MovePin(s, to) => places.move_pin(s, to, now),
+            Action::Prompt(answer, name) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                // Waited for when the view is quit.
+                answers.push(rt.spawn(async move {
+                    let outcome = c.answer_prompt(&answer).await;
+                    let _ = tx.send(Msg::PromptAnswered {
+                        answer,
+                        name,
+                        outcome,
+                    });
+                }));
+            }
             Action::Reply(s, text, images) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
@@ -1639,6 +1671,12 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                 };
                 app.set_status(text, false, now);
             }
+            Msg::PromptRead { id, got } => app.ask_read(&id, got, now),
+            Msg::PromptAnswered {
+                answer,
+                name,
+                outcome,
+            } => app.ask_answered(&answer, &name, outcome, now),
             Msg::Started {
                 client_ref,
                 text,

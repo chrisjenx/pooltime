@@ -14,6 +14,7 @@ use crate::fleet::proto::{
     FleetSession, MachineInfo, PrInfo, Repo, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
 
+mod allow;
 mod flags;
 
 const NOW: u64 = 1_800_000_000_000;
