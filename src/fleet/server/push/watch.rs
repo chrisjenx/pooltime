@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use super::remind::Wait;
 use crate::config::PushEvent;
 use crate::fleet::proto::{
-    ActivityKind, FlagSource, FleetSession, NeedsYou, SessionInfo, SessionState, SessionStatus,
-    Snapshot,
+    ActivityKind, FlagSource, FleetSession, NeedsYou, SessionInfo, SessionState, Snapshot,
 };
+use crate::fleet::server::covers;
 
 /// A session that has just started needing its owner (a question or a flag), or just finished.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,11 +29,37 @@ pub struct Transition {
 /// coming back unchanged is no news.
 pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(3600);
 
-/// Waiting for an answer: blocked, or working with Claude Code's status `waiting`. Mirrors the
-/// phone app's `WaitingWatcher` (which looks at `blocked`).
+/// A flag its agent raised this shortly before or after the first question came on its board is the
+/// same news: one push tells of both.
+const SAME_NEWS: Duration = Duration::from_secs(2 * 60);
+
+/// A board that is stale or gone for less than this still waits, as far as a phone shows: it is
+/// being written, its session moved, or its machine just woke.
+const BOARD_AWAY: Duration = Duration::from_secs(5 * 60);
+
+/// Waiting for an answer from its owner: blocked, or working with Claude Code's status `waiting`
+/// ([`covers::asks`]), and no other session has the question on its board
+/// ([`SessionInfo::with`]). Mirrors the phone app's `WaitingWatcher` (which looks at `blocked`).
+///
+/// [`SessionInfo::with`]: crate::fleet::proto::SessionInfo::with
 pub fn needs_input(s: &FleetSession) -> bool {
-    s.info.state == SessionState::Blocked
-        || (s.info.state == SessionState::Working && s.info.status == Some(SessionStatus::Waiting))
+    covers::asks(&s.info) && s.info.with.is_none()
+}
+
+/// Whether questions for its owner are open on its own live board.
+fn on_board(s: &FleetSession) -> bool {
+    (s.info.board.as_ref()).is_some_and(|b| b.live && b.waiting > 0)
+}
+
+/// Waiting for an answer from its owner, on whichever way: to a question of its own, or to those on
+/// its board, whatever it does meanwhile.
+pub fn waits(s: &FleetSession) -> bool {
+    needs_input(s) || on_board(s)
+}
+
+/// Whether another session has the question it waits on: that may come back to the owner.
+pub fn covered(s: &FleetSession) -> bool {
+    covers::asks(&s.info) && s.info.with.is_some()
 }
 
 /// Waiting for its owner: for an answer, or with a flag up ([`SessionInfo::needs_you`]), which it
@@ -41,7 +67,7 @@ pub fn needs_input(s: &FleetSession) -> bool {
 ///
 /// [`SessionInfo::needs_you`]: crate::fleet::proto::SessionInfo::needs_you
 pub fn needs_owner(s: &FleetSession) -> bool {
-    needs_input(s) || s.info.needs_you.is_some()
+    waits(s) || s.info.needs_you.is_some()
 }
 
 /// Whether the session has nothing else to do until its owner does what its flag says. A shell's
@@ -57,10 +83,13 @@ pub fn flag_blocks(s: &SessionInfo) -> bool {
     match s.activity.as_ref().map(|a| a.kind) {
         Some(ActivityKind::Idle | ActivityKind::Scheduled) => true,
         Some(ActivityKind::Active | ActivityKind::Background | ActivityKind::Stalled) => false,
-        Some(ActivityKind::Unknown) | None => matches!(
-            s.state,
-            SessionState::Done | SessionState::Stopped | SessionState::Failed
-        ),
+        Some(ActivityKind::Unknown) | None => {
+            covers::guessed(s)
+                || matches!(
+                    s.state,
+                    SessionState::Done | SessionState::Stopped | SessionState::Failed
+                )
+        }
     }
 }
 
@@ -95,6 +124,8 @@ fn same_flag(a: &NeedsYou, b: &NeedsYou) -> bool {
 #[derive(Clone)]
 struct Known {
     flag: NeedsYou,
+    /// When it came up, where that was seen.
+    up: Option<Instant>,
     /// The owner was told of it: a push with it reached a device ([`Detector::told`], also before
     /// this server started), or it needs none (on an automated session). Kept per flag, not per
     /// device: a device that missed a shell's flag before the agent's covered it hears of it only
@@ -104,10 +135,78 @@ struct Known {
     given: bool,
 }
 
+/// What a session waits on, to tell one question from the next.
+#[derive(Clone)]
+struct Question {
+    dialog: Option<String>,
+    needs: Option<String>,
+}
+
+impl Question {
+    fn of(s: &SessionInfo) -> Option<Question> {
+        (covers::asks(s) || covers::guessed(s)).then(|| Question {
+            dialog: covers::dialog(s),
+            needs: s.needs.clone(),
+        })
+    }
+
+    fn is(&self, other: &Question) -> bool {
+        match (&self.dialog, &other.dialog) {
+            (Some(a), Some(b)) => a == b,
+            // It shows a little after the dialog came up.
+            _ => self.needs == other.needs,
+        }
+    }
+}
+
+/// The questions open on a session's board: one wait, however many join. Kept while the board is
+/// away (stale or gone), only to know them again when it is back.
+#[derive(Clone)]
+struct Asked {
+    open: u32,
+    /// The board they are on ([`crate::fleet::proto::SessionBoard::version`]).
+    version: String,
+    live: bool,
+    /// Since when the board is away, where that was seen.
+    away: Option<Instant>,
+    /// What their reminders count from, and whether they were there when first seen.
+    since: Instant,
+    baseline: bool,
+    /// When the first one came, where that was seen, until a flag shared the push for it
+    /// ([`SAME_NEWS`]).
+    first: Option<Instant>,
+    /// A reminder went out since then.
+    reminded: bool,
+    /// A push told the owner of them, or they need none.
+    told: bool,
+}
+
+impl Asked {
+    fn just_away(&self, now: Instant) -> bool {
+        (self.away).is_some_and(|at| now.saturating_duration_since(at) < BOARD_AWAY)
+    }
+
+    /// Whether the board is this one still, as far as its owner was told.
+    fn is_known(&self, version: &str, now: Instant) -> bool {
+        self.live || self.told && (self.just_away(now) || self.version == version)
+    }
+}
+
 #[derive(Clone)]
 struct Seen {
+    /// With a question of its own, or with those on its board.
     waiting: bool,
-    /// While `waiting`: since when, and whether it was already waiting when first seen.
+    /// It waits with a question of its own ([`needs_input`]).
+    own: bool,
+    /// It waits only by a guess beside its live board ([`covers::guessed`]).
+    guessed: bool,
+    board: Option<Asked>,
+    /// The question it waits on, whoever has that, and whether a push told the owner of it
+    /// ([`Detector::told_question`]): one that comes back from another session's board is no news
+    /// then.
+    question: Option<(Question, bool)>,
+    /// While it waits with a question of its own (or by a guess the owner knows): since when, and
+    /// whether it was already waiting when first seen.
     since: Instant,
     baseline: bool,
     busy: bool,
@@ -139,6 +238,10 @@ pub struct Detector {
     waits: Vec<(Wait, Transition)>,
     /// [`Detector::late_flags`].
     late_flags: Vec<Transition>,
+    /// [`Detector::told_by_flag`].
+    told_by_flag: Vec<String>,
+    /// [`Detector::boards_away`].
+    boards_away: Vec<String>,
 }
 
 impl Detector {
@@ -153,22 +256,51 @@ impl Detector {
         let mut out = Vec::new();
         self.waits.clear();
         self.late_flags.clear();
+        self.told_by_flag.clear();
+        self.boards_away.clear();
         for s in &snap.sessions {
             let known_machine = self.machines.contains_key(&s.machine);
-            let waiting = needs_input(s);
             let before = self.known.get(&s.info.session_id).cloned();
             let before = before.as_ref();
+            let had = before.and_then(|b| b.board.as_ref());
+            let on_board = on_board(s);
+            let version = s.info.board.as_ref().map_or("", |b| &b.version);
+            let had_board = had.is_some_and(|b| b.is_known(version, now));
+            let board_first = on_board && !had_board;
+            let own = needs_input(s);
+            let guessed = covers::guessed(&s.info);
+            let waiting = own || on_board;
             let waited = before.is_some_and(|b| b.waiting);
+            let question = Question::of(&s.info);
+            // The owner was told of this very question, before another session had it or its own board
+            // was live. A guess speaks of what is on the board, so the push for that told of it.
+            let by_board = before
+                .is_some_and(|b| b.guessed && b.board.as_ref().is_some_and(|a| a.live && a.told));
+            let told = before
+                .and_then(|b| b.question.as_ref())
+                .zip(question.as_ref())
+                .is_some_and(|((was, told), now)| (*told || by_board) && was.is(now))
+                // Stopped by a sign-in or a limit since, which may leave the words as they were.
+                && !(before.is_some_and(|b| b.guessed) && own && !covers::read_in_text(&s.info));
+            let own_new = own && !before.is_some_and(|b| b.own) && !told;
             // A wait goes on from where it started; one already going in a machine's first
-            // report started when, nobody knows.
+            // report started when, nobody knows. A question of its own is another one than those on
+            // its board. A guess the owner was told of stays one while its board comes and goes.
             let (since, baseline) = match before {
-                Some(b) if b.waiting && waiting => (b.since, b.baseline),
-                _ => (now, waiting && !known_machine),
+                Some(b) if b.own && own => (b.since, b.baseline),
+                // One wait with the questions on that board.
+                Some(Seen { board: Some(a), .. }) if told && by_board && own => {
+                    (a.since, a.baseline)
+                }
+                Some(b) if told && (b.own || b.guessed) && (own || guessed) => {
+                    (b.since, b.baseline)
+                }
+                _ => (now, own && !known_machine),
             };
             let busy = busy(s);
             // A turn runs on through a wait for input: the origin stays the one it started with.
             let peer_turn = match before {
-                Some(b) if (b.busy || b.waiting) && (busy || waiting) => b.peer_turn,
+                Some(b) if (b.busy || b.own) && (busy || own) => b.peer_turn,
                 _ => s.info.turn_origin.as_deref() == Some("peer"),
             };
             let mut flags = Vec::new();
@@ -196,6 +328,7 @@ impl Detector {
                         });
                         Known {
                             flag: f.clone(),
+                            up: known_machine.then_some(now),
                             told: false,
                             given: false,
                         }
@@ -212,6 +345,77 @@ impl Detector {
                 k.given = (k.given || news) && !f.ended;
                 flags.push(k);
             }
+            // One that had to wait came up while its session worked: the question's push said
+            // nothing of it.
+            let had_to_wait = (s.info.needs_you.as_ref()).is_some_and(|f| f.not_before.is_some());
+            let recent = |at: Option<Instant>| {
+                at.is_some_and(|at| now.saturating_duration_since(at) <= SAME_NEWS)
+            };
+            let agents = flags.last().filter(|k| k.flag.source == FlagSource::Agent);
+            // Its agent's flag just told the owner to look: that push was for the board too.
+            let flag_told = board_first && agents.is_some_and(|k| k.told && recent(k.up));
+            // The other way round.
+            let board_told = on_board
+                && had_board
+                && agents.is_some()
+                && !had_to_wait
+                && recent(had.and_then(|b| b.first));
+            // A guess that counts no more, as its board is live again, was not answered.
+            let stopped_asking = before.is_some_and(|b| b.own) && !own && !guessed;
+            let board = match &s.info.board {
+                Some(b) if b.waiting == 0 => None,
+                Some(b) if on_board => {
+                    let old = had.filter(|_| had_board).cloned();
+                    let mut a = old.unwrap_or_else(|| Asked {
+                        open: b.waiting,
+                        version: b.version.clone(),
+                        live: true,
+                        away: None,
+                        since: now,
+                        baseline: !known_machine,
+                        first: known_machine.then_some(now),
+                        reminded: false,
+                        told: !known_machine,
+                    });
+                    // More to answer, or something else, or the owner just answered another
+                    // question of it: that may bring new reminders, but never puts off the next one.
+                    let more = b.waiting > a.open || b.version != a.version;
+                    if a.reminded && (more || stopped_asking) {
+                        (a.since, a.reminded) = (now, false);
+                    }
+                    a.baseline &= !more;
+                    (a.open, a.version, a.live, a.away) =
+                        (b.waiting, b.version.clone(), true, None);
+                    a.told |= flag_told;
+                    a.first = a.first.filter(|_| !news && !flag_told);
+                    Some(a)
+                }
+                b => {
+                    // First seen stale, by a server that just started: known like any other wait.
+                    let stale = b.as_ref().filter(|_| !known_machine).map(|b| Asked {
+                        open: b.waiting,
+                        version: b.version.clone(),
+                        live: false,
+                        away: None,
+                        since: now,
+                        baseline: true,
+                        first: None,
+                        reminded: false,
+                        told: true,
+                    });
+                    had.cloned().or(stale).map(|a| Asked {
+                        live: false,
+                        away: if a.live { Some(now) } else { a.away },
+                        ..a
+                    })
+                }
+            };
+            // What to remind of: its own question before those on its board.
+            let wait = match &board {
+                Some(b) if !own && on_board => Some((b.since, b.baseline)),
+                _ => own.then_some((since, baseline)),
+            };
+            let board_away = (board.as_ref()).is_some_and(|b| b.told && b.just_away(now));
             // Counted afresh for another flag, and after a question: its own reminders ran
             // meanwhile, and the flag's would all be overdue at once.
             let blocks_now = flag_blocks(&s.info);
@@ -221,6 +425,10 @@ impl Detector {
                 .or_else(|| blocks_now.then_some((now, !known_machine && !news)));
             let seen = Seen {
                 waiting,
+                own,
+                guessed,
+                board,
+                question: question.map(|q| (q, told)),
                 since,
                 baseline,
                 busy,
@@ -234,7 +442,10 @@ impl Detector {
             if s.info.automated.is_some() {
                 continue;
             }
-            if waiting {
+            if board_away {
+                self.boards_away.push(s.info.session_id.clone());
+            }
+            if let Some((since, baseline)) = wait {
                 self.waits.push((
                     Wait {
                         session_id: s.info.session_id.clone(),
@@ -262,11 +473,12 @@ impl Detector {
                 }
                 continue;
             }
-            let asks = waiting && !waited;
-            // One that had to wait came up while its session worked: the question's push said
-            // nothing of it.
-            let had_to_wait = (s.info.needs_you.as_ref()).is_some_and(|f| f.not_before.is_some());
-            if news && waiting && waited && !had_to_wait {
+            if flag_told {
+                self.told_by_flag.push(s.info.session_id.clone());
+            }
+            let asks = own_new || board_first && !flag_told;
+            let own_told = own && before.is_some_and(|b| b.own) && !had_to_wait;
+            if news && !asks && (own_told || board_told) {
                 self.late_flags
                     .push(flag_transition(s, PushEvent::NeedsInput));
             } else if news {
@@ -280,6 +492,8 @@ impl Detector {
                 && !busy
                 && before.is_some_and(|b| b.busy)
                 && !wakes_again(s)
+                // It would take the place of the push for its board.
+                && !on_board
                 // It would take the place of the flag's push on the phone.
                 && s.info.needs_you.as_ref().is_none_or(|f| f.ended)
                 // Sessions chatting would buzz the phone each exchange; only a turn a peer
@@ -317,10 +531,46 @@ impl Detector {
         }
     }
 
+    /// A push told the owner that session `session` asks them something. Counts for the question
+    /// it asked them in the last snapshot: in doubt it is told of once more.
+    pub fn told_question(&mut self, session: &str) {
+        let Some(seen) = self.known.get_mut(session) else {
+            return;
+        };
+        if let Some((_, told)) = seen.question.as_mut().filter(|_| seen.own) {
+            *told = true;
+        }
+        if let Some(b) = seen.board.as_mut().filter(|b| b.live) {
+            b.told = true;
+        }
+    }
+
+    /// A reminder told the owner that session `session` waits.
+    pub fn reminded(&mut self, session: &str) {
+        self.told_question(session);
+        let board = self.known.get_mut(session).and_then(|s| s.board.as_mut());
+        if let Some(b) = board {
+            b.reminded = true;
+        }
+    }
+
     /// The flags that came up since the snapshot before on sessions that were waiting for input
-    /// already. One gets no push of its own if the owner was told of that wait.
+    /// already (one with only its board waiting: since just before). One gets no push of its own if
+    /// the owner was told of that wait.
     pub fn late_flags(&self) -> &[Transition] {
         &self.late_flags
+    }
+
+    /// The sessions whose board is away, but for less than [`BOARD_AWAY`]: what a phone shows of it
+    /// stays, as no push follows when it comes back.
+    pub fn boards_away(&self) -> &[String] {
+        &self.boards_away
+    }
+
+    /// The sessions with a first question on their board in the last snapshot that gets no push of
+    /// its own, as their flag's just told the owner.
+    pub fn told_by_flag(&self) -> &[String] {
+        &self.told_by_flag
     }
 }
 
@@ -336,6 +586,12 @@ fn transition(s: &FleetSession, event: PushEvent) -> Transition {
 }
 
 impl Transition {
+    /// Whether it tells the owner that the session asks them something, whatever else it says.
+    pub fn tells_of_question(&self) -> bool {
+        let reminds = self.event == PushEvent::Reminder && self.what.is_none();
+        self.asks || self.event == PushEvent::Held || reminds
+    }
+
     /// Whether it tells of a flag and nothing else.
     pub fn flag_alone(&self) -> bool {
         self.what.is_some() && !self.asks && self.event != PushEvent::Held
@@ -558,7 +814,7 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::proto::SessionInfo;
+    use crate::fleet::proto::{SessionInfo, SessionStatus, With};
 
     fn sess(id: &str, state: SessionState) -> FleetSession {
         FleetSession {
@@ -634,6 +890,486 @@ mod tests {
         );
         assert_eq!(t[0].name, "name-a");
         assert!(d.next(&next, now).is_empty());
+    }
+
+    /// `a`, asking `needs`, which another session has on its board or not.
+    fn asking(needs: &str, covered: bool) -> Snapshot {
+        let mut s = sess("a", SessionState::Blocked);
+        s.info.needs = Some(needs.into());
+        s.info.with = covered.then(With::default);
+        snap(vec![s])
+    }
+
+    #[test]
+    fn a_covered_question_neither_pushes_nor_reminds_until_it_comes_back() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        // It has another one from the start, or in its while: the owner heard nothing yet. Nor do
+        // they while the push that says so doesn't reach them.
+        for _ in 0..2 {
+            assert!(d.next(&asking("answer: One?", true), now).is_empty());
+            assert!(d.waits().is_empty());
+            d.told_question("a");
+            let back = d.next(&asking("answer: One?", false), now);
+            assert_eq!(events(&back), [("a", PushEvent::NeedsInput)]);
+            assert_eq!(d.waits().len(), 1);
+        }
+        d.told_question("a");
+        // They did now: however often it goes there and comes back.
+        for covered in [true, false, false, true, false] {
+            assert!(d.next(&asking("answer: One?", covered), now).is_empty());
+            assert_eq!(d.waits().len(), usize::from(!covered), "reminders go on");
+        }
+        // Another question is news, though the session never went on in between.
+        assert!(d.next(&asking("answer: Two?", true), now).is_empty());
+        assert_eq!(d.next(&asking("answer: Two?", false), now).len(), 1);
+        d.told_question("a");
+        // So is the same one asked again.
+        d.next(&asking("answer: Two?", true), now);
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        d.next(&asking("answer: Two?", true), now);
+        assert_eq!(d.next(&asking("answer: Two?", false), now).len(), 1);
+    }
+
+    /// Session "a" with this state, what Claude Code says it needs, and its board: whether that is
+    /// live, and its open questions.
+    fn with_board(state: SessionState, needs: &str, live: bool, waiting: u32) -> FleetSession {
+        let mut s = sess("a", state);
+        s.info.needs = Some(needs.into());
+        s.info.board = Some(crate::fleet::proto::SessionBoard {
+            live,
+            waiting,
+            ..Default::default()
+        });
+        s
+    }
+
+    const GUESS: &str = "answer the question in that session";
+    const PLUG: &str = "Plug in your iPhone";
+
+    /// A detector that has seen `s`, and that this pushed nothing.
+    fn seen(s: FleetSession, now: Instant) -> Detector {
+        let mut d = Detector::default();
+        assert!(d.next(&snap(vec![s]), now).is_empty());
+        d
+    }
+
+    #[test]
+    fn a_guessed_wait_beside_its_live_board_never_pushes() {
+        let now = Instant::now();
+        let blocked =
+            |needs, live, waiting| with_board(SessionState::Blocked, needs, live, waiting);
+        let after = |waiting, s: FleetSession| {
+            let mut d = seen(with_board(SessionState::Working, "", true, waiting), now);
+            d.next(&snap(vec![s]), now).len()
+        };
+        for open in [0, 1] {
+            assert_eq!(after(open, blocked(GUESS, true, open)), 0, "{open}");
+            // Its own dialog or prompt is another wait than its board's.
+            for needs in ["answer: A? (A / B)", "approve Bash: ls"] {
+                assert_eq!(after(open, blocked(needs, true, open)), 1, "{open} {needs}");
+            }
+        }
+        // Its flag pushes, and is reminded of: nothing else goes on.
+        let mut d = seen(with_board(SessionState::Working, "", true, 0), now);
+        let up = flagged(blocked(GUESS, true, 0), "Plug in your iPhone", 1);
+        assert_eq!(d.next(&snap(vec![up]), now).len(), 1);
+        assert_eq!(d.waits().len(), 1);
+        // Once an empty board goes stale, the wait counts again.
+        let mut d = seen(blocked(GUESS, true, 0), now);
+        assert_eq!(d.next(&snap(vec![blocked(GUESS, false, 0)]), now).len(), 1);
+    }
+
+    #[test]
+    fn a_board_pushes_when_its_questions_go_from_none_to_some() {
+        let now = Instant::now();
+        let mut d = seen(with_board(SessionState::Working, "", true, 0), now);
+        let mut pushes = |state, live, waiting| {
+            let t = d.next(&snap(vec![with_board(state, GUESS, live, waiting)]), now);
+            assert!(t.iter().all(|t| t.event == PushEvent::NeedsInput && t.asks));
+            (t.len(), d.waits().len())
+        };
+        use SessionState::{Blocked, Done, Working};
+        assert_eq!(pushes(Working, true, 1), (1, 1), "whatever it does");
+        assert_eq!(pushes(Working, true, 3), (0, 1), "more join");
+        // Its turn ends, on a guess or not, and the next one begins.
+        for state in [Blocked, Working, Done, Working] {
+            assert_eq!(pushes(state, true, 2), (0, 1), "{state:?}");
+        }
+        assert_eq!(pushes(Working, true, 0), (0, 0), "all answered");
+        assert_eq!(pushes(Working, true, 1), (1, 1), "a new one");
+    }
+
+    /// A minute, what session "a" is at then (state, needs, and its board: live, open), the pushes
+    /// for that, and how many minutes ago its wait began.
+    type Step<'a> = (
+        u64,
+        SessionState,
+        &'a str,
+        Option<(bool, u32)>,
+        &'a [PushEvent],
+        Option<u64>,
+    );
+
+    fn told_in_turn(d: &mut Detector, t0: Instant, steps: &[Step]) {
+        for (minute, state, needs, board, want, since) in steps {
+            let now = t0 + Duration::from_secs(60 * minute);
+            let (live, open) = board.unwrap_or_default();
+            let mut s = with_board(*state, needs, live, open);
+            s.info.board = s.info.board.filter(|_| board.is_some());
+            let got: Vec<_> = d
+                .next(&snap(vec![s]), now)
+                .iter()
+                .map(|t| t.event)
+                .collect();
+            assert_eq!(got, *want, "minute {minute}");
+            if got.contains(&PushEvent::NeedsInput) {
+                d.told_question("a");
+            }
+            let ago = |w: &Wait| now.duration_since(w.since).as_secs() / 60;
+            let began = d.waits().first().map(|(w, _)| ago(w));
+            assert_eq!(began, *since, "minute {minute}");
+        }
+    }
+
+    const NEEDS: &[PushEvent] = &[PushEvent::NeedsInput];
+    const DONE: &[PushEvent] = &[PushEvent::Finished];
+
+    #[test]
+    fn a_stale_board_silences_nothing_new() {
+        use SessionState::{Blocked, Done, Working};
+        let t0 = Instant::now();
+        let (live, stale) = (Some((true, 1)), Some((false, 1)));
+        // Seen filled, there at the start, and first seen stale by a new server.
+        for ((was, open), first, since) in [
+            ((true, 0), NEEDS, 0),
+            ((true, 1), &[][..], 1),
+            ((false, 1), &[][..], 1),
+        ] {
+            let mut d = seen(with_board(Working, "", was, open), t0);
+            told_in_turn(&mut d, t0, &[(1, Working, "", live, first, Some(since))]);
+            told_in_turn(
+                &mut d,
+                t0,
+                &[
+                    (20, Working, "", stale, &[], None),
+                    (21, Done, "", stale, DONE, None),
+                    (22, Working, "", stale, &[], None),
+                    // A question that begins now is its own, with its own reminders.
+                    (23, Blocked, "Which region?", stale, NEEDS, Some(0)),
+                    (24, Blocked, "Which region?", stale, &[], Some(1)),
+                    (25, Working, "", stale, &[], None),
+                    (26, Blocked, "And which zone?", stale, NEEDS, Some(0)),
+                    (27, Working, "", stale, &[], None),
+                ],
+            );
+            // The same questions are no news when it is back.
+            let back = with_board(Working, "", true, 1);
+            let t = d.next(&snap(vec![back]), t0 + Duration::from_secs(60 * 30));
+            assert!(t.is_empty());
+            assert_eq!(d.waits().len(), 1);
+        }
+        let mut s = with_board(Working, "", false, 1);
+        assert!(!waits(&s) && !needs_owner(&s));
+        s.info.board.as_mut().unwrap().live = true;
+        assert!(waits(&s) && needs_owner(&s));
+    }
+
+    #[test]
+    fn a_guess_from_before_its_board_went_stale_is_still_of_that() {
+        use SessionState::{Blocked, Working};
+        let t0 = Instant::now();
+        let mut d = seen(with_board(Working, "", true, 0), t0);
+        let (live, stale) = (Some((true, 1)), Some((false, 1)));
+        told_in_turn(
+            &mut d,
+            t0,
+            &[
+                (1, Working, "", live, NEEDS, Some(0)),
+                (2, Blocked, GUESS, live, &[], Some(1)),
+                // The list shows it by the guess, so it is reminded of.
+                (12, Blocked, GUESS, stale, &[], Some(11)),
+                (13, Blocked, GUESS, live, &[], Some(12)),
+                (23, Blocked, GUESS, stale, &[], Some(22)),
+                // The same words after another turn are said anew.
+                (24, Working, "", stale, &[], None),
+                (25, Blocked, GUESS, stale, NEEDS, Some(0)),
+            ],
+        );
+        // Nobody was told of the board: then the guess is news.
+        let mut d = seen(with_board(Working, "", true, 0), t0);
+        d.next(&snap(vec![with_board(Blocked, GUESS, true, 1)]), t0);
+        let t = d.next(&snap(vec![with_board(Blocked, GUESS, false, 1)]), t0);
+        assert_eq!(t.len(), 1);
+    }
+
+    /// The words may stay as they were when a limit stops the session.
+    #[test]
+    fn a_stop_by_a_limit_after_a_guess_pushes() {
+        use SessionState::{Blocked, Working};
+        let now = Instant::now();
+        let mut d = seen(with_board(Working, "", true, 0), now);
+        d.next(&snap(vec![with_board(Working, "", true, 1)]), now);
+        d.told_question("a");
+        let guess = || with_board(Blocked, GUESS, true, 1);
+        for _ in 0..2 {
+            assert!(d.next(&snap(vec![guess()]), now).is_empty());
+        }
+        let mut stopped = guess();
+        stopped.info.detail = Some("You've hit your session limit \u{b7} resets 3pm".into());
+        let t = d.next(&snap(vec![stopped.clone()]), now);
+        assert_eq!(events(&t), [("a", PushEvent::NeedsInput)]);
+        assert!(d.next(&snap(vec![stopped]), now).is_empty(), "once");
+    }
+
+    /// An empty board says nothing of what is read in the text: that is news once it counts, but
+    /// not each time the board goes stale.
+    #[test]
+    fn a_guess_beside_an_empty_board_pushes_once_a_turn() {
+        use SessionState::{Blocked, Working};
+        let t0 = Instant::now();
+        let (live, stale) = (Some((true, 0)), Some((false, 0)));
+        let mut d = seen(with_board(Blocked, GUESS, true, 0), t0);
+        told_in_turn(
+            &mut d,
+            t0,
+            &[
+                (10, Blocked, GUESS, stale, NEEDS, Some(0)),
+                (15, Blocked, GUESS, live, &[], None),
+                (25, Blocked, GUESS, stale, &[], Some(15)),
+                (30, Blocked, GUESS, live, &[], None),
+                (40, Blocked, GUESS, stale, &[], Some(30)),
+                // Another turn ended on other words.
+                (42, Blocked, "Which region?", live, &[], None),
+                (44, Blocked, "Which region?", stale, NEEDS, Some(0)),
+                (45, Working, "", live, &[], None),
+                (46, Blocked, GUESS, live, &[], None),
+                (56, Blocked, GUESS, stale, NEEDS, Some(0)),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_board_is_known_again_by_its_version() {
+        let t0 = Instant::now();
+        // Gone, or stale.
+        for away in [None, Some(false)] {
+            let at = |minute: u64, board: Option<(bool, &str)>, d: &mut Detector| {
+                let mut s = with_board(SessionState::Working, "", true, 1);
+                s.info.board = board.map(|(live, version)| crate::fleet::proto::SessionBoard {
+                    live,
+                    version: version.into(),
+                    waiting: 1,
+                    ..Default::default()
+                });
+                let pushed = d.next(&snap(vec![s]), t0 + Duration::from_secs(60 * minute));
+                (pushed.len(), d.boards_away().len())
+            };
+            let left = |version| away.map(|live| (live, version));
+            let mut d = seen(with_board(SessionState::Working, "", true, 0), t0);
+            assert_eq!(at(1, Some((true, "v1")), &mut d), (1, 0));
+            d.told_question("a");
+            // Away for a moment: the phone keeps it, and whatever is there then goes on with it.
+            assert_eq!(at(2, left("v1"), &mut d), (0, 1));
+            assert_eq!(at(6, left("v1"), &mut d), (0, 1));
+            assert_eq!(at(6, Some((true, "v2")), &mut d), (0, 0));
+            // For longer: the phone forgets it, and only another board is news, once.
+            assert_eq!(at(10, left("v2"), &mut d), (0, 1));
+            assert_eq!(at(15, left("v2"), &mut d), (0, 0));
+            assert_eq!(at(600, Some((true, "v2")), &mut d), (0, 0));
+            assert_eq!(at(610, left("v2"), &mut d), (0, 1));
+            assert_eq!(at(1200, left("v2"), &mut d), (0, 0));
+            assert_eq!(at(1201, Some((true, "v3")), &mut d), (1, 0));
+            d.told_question("a");
+            assert_eq!(at(1202, Some((true, "v4")), &mut d), (0, 0));
+            // An empty board is not away. Nor is one known that no push told of.
+            d.next(
+                &snap(vec![with_board(SessionState::Working, "", true, 0)]),
+                t0,
+            );
+            assert_eq!(at(1203, Some((true, "v4")), &mut d), (1, 0));
+            assert_eq!(at(1204, left("v4"), &mut d), (0, 0));
+            assert_eq!(at(1205, Some((true, "v4")), &mut d), (1, 0));
+        }
+        // First seen stale by a new server: another one is news from the start.
+        let of = |live, version: &str| {
+            let mut s = with_board(SessionState::Working, "", live, 1);
+            s.info.board.as_mut().unwrap().version = version.into();
+            s
+        };
+        for (version, news) in [("v1", 0), ("v2", 1)] {
+            let mut d = seen(of(false, "v1"), t0);
+            assert!(d.next(&snap(vec![of(false, "v1")]), t0).is_empty());
+            let t = d.next(&snap(vec![of(true, version)]), t0);
+            assert_eq!(t.len(), news, "{version}");
+        }
+        // One that is live then is reminded of once.
+        assert!(seen(of(true, "v1"), t0).waits()[0].0.baseline);
+    }
+
+    #[test]
+    fn more_questions_on_a_board_never_put_off_its_next_reminder() {
+        use SessionState::{Blocked, Working};
+        let t0 = Instant::now();
+        let mut d = seen(with_board(Working, "", true, 0), t0);
+        let live = |n| Some((true, n));
+        let steps: &[Step] = &[
+            (1, Working, "", live(2), NEEDS, Some(0)),
+            (6, Working, "", live(3), &[], Some(5)),
+            // Nor does a question of its own.
+            (20, Blocked, "answer: A? (A / B)", live(3), NEEDS, Some(0)),
+            (22, Working, "", live(3), &[], Some(21)),
+        ];
+        told_in_turn(&mut d, t0, steps);
+        // Once one went out, more questions bring new ones.
+        d.reminded("a");
+        let steps: &[Step] = &[
+            (40, Working, "", live(2), &[], Some(39)),
+            (41, Working, "", live(3), &[], Some(0)),
+            (42, Working, "", live(4), &[], Some(1)),
+        ];
+        told_in_turn(&mut d, t0, steps);
+        // One that was there at the start is reminded of once, but fully once more join.
+        let mut d = seen(with_board(Working, "", true, 1), t0);
+        assert!(d.waits()[0].0.baseline);
+        d.next(&snap(vec![with_board(Working, "", true, 2)]), t0);
+        assert!(!d.waits()[0].0.baseline);
+    }
+
+    #[test]
+    fn a_peers_turn_ends_with_it_though_questions_wait_on_the_board() {
+        let now = Instant::now();
+        let at = |state, origin: &str| {
+            let mut s = with_board(state, "", true, 1);
+            s.info.turn_origin = Some(origin.into());
+            s
+        };
+        let mut d = seen(at(SessionState::Working, "peer"), now);
+        d.next(&snap(vec![at(SessionState::Done, "peer")]), now);
+        // The owner's turn, and all is answered meanwhile.
+        d.next(&snap(vec![at(SessionState::Working, "human")]), now);
+        let mut done = at(SessionState::Done, "human");
+        done.info.board.as_mut().unwrap().waiting = 0;
+        assert_eq!(
+            events(&d.next(&snap(vec![done]), now)),
+            [("a", PushEvent::Finished)]
+        );
+    }
+
+    #[test]
+    fn a_board_there_at_the_start_is_known() {
+        let now = Instant::now();
+        for live in [true, false] {
+            let mut d = seen(with_board(SessionState::Working, "", live, 1), now);
+            let back = with_board(SessionState::Working, "", true, 1);
+            assert!(d.next(&snap(vec![back]), now).is_empty());
+            assert!(d.waits()[0].0.baseline);
+        }
+    }
+
+    #[test]
+    fn a_flag_and_a_board_are_one_push_only_shortly_after_each_other() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let plain = |waiting| snap(vec![with_board(SessionState::Working, "", true, waiting)]);
+        let up = |what: &str, waiting| {
+            let s = with_board(SessionState::Working, "", true, waiting);
+            snap(vec![flagged(s, what, 1)])
+        };
+        let start = || {
+            let d = seen(with_board(SessionState::Working, "", true, 0), t0);
+            assert!(d.told_by_flag().is_empty());
+            d
+        };
+        // Together.
+        let mut d = start();
+        let t = d.next(&up(PLUG, 1), at(1));
+        assert_eq!(tells(&t), [(Some(PLUG), true)]);
+        assert!(d.next(&up(PLUG, 2), at(2)).is_empty());
+        for (gap, one) in [(30, true), (120, true), (121, false), (600, false)] {
+            // The flag first: its push told the owner to look, if it reached them.
+            for told in [true, false] {
+                let mut d = start();
+                assert_eq!(d.next(&up(PLUG, 0), at(1)).len(), 1);
+                if told {
+                    d.told("a", PLUG);
+                }
+                let t = d.next(&up(PLUG, 1), at(1 + gap));
+                assert_eq!(t.is_empty(), told && one, "{gap}");
+                assert_eq!(d.told_by_flag().len(), usize::from(told && one), "{gap}");
+            }
+            // The board first: the flag is a late one, which goes only if the board's push did
+            // not, or one of its own.
+            let mut d = start();
+            assert_eq!(d.next(&plain(1), at(1)).len(), 1);
+            let t = d.next(&up(PLUG, 2), at(1 + gap));
+            assert_eq!(d.late_flags().len(), usize::from(one), "{gap}");
+            let own = [(Some(PLUG), false)];
+            assert_eq!(tells(&t), if one { &own[..0] } else { &own }, "{gap}");
+        }
+        // One flag shares the push. The next one, right after it, is news.
+        let mut d = start();
+        d.next(&plain(1), at(1));
+        d.next(&up(PLUG, 1), at(10));
+        assert_eq!(d.next(&up("Unlock it", 1), at(20)).len(), 1);
+        let mut d = start();
+        d.next(&up(PLUG, 0), at(1));
+        d.told("a", PLUG);
+        assert!(d.next(&up(PLUG, 1), at(10)).is_empty());
+        assert_eq!(d.next(&up("Unlock it", 1), at(20)).len(), 1);
+    }
+
+    #[test]
+    fn a_flag_beside_a_board_there_at_the_start_pushes() {
+        let now = Instant::now();
+        let mut d = seen(with_board(SessionState::Working, "", true, 1), now);
+        let s = with_board(SessionState::Working, "", true, 1);
+        let t = d.next(&snap(vec![flagged(s, PLUG, 1)]), now);
+        assert_eq!(tells(&t), [(Some(PLUG), false)]);
+    }
+
+    #[test]
+    fn a_question_of_its_own_beside_its_board_gets_its_own_reminders() {
+        let t0 = Instant::now();
+        let at = |m: u64| t0 + Duration::from_secs(60 * m);
+        let mut d = seen(with_board(SessionState::Working, "", true, 0), t0);
+        d.next(
+            &snap(vec![with_board(SessionState::Working, "", true, 1)]),
+            at(1),
+        );
+        assert_eq!(d.waits()[0].0.since, at(1));
+        let ask = with_board(SessionState::Blocked, "answer: A? (A / B)", true, 1);
+        d.next(&snap(vec![ask]), at(9));
+        assert_eq!(d.waits()[0].0.since, at(9));
+    }
+
+    #[test]
+    fn a_question_there_at_the_start_is_news_once_it_comes_back() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        // Its machine reports before that of the session that has it on its board.
+        assert!(d.next(&asking("Which one?", false), now).is_empty());
+        assert!(d.next(&asking("Which one?", true), now).is_empty());
+        assert_eq!(d.next(&asking("Which one?", false), now).len(), 1);
+    }
+
+    #[test]
+    fn dialogs_in_the_same_words_are_told_apart_by_their_ids() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        let at = |id: Option<&str>, covered| {
+            let mut s = asking("answer: One?", covered);
+            s.sessions[0].info.dialog = id.map(str::to_owned);
+            s
+        };
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        assert_eq!(d.next(&at(None, false), now).len(), 1);
+        d.told_question("a");
+        assert!(d.next(&at(Some("d1"), true), now).is_empty());
+        assert!(d.next(&at(Some("d1"), false), now).is_empty(), "the same");
+        assert!(d.next(&at(Some("d2"), true), now).is_empty());
+        assert_eq!(d.next(&at(Some("d2"), false), now).len(), 1);
     }
 
     #[test]

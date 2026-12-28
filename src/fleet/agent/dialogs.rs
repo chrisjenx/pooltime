@@ -218,12 +218,13 @@ impl Dialogs {
         self.listening.load(Ordering::Relaxed)
     }
 
-    /// Say on each session which dialog of it a hook waits beside.
+    /// Say on each session which dialog of it a hook waits beside: one of them where hooks wait
+    /// beside several, and that there are several.
     pub fn mark(&self, sessions: &mut [SessionInfo]) {
         let held = self.held();
         for (id, h) in held.iter().filter(|(_, h)| h.give.is_some()) {
             if let Some(s) = sessions.iter_mut().find(|s| s.is(&h.session)) {
-                s.dialog_hook = Some(id.clone());
+                s.dialogs |= s.dialog_hook.replace(id.clone()).is_some();
             }
         }
     }
@@ -806,14 +807,20 @@ pub(super) mod tests {
             c
         }
 
-        /// The dialog the session is reported with.
-        pub fn marked(&self) -> Option<String> {
+        /// The session as it is reported.
+        fn reported(&self) -> SessionInfo {
             let mut all = [SessionInfo {
                 session_id: SID.into(),
                 ..SessionInfo::default()
             }];
             self.profiles.dialogs().mark(&mut all);
-            all[0].dialog_hook.clone()
+            let [s] = all;
+            s
+        }
+
+        /// The dialog the session is reported with.
+        pub fn marked(&self) -> Option<String> {
+            self.reported().dialog_hook
         }
 
         async fn answer(&self, id: &str, answers: &[DialogAnswer]) -> CommandResult {
@@ -905,6 +912,25 @@ pub(super) mod tests {
         assert!(late.ok, "{late:?}");
         let other = rig.answer("t1", &color("Blue")).await;
         assert_eq!(other.error.as_deref(), Some(ANSWERED_FIRST));
+    }
+
+    #[tokio::test]
+    async fn a_session_with_hooks_beside_two_dialogs_says_so() {
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        let _first = rig.waiting("t1").await;
+        let mut other = questions();
+        other[0]["question"] = json!("Which size?");
+        rig.asks("t2", other.clone());
+        let mut input = rig.input();
+        input["tool_input"]["questions"] = other;
+        let second = rig.hook(&input).await;
+        until(|| rig.profiles.dialogs().held().len() == 2).await;
+        let s = rig.reported();
+        assert!(s.dialogs && s.dialog_hook.is_some(), "one can be answered");
+        drop(second);
+        until(|| !rig.reported().dialogs).await;
+        assert_eq!(rig.marked().as_deref(), Some("t1"));
     }
 
     #[tokio::test]

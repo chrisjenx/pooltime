@@ -1024,3 +1024,211 @@ fn the_group_of_a_flagged_row_is_its_section() {
     let needs = GroupKey::State(Group::NeedsInput);
     assert_eq!(section_key(s, ViewMode::State), needs);
 }
+
+/// A question that another session has on its board stands there, once.
+#[test]
+fn a_covered_question_is_on_the_other_sessions_line() {
+    let mut a = flagged_app();
+    let before = counts(&a.snap);
+    let lead = crate::fleet::proto::With {
+        name: "shop\u{1b} lead".into(),
+        session: "lead".into(),
+        pending: false,
+    };
+    with(&mut a, "push setup", |i| {
+        i.needs_you = None;
+        i.with = Some(lead.clone());
+    });
+    assert_eq!(group(&a, "push setup"), "Idle");
+    let push = row(&a, "push setup", 120);
+    assert!(push.contains(" → shop lead · Which bundle id"), "{push}");
+    let after = counts(&a.snap);
+    assert_eq!(
+        (after.blocked, after.idle),
+        (before.blocked - 1, before.idle + 1)
+    );
+    // On its way there.
+    with(&mut a, "push setup", |i| {
+        i.with.as_mut().unwrap().pending = true;
+    });
+    assert_eq!(group(&a, "push setup"), "Idle");
+    let push = row(&a, "push setup", 120);
+    assert!(
+        push.contains(" shop lead first · Which bundle id"),
+        "{push}"
+    );
+    // A flag that is not on that list asks for the owner all the same.
+    with(&mut a, "push setup", |i| {
+        i.needs_you = Some(flag(PHONE, HOUR));
+    });
+    assert_eq!(group(&a, "push setup"), "Needs input");
+    let push = row(&a, "push setup", 120);
+    assert!(
+        push.contains(PHONE) && !push.contains("still working"),
+        "{push}"
+    );
+    // A flag that is, on a session at work.
+    with(&mut a, "map tiles", |i| i.with = Some(lead));
+    assert_eq!(group(&a, "map tiles"), "Working");
+    let tiles = row(&a, "map tiles", 120);
+    assert!(tiles.contains(" → shop lead · Reading"), "{tiles}");
+}
+
+#[test]
+fn a_session_with_questions_on_its_board_needs_you_once() {
+    let mut a = flagged_app();
+    let board = |waiting, live| {
+        Some(crate::fleet::proto::SessionBoard {
+            waiting,
+            live,
+            ..Default::default()
+        })
+    };
+    with(&mut a, "map tiles", |i| i.board = board(7, true));
+    assert_eq!(group(&a, "map tiles"), "Needs input");
+    let tiles = row(&a, "map tiles", 120);
+    assert!(tiles.contains(" 7 questions · Reading"), "{tiles}");
+    let s = a.snap.sessions.iter().find(|s| s.info.name == "map tiles");
+    assert!(!needs_owner(&s.unwrap().info), "no push: only the list");
+    with(&mut a, "map tiles", |i| i.board = board(1, true));
+    let tiles = row(&a, "map tiles", 120);
+    assert!(tiles.contains(" 1 question · Reading"), "{tiles}");
+    // Nobody keeps it any more, or nothing is open on it.
+    for b in [board(7, false), board(0, true)] {
+        with(&mut a, "map tiles", |i| i.board = b);
+        assert_eq!(group(&a, "map tiles"), "Working");
+        assert!(!row(&a, "map tiles", 120).contains("question"));
+    }
+}
+
+#[test]
+fn a_covered_dialog_reads_as_its_question_and_as_idle() {
+    let mut a = flagged_app();
+    let lead = |pending| {
+        Some(crate::fleet::proto::With {
+            name: "shop lead".into(),
+            session: "lead".into(),
+            pending,
+        })
+    };
+    let ask = "answer: Which layout? (A / B)";
+    for (had, status, want) in [
+        (
+            lead(false),
+            Some(SessionStatus::Waiting),
+            " → shop lead · Which layout? (A / B) ",
+        ),
+        (
+            lead(true),
+            Some(SessionStatus::Waiting),
+            " shop lead first · Which layout? (A / B) ",
+        ),
+        // Its process may be gone.
+        (lead(false), None, " → shop lead · Which layout? (A / B) "),
+        // The owner's again.
+        (
+            None,
+            Some(SessionStatus::Waiting),
+            " answer: Which layout? (A / B) ",
+        ),
+    ] {
+        let idle = had.is_some();
+        with(&mut a, "push setup", |i| {
+            i.needs_you = None;
+            i.needs = Some(ask.into());
+            i.status = status;
+            i.with = had;
+        });
+        let push = row(&a, "push setup", 120);
+        assert!(push.contains(want), "{push}");
+        assert_eq!(push.trim_start().starts_with('◦'), idle, "{push}");
+    }
+}
+
+/// Claude Code reads a wait into its last message; its own board says what it asks.
+#[test]
+fn a_guessed_wait_beside_a_live_board_goes_by_what_the_session_does() {
+    use crate::fleet::proto::SessionBoard;
+    use crate::fleet::view::model::{glyph, state_group, state_label, summary};
+    let of = |kind: Option<ActivityKind>, live, waiting, needs: &str| {
+        let mut s = sess("1", "lead", SessionState::Blocked, 1, "");
+        s.info.needs = Some(needs.into());
+        s.info.detail = Some("Sorting the answers".into());
+        s.info.activity = kind.map(|kind| Activity {
+            kind,
+            ..Default::default()
+        });
+        s.info.board = Some(SessionBoard {
+            live,
+            waiting,
+            ..Default::default()
+        });
+        s
+    };
+    let guess = "answer the question in that session";
+    for (kind, group, label) in [
+        (None, Group::Idle, "Idle"),
+        (Some(ActivityKind::Idle), Group::Idle, "Idle"),
+        (Some(ActivityKind::Scheduled), Group::Scheduled, "Scheduled"),
+        (Some(ActivityKind::Background), Group::Working, "Working"),
+        (Some(ActivityKind::Active), Group::Working, "Working"),
+    ] {
+        let s = of(kind, true, 0, guess);
+        assert_eq!((state_group(&s.info), state_label(&s.info)), (group, label));
+        assert!(summary(&s).ends_with("Sorting the answers"), "{kind:?}");
+        let (one, next) = (glyph(&s.info, 0), glyph(&s.info, 1));
+        assert_eq!(one != next, group == Group::Working, "{kind:?}");
+    }
+    let asked = of(None, true, 1, guess);
+    assert_eq!(state_group(&asked.info), Group::NeedsInput);
+    assert_eq!(summary(&asked), "1 question · Sorting the answers");
+    // A stale board, a dialog, a prompt: as without a board.
+    for (live, needs) in [
+        (false, guess),
+        (true, "answer: Which one? (A / B)"),
+        (true, "approve Bash: ls"),
+    ] {
+        let s = of(None, live, 0, needs);
+        assert_eq!(state_group(&s.info), Group::NeedsInput);
+        assert_eq!(summary(&s), needs);
+    }
+    let mut up = of(None, true, 0, guess);
+    up.info.needs_you = Some(flag(PHONE, MIN));
+    assert_eq!(state_group(&up.info), Group::NeedsInput);
+}
+
+#[test]
+fn a_cut_ends_at_the_note_about_a_board_rather_than_right_after_it() {
+    use crate::fleet::view::model::truncate_after;
+    let (note, text) = ("→ shop lead", "→ shop lead · Which layout?");
+    for (width, want) in [
+        (10, "→ shop le…"),
+        (11, note),
+        (12, note),
+        (15, note),
+        (16, "→ shop lead · W…"),
+        (27, text),
+    ] {
+        assert_eq!(truncate_after(note, text, width), want, "{width}");
+    }
+    assert_eq!(truncate_after("", text, 15), "→ shop lead · …");
+    assert_eq!(truncate_after(note, note, 11), note);
+    // As the row has it, also where that starts with its state.
+    let mut a = flagged_app();
+    with(&mut a, "map tiles", |i| {
+        i.board = Some(crate::fleet::proto::SessionBoard {
+            waiting: 3,
+            live: true,
+            ..Default::default()
+        });
+    });
+    for mode in [ViewMode::State, ViewMode::Folder] {
+        a.mode = mode;
+        let rows: Vec<String> = (50..110).map(|w| row(&a, "map tiles", w)).collect();
+        assert!(rows.iter().any(|r| r.contains("3 questions  ")), "{mode:?}");
+        for r in &rows {
+            let nothing_after = r.contains("3 questions · …") || r.contains("3 questions…");
+            assert!(!nothing_after, "{mode:?}: {r}");
+        }
+    }
+}

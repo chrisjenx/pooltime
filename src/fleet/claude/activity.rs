@@ -179,6 +179,16 @@ pub fn derive(sig: Signals<'_>) -> Option<Activity> {
     }
 }
 
+/// An activity that has only these.
+pub fn plain(kind: ActivityKind, label: &str, since: Option<u64>) -> Activity {
+    Activity {
+        kind,
+        label: label.to_owned(),
+        since,
+        ..Activity::default()
+    }
+}
+
 /// The state pooltime reports for a session: Claude Code's, except that a live session it calls
 /// `blocked` while it sits idle (not at a prompt) with only a wake-up pending is `done`. That is
 /// a cron or loop session whose tick ended on something it waits for elsewhere ("still awaiting
