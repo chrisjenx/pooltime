@@ -122,16 +122,13 @@ struct Due {
 /// `sessions/<pid>.json`. The job's `cliVersion` is no use here: it changes only with the
 /// session's next turn, so an idle session would look outdated after its respawn too.
 pub(super) fn running_version(config_dir: &Path, pid: u32, job: &str) -> Option<String> {
-    let v = process_record(config_dir, pid, job)?;
-    v.get("version")?.as_str().map(str::to_owned)
-}
-
-/// Claude Code's own record of process `pid`, when that runs job `job`.
-pub(super) fn process_record(config_dir: &Path, pid: u32, job: &str) -> Option<Value> {
     let file = config_dir.join("sessions").join(format!("{pid}.json"));
     let v: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     // Not a leftover of another process that had this pid.
-    (v.get("jobId").and_then(Value::as_str) == Some(job)).then_some(v)
+    if v.get("jobId").and_then(Value::as_str) != Some(job) {
+        return None;
+    }
+    v.get("version")?.as_str().map(str::to_owned)
 }
 
 fn is_older(running: &str, installed: &str) -> bool {

@@ -937,10 +937,10 @@ fn launch_flags(cfg: &Path, job: &str) -> LaunchFlags {
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .map(|v| flags_of(&v))
         .unwrap_or_default();
-    let tune = crate::fleet::claude::tune::read(cfg, job);
+    let tuned = crate::fleet::claude::tune::effective(cfg, job);
     LaunchFlags {
-        model: tune.model().map(str::to_owned).or(flags.model),
-        effort: tune.effort.or(flags.effort),
+        model: tuned.model.or(flags.model),
+        effort: tuned.effort.or(flags.effort),
     }
 }
 
@@ -2237,17 +2237,24 @@ mod tests {
         );
         assert_eq!(launch_flags(cfg.path(), "ffff0000"), LaunchFlags::default());
         // What `fleet_tune` set goes along, over the flags.
-        crate::fleet::claude::tune::update(cfg.path(), "abcd1234", |t| {
-            t.model = Some("sonnet".into());
-            t.effort = Some("low".into());
-        })
-        .unwrap();
+        crate::fleet::claude::tune::set(cfg.path(), "abcd1234", Some("sonnet"), Some("low"))
+            .unwrap();
         assert_eq!(
             launch_flags(cfg.path(), "abcd1234"),
             LaunchFlags {
                 model: Some("sonnet".into()),
                 effort: Some("low".into())
             }
+        );
+        // But not over a model picked in the session since.
+        std::fs::write(
+            job.join("state.json"),
+            r#"{"respawnFlags":["--model","fable"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            launch_flags(cfg.path(), "abcd1234").model.as_deref(),
+            Some("fable")
         );
     }
 

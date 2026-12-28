@@ -3937,7 +3937,7 @@ async fn model_changes_route_to_the_holder_and_check_capability_and_values() {
             session_id: "b-s0".into(),
             model: Some("sonnet".into()),
             effort: Some("default".into()),
-            live: false,
+            tune: false,
         }
     );
     f.req(

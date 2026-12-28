@@ -1386,7 +1386,7 @@ async fn session_action(
                 session_id: session_id.clone(),
                 model,
                 effort,
-                live: false,
+                tune: false,
             }
         }
         "reply" => {

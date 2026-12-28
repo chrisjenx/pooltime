@@ -1447,17 +1447,21 @@ sends its requests on the model and effort its agent wrote to the job's folder
   model of its own gets the session's own model, not the tuned one.
 - It holds after a respawn, a wake-up, `/clear` and a move (where it becomes the model and effort
   the session is started with), and never changes the profile's defaults.
-- What you pick in the session (`/model`, `/effort`) or in the app later wins. A picker closed without
-  a pick changes nothing.
-- When the model gives no answer and the session's own does, the session goes back to its own, and
-  its row says so for 15 minutes.
+- What you pick wins: in the session (`/model`, `/effort`) over what was set before, in the app also
+  while your choice still waits for the turn's end.
+- Claude Code's own fallback model stands, and compaction goes by the session's own model: that one's
+  window says when, and it writes the summary. So a conversation can outgrow a smaller tuned model. The
+  tool refuses a model whose window, as the pool lists it, has less than a fifth to spare; an alias
+  isn't checked.
+- A request that the model doesn't answer goes to the session's own model. After two in a row the
+  session stays on its own, and its row says so for 15 minutes.
 - The answer says what the session last ran on, when the change applies and how many tokens its
   conversation has: another model reads all of them anew once, so for a long conversation with little
   left to do, a small new session may be cheaper.
 
 A session without the hook (started before the plugin had it, on a Claude Code without function
-hooks, or with the plugin off) and one on a machine with an older pooltime change as from the app:
-restarted when idle, after its work ends when busy. A stopped session starts on the new choice.
+hooks, or with the plugin off) is restarted on the new choice, once its work has ended and no terminal
+has it open. A stopped session starts on it. A machine with an older pooltime changes it as from the app.
 
 ## Rewinding a session
 

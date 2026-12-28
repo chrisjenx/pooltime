@@ -4220,10 +4220,10 @@ async fn handle(
             session_id,
             model,
             effort,
-            live,
+            tune,
         } => {
             let change = cli
-                .set_model(session_id, model.as_deref(), effort.as_deref(), *live)
+                .set_model(session_id, model.as_deref(), effort.as_deref(), *tune)
                 .await?;
             Ok(CommandResult {
                 model_change: Some(change.to_owned()),

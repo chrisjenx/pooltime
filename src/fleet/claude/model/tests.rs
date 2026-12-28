@@ -151,7 +151,7 @@ fn info_reads_flags_env_and_answer() {
         .to_string(),
     )
     .unwrap();
-    let got = info("sid-info", Some(&job), Some(&t), None);
+    let got = info("sid-info", Some(&job), Some(&t), Tuned::default());
     assert_eq!(
         got,
         ModelInfo {
@@ -164,7 +164,10 @@ fn info_reads_flags_env_and_answer() {
             context_tokens: None,
         }
     );
-    assert_eq!(info("sid-none", None, None, None), ModelInfo::default());
+    assert_eq!(
+        info("sid-none", None, None, Tuned::default()),
+        ModelInfo::default()
+    );
 }
 
 /// A fake `claude`: logs its argv, serves `agents.json`, fails `stop` of job `boom`.
@@ -636,20 +639,14 @@ async fn a_change_while_the_session_starts_waits_for_it() {
     assert_eq!(got.unwrap(), model_change::NEXT_START);
 }
 
-/// The process of `f`'s row, with the plugin's hook loaded.
-fn hooked(f: &Fake) {
-    let cfg = f.dir.path().join("cfg");
-    std::fs::create_dir_all(cfg.join("sessions")).unwrap();
-    std::fs::write(
-        cfg.join("sessions/4000000.json"),
-        json!({"jobId": f.job, "startedAt": crate::util::now_ms()}).to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        cfg.join("jobs").join(&f.job).join("pooltime-tune.ready"),
-        "1",
-    )
-    .unwrap();
+/// What the plugin's hook says in the process of `f`'s row.
+fn hooked(f: &Fake, more: Value) {
+    let mut v = json!({"pid": 4_000_000});
+    v.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    let file = f.dir.path().join("cfg/jobs").join(&f.job);
+    std::fs::write(file.join("pooltime-tune.hook.json"), v.to_string()).unwrap();
 }
 
 async fn model_info(f: &Fake) -> ModelInfo {
@@ -657,78 +654,191 @@ async fn model_info(f: &Fake) -> ModelInfo {
     rows[0].model_info.clone().unwrap()
 }
 
+/// What waits for the session: its model and effort.
+fn waits(f: &Fake) -> Option<(Option<String>, Option<String>)> {
+    pending_of(&f.sid).map(|p| (p.model, p.effort))
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.to_owned())
+}
+
+/// Passes over the sessions until `f` has no waiting change.
+async fn settle(f: &Fake) {
+    let cli = f.cli();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while waits(f).is_some() && tokio::time::Instant::now() < deadline {
+        cli.apply_pending(&cli.list().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(waits(f), None);
+}
+
 #[tokio::test]
-async fn a_live_change_restarts_nothing_and_leaves_the_flags() {
+async fn a_tune_restarts_nothing_and_leaves_the_flags() {
     let f = Fake::new(
         "a7b2c3d4",
         "a7b2c3d4-0000-0000-0000-0000000000a7",
         "working",
         true,
     );
-    hooked(&f);
+    hooked(&f, json!({}));
     let cli = f.cli();
-    let dir = f.dir.path().join("cfg");
     let got = cli.set_model(&f.sid, Some("sonnet"), None, true).await;
     assert_eq!(got.unwrap(), model_change::NEXT_REQUEST);
     let got = cli.set_model(&f.sid, None, Some("low"), true).await;
     assert_eq!(got.unwrap(), model_change::NEXT_REQUEST);
     assert_eq!(f.flags(), ["--name=n", "--model", "haiku"]);
     let info = model_info(&f).await;
-    assert_eq!(info.model_flag.as_deref(), Some("sonnet"));
-    assert_eq!(info.effort_flag.as_deref(), Some("low"));
+    assert_eq!(info.model_flag, some("sonnet"));
+    assert_eq!(info.effort_flag, some("low"));
     assert_eq!(info.pending, None);
     // The hook found that the model doesn't answer.
-    tune::update(&dir, &f.job, |t| t.failed = t.model.clone()).unwrap();
+    let at = crate::util::now_ms() + 1;
+    hooked(&f, json!({"failed": {"model": "sonnet", "at": at}}));
     let info = model_info(&f).await;
-    assert_eq!(info.model_flag.as_deref(), Some("haiku"));
+    assert_eq!(info.model_flag, some("haiku"));
     let p = info.pending.unwrap();
-    assert_eq!(p.model.as_deref(), Some("sonnet"));
+    assert_eq!(p.model, some("sonnet"));
     assert!(p.error.unwrap().contains("no answer"));
-    // Asked for again: tried again.
-    let got = cli.set_model(&f.sid, Some("sonnet"), None, true).await;
-    assert_eq!(got.unwrap(), model_change::NEXT_REQUEST);
-    assert_eq!(tune::read(&dir, &f.job).model(), Some("sonnet"));
-
-    // The owner's change in a view waits for the turn, then wins over it.
-    let got = cli.set_model(&f.sid, Some("opus"), None, false).await;
-    assert_eq!(got.unwrap(), model_change::AFTER_TURN);
-    // Unless a later one sets the same.
-    let got = cli.set_model(&f.sid, None, Some("max"), true).await;
-    assert_eq!(got.unwrap(), model_change::NEXT_REQUEST);
-    assert_eq!(pending_of(&f.sid).unwrap().model.as_deref(), Some("opus"));
-    let got = cli.set_model(&f.sid, Some("fable"), None, true).await;
-    assert_eq!(got.unwrap(), model_change::NEXT_REQUEST);
-    assert_eq!(pending_of(&f.sid), None);
     assert!(f.calls().is_empty(), "{:?}", f.calls());
 
+    // The user's change in a view goes in the flags and takes the tune's place, also when the
+    // flag is what it was.
     f.set_state("done", false);
-    let got = cli.set_model(&f.sid, Some("opus"), None, false).await;
+    let got = cli.set_model(&f.sid, Some("haiku"), None, false).await;
     assert_eq!(got.unwrap(), model_change::NEXT_START);
-    assert_eq!(f.flags(), ["--name=n", "--model", "opus"]);
-    let left = tune::read(&dir, &f.job);
-    assert_eq!((left.model, left.effort.as_deref()), (None, Some("max")));
+    let info = model_info(&f).await;
+    assert_eq!(info.model_flag, some("haiku"));
+    assert_eq!(info.effort_flag, some("low"));
 }
 
 #[tokio::test]
-async fn a_live_change_without_the_hook_is_a_restart() {
+async fn a_waiting_choice_of_the_user_wins_over_a_tune_and_the_rest_adds_up() {
+    for hook in [true, false] {
+        let id = if hook { "a8b2c3d4" } else { "a9b2c3d4" };
+        let f = Fake::new(
+            id,
+            &format!("{id}-0000-0000-0000-0000000000a8"),
+            "working",
+            true,
+        );
+        if hook {
+            hooked(&f, json!({}));
+        }
+        let cli = f.cli();
+        let got = cli.set_model(&f.sid, Some("opus"), None, false).await;
+        assert_eq!(got.unwrap(), model_change::AFTER_TURN);
+        let e = cli
+            .set_model(&f.sid, Some("sonnet"), Some("max"), true)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("the user just picked"), "{e:#}");
+        assert_eq!(waits(&f), Some((some("opus"), None)));
+        // One that sets something else leaves the user's as it is.
+        cli.set_model(&f.sid, None, Some("low"), true)
+            .await
+            .unwrap();
+        let low = (!hook).then(|| "low".to_owned());
+        assert_eq!(waits(&f), Some((some("opus"), low)));
+        // A session's own earlier one may be replaced, by either.
+        cli.set_model(&f.sid, None, Some("max"), true)
+            .await
+            .unwrap();
+        cli.set_model(&f.sid, None, Some("high"), false)
+            .await
+            .unwrap();
+        assert_eq!(waits(&f), Some((some("opus"), some("high"))));
+        f.set_state("done", true);
+        settle(&f).await;
+        assert_eq!(
+            f.flags()[..5],
+            ["--name=n", "--model", "opus", "--effort", "high"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tune_without_the_hook_is_a_restart() {
     let f = Fake::new(
         "b7b2c3d4",
         "b7b2c3d4-0000-0000-0000-0000000000b7",
         "done",
         true,
     );
-    let cli = f.cli();
-    let got = cli.set_model(&f.sid, Some("sonnet"), None, true).await;
+    // Left by an earlier process.
+    hooked(&f, json!({"pid": 3_999_999}));
+    let got = f.cli().set_model(&f.sid, Some("sonnet"), None, true).await;
     assert_eq!(got.unwrap(), model_change::APPLIED);
     assert_eq!(
         f.calls_after(2).await,
         ["stop b7b2c3d4", "respawn b7b2c3d4"]
     );
-    f.set_state("working", true);
-    let got = cli.set_model(&f.sid, Some("opus"), None, true).await;
+    assert_eq!(f.flags()[..3], ["--name=n", "--model", "sonnet"]);
+}
+
+#[tokio::test]
+async fn a_waiting_tune_gives_way_to_a_later_pick_in_the_session() {
+    let f = Fake::new(
+        "c7b2c3d4",
+        "c7b2c3d4-0000-0000-0000-0000000000c7",
+        "working",
+        true,
+    );
+    let got = f
+        .cli()
+        .set_model(&f.sid, Some("sonnet"), Some("low"), true)
+        .await;
     assert_eq!(got.unwrap(), model_change::AFTER_TURN);
-    let none = tune::read(&f.dir.path().join("cfg"), &f.job);
-    assert_eq!(none, Tune::default());
+    // `/model fable` in a terminal: Claude Code keeps it in the flags.
+    f.edit_job(|j| {
+        j.insert(
+            "respawnFlags".into(),
+            json!(["--name=n", "--model", "fable"]),
+        );
+    });
+    f.set_state("done", true);
+    settle(&f).await;
+    assert_eq!(
+        f.flags()[..5],
+        ["--name=n", "--model", "fable", "--effort", "low"]
+    );
+}
+
+#[tokio::test]
+async fn a_tune_by_restart_waits_while_a_terminal_has_the_session_open() {
+    let f = Fake::new(
+        "d7b2c3d4",
+        "d7b2c3d4-0000-0000-0000-0000000000d7",
+        "done",
+        true,
+    );
+    // Stands for `claude attach <session>`; ends when its input does.
+    let script = f.dir.path().join("claude");
+    std::fs::write(&script, "cat").unwrap();
+    let mut terminal = std::process::Command::new("sh")
+        .arg(&script)
+        .args(["attach", &f.sid])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let cli = f.cli();
+    let got = cli.set_model(&f.sid, Some("sonnet"), None, true).await;
+    assert_eq!(got.unwrap(), model_change::AFTER_TURN);
+    for _ in 0..3 {
+        cli.apply_pending(&cli.list().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    assert_eq!(waits(&f), Some((some("sonnet"), None)));
+    terminal.kill().unwrap();
+    terminal.wait().unwrap();
+    settle(&f).await;
+    assert_eq!(
+        f.calls_after(2).await,
+        ["stop d7b2c3d4", "respawn d7b2c3d4"]
+    );
 }
 
 #[test]

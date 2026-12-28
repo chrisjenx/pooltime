@@ -1060,10 +1060,11 @@ pub mod model_change {
     pub const APPLIED: &str = "applied";
     /// The session is stopped; it starts on the new choice with the next message.
     pub const NEXT_START: &str = "next_start";
-    /// The session is mid-turn; the agent restarts it on the new choice when the turn ends.
+    /// The session is mid-turn (or, for a `tune`, open in a terminal); the agent restarts it on
+    /// the new choice when that ends.
     pub const AFTER_TURN: &str = "after_turn";
     /// The running session's next model request goes out on it, without a restart
-    /// ([`Command::SetModel`]'s `live`).
+    /// ([`Command::SetModel`]'s `tune`).
     pub const NEXT_REQUEST: &str = "next_request";
 }
 
@@ -4224,10 +4225,11 @@ pub enum Command {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
-        /// A running session that can takes it with its next model request, without a restart
-        /// (`fleet_tune`). An older agent, or a session without the plugin's hook: as above.
+        /// Asked for by a session (`fleet_tune`): one that runs the plugin's hook takes it with
+        /// its next model request, without a restart; any other as above, once no terminal has it
+        /// open. The user's own choice wins. Older agents take it as the user's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        live: bool,
+        tune: bool,
     },
     /// Restart the session on the installed Claude Code (now, or when its work ends).
     Respawn {
@@ -7357,7 +7359,7 @@ mod tests {
             session_id: "s1".into(),
             model: Some("sonnet".into()),
             effort: None,
-            live: false,
+            tune: false,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(
