@@ -379,7 +379,8 @@ place of what it is doing (the Sessions badge counts the session once), and it o
   each question says what there is to look at ("6 pictures", "12 tickets"). Questions another
   session asks by itself come last and say so.
 - The answers stand where the message field is: the session's pick as the filled button with its
-  reason, the other options, and **In my own words**, whose text is kept per question.
+  reason, the other options, and **In my own words**, whose text is kept per question. An option that
+  sends something else than its label or number says what it sends.
 - One tap answers. The next question shows at once, and for 5 seconds a bar says "“Yes” goes to shop
   in 4 s" with **Undo**. Answering the next one, or leaving the questions, sends it at once.
 - An answer is a message to the session and goes
@@ -389,7 +390,8 @@ place of what it is doing (the Sessions badge counts the session once), and it o
   brings its question back with the reason, **Try again** and your words.
 - Words typed for a question that is no longer asked stay in the list as "Not sent", to put in the
   chat or discard.
-- Pictures open full screen, to swipe and zoom, with the answers under them.
+- Pictures open full screen, to swipe and zoom, with the answers under them. One that can't be opened
+  (its session ended, say) says so in its place and offers the session it comes from.
 - When nothing waits, the message field is back under "Nothing waits for you".
 - Offline, the last list shows with its time, the answers are off and what you type is kept. Pictures
   need the connection.

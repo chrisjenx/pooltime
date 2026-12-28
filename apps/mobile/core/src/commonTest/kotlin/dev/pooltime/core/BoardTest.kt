@@ -56,6 +56,18 @@ class BoardTest {
     }
 
     @Test
+    fun aReplyTheLabelDoesNotTellIsSaid() {
+        val q = parseBoard(
+            """{"v":1,"questions":[{"id":"Q1","text":"Go?","own_words":"Q1:","options":[
+                {"label":"Yes","send":"Q1: 1"},{"label":""},{"label":"No","send":"Q1: 2"},{"label":"No","send":"Q1: Nothing at all"},
+                {"label":"Later","send":"Q1: Later, please"},{"label":"Never"},{"label":"Wait","send":"Q2: 7"}]},
+              {"id":"Q2","text":"And?","own_words":"Q1: yes. Q2: "}, {"id":"Q3","text":"So?"}]}""",
+        ).questions
+        assertEquals(listOf(null, "Q1: 2", "Q1: Nothing at all", null, null, "Q2: 7"), q[0].options.map(q[0]::sends))
+        assertEquals(listOf(null, "Q1: yes. Q2:", null), q.map { it.sendsBefore })
+    }
+
+    @Test
     fun everythingButTheIdAndTheTextMayBeMissing() {
         val q = parseBoard("""{"v":1,"questions":[{"id":"Q1","text":"Go?"},{"id":"Q2","text":"And?","detail":null,"options":null,"options2":3}]}""").questions
         assertEquals(listOf("Q1", "Q2"), q.map { it.id })

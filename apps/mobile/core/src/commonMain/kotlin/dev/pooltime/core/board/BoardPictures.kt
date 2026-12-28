@@ -15,7 +15,8 @@ import kotlinx.coroutines.sync.withPermit
 sealed interface PictureState {
     data object Loading : PictureState
     class Loaded(val bytes: ByteArray) : PictureState
-    data class Failed(val why: String) : PictureState
+    /** [why] in plain words, when more than "not now" can be said. */
+    data class Failed(val why: String? = null) : PictureState
 }
 
 /** Which file, for which question ([stamp]): the same path may hold another picture for a later one. */
@@ -58,7 +59,7 @@ class BoardPictures(
     private fun load(key: PictureKey, into: MutableStateFlow<PictureState>) {
         // The agent refuses these anyway.
         if (sensitivePath(key.path)) {
-            into.value = PictureState.Failed("refused: sensitive file")
+            into.value = PictureState.Failed()
             return
         }
         scope.launch {
@@ -67,7 +68,7 @@ class BoardPictures(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                PictureState.Failed(TooLarge.parse(e.message)?.message ?: e.message ?: "could not load the picture")
+                PictureState.Failed(TooLarge.parse(e.message)?.message)
             }
             trim(key)
         }

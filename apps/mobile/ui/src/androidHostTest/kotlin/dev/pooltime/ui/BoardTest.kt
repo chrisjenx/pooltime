@@ -364,6 +364,38 @@ class BoardTest {
     }
 
     @Test
+    fun aPictureThatCannotBeOpenedSaysSoAndNamesItsSession() {
+        server.files.remove("$folder/2.png")
+        show()
+        shown("Build the cart card like this?")
+        shown("Can’t be opened now")
+        shot("picture-missing-light")
+        rule.onNodeWithText("2").performClick()
+        tagged(PICTURE_VIEWER)
+        shown("This picture can’t be opened now")
+        rule.onNodeWithText("Yes, build it").assertIsDisplayed()
+        shot("viewer-missing-light")
+        // Back again, it is tried once more.
+        rule.onNodeWithText("Try again").performScrollTo().performClick()
+        shown("This picture can’t be opened now")
+        rule.onNodeWithText("Open Shop: cards").performScrollTo().performClick()
+        gone(PICTURE_VIEWER)
+        shown("Shop: cards")
+    }
+
+    @Test
+    fun whatAnAnswerSendsShowsWhereItsLabelDoesNotTell() {
+        server.with(q("Q1", "Ship it?").replace("Q1: 2", "Q1: ask me again on Monday").replace(""""own_words":"Q1: """", """"own_words":"Q1, but first: """"))
+        show()
+        shown("Ship it?")
+        rule.onNodeWithText("Sends “Q1: ask me again on Monday”", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Sends “Q1, but first:” and then your words").assertIsDisplayed()
+        rule.onNodeWithText("Sends “Q1: 1”", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Sends “Q1: 3”", useUnmergedTree = true).assertDoesNotExist()
+        shot("sends-light")
+    }
+
+    @Test
     fun itsOwnQuestionComesFirst() {
         val asks = """{"questions":[{"question":"Which color?","header":"Color","multiSelect":false,"options":[{"label":"Blue","description":""},{"label":"Red","description":""}]}]}"""
         server = FakeServer(snapshot(), mapOf("shop" to chat + TranscriptEntry(3, "a2", role = "assistant", blocks = listOf(Block("tool_use", id = "q1", name = "AskUserQuestion", input = Json.parseToJsonElement(asks)))))).with(cards, tickets)

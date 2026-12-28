@@ -266,12 +266,12 @@ fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHan
 
 /** The picture open in the viewer in place of [content]; back closes it. */
 @Composable
-fun PicturesOr(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, onOpenFile: (String) -> Unit, answers: (@Composable () -> Unit)?, content: @Composable () -> Unit) {
+fun PicturesOr(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, answers: (@Composable () -> Unit)?, content: @Composable () -> Unit) {
     val q = ui.current?.question
     val at = forYou.viewing
     val open = q != null && at != null && q.pictures.isNotEmpty()
     if (open) {
-        PictureViewer(q!!, at!!, vm::picture, vm::retryPicture, { forYou.viewing = it }, onOpenFile, { forYou.viewing = null }, answers = answers)
+        PictureViewer(q!!, at!!, vm::picture, vm::retryPicture, { forYou.viewing = it }, onOpenFile, onOpenSession.takeIf { q.from?.session in ui.sessions }, { forYou.viewing = null }, answers = answers)
     } else {
         content()
     }

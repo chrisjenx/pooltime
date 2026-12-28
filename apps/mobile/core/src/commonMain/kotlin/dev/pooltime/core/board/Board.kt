@@ -9,6 +9,7 @@ import dev.pooltime.core.proto.Snapshot
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
@@ -80,10 +81,33 @@ data class BoardQuestion(
     /** The reply that answers with the owner's own [words]. */
     fun reply(words: String): String = (ownWords?.takeIf { it.isNotBlank() } ?: "$id: ") + words.trim()
 
+    /**
+     * What picking [option] sends, where its label doesn't tell: the two come from the file and need
+     * not agree. Null for the option's number after the question's id, or a reply with the label in it.
+     */
+    fun sends(option: BoardOption): String? =
+        reply(option).trim().takeUnless { it == "$id: ${option.number}" || it.hasWords(option.label.trim()) }
+
+    /** What goes before the owner's own words, where it is more than the question's id. */
+    val sendsBefore: String? get() = ownWords?.trim()?.takeUnless { it.isEmpty() || it == "$id:" }
+
     companion object {
         const val OPEN = "open"
         const val KEPT = "kept"
     }
+}
+
+/** Whether [words] stand in this text as whole words: "No" isn't in "Nothing". */
+private fun String.hasWords(words: String): Boolean {
+    var i = indexOf(words)
+    while (i >= 0) {
+        val end = i + words.length
+        val cutsBefore = i > 0 && this[i - 1].isLetterOrDigit() && words.first().isLetterOrDigit()
+        val cutsAfter = end < length && this[end].isLetterOrDigit() && words.last().isLetterOrDigit()
+        if (!cutsBefore && !cutsAfter) return true
+        i = indexOf(words, i + 1)
+    }
+    return false
 }
 
 @Serializable
@@ -94,6 +118,8 @@ data class BoardOption(
     /** The one the board's session would take. */
     val pick: Boolean = false,
     val description: String = "",
+    /** Its place in the file, from 1; 0 when that isn't known. */
+    @Transient val number: Int = 0,
 )
 
 /** The session that asks. */
@@ -137,7 +163,7 @@ fun parseBoard(text: String): Board {
     }.filter { it.id.isNotBlank() && it.text.isNotBlank() }.distinctBy { it.id }.map { q ->
         q.copy(
             at = q.at?.takeIf { it > 0 }?.let { if (it < SECONDS_BELOW) it * 1000 else it },
-            options = q.options.filter { it.label.isNotBlank() },
+            options = q.options.mapIndexed { i, o -> o.copy(number = i + 1) }.filter { it.label.isNotBlank() },
             pictures = q.pictures.filter { it.path.isNotBlank() },
             said = q.said.filter { it.text.isNotBlank() },
         )

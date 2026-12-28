@@ -208,7 +208,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
         if (!typing) {
             if (picked != null) {
                 Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
-                    Option(picked, on, filled = true, marked = given?.option == picked.label, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.weight(1f), showDescription = !viewer) { actions.onPick(q, picked) }
+                    Option(picked, on, filled = true, marked = given?.option == picked.label, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.weight(1f), showDescription = !viewer, sends = q.sends(picked)) { actions.onPick(q, picked) }
                     if (!writing) Pencil { writing = true }
                 }
             }
@@ -216,8 +216,8 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
                 Text(q.why, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Spacing.xs))
             }
             if (others.isNotEmpty() || (picked == null && !writing)) {
-                Others(others, pencil = picked == null && !writing, showDescription = !viewer, onWrite = { writing = true }) { o, m ->
-                    Option(o, on, filled = false, marked = given?.option == o.label, modifier = m, showDescription = !viewer) { actions.onPick(q, o) }
+                Others(q, others, pencil = picked == null && !writing, showDescription = !viewer, onWrite = { writing = true }) { o, m ->
+                    Option(o, on, filled = false, marked = given?.option == o.label, modifier = m, showDescription = !viewer, sends = q.sends(o)) { actions.onPick(q, o) }
                 }
             }
         }
@@ -230,15 +230,15 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
  * one has a row of its own and wraps. [pencil]: the way to one's own words at the end of the last.
  */
 @Composable
-private fun Others(others: List<BoardOption>, pencil: Boolean, showDescription: Boolean, onWrite: () -> Unit, option: @Composable (BoardOption, Modifier) -> Unit) {
+private fun Others(q: BoardQuestion, others: List<BoardOption>, pencil: Boolean, showDescription: Boolean, onWrite: () -> Unit, option: @Composable (BoardOption, Modifier) -> Unit) {
     val measurer = rememberTextMeasurer()
     val style = optionStyle()
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val whole = with(LocalDensity.current) { (maxWidth - if (pencil) PencilWidth + Spacing.s else 0.dp).roundToPx() }
         val gap = with(LocalDensity.current) { Spacing.s.roundToPx() }
         val sides = with(LocalDensity.current) { (CentredSides * 2).roundToPx() }
-        val rows = remember(others, whole, style, showDescription) {
-            fun short(o: BoardOption) = (!showDescription || o.description.isBlank()) && measurer.measure(o.label, style).size.width <= (whole - gap) / 2 - sides
+        val rows = remember(q, others, whole, style, showDescription) {
+            fun short(o: BoardOption) = q.sends(o) == null && (!showDescription || o.description.isBlank()) && measurer.measure(o.label, style).size.width <= (whole - gap) / 2 - sides
             val out = mutableListOf<List<BoardOption>>()
             for (o in others) {
                 val last = out.lastOrNull()?.singleOrNull()
@@ -290,6 +290,8 @@ private fun Option(
     modifier: Modifier = Modifier,
     tag: String? = null,
     showDescription: Boolean = true,
+    /** What it sends, when the label doesn't tell. */
+    sends: String? = null,
     onClick: () -> Unit,
 ) {
     val c = MaterialTheme.colorScheme
@@ -302,7 +304,7 @@ private fun Option(
         border = if (marked) BorderStroke(2.dp, c.error) else if (filled) null else BorderStroke(1.dp, c.outline),
         modifier = modifier.heightIn(min = 48.dp),
     ) {
-        val centred = tag == null && (!showDescription || o.description.isBlank())
+        val centred = tag == null && sends == null && (!showDescription || o.description.isBlank())
         Column(
             Modifier.padding(horizontal = if (centred) CentredSides else OptionSides, vertical = 10.dp),
             verticalArrangement = Arrangement.Center,
@@ -321,6 +323,7 @@ private fun Option(
                 }
             }
             if (showDescription && o.description.isNotBlank()) Text(o.description, style = MaterialTheme.typography.bodyMedium)
+            if (sends != null) Text("Sends “$sends”", style = MaterialTheme.typography.bodyMedium)
         }
     }
 }
@@ -364,6 +367,14 @@ private fun OwnWords(q: BoardQuestion, on: Boolean, actions: AnswerActions, focu
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+        q.sendsBefore?.let {
+            Text(
+                "Sends “$it” and then your words",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = Spacing.xs, vertical = Spacing.xs),
+            )
+        }
     }
 }
 

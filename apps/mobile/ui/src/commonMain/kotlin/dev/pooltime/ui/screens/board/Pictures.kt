@@ -93,7 +93,7 @@ fun PictureStrip(q: BoardQuestion, picture: (BoardQuestion, BoardPicture) -> Sta
             ) {
                 when (val s = state) {
                     PictureState.Loading -> CircularProgressIndicator(Modifier.size(20.dp).align(Alignment.Center), strokeWidth = 2.dp)
-                    is PictureState.Failed -> SmallText(p.caption.ifBlank { "Not loaded" })
+                    is PictureState.Failed -> SmallText(listOf(p.caption, "Can’t be opened now").filter { it.isNotBlank() }.joinToString("\n"))
                     is PictureState.Loaded -> {
                         val decoded = rememberDecodedImage(s.bytes, SMALL_PIXELS)
                         val painter = decoded?.getOrNull()
@@ -122,13 +122,14 @@ private fun SmallText(text: String) = Text(
     Modifier.padding(Spacing.xs),
     style = MaterialTheme.typography.labelSmall,
     color = MaterialTheme.colorScheme.onSurfaceVariant,
-    maxLines = 6,
+    maxLines = 8,
     overflow = TextOverflow.Ellipsis,
 )
 
 /**
  * A question's pictures one at a time, at full size: swipe for the next, pinch or double-tap to
- * zoom. [answers] stand under them where the question isn't beside them.
+ * zoom. [answers] stand under them where the question isn't beside them. [onOpenSession]: null when
+ * the session that asks can't be opened.
  */
 @Composable
 fun PictureViewer(
@@ -138,6 +139,7 @@ fun PictureViewer(
     onRetry: (BoardQuestion, BoardPicture) -> Unit,
     onPage: (Int) -> Unit,
     onOpenFile: (String) -> Unit,
+    onOpenSession: ((String) -> Unit)?,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     answers: (@Composable () -> Unit)? = null,
@@ -183,7 +185,17 @@ fun PictureViewer(
             val state by remember(q.id, q.at, p.path) { picture(q, p) }.collectAsStateWithLifecycle()
             when (val s = state) {
                 PictureState.Loading -> CenteredMessage("Loading…", null, loading = true)
-                is PictureState.Failed -> CenteredMessage("Couldn't load this picture", s.why, "Try again", onAction = { onRetry(q, p) })
+                is PictureState.Failed -> {
+                    val from = q.from?.takeIf { it.name.isNotBlank() }
+                    val open = if (from != null && onOpenSession != null) ({ onOpenSession(from.session) }) else null
+                    val retry = { onRetry(q, p) }
+                    CenteredMessage(
+                        "This picture can’t be opened now",
+                        s.why ?: from?.let { "It comes from ${it.name}." },
+                        if (open != null) "Open ${from!!.name}" else "Try again", open ?: retry,
+                        other = "Try again".takeIf { open != null }, onOther = retry,
+                    )
+                }
                 is PictureState.Loaded -> when (val b = rememberDecodedImage(s.bytes)) {
                     null -> CenteredMessage("Loading…", null, loading = true)
                     else -> b.getOrNull()?.let {

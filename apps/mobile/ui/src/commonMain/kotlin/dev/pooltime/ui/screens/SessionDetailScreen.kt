@@ -599,7 +599,7 @@ fun SessionDetailScreen(
         !hasBoard -> TabletopSplit(normal = { screen(true, SessionPart.Whole) }, top = { screen(false, SessionPart.Whole) }, bottom = { composerBox(Modifier.fillMaxSize()) })
         forYou.wide -> BoardPanes(
             snackbar,
-            list = { PicturesOr(board, boardVm, forYou, openPath, answers = null) { screen(false, SessionPart.Questions) } },
+            list = { PicturesOr(board, boardVm, forYou, openPath, onOpenSession, answers = null) { screen(false, SessionPart.Questions) } },
             detail = {
                 // Its own question shows with the conversation it comes from.
                 if (forYou.chatBeside || dialog) {
@@ -612,7 +612,7 @@ fun SessionDetailScreen(
         )
         else -> {
             val part = if (forYou.tab == BoardTab.Chat) SessionPart.Whole else SessionPart.Questions
-            PicturesOr(board, boardVm, forYou, openPath, answers = { answersBox(true, false) }) {
+            PicturesOr(board, boardVm, forYou, openPath, onOpenSession, answers = { answersBox(true, false) }) {
                 TabletopSplit(
                     normal = { screen(true, part) },
                     top = { screen(false, part) },
