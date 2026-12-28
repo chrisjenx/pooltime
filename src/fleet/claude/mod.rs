@@ -28,6 +28,7 @@ pub mod shell_call;
 pub mod shown;
 pub mod state;
 pub mod transcript;
+pub mod tune;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

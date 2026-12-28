@@ -4,8 +4,9 @@
 //! session in the profile, such as one it started, or itself, once its work is done),
 //! `fleet_move` (move a session to another machine), `fleet_tag` (mark a session automated:
 //! listed apart from the owner's and removed once finished), `fleet_needs_you` (tell the
-//! owner a session needs them while it keeps working), and `fleet_answer` (hand the owner's answer
-//! to another session's open question dialog). Claude Code has no native tool that
+//! owner a session needs them while it keeps working), `fleet_answer` (hand the owner's answer
+//! to another session's open question dialog), and `fleet_tune` (change the model and effort of a
+//! running session). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
 //!
@@ -30,7 +31,8 @@ use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
 use crate::fleet::ask::Refusal;
 use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::proto::{
-    capability, effective_location, placement_rule, Automated, Command, StallKind, EFFORTS,
+    capability, effective_location, model_change, placement_rule, Automated, Command, ModelInfo,
+    StallKind, EFFORTS,
 };
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::peers;
@@ -99,6 +101,7 @@ async fn handle(
                 Some("fleet_tag") => fleet_tag(&state, &caller, &profile, &args).await,
                 Some("fleet_needs_you") => fleet_needs_you(&state, &caller, &profile, &args).await,
                 Some("fleet_answer") => fleet_answer(&state, &caller, &profile, &args).await,
+                Some("fleet_tune") => fleet_tune(&state, &caller, &profile, &args).await,
                 Some(name @ ("fleet_fetch" | "fleet_show_app" | "fleet_action_status")) => {
                     tool_error(removed_tool(name))
                 }
@@ -154,7 +157,9 @@ fn initialize(params: &Value) -> Value {
             each of them automated with fleet_tag. When you need something only the user can do, \
             call fleet_needs_you before you wait for it. When the user told you their answer to a \
             question that another session's AskUserQuestion dialog has open, fleet_answer puts it \
-            in that dialog; a SendMessage only waits behind it.",
+            in that dialog; a SendMessage only waits behind it. Choose a started session's model \
+            and effort for its job (fleet_start takes both), and step it down with fleet_tune once \
+            the hard part is over.",
     })
 }
 
@@ -266,6 +271,20 @@ fn tools() -> Value {
                     "from": { "type": "string", "description": "Your own session id ($CLAUDE_CODE_SESSION_ID): refused when the dialog is your own" },
                 },
                 "required": ["session", "dialog", "answers"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "fleet_tune",
+            "description": "Change the model and/or effort of a running Claude Code session in this profile, on any fleet machine, for the work it has left: down to a smaller model or a lower effort once the hard part is over (watching CI, merging), or up. Where the session can take it live nothing restarts: a model applies from its next request, an effort from its next turn (a turn under way keeps its effort), and its subagents and background commands go on as they are. Only this session changes, never the profile's defaults, and what the user picks in it later wins. It answers what the session ran on, when the change applies and how large its conversation is: another model reads all of that anew once, so for a long conversation with little left to do, a small new session may be cheaper.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "The session: its id, its 8-character job id, or its exact name. This session's id is in $CLAUDE_CODE_SESSION_ID" },
+                    "model": { "type": "string", "description": "A model alias (`opus`, `sonnet`, `haiku`) or id. Left out: unchanged" },
+                    "effort": { "type": "string", "enum": EFFORTS, "description": "How hard the model thinks. Left out: unchanged" },
+                },
+                "required": ["session"],
                 "additionalProperties": false,
             },
         },
@@ -1157,6 +1176,129 @@ async fn fleet_end(
     }
 }
 
+/// `fleet_tune`: change what a session in `profile` runs on, without a restart where it can.
+async fn fleet_tune(state: &FleetState, caller: &str, profile: &str, args: &Value) -> Value {
+    if !caller_serves(state, caller, profile) {
+        return not_served(profile);
+    }
+    let Some(name) = arg(args, "session") else {
+        return tool_error(
+            "fleet_tune needs `session`: the session id, its job id, or its exact name",
+        );
+    };
+    let effort = match effort_arg(args) {
+        Ok(e) => e,
+        Err(e) => return tool_error(e),
+    };
+    let model = arg(args, "model").map(str::to_owned);
+    if model.is_none() && effort.is_none() {
+        return tool_error("fleet_tune needs a `model`, an `effort` or both");
+    }
+    if let Some(m) = &model {
+        if m == "default" || !crate::fleet::claude::actions::valid_model(m) {
+            return tool_error(format!(
+                "{m:?} is no model: give an alias (`sonnet`) or an id"
+            ));
+        }
+    }
+    let row = match find_session(state, profile, name) {
+        Ok(r) => r,
+        Err(e) => return tool_error(String::from(e)),
+    };
+    let id = row.info.session_id.clone();
+    let shown = if row.info.name.is_empty() {
+        id.clone()
+    } else {
+        format!("\"{}\"", row.info.name)
+    };
+    let command = Command::SetModel {
+        session_id: id.clone(),
+        model: model.clone(),
+        effort: effort.clone(),
+        live: true,
+    };
+    match state
+        .call(&row.machine, command, state.settings.command_wait)
+        .await
+    {
+        Ok(r) if r.ok => {
+            let before = row.info.model_info.unwrap_or_default();
+            let when = r.model_change.as_deref().unwrap_or_default();
+            let said = tuned_text(&before, model.as_deref(), effort.as_deref(), when);
+            text(format!("{shown} on {} {said}", row.machine), false)
+        }
+        Ok(r) => tool_error(format!(
+            "machine {} couldn't change {shown}: {}",
+            row.machine,
+            r.error
+                .as_deref()
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or("no reason given")
+        )),
+        Err(crate::fleet::server::CallError::Enqueue(e)) => tool_error(e.to_string()),
+        Err(crate::fleet::server::CallError::Timeout) => tool_error(format!(
+            "machine {} did not answer in time: the change may still have been made",
+            row.machine
+        )),
+    }
+}
+
+/// What a session ran on (`before`), what it runs on now and from when (`when`, a
+/// [`model_change`] value), and what another model costs it.
+fn tuned_text(before: &ModelInfo, model: Option<&str>, effort: Option<&str>, when: &str) -> String {
+    let was = match (&before.model, &before.effort) {
+        (Some(m), Some(e)) => format!("last answered on {m} at {e} effort"),
+        (Some(m), None) => format!("last answered on {m}"),
+        (None, _) => "has not answered yet".to_owned(),
+    };
+    let to = match (model, effort) {
+        (Some(m), Some(e)) => format!("on {m} at {e} effort"),
+        (Some(m), None) => format!("on {m}"),
+        (None, e) => format!("at {} effort", e.unwrap_or_default()),
+    };
+    let now = match (when, model, effort) {
+        (model_change::NEXT_REQUEST, Some(m), None) => {
+            format!("It runs on {m} from its next model request.")
+        }
+        (model_change::NEXT_REQUEST, Some(m), Some(e)) => format!(
+            "It runs on {m} from its next model request, at {e} effort from its next turn (a turn \
+             under way keeps its effort)."
+        ),
+        (model_change::NEXT_REQUEST, ..) => {
+            format!("It runs {to} from its next turn (a turn under way keeps its effort).")
+        }
+        (model_change::NEXT_START, ..) => {
+            format!("It is stopped: it starts {to} with its next message.")
+        }
+        (model_change::AFTER_TURN, ..) => format!(
+            "It can't take that while it works (it runs without the pooltime plugin's hook), so it \
+             restarts {to} once its turn and what it started in the background have ended."
+        ),
+        _ => format!("It was restarted and runs {to} now."),
+    };
+    let mut said = format!("{was}. {now}");
+    if let Some(e) = &before.effort_fixed_by {
+        if effort.is_some() {
+            said.push_str(&format!(
+                " Its machine fixes the effort with {e}, which may win."
+            ));
+        }
+    }
+    if let Some(tokens) = before.context_tokens {
+        said.push_str(&format!(
+            " Its conversation is about {}k tokens",
+            tokens.div_ceil(1000)
+        ));
+        // An alias is part of the ids it stands for.
+        let another = model.filter(|m| !before.model.as_deref().is_some_and(|b| b.contains(m)));
+        said.push_str(&match another {
+            Some(m) => format!(", which {m} reads anew once."),
+            None => ".".to_owned(),
+        });
+    }
+    said
+}
+
 /// The answer to a tool an older plugin or session may still call: what does the job now.
 fn removed_tool(name: &str) -> String {
     format!(
@@ -1532,6 +1674,121 @@ mod tests {
         )
         .await;
         assert_eq!(r["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn fleet_tune_asks_the_sessions_machine_and_says_what_changed() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let mut m = machine(&[STARTS, &[capability::SESSION_MODEL]].concat(), true);
+        m.sessions = vec![SessionInfo {
+            model_info: Some(ModelInfo {
+                model: Some("claude-opus-5-5".into()),
+                effort: Some("high".into()),
+                context_tokens: Some(239_100),
+                ..ModelInfo::default()
+            }),
+            ..row("s-1111", "11111111", "watch slack", Some("personal"))
+        }];
+        state.registry().report("mini-1", m, Instant::now());
+        let tune = |args: Value| call_tool(&state, &laptop, "fleet_tune", args);
+        // Refused before the machine hears of it.
+        for (args, why) in [
+            (
+                json!({"session": "s-1111"}),
+                "a `model`, an `effort` or both",
+            ),
+            (json!({"model": "sonnet"}), "needs `session`"),
+            (
+                json!({"session": "s-1111", "effort": "ultra"}),
+                "low, medium",
+            ),
+            (
+                json!({"session": "s-1111", "effort": "default"}),
+                "low, medium",
+            ),
+            (
+                json!({"session": "s-1111", "model": "default"}),
+                "is no model",
+            ),
+            (json!({"session": "s-1111", "model": "--x"}), "is no model"),
+            (json!({"session": "s-4444", "model": "sonnet"}), "s-4444"),
+        ] {
+            let r = tune(args.clone()).await;
+            assert_eq!(r["isError"], true, "{args}: {r}");
+            assert!(result_text(&r).contains(why), "{args}: {r}");
+        }
+        assert!(state.registry().take_commands("mini-1").is_empty());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (agent, seen2) = (state.clone(), seen.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let cmds = agent.registry().take_commands("mini-1");
+                for q in cmds {
+                    seen2.lock().unwrap().push(q.command.clone());
+                    let r = CommandResult {
+                        ok: true,
+                        model_change: Some(model_change::NEXT_REQUEST.into()),
+                        ..CommandResult::default()
+                    };
+                    agent.complete("mini-1", &q.id, r);
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let r = tune(json!({"session": "watch slack", "model": "sonnet", "effort": "low"})).await;
+        task.abort();
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            result_text(&r),
+            "\"watch slack\" on mini-1 last answered on claude-opus-5-5 at high effort. It runs \
+             on sonnet from its next model request, at low effort from its next turn (a turn \
+             under way keeps its effort). Its conversation is about 240k tokens, which sonnet \
+             reads anew once."
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Command::SetModel {
+                session_id: "s-1111".into(),
+                model: Some("sonnet".into()),
+                effort: Some("low".into()),
+                live: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_tune_says_when_it_applies_and_when_nothing_is_read_anew() {
+        let before = ModelInfo {
+            model: Some("claude-opus-5-5".into()),
+            context_tokens: Some(1_000),
+            ..ModelInfo::default()
+        };
+        let said = |model, effort, when| tuned_text(&before, model, effort, when);
+        let t = said(None, Some("low"), model_change::NEXT_REQUEST);
+        assert!(t.contains("at low effort from its next turn"), "{t}");
+        assert!(t.ends_with("about 1k tokens."), "{t}");
+        // An alias of the model it is on.
+        let t = said(Some("opus"), None, model_change::NEXT_REQUEST);
+        assert!(!t.contains("anew"), "{t}");
+        let t = said(Some("haiku"), Some("max"), model_change::NEXT_START);
+        assert!(
+            t.contains("starts on haiku at max effort with its next message"),
+            "{t}"
+        );
+        let t = said(Some("haiku"), None, model_change::AFTER_TURN);
+        assert!(t.contains("restarts on haiku once its turn"), "{t}");
+        let t = said(Some("haiku"), None, model_change::APPLIED);
+        assert!(t.contains("restarted and runs on haiku now"), "{t}");
+        let t = tuned_text(
+            &ModelInfo::default(),
+            Some("haiku"),
+            None,
+            model_change::APPLIED,
+        );
+        assert!(t.starts_with("has not answered yet. "), "{t}");
+        assert!(!t.contains("tokens"), "{t}");
     }
 
     fn tag_of(state: &FleetState, id: &str) -> Option<Automated> {
@@ -2039,6 +2296,7 @@ mod tests {
                 "fleet_tag",
                 "fleet_needs_you",
                 "fleet_answer",
+                "fleet_tune",
             ]
         );
         assert_eq!(

@@ -1019,10 +1019,11 @@ pub struct ModelInfo {
     /// The effort of the session's last answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The `--model` the session (re)starts with (Claude Code keeps a session's own pick there).
+    /// The model it was set to: by `fleet_tune` while it runs, else the `--model` it (re)starts
+    /// with (Claude Code keeps a session's own pick there).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_flag: Option<String>,
-    /// The `--effort` the session (re)starts with; none means the profile's default.
+    /// The effort it was set to, likewise; none means the profile's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort_flag: Option<String>,
     /// What fixes the effort whatever is picked (`CLAUDE_CODE_EFFORT_LEVEL`).
@@ -1031,6 +1032,10 @@ pub struct ModelInfo {
     /// A change waiting for the session's turn to end, or the last one that failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingModel>,
+    /// How large the conversation was at its last answer, in tokens: what another model has to
+    /// read anew.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
 }
 
 /// A model or effort change the agent applies when the session's turn ends
@@ -1057,6 +1062,9 @@ pub mod model_change {
     pub const NEXT_START: &str = "next_start";
     /// The session is mid-turn; the agent restarts it on the new choice when the turn ends.
     pub const AFTER_TURN: &str = "after_turn";
+    /// The running session's next model request goes out on it, without a restart
+    /// ([`Command::SetModel`]'s `live`).
+    pub const NEXT_REQUEST: &str = "next_request";
 }
 
 /// The effort levels a session can be set to ([`Command::SetModel`], a dispatch's `effort`).
@@ -4216,6 +4224,10 @@ pub enum Command {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        /// A running session that can takes it with its next model request, without a restart
+        /// (`fleet_tune`). An older agent, or a session without the plugin's hook: as above.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        live: bool,
     },
     /// Restart the session on the installed Claude Code (now, or when its work ends).
     Respawn {
@@ -7345,6 +7357,7 @@ mod tests {
             session_id: "s1".into(),
             model: Some("sonnet".into()),
             effort: None,
+            live: false,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(

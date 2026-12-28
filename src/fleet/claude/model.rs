@@ -9,6 +9,9 @@
 //! "Task 0 spike"). A stopped session is only patched: it starts on the new flags with its next
 //! message. A session mid-turn keeps the change pending until the turn ends
 //! ([`ClaudeCli::apply_pending`]).
+//!
+//! A change asked for `live` (`fleet_tune`) needs no restart where the plugin's hook runs
+//! ([`super::tune`]); anywhere else it is one of the above.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -21,6 +24,7 @@ use serde_json::Value;
 
 use super::jobfiles::valid_job_id;
 use super::state::JobState;
+use super::tune::{self, Tune};
 use super::ClaudeCli;
 use crate::fleet::proto::{
     model_change, valid_effort, ModelInfo, PendingModel, SessionInfo, SessionState,
@@ -82,6 +86,8 @@ pub fn flag_value(flags: &[String], flag: &str) -> Option<String> {
 pub struct Answer {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The tokens the conversation had with it.
+    pub context: Option<u64>,
 }
 
 type Cache = HashMap<PathBuf, (u64, Option<SystemTime>, Answer)>;
@@ -158,6 +164,17 @@ fn answer_of(line: &str) -> Option<Answer> {
             .and_then(Value::as_str)
             .filter(|e| !e.is_empty())
             .map(str::to_owned),
+        context: row.get("message").and_then(|m| m.get("usage")).map(|u| {
+            [
+                "input_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+                "output_tokens",
+            ]
+            .iter()
+            .filter_map(|k| u.get(*k)?.as_u64())
+            .sum()
+        }),
     })
 }
 
@@ -181,20 +198,48 @@ fn pending() -> std::sync::MutexGuard<'static, HashMap<String, Pending>> {
     PENDING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The session's [`ModelInfo`] from its job file and transcript, with its pending change.
-pub fn info(session_id: &str, job: Option<&JobState>, transcript: Option<&Path>) -> ModelInfo {
+/// The session's [`ModelInfo`] from its job file, its transcript and what `fleet_tune` set
+/// ([`tune::current`]), with its pending change.
+pub fn info(
+    session_id: &str,
+    job: Option<&JobState>,
+    transcript: Option<&Path>,
+    tuned: Option<(Tune, SystemTime)>,
+) -> ModelInfo {
     let answer = transcript.map(last_answer).unwrap_or_default();
     let flags = job.map(|j| j.respawn_flags.as_slice()).unwrap_or_default();
+    let failed = tuned.as_ref().and_then(|(t, at)| tune_failure(t, *at));
+    let tune = tuned.map(|(t, _)| t).unwrap_or_default();
     ModelInfo {
         model: answer.model,
         effort: answer.effort,
-        model_flag: flag_value(flags, "--model"),
-        effort_flag: flag_value(flags, "--effort"),
+        model_flag: tune
+            .model()
+            .map(str::to_owned)
+            .or_else(|| flag_value(flags, "--model")),
+        effort_flag: tune.effort.or_else(|| flag_value(flags, "--effort")),
+        context_tokens: answer.context,
         effort_fixed_by: job
             .and_then(|j| j.effort_env.as_ref())
             .map(|_| "CLAUDE_CODE_EFFORT_LEVEL".to_owned()),
-        pending: pending_of(session_id),
+        pending: pending_of(session_id).or(failed),
     }
+}
+
+/// A tuned model that gave no answer, reported for a while like a change that failed.
+fn tune_failure(tune: &Tune, at: SystemTime) -> Option<PendingModel> {
+    if !tune.model_failed() || at.elapsed().unwrap_or_default() > FAILED_KEPT {
+        return None;
+    }
+    let since = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    Some(PendingModel {
+        model: tune.model.clone(),
+        effort: None,
+        since: since.as_millis() as u64,
+        error: Some("that model gave no answer, so the session went back to its own".into()),
+    })
 }
 
 fn pending_of(session_id: &str) -> Option<PendingModel> {
@@ -231,6 +276,37 @@ pub fn check(model: Option<&str>, effort: Option<&str>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Put a change in the job's [`Tune`]; `default` takes the value out.
+fn set_tune(dir: &Path, job: &str, model: Option<&str>, effort: Option<&str>) -> Result<()> {
+    let value = |v: &str| (v != "default").then(|| v.to_owned());
+    tune::update(dir, job, |t| {
+        if let Some(m) = model {
+            t.model = value(m);
+            t.failed = None;
+        }
+        if let Some(e) = effort {
+            t.effort = value(e);
+        }
+    })
+}
+
+/// Take a model and/or effort out of the session's waiting change.
+fn supersede(session_id: &str, model: bool, effort: bool) {
+    let mut map = pending();
+    let Some(p) = map.get_mut(session_id) else {
+        return;
+    };
+    if model {
+        p.model = None;
+    }
+    if effort {
+        p.effort = None;
+    }
+    if p.model.is_none() && p.effort.is_none() {
+        map.remove(session_id);
+    }
 }
 
 /// Why a restart now would cut something off.
@@ -326,12 +402,13 @@ const WAKE_REFUSAL: &str = "the session has a scheduled wake-up (/loop or a cron
 
 impl ClaudeCli {
     /// Change the model and/or effort session `session_id` runs on: a [`model_change`] value
-    /// saying when it applies.
+    /// saying when it applies. `live`: without a restart where the session can.
     pub async fn set_model(
         &self,
         session_id: &str,
         model: Option<&str>,
         effort: Option<&str>,
+        live: bool,
     ) -> Result<&'static str> {
         check(model, effort)?;
         let key = self.canonical_id(session_id).await;
@@ -341,6 +418,13 @@ impl ClaudeCli {
         super::lock::refuse_if_moving(&[session_id, &key])?;
         let (row, running) = self.session_row(session_id).await?;
         let dir = self.resolved_config_dir();
+        if live && row.pid.is_some_and(|p| tune::ready(&dir, &row.job_id, p)) {
+            set_tune(&dir, &row.job_id, model, effort)?;
+            // Newer than what still waits for the turn's end; that keeps what this didn't set.
+            supersede(&row.session_id, model.is_some(), effort.is_some());
+            tracing::info!(session = %row.session_id, "model change goes out with the next request");
+            return Ok(model_change::NEXT_REQUEST);
+        }
         match busy(&dir, &row, running, &[session_id, &key, &row.session_id]) {
             Busy::Wake => bail!("{WAKE_REFUSAL}"),
             Busy::Turn | Busy::Work => {
@@ -394,7 +478,10 @@ impl ClaudeCli {
         let (dir, j) = (self.resolved_config_dir(), job.to_owned());
         let (m, e) = (model.map(str::to_owned), effort.map(str::to_owned));
         let patched = tokio::task::spawn_blocking(move || {
-            super::jobfiles::set_flags(&dir, &j, m.as_deref(), e.as_deref())
+            super::jobfiles::set_flags(&dir, &j, m.as_deref(), e.as_deref())?;
+            // The flags say it now; what `fleet_tune` set before would win over them.
+            let gone = |v: &Option<String>| v.as_ref().map(|_| "default");
+            set_tune(&dir, &j, gone(&m), gone(&e))
         })
         .await
         .map_err(anyhow::Error::from)

@@ -404,3 +404,47 @@ Sleeping sessions, checked against Claude Code 2.1.358 (2026-12-24), same setup:
     delivered (0.4 s after the send) to the session with its conversation, as fact 13 says.
 19. An entry whose `status` Claude Code doesn't know (`asleep`) is listed without a state and is
     messageable.
+
+## Changing a running session's model and effort: Claude Code 2.1.358 (2026-12-27)
+
+For `fleet_tune` (docs/fleet.md, "Model and effort"): can a plugin's `turn.step` hook send a
+session's requests on another model and effort, with no restart? Yes. Checked with
+background sessions on a throwaway `CLAUDE_CONFIG_DIR` (Haiku 5.5 at `low`), reading
+`message.model` and `effort` of each answer in the transcripts. The hook is
+`plugins/pooltime/hooks/tune.js`; it reads a file in the job's folder (`$CLAUDE_JOB_DIR`, which a
+background session's process has) at each step.
+
+1. `next({ ...e, model, effort })` changes the next request, also in the middle of a turn, and the
+   transcript says so. Aliases work (`sonnet` went to the profile's Sonnet), so do ids with
+   `[1m]`. `respawnFlags`, `/model` and the profile's settings keep what they had.
+2. **An effort changes only with a turn's first request.** On the requests after tool results the
+   effort the turn began with stays in force, whatever the hook asks for and also when the model
+   changes there. (The types say so for models that take an effort per message; all three
+   tried do.) A row added with `$.session.append` doesn't help.
+3. Subagents' steps carry `agentId`; left alone, they ran on the model they were given. One
+   given no model runs on the session's own, not on the tuned one.
+4. A background shell ran on through every change. The file, and with it the choice, holds after
+   `claude respawn` (same job folder) and `/clear`.
+5. Thinking blocks of one model in a conversation that goes on with another are no problem: one
+   turn went Sonnet, Haiku, Opus between its tool calls. The first request on another model reads
+   the conversation without its cache; back on the earlier one, its cache was still used.
+6. The models tried all have a 1M context, so a conversation too long for the new model
+   was not tried.
+7. When the hook throws, the request goes out as Claude Code made it. When it takes too long, the
+   same after 40 s; when it hangs its worker, after 20 s, and it is off until the session's
+   process restarts. Each leaves a line in the session.
+8. **A model that doesn't exist ends the turn** with Claude Code's "There's an issue with the
+   selected model". The step's result then has `stopReason: null` and nothing but `engine` chunks
+   came. Calling `next(e)` again from the hook gets the answer from the session's own model, and
+   the error isn't recorded when its chunks weren't passed on.
+9. What the owner picks: `/model` and `/effort` print `Set model to …` or `Set effort level to …`
+   as a `user` row through the `session.append` door `command`, from the pickers too and
+   also when the pick is what the session had; a picker closed without a pick prints `Kept model
+   as …`. `classic.PostModelSwitch` fires only when the model differs, and nothing but the row
+   tells a pick of the same model `s` (this session only).
+10. An installed plugin's hooks module loads in background sessions (`modules` in `hooks.json`),
+    behind a switch Anthropic can turn off (`tengu_plugin_hooks_modules` in the debug log). So the
+    hook leaves a marker in the job's folder when its session starts, and the agent uses the
+    restart where a process has none.
+11. Claude Code 2.0.76, which has no function hooks, loads the plugin as before: its four shell
+    hooks and its skills, no error. 2.1.353 loads the module too.

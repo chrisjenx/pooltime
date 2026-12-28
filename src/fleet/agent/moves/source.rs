@@ -921,20 +921,27 @@ fn unpushed_warning(branches: &[String]) -> Option<String> {
     ))
 }
 
-/// The `--model` and `--effort` the session's job was started with.
+/// The model and effort the session goes on with: what `fleet_tune` set, else the `--model` and
+/// `--effort` its job was started with.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LaunchFlags {
     model: Option<String>,
     effort: Option<String>,
 }
 
-/// [`LaunchFlags`] of job `job` in the profile at `cfg`: its `state.json`'s `respawnFlags`.
+/// [`LaunchFlags`] of job `job` in the profile at `cfg`: its [`tune`](crate::fleet::claude::tune)
+/// over its `state.json`'s `respawnFlags`.
 fn launch_flags(cfg: &Path, job: &str) -> LaunchFlags {
-    crate::fleet::claude::jobfiles::job_path(cfg, job)
+    let flags = crate::fleet::claude::jobfiles::job_path(cfg, job)
         .and_then(|p| std::fs::read(p.join("state.json")).ok())
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .map(|v| flags_of(&v))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let tune = crate::fleet::claude::tune::read(cfg, job);
+    LaunchFlags {
+        model: tune.model().map(str::to_owned).or(flags.model),
+        effort: tune.effort.or(flags.effort),
+    }
 }
 
 /// [`LaunchFlags`] from a `state.json`'s `respawnFlags` (`["--model", "opus", …]` or
@@ -2229,6 +2236,19 @@ mod tests {
             Some("opus")
         );
         assert_eq!(launch_flags(cfg.path(), "ffff0000"), LaunchFlags::default());
+        // What `fleet_tune` set goes along, over the flags.
+        crate::fleet::claude::tune::update(cfg.path(), "abcd1234", |t| {
+            t.model = Some("sonnet".into());
+            t.effort = Some("low".into());
+        })
+        .unwrap();
+        assert_eq!(
+            launch_flags(cfg.path(), "abcd1234"),
+            LaunchFlags {
+                model: Some("sonnet".into()),
+                effort: Some("low".into())
+            }
+        );
     }
 
     #[test]

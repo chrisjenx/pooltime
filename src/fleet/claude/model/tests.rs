@@ -104,6 +104,7 @@ fn the_last_answer_skips_subagents_and_placeholders() {
         Answer {
             model: Some("claude-sonnet-5-5".into()),
             effort: Some("high".into()),
+            context: None,
         }
     );
     // A new answer is seen (the cache keys on length and mtime).
@@ -116,6 +117,7 @@ fn the_last_answer_skips_subagents_and_placeholders() {
         Answer {
             model: Some("claude-opus-5-5".into()),
             effort: None,
+            context: None,
         }
     );
     assert_eq!(last_answer(&dir.path().join("none")), Answer::default());
@@ -149,7 +151,7 @@ fn info_reads_flags_env_and_answer() {
         .to_string(),
     )
     .unwrap();
-    let got = info("sid-info", Some(&job), Some(&t));
+    let got = info("sid-info", Some(&job), Some(&t), None);
     assert_eq!(
         got,
         ModelInfo {
@@ -159,9 +161,10 @@ fn info_reads_flags_env_and_answer() {
             effort_flag: Some("high".into()),
             effort_fixed_by: Some("CLAUDE_CODE_EFFORT_LEVEL".into()),
             pending: None,
+            context_tokens: None,
         }
     );
-    assert_eq!(info("sid-none", None, None), ModelInfo::default());
+    assert_eq!(info("sid-none", None, None, None), ModelInfo::default());
 }
 
 /// A fake `claude`: logs its argv, serves `agents.json`, fails `stop` of job `boom`.
@@ -300,7 +303,10 @@ async fn a_stopped_session_only_gets_new_flags() {
         "done",
         false,
     );
-    let got = f.cli().set_model(&f.sid, Some("sonnet"), Some("low")).await;
+    let got = f
+        .cli()
+        .set_model(&f.sid, Some("sonnet"), Some("low"), false)
+        .await;
     assert_eq!(got.unwrap(), model_change::NEXT_START);
     assert_eq!(
         f.flags(),
@@ -320,7 +326,7 @@ async fn an_idle_running_session_is_stopped_patched_and_restarted() {
     );
     let got = f
         .cli()
-        .set_model(&f.sid, Some("default"), Some("max"))
+        .set_model(&f.sid, Some("default"), Some("max"), false)
         .await;
     assert_eq!(got.unwrap(), model_change::APPLIED);
     assert_eq!(
@@ -342,7 +348,7 @@ async fn a_change_mid_turn_waits_for_the_turn_to_end() {
         true,
     );
     let cli = f.cli();
-    let got = cli.set_model(&f.sid, Some("opus"), None).await;
+    let got = cli.set_model(&f.sid, Some("opus"), None, false).await;
     assert_eq!(got.unwrap(), model_change::AFTER_TURN);
     assert_eq!(f.flags(), ["--name=n", "--model", "haiku"]);
     assert!(f.calls().is_empty());
@@ -387,7 +393,9 @@ async fn a_failed_change_after_the_turn_is_kept_with_its_error() {
     );
     let cli = f.cli();
     assert_eq!(
-        cli.set_model(&f.sid, None, Some("high")).await.unwrap(),
+        cli.set_model(&f.sid, None, Some("high"), false)
+            .await
+            .unwrap(),
         model_change::AFTER_TURN
     );
     f.set_state("done", true);
@@ -408,7 +416,9 @@ async fn a_failed_change_after_the_turn_is_kept_with_its_error() {
     // A new choice replaces it.
     f.set_state("done", false);
     assert_eq!(
-        cli.set_model(&f.sid, None, Some("low")).await.unwrap(),
+        cli.set_model(&f.sid, None, Some("low"), false)
+            .await
+            .unwrap(),
         model_change::NEXT_START
     );
     assert_eq!(pending_of(&f.sid), None);
@@ -423,10 +433,19 @@ async fn bad_values_and_unknown_sessions_are_refused() {
         false,
     );
     let cli = f.cli();
-    assert!(cli.set_model(&f.sid, Some("a b"), None).await.is_err());
-    assert!(cli.set_model(&f.sid, None, Some("huge")).await.is_err());
-    assert!(cli.set_model(&f.sid, None, None).await.is_err());
-    assert!(cli.set_model("unknown", Some("opus"), None).await.is_err());
+    assert!(cli
+        .set_model(&f.sid, Some("a b"), None, false)
+        .await
+        .is_err());
+    assert!(cli
+        .set_model(&f.sid, None, Some("huge"), false)
+        .await
+        .is_err());
+    assert!(cli.set_model(&f.sid, None, None, false).await.is_err());
+    assert!(cli
+        .set_model("unknown", Some("opus"), None, false)
+        .await
+        .is_err());
     assert_eq!(f.flags(), ["--name=n", "--model", "haiku"]);
 }
 
@@ -446,7 +465,9 @@ async fn background_work_after_the_turn_makes_the_change_wait() {
     });
     let cli = f.cli();
     assert_eq!(
-        cli.set_model(&f.sid, Some("opus"), None).await.unwrap(),
+        cli.set_model(&f.sid, Some("opus"), None, false)
+            .await
+            .unwrap(),
         model_change::AFTER_TURN
     );
     assert!(f.calls().is_empty());
@@ -481,7 +502,7 @@ async fn a_scheduled_wake_up_is_not_restarted_away() {
     });
     let err = f
         .cli()
-        .set_model(&f.sid, Some("opus"), None)
+        .set_model(&f.sid, Some("opus"), None, false)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("scheduled wake-up"), "{err}");
@@ -499,7 +520,11 @@ async fn a_session_claude_calls_working_but_that_sits_idle_is_changed_at_once() 
     );
     // `working`, but not busy, nothing in flight and no recent transcript: idle.
     f.set_row("working", Some("idle"));
-    let got = f.cli().set_model(&f.sid, None, Some("low")).await.unwrap();
+    let got = f
+        .cli()
+        .set_model(&f.sid, None, Some("low"), false)
+        .await
+        .unwrap();
     assert_eq!(got, model_change::APPLIED);
     assert_eq!(
         f.calls_after(2).await,
@@ -517,7 +542,10 @@ async fn a_reply_just_sent_or_a_fresh_transcript_counts_as_a_turn() {
     );
     note_reply(&f.sid);
     assert_eq!(
-        f.cli().set_model(&f.sid, Some("opus"), None).await.unwrap(),
+        f.cli()
+            .set_model(&f.sid, Some("opus"), None, false)
+            .await
+            .unwrap(),
         model_change::AFTER_TURN
     );
     let g = Fake::new(
@@ -532,7 +560,10 @@ async fn a_reply_just_sent_or_a_fresh_transcript_counts_as_a_turn() {
         o.insert("linkScanPath".into(), json!(t.display().to_string()));
     });
     assert_eq!(
-        g.cli().set_model(&g.sid, Some("opus"), None).await.unwrap(),
+        g.cli()
+            .set_model(&g.sid, Some("opus"), None, false)
+            .await
+            .unwrap(),
         model_change::AFTER_TURN
     );
     assert!(f.calls().is_empty() && g.calls().is_empty());
@@ -549,7 +580,9 @@ async fn a_restart_that_carries_on_keeps_the_session_marked_as_restarting() {
     let mut cli = f.cli();
     cli.env.insert("SLOW_RESPAWN".into(), "1".into());
     assert_eq!(
-        cli.set_model(&f.sid, Some("opus"), None).await.unwrap(),
+        cli.set_model(&f.sid, Some("opus"), None, false)
+            .await
+            .unwrap(),
         model_change::APPLIED
     );
     // RESTART_WAIT (300 ms in tests) passed; the respawn still runs, and a move would wait.
@@ -571,7 +604,9 @@ async fn a_change_that_waited_too_long_fails_instead_of_lapsing() {
     );
     let cli = f.cli();
     assert_eq!(
-        cli.set_model(&f.sid, Some("opus"), None).await.unwrap(),
+        cli.set_model(&f.sid, Some("opus"), None, false)
+            .await
+            .unwrap(),
         model_change::AFTER_TURN
     );
     pending().get_mut(&f.sid).unwrap().since -= PENDING_KEPT_MS;
@@ -593,10 +628,118 @@ async fn a_change_while_the_session_starts_waits_for_it() {
     );
     let before = f.flags();
     let marked = super::super::lock::restarting(&f.sid);
-    let got = f.cli().set_model(&f.sid, Some("opus"), None).await;
+    let got = f.cli().set_model(&f.sid, Some("opus"), None, false).await;
     assert_eq!(got.unwrap(), model_change::AFTER_TURN);
     assert_eq!(f.flags(), before);
     drop(marked);
-    let got = f.cli().set_model(&f.sid, Some("opus"), None).await;
+    let got = f.cli().set_model(&f.sid, Some("opus"), None, false).await;
     assert_eq!(got.unwrap(), model_change::NEXT_START);
+}
+
+/// The process of `f`'s row, with the plugin's hook loaded.
+fn hooked(f: &Fake) {
+    let cfg = f.dir.path().join("cfg");
+    std::fs::create_dir_all(cfg.join("sessions")).unwrap();
+    std::fs::write(
+        cfg.join("sessions/4000000.json"),
+        json!({"jobId": f.job, "startedAt": crate::util::now_ms()}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.join("jobs").join(&f.job).join("pooltime-tune.ready"),
+        "1",
+    )
+    .unwrap();
+}
+
+async fn model_info(f: &Fake) -> ModelInfo {
+    let rows = f.cli().list().await.unwrap();
+    rows[0].model_info.clone().unwrap()
+}
+
+#[tokio::test]
+async fn a_live_change_restarts_nothing_and_leaves_the_flags() {
+    let f = Fake::new(
+        "a7b2c3d4",
+        "a7b2c3d4-0000-0000-0000-0000000000a7",
+        "working",
+        true,
+    );
+    hooked(&f);
+    let cli = f.cli();
+    let dir = f.dir.path().join("cfg");
+    let got = cli.set_model(&f.sid, Some("sonnet"), None, true).await;
+    assert_eq!(got.unwrap(), model_change::NEXT_REQUEST);
+    let got = cli.set_model(&f.sid, None, Some("low"), true).await;
+    assert_eq!(got.unwrap(), model_change::NEXT_REQUEST);
+    assert_eq!(f.flags(), ["--name=n", "--model", "haiku"]);
+    let info = model_info(&f).await;
+    assert_eq!(info.model_flag.as_deref(), Some("sonnet"));
+    assert_eq!(info.effort_flag.as_deref(), Some("low"));
+    assert_eq!(info.pending, None);
+    // The hook found that the model doesn't answer.
+    tune::update(&dir, &f.job, |t| t.failed = t.model.clone()).unwrap();
+    let info = model_info(&f).await;
+    assert_eq!(info.model_flag.as_deref(), Some("haiku"));
+    let p = info.pending.unwrap();
+    assert_eq!(p.model.as_deref(), Some("sonnet"));
+    assert!(p.error.unwrap().contains("no answer"));
+    // Asked for again: tried again.
+    let got = cli.set_model(&f.sid, Some("sonnet"), None, true).await;
+    assert_eq!(got.unwrap(), model_change::NEXT_REQUEST);
+    assert_eq!(tune::read(&dir, &f.job).model(), Some("sonnet"));
+
+    // The owner's change in a view waits for the turn, then wins over it.
+    let got = cli.set_model(&f.sid, Some("opus"), None, false).await;
+    assert_eq!(got.unwrap(), model_change::AFTER_TURN);
+    // Unless a later one sets the same.
+    let got = cli.set_model(&f.sid, None, Some("max"), true).await;
+    assert_eq!(got.unwrap(), model_change::NEXT_REQUEST);
+    assert_eq!(pending_of(&f.sid).unwrap().model.as_deref(), Some("opus"));
+    let got = cli.set_model(&f.sid, Some("fable"), None, true).await;
+    assert_eq!(got.unwrap(), model_change::NEXT_REQUEST);
+    assert_eq!(pending_of(&f.sid), None);
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+
+    f.set_state("done", false);
+    let got = cli.set_model(&f.sid, Some("opus"), None, false).await;
+    assert_eq!(got.unwrap(), model_change::NEXT_START);
+    assert_eq!(f.flags(), ["--name=n", "--model", "opus"]);
+    let left = tune::read(&dir, &f.job);
+    assert_eq!((left.model, left.effort.as_deref()), (None, Some("max")));
+}
+
+#[tokio::test]
+async fn a_live_change_without_the_hook_is_a_restart() {
+    let f = Fake::new(
+        "b7b2c3d4",
+        "b7b2c3d4-0000-0000-0000-0000000000b7",
+        "done",
+        true,
+    );
+    let cli = f.cli();
+    let got = cli.set_model(&f.sid, Some("sonnet"), None, true).await;
+    assert_eq!(got.unwrap(), model_change::APPLIED);
+    assert_eq!(
+        f.calls_after(2).await,
+        ["stop b7b2c3d4", "respawn b7b2c3d4"]
+    );
+    f.set_state("working", true);
+    let got = cli.set_model(&f.sid, Some("opus"), None, true).await;
+    assert_eq!(got.unwrap(), model_change::AFTER_TURN);
+    let none = tune::read(&f.dir.path().join("cfg"), &f.job);
+    assert_eq!(none, Tune::default());
+}
+
+#[test]
+fn an_answer_says_how_large_the_conversation_is() {
+    let row = json!({
+        "type": "assistant",
+        "message": {"model": "claude-opus-5-5", "content": [], "usage": {
+            "input_tokens": 2, "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 30, "output_tokens": 4,
+        }},
+    });
+    let got = answer_of(&row.to_string()).unwrap();
+    assert_eq!(got.context, Some(1036));
 }
