@@ -2598,7 +2598,7 @@ impl Capture {
 }
 
 /// Open `path` for appending, created readable by this user only (it can hold session text).
-fn private_append(path: &Path) -> io::Result<std::fs::File> {
+pub(super) fn private_append(path: &Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .create(true)

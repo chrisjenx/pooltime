@@ -76,6 +76,11 @@ pub(super) fn input(wait: Duration) -> io::Result<Input> {
     Ok(if ready { Input::Ready } else { Input::Quiet })
 }
 
+/// Whether the view was ended from outside: an error on its terminal is no fault of its own then.
+pub(super) fn ended() -> bool {
+    gone(Duration::ZERO)
+}
+
 /// Whether the view is to end, waiting up to `wait` for that or for something typed.
 fn gone(wait: Duration) -> bool {
     if !ON_STDIN.load(Ordering::Relaxed) {
