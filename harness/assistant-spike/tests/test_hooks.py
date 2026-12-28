@@ -181,6 +181,35 @@ class Hooks(unittest.TestCase):
             self.assertIsNone(hear.hear(t, self.s), t)
         self.assertIn("nothing else", hear.hear("List", self.s))
 
+    def test_an_answer_to_a_busy_assistant_folds_at_once(self):
+        from pane import screen
+        seen = lambda: "\n".join("".join(x["t"] for x in row["p"]) for row in screen(self.s, 80))  # noqa: E731
+        self.s.ask("Which card?", ["Compact", "Graph"])
+        self.s.ask("Which size?", ["Small", "Large"])
+        self.s.press("Q1: 2")
+        self.assertEqual([q["id"] for q in self.s.asked()], ["Q2"])
+        self.assertIn("1 answered, taken when", seen())
+        self.assertRegex(seen(), "✓ Which card. +Graph")
+        self.assertIn("Q1 (Which card?): Graph", hear.hear("Q1: 2", self.s))
+        self.assertNotIn("answered, taken", seen())
+        kept = len(self.s.messages())
+        self.assertIn("twice", hear.hear("Q1: 2", self.s))
+        self.assertEqual(len(self.s.messages()), kept)
+        self.s.press("Q2: something else")
+        self.assertIn("own words", hear.hear("Q2: something else", self.s))
+        self.assertIn("twice", hear.hear("q2: Something  else", self.s))
+        self.assertIn("Kept as", hear.hear("Q2: no, the small one after all", self.s))
+        self.s.ask("Lost?", ["A"])
+        self.s.ask("Next?", ["B"])
+        self.s.press("1")
+        self.assertEqual([q["id"] for q in self.s.asked()], ["Q4"])
+        self.assertIn("Q3 (Lost?): A", hear.hear("1", self.s))  # the one that was on top when it was typed
+        self.s.press("Q4: 1")
+        asked = self.s.read("questions.json", [])
+        asked[3]["pressed"]["at"] -= 1000
+        self.s.write("questions.json", asked)
+        self.assertEqual([q["id"] for q in self.s.asked()], ["Q4"])  # it never arrived: asked again
+
     def test_questions_one_by_one_for_the_phone(self):
         import cards
         call = lambda told: json.loads(told[told.index("{"):told.rindex("}") + 1])  # noqa: E731

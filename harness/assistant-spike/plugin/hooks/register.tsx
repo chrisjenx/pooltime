@@ -25,6 +25,12 @@ const load = async ($: EngineInterface) => {
 
 const told = /^(SendMessage|AskUserQuestion|.*__fleet_(start|stop|remove|answer|move))$/ // what it does to other sessions and asks the owner is shown
 
+// The question folds at once, also when the assistant is busy and takes the answer later.
+const answered = async ($: EngineInterface, text: string) => {
+  await $.process.run([`${$.plugin.root}/bin/asks`, 'press', text])
+  await load($)
+}
+
 const hidden = ($: EngineInterface, e: any) => {
   const { Box } = $.ui.resolve(e)
   return <Box />
@@ -61,6 +67,11 @@ export const register: Register = on => {
   on('ui.render', { component: 'ToolGroup' }, ($, e, next) => (mine && !e.props.isExpanded ? hidden($, e) : next(e)))
   on('ui.render', { component: 'UserMessage' }, ($, e, next) => (mine && e.props.task ? hidden($, e) : next(e)))
 
+  on('prompt.submit', async ($, e, next) => {
+    if (mine && /^\s*(q\d+\s*:\s*\S|[1-9]\.?\s*$)/i.test(e.text)) await answered($, e.text)
+    return next(e)
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Link } = $.ui.resolve(e)
     const now = await read($, shown)
@@ -82,7 +93,10 @@ export const register: Register = on => {
         const draft = (await $.prompt.read()).text // what the person had typed stays, after it
         await $.prompt.fill({ text: what.fill + draft.replace(/^Q\d+: /, '') })
       }
-      else if (what.answer ?? what.submit) await $.prompt.submit({ text: (what.answer ?? what.submit)!, asUser: true })
+      else if (what.answer ?? what.submit) {
+        if (what.answer) await answered($, what.answer)
+        await $.prompt.submit({ text: (what.answer ?? what.submit)!, asUser: true })
+      }
     }
 
     return (

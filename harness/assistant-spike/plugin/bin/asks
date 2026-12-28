@@ -264,6 +264,8 @@ def main():
             return []
         store.change("proposed", apply)
         print("The owner sees it in the pane. It holds once they approve.")
+    elif command == "press":
+        store.press(plain[0])
     elif command == "cards":
         from cards import ask_next
         print(ask_next(store, fresh=True) or "Nothing waits for their answer.")

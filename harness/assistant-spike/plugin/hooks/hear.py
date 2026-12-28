@@ -3,7 +3,7 @@ import os, re, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
-from store import in_dialog  # noqa: E402
+from store import in_dialog, squash  # noqa: E402
 TAGGED = re.compile(r"^\s*(<(assistant-start|cross-session-message|agent-message|task-notification|system-reminder|local-command|command-)|\[SYSTEM NOTIFICATION|"
                     r"\[Cross-session|This session is being continued)")
 APPROVAL = set("approve approved approving yes yep ok okay i i've it this that the setup page again now please all both looks good to me".split())
@@ -87,7 +87,8 @@ def hear(text, store, images=()):
     number = re.fullmatch(r"(?:(q\d+)(?:\s*[:.,-]\s*|\s+))?([1-9])", word)
     if number:
         which, word = number.groups()
-        for q in store.asked() + (store.held() if which else []):
+        early = sorted((q for q in store.pressed() if (q["id"].lower() == which if which else q["pressed"].get("bare") == word)), key=lambda q: q["pressed"]["at"])
+        for q in early + store.asked() + (store.held() if which else []):
             if not which or q["id"].lower() == which:
                 if len(q["options"]) < int(word):
                     break
@@ -96,8 +97,12 @@ def hear(text, store, images=()):
                     return hold(store, q, chosen)
                 store.answered(q["id"], chosen)
                 return f"The owner answered {q['id']} ({q['text']}): {chosen}. {pass_on(q) or 'Act on it.'} It is no new request."
+    twice = re.match(r"\s*(q\d+)\s*:\s*(\S.*)", text, re.I | re.S)
+    had = twice and next((q for q in store.read("questions.json", []) if q["id"].lower() == twice[1].lower() and not q["open"] and q.get("answer")), None)
+    if had and squash(twice[2]) in {squash(had["answer"]), *(str(n) for n, o in enumerate(had["options"], 1) if o == had["answer"])}:
+        return f"The owner gave this answer to {had['id']} twice; you have it already. Do nothing for it and write nothing."
     own = re.match(r"\s*(q\d+)\s*:\s*(\S.*)", text, re.I | re.S)
-    q = own and next((q for q in store.asked() + store.held() if q["id"].lower() == own[1].lower()), None)
+    q = own and next((q for q in store.pressed() + store.asked() + store.held() if q["id"].lower() == own[1].lower()), None)
     found = [a or b for a, b in PICTURE.findall(text)] + list(images)
     mid, _ = store.hear(text, images=found)
     if q and in_dialog(q):

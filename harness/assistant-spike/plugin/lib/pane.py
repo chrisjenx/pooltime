@@ -75,7 +75,7 @@ class Pane:
             if not r["done_at"]:
                 store.move_on(self.data, r)
         self.quiet = {r["id"]: s for r, s in store.quiet()}
-        self.asked, self.held = store.asked(), store.held()
+        self.asked, self.held, self.pressed = store.asked(), store.held(), store.pressed()
 
     def finished(self, r):
         return self.grouped and not r["done_at"] and any(s["name"] == r["stage"] and s["group"] == "done" and not s.get("check") for s in self.data["stages"])
@@ -115,6 +115,11 @@ class Pane:
                 out += self.question(q, q is self.asked[0] or q["id"] in self.opened)
             if n > most:
                 out.append(line(p(f"  ▸ {n - most} more", dim=True), open="asked"))
+        if self.pressed:
+            out += [line(), line(p(cut(f"{len(self.pressed)} answered, taken when the assistant is done with this", self.columns), GREEN))]
+            for q in self.pressed:
+                said = cut(self.plain(q["pressed"]["answer"]), (self.columns - 7) // 2)
+                out.append(line(p("  ✓ ", GREEN), p(cut(" ".join(q["text"].split()).partition("?")[0] + "?", self.columns - 7 - width(said)), dim=True), p("  " + said)))
         if self.held:
             out += [line(), line(p(cut(f"{len(self.held)} answered, kept until " + ("the rest of that question box is answered too" if self.settings.get("answers") else
                                        f"pooltime can hand {'them' if len(self.held) > 1 else 'it'} over"), self.columns), GREEN))]

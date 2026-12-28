@@ -4,6 +4,7 @@ import concurrent.futures, contextlib, fcntl, hashlib, json, os, re, subprocess,
 DONE_FOR = 24 * 3600
 QUIET = 4 * 3600
 UNSORTED_AMBER = 600
+QUEUED = 900  # seconds an answer may wait in the busy assistant's queue before its question shows again
 ON_ITS_WAY = 300  # seconds an answer may take to reach the session that asked
 LONG = 200  # characters from which words typed in another session have to be sorted
 TITLE = 30
@@ -455,7 +456,34 @@ class Store:
 
     def asked(self):
         """The open questions without an answer, those whose answer gets there at once first: `1` is for the first of these."""
-        return sorted((q for q in self.read("questions.json", []) if q["open"] and not q.get("held")), key=lambda q: not self.answerable(q))
+        return sorted((q for q in self.read("questions.json", []) if q["open"] and not q.get("held") and not self.on_its_way(q)), key=lambda q: not self.answerable(q))
+
+    @staticmethod
+    def on_its_way(q):
+        """Answered while the assistant was busy: the answer is in its queue. One that never arrives shows again."""
+        return bool(q["open"] and q.get("pressed")) and now() - q["pressed"]["at"] < QUEUED
+
+    def pressed(self):
+        return [q for q in self.read("questions.json", []) if self.on_its_way(q)]
+
+    def press(self, text):
+        """`Q7: 1`, `Q7: own words`, or a bare `1` for the top question, at the moment it is given."""
+        bare, top = text.strip().rstrip("."), self.asked()[:1]
+        if re.fullmatch("[1-9]", bare):
+            if not top or int(bare) > len(top[0]["options"]):
+                return
+            text = f"{top[0]['id']}: {bare}"
+        found = re.match(r"\s*(q\d+)\s*:\s*(\S.*)", text, re.I | re.S)
+        if not found:
+            return
+        with self.lock():
+            asked = self.read("questions.json", [])
+            q = next((q for q in asked if q["open"] and q["id"].lower() == found[1].lower()), None)
+            if q:
+                said = found[2].strip()
+                q["pressed"] = {"at": now(), "answer": q["options"][int(said) - 1] if re.fullmatch("[1-9]", said) and int(said) <= len(q["options"]) else said,
+                                "bare": bare if re.fullmatch("[1-9]", bare) else None}
+                self.write("questions.json", asked)
 
     def held(self):
         """Answered here, but not with the session that asked yet."""
