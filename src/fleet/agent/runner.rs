@@ -24,7 +24,7 @@ use crate::fleet::claude::list::Listed;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, QueuedCommand, SessionInfo, ACKS_HEADER,
-    PROTOCOL_VERSION, VERSION_HEADER,
+    INTERRUPTED, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -1359,6 +1359,8 @@ struct FileScope {
     protected: Vec<PathBuf>,
     /// The read's session's transcript, from its own profile only.
     transcript: Option<PathBuf>,
+    /// The profile's folder and the read's session's job there, whose board names files too.
+    job: Option<(PathBuf, String)>,
 }
 
 /// The [`FileScope`] of a read in profile `p` (the session's, or the default one for a read
@@ -1373,6 +1375,7 @@ async fn file_scope(
     let mut roots = super::files::roots(cfg);
     let mut folders: Vec<String> = Vec::new();
     let mut session_folders: Vec<String> = Vec::new();
+    let mut job = None;
     let mut protected = vec![crate::config::Paths::resolve().home, state_dir(cfg)];
     protected.extend(profiles.all().iter().map(|p| p.dir.clone()));
     // Plus the job folders of the profile's sessions now, and the git work trees of those still
@@ -1390,6 +1393,10 @@ async fn file_scope(
                     .filter(|s| s.session_id == sid)
                     .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
                     .collect();
+                job = sessions
+                    .iter()
+                    .find(|s| s.session_id == sid)
+                    .map(|s| (p.dir.clone(), s.job_id.clone()));
             }
             folders = running_folders(&sessions);
         }
@@ -1406,6 +1413,7 @@ async fn file_scope(
         session_folders,
         protected,
         transcript,
+        job,
     }
 }
 
@@ -1442,6 +1450,7 @@ impl Reader {
             session_folders,
             protected,
             transcript,
+            job,
         } = self.scope;
         let home = crate::config::home_dir();
         roots.extend(super::files::session_roots(
@@ -1452,11 +1461,20 @@ impl Reader {
             &protected,
             super::files::git_toplevel,
         ));
-        let refs = self.with_session.then(|| match &transcript {
-            Some(t) => {
-                crate::fleet::claude::refs::SessionRefs::of(t, &session_folders, home.as_deref())
-            }
-            None => crate::fleet::claude::refs::SessionRefs::none(),
+        let refs = self.with_session.then(|| {
+            let refs = match &transcript {
+                Some(t) => crate::fleet::claude::refs::SessionRefs::of(
+                    t,
+                    &session_folders,
+                    home.as_deref(),
+                ),
+                None => crate::fleet::claude::refs::SessionRefs::none(),
+            };
+            // What the session's board names opens as what its transcript names.
+            let board = job.map_or_else(Vec::new, |(dir, id)| {
+                crate::fleet::claude::board::named(&dir, &id)
+            });
+            refs.naming(&board, home.as_deref())
         });
         let session = refs.as_ref().map(|refs| super::files::SessionFiles {
             refs,
@@ -3435,10 +3453,10 @@ async fn execute(
         // Running it again could start a second session: say so instead.
         Claim::Interrupted => {
             tracing::warn!(command = %queued.id, "command was interrupted: not running it again");
-            CommandResult::err(
-                "it was interrupted (the agent stopped while running it): check the list \
-                 before trying again",
-            )
+            CommandResult::err(format!(
+                "{INTERRUPTED} (the agent stopped while running it): check the list before \
+                     trying again"
+            ))
         }
     };
     if once {
@@ -4224,23 +4242,48 @@ async fn handle(
             text,
             images,
             dialog,
+            send_id,
+            tried_ms_ago,
         } => {
-            let text = super::images::attach(&super::images::dir(), text, images)?;
-            cli.reply_to_dialog(session_id, &text, dialog.as_deref())
+            let reply = super::replies::Outgoing {
+                cli,
+                dialogs: profiles.dialogs(),
+                session: session_id,
+                text,
+                images,
+                dialog: dialog.as_deref(),
+                image_dir: super::images::dir(),
+            };
+            let note = reply
+                .deliver(&state_dir(cfg), send_id.as_deref(), *tried_ms_ago)
                 .await?;
-            Ok(done(session_id))
+            Ok(CommandResult {
+                error: note,
+                ..done(session_id)
+            })
         }
         Command::Answer {
             session_id,
             dialog,
             answers,
             images,
+            send_id,
+            tried_ms_ago,
+            text,
         } => {
-            let path = cli.transcript_file(session_id, None).await?;
-            let dir = super::images::dir();
-            let hooks = profiles.dialogs();
-            let answer = hooks.answer(session_id, &path, dialog, answers, images, &dir);
-            let r = answer.await;
+            let answers = super::replies::Answers {
+                cli,
+                text: text.as_deref(),
+                dialogs: profiles.dialogs(),
+                session: session_id,
+                dialog,
+                answers,
+                images,
+                image_dir: super::images::dir(),
+            };
+            let r = answers
+                .deliver(&state_dir(cfg), send_id.as_deref(), *tried_ms_ago)
+                .await;
             tracing::info!(
                 session = %session_id,
                 outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
@@ -5445,6 +5488,7 @@ esac
                 session_folders: vec![folder.clone()],
                 protected: vec![],
                 transcript: Some(transcript.clone()),
+                job: None,
             };
             let (shown, fleet) = (shown.clone(), home.join("fleet"));
             let task = rt.spawn(async move {
@@ -5586,6 +5630,8 @@ esac
                 text: "carry on".into(),
                 images: vec![],
                 dialog: None,
+                send_id: None,
+                tried_ms_ago: None,
             }
         }
 
@@ -6370,6 +6416,80 @@ esac
             let settings = settings.to_string_lossy().into_owned();
             assert!(handle(&t.cfg, &t.set, &read(&settings, SA)).await.is_err());
             assert!(handle(&t.cfg, &t.set, &read(&settings, SB)).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn a_board_is_reported_and_opens_with_what_it_names() {
+            // Outside the system temp folder, which is readable on its own.
+            let t = two_in(FakeProfiles::outside_tmp(&[".claude-a", ".claude-b"]));
+            let tmp = t.f.dir(0).join("jobs/aaaa1111/tmp");
+            let picture = t.repo.join(".scratch/show/1.png");
+            let elsewhere = t.f.root().join("shots/2.png");
+            for dir in [
+                &tmp,
+                &t.repo.join(".scratch/show"),
+                &t.f.root().join("shots"),
+            ] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            for file in [&picture, &elsewhere, &elsewhere.with_file_name("3.png")] {
+                std::fs::write(file, "png").unwrap();
+            }
+            let file = tmp.join("board.json");
+            let text = serde_json::json!({"v": 1, "title": "shop", "questions": [
+                {"id": "Q1", "text": "Like this?",
+                 "pictures": [{"path": picture}, {"path": elsewhere}]},
+            ]})
+            .to_string();
+            std::fs::write(&file, &text).unwrap();
+
+            let sessions = t.set.list().await.sessions;
+            let board_of = |sid: &str| {
+                let s = sessions.iter().find(|s| s.session_id == sid).unwrap();
+                serde_json::to_value(s).unwrap().get("board").cloned()
+            };
+            let version = &crate::release::sha256_hex(text.as_bytes())[..16];
+            assert_eq!(
+                board_of(SA),
+                Some(serde_json::json!({
+                    "title": "shop", "waiting": 1, "version": version, "path": file
+                }))
+            );
+            assert_eq!(board_of(SB), None);
+
+            let read = |path: &Path, sid: &str| Command::ReadFile {
+                path: path.to_string_lossy().into_owned(),
+                session_id: Some(sid.into()),
+                offset: None,
+                len: None,
+            };
+            let got = handle(&t.cfg, &t.set, &read(&file, SA)).await.unwrap();
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD.decode(got.data.unwrap());
+            assert_eq!(data.unwrap(), text.as_bytes());
+            // The session of another profile has no part in it.
+            assert!(handle(&t.cfg, &t.set, &read(&file, SB)).await.is_err());
+            // A picture in the repo the session works in, hidden folder and all.
+            assert!(
+                handle(&t.cfg, &t.set, &read(&picture, SA))
+                    .await
+                    .unwrap()
+                    .ok
+            );
+            // One elsewhere counts as named, for that session only. (Whether the place is one
+            // that opens depends on where this test's folder is: `agent::files` tests that.)
+            let named = |path: PathBuf, sid: &'static str| {
+                let t = &t;
+                async move {
+                    match handle(&t.cfg, &t.set, &read(&path, sid)).await {
+                        Ok(r) => r.ok,
+                        Err(e) => !format!("{e:#}").contains("is not referenced by this session"),
+                    }
+                }
+            };
+            assert!(named(elsewhere.clone(), SA).await);
+            assert!(!named(elsewhere.clone(), SB).await);
+            assert!(!named(elsewhere.with_file_name("3.png"), SA).await);
         }
 
         #[tokio::test]

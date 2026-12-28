@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use base64::Engine;
 
-use crate::fleet::proto::PastedImage;
+use crate::fleet::proto::{PastedImage, IMAGE_REFUSED};
 
 /// Largest image taken (a full-screen Retina screenshot is a few MB).
 pub const MAX_IMAGE: usize = 25 << 20;
@@ -46,15 +46,19 @@ fn save_all(
         let ext = img.ext.to_ascii_lowercase();
         if !EXTS.contains(&ext.as_str()) {
             bail!(
-                "image #{} is a .{ext}; only png, jpg, gif and webp are taken",
+                "{IMAGE_REFUSED}: image #{} is a .{ext}; only png, jpg, gif and webp are taken",
                 img.id
             );
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(img.data.as_bytes())
-            .with_context(|| format!("image #{} is not base64", img.id))?;
+            .with_context(|| format!("{IMAGE_REFUSED}: image #{} is not base64", img.id))?;
         if bytes.len() > MAX_IMAGE {
-            bail!("image #{} is over {} MB", img.id, MAX_IMAGE >> 20);
+            bail!(
+                "{IMAGE_REFUSED}: image #{} is over {} MB",
+                img.id,
+                MAX_IMAGE >> 20
+            );
         }
         let name = format!("{}-{}.{ext}", crate::util::random_hex(8), img.id);
         let path = dir.join(name);

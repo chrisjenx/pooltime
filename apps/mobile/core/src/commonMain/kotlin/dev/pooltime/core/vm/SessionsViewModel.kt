@@ -4,6 +4,9 @@ import dev.pooltime.core.model.modelPill
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.pooltime.core.outbox.KeptNote
+import dev.pooltime.core.outbox.Outbox
+import dev.pooltime.core.outbox.keptNotes
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.repo.Dismissals
@@ -101,7 +104,12 @@ class SessionsViewModel(
     private val repo: SessionsRepository,
     private val profileFilter: ProfileFilterStore,
     private val updateNotice: UpdateNoticeStore,
+    outbox: Outbox? = null,
 ) : ViewModel() {
+    /** What each session's row says of messages sent to it that this device still keeps. */
+    val kept: StateFlow<Map<String, KeptNote>> = (outbox?.messages ?: MutableStateFlow(emptyList()))
+        .map(::keptNotes).stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
     private val prefs = MutableStateFlow(ListPrefs())
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
 

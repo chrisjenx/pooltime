@@ -39,6 +39,7 @@ use unicode_width::UnicodeWidthStr;
 use super::app::{Action, App};
 use super::input::Input;
 use super::model::{age, pad, still_working, truncate, ProfileFilter, ViewMode, STILL_WORKING};
+use super::newest::Place;
 use super::ui::{safe_url, tone_color, AMBER, DARK_GREY, GREEN, GREY, LAVENDER, RED};
 use crate::config::{Care, Level};
 use crate::fleet::asking::list_mark;
@@ -59,7 +60,7 @@ pub use images::{unread_image, Images};
 use page::{Page, Section};
 use reply::Reply;
 use rich::{CardLines, Linker};
-pub(super) use sends::HOLD;
+pub(super) use sends::{place, HOLD};
 use sends::{Answered, Note, Returned};
 pub use sends::{ALREADY, UNCONFIRMED};
 
@@ -896,6 +897,9 @@ pub struct State {
     note_ids: u64,
     /// The machine each session was last listed on, by session id.
     last_on: HashMap<String, String>,
+    /// Where each session listed now is, by the server's newest list. The snapshot isn't that: it
+    /// may be older ([`App::sessions_passed`]) and has changes the server didn't confirm yet.
+    places: HashMap<String, Place>,
     /// What came of asking a session first, by item, until the lists show it.
     ended: BTreeMap<i64, Ended>,
     /// Answers to ask the server about: nobody confirmed them.
@@ -1179,6 +1183,7 @@ impl State {
             notes: std::mem::take(&mut self.notes),
             note_ids: self.note_ids,
             last_on: std::mem::take(&mut self.last_on),
+            places: std::mem::take(&mut self.places),
             replies: std::mem::take(&mut self.replies),
             fills: std::mem::take(&mut self.fills),
             saw: std::mem::take(&mut self.saw),
@@ -2023,9 +2028,14 @@ fn budget_text(b: &Budget) -> String {
 // ---- the app's side ----
 
 impl App {
-    /// The server runs the assistant: it says so and sends its brief.
+    /// The Assistant was removed (#482): never on, also when an older server still runs it and
+    /// says so. Only the view's tests can switch it on, until its code goes too.
     pub fn assistant_on(&self) -> bool {
-        self.snap.assistant.is_some()
+        #[cfg(not(test))]
+        let old = false;
+        #[cfg(test)]
+        let old = self.old_assistant;
+        old && self.snap.assistant.is_some()
             && self
                 .snap
                 .server_capabilities

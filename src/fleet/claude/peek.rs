@@ -117,7 +117,7 @@ impl ClaudeCli {
 }
 
 /// Whether `want` is the id of the dialog that job `job_id` of `session_id` has open now, or it is
-/// empty and none is: read from the files, for right before words go there. In doubt, no.
+/// empty and none is; or that of its open plan. Read from the files, for right before words go there. In doubt, no.
 pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want: &str) -> bool {
     let state = read_state(config_dir, job_id);
     let path = transcript_path(config_dir, session_id, state.as_ref());
@@ -128,6 +128,9 @@ pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want:
     let peek = parse_live(&text, 1, |uuid| {
         live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
     });
+    if !want.is_empty() && plan_is(&path, want) {
+        return true;
+    }
     match peek.question {
         Some(q) => q.tool_use_id == want,
         None => {
@@ -142,6 +145,13 @@ pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want:
     }
 }
 
+/// Whether the plan prompt with the id `want` is the one that is open: the last, with no result yet
+/// and no word of the owner's since.
+fn plan_is(path: &Path, want: &str) -> bool {
+    let plans = dialogs_of(path, super::arrived::PLAN);
+    plans.is_some_and(|p| p.open.last().is_some_and(|(id, _)| id == want))
+}
+
 /// The question dialogs in a transcript's end.
 #[derive(Debug, Default)]
 pub struct DialogRows {
@@ -154,12 +164,34 @@ pub struct DialogRows {
 #[derive(Debug)]
 pub struct DialogDone {
     pub id: String,
+    /// Its questions, as the tool was called with.
+    pub raw: Value,
     failed: bool,
     /// What each question was answered, by its text.
     answers: Option<serde_json::Map<String, Value>>,
 }
 
 impl DialogDone {
+    /// Whether it was `given`, for sure, that answered it: an answer sent a second time was not
+    /// too late. An image is saved under another name each time.
+    pub fn was(&self, given: &crate::fleet::dialog::Given) -> bool {
+        let bare = |v: &Value| {
+            let text = v.as_str().unwrap_or_default();
+            let without = text.split("[Image: source: ").enumerate();
+            let parts = without.map(|(i, p)| match p.split_once(']') {
+                Some((_, rest)) if i > 0 => rest.trim(),
+                _ => p.trim(),
+            });
+            parts.collect::<String>()
+        };
+        let all = |m: &serde_json::Map<String, Value>| {
+            let all = m.iter().map(|(k, v)| (k.clone(), bare(v)));
+            all.filter(|(_, v)| !v.is_empty())
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        (self.answers.as_ref()).is_some_and(|a| all(a) == all(&given.answers))
+    }
+
     /// Whether it was `given` that answered it.
     pub fn is(&self, given: &crate::fleet::dialog::Given) -> bool {
         let trimmed = |m: &serde_json::Map<String, Value>| {
@@ -179,13 +211,16 @@ impl DialogDone {
 /// The question dialogs of the live conversation in the transcript at `path`. A dialog the owner
 /// wrote after (the session was stopped at it, and goes on without it) is not open.
 pub fn dialogs(path: &Path) -> Option<DialogRows> {
+    dialogs_of(path, crate::fleet::dialog::TOOL)
+}
+
+/// [`dialogs`], of the calls of `tool`.
+fn dialogs_of(path: &Path, tool: &str) -> Option<DialogRows> {
     let text = read_tail(path)?;
     let live = super::chain::open(path).ok();
     let mut out = DialogRows::default();
     for line in text.lines() {
-        if !line.contains(crate::fleet::dialog::TOOL)
-            && !line.contains("\"tool_result\"")
-            && !line.contains("\"human\"")
+        if !line.contains(tool) && !line.contains("\"tool_result\"") && !line.contains("\"human\"")
         {
             continue;
         }
@@ -205,7 +240,7 @@ pub fn dialogs(path: &Path) -> Option<DialogRows> {
         for c in content.into_iter().flatten() {
             let of = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
             match of("type") {
-                "tool_use" if of("name") == crate::fleet::dialog::TOOL => {
+                "tool_use" if of("name") == tool => {
                     let questions = c.pointer("/input/questions").cloned();
                     out.open
                         .push((of("id").to_owned(), questions.unwrap_or_default()));
@@ -215,9 +250,10 @@ pub fn dialogs(path: &Path) -> Option<DialogRows> {
                     let Some(at) = out.open.iter().position(|(open, _)| open == id) else {
                         continue;
                     };
-                    out.open.remove(at);
+                    let (_, raw) = out.open.remove(at);
                     out.done.push(DialogDone {
                         id: id.to_owned(),
+                        raw,
                         failed: c.get("is_error").and_then(Value::as_bool) == Some(true),
                         answers: row
                             .pointer("/toolUseResult/answers")
