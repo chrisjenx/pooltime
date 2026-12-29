@@ -223,6 +223,16 @@ class Collect(unittest.TestCase):
         self.s.write("sessions.json", {"sessions": [{**self.s.read("sessions.json", {})["sessions"][0], "prompt": {"what": "Bash"}}]})
         self.assertEqual(ask("look").returncode, 0)  # at a permission prompt it can't ask
 
+    def test_a_choice_of_look_goes_through_where_the_session_said_so(self):
+        self.took(session(needs="1a or 1b?", said="Two drawings: 1a and 1b.\nThe assistant may pass on your words."))
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        ask = lambda kind, says: subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), "question", "1a or 1b?", "--from", "cart", "--nothing-to-see", "t", "--kind", kind, "--says", says], env=env, capture_output=True, text=True)  # noqa: E731
+        self.assertIn("didn't write that", ask("look", "Merge it when they like").stderr)
+        self.assertIn("didn't write that", ask("look", "may pass").stderr)
+        self.assertIn("AskUserQuestion", ask("merge", "The assistant may pass on your words").stderr)
+        self.assertEqual(ask("look", "the assistant may  pass on your words").returncode, 0)
+        self.assertEqual(self.s.read("questions.json", [])[0]["who"], "cart")
+
     def test_a_question_asked_again_comes_with_what_they_said(self):
         ask = lambda key: {"key": key, "questions": [{"question": "Merge it?", "options": [{"label": "Yes"}, {"label": "No"}]}]}  # noqa: E731
         self.took(session(needs="input", dialogs=[ask("d1")]))

@@ -77,7 +77,7 @@ class Collector:
             mine = s["name"] == me or bool(s["job"]) and s["job"] == self.s.get("job")  # also when the owner renames it
             active = s["state"] == "working" and (s["tempo"] == "active" or bool(s["running"]))
             last = max(s.get("written") or 0, seconds(s["updated"]))
-            row = {k: s[k] for k in ("id", "job", "name", "machine", "state", "tempo", "detail", "needs", "prs", "branch", "running")}
+            row = {k: s[k] for k in ("id", "job", "name", "machine", "state", "tempo", "detail", "needs", "prs", "branch", "running", "said")}
             row.update(dialogs=[d["key"] for d in s["dialogs"]], active=active, last=last, flag=s.get("flag"), prompt=self.stands(state, s) if not mine and s["name"] not in alone else None)
             if mine:
                 state["me"] = {"state": s["state"], "at": now(), "id": sid, "job": s["job"]}
