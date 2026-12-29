@@ -26,6 +26,7 @@ use crate::fleet::claude::reply::{Service, Target, REPLY_UNSURE};
 use crate::fleet::claude::unwritten;
 use crate::fleet::claude::ClaudeCli;
 use crate::fleet::dialog::{self, DialogAnswer};
+use crate::fleet::proto::ONLY_THERE;
 use crate::fleet::proto::{CommandResult, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, NO_HOOK};
 use crate::fsutil::{atomic_write, FileLock};
 use crate::util::{now_ms, random_hex};
@@ -260,7 +261,11 @@ impl Outgoing<'_> {
         if let Some(id) = self.dialog.filter(|id| unwritten::is_stand_in(id)) {
             let transcript = self.cli.transcript_file(self.session, None).await?;
             let rows = dialogs::read(&transcript).await.unwrap_or_default();
+            let unclear = dialogs::is_open(&transcript, &rows, rows.real(id)).await;
             let raw = dialogs::raw_of(&transcript, rows, id).await;
+            if raw.is_none() && unclear.is_none() {
+                bail!("{IN_FRONT}");
+            }
             if raw.is_some_and(|q| q.as_array().is_some_and(|q| q.len() > 1)) {
                 bail!("{ONLY_THERE}");
             }
@@ -466,9 +471,8 @@ impl Outgoing<'_> {
     }
 }
 
-/// Why a text for a dialog that is not in the transcript didn't go: it would close it with only the first
-/// question answered, and nothing waits beside it that takes each answer.
-const ONLY_THERE: &str = "these questions can only be answered in the session now";
+/// Why a text for a dialog that is not in the transcript didn't go, where that will pass.
+const IN_FRONT: &str = "something else is open in the session; try again when that is done";
 const NOT_CONFIRMED: &str = "the session's dialog did not confirm it";
 
 /// A reply that was tried before, as its session is asked for it.
@@ -1498,6 +1502,13 @@ mod tests {
         assert_eq!(r.error.as_deref(), Some(NO_HOOK));
         let why = s.deliver("Blue", Some(&its)).await.unwrap_err();
         assert_eq!(why.to_string(), ONLY_THERE, "it is open still");
+        s.needs("approve Bash");
+        let state = unwritten::state_file(&s.rig.transcript).unwrap();
+        let mut at = unwritten::read(&state).unwrap();
+        at["tempo"] = json!("blocked");
+        std::fs::write(&state, at.to_string()).unwrap();
+        let why = s.deliver("Blue", Some(&its)).await.unwrap_err();
+        assert_eq!(why.to_string(), IN_FRONT);
         assert!(s.sent().is_empty());
     }
 

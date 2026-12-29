@@ -55,7 +55,7 @@ const HELLO: Duration = Duration::from_secs(5);
 pub const FIND: Duration = Duration::from_secs(10 * 60);
 /// How long a dialog that is not in the transcript has to be gone from the job's file to be over: that may
 /// be between two things the session waits for.
-const GONE: Duration = if cfg!(test) {
+pub const GONE: Duration = if cfg!(test) {
     Duration::from_millis(100)
 } else {
     Duration::from_secs(5)
@@ -885,7 +885,7 @@ pub(super) async fn raw_of(transcript: &Path, rows: DialogRows, id: &str) -> Opt
 
 /// Whether the dialog `id` is open: by the transcript, with these `rows`, or for one that is not in it
 /// by the job's file, which may not tell ([`unwritten::is_open`]).
-async fn is_open(transcript: &Path, rows: &DialogRows, id: &str) -> Option<bool> {
+pub(super) async fn is_open(transcript: &Path, rows: &DialogRows, id: &str) -> Option<bool> {
     if !unwritten::is_stand_in(id) {
         return Some(rows.open.iter().any(|(open, _)| open == id));
     }
@@ -912,6 +912,7 @@ pub fn same(a: &Value, b: &Value) -> bool {
 /// another one in the same words may be by now, which is not its own. The id it has now, which is
 /// another one when its call was written meanwhile.
 async fn still(transcript: &Path, raw: &Value, id: &str) -> Option<String> {
+    let since = Instant::now();
     loop {
         if let Some(rows) = read(transcript).await {
             let id = rows.real(id);
@@ -919,7 +920,10 @@ async fn still(transcript: &Path, raw: &Value, id: &str) -> Option<String> {
                 true => is_open(transcript, &rows, id).await != Some(false),
                 false => (rows.open.iter()).any(|(open, q)| open == id && same(q, raw)),
             };
-            return open.then(|| id.to_owned());
+            // The session may be between two things it waits for.
+            if open || !unwritten::is_stand_in(id) || since.elapsed() >= GONE {
+                return open.then(|| id.to_owned());
+            }
         }
         tokio::time::sleep(LOOK).await;
     }
@@ -935,6 +939,7 @@ async fn over(transcript: &Path, id: &str) -> Option<String> {
         state = file.await.ok().flatten();
     }
     loop {
+        // One that couldn't be read is being written, and changes once more.
         let in_state = (state.as_ref()).is_some_and(|state| state_watch.changed(state));
         if watch.changed(transcript) || in_state || gone.is_some() {
             // One that can't be read now says nothing.
@@ -954,10 +959,6 @@ async fn over(transcript: &Path, id: &str) -> Option<String> {
                         };
                         if gone.is_some_and(|since| since.elapsed() >= GONE) {
                             return None;
-                        }
-                        // It may not have been readable: once more.
-                        if open.is_none() {
-                            state_watch = Changes::default();
                         }
                     }
                     _ => return None,
@@ -1412,6 +1413,10 @@ pub(super) mod tests {
         assert_eq!(rig.marked().as_ref(), Some(&id));
         let r = rig.answer(&id, &color("Green")).await;
         assert!(r.error.unwrap().starts_with(BAD_ANSWER));
+        // Nor does another dialog.
+        rig.waits_unwritten(&json!([{"question": "Which size?"}]));
+        tokio::time::sleep(GONE * 3).await;
+        assert_eq!(rig.marked().as_ref(), Some(&id));
         rig.goes_on();
         assert_eq!(
             words(&heard(c).await),

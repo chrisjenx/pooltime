@@ -117,14 +117,22 @@ fn at_dialog(state: &Value) -> bool {
 
 /// Whether the dialog with the stand-in `id` is open by the file at `state`. `None` where that can't be
 /// told: the file can't be read, or the session waits for something else, which may be in front of the
-/// dialog (a subagent's permission prompt, say).
+/// dialog (a subagent's permission prompt, say, or another dialog).
 pub fn is_open(state: &Path, rows: &DialogRows, id: &str) -> Option<bool> {
     let state = read(state)?;
     let blocked = state.get("tempo").and_then(Value::as_str) == Some("blocked");
-    if !at_dialog(&state) && blocked {
-        return None;
+    if !at_dialog(&state) {
+        return (!blocked).then_some(false);
     }
-    Some(open(&state, rows).is_some_and(|u| u.id == id))
+    let u = open(&state, rows)?;
+    // The same asked again: that one is over.
+    let before = rows.done.iter().map(|d| Some(d.id.as_str()));
+    let mut asked = before.chain([None]);
+    let again = asked.any(|before| stand_in(&rows.of, &u.raw, before) == id);
+    match u.id == id {
+        true => Some(true),
+        false => again.then_some(false),
+    }
 }
 
 #[cfg(test)]

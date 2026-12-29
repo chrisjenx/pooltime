@@ -4388,6 +4388,11 @@ pub fn valid_move_id(s: &str) -> bool {
 /// What an agent says of an image that it takes from nobody, whenever it comes. Nothing was sent.
 pub const IMAGE_REFUSED: &str = "an image can't be taken";
 
+/// An agent's refusal of a [`Command::Reply`] for a question dialog that is not in the transcript: the
+/// text would close it with only the first of its questions answered, and no hook waits beside it that
+/// takes each answer. Nothing was sent.
+pub const ONLY_THERE: &str = "these questions can only be answered in the session now";
+
 /// How an agent's answer begins to a command it was running when it stopped: it may have run.
 pub const INTERRUPTED: &str = "it was interrupted";
 

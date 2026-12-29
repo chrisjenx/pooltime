@@ -25,8 +25,8 @@ use serde_json::Value;
 
 use crate::fleet::agent::config::AgentConfig;
 use crate::fleet::agent::dialogs::{
-    not_written, only_open, own_socket, same, which_socket, Changes, Hello, Word, FIND, MAX_LINE,
-    PRINTS, SILENT,
+    not_written, only_open, own_socket, same, which_socket, Changes, Hello, Word, FIND, GONE,
+    MAX_LINE, PRINTS, SILENT,
 };
 use crate::fleet::agent::own_worktree;
 use crate::fleet::claude::{peek, unwritten};
@@ -250,6 +250,8 @@ struct Own {
     /// Whether an agent had the hook.
     asked: bool,
     open: bool,
+    /// Since when a dialog that is not in the transcript is not in the job's file either.
+    gone: Option<Instant>,
     watch: Changes,
     since: Instant,
 }
@@ -264,6 +266,7 @@ impl Own {
             dialog: None,
             asked: false,
             open: true,
+            gone: None,
             watch: Changes::default(),
             since: Instant::now(),
         }
@@ -294,9 +297,15 @@ impl Own {
                 }
                 self.dialog = self.dialog.take().map(|id| rows.real(&id).to_owned());
                 self.open = match &self.dialog {
-                    Some(id) if unwritten::is_stand_in(id) => unwritten::state_file(path)
-                        .and_then(|state| unwritten::is_open(&state, &rows, id))
-                        .unwrap_or(self.open),
+                    Some(id) if unwritten::is_stand_in(id) => {
+                        let state = unwritten::state_file(path);
+                        let open = state.and_then(|s| unwritten::is_open(&s, &rows, id));
+                        self.gone = match open {
+                            Some(false) => Some(self.gone.unwrap_or_else(Instant::now)),
+                            _ => None,
+                        };
+                        self.gone.is_none_or(|since| since.elapsed() < GONE)
+                    }
                     Some(id) => rows.open.iter().any(|(open, _)| open == id),
                     // Not written yet.
                     None => !over,
@@ -651,6 +660,8 @@ mod tests {
         assert_eq!(came_back.dialog.as_deref(), Some("t1"));
         std::fs::write(&transcript, "").unwrap();
         std::fs::write(&state, r#"{"sessionId": "s1"}"#).unwrap();
+        assert!(own.stands(), "it may be between two waits");
+        std::thread::sleep(GONE);
         assert!(!own.stands());
     }
 

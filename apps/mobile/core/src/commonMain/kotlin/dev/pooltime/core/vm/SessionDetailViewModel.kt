@@ -823,7 +823,8 @@ class SessionDetailViewModel(
                 // Also while its card is away because an answer to it is kept: that can be taken back.
                 val open = questionNow(sessionNow(), t.items.filterNot { it is Item.UserText && it.pending })?.id
                 // Only the session's own word tells of one the conversation doesn't have.
-                val known = !standsIn(saved.callId) || sessionNow() != null
+                // It doesn't while something is in front of that.
+                val known = !standsIn(saved.callId) || sessionNow()?.let { it.question != null || !asks(it) } == true
                 if (questionDraftStale(saved.callId, open, settled = t.loaded && !t.cached && known)) drafts.clearQuestionDraft(sessionId)
             }
         }
