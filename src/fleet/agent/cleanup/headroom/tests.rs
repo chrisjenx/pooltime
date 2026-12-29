@@ -502,6 +502,49 @@ fn unmerged_worktrees_of_every_repo_lose_old_build_output_only() {
 }
 
 #[test]
+fn downloads_go_after_a_month_unless_their_tool_runs() {
+    let (_t, home) = home();
+    let spm = "Library/Caches/org.swift.swiftpm";
+    let npx = |c: &str| format!(".npm/_npx/{}/node_modules/a/index.js", c.repeat(16));
+    let swift = [
+        put(&home, &format!("{spm}/repositories/dep-1/HEAD"), 31),
+        put(&home, &format!("{spm}/artifacts/a_zip"), 31),
+    ];
+    let yarn = put(&home, ".cache/yarn/v6/npm-a/package.json", 31);
+    let ran = put(&home, &npx("a"), 31);
+    let running = put(&home, &npx("b"), 31);
+    let stay = [
+        put(&home, &format!("{spm}/repositories/dep-2/HEAD"), 29),
+        put(&home, &format!("{spm}/manifests/manifest.db"), 90),
+        put(&home, ".npm/_npx/notes/a", 90),
+        put(&home, ".cache/yarn/other/a", 90),
+        put(&home, ".cache/uv/archive-v0/a", 90),
+    ];
+    let runs = |cmds: &[&str]| Machine {
+        cmds: (cmds.iter().map(|c| (*c).to_owned()))
+            .chain([format!("node {}", running.display())])
+            .collect(),
+        ..quiet()
+    };
+    pass(&home, &quiet(), ALL, true);
+    let busy = runs(&[
+        "swift-build -c release",
+        "node /opt/homebrew/bin/yarn install",
+    ]);
+    pass(&home, &busy, ALL, false);
+    assert!(swift.iter().chain([&yarn]).all(|p| p.exists()));
+    assert!(!ran.exists() && running.exists());
+    pass(
+        &home,
+        &runs(&["swiftly-named", "vim yarn.lock"]),
+        ALL,
+        false,
+    );
+    assert!(swift.iter().chain([&yarn]).all(|p| !p.exists()));
+    assert!(stay.iter().chain([&running]).all(|p| p.exists()));
+}
+
+#[test]
 fn what_takes_the_space_is_listed_largest_first() {
     let (_t, home) = home();
     put(&home, ".gradle/caches/a", 0);

@@ -1,7 +1,7 @@
 //! Keeps part of the disk free (`[cleanup] keep_free_percent`, half by default): once less is
 //! free, builds and caches that nothing wrote to for `old_days` go, then those older than a day,
 //! until enough is free again. Only what its tool makes again by itself, always a whole entry,
-//! and nothing a process has open, a tool may be filling, or a session's worktree uses. It never
+//! nothing its tool downloaded in the last month ([`FETCHED_KEPT`]), and nothing a process has open, a tool may be filling, or a session's worktree uses. It never
 //! holds sessions or builds back: when nothing old is left, the disk stays as full as it is.
 //!
 //! Also measures what takes the space ([`measure`]).
@@ -21,6 +21,10 @@ use crate::fleet::proto::{Cleanup, DiskUse};
 
 /// Nothing younger than this ever goes for the sake of free space.
 pub const NEWEST_KEPT: Duration = Duration::from_secs(86_400);
+
+/// How long downloads and toolchains stay that nothing wrote to: fetching them again takes a
+/// while, and most tools don't leave a trace when they only read them.
+pub const FETCHED_KEPT: Duration = Duration::from_secs(30 * 86_400);
 
 /// `keep_free_percent` counts up to this.
 const MAX_PERCENT: u64 = 90;
@@ -49,6 +53,10 @@ pub(super) enum Guard {
     Gradle(String),
     /// Homebrew isn't running.
     Brew,
+    /// Neither Xcode nor a `swift` command is running.
+    Swift,
+    /// Yarn isn't running.
+    Yarn,
     /// The process is gone.
     Pid(u32),
 }
@@ -134,6 +142,53 @@ fn units(home: &Path) -> Vec<Unit> {
     out
 }
 
+/// Where the packages lie that SwiftPM fetched. Projects have copies of their own.
+const SWIFTPM: [&str; 2] = [
+    "Library/Caches/org.swift.swiftpm",
+    ".cache/org.swift.swiftpm",
+];
+/// The cache of Yarn 1, a folder per version of its layout (`v6`). Projects have copies.
+const YARN: [&str; 2] = ["Library/Caches/Yarn", ".cache/yarn"];
+/// The packages `npx` installed to run them, a folder for each request.
+const NPX: &str = ".npm/_npx";
+
+/// What tools downloaded and fetch again by themselves, which goes after [`FETCHED_KEPT`].
+fn downloads(home: &Path) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let mut add = |rel: &str, folders: bool, fits: fn(&str) -> bool, guard: Guard| {
+        let Some(dir) = cache_dir(home, rel) else {
+            return;
+        };
+        for (name, path) in children(&dir, folders) {
+            if fits(&name) {
+                out.push(Unit {
+                    path,
+                    cache: dir.clone(),
+                    guard: guard.clone(),
+                });
+            }
+        }
+    };
+    let any = |name: &str| !name.starts_with('.');
+    for swiftpm in SWIFTPM {
+        add(&format!("{swiftpm}/repositories"), true, any, Guard::Swift);
+        // An archive is a file; one unpacked is a folder.
+        for folders in [false, true] {
+            add(&format!("{swiftpm}/artifacts"), folders, any, Guard::Swift);
+        }
+    }
+    let version = |name: &str| {
+        name.strip_prefix('v')
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+    };
+    for yarn in YARN {
+        add(yarn, true, version, Guard::Yarn);
+    }
+    let request = |name: &str| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    add(NPX, true, request, Guard::None);
+    out
+}
+
 /// When `path` or anything in it was last written (links not followed), if that is at least
 /// `age` ago. `None` when it is more recent (found out from the top down, so a folder in use is
 /// not walked whole) or some of it can't be read. A time in the future is recent.
@@ -179,6 +234,19 @@ fn brew_runs(cmd: &str) -> bool {
         .any(|b| cmd.contains(b))
 }
 
+fn swift_runs(cmd: &str) -> bool {
+    let program = super::argv0(cmd);
+    let name = program.rsplit('/').next().unwrap_or(program);
+    // `swift build`, `swift-package`, `swift-frontend`, …
+    name == "swift" || name.starts_with("swift-") || CacheTool::Xcode.runs_in(cmd)
+}
+
+/// Yarn is a script that `node` runs, by its path or a link's.
+fn yarn_runs(cmd: &str) -> bool {
+    let mut names = cmd.split_whitespace().map(|w| w.rsplit('/').next());
+    names.any(|n| n.is_some_and(|n| matches!(n, "yarn" | "yarnpkg" | "yarn.js" | "yarn.cjs")))
+}
+
 /// Why an entry stays although it is old.
 fn blocked(unit: &Unit, cmds: &[String], open: &OpenFiles) -> bool {
     let guarded = match &unit.guard {
@@ -186,6 +254,8 @@ fn blocked(unit: &Unit, cmds: &[String], open: &OpenFiles) -> bool {
         Guard::Tool(t) => cmds.iter().any(|c| t.runs_in(c)),
         Guard::Gradle(v) => cmds.iter().any(|c| c.contains(v.as_str())),
         Guard::Brew => cmds.iter().any(|c| brew_runs(c)),
+        Guard::Swift => cmds.iter().any(|c| swift_runs(c)),
+        Guard::Yarn => cmds.iter().any(|c| yarn_runs(c)),
         Guard::Pid(p) => live::pid_alive(*p),
     };
     // A file by its name alone: a command may spell the way to it otherwise (`/tmp`, `$TMPDIR`).
@@ -211,8 +281,18 @@ fn remove_folder(path: &Path) -> std::io::Result<()> {
 
 /// Finish what an agent that was stopped in the middle left set aside.
 pub fn finish_left(home: &Path) {
-    for rel in [".gradle/caches", "Library/Developer/Xcode/DerivedData"] {
-        let Some(dir) = cache_dir(home, rel) else {
+    let swiftpm = SWIFTPM
+        .iter()
+        .flat_map(|s| ["repositories", "artifacts"].map(|d| format!("{s}/{d}")));
+    let others = [
+        ".gradle/caches",
+        "Library/Developer/Xcode/DerivedData",
+        super::leftovers::KONAN,
+        NPX,
+    ];
+    let others = others.iter().chain(&YARN).map(|r| (*r).to_owned());
+    for rel in others.chain(swiftpm) {
+        let Some(dir) = cache_dir(home, &rel) else {
             continue;
         };
         for (name, path) in children(&dir, true) {
@@ -377,6 +457,7 @@ pub fn run(policy: &CleanupConfig, disk: Disk, cx: &Setup<'_>, report: &mut Pass
     let caches = policy.mode_of("caches");
     let builds = policy.mode_of("build-output");
     let old = Duration::from_secs(policy.old_days.max(1).saturating_mul(86_400));
+    let fetched = FETCHED_KEPT.max(old);
     let mut ages = vec![old];
     if old > NEWEST_KEPT {
         ages.push(NEWEST_KEPT);
@@ -389,13 +470,13 @@ pub fn run(policy: &CleanupConfig, disk: Disk, cx: &Setup<'_>, report: &mut Pass
                 .iter()
                 .filter_map(|c| super::expand(&c.path, cx.home).canonicalize().ok())
                 .collect();
-            units(home)
-                .into_iter()
-                .filter(|u| {
+            let all = units(home).into_iter().map(|u| (u, NEWEST_KEPT));
+            all.chain(downloads(home).into_iter().map(|u| (u, fetched)))
+                .filter(|(u, _)| {
                     !own.iter()
                         .any(|o| u.path.starts_with(o) || o.starts_with(&u.path))
                 })
-                .filter_map(|u| Some((last_write(&u.path, cx.now, NEWEST_KEPT)?, u)))
+                .filter_map(|(u, least)| Some((last_write(&u.path, cx.now, least)?, u)))
                 .collect()
         }
         _ => Vec::new(),
@@ -555,7 +636,7 @@ const MEASURED: &[(&str, &[&str], bool)] = &[
         &["Library/Developer/Xcode/iOS DeviceSupport"],
         false,
     ),
-    ("Kotlin/Native", &[".konan"], false),
+    ("Kotlin/Native", &[".konan"], true),
     ("Rust", &[".cargo", ".rustup"], false),
     (
         "Node",
