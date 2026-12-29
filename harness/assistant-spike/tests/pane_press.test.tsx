@@ -9,10 +9,13 @@ const LINES = [
   { p: [{ t: '' }, { t: 'Keep it closed' }], press: { answer: 'Q1: 2', key: '2' } },
 ]
 
-const start = async ($: any, on: any) => {
+const NEXT = [{ p: [{ t: '' }, { t: 'Yes' }], press: { answer: 'Q2: 1', key: '1' } }]
+
+const start = async ($: any, on: any, next = false) => {
   const sent: string[] = []
   on('env.get', () => ({ value: '/x' }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(LINES), stderr: '' } }))
+  let pressed = false
+  on('process.run', (_: any, e: any) => ((pressed ||= next && e.argv.includes('press')), { value: { exitCode: 0, stdout: JSON.stringify(pressed ? NEXT : LINES), stderr: '' } }))
   on('clock.every', () => ({ value: {} }))
   on('command.register', () => ({ value: { command: 'pane' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -50,9 +53,22 @@ test('in use, one press answers, and what moves up under it is not answered too'
   await ui.press({ key: 'Q1: 1' })
   await ui.press({ key: 'Q1: 2' })
   expect(sent).toEqual(['Q1: 1'])
-  await wait(400)
+  await wait(1500)
   await ui.press({ key: 'Q1: 2' })
   expect(sent).toEqual(['Q1: 1', 'Q1: 2'])
+})
+
+test('a question that has just come up is not answered by a press meant for the one before', async ($, on) => {
+  const { sent, ui } = await start($, on, true)
+  await ui.press({ key: 'Q1: 1' })
+  await wait(400)
+  await ui.press({ key: 'Q1: 1' })
+  await wait(800)
+  await ui.press({ key: 'Q2: 1' })
+  expect(sent).toEqual(['Q1: 1'])
+  await wait(400)
+  await ui.press({ key: 'Q2: 1' })
+  expect(sent).toEqual(['Q1: 1', 'Q2: 1'])
 })
 
 // Going in with the down key and moving with the arrows can't be raised here: tried in a real session.

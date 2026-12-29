@@ -576,18 +576,18 @@ class Store:
         return sorted((q for q in self.read("questions.json", []) if q["open"] and not q.get("held") and not self.on_its_way(q)), key=lambda q: order.get(q["id"], len(order)))
 
     def placed(self):
-        """Where the owner is in the list. What they look at changes only by what they do: a question they answered makes room for the next, one that
-        ended without them stays as a line in its place, and nothing opens by itself but where nothing was open."""
-        place = self.read("place.json", {})
-        ids, order, at, since = [q["id"] for q in self.asked()], place.get("order", []), place.get("at"), None
-        if at not in ids:
-            q = next((q for q in self.read("questions.json", []) if q["id"] == at), None)
-            since = place.get("since") or now()
-            if not q or q.get("given") or q.get("held") or self.on_its_way(q) or now() - since > GONE_FOR:
-                behind = order[order.index(at) + 1:] if at in order and q else []
-                at, since = next((i for i in behind + ids if i in ids), None), None
-        order = [i for i in order if i in ids or i == at]
-        return {"order": order + [i for i in ids if i not in order], "at": at, "also": [i for i in place.get("also", []) if i in ids and i != at], "since": since}
+        """Where the owner is in the list: `at` stands open and has the keys, `also` is open beside it. This changes only by what they do. A question they
+        answered makes room for one that is open, else for the next; one that ended without them keeps its place for a while. "" is: they closed it."""
+        place, ids = self.read("place.json", {}), [q["id"] for q in self.asked()]
+        ended = {q["id"] for q in self.read("questions.json", []) if not q["open"] and not q.get("given") and now() - (q.get("answered_at") or 0) <= GONE_FOR}
+        was, at = place.get("order", []), place.get("at")
+        order = [i for i in was if i in ids or i in ended]
+        also = [i for i in place.get("also", []) if i in order and i != at]
+        if at != "" and at not in order:
+            behind = was[was.index(at) + 1:] if at in was else []
+            still = [i for i in also if i in ids]
+            at = next((i for i in behind if i in still), still[-1] if still else next((i for i in behind + ids if i in ids), None))
+        return {"order": order + [i for i in ids if i not in order], "at": at, "also": [i for i in also if i != at]}
 
     def current(self):
         """The question that stands open for the owner: a bare `1` is for this one. None where that one is over and they opened no other yet."""
@@ -602,27 +602,37 @@ class Store:
         return place
 
     def turn_to(self, qid):
-        """The owner opens a question: the keys are for it now, and what was open stays so. One that is open beside it closes."""
-        self.arrange()
+        """The owner opens a question: the keys are for it now, and what was open stays so. One that is open closes, and the line of an ended one goes."""
         with self.lock():
-            place = self.read("place.json", {})
-            if qid in place["also"]:
+            place, ids = self.placed(), [q["id"] for q in self.asked()]
+            if qid not in place["order"]:
+                return
+            if qid not in ids:
+                place["order"].remove(qid)
+                place["also"] = [i for i in place["also"] if i != qid]
+                self.write("place.json", place)
+                place = self.placed()
+            elif qid in place["also"]:
                 place["also"].remove(qid)
-            elif qid in place["order"] and qid != place["at"]:
-                place.update(also=[*place["also"], *([place["at"]] if place["at"] and not place["since"] else [])], at=qid, since=None)
+            elif qid == place["at"]:
+                still = [i for i in place["also"] if i in ids]
+                place["at"] = still[-1] if still else ""
+                place["also"] = [i for i in place["also"] if i != place["at"]]
+            else:
+                place.update(also=[*place["also"], *([place["at"]] if place["at"] else [])], at=qid)
             self.write("place.json", place)
 
     def looks_anew(self):
         """The owner comes to the session: what ended while they were away needs no line."""
         with self.lock():
-            place = self.read("place.json", {})
-            if place.get("since"):
-                self.write("place.json", {**place, "at": None, "since": None})
+            place, ids = self.read("place.json", {}), [q["id"] for q in self.asked()]
+            self.write("place.json", {"order": [i for i in place.get("order", []) if i in ids], "at": place.get("at") if place.get("at") in ids else None,
+                                      "also": [i for i in place.get("also", []) if i in ids]})
 
     @staticmethod
     def on_its_way(q):
         """Answered while the assistant was busy: the answer is in its queue. One that never arrives shows again."""
-        return bool(q["open"] and q.get("pressed")) and now() - q["pressed"]["at"] < QUEUED
+        return bool(q["open"] and q.get("pressed") and not q.get("held")) and now() - q["pressed"]["at"] < QUEUED
 
     def pressed(self):
         return [q for q in self.read("questions.json", []) if self.on_its_way(q)]

@@ -149,15 +149,15 @@ class Pane:
                 out.append(self.door(s["name"], "  "))
                 out.append(line(*between([p("    " + cut(s["prompt"]["what"], self.columns - 11), dim=True)], [p(age(s["prompt"]["since"]), dim=True)], self.columns)))
         news, out = out, above
-        if self.asked or self.place["since"]:
-            places = [i for i in self.place["order"]]
-            n, most = len(self.asked), len(places) if "asked" in self.opened else max(8, places.index(self.place["at"]) + 1 if self.place["at"] in places else 0)
+        each = {q["id"]: q for q in self.asked}
+        if each or self.place["at"]:
+            places, whole = self.place["order"], (self.place["at"], *self.place["also"])
+            n, few = len(each), max(8, places.index(self.place["at"]) + 1 if self.place["at"] in places else 0)
             out += [line(), line(p(cut(f"{n or 'No'} question{'s' * (n != 1)} waiting for your answer", self.columns), AMBER, bold=True)), line()]
-            each = {q["id"]: q for q in self.asked}
-            for i in places[:most]:
-                out += self.question(each[i], i in (self.place["at"], *self.place["also"])) if i in each else self.over(i)
-            if len(places) > most:
-                out.append(line(p(f"  ▸ {len(places) - most} more", dim=True), open="asked"))
+            for i in places if "asked" in self.opened else places[:few]:
+                out += self.question(each[i], i in whole) if i in each else self.over(i, i in whole)
+            if len(places) > few:
+                out.append(line(p("  ▾ fewer" if "asked" in self.opened else f"  ▸ {len(places) - few} more", dim=True), open="asked"))
         out += news
         if self.pressed:
             out += [line(), line(p(cut(f"{len(self.pressed)} answered, taken when the assistant is done with this", self.columns), GREEN))]
@@ -257,12 +257,17 @@ class Pane:
     def dot_width(stage):
         return min(8, width(stage["name"])) + 2
 
-    def over(self, qid):
-        """The question they had open, over without them: a line where it stood, so that nothing else slides under their finger."""
+    def over(self, qid, whole):
+        """A question that ended without them keeps its rows for a while, so that nothing slides under their finger."""
         q = next(q for q in self.store.read("questions.json", []) if q["id"] == qid)
+        was = self.question(q, whole)
+        rows = [r for r in was[0]["p"] if r["t"].strip()][1:]
+        out = [line(p("  – ", dim=True), p(rows[0]["t"] if rows else "", dim=True), turn=qid, **({"here": 1} if qid == self.place["at"] else {}))]
+        if not whole:
+            return out + [line(p("".join(x["t"] for x in r["p"]), dim=True)) for r in was[1:]]
         why = f"answered in its session: {self.plain(q['answer'])}" if q.get("answer") else "no longer needed"
-        rows = wrap(f"{' '.join(q['text'].split()).partition('?')[0]}?", self.columns - 5, 2)
-        return [*(line(p("  – " if not n else "    ", dim=True), p(r, dim=True)) for n, r in enumerate(rows)), *(line(p("    " + r)) for r in wrap(f"Over: {why}", self.columns - 5, 3)), line()]
+        out += [line(p("    " + r)) for r in wrap(f"Over: {why}. Press the line above to close it.", self.columns - 5, 4)]
+        return out + [line(p(" "))] * (len(was) - len(out) - 1) + [line()]
 
     def question(self, q, whole):
         """`?` and one line for each; the one they are at, and those they opened, with all it takes to answer."""
@@ -271,7 +276,7 @@ class Pane:
         ask, rest = (text[:text.index("?") + 1], text[text.index("?") + 1:].strip()) if "?" in text else (text, "")
         there = f"in {cut(who, 20)} " if who and self.wide and not whole else ""
         rows = wrap(ask, c - 9 - width(there), 6 if whole else 1 if self.wide else 2)
-        out = [line(*between([p("  ✓ ", GREEN) if q.get("held") else p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **({} if first else {"open": f"held:{q['id']}"} if q.get("held") else {"turn": q["id"]}))]  # the one they are at stays open
+        out = [line(*between([p("  ✓ ", GREEN) if q.get("held") else p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **(({"turn": q["id"], "here": 1} if q.get("there") else {}) if first else {"open": f"held:{q['id']}"} if q.get("held") else {"turn": q["id"]}))]  # the one they are at is no stop, but where none of its choices is one
         out += [line(p("    " + r, bold=whole)) for r in rows[1:]]
         if not whole:
             return out

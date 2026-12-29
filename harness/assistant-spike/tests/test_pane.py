@@ -201,12 +201,15 @@ class Pane(unittest.TestCase):
         for n in (1, 2, 3):
             self.s.ask(f"Which {n}?", ["A", "B"])
         self.s.turn_to("Q2")
+        was = text([{"p": [{"t": "".join(x["t"] for x in r["p"]).rstrip()}]} for r in screen(self.s, 78)])
         asked = self.s.read("questions.json", [])
         asked[1].update(open=False, answer=None, settled="x", answered_at=now())
         self.s.write("questions.json", asked)
         seen = text(screen(self.s, 78))
         self.assertIn("– Which 2?", seen)
         self.assertIn("no longer needed", seen)
+        at = lambda rows: next(n for n, r in enumerate(rows.split("\n")) if "Which 3?" in r)  # noqa: E731
+        self.assertEqual(at(seen), at(was))  # and nothing below it moves
         self.assertIsNone(self.s.current())  # a number typed now is for no other question
         self.s.press("1")
         self.assertEqual(self.s.pressed(), [])
@@ -217,10 +220,46 @@ class Pane(unittest.TestCase):
     def test_their_own_answer_opens_the_next(self):
         for n in (1, 2, 3):
             self.s.ask(f"Which {n}?", ["A", "B"])
-        self.s.turn_to("Q2")
         self.s.press("1")
-        self.assertEqual([q["id"] for q in self.s.pressed()], ["Q2"])
-        self.assertEqual(self.s.current()["id"], "Q3")
+        self.assertEqual([q["id"] for q in self.s.pressed()], ["Q1"])
+        self.assertEqual(self.s.current()["id"], "Q2")
+        self.s.arrange()
+        self.s.turn_to("Q3")
+        self.s.press("1")
+        self.assertEqual(self.s.current()["id"], "Q2")  # still open: back to that one
+
+    def test_after_a_while_the_line_goes_and_nothing_opens_beside_an_open_one(self):
+        for n in (1, 2, 3):
+            self.s.ask(f"Which {n}?", ["A", "B"])
+        self.s.turn_to("Q2")  # 1 stays open beside it
+        asked = self.s.read("questions.json", [])
+        asked[1].update(open=False, answer="A", answered_at=now() - 700)
+        self.s.write("questions.json", asked)
+        self.assertEqual((self.s.current()["id"], self.s.placed()["also"]), ("Q1", []))
+
+    def test_an_ended_one_open_beside_it_keeps_its_rows_till_they_close_it(self):
+        for n in (1, 2):
+            self.s.ask(f"Which {n}?", ["A", "B"])
+        self.s.turn_to("Q2")
+        row = lambda: next(n for n, r in enumerate(screen(self.s, 78)) if "Which 2?" in text([r]))  # noqa: E731
+        was, asked = row(), self.s.read("questions.json", [])
+        asked[0].update(open=False, answer="B", answered_at=now())
+        self.s.write("questions.json", asked)
+        self.assertEqual((row(), self.s.current()["id"]), (was, "Q2"))
+        self.assertIn("answered in its session: B", text(screen(self.s, 78)))
+        self.s.turn_to("Q1")
+        self.assertNotIn("Which 1?", text(screen(self.s, 78)))
+        self.assertEqual(self.s.current()["id"], "Q2")
+
+    def test_one_that_takes_no_pick_here_can_be_closed_again(self):
+        self.s.ask("There?", ["A"], who="cart", key="c3:toolu_1:0", more={"there": True})
+        self.assertEqual([r["press"].get("here") for r in screen(self.s, 78) if "turn" in (r.get("press") or {})], [1])
+        self.s.turn_to("Q1")
+        self.assertIsNone(self.s.current())
+        self.s.ask("New?", ["A"])
+        self.assertIsNone(self.s.current())  # they closed all: nothing opens by itself
+        self.s.looks_anew()
+        self.assertEqual(self.s.current()["id"], "Q1")
 
     def test_down_is_said(self):
         self.s.write("beat.json", {"at": now() - 400})

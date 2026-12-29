@@ -13,34 +13,56 @@ let mine = false // whether this session has a list
 // opens, a click that was to bring the window forward) lands on the first option too: it only marks it, and the next one answers.
 const IN_USE = 30_000
 const MARKED = 10_000
+const SETTLED = 1_500 // nobody has read what stands there for less than this: a press on it only marks
 const TWICE = 350 // two presses closer than this are one: a double click, a key held down
 let used = 0
 let sent = 0
 let focused = false
 let marked = { answer: '', at: 0 }
-let stops: string[] = [] // what the ring goes round, from top to bottom
-let start = '' // where it begins: the first answer of the question that is open
-let ring = ''
+let changed = 0 // when what can be pressed was last another
+let ring = '' // the choice they are at
+let entered = 0 // when Enter was last pressed
 
 const keyOf = (x: Press) => (x.turn ?? x.open ?? x.copy ?? x.answer ?? x.fill ?? x.submit)!
 
 const reach = (lines: Line[]) => {
   const presses = lines.flatMap(l => (l.press && !l.press.link ? [l.press] : []))
-  return { presses, first: presses.find(x => x.key && x.answer) ?? presses.find(x => x.answer ?? x.submit) ?? presses[0] }
+  const keyed = presses.filter(x => x.key)
+  // the ring starts on the first answer of the question that is open
+  const first = keyed.find(x => x.answer) ?? keyed[0] ?? presses.find(x => x.here) ?? presses.find(x => x.submit) ?? presses[0]
+  return { stops: presses.map(keyOf), first: first && keyOf(first), last: keyed.length ? keyOf(keyed[keyed.length - 1]!) : undefined }
 }
 
-// The engine moves the ring with the arrows only while the whole list fits: a longer one it scrolls, and the ring stays behind.
-const move = ($: EngineInterface, key: string) => {
+const see = ($: EngineInterface, to: 'start' | 'end' | { key: string }) => $.ui.scroll({ to, in: PANE }).catch(() => {})
+const move = async ($: EngineInterface, key: string) => {
   ring = key
-  const to = key === stops[0] ? 'start' : key === stops[stops.length - 1] ? 'end' : { key }
-  return $.ui.focus({ requestId: PANE, key }).then(() => $.ui.scroll({ to, in: PANE })).catch(() => {})
+  await $.ui.focus({ requestId: PANE, key }).catch(() => {})
+  $.clock.after(120, () => {
+    if (focused && ring === key) void $.ui.focus({ requestId: PANE, key }).catch(() => {}) // the drawing that was on its way may have shifted it
+  })
+}
+
+// They came in, opened a question or answered one: the ring goes to the first choice of the one that is open now, with all of its choices in view.
+const toStart = async ($: EngineInterface) => {
+  const { first, last } = reach((await read($, shown)).lines)
+  if (!first) return
+  await move($, first)
+  if (last) await see($, { key: last })
+  await see($, { key: first })
+}
+
+// The engine keeps the ring at its row when the list is drawn anew. It belongs to the choice, or it would stand on another one.
+const stay = async ($: EngineInterface, was: string[], stops: string[]) => {
+  if (!focused || !ring || !stops.length) return
+  const over = ring.split(':')[0]!
+  await move($, stops.includes(ring) ? ring : stops.includes(over) ? over : stops[Math.min(stops.length - 1, Math.max(0, was.indexOf(ring)))]!)
 }
 
 const means = (answer: string): 'nothing' | 'mark' | 'answer' => {
   const now = Date.now()
   if (now - sent < TWICE) return 'nothing' // the next question has moved up under the pointer
   if (marked.answer === answer && now - marked.at < TWICE) return 'nothing'
-  if (now - used < IN_USE || (marked.answer === answer && now - marked.at < MARKED)) {
+  if ((now - used < IN_USE && now - changed > SETTLED) || (marked.answer === answer && now - marked.at < MARKED + 3000)) {
     used = sent = now
     marked = { answer: '', at: 0 }
     return 'answer'
@@ -54,19 +76,21 @@ const load = async ($: EngineInterface) => {
     const { columns, rows, opened } = await read($, shown)
     const ran = await $.process.run([`${$.plugin.root}/bin/asks`, 'pane', `${columns}x${rows}`, ...opened])
     const lines: Line[] = ran.exitCode === 0 ? JSON.parse(ran.stdout) : [{ p: [{ t: `No list: ${ran.stderr.slice(0, 200)}`, c: 'error' }] }]
+    if (Date.now() - marked.at > MARKED) marked = { answer: '', at: 0 } // what is said to need one more press needs just one
+    const next = reach(lines).stops
+    let stops: string[] = []
     // a slower redraw from before the last click must not undo it
-    await update($, shown, was =>
-      JSON.stringify(was.opened) !== JSON.stringify(opened) || JSON.stringify(was.lines) === JSON.stringify(lines) ? was : { ...was, lines },
-    )
+    await update($, shown, was => {
+      stops = reach(was.lines).stops
+      if (JSON.stringify(was.opened) !== JSON.stringify(opened)) return was
+      if (stops.join('\n') !== next.join('\n')) changed = Date.now()
+      return JSON.stringify(was.lines) === JSON.stringify(lines) && was.marked === marked.answer ? was : { ...was, lines, marked: marked.answer }
+    })
+    const now = reach((await read($, shown)).lines).stops
+    if (now.join('\n') !== stops.join('\n')) await stay($, stops, now)
   } catch (why) {
     await update($, shown, was => ({ ...was, lines: [{ p: [{ t: `The list can't be shown: ${String(why).slice(0, 160)}`, c: 'error' }] }] }))
   }
-}
-
-// They opened or answered one: the ring goes to the first choice of the question that is open now.
-const toStart = async ($: EngineInterface) => {
-  const { first } = reach((await read($, shown)).lines)
-  if (first) await move($, keyOf(first))
 }
 
 const told = /^(SendMessage|AskUserQuestion|.*__fleet_(start|stop|remove|answer|move))$/ // what it does to other sessions and asks the owner is shown
@@ -103,7 +127,7 @@ export const register: Register = on => {
   on('ui.key', { component: 'Prompt', key: 'down' }, async ($, e, next) => {
     if (!mine || e.ctrl || e.shift || e.meta || (await $.prompt.read()).text) return next(e)
     used = Date.now()
-    void $.ui.open({ id: PANE, title: 'List', focus: true }) // not waited for: a key that takes 50 ms goes on to the footer
+    void $.ui.open({ id: PANE, title: 'List', focus: true }).then(() => toStart($)) // not waited for: a key that takes 50 ms goes on to the footer
     return {}
   })
 
@@ -114,11 +138,20 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('ui.key', { component: 'Pane', requestId: PANE, key: ['up', 'down'] }, ($, e, next) => {
-    if (!mine || e.ctrl || e.shift || e.meta || !stops.length) return next(e)
+  on('ui.key', { component: 'Pane', requestId: PANE, key: 'return' }, ($, e, next) => {
+    entered = Date.now()
+    return next(e)
+  })
+
+  // The engine moves the ring with the arrows only while the whole list fits: a longer one it scrolls, and the ring stays behind.
+  on('ui.key', { component: 'Pane', requestId: PANE, key: ['up', 'down'] }, async ($, e, next) => {
+    if (!mine || e.ctrl || e.shift || e.meta) return next(e)
+    const { stops, first } = reach((await read($, shown)).lines)
+    if (!first) return next(e)
     used = Date.now()
     const at = stops.indexOf(ring)
-    void move($, at < 0 ? start : stops[Math.min(stops.length - 1, Math.max(0, at + (e.key === 'up' ? -1 : 1)))]) // not waited for: a key has 50 ms
+    const to = at < 0 ? first : stops[Math.min(stops.length - 1, Math.max(0, at + (e.key === 'up' ? -1 : 1)))]!
+    void move($, to).then(() => see($, to === stops[0] ? 'start' : to === stops[stops.length - 1] ? 'end' : { key: to })) // not waited for: a key has 50 ms
     return {}
   })
 
@@ -148,10 +181,11 @@ export const register: Register = on => {
     const rows = Math.floor(e.props.scroll.bodyRows)
     if (columns !== now.columns || rows !== now.rows) void update($, shown, was => ({ ...was, columns, rows })).then(() => load($))
 
-    const { presses, first } = reach(now.lines)
-    stops = presses.map(keyOf)
-    start = first ? keyOf(first) : ''
+    const { first } = reach(now.lines)
     const press = async (what: Press, surface?: RenderSurface) => {
+      const byEnter = Date.now() - entered < 200
+      entered = 0
+      if (byEnter && ring && ring !== keyOf(what)) return move($, ring) // Enter is for the choice they were at, not for what came to stand there
       if (what.copy) {
         const { isCopied } = await $.ui.copy({ text: what.copy, surface })
         $.ui.toast(isCopied ? "Copied. Nothing new to paste? Select the command's lines." : "Can't copy from here: select the command's lines.")
@@ -209,13 +243,13 @@ export const register: Register = on => {
             return (
               <Box key={`row-${what.key}`} flexDirection="row">
                 <Text>{'    '}</Text>
-                <Button key={keyOf(what)} plain hotkey={what.key} autoFocus={what === first ? true : undefined} onPress={at => press(what, at.surface)}>
+                <Button key={keyOf(what)} plain hotkey={what.key} autoFocus={keyOf(what) === first ? true : undefined} onPress={at => press(what, at.surface)}>
                   {pieces}
                 </Button>
               </Box>
             )
           return (
-            <Button key={keyOf(what)} plain autoFocus={what === first ? true : undefined} onPress={at => press(what, at.surface)}>
+            <Button key={keyOf(what)} plain autoFocus={keyOf(what) === first ? true : undefined} onPress={at => press(what, at.surface)}>
               {pieces}
             </Button>
           )
