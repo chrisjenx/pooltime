@@ -491,6 +491,18 @@ fn ours(conn: &UnixStream) -> bool {
         .is_ok_and(|c| c.uid() == crate::fsutil::uid())
 }
 
+/// Tells the hook every [`BEAT`] that this agent is still at it, for as long as it is there. It ends
+/// no wait beside it: a hook that prints the answer it was handed and exits has closed its end before
+/// the agent reads its word ([`PRINTS`]), and a beat to it fails then.
+pub(super) async fn beat(write: &tokio::sync::Mutex<OwnedWriteHalf>) {
+    loop {
+        tokio::time::sleep(BEAT).await;
+        if write.lock().await.write_all(b"\n").await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 /// One hook, from its first line until it is answered, let go or gone.
 async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &Notify) {
     let (read, mut write) = conn.into_split();
@@ -530,18 +542,10 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
         if write.lock().await.write_all(b"\n").await.is_err() {
             return;
         }
-        let beats = async {
-            loop {
-                tokio::time::sleep(BEAT).await;
-                if write.lock().await.write_all(b"\n").await.is_err() {
-                    break;
-                }
-            }
-        };
         tokio::select! {
             biased;
             () = held => {}
-            () = beats => {}
+            () = beat(&write) => {}
         }
         return;
     }
