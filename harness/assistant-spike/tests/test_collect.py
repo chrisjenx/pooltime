@@ -431,6 +431,21 @@ class Collect(unittest.TestCase):
         self.assertEqual((said, dialogs[0]["key"], [x["path"] for x in shown]), ("[List](/r/list.png)", "t1", ["/r/list.png"]))
         self.assertLess(len(remote_read.last_of(path)), 2_000_000)
 
+    def test_a_question_finds_the_drawings_it_names(self):
+        for n, name in enumerate(("1a-list.png", "old/1a-list.png", "1b.png", "2a-page.png", "11a-other.png", "venv/2b.png", "notes.txt")):
+            path = os.path.join(self.tmp.name, ".scratch", "drawings", name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").close()
+            os.utime(path, (1000 - n, 1000 - n))
+        files = remote_read.lying(self.tmp.name)
+        self.assertEqual([os.path.basename(p) for p, _ in files], ["1a-list.png", "1a-list.png", "1b.png", "2a-page.png", "11a-other.png"])
+        q = {"question": "Which list?", "options": [{"label": "As icons", "description": "Picture 1A"}, {"label": "In words (1b)"}, {"label": "2b, or 3a"}, {"label": "Not in 10 days"}]}
+        self.assertEqual([(x["caption"], x["path"].endswith("drawings/" + x["path"].split("/")[-1])) for x in remote_read.named_in(q, files)], [("1a list", True), ("1b", True)])
+        self.assertEqual(remote_read.lying("/nowhere"), [])
+        looked = [{"caption": "sheet", "path": "/r/s.png", "at": None, "looked": True}]
+        self.took(session(tempo="blocked", shown=looked, dialogs=[{"key": "t1", "questions": [{**q, "named": [{"caption": "1b", "path": "/r/1b.png", "at": None}]}, {"question": "And the price?"}]}]))
+        self.assertEqual([[x["path"] for x in q["about_it"]["items"]] for q in self.s.asked()], [["/r/1b.png"], ["/r/s.png"]])
+
     def test_a_question_gets_the_pictures_that_turn_up_later(self):
         dialog = [{"key": "t1", "questions": [{"question": "Good as drawn?", "options": [{"label": "Yes"}]}]}]
         self.took(session(tempo="blocked", dialogs=dialog))

@@ -1,5 +1,5 @@
 """Reads the sessions of one project on this machine. Runs there with `python3 -I -`; ASK is put before it. Only reads."""
-import base64, glob, hashlib, html, json, os, re, subprocess, sys, urllib.parse
+import base64, contextlib, glob, hashlib, html, json, os, re, subprocess, sys, urllib.parse
 
 os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # a look must not take a lock a session needs
 
@@ -93,6 +93,32 @@ def pictures(path):
                 if found:
                     out.append({"at": row.get("timestamp"), "text": text[:300], "pictures": found, "reply": "", "replied": None})
     return out[:-41:-1]
+
+
+def lying(cwd):
+    """The pictures in a session's scratch folder, the newest first: [(path, when)]. For a question that names one it never showed."""
+    out, seen = [], 0
+    for folder, inner, names in os.walk(os.path.join(cwd, ".scratch")):
+        inner[:] = [d for d in inner if d not in ("node_modules", "venv", ".venv", "target", "build", ".git") and not os.path.islink(os.path.join(folder, d))]
+        seen += len(names)
+        for n in names:
+            if n.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+                with contextlib.suppress(OSError):
+                    out.append((os.path.join(folder, n), int(os.path.getmtime(os.path.join(folder, n)))))
+        if seen > 5000:
+            break
+    return sorted(out, key=lambda x: -x[1])[:80]
+
+
+def named_in(question, files):
+    """The files a question means with `1a` or `Picture 2b`: those whose names begin with that."""
+    said = " ".join([question.get("question") or "", *(str(o.get(k) or "") for o in question.get("options") or [] for k in ("label", "description"))])
+    out = []
+    for label in dict.fromkeys(x.lower() for x in re.findall(r"\b(\d{1,2}[a-h])\b", said, re.I)):
+        path = next((p for p, _ in files if re.match(re.escape(label) + r"(?![a-z0-9])", os.path.basename(p).lower())), None)
+        if path:
+            out.append({"caption": re.sub(r"[-_]+", " ", os.path.basename(path).rpartition(".")[0]), "path": path, "at": None})
+    return out
 
 
 KINDS = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "svg": "image/svg+xml",
@@ -242,7 +268,7 @@ def tail_of(path):
                 if b.get("type") == "tool_use" and b.get("name") == "Read" and re.search(r"\.(png|jpe?g|gif|webp)$", str(b["input"].get("file_path")), re.I):
                     seen = b["input"]["file_path"]
                     name = re.sub(r"[-_]+", " ", os.path.basename(seen).rpartition(".")[0])
-                    looked = [x for x in looked if x["path"] != seen] + [{"caption": f"{name} (it looked at this before it asked, and didn't show it)", "path": seen, "at": row.get("timestamp")}]
+                    looked = [x for x in looked if x["path"] != seen] + [{"caption": f"{name} (it looked at this before it asked, and didn't show it)", "path": seen, "at": row.get("timestamp"), "looked": True}]
                 if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
                     asked[b["id"]] = every[b["id"]] = b["input"].get("questions", [])
                 elif b.get("type") == "tool_use" and (b.get("name") or "").endswith("fleet_needs_you"):
@@ -354,10 +380,14 @@ def read(ask):
             found["said"], found["dialogs"], found["shown"], found["answered"], found["flag"] = tail_of(path)
             found["said"] = found["said"][-3000:]
             if found["dialogs"]:
+                if all(x.get("looked") for x in found["shown"]):  # it linked none
+                    files = lying(cwd)
+                    for q in (q for d in found["dialogs"] for q in d["questions"] if isinstance(q, dict)):
+                        q["named"] = named_in(q, files)
                 known["ps"] = known.get("ps") or processes()
                 found["takes"] = takes_answers(home, sid, known["ps"])
             if ask.get("pictures"):
-                found["messages"] = pictures(path)
+                found["messages"], found["lying"] = pictures(path), lying(cwd)
             if not ask.get("name"):
                 found["owner"], found["look"] = new_from_owner(path, ask["looks"].get(sid), ask["since"])
         out.append(found)

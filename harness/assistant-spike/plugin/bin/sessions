@@ -99,6 +99,11 @@ def main():
                 print(f"   {x['caption']}\n      {x['path']}")
             print(f"   the owner then: {one_line(m['reply'], 300)!r}" if m["reply"] else "   no answer yet")
         print("" if had else "It showed no pictures." if not word else "None with that word.")
+        there = [(p, at) for p, at in seen.get("lying", []) if word in p.lower()][:25]
+        if there and not had:
+            print("In its folder, not shown to the owner (made or used by it; look before you attach one with `asks show-with`):")
+            for p, at in there:
+                print(f"   {time.strftime('%d %b %H:%M', time.localtime(at))} {p}")
     elif args[:1] == ["peek"] and len(args) == 2:
         s, seen = peek(store, args[1])
         g = seen["git"] or {}

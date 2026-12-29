@@ -136,7 +136,7 @@ class Collector:
     @staticmethod
     def seen(s, question=None):
         """What the session showed and wrote before it asked: the page of its question is made of it."""
-        return {"about_it": {"wrote": s["said"], "items": [{**x, "session": s["name"], "machine": s.get("machine")} for x in s.get("shown") or []]},
+        return {"about_it": {"wrote": s["said"], "items": [{**x, "session": s["name"], "machine": s.get("machine")} for x in (question or {}).get("named") or s.get("shown") or []]},
                 "told": [{"label": o.get("label", ""), "description": o.get("description", "")} for o in (question or {}).get("options", [])]}
 
     def asks(self, state, s):
