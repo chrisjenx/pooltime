@@ -107,7 +107,13 @@ async fn redeem_within(
             .ok()
             .and_then(|v| v["error"].as_str().map(str::to_owned))
             .unwrap_or_else(|| status.to_string());
-        bail!("the server refused the join code: {msg}");
+        let refused = anyhow::anyhow!("the server refused the join code: {msg}");
+        // A failure on its side (or a proxy's) can come after it spent the code; a refusal of ours cannot.
+        return Err(if status.is_server_error() {
+            refused.context(MAYBE_SPENT)
+        } else {
+            refused
+        });
     }
     let joined: JoinResponse = serde_json::from_slice(&bytes)
         .context("decode join response")
@@ -167,47 +173,96 @@ mod tests {
     const SHORT: std::time::Duration = std::time::Duration::from_millis(300);
     const SAYS: &str = "make a new code on the fleet server and join again";
 
+    /// `router` behind TLS under `ca`, on loopback: the URL of it, and a system-trust code for it.
+    async fn serving(ca: &TestCa, router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = tls::server_config(&ca.leaf(&["localhost"])).unwrap();
+        tokio::spawn(server::serve(listener, cfg, router));
+        format!("https://localhost:{port}")
+    }
+
+    fn a_code(url: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+        code(&auth, url, CodeTrust::System)
+    }
+
     #[tokio::test]
     async fn a_server_that_never_answers_may_have_used_the_code_and_the_message_says_so() {
         let ca = TestCa::new();
-        let (_d, auth, _) = fleet_with(&ca.leaf(&["localhost"])).await;
-        // Takes the request and answers after the limit.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        // Takes the request and answers long after the limit.
         let slow = axum::Router::new().route(
             "/fleet/v1/join",
             axum::routing::post(|| async {
-                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 "late"
             }),
         );
-        let cfg = tls::server_config(&ca.leaf(&["localhost"])).unwrap();
-        tokio::spawn(server::serve(listener, cfg, slow));
-        let url = format!("https://localhost:{port}");
-        let c = code(&auth, &url, CodeTrust::System);
-        let err = redeem_within(&c, &[&ca.pem], SHORT)
+        let url = serving(&ca, slow).await;
+        let err = redeem_within(&a_code(&url), &[&ca.pem], SHORT)
             .await
             .err()
             .expect("no answer in time");
         assert!(format!("{err:#}").contains(SAYS), "{err:#}");
-        // A server that is not there at all, and one that refuses the code, say nothing of the kind.
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gone = closed.local_addr().unwrap().port();
-        drop(closed);
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_and_a_refused_code_say_nothing_of_a_spent_code() {
+        let ca = TestCa::new();
+        // Nobody listens on a reserved port: the request never went out.
+        let url = format!("https://localhost:{}", crate::test_ports::reserve());
+        let err = redeem_with_roots(&a_code(&url), &[&ca.pem])
+            .await
+            .err()
+            .unwrap();
+        assert!(!format!("{err:#}").contains(SAYS), "{err:#}");
+        // A real server that has used the code already: it says so, and no more.
+        let (_d, auth, port) = fleet_with(&ca.leaf(&["localhost"])).await;
         let c = code(
             &auth,
-            &format!("https://localhost:{gone}"),
+            &format!("https://localhost:{port}"),
             CodeTrust::System,
         );
-        let err = redeem_within(&c, &[&ca.pem], SHORT).await.err().unwrap();
-        assert!(!format!("{err:#}").contains(SAYS), "{err:#}");
-        let (_d, auth, port) = fleet_with(&ca.leaf(&["localhost"])).await;
-        let url = format!("https://localhost:{port}");
-        let c = code(&auth, &url, CodeTrust::System);
-        redeem_within(&c, &[&ca.pem], SHORT).await.unwrap();
-        let err = redeem_within(&c, &[&ca.pem], SHORT).await.err().unwrap();
+        redeem_with_roots(&c, &[&ca.pem]).await.unwrap();
+        let err = redeem_with_roots(&c, &[&ca.pem]).await.err().unwrap();
         assert!(format!("{err:#}").contains("refused"), "{err:#}");
         assert!(!format!("{err:#}").contains(SAYS), "{err:#}");
+    }
+
+    /// The server (or a proxy before it) fails after it may have redeemed the code: every 5xx says so,
+    /// no 4xx does.
+    #[tokio::test]
+    async fn an_error_answer_from_the_server_side_says_the_code_may_be_spent() {
+        use axum::http::StatusCode;
+        let ca = TestCa::new();
+        for (status, spent) in [
+            (500, true),
+            (502, true),
+            (503, true),
+            (504, true),
+            (599, true),
+            (400, false),
+            (403, false),
+            (404, false),
+            (429, false),
+        ] {
+            let code_status = StatusCode::from_u16(status).unwrap();
+            let router = axum::Router::new().route(
+                "/fleet/v1/join",
+                axum::routing::post(move || async move {
+                    (code_status, axum::Json(serde_json::json!({"error": "no"})))
+                }),
+            );
+            let url = serving(&ca, router).await;
+            let err = redeem_with_roots(&a_code(&url), &[&ca.pem])
+                .await
+                .err()
+                .unwrap();
+            let said = format!("{err:#}");
+            assert_eq!(said.contains(SAYS), spent, "{status}: {said}");
+            assert!(said.contains("refused the join code"), "{status}: {said}");
+        }
     }
 
     #[tokio::test]
