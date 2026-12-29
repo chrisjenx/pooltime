@@ -1,7 +1,8 @@
 """Holds a turn open while something the owner wrote is unsorted, or nothing would wake the assistant."""
 import json, os, sys, time
 
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+sys.path[:0] = [os.path.dirname(os.path.realpath(__file__)), os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")]
+from store import of_session  # noqa: E402
 
 
 def reason(store, again, told):
@@ -11,21 +12,9 @@ def reason(store, again, told):
     page = store.list().get("setup")
     if page and not page.get("approved") and page.get("hashes") and store.hashes(page["stages"]) != page["hashes"] and told != "page":
         return "page", "A check changed after you proposed the set-up, so the owner can't approve it. Run `asks propose` again now. Write nothing."
-    waiting = store.read("waiting.json", {})
-    waits = alive(waiting.get("pid")) and time.time() - waiting.get("beat", 0) < 60
-    if not waits and not (again and told == "watch"):
+    if not store.waits(of_session()) and not (again and told == "watch"):
         return "watch", "Run `sessions next` with Bash in the background (run_in_background), and write nothing."
     return None, None
-
-
-def alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except (TypeError, ProcessLookupError):
-        return False
-    except PermissionError:
-        return True
 
 
 if __name__ == "__main__":

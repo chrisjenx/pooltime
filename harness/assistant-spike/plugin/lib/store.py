@@ -23,6 +23,22 @@ def now():
     return int(time.time())
 
 
+def lives(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def of_session():
+    """The process of the session this runs in, as Claude Code tells its children."""
+    told = os.environ.get("CLAUDE_PID", "")
+    return int(told) if told.isdigit() else None
+
+
 def clean(text):
     """Half a character (a cut emoji) can't be written to a file."""
     return text.encode("utf-8", "replace").decode() if isinstance(text, str) else text
@@ -129,6 +145,11 @@ class Store:
             os.fsync(f.fileno())
 
     # settings and the list
+
+    def waits(self, session, late=60):
+        """Whether somebody waits for news, and for this process of the session: what one waits for that has ended reaches nobody."""
+        one = self.read("waiting.json", {})
+        return lives(one.get("pid")) and now() - one.get("beat", 0) < late and (not session or one.get("of") in (None, session))
 
     def settings(self):
         return self.read("settings.json", {})

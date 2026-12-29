@@ -10,15 +10,7 @@ import json, os, subprocess, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 from collect import HOLD, IDLE, one_line, run_on  # noqa: E402
 from look import bring  # noqa: E402
-from store import Store, now  # noqa: E402
-
-
-def lives(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+from store import Store, lives, now, of_session  # noqa: E402
 
 
 def watched(store):
@@ -36,13 +28,30 @@ def watched(store):
         return "Nothing has looked at the sessions since " + time.strftime("%H:%M", time.localtime(beat)) + ", and starting that again didn't help. Tell the owner with fleet_needs_you."
 
 
+ENDED = "The session this waited for has ended, and nothing was missed. Run `sessions next` in the background again and write nothing."
+
+
+def heard(store, me):
+    """The session starts to wait again, so it has read the news before. News that went to a process of it that ended since is given once more."""
+    had = store.read("read.json", {})
+    if "from" not in had:
+        return False
+    lost = me is not None and had.get("of") != me
+    store.write("read.json", {"lines": had["from"] if lost else had["lines"]})
+    return lost
+
+
 def next_news(store, most=2 * 3600, tick=5):
-    began, other = time.time(), store.read("waiting.json", {})
-    if other.get("pid") not in (None, os.getpid()) and now() - other["beat"] < 20 and lives(other["pid"]):
+    began, other, me = time.time(), store.read("waiting.json", {}), of_session()
+    if other.get("pid") != os.getpid() and store.waits(me, 20) and (other.get("of") is None or lives(other["of"])):
         print("One waits already. Write nothing.")
         return
+    again = heard(store, me)
     while time.time() - began < most:
-        store.write("waiting.json", {"pid": os.getpid(), "beat": now()})
+        if me and not lives(me):  # before anything is written or taken: another may wait by now
+            print(ENDED)
+            return
+        store.write("waiting.json", {"pid": os.getpid(), "beat": now(), "of": me})
         blind = watched(store)
         if blind:
             print(blind)
@@ -56,13 +65,22 @@ def next_news(store, most=2 * 3600, tick=5):
             if not news:  # each of them went on by itself meanwhile
                 store.write("read.json", {"lines": done + len(fresh[:10])})
                 continue
-            print("\n".join(news))
-            store.write("read.json", {"lines": done + len(fresh[:10])})
+            if again:
+                print("Some of this may have reached you before you were started again:")
+            print("\n".join(news), flush=True)
+            store.write("read.json", {"lines": done + len(fresh[:10]), "from": done, "of": me})
             if len(fresh) > 10:
                 print(f"and {len(fresh) - 10} more: run `sessions next` again")
             return
         time.sleep(tick)
     print("Nothing to do. Run `sessions next` in the background again and write nothing.")
+
+
+def here(store, busy, draft, used):
+    """Said by the session itself every few seconds: what it is at, for whoever wants to start it again. Whether somebody waits for news."""
+    me = of_session() or os.getppid()
+    store.write("here.json", {"at": now(), "pid": me, "busy": busy, "draft": draft, "used": used})
+    return store.waits(me)
 
 
 def waits(s):
@@ -111,6 +129,8 @@ def main():
     store, args = Store(os.environ["ASKS_DIR"]), sys.argv[1:]
     if args[:1] == ["next"]:
         next_news(store)
+    elif args[:1] == ["here"] and len(args) == 4:
+        sys.exit(0 if here(store, args[1] != "idle", args[2] == "draft", int(args[3])) else 3)
     elif args[:1] == ["list"]:
         for s in store.read("sessions.json", {"sessions": []})["sessions"]:
             print(f"{s['name']} · {s['machine']} · {'waits for the owner' if waits(s) else 'works' if s['active'] else s['state']} · {one_line(s['needs'] or s['detail'], 100)}"

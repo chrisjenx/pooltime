@@ -335,8 +335,18 @@ class Collect(unittest.TestCase):
             c.others(self.s.read("collect.json", {"said": {}}))
             self.assertEqual(self.events(), [])
             o.write("collect.json", {"me": {"state": "failed", "at": st.now()}})
-            c.others({"said": {}})
-            self.assertIn("lab assistant is down: its session is failed", self.events()[0])
+            state = {"said": {}}
+            c.others(state)
+            self.assertEqual(self.events(), [])  # it is being started again
+            state["down"][other] -= collect.KEPT + 1
+            c.others(state)
+            self.assertIn("lab assistant needs the owner: its session is failed", self.events()[0])
+            o.write("collect.json", {"me": {"state": "done", "at": st.now()}})
+            c.others(state)
+            self.assertEqual((state["down"], state["said"]), ({}, {}))
+            o.write("keep.json", {"failed": "its session doesn't run: no such job"})
+            c.others(state)
+            self.assertIn("needs the owner: its session doesn't run: no such job", self.events()[1])
 
     def test_a_permission_prompt_is_said_and_shown_until_it_is_gone(self):
         self.took(session())

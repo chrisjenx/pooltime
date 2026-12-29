@@ -1,14 +1,16 @@
 #!/usr/bin/env -S python3 -I
 """assistant start PROJECT_FOLDER --title shop [--name "shop assistant"] [--machines a,b] [--backup MACHINE] [--tools mcp__x__Y,..] [--model M] [--since 2026-01-31T00:00:00Z]
-assistant replace FOLDER | stop FOLDER | status          FOLDER: ~/pooltime-sessions/assistants/<title>"""
-import fcntl, json, os, re, signal, subprocess, sys, time
+assistant replace FOLDER | stop FOLDER | status          FOLDER: ~/pooltime-sessions/assistants/<title>
+assistant keep            one look at each: what is down is started again. launchd runs it once a minute (`keep on`, `keep off`)"""
+import contextlib, fcntl, json, os, plistlib, re, signal, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "plugin", "lib"))
+import keep  # noqa: E402
 from remote_read import project_of  # noqa: E402
 from store import Store, now  # noqa: E402
 
-ALL = os.path.expanduser("~/pooltime-sessions/assistants")
+ALL = os.path.expanduser(os.environ.get("ASSISTANTS_DIR") or "~/pooltime-sessions/assistants")  # another one: for a test
 SETUP = """Set yourself up for this project. Until the owner approves, take on no session, message nobody and start nothing.
 
 1. Start `sessions next` in the background. Then sort what the owner wrote before you came: `asks show --unsorted`.
@@ -40,10 +42,18 @@ def claude(*args, cwd, env=None):
     return done.stdout
 
 
-def launch(store, prompt):
+@contextlib.contextmanager
+def mine(store):
+    """While one is started or ended by hand, `keep` leaves it alone."""
+    with open(store.path(".keep"), "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        yield
+
+
+def launch(store, prompt, sid=None):
     s = store.settings()
     prompt = f"You are \"{s['assistant']}\" (your name for fleet_needs_you). Your folder is {store.dir}, with drafts/ and checks/ in it.\n\n{prompt}"
-    flags = ["--bg", "--plugin-dir", os.path.join(HERE, "plugin"), "--agent", "crew:assistant", "--name", s["assistant"],
+    flags = ["--bg", *(["--resume", sid] if sid else []), "--plugin-dir", os.path.join(HERE, "plugin"), "--agent", "crew:assistant", "--name", sid and store.read("keep.json", {}).get("name") or s["assistant"],
              "--settings", json.dumps({"env": {"ASKS_DIR": store.dir}, "permissions": {"allow": [
                  f"Read(/{store.dir}/**)", *(f"{t}(/{store.dir}/{d}/**)" for t in ("Write", "Edit") for d in ("drafts", "checks"))]}})]
     if s.get("model"):
@@ -53,6 +63,60 @@ def launch(store, prompt):
     job = re.search(r"backgrounded · (\w+)", out).group(1)
     store.write("settings.json", {**s, "on": True, "job": job})
     print(out.splitlines()[0])
+
+
+BACK = "Your job was removed, and you were started again with your conversation. Start `sessions next` in the background, and carry on. Write nothing in the chat."
+
+
+def bring_back(store, sid):
+    try:
+        launch(store, BACK, sid)
+    except (SystemExit, OSError, AttributeError) as why:
+        return str(why).strip()[-300:] or "claude --bg --resume failed"
+    return None
+
+
+def keep_all():
+    for title in sorted(os.listdir(ALL)):
+        if not os.path.exists(os.path.join(ALL, title, "settings.json")):
+            continue
+        store = Store(os.path.join(ALL, title))
+        with open(store.path(".keep"), "a") as held:
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            try:
+                did = keep.look(store, bring_back)
+            except Exception as why:  # noqa: BLE001 - the others are looked at too
+                did = f"the look failed: {type(why).__name__}: {why}"
+                keep.note(store, did)
+            if did:
+                print(f"{title}: {did}")
+
+
+def keeper(on):
+    """The entry of launchd that runs `assistant keep`. It starts with the login, so also after the machine did."""
+    label = "dev.pooltime.assistants-keep" + ("-test" if os.environ.get("ASSISTANTS_DIR") else "")
+    path, domain = os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist"), f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True)
+    if not on:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+        return
+    home = os.path.expanduser("~")
+    log = os.path.join(ALL, ".keep.out")
+    with open(path, "wb") as f:
+        plistlib.dump({"Label": label, "ProgramArguments": [sys.executable, "-I", os.path.realpath(__file__), "keep"], "RunAtLoad": True, "StartInterval": 60,
+                       "AbandonProcessGroup": True, "StandardOutPath": log, "StandardErrorPath": log,
+                       "EnvironmentVariables": {"PATH": f"{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                                                **({"ASSISTANTS_DIR": ALL} if os.environ.get("ASSISTANTS_DIR") else {})}}, f)
+    for _ in range(5):  # the one before may take a moment to go
+        done = subprocess.run(["launchctl", "bootstrap", domain, path], capture_output=True, text=True)
+        if not done.returncode:
+            return
+        time.sleep(1)
+    sys.exit(f"launchd doesn't take {path}: {done.stderr.strip()}")
 
 
 def collector(store):
@@ -76,8 +140,10 @@ def start(folder, named):
     for o in others:
         other = Store(o)
         other.write("settings.json", {**other.settings(), "watch_over": sorted({*other.settings().get("watch_over", []), store.dir})})
-    launch(store, SETUP.replace("TITLE", title) if not store.list()["stages"] else FRESH.replace("NOTE", "(none)"))
+    with mine(store):
+        launch(store, SETUP.replace("TITLE", title) if not store.list()["stages"] else FRESH.replace("NOTE", "(none)"))
     collector(store)
+    keeper(True)
 
 
 def end_collector(store):
@@ -115,21 +181,30 @@ def main():
                 note = " ".join(f.read().split()[:300])
         except FileNotFoundError:
             note = "(none)"
-        end(store)
-        launch(store, FRESH.replace("NOTE", note))
+        with mine(store):
+            end(store)
+            launch(store, FRESH.replace("NOTE", note))
         collector(store)
     elif command == "stop" and len(plain) == 2:
         store = Store(plain[1])
-        store.write("settings.json", {**store.settings(), "on": False})
-        end_collector(store)
-        end(store)
+        with mine(store):
+            store.write("settings.json", {**store.settings(), "on": False})
+            end_collector(store)
+            end(store)
+        if not any(Store(os.path.join(ALL, t)).settings().get("on") for t in os.listdir(ALL) if os.path.exists(os.path.join(ALL, t, "settings.json"))):
+            keeper(False)
+    elif plain == ["keep"]:
+        keep_all()
+    elif plain in (["keep", "on"], ["keep", "off"]):
+        keeper(plain[1] == "on")
     elif command == "status":
-        for title in sorted(os.listdir(ALL)):
+        for title in sorted(t for t in os.listdir(ALL) if os.path.exists(os.path.join(ALL, t, "settings.json"))):
             store = Store(os.path.join(ALL, title))
             beat = now() - store.read("beat.json", {}).get("at", 0)
-            data = store.list()
+            data, kept = store.list(), store.read("keep.json", {})
+            how = kept.get("failed") or kept.get("overdue") or (f"its new role waits: {kept.get('not_now') or 'it is being started again'}" if kept.get("old") else "kept up")
             print(f"{title}: {'on' if store.settings().get('on') else 'off'} · collected {beat}s ago · {sum(not r['done_at'] for r in data['requests'])} open · "
-                  f"{len(store.unsorted())} unsorted · {len(store.lines('collect.log'))} errors")
+                  f"{len(store.unsorted())} unsorted · {len(store.lines('collect.log'))} errors · {how}, looked at {now() - kept.get('at', 0)}s ago")
     else:
         print(__doc__)
 

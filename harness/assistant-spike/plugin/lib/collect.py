@@ -6,6 +6,7 @@ import board  # noqa: E402
 from store import FREED, GONE, LONG, Store, now, speaks_of_pictures, their_words  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
+KEPT = 1200  # seconds a restart of the other assistant may take before the owner hears of it
 STRAYS = 3 * 3600  # how often it is shown what each session is for beside what it does
 HERE = os.path.dirname(os.path.realpath(__file__))
 
@@ -85,7 +86,7 @@ class Collector:
             row = {k: s[k] for k in ("id", "job", "name", "machine", "state", "tempo", "detail", "needs", "prs", "branch", "running", "said")}
             row.update(dialogs=[d["key"] for d in s["dialogs"]], active=active, last=last, flag=s.get("flag"), prompt=self.stands(state, s) if not mine and s["name"] not in alone else None)
             if mine:
-                state["me"] = {"state": s["state"], "at": now(), "id": sid, "job": s["job"]}
+                state["me"] = {"state": s["state"], "at": now(), "id": sid, "job": s["job"], "machine": s["machine"]}
             else:
                 shown.append(row)
             if not mine:
@@ -293,13 +294,20 @@ class Collector:
         return s["id"] in self.store.read("started.json", []) or any(s["name"] in r["who"] and not r["done_at"] for r in self.store.list()["requests"])
 
     def others(self, state):
-        """The other assistant, seen by its folder: down when its session is, or its collector."""
+        """The other assistant, seen by its folder: down when its session is, or its collector. `assistant keep` starts it again, so the owner
+        hears of it only once that gave up, or when it is down for long all the same."""
+        since = state.setdefault("down", {})
         for folder in self.s.get("watch_over", []):
             other = Store(folder)
             seen, name = other.read("collect.json", {}), other.settings().get("assistant", folder)
-            why = self.down(other, seen)
+            why, kept = self.down(other, seen), other.read("keep.json", {}) if other.settings().get("on") else {}
             if why:
-                self.event(state, f"the {name} is down: {why}. Tell the owner with fleet_needs_you.", urgent=True, key=f"down:{folder}")
+                since.setdefault(folder, now())
+            else:
+                since.pop(folder, None)
+            why = kept.get("failed") or (why if why and now() - since[folder] > KEPT else kept.get("overdue"))
+            if why:
+                self.event(state, f"the {name} needs the owner: {why}. Tell them with fleet_needs_you.", urgent=True, key=f"down:{folder}")
             else:
                 state["said"].pop(f"down:{folder}", None)
 

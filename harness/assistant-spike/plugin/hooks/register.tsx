@@ -93,6 +93,39 @@ const load = async ($: EngineInterface) => {
   }
 }
 
+// However it was started (after a crash, by pooltime for a new Claude Code, with a new role), it only listens when something waits for news,
+// and nothing but a turn can start that. So one begins when it is idle and nobody waits.
+const WAKE = `<assistant-start>
+You were started again, or \`sessions next\` ended without your hearing of it. Your conversation and the list are as they were. Start
+\`sessions next\` in the background, look at \`asks show --unsorted\`, and finish what you were at if it was cut off. Write nothing in the chat.
+</assistant-start>`
+const DEAF = 30_000
+const AGAIN = 300_000
+let deaf = 0 // since when nobody waits though it is idle
+let woken = 0
+let looking = false
+let typed = 0
+const listen = async ($: EngineInterface) => {
+  if (looking) return
+  looking = true
+  try {
+    const status = (await $.session.info()).state?.status ?? 'busy'
+    const draft = !!(await $.prompt.read()).text
+    const last = Math.floor(Math.max(used, sent, typed) / 1000)
+    const ran = await $.process.run([`${$.plugin.root}/bin/sessions`, 'here', status, draft ? 'draft' : 'empty', String(last)])
+    if (status !== 'idle' || ran.exitCode !== 3) deaf = 0 // any other end says nothing about who waits
+    else if (!deaf) deaf = Date.now()
+    else if (Date.now() - deaf > DEAF && Date.now() - woken > AGAIN) {
+      woken = Date.now()
+      await $.prompt.submit({ text: WAKE })
+    }
+  } catch {
+    // looked at again in a moment
+  } finally {
+    looking = false
+  }
+}
+
 const told = /^(SendMessage|AskUserQuestion|.*__fleet_(start|stop|remove|answer|move))$/ // what it does to other sessions and asks the owner is shown
 
 // The question folds at once, also when the assistant is busy and takes the answer later.
@@ -113,6 +146,7 @@ export const register: Register = on => {
     mine = true
     await load($)
     $.clock.every(2000, () => load($))
+    $.clock.every(10_000, () => listen($))
     await $.command.register({ name: 'pane', description: 'Show the list beside the chat' })
     void $.ui.open({ id: PANE, title: 'List' })
     return next(e)
@@ -169,6 +203,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'UserMessage' }, ($, e, next) => (mine && e.props.task ? hidden($, e) : next(e)))
 
   on('prompt.submit', async ($, e, next) => {
+    if (/^(composer|bridge|sdk)$/.test(e.origin?.kind ?? '')) typed = Date.now()
     if (mine && /^\s*(q\d+\s*:\s*\S|[1-9]\.?\s*$)/i.test(e.text)) await answered($, e.text)
     return next(e)
   })
