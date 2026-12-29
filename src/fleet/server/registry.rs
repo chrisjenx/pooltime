@@ -28,8 +28,8 @@ use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
     capability, server_capability, Automated, Command, CommandResult, FlagSource, FleetSession,
-    MachineInfo, MachineReport, Moving, NeedsYou, Placement, QueuedCommand, SessionInfo, ShellWait,
-    Snapshot, StartOn, With,
+    MachineInfo, MachineReport, Moving, NeedsYou, PeerEntry, Placement, QueuedCommand, SessionInfo,
+    ShellWait, Snapshot, StartOn, With,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -923,6 +923,33 @@ impl Registry {
         let mut found = (boards.iter()).filter(|b| theirs.iter().any(|s| b.manages(s)));
         let first = found.next()?.keeper().to_owned();
         found.next().is_none().then_some(first)
+    }
+
+    /// The id that `s` on `machine` takes messages under: the one its process runs with, which a
+    /// `/clear` or a move changes. A sleeping one is started by its own id. `None` when another
+    /// session goes by that id: it would get what is meant for `s`.
+    pub fn runs_as(&self, machine: &str, s: &SessionInfo) -> Option<String> {
+        let report = &self.machines.get(machine)?.report;
+        let its = |p: &&PeerEntry| {
+            let same = match s.job_id.is_empty() || p.job_id.is_empty() {
+                true => s.is(&p.session_id),
+                false => s.job_id == p.job_id,
+            };
+            same && s.profile.as_ref() == Some(&p.profile)
+        };
+        let peer = report.peers.iter().find(its).filter(|_| s.status.is_some());
+        let id = peer.map_or(&s.session_id, |p| &p.session_id);
+        let others = |o: &&SessionInfo| o.session_id != s.session_id && o.profile == s.profile;
+        let taken = (report.sessions.iter().filter(others)).any(|o| o.session_id == *id)
+            // Or another job runs on this one's conversation.
+            || (report.peers.iter()).any(|p| {
+                p.session_id == *id
+                    && s.profile.as_ref() == Some(&p.profile)
+                    && !p.job_id.is_empty()
+                    && !s.job_id.is_empty()
+                    && p.job_id != s.job_id
+            });
+        (!taken).then(|| id.clone())
     }
 
     /// Whether `machine` reported within [`BOARDS_REPORTED`]: a poll is no report.

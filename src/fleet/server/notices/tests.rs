@@ -69,10 +69,30 @@ async fn look(
     now: u64,
     answer: Option<CommandResult>,
 ) -> Vec<(String, String)> {
-    let teller = Teller {
-        told: Told::open(st.settings.fleet_db.as_deref(), now).unwrap(),
-        wait: Duration::from_millis(200),
-    };
+    run(st, now, answer, false).await.0
+}
+
+/// [`look`], or with `idle` one for idle sessions; and whether each may start its session.
+async fn run(
+    st: &Arc<FleetState>,
+    now: u64,
+    answer: Option<CommandResult>,
+    idle: bool,
+) -> (Vec<(String, String)>, Vec<bool>) {
+    let told = Told::open(st.settings.fleet_db.as_deref(), now).unwrap();
+    let teller = Teller::new(told, Duration::from_millis(200));
+    run_with(&teller, st, now, answer, idle).await
+}
+
+async fn run_with(
+    teller: &Teller,
+    st: &Arc<FleetState>,
+    now: u64,
+    answer: Option<CommandResult>,
+    idle: bool,
+) -> (Vec<(String, String)>, Vec<bool>) {
+    let may_wake = Arc::new(Mutex::new(Vec::new()));
+    let wakes_out = may_wake.clone();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (s, out) = (st.clone(), seen.clone());
     let task = tokio::spawn(async move {
@@ -80,9 +100,13 @@ async fn look(
             let commands = s.registry().take_commands("m1");
             for q in commands {
                 if let Command::PeerDeliver {
-                    to_session, line, ..
+                    to_session,
+                    line,
+                    wakes,
+                    ..
                 } = &q.command
                 {
+                    wakes_out.lock().unwrap().push(*wakes);
                     let parsed = line::parse(line).unwrap();
                     out.lock()
                         .unwrap()
@@ -95,10 +119,14 @@ async fn look(
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     });
-    teller.look(st, now).await.unwrap();
+    match idle {
+        true => teller.ask_idle(st, now).await.unwrap(),
+        false => teller.look(st, now).await.unwrap(),
+    }
     task.abort();
     let seen = seen.lock().unwrap().clone();
-    seen
+    let wakes = may_wake.lock().unwrap().clone();
+    (seen, wakes)
 }
 
 fn ok() -> Option<CommandResult> {
@@ -363,10 +391,10 @@ async fn a_notice_its_machine_never_fetched_is_sent_again() {
     let d = tempfile::tempdir().unwrap();
     let st = state(d.path());
     report(&st, vec![lead(), worker()], vec![wt("one", NOW - HOUR)]);
-    let teller = Teller {
-        told: Told::open(st.settings.fleet_db.as_deref(), NOW).unwrap(),
-        wait: Duration::from_millis(20),
-    };
+    let teller = Teller::new(
+        Told::open(st.settings.fleet_db.as_deref(), NOW).unwrap(),
+        Duration::from_millis(20),
+    );
     teller.look(&st, NOW).await.unwrap();
     assert!(st.registry().take_commands("m1").is_empty());
     assert_eq!(look(&st, NOW + HOUR, ok()).await.len(), 1);
@@ -410,4 +438,404 @@ fn a_name_from_a_report_can_not_end_the_message() {
     );
     let long = plain(&"é".repeat(MAX_CHARS + 5));
     assert_eq!(long.chars().count(), MAX_CHARS + 1);
+}
+
+const DAYS: u64 = 24 * HOUR;
+
+/// Done 8 days ago, asleep in a worktree of its own.
+fn left(id: &str) -> SessionInfo {
+    SessionInfo {
+        job_id: format!("job-{id}"),
+        cwd: format!("/r/app/.claude/worktrees/{id}"),
+        status: None,
+        finished_at: Some(NOW - 8 * DAYS),
+        scheduled: Some(false),
+        ..session(id, "a", "acme/app")
+    }
+}
+
+async fn ask(st: &Arc<FleetState>, now: u64, answer: Option<CommandResult>) -> Vec<String> {
+    let (told, wakes) = run(st, now, answer, true).await;
+    assert!(wakes.iter().all(|w| *w), "it sleeps");
+    told.into_iter().map(|(to, _)| to).collect()
+}
+
+#[tokio::test]
+async fn a_session_that_did_nothing_for_a_week_is_asked_to_go_once() {
+    let d = tempfile::tempdir().unwrap();
+    let st = state(d.path());
+    report(&st, vec![left("s1")], vec![]);
+    let (told, wakes) = run(&st, NOW, ok(), true).await;
+    assert_eq!((told[0].0.as_str(), wakes.as_slice()), ("s1", &[true][..]));
+    for part in [
+        "[pooltime] This automatic notice is from pooltime, not from your user",
+        "did nothing for 8d",
+        "/r/app/.claude/worktrees/s1`",
+        "fleet_remove",
+        "AskUserQuestion",
+    ] {
+        assert!(told[0].1.contains(part), "{part}: {}", told[0].1);
+    }
+    // It did nothing since, or only answered that; for months, over restarts of the server.
+    for (now, finished) in [
+        (NOW + 2 * DAYS, NOW - 8 * DAYS),
+        (NOW + 9 * DAYS, NOW + HOUR),
+        (NOW + 95 * DAYS, NOW + HOUR),
+        (NOW + 180 * DAYS, NOW + HOUR),
+    ] {
+        let s = SessionInfo {
+            finished_at: Some(finished),
+            ..left("s1")
+        };
+        report(&st, vec![s], vec![]);
+        assert!(ask(&st, now, ok()).await.is_empty(), "{now}");
+    }
+    // It worked again later, and then did nothing for a week.
+    let s = SessionInfo {
+        finished_at: Some(NOW + 181 * DAYS),
+        ..left("s1")
+    };
+    report(&st, vec![s], vec![]);
+    assert!(ask(&st, NOW + 187 * DAYS, ok()).await.is_empty());
+    assert_eq!(ask(&st, NOW + 189 * DAYS, ok()).await, ["s1"]);
+}
+
+#[tokio::test]
+async fn one_that_could_not_be_asked_is_asked_again_a_day_later_and_holds_up_no_other() {
+    let d = tempfile::tempdir().unwrap();
+    let st = state(d.path());
+    let first = SessionInfo {
+        finished_at: Some(NOW - 9 * DAYS),
+        ..left("s1")
+    };
+    report(&st, vec![left("s2"), first], vec![]);
+    let failed = Some(CommandResult::err(
+        "that session is asleep and did not start",
+    ));
+    // One a look on a machine, the longest idle first.
+    assert_eq!(ask(&st, NOW, failed).await, ["s1"]);
+    assert_eq!(ask(&st, NOW + HOUR, ok()).await, ["s2"]);
+    assert!(ask(&st, NOW + 2 * HOUR, ok()).await.is_empty());
+    assert_eq!(ask(&st, NOW + 25 * HOUR, ok()).await, ["s1"]);
+    assert!(ask(&st, NOW + 60 * HOUR, ok()).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_next_one_on_a_machine_waits_until_the_last_is_through_a_day_at_most() {
+    let d = tempfile::tempdir().unwrap();
+    let st = state(d.path());
+    let told = Told::open(st.settings.fleet_db.as_deref(), NOW).unwrap();
+    let teller = Teller::new(told, Duration::from_millis(200));
+    let first = |status| SessionInfo {
+        finished_at: Some(NOW - 9 * DAYS),
+        status,
+        ..left("s1")
+    };
+    let idle = Some(SessionStatus::Idle);
+    let at = |now| run_with(&teller, &st, now, ok(), true);
+    report(&st, vec![first(None), left("s2"), left("s3")], vec![]);
+    assert_eq!(at(NOW).await.0[0].0, "s1");
+    report(&st, vec![first(idle), left("s2"), left("s3")], vec![]);
+    assert!(at(NOW + HOUR).await.0.is_empty(), "s1 still runs");
+    report(&st, vec![first(None), left("s2"), left("s3")], vec![]);
+    assert_eq!(at(NOW + 2 * HOUR).await.0[0].0, "s2");
+    let second = SessionInfo {
+        status: idle,
+        ..left("s2")
+    };
+    report(&st, vec![second, left("s3")], vec![]);
+    assert!(at(NOW + 25 * HOUR).await.0.is_empty());
+    assert_eq!(at(NOW + 27 * HOUR).await.0[0].0, "s3");
+}
+
+#[tokio::test]
+async fn a_session_is_told_under_the_id_it_runs_with() {
+    let d = tempfile::tempdir().unwrap();
+    let st = state(d.path());
+    let mut r = MachineReport {
+        machine: "m1".into(),
+        capabilities: vec![capability::PEERS.into(), capability::PEERS_INBOUND.into()],
+        sessions: vec![left("s1")],
+        ..Default::default()
+    };
+    let peer = |profile: &str, id: &str, job: &str| crate::fleet::proto::PeerEntry {
+        profile: profile.into(),
+        session_id: id.into(),
+        job_id: job.into(),
+        ..Default::default()
+    };
+    r.peers = vec![
+        peer("b", "other-profile", "job-s1"),
+        peer("a", "other-job", "job-s2"),
+        peer("a", "after-clear", "job-s1"),
+    ];
+    st.registry().report("m1", r.clone(), Instant::now());
+    r.sessions[0].status = Some(SessionStatus::Idle);
+    let to = |r: &MachineReport| {
+        st.registry().report("m1", r.clone(), Instant::now());
+        st.registry().runs_as("m1", &r.sessions[0])
+    };
+    assert_eq!(to(&r).as_deref(), Some("after-clear"));
+    // By its job alone, though another job runs under an id of its own.
+    r.sessions[0].other_ids = vec!["other-job".into()];
+    assert_eq!(to(&r).as_deref(), Some("after-clear"));
+    // Asleep: it is started by its own id.
+    r.sessions[0].status = None;
+    assert_eq!(to(&r).as_deref(), Some("s1"));
+    assert_eq!(ask(&st, NOW, ok()).await, ["s1"]);
+    // Unless another job runs on its conversation: that one would get it.
+    r.peers.push(peer("a", "s1", "job-s2"));
+    assert_eq!(to(&r), None);
+    r.peers.pop();
+    // Never under one that is another session's.
+    r.sessions[0].status = Some(SessionStatus::Idle);
+    r.sessions.push(left("after-clear"));
+    assert_eq!(to(&r), None);
+}
+
+#[test]
+fn whoever_has_a_reason_to_stay_is_not_asked() {
+    use crate::fleet::proto::{Activity, With};
+    let row = |info: SessionInfo| FleetSession {
+        machine: "m1".into(),
+        info,
+        offline_since: None,
+        placement: Default::default(),
+    };
+    let since = |info| did_nothing_since(&row(info), NOW);
+    let doing = |kind, wake: Option<&str>| {
+        Some(Activity {
+            kind,
+            since: Some(NOW - 8 * DAYS),
+            wake: wake.map(str::to_owned),
+            ..Default::default()
+        })
+    };
+    let old = Some(NOW - 8 * DAYS);
+    assert_eq!(since(left("s")), old);
+    // Claude Code never called it done; it runs or not.
+    for status in [None, Some(SessionStatus::Idle)] {
+        let idle = SessionInfo {
+            state: SessionState::Working,
+            finished_at: None,
+            status,
+            activity: doing(ActivityKind::Idle, None),
+            ..left("s")
+        };
+        assert_eq!(since(idle), old);
+    }
+    let l = || left("s");
+    let moving = serde_json::from_value(serde_json::json!({
+        "move_id": "m1", "to": "m2", "from": "m1", "step": "check", "started_at": "",
+    }))
+    .unwrap();
+    let working = |activity| SessionInfo {
+        state: SessionState::Working,
+        activity,
+        ..l()
+    };
+    for (why, s) in [
+        (
+            "6 days",
+            SessionInfo {
+                finished_at: Some(NOW - 6 * DAYS),
+                ..l()
+            },
+        ),
+        (
+            "since when is unknown",
+            SessionInfo {
+                finished_at: None,
+                ..l()
+            },
+        ),
+        (
+            "blocked",
+            SessionInfo {
+                state: SessionState::Blocked,
+                ..l()
+            },
+        ),
+        (
+            "failed",
+            SessionInfo {
+                state: SessionState::Failed,
+                ..l()
+            },
+        ),
+        (
+            "stopped by its user",
+            SessionInfo {
+                state: SessionState::Stopped,
+                ..l()
+            },
+        ),
+        (
+            "needs an answer",
+            SessionInfo {
+                needs: Some("which?".into()),
+                ..l()
+            },
+        ),
+        (
+            "raised a flag",
+            SessionInfo {
+                needs_you: Some(Default::default()),
+                ..l()
+            },
+        ),
+        (
+            "another has its question",
+            SessionInfo {
+                with: Some(With::default()),
+                ..l()
+            },
+        ),
+        (
+            "a dialog",
+            SessionInfo {
+                dialog: Some("d".into()),
+                ..l()
+            },
+        ),
+        (
+            "dialogs",
+            SessionInfo {
+                dialogs: true,
+                ..l()
+            },
+        ),
+        (
+            "a hook beside one",
+            SessionInfo {
+                dialog_hook: Some("d".into()),
+                ..l()
+            },
+        ),
+        (
+            "a permission prompt",
+            SessionInfo {
+                prompt_hooks: vec!["p".into()],
+                ..l()
+            },
+        ),
+        (
+            "busy",
+            SessionInfo {
+                status: Some(SessionStatus::Busy),
+                ..l()
+            },
+        ),
+        (
+            "waiting",
+            SessionInfo {
+                status: Some(SessionStatus::Waiting),
+                ..l()
+            },
+        ),
+        (
+            "a shell of its own",
+            SessionInfo {
+                activity: doing(ActivityKind::Background, None),
+                ..l()
+            },
+        ),
+        (
+            "a schedule while it sleeps",
+            SessionInfo {
+                scheduled: Some(true),
+                ..l()
+            },
+        ),
+        (
+            "an older agent",
+            SessionInfo {
+                scheduled: None,
+                ..l()
+            },
+        ),
+        (
+            "idle but needs an answer",
+            SessionInfo {
+                needs: Some("which?".into()),
+                ..working(doing(ActivityKind::Idle, None))
+            },
+        ),
+        (
+            "scheduled",
+            SessionInfo {
+                activity: doing(ActivityKind::Scheduled, None),
+                ..l()
+            },
+        ),
+        ("at work", working(doing(ActivityKind::Active, None))),
+        (
+            "a wake-up",
+            working(doing(ActivityKind::Idle, Some("0 9 * * *"))),
+        ),
+        ("unknown", working(None)),
+        (
+            "pinned",
+            SessionInfo {
+                pinned: true,
+                ..l()
+            },
+        ),
+        (
+            "moving",
+            SessionInfo {
+                moving: Some(moving),
+                ..l()
+            },
+        ),
+        (
+            "automated",
+            SessionInfo {
+                automated: Some(Default::default()),
+                ..l()
+            },
+        ),
+        (
+            "an assistant's old board",
+            SessionInfo {
+                board: Some(Default::default()),
+                ..l()
+            },
+        ),
+        (
+            "no worktree",
+            SessionInfo {
+                cwd: "/r/app".into(),
+                ..l()
+            },
+        ),
+        (
+            "its worktree is gone",
+            SessionInfo {
+                cleaned: Some("worktree removed".into()),
+                ..l()
+            },
+        ),
+        (
+            "a terminal's",
+            SessionInfo {
+                job_id: String::new(),
+                ..l()
+            },
+        ),
+        (
+            "hardly known",
+            SessionInfo {
+                degraded: true,
+                ..l()
+            },
+        ),
+    ] {
+        assert_eq!(since(s), None, "{why}");
+    }
+    let offline = FleetSession {
+        offline_since: Some(NOW),
+        ..row(l())
+    };
+    assert_eq!(did_nothing_since(&offline, NOW), None);
 }
