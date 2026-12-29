@@ -1534,6 +1534,24 @@ mod tests {
         assert!(ended.await.is_err(), "the wait ended with the beat");
     }
 
+    /// The same through the connection: the hook says its word and exits, and a beat fell due before the
+    /// agent looked at the socket. The answer was used, and is told so.
+    #[tokio::test]
+    async fn an_answer_that_a_hook_used_and_left_is_said_to_be_taken_though_a_beat_fell_due() {
+        let rig = Rig::new().await;
+        let (c, p) = rig.waiting(true).await;
+        let session = async {
+            let (_, mut c) = handed(c).await;
+            // A beat is due, and the runtime sees it before the hook's word.
+            std::thread::sleep(Duration::from_millis(120));
+            tokio::task::yield_now().await;
+            c.write_all(PRINTS.as_bytes()).await.unwrap();
+            drop(c);
+        };
+        let (r, ()) = tokio::join!(rig.answer(&p, true), session);
+        assert!(r.ok, "{r:?}");
+    }
+
     #[tokio::test]
     async fn a_subagents_prompt_makes_its_session_one_that_needs_input() {
         let rig = Rig::new().await;
