@@ -5010,6 +5010,10 @@ directly in the temporary folders (unless `temp-folders` is held back), the home
 tracks); one moved to another folder stays. Nothing goes that a process has open or names, or when that
 can't be told.
 
+A Kotlin/Native toolchain (`~/.konan/kotlin-native-…`, 1 to 6 GB) goes in the same way once no build used
+its version for 30 days, by its `.lock` file, which every build writes; Gradle downloads it again when a
+project needs it. What the toolchains share (`~/.konan/dependencies`) stays.
+
 **Keeping half of the disk free.** Disks slow down and wear faster as they fill up, so each pass ends
 by looking at the free space. With less than `[cleanup] keep_free_percent` (50) of the disk free, what
 nothing wrote to for `old_days` (3) goes, caches first, until enough is free; if that isn't enough,
@@ -5019,12 +5023,16 @@ what is older than a day goes too:
   used that long; Xcode's DerivedData, a project's
   folder at a time; Homebrew's downloads (installed versions stay). A folder is renamed first and then
   deleted, so its tool finds all of it or none;
+- what tools downloaded and fetch again by themselves, but only after 30 days: SwiftPM's repositories and
+  archives (`org.swift.swiftpm` in the user's cache folder) and Yarn 1's cache. Not uv's and pnpm's, as
+  environments and projects can link into those, nor the packages `npx` runs (`~/.npm/_npx`): a running
+  one can't always be told;
 - the build output of linked worktrees on that disk, merged or not, with changed files or not: a
   `target/` or `build/` folder that git ignores, with no tracked file or git checkout inside, once no
   session or process uses the worktree. This covers every repo the machine offers, not only `--repo`
   ones. Sources, notes and commits stay, and a main checkout keeps its builds.
 
-Nothing goes that a process has open or names, or whose tool runs (Xcode, Homebrew, a Gradle daemon of
+Nothing goes that a process has open or names, or whose tool runs (Xcode, Swift, Yarn, Homebrew, a Gradle daemon of
 that version), and nothing at all when open files can't be listed. A cache with a `[[cleanup.caches]]`
 entry keeps to its own cap. This only ever deletes: sessions and builds start as before, however full
 the disk is, and with nothing old left it stays that full. The modes below hold it back as `caches`

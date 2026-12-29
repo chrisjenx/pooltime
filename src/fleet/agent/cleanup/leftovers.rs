@@ -1,20 +1,26 @@
 //! What builds leave behind and nothing reads again, however much of the disk is free: the logs
 //! of Gradle daemons that ended, Gradle's own scratch folder, and the memory dumps of Java
 //! programs that ran out of it (gigabytes each). Only plain files, and none that a process has
-//! open or names, or whose process still runs.
+//! open or names, or whose process still runs. And the Kotlin/Native toolchains of versions that
+//! no build used for a month, each a folder that Gradle downloads again when one does.
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use super::headroom::{cache_dir, children, last_write, trim_units, Guard, Unit, NEWEST_KEPT};
+use super::headroom::{
+    cache_dir, children, last_write, trim_units, Guard, Unit, FETCHED_KEPT, NEWEST_KEPT,
+};
 use super::worktrees::Worktree;
 use super::{Live, PassReport};
 use crate::fleet::git::git_out;
 
 /// How long after its last write the log of a daemon that ended goes.
 const ENDED_FOR: Duration = Duration::from_secs(3600);
+
+/// Where Kotlin/Native keeps its toolchains.
+pub(super) const KONAN: &str = ".konan";
 
 pub struct Setup<'a> {
     pub home: &'a Path,
@@ -49,6 +55,25 @@ fn of_processes(dir: &Path, pid_of: fn(&str) -> Option<u32>) -> Vec<Unit> {
         })
     };
     children(dir, false).into_iter().filter_map(unit).collect()
+}
+
+/// The Kotlin/Native toolchains in `home`, each a version's. Every build with one writes its
+/// `.lock`; without that file nothing says when it was last used, and it isn't listed. Not what they
+/// share (`dependencies`): Kotlin/Native notes what it unpacked there in a file of its own.
+fn toolchains(home: &Path) -> Vec<Unit> {
+    let Some(dir) = cache_dir(home, KONAN) else {
+        return Vec::new();
+    };
+    let used = |p: &Path| std::fs::symlink_metadata(p.join(".lock")).is_ok_and(|m| m.is_file());
+    children(&dir, true)
+        .into_iter()
+        .filter(|(name, path)| name.starts_with("kotlin-native-") && used(path))
+        .map(|(_, path)| Unit {
+            path,
+            cache: dir.clone(),
+            guard: Guard::None,
+        })
+        .collect()
 }
 
 /// The dumps in `dir`, a checkout: none that git tracks.
@@ -91,7 +116,7 @@ pub fn run(cx: &Setup<'_>, report: &mut PassReport) {
             let files = children(&d, false).into_iter();
             files.map(|(_, p)| unit(p)).collect::<Vec<_>>()
         });
-    let kinds: [(Vec<Unit>, Duration, &str); 3] = [
+    let kinds: [(Vec<Unit>, Duration, &str); 4] = [
         (logs.collect(), ENDED_FOR, "of Gradle daemons that ended"),
         // Somebody may be looking into why it ran out of memory.
         (
@@ -100,6 +125,11 @@ pub fn run(cx: &Setup<'_>, report: &mut PassReport) {
             "with the memory of a program that ended",
         ),
         (scratch.collect(), NEWEST_KEPT, "not written to for a day"),
+        (
+            toolchains(cx.home),
+            FETCHED_KEPT,
+            "of Kotlin/Native that no build used for 30 days",
+        ),
     ];
     for (units, age, why) in kinds {
         let old = |u: Unit| Some((last_write(&u.path, cx.now, age)?, u));
@@ -194,6 +224,49 @@ mod tests {
         for p in stay.iter().chain([&named, &open, &other_way]) {
             assert!(p.exists(), "{}", p.display());
         }
+    }
+
+    #[test]
+    fn a_toolchain_no_build_used_for_a_month_goes_whole() {
+        let (_t, home) = home();
+        let day = 24 * HOUR;
+        let toolchain = |version: &str, lock: Option<u32>| {
+            let rel = format!(".konan/kotlin-native-prebuilt-macos-aarch64-{version}");
+            put_ago(&home, &format!("{rel}/klib/cache/a"), 90 * day);
+            if let Some(days) = lock {
+                let lock = home.join(&rel).join(".lock");
+                std::fs::write(&lock, "").unwrap();
+                let at = SystemTime::now() - days * day - HOUR;
+                filetime::set_file_mtime(&lock, at.into()).unwrap();
+                filetime::set_file_mtime(home.join(&rel), at.into()).unwrap();
+            }
+            home.join(rel)
+        };
+        let old = toolchain("2.3.0", Some(31));
+        let in_use = [
+            toolchain("2.4.0", Some(29)),
+            toolchain("2.4.10", None),
+            toolchain("2.2.0", Some(60)),
+            toolchain("2.2.10", Some(60)),
+        ];
+        let shared = put_ago(&home, ".konan/dependencies/llvm-1/bin/clang", 90 * day);
+        let busy = Machine {
+            cmds: vec![format!(
+                "java -cp {}/konan/lib/a.jar K",
+                in_use[2].display()
+            )],
+            open: Some(OpenFiles {
+                paths: [in_use[3].join("klib/cache/a")].into(),
+                ..OpenFiles::default()
+            }),
+            ..quiet()
+        };
+        assert_eq!(clean(&home, &[], &busy, true).old_caches.len(), 1);
+        assert!(old.exists());
+        let done = clean(&home, &[], &busy, false);
+        assert!(!old.exists(), "{:?}", done.errors);
+        assert_eq!(done.removed.len(), 1, "{:?}", done.removed);
+        assert!(in_use.iter().all(|t| t.join("klib/cache/a").exists()) && shared.exists());
     }
 
     #[test]
