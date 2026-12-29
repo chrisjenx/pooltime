@@ -595,6 +595,17 @@ pub struct WorktreeInfo {
     pub in_use: bool,
     pub idle_secs: Option<u64>,
     pub removable: bool,
+    /// What it holds that keeps it for good, when no session has it any more and nobody changed
+    /// anything in it for a day (`uncommitted changes`, …). Empty for any other, and from older
+    /// agents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub abandoned: Vec<String>,
+    /// Of an abandoned one: `owner/repo` of its GitHub checkout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Of an abandoned one: when something in it last changed (Unix milliseconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<u64>,
 }
 
 /// Something the agent's cleanup removed.

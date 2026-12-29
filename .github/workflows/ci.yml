@@ -85,8 +85,11 @@ jobs:
       - name: fmt
         if: runner.os == 'Linux'
         run: cargo fmt --check
+      # With the tests it takes about twice the computing time. A pull request's macOS job leaves them
+      # out; Linux lints them, and main lints them on macOS too. The example stays in because it
+      # brings the features the cached dependencies were built with.
       - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy ${{ env.NEXTEST_PROFILE == 'ci-macos' && '--lib --bins --examples' || '--all-targets' }} -- -D warnings
       - uses: taiki-e/install-action@nextest
       # The library takes 5 GB to compile, and its unit tests 10: side by side they made the 7 GB
       # macOS runners swap for up to 17 minutes. This builds the library and what uses it; the unit

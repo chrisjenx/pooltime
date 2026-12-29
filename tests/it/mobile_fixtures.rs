@@ -163,6 +163,7 @@ fn snapshot() -> Snapshot {
                 in_use: true,
                 idle_secs: Some(120),
                 removable: false,
+                ..WorktreeInfo::default()
             }],
             cleaned: Vec::new(),
             reclaimable_bytes: Some(0),
