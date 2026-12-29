@@ -258,7 +258,7 @@ class Store:
         return [s["name"] for s in self.stages_for(data, request) if s["group"] != "waiting" and s["name"] not in request["passed"]]
 
     def holding(self, name):
-        """The open requests that still need this session. Once only checks are left (a release, a deploy), it can go."""
+        """The open requests that still need this session. Once only what happens after its merge is left (a release, a deploy), it can go."""
         data, out = self.list(), []
         for r in data["requests"]:
             if name in r["who"] and not r["done_at"]:
@@ -266,7 +266,7 @@ class Store:
                 stages = self.stages_for(data, r)
                 left = stages[next((n for n, s in enumerate(stages) if s["name"] == r["stage"]), 0):]
                 left = [s for s in left if s["name"] not in r["passed"]]
-                if any(s["group"] in ("yours", "waiting") or s["group"] == "moving" and not s.get("check") for s in left) or not stages:
+                if any(s["group"] in ("yours", "waiting") or s["group"] == "moving" and (s.get("check") or "pr-merged").startswith("pr-merged") for s in left) or not stages:
                     out.append(r)
         return out
 
