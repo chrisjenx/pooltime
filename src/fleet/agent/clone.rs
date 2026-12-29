@@ -47,8 +47,6 @@ async fn clone_from(
     budget: Duration,
 ) -> anyhow::Result<PathBuf> {
     let deadline = tokio::time::Instant::now() + budget;
-    let name = project.rsplit('/').next().unwrap_or(project);
-    let dest = root.join(name);
     let _one = tokio::time::timeout_at(deadline, LOCK.lock())
         .await
         .map_err(|_| {
@@ -57,6 +55,19 @@ async fn clone_from(
                 budget.as_secs()
             )
         })?;
+    clone_in_turn(git, root, project, urls, (budget, deadline)).await
+}
+
+/// [`clone_from`], once no other clone runs. `deadline`: when its `budget` is over.
+async fn clone_in_turn(
+    git: &[&str],
+    root: &Path,
+    project: &str,
+    urls: &[String],
+    (budget, deadline): (Duration, tokio::time::Instant),
+) -> anyhow::Result<PathBuf> {
+    let name = project.rsplit('/').next().unwrap_or(project);
+    let dest = root.join(name);
     if dest.exists() {
         if origin_is(&dest, project).await {
             return Ok(dest);
@@ -160,13 +171,13 @@ pub fn is_ours(state_dir: &Path, dir: &Path) -> bool {
 }
 
 /// How long a clone that was stopped may take to be gone. It is killed, so only a disk that hangs
-/// takes longer.
+/// takes longer, or something it left running on its own that still holds its error output.
 const GONE: Duration = Duration::from_secs(20);
 /// How long before it is killed again.
 const AGAIN: Duration = Duration::from_millis(50);
 
 /// `git clone`; `None` when it took until `deadline`. Then it is stopped with all it started (what
-/// fetches and unpacks runs beside it), and gone: nothing writes to `into` any more.
+/// fetches and unpacks runs beside it), and waited for ([`GONE`]): what still ran would write to `into`.
 async fn git_clone(
     git: &[&str],
     url: &str,
@@ -315,14 +326,17 @@ mod tests {
     /// `git clone` starts others that write into the folder, and those end with it.
     #[tokio::test]
     async fn nothing_of_a_clone_out_of_time_goes_on_writing() {
-        // As `git clone --quiet -- <url> <into>`: one that it started writes there, for 5 s.
-        const GIT: &str = r#"(for i in $(seq 250); do mkdir -p "$5/$i"; sleep 0.02; done) & wait"#;
+        // As `git clone --quiet -- <url> <into>`: one that it started writes there, for longer than
+        // is waited for it.
+        const GIT: &str = r#"(for i in $(seq 1500); do mkdir -p "$5/$i"; sleep 0.02; done) & wait"#;
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("git");
         let git = ["sh", "-c", GIT, "git"];
         let urls = ["one".to_owned(), "two".to_owned()];
         let limit = Duration::from_millis(300);
-        let e = clone_from(&git, &root, "acme/app", &urls, limit)
+        // Not in turn with the other tests' clones, whose time would count.
+        let until = (limit, tokio::time::Instant::now() + limit);
+        let e = clone_in_turn(&git, &root, "acme/app", &urls, until)
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("in all"), "{e:#}");
