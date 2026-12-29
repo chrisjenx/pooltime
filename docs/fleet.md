@@ -6279,7 +6279,8 @@ and the conversation, nothing else), how to show you a file (left in the worktre
 machine and linked by its full path, in a type both the app and the view open, never copied to
 your laptop), keys (a missing one: ask you,
 then add it on your laptop through the tunnel, the value on stdin, for you to approve with Touch
-ID), sign-ins, sessions, headless tools, cleaning up, and other machines. In a shared folder,
+ID), sign-ins, sessions, headless tools, waiting on GitHub's events rather than polling (every
+session shares your account's hourly limits), cleaning up, and other machines. In a shared folder,
 upgrade the machines together when a release changes the text: an older pooltime takes the newer text for
 one it wrote and puts its own back, until every machine has the new one. A new pooltime brings
 its newer text while the file still holds text
