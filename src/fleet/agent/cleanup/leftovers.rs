@@ -4,6 +4,7 @@
 //! open or names, or whose process still runs.
 
 use std::collections::BTreeSet;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -12,7 +13,7 @@ use super::worktrees::Worktree;
 use super::{Live, PassReport};
 use crate::fleet::git::git_out;
 
-/// How long after its last write the file of a process that ended goes.
+/// How long after its last write the log of a daemon that ended goes.
 const ENDED_FOR: Duration = Duration::from_secs(3600);
 
 pub struct Setup<'a> {
@@ -37,10 +38,11 @@ fn logged(name: &str) -> Option<u32> {
     pid.parse().ok()
 }
 
-/// The files in `dir` that `pid_of` gives a process for.
+/// This user's files in `dir` that `pid_of` gives a process for.
 fn of_processes(dir: &Path, pid_of: fn(&str) -> Option<u32>) -> Vec<Unit> {
     let unit = |(name, path): (String, PathBuf)| {
-        Some(Unit {
+        let own = std::fs::symlink_metadata(&path).ok()?.uid() == crate::fsutil::uid();
+        own.then_some(Unit {
             guard: Guard::Pid(pid_of(&name)?),
             cache: dir.to_path_buf(),
             path,
@@ -72,7 +74,12 @@ pub fn run(cx: &Setup<'_>, report: &mut PassReport) {
     let home = cx.home.to_path_buf();
     let dumps = (versions.iter().chain(cx.temp).chain([&home]))
         .flat_map(|d| of_processes(d, dumped))
-        .chain(checkouts.into_iter().flat_map(|d| dumps_in_checkout(d)));
+        .chain(checkouts.into_iter().flat_map(|d| dumps_in_checkout(d)))
+        // Each is listed by itself, not as its folder.
+        .map(|u| Unit {
+            cache: u.path.clone(),
+            ..u
+        });
     let scratch = cache_dir(cx.home, ".gradle/.tmp")
         .into_iter()
         .flat_map(|d| {
@@ -86,10 +93,11 @@ pub fn run(cx: &Setup<'_>, report: &mut PassReport) {
         });
     let kinds: [(Vec<Unit>, Duration, &str); 3] = [
         (logs.collect(), ENDED_FOR, "of Gradle daemons that ended"),
+        // Somebody may be looking into why it ran out of memory.
         (
             dumps.collect(),
-            ENDED_FOR,
-            "of memory of programs that ended",
+            NEWEST_KEPT,
+            "with the memory of a program that ended",
         ),
         (scratch.collect(), NEWEST_KEPT, "not written to for a day"),
     ];
@@ -133,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn what_ended_processes_left_goes_after_an_hour() {
+    fn what_ended_processes_left_goes() {
         let (_t, home) = home();
         let mine = std::process::id();
         let put = |rel: &str, ago: Duration| put_ago(&home, rel, ago);
@@ -141,9 +149,9 @@ mod tests {
         let dump = |dir: &str, pid: u32| format!("{dir}java_pid{pid}.hprof");
         let go = [
             put(&log(GONE), 2 * HOUR),
-            put(&dump("", GONE), 2 * HOUR),
-            put(&dump("tmp/", GONE), 2 * HOUR),
-            put(&dump(".gradle/daemon/9.9.2/", GONE), 2 * HOUR),
+            put(&dump("", GONE), 25 * HOUR),
+            put(&dump("tmp/", GONE), 25 * HOUR),
+            put(&dump(".gradle/daemon/9.9.2/", GONE), 25 * HOUR),
             put(".gradle/.tmp/gradle-worker-classpath1txt", 25 * HOUR),
         ];
         let stay = [
@@ -151,7 +159,7 @@ mod tests {
             put(&log(GONE - 1), HOUR / 2),
             put(".gradle/daemon/9.9.2/registry.bin", 50 * HOUR),
             put(&dump("tmp/", mine), 50 * HOUR),
-            put(&dump("tmp/", GONE - 1), HOUR / 2),
+            put(&dump("tmp/", GONE - 1), 23 * HOUR),
             put("tmp/other.hprof", 50 * HOUR),
             put(&dump("heap-dumps/", GONE), 50 * HOUR),
             put(".gradle/.tmp/gradle-worker-classpath2txt", 23 * HOUR),
@@ -159,8 +167,12 @@ mod tests {
         ];
         let named = put(".gradle/.tmp/gradle-worker-classpath3txt", 50 * HOUR);
         let open = put(&dump("tmp/", GONE - 2), 50 * HOUR);
+        let other_way = put(&dump("tmp/", GONE - 3), 50 * HOUR);
         let busy = Machine {
-            cmds: vec![format!("java @{}", named.display())],
+            cmds: vec![
+                format!("java @{}", named.display()),
+                format!("ParseHeapDump.sh /other/way/java_pid{}.hprof", GONE - 3),
+            ],
             open: Some(OpenFiles {
                 paths: [open.clone()].into(),
                 ..OpenFiles::default()
@@ -179,9 +191,67 @@ mod tests {
         let done = clean(&home, &[], &busy, false);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert!(go.iter().all(|p| !p.exists()), "{:?}", done.removed);
-        for p in stay.iter().chain([&named, &open]) {
+        for p in stay.iter().chain([&named, &open, &other_way]) {
             assert!(p.exists(), "{}", p.display());
         }
+    }
+
+    #[test]
+    fn a_pass_does_it_as_the_modes_say() {
+        use crate::fleet::agent::cleanup::{run_pass_with, temp, Extras};
+        use crate::fleet::agent::config::{CleanupConfig, CleanupMode};
+        let (_t, home) = home();
+        let files = || {
+            [
+                put_ago(&home, "tmp/java_pid99999999.hprof", 50 * HOUR),
+                put_ago(&home, ".gradle/.tmp/a", 50 * HOUR),
+            ]
+        };
+        let pass = |policy: &CleanupConfig, temp_mode: CleanupMode, dry_run: bool| {
+            let there = files();
+            let extras = Extras {
+                temp: Some(temp::Setup {
+                    mode: temp_mode,
+                    roots: vec![home.join("tmp")],
+                    min_age: 400 * NEWEST_KEPT,
+                    repo_age: None,
+                    keep: vec![],
+                }),
+                ..Extras::default()
+            };
+            run_pass_with(
+                &Default::default(),
+                policy,
+                Some(&[]),
+                &Default::default(),
+                dry_run,
+                SystemTime::now(),
+                Some(&home),
+                &quiet(),
+                &extras,
+            );
+            there.map(|p| p.exists())
+        };
+        let on = CleanupConfig::default();
+        let caches = || vec!["caches".to_owned()];
+        let off = CleanupConfig {
+            off: caches(),
+            ..on.clone()
+        };
+        let report = CleanupConfig {
+            report_only: caches(),
+            ..on.clone()
+        };
+        let own_only = CleanupConfig {
+            builtin_caches: false,
+            ..on.clone()
+        };
+        for policy in [&off, &report, &own_only] {
+            assert_eq!(pass(policy, CleanupMode::On, false), [true, true]);
+        }
+        assert_eq!(pass(&on, CleanupMode::On, true), [true, true]);
+        assert_eq!(pass(&on, CleanupMode::Report, false), [true, false]);
+        assert_eq!(pass(&on, CleanupMode::On, false), [false, false]);
     }
 
     #[test]

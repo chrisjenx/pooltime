@@ -4964,12 +4964,13 @@ runs, the ones over the cap go too, oldest first, but never one less than a day 
 has open.
 
 **Leftovers of builds** go on every pass, however much of the disk is free (with `builtin_caches` on;
-the modes below hold them back as `caches`): the logs of Gradle daemons that ended
-(`~/.gradle/daemon`) and the memory dumps of Java programs that ended (`java_pid<N>.hprof`, gigabytes
-each) an hour after their last write, and files in Gradle's scratch folder `~/.gradle/.tmp` after a
-day. Dumps are looked for directly in the temporary folders, the home folder, `~/.gradle/daemon/<version>`,
-the worktrees and their main checkouts (none that git tracks); one moved to another folder stays.
-Nothing goes that a process has open or names, or when that can't be told.
+the modes below hold them back as `caches`): the logs of Gradle daemons that ended (`~/.gradle/daemon`)
+an hour after their last write; and after a day files in Gradle's scratch folder `~/.gradle/.tmp` and the
+memory dumps of Java programs that ended (`java_pid<N>.hprof`, gigabytes each). Dumps are looked for
+directly in the temporary folders (unless `temp-folders` is held back), the home folder,
+`~/.gradle/daemon/<version>`, and the worktrees that stay with their main checkouts (none that git
+tracks); one moved to another folder stays. Nothing goes that a process has open or names, or when that
+can't be told.
 
 **Keeping half of the disk free.** Disks slow down and wear faster as they fill up, so each pass ends
 by looking at the free space. With less than `[cleanup] keep_free_percent` (50) of the disk free, what

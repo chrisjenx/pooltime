@@ -958,7 +958,9 @@ pub fn run_pass_with(
         if let (Some(home), true) = (home, policy.builtin_caches) {
             let cx = leftovers::Setup {
                 home,
-                temp: extras.temp.as_ref().map_or(&[], |t| &t.roots),
+                temp: (extras.temp.as_ref())
+                    .filter(|t| dry || t.mode == CleanupMode::On)
+                    .map_or(&[], |t| &t.roots),
                 worktrees: &staying,
                 live,
                 now,

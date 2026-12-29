@@ -188,7 +188,13 @@ fn blocked(unit: &Unit, cmds: &[String], open: &OpenFiles) -> bool {
         Guard::Brew => cmds.iter().any(|c| brew_runs(c)),
         Guard::Pid(p) => live::pid_alive(*p),
     };
-    guarded || is_open(&unit.path, open) || cmds.iter().any(|c| live::mentions(c, &unit.path))
+    // A file by its name alone: a command may spell the way to it otherwise (`/tmp`, `$TMPDIR`).
+    let name = unit.path.file_name().and_then(|n| n.to_str());
+    let named = |c: &String| match name.filter(|_| !unit.path.is_dir()) {
+        Some(n) => c.contains(n),
+        None => live::mentions(c, &unit.path),
+    };
+    guarded || is_open(&unit.path, open) || cmds.iter().any(named)
 }
 
 /// Delete a folder as a whole: out of its tool's sight first.
