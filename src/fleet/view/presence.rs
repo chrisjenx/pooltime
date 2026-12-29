@@ -6,10 +6,10 @@
 //! views on one token apart) leave this module: never what was typed.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::client::Client;
 
@@ -29,6 +29,14 @@ pub struct Report {
     pub idle_ms: u64,
     /// This view process: random hex chosen at its start, identifying nothing else.
     pub view: String,
+}
+
+/// See [`before`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Before {
+    view: String,
+    idle_ms: u64,
+    focused: Option<bool>,
 }
 
 const FOCUS_UNKNOWN: u8 = 0;
@@ -63,6 +71,16 @@ impl State {
             last_input: AtomicU64::new(0),
             focus: AtomicU8::new(FOCUS_UNKNOWN),
             urgent: AtomicBool::new(false),
+        }
+    }
+
+    /// The view `b` was, at `now`.
+    fn after(b: &Before, now: Instant) -> State {
+        let idle = Duration::from_millis(b.idle_ms);
+        State {
+            id: b.view.clone(),
+            focus: AtomicU8::new(focus_code(b.focused)),
+            ..State::new(now.checked_sub(idle).unwrap_or(now))
         }
     }
 
@@ -112,7 +130,30 @@ impl State {
     }
 }
 
-static STATE: LazyLock<State> = LazyLock::new(|| State::new(Instant::now()));
+static STATE: LazyLock<State> = LazyLock::new(|| match BEFORE.get() {
+    Some(b) => State::after(b, Instant::now()),
+    None => State::new(Instant::now()),
+});
+
+/// The presence of the view this one took the place of.
+static BEFORE: OnceLock<Before> = OnceLock::new();
+
+/// Go on as `b`: a view that starts itself again is no sign of the owner. Before anything else here.
+pub(super) fn go_on(b: Before) {
+    let _ = BEFORE.set(b);
+}
+
+/// What the view that takes this one's place goes on from.
+pub(super) fn before() -> Before {
+    let urgent = STATE.urgent.load(Ordering::Relaxed);
+    let r = STATE.report(Instant::now());
+    STATE.urgent.store(urgent, Ordering::Relaxed);
+    Before {
+        view: r.view,
+        idle_ms: r.idle_ms,
+        focused: r.focused,
+    }
+}
 
 /// A key or mouse event now.
 pub fn touch() {
@@ -180,6 +221,21 @@ mod tests {
         s.touch(t0 + secs(4));
         assert_eq!(s.report(t0 + secs(7)).idle_ms, 2000);
         assert_eq!(s.report(t0 + secs(7)).focused, None);
+    }
+
+    #[test]
+    fn a_view_that_started_itself_again_is_no_input() {
+        let b = Before {
+            view: "v".into(),
+            idle_ms: 5000,
+            focused: Some(false),
+        };
+        let now = Instant::now();
+        let r = State::after(&b, now).report(now + secs(1));
+        assert_eq!(
+            (r.idle_ms, r.focused, r.view),
+            (6000, Some(false), "v".into())
+        );
     }
 
     #[test]

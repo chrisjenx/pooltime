@@ -312,6 +312,8 @@ pub struct CronTracker {
     pending: Vec<(String, Call)>,
     /// Live crons, oldest first.
     live: Vec<LiveCron>,
+    /// It paces itself with `ScheduleWakeup`, and hasn't ended that.
+    loops: bool,
 }
 
 /// A cron a session scheduled and has not cancelled, as its `CronCreate` call asked for it.
@@ -349,6 +351,11 @@ impl CronTracker {
         self.live.last().map(|c| c.cron.as_str())
     }
 
+    /// Whether it has a live cron or paces itself. One that fired already may count.
+    pub fn any(&self) -> bool {
+        self.loops || !self.live.is_empty()
+    }
+
     /// The live crons, oldest first.
     pub fn live_jobs(&self) -> Vec<LiveCron> {
         self.live.clone()
@@ -357,7 +364,13 @@ impl CronTracker {
     /// Read one transcript line.
     pub fn feed(&mut self, line: &[u8]) {
         let has = |m: &[u8]| line.windows(m.len()).any(|w| w == m);
-        let call = has(b"\"CronCreate\"") || has(b"\"CronDelete\"");
+        let call = [
+            &b"\"CronCreate\""[..],
+            b"\"CronDelete\"",
+            b"\"ScheduleWakeup\"",
+        ]
+        .into_iter()
+        .any(has);
         let result = !self.pending.is_empty()
             && has(b"\"tool_result\"")
             && self.pending.iter().any(|(id, _)| has(id.as_bytes()));
@@ -406,6 +419,11 @@ impl CronTracker {
                             })
                         }
                         Some("CronDelete") => text(input, "id").map(Call::Delete),
+                        Some("ScheduleWakeup") => {
+                            let stop = input.get("stop").and_then(|s| s.as_bool());
+                            self.loops = stop != Some(true);
+                            None
+                        }
                         _ => None,
                     };
                     if let Some(call) = call {

@@ -516,6 +516,52 @@ fn describe_project_colors(cfg: &AgentConfig) -> String {
     format!("default session colours: {}", pairs.join(", "))
 }
 
+/// After `claude` ran with the lock let go: what was checked is what is saved only if `agent.toml` is as it was
+/// when `before` was read. Not counting `colors`, which the running agent writes by itself: the file's go into
+/// `cfg`, so that saving doesn't bring back the old ones.
+fn ensure_unchanged_since(
+    dir: &std::path::Path,
+    before: &AgentConfig,
+    cfg: &mut AgentConfig,
+) -> anyhow::Result<()> {
+    let mut now = AgentConfig::load(dir)?;
+    let colors = std::mem::take(&mut now.colors);
+    let mut was = before.clone();
+    was.colors.clear();
+    anyhow::ensure!(
+        now == was,
+        "agent.toml changed while the profiles were checked; nothing was changed: run it again"
+    );
+    cfg.colors = colors;
+    Ok(())
+}
+
+/// What `agent join` saves after asking which profiles to serve: the list, onto the file as it is now (not as it
+/// was when the questions began: `agent set` may have changed other things meanwhile).
+fn save_join_profiles(dir: &std::path::Path, serving: Vec<String>) -> anyhow::Result<AgentConfig> {
+    AgentConfig::update(dir, |c| {
+        c.claude_profiles = serving;
+        Ok(())
+    })
+}
+
+/// What `agent join` saves after asking whether to share Claude files: `share.*`, onto the file as it is now.
+fn save_join_share(
+    dir: &std::path::Path,
+    share: PathBuf,
+    seed: bool,
+) -> anyhow::Result<AgentConfig> {
+    AgentConfig::update(dir, |c| {
+        if share.as_os_str() == SHARE_VIA_SERVER {
+            c.share.server = true;
+        } else {
+            c.share.dir = share;
+        }
+        c.share.seed = seed;
+        Ok(())
+    })
+}
+
 /// Run each profile's `claude` once to check it lists from its own folder
 /// ([`agent::profiles::ProfileSet::verify`]); the agent makes the same check when it starts.
 async fn verify_profiles(cfg: &AgentConfig) -> anyhow::Result<()> {
@@ -1123,8 +1169,10 @@ async fn agent_credentials(dir: &std::path::Path, cmd: AgentCredentialsCmd) -> a
             auto,
         } => {
             if let Some(a) = &auto {
-                cfg.credentials.adopt = a == "on";
-                cfg.save(dir)?;
+                cfg = AgentConfig::update(dir, |c| {
+                    c.credentials.adopt = a == "on";
+                    Ok(())
+                })?;
                 println!(
                     "{}",
                     if cfg.credentials.adopt {
@@ -1913,8 +1961,10 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 return Ok(if ok { 0 } else { 1 });
             }
             if let Some(a) = &auto {
-                cfg.mcp_broker.adopt = a == "on";
-                cfg.save(dir)?;
+                cfg = AgentConfig::update(dir, |c| {
+                    c.mcp_broker.adopt = a == "on";
+                    Ok(())
+                })?;
                 if !cfg.mcp_broker.adopt {
                     for l in restore_held(dir, &cfg, false).await?.0 {
                         println!("{l}");
@@ -2026,13 +2076,15 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                     return Ok(1);
                 }
             }
-            if let Some(m) = mode {
-                cfg.mcp_broker.mode = m;
-            }
-            if let Some(s) = skip {
-                cfg.mcp_broker.skip = s.into_iter().filter(|n| !n.is_empty()).collect();
-            }
-            cfg.save(dir)?;
+            cfg = AgentConfig::update(dir, |c| {
+                if let Some(m) = mode {
+                    c.mcp_broker.mode = m;
+                }
+                if let Some(s) = skip {
+                    c.mcp_broker.skip = s.into_iter().filter(|n| !n.is_empty()).collect();
+                }
+                Ok(())
+            })?;
             if let Ok(id) = default_profile_id(&cfg) {
                 agent::mcp::clear_released(dir, &id)?;
             }
@@ -2117,7 +2169,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     println!("{note}");
                 }
                 verify_profiles(&cfg).await?;
-                cfg.save(&dir)?;
+                cfg = save_join_profiles(&dir, cfg.claude_profiles.clone())?;
                 println!("serving profiles {}", cfg.claude_profiles.join(", "));
             }
             if let Some((url, key)) = inference {
@@ -2133,15 +2185,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 );
             }
             if let Some((share, seed)) = ask_share()? {
-                if share.as_os_str() == SHARE_VIA_SERVER {
-                    cfg.share.server = true;
+                let via_server = share.as_os_str() == SHARE_VIA_SERVER;
+                let shown = share.display().to_string();
+                cfg = save_join_share(&dir, share, seed)?;
+                if via_server {
                     println!("syncing Claude files through the fleet server");
                 } else {
-                    println!("sharing Claude files via {}", share.display());
-                    cfg.share.dir = share;
+                    println!("sharing Claude files via {shown}");
                 }
-                cfg.share.seed = seed;
-                cfg.save(&dir)?;
                 seed_rules_dir(&cfg);
             }
             println!("{}", join_next_step(&cfg));
@@ -2187,8 +2238,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 if !id.is_empty() && !crate::fleet::sync::valid_profile(&id) {
                     bail!("{id} is not a profile id (the settings folder's name without the dot, e.g. claude-personal)");
                 }
-                cfg.share.secrets_profile = id.clone();
-                cfg.save(&dir)?;
+                cfg = AgentConfig::update(&dir, |c| {
+                    c.share.secrets_profile = id.clone();
+                    Ok(())
+                })?;
                 if id.is_empty() {
                     println!("secrets off; the agent takes the values it wrote out again");
                     if let Some(note) = secrets_off_login_note(&cfg, std::env::consts::OS, &dir) {
@@ -2202,10 +2255,13 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 return Ok(0);
             }
             if off {
-                let before = cfg.share.clone();
-                cfg.share.dir = PathBuf::new();
-                cfg.share.server = false;
-                cfg.save(&dir)?;
+                let mut before = cfg.share.clone();
+                cfg = AgentConfig::update(&dir, |c| {
+                    before = c.share.clone();
+                    c.share.dir = PathBuf::new();
+                    c.share.server = false;
+                    Ok(())
+                })?;
                 println!("sharing off");
                 if restore && before.enabled() {
                     // Let a running agent see the change before its links are undone.
@@ -2243,10 +2299,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 bail!("say --seed (this machine's files are the starting point) or --join");
             }
             if server {
-                cfg.share.dir = PathBuf::new();
-                cfg.share.server = true;
-                cfg.share.seed = seed;
-                cfg.save(&dir)?;
+                cfg = AgentConfig::update(&dir, |c| {
+                    c.share.dir = PathBuf::new();
+                    c.share.server = true;
+                    c.share.seed = seed;
+                    Ok(())
+                })?;
                 seed_rules_dir(&cfg);
                 println!(
                     "syncing Claude files through the fleet server as {} (a running agent picks this up within seconds)",
@@ -2262,10 +2320,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             if !share.is_dir() {
                 bail!("{} is not a mounted folder", share.display());
             }
-            cfg.share.dir = share;
-            cfg.share.server = false;
-            cfg.share.seed = seed;
-            cfg.save(&dir)?;
+            cfg = AgentConfig::update(&dir, |c| {
+                c.share.dir = share;
+                c.share.server = false;
+                c.share.seed = seed;
+                Ok(())
+            })?;
             println!(
                 "sharing Claude files via {} as {} (a running agent picks this up within seconds)",
                 cfg.share.dir.display(),
@@ -2327,7 +2387,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
         } => {
             // From the read to the write: another `agent set` at once would otherwise write from what it
             // read before this one's change, and undo it.
-            let _lock = AgentConfig::lock(&dir)?;
+            let mut lock = AgentConfig::lock(&dir)?;
             let mut cfg = AgentConfig::load(&dir)?;
             let before = cfg.clone();
             let prompts = agent::config::PromptsChange {
@@ -2400,7 +2460,11 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 for note in set_profiles(&mut cfg, profiles, &home)? {
                     println!("{note}");
                 }
+                // Running `claude` takes seconds: not with the lock held, or every other command waits.
+                drop(lock.take());
                 verify_profiles(&cfg).await?;
+                lock = AgentConfig::lock(&dir)?;
+                ensure_unchanged_since(&dir, &before, &mut cfg)?;
             }
             let coloring = !project_colors.is_empty();
             if coloring {
@@ -2423,6 +2487,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             } else {
                 cfg.save(&dir)?;
             }
+            drop(lock);
             println!("saved {}", AgentConfig::path(&dir).display());
             if let Some(on) = &prompts.own_worktrees {
                 println!("{}", describe_own_worktrees(on));
@@ -3043,6 +3108,74 @@ mod tests {
         c.location = Some(MachineLocation::Local);
         assert!(!apply_headless_location(&mut c, true));
         assert_eq!(c.location, Some(MachineLocation::Local));
+    }
+
+    #[test]
+    fn a_profile_check_saves_only_onto_a_file_that_is_as_it_was() {
+        use crate::fleet::agent::config::OwnWorktrees;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.prompts.own_worktrees = OwnWorktrees::All(true);
+        c.save(dir.path()).unwrap();
+        let before = AgentConfig::load(dir.path()).unwrap();
+        let mut cfg = before.clone();
+        cfg.claude_profiles = vec!["/x/.claude-a".into()];
+        // Nothing changed: fine.
+        ensure_unchanged_since(dir.path(), &before, &mut cfg).unwrap();
+        // The running agent wrote colours meanwhile: no reason to run it again, and they are kept.
+        AgentConfig::update(dir.path(), |c| {
+            c.colors.insert("/x/app".into(), "green".into());
+            Ok(())
+        })
+        .unwrap();
+        ensure_unchanged_since(dir.path(), &before, &mut cfg).unwrap();
+        assert_eq!(cfg.colors.get("/x/app").map(String::as_str), Some("green"));
+        assert_eq!(cfg.claude_profiles, ["/x/.claude-a"]);
+        // Anything else changed: it says so, and changes nothing.
+        AgentConfig::update(dir.path(), |c| {
+            c.prompts.own_worktrees = OwnWorktrees::All(false);
+            Ok(())
+        })
+        .unwrap();
+        let on_disk = std::fs::read(AgentConfig::path(dir.path())).unwrap();
+        let err = ensure_unchanged_since(dir.path(), &before, &mut cfg).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed while the profiles were checked"),
+            "{err:#}"
+        );
+        assert_eq!(
+            std::fs::read(AgentConfig::path(dir.path())).unwrap(),
+            on_disk
+        );
+    }
+
+    #[test]
+    fn what_join_saves_after_its_questions_goes_onto_the_file_as_it_is_now() {
+        use crate::fleet::agent::config::OwnWorktrees;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.prompts.own_worktrees = OwnWorktrees::All(true);
+        c.save(dir.path()).unwrap();
+        // What `join` held while it asked.
+        let held = AgentConfig::load(dir.path()).unwrap();
+        assert!(!held.prompts.own_worktrees.is_off());
+        // `agent set --own-worktrees off` ran meanwhile.
+        AgentConfig::update(dir.path(), |c| {
+            c.prompts.own_worktrees = OwnWorktrees::All(false);
+            Ok(())
+        })
+        .unwrap();
+        let saved = save_join_profiles(dir.path(), vec!["/x/.claude-a".into()]).unwrap();
+        assert_eq!(saved.claude_profiles, ["/x/.claude-a"]);
+        assert!(saved.prompts.own_worktrees.is_off());
+        let saved = save_join_share(dir.path(), PathBuf::from(SHARE_VIA_SERVER), true).unwrap();
+        assert!(saved.share.server && saved.share.seed && saved.share.dir.as_os_str().is_empty());
+        let saved = save_join_share(dir.path(), PathBuf::from("/mnt/share"), false).unwrap();
+        assert_eq!(saved.share.dir, PathBuf::from("/mnt/share"));
+        let now = AgentConfig::load(dir.path()).unwrap();
+        assert!(now == saved);
+        assert!(now.prompts.own_worktrees.is_off());
+        assert_eq!(now.claude_profiles, ["/x/.claude-a"]);
     }
 
     #[test]

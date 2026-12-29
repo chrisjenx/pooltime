@@ -442,9 +442,30 @@ pub(super) struct Pending {
     pub(super) removed: HashMap<String, Instant>,
 }
 
+impl Pending {
+    /// Nothing is shown that the fleet may not have yet.
+    fn settled(&self, now: Instant) -> bool {
+        fn old<T>(all: &HashMap<String, (T, Instant)>, now: Instant) -> bool {
+            all.values().all(|(_, at)| !within(Some(*at), now, GRACE))
+        }
+        let over = |all: &HashMap<String, Instant>, grace| {
+            all.values().all(|at| !within(Some(*at), now, grace))
+        };
+        old(&self.pins, now)
+            && old(&self.automated, now)
+            && old(&self.names, now)
+            && old(&self.orders, now)
+            && old(&self.pin_orders, now)
+            && over(&self.stopped, GRACE)
+            && over(&self.removed, REMOVE_GRACE)
+    }
+}
+
 pub struct App {
     pub snap: Snapshot,
     pub connected: bool,
+    /// The fleet server's latest list is one that this version can't read.
+    pub(super) unreadable: bool,
     /// The cursor: a session or a group header.
     pub selected: Option<RowId>,
     pub input: Input,
@@ -508,6 +529,8 @@ pub struct App {
     /// Items as their own route has them, where a list has less; the card's fetch gets them at once.
     #[cfg(test)]
     pub server: Option<std::collections::HashMap<i64, super::assistant::AItem>>,
+    /// The installed pooltime, once it is newer than this one.
+    pub(super) newer: Option<super::upgrade::Newer>,
     /// The header's pool line, once the pool answered.
     pub pool: Option<super::pool::Pool>,
     /// Claude Code's version on this machine, until the snapshot reports one.
@@ -601,6 +624,7 @@ impl App {
         App {
             snap: Snapshot::default(),
             connected: false,
+            unreadable: false,
             selected: None,
             input: Input::default(),
             finding: false,
@@ -640,6 +664,7 @@ impl App {
             draws: Some((120, 60)),
             #[cfg(test)]
             server: Some(Default::default()),
+            newer: None,
             pool: None,
             local_cc: None,
             cleared: false,
@@ -673,6 +698,74 @@ impl App {
             swallow: None,
             files: FileLookups::default(),
         }
+    }
+
+    /// The owner is at the list with nothing typed, open, said or waited for: the view can start
+    /// itself again without them losing anything ([`super::upgrade`]).
+    pub(super) fn settled(&self, now: Instant) -> bool {
+        let on_list = matches!(self.mode, ViewMode::State | ViewMode::Folder);
+        let typing = !self.input.is_empty()
+            || !self.reply.is_empty()
+            || self.finding
+            || self.renaming.is_some();
+        let open = self.peek || self.help || self.move_pick.is_some() || self.place_pick.is_some();
+        let asked = !self.armed(now).is_empty()
+            || self.esc_armed(now)
+            || within(self.quit_armed, now, CONFIRM_WINDOW)
+            || self.status_now(now).is_some();
+        let opening = self.pending_attach.is_some()
+            || self.pending_select.is_some()
+            || self.waiting_open.is_some()
+            || self.linked.is_some()
+            || !self.starting.is_empty()
+            || within(self.left.as_ref().map(|(_, at)| *at), now, LEFT_INTO_MOVE);
+        // Without a connection the sessions stay listed, which they would not after a restart. A
+        // server upgraded too may send lists that only the new version reads.
+        let listed = self.connected || self.unreadable;
+        // What was seen is told to the server first, unless that may be too new to take it.
+        let told = self.unreadable || self.news.all_told();
+        let in_browser = self.links.as_ref().is_some_and(|l| l.in_use(now));
+        listed
+            && told
+            && !in_browser
+            && on_list
+            && !(typing || open || asked || opening)
+            && self.pending.settled(now)
+            && self.flags_settled(now)
+    }
+
+    /// What [`Self::restore`] takes.
+    pub(super) fn kept(&self) -> super::upgrade::Kept {
+        super::upgrade::Kept {
+            selected: self.selected.clone(),
+            index: self.sel_index,
+            mode: self.mode,
+            folded: self.collapsed.iter().cloned().collect(),
+            find: self.filter_text.text.clone(),
+            profile: Some(self.profile.clone()),
+            cut: (
+                self.input.killed().to_owned(),
+                self.reply.killed().to_owned(),
+            ),
+            images: (self.input_images.clone(), self.reply_images.clone()),
+            cleared: self.cleared,
+        }
+    }
+
+    /// Go on from where the view that this one took the place of was.
+    pub(super) fn restore(&mut self, k: super::upgrade::Kept) {
+        self.selected = k.selected;
+        self.sel_index = k.index;
+        self.mode = k.mode;
+        self.collapsed = k.folded.into_iter().collect();
+        self.filter_text.set(&k.find);
+        if let Some(p) = k.profile {
+            self.profile = p;
+        }
+        self.input = Input::after(k.cut.0);
+        self.reply = Input::after(k.cut.1);
+        (self.input_images, self.reply_images) = k.images;
+        self.cleared = k.cleared;
     }
 
     /// The machine this view runs on: the name in this machine's own agent config. A reported

@@ -103,6 +103,11 @@ impl Coalescer {
         self.take_all()
     }
 
+    /// No change waits to be sent.
+    pub fn is_idle(&self) -> bool {
+        self.pins.is_empty() && self.orders.values().all(|o| o.base == Some(o.want))
+    }
+
     /// Every change not sent yet, now (the view is closing).
     pub fn flush(&mut self) -> Vec<Send> {
         let mut out = self.take_all();

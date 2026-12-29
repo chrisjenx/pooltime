@@ -17,6 +17,7 @@ use crate::fleet::proto::{
 mod allow;
 mod flags;
 mod news;
+mod upgrade;
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -13256,7 +13257,7 @@ mod assistant_settings {
     async fn dismiss(s: &Server, action: Action) -> Option<super::super::Msg> {
         let (tx, rx) = std::sync::mpsc::channel();
         let rt = tokio::runtime::Handle::current();
-        let sent = super::super::send_answer(&rt, &s.view, &tx, (action, Vec::new()));
+        let sent = super::super::send_answer(&rt.into(), &s.view, &tx, (action, Vec::new()));
         // Quitting waits for it.
         sent.expect("sent").await.unwrap();
         rx.try_recv().ok()

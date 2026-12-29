@@ -579,6 +579,11 @@ pooltime view
 `pooltime view --json` prints the fleet snapshot (machines and sessions) as JSON and exits. It
 shows the same profile's sessions as the view would (below).
 
+An open view starts itself again when pooltime is upgraded under it (by a release; not a
+build of your own): in the same terminal, with the same cursor, folds and find, and only while you are at the
+list with nothing typed, open or being sent, and no file of a session read in the browser for 10 minutes. A session you have open stays open; the view follows once you leave
+it. When the new version can't take over, the header says that it is installed: reopen the view.
+
 A view follows the fleet over `GET /fleet/v1/events`: Server-Sent Events, each a `snapshot` with the
 whole list, sent on every change (at most every 250 ms). `?encoding=zstd` asks for the stream
 compressed (`Content-Encoding: zstd`): one zstd frame for the whole stream, flushed after each event,
@@ -4882,6 +4887,23 @@ saves what is worth keeping and removes the rest; unsaved work it never throws a
   up then. Nor does an assistant in a profile whose `crossSessionInbound` isn't `accept`.
 - A process that works in one (an editor, a dev server) doesn't count as somebody using it here; the
   notice asks the assistant to check for that before it removes one.
+
+**Sessions that do nothing.** One that did nothing for 7 days still keeps its worktree, often with work
+that is out of date by then. The fleet server asks it to save what is worth keeping (a pushed branch, a
+draft pull request, the issue tracker) and to remove itself; it asks you first when something needs your
+decision. A sleeping session is started for it: one at a time on each machine, the longest idle first.
+The next one waits until the last has gone or sleeps again, a day at most.
+
+- Left out: a session that waits for you (a question, a permission prompt, `fleet_needs_you`), a pinned
+  one, one with a schedule or something running, one that keeps a [board](#a-sessions-board) (a project's
+  assistant), an [automated](#automated-sessions-fleet_tag) one (it has rules of its own), one you stopped, one
+  that failed, one at a terminal, and one outside a `.claude/worktrees/`.
+- Each is asked once, and again only after it worked and then did nothing for another 7 days. One that
+  couldn't be asked is tried again a day later. What was asked is kept in `fleet.db`.
+- One that ever set a schedule and didn't cancel it counts as having one, also after that fired. A
+  machine on an older version can't say whether a session has one: nobody there is asked.
+- Nothing is removed by the server: a session that says why it should stay, stays. A folder that
+  `claude rm` leaves behind goes by the rules above.
 
 **No-project folders** (`@home`): only direct children of `sessions_root` that carry a
 `.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a

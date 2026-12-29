@@ -29,6 +29,10 @@ pub struct ViewArgs {
     /// Show every profile, whatever `CLAUDE_CONFIG_DIR` says.
     #[arg(long, global = true)]
     pub all_profiles: bool,
+    /// Say by the exit code whether the view would start with these arguments (an open view asks
+    /// this of a newer version before it lets that take its place).
+    #[arg(long, hide = true)]
+    pub start_check: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -271,6 +275,12 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         println!("next: pooltime view");
         return Ok(0);
     }
+    if args.start_check {
+        return view::upgrade::start_check(|| Client::new(&ViewConfig::load(&dir)?).map(drop));
+    }
+    let interactive = args.cmd.is_none() && !args.json;
+    let before = interactive.then(|| view::upgrade::take(&dir)).flatten();
+    let _screen = view::upgrade::GiveBack;
     let cfg = ViewConfig::load(&dir)?;
     if let Some(ViewCmd::AttachPty {
         machine,
@@ -335,7 +345,7 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         println!("{}", serde_json::to_string_pretty(&snap)?);
         return Ok(0);
     }
-    view::run(cfg, &dir, paths, profile).await?;
+    view::run(cfg, &dir, paths, profile, before).await?;
     Ok(0)
 }
 
