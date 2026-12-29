@@ -73,3 +73,16 @@ pub(crate) fn alone(name: &str) -> bool {
     );
     false
 }
+
+/// How long the calling thread has run on a processor so far. What it waits for, and what else the
+/// machine does meanwhile, doesn't count.
+pub(crate) fn worked() -> std::time::Duration {
+    let mut at = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: writes to the one timespec it is given.
+    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut at) };
+    assert_eq!(r, 0);
+    std::time::Duration::new(at.tv_sec as u64, at.tv_nsec as u32)
+}

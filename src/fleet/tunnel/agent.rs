@@ -250,7 +250,7 @@ mod tests {
             "t1",
             port,
             false,
-            &owning(port + 1),
+            &owning(port ^ 1),
             place(),
         )
         .await

@@ -1567,25 +1567,7 @@ async fn record_answer(
     let owner_text = text.to_string();
     let fp = item.fingerprint.clone();
     db(a, move |st| {
-        let mut resolved = st.resolve_open(id, Resolution::Answered, now)?;
-        if !resolved
-            && st
-                .item(id)?
-                .is_some_and(|i| i.resolution == Some(Resolution::ResolvedWithoutYou))
-        {
-            // The sweep saw the session move on (our reply) and closed it first.
-            st.resolve(id, Resolution::Answered, now)?;
-            resolved = true;
-        }
-        if resolved {
-            st.mark_seen(&fp, now)?;
-            st.set_owner_text(id, &owner_text)?;
-            if queued {
-                st.set_queued(id)?;
-            }
-            st.log(&entry)?;
-        }
-        Ok(resolved)
+        st.answered((id, &fp), &owner_text, queued, now, &entry)
     })
     .await
 }

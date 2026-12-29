@@ -1512,6 +1512,35 @@ impl AssistantStore {
         self.resolve_where(&conn, id, r, at, " AND resolution IS NULL")
     }
 
+    /// The owner answered item `id` (of the stall `fp`) with `text` at `at`: resolve it so when it is
+    /// open, or when the sweep closed it first, having seen the session move on with that answer.
+    /// `queued`: the answer waits there until the session starts. Returns whether it was resolved
+    /// now, and only then is `e` logged.
+    pub fn answered(
+        &self,
+        (id, fp): (i64, &str),
+        text: &str,
+        queued: bool,
+        at: u64,
+        e: &ActivityEntry,
+    ) -> anyhow::Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let and = " AND (resolution IS NULL OR resolution = 'resolved_without_you')";
+        if !self.resolve_where(&tx, id, Resolution::Answered, at, and)? {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE assistant_items SET queued = ?2, \
+             owner_text = CASE WHEN text_stored = 1 THEN ?3 ELSE owner_text END WHERE id = ?1",
+            params![id, queued, text],
+        )?;
+        Self::see(&tx, fp, at)?;
+        Self::insert_entry(&tx, e)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Open item `id` again when the owner dismissed it, and nothing took its place: no other
     /// stall item of its session is open (a sent reply stays unresolved for good and doesn't
     /// count), and no item is newer (so a session never has two rows). An item resolved any
@@ -2593,7 +2622,11 @@ impl AssistantStore {
     }
 
     pub fn mark_seen(&self, fp: &str, at: u64) -> anyhow::Result<()> {
-        self.conn().execute(
+        Self::see(&self.conn(), fp, at)
+    }
+
+    fn see(conn: &Connection, fp: &str, at: u64) -> anyhow::Result<()> {
+        conn.execute(
             "INSERT OR REPLACE INTO assistant_seen (fingerprint, at) VALUES (?1, ?2)",
             params![fp, at as i64],
         )?;
@@ -3358,6 +3391,28 @@ pub(crate) mod tests {
         }
         assert!(open_ids().is_empty());
         assert!(s.open_items_for_session("s1").unwrap().is_empty());
+    }
+
+    /// Nobody sees an item that is answered and doesn't say yet that the answer waits, nor does a
+    /// stop in between leave one.
+    #[test]
+    fn an_answer_is_stored_as_a_whole_or_not_at_all() {
+        let (s, _d) = store();
+        let id = s.insert_item(&held("s1", "fp")).unwrap();
+        let answered = || s.answered((id, "fp"), "use B", true, 5, &entry(5, Some("s1")));
+        let broken = "CREATE TRIGGER broken BEFORE UPDATE OF queued ON assistant_items \
+                      BEGIN SELECT RAISE(ABORT, 'broken'); END";
+        s.conn().execute_batch(broken).unwrap();
+        answered().unwrap_err();
+        let item = s.item(id).unwrap().unwrap();
+        assert_eq!((item.resolution, item.owner_text), (None, None));
+        s.conn().execute_batch("DROP TRIGGER broken").unwrap();
+        assert!(answered().unwrap());
+        let item = s.item(id).unwrap().unwrap();
+        assert_eq!(item.resolution, Some(Resolution::Answered));
+        assert_eq!(item.owner_text.as_deref(), Some("use B"));
+        assert!(item.queued);
+        assert!(!answered().unwrap(), "once");
     }
 
     #[test]

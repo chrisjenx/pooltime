@@ -911,9 +911,11 @@ mod tests {
             "\u{201c}".repeat(20_000),
             "a, ".repeat(20_000),
         ] {
-            let start = std::time::Instant::now();
+            // The time it works, not what passes while the machine is at something else.
+            let start = crate::test_support::worked();
             closing_ask(&text);
-            assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+            let took = crate::test_support::worked() - start;
+            assert!(took.as_secs() < 5, "{took:?}");
         }
     }
 
