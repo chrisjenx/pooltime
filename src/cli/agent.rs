@@ -967,13 +967,17 @@ async fn notify_hook(dir: &std::path::Path) -> Option<String> {
         serde_json::from_slice::<NotifyAnswer>(&answer.ok()?).ok()
     };
     let answer = tokio::time::timeout(NOTIFY_WAIT, told).await.ok()??;
-    if answer.delivered == NewsOutcome::Off {
-        return None;
-    }
+    let phone = match answer.delivered {
+        NewsOutcome::Off => return None,
+        NewsOutcome::Shown => "",
+        NewsOutcome::Sent | NewsOutcome::Held => {
+            ", and it goes to their phone when they are not at one"
+        }
+    };
     let out = serde_json::json!({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
-        "additionalContext": "pooltime sends this to the user's phone: at once, or, while they \
-            use a pooltime view, when they leave it. Ignore \"not sent\".",
+        "additionalContext": format!("pooltime shows this to the user in its views until they \
+            have seen it{phone}. Ignore \"not sent\"."),
     }});
     Some(out.to_string())
 }

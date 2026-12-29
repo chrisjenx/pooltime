@@ -190,6 +190,8 @@ data class Counts(
     val scheduled: Int = 0,
     /** Listed under Automated, and in none of the others. */
     val automated: Int = 0,
+    /** Sessions with news their owner has not seen, whatever else they are counted as. */
+    val news: Int = 0,
 )
 
 fun counts(snap: Snapshot): Counts {
@@ -214,7 +216,7 @@ fun counts(snap: Snapshot): Counts {
             Group.Automated, Group.Offline -> {}
         }
     }
-    return Counts(b, w, c, i, sc, auto)
+    return Counts(b, w, c, i, sc, auto, news = (snap.sessions + snap.offlineSessions).count { it.automated == null && it.news?.seen == false })
 }
 
 /** Search terms: plain words match name or summary; `s:<state>` and `n:<text>` narrow. */
@@ -237,7 +239,8 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
             if (!ok) return false
         }
         return text.isEmpty() || n.contains(text) || summary(s).lowercase().contains(text) ||
-            s.needsYou?.let { oneLine(it.what).lowercase().contains(text) } == true
+            s.needsYou?.let { oneLine(it.what).lowercase().contains(text) } == true ||
+            s.news?.let { oneLine(it.text).lowercase().contains(text) } == true
     }
 
     companion object {
@@ -290,6 +293,33 @@ private fun summary(s: FleetSession, with: String?): String {
 }
 
 private fun oneLine(text: String): String = text.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+
+/** [s] as its row says it in [mode]: under the Idle header the word "idle" would say that again. */
+fun asListed(s: FleetSession, mode: ViewMode): FleetSession {
+    val word = activityOf(s) == ActivityKind.Idle && activityLabel(s) == "idle"
+    return if (word && mode == ViewMode.State && groupOf(s) == Group.Idle) s.copy(activity = null) else s
+}
+
+/** What a row says of its session's news: [text] after [lead], which says what the session waits on. */
+data class NewsLine(
+    val lead: String,
+    val text: String,
+    /** Bright, and up to two lines; else grey, on one. */
+    val unseen: Boolean,
+    /** Under what the session asks or needs, or where it moves or is offline; else it is the row's own line. */
+    val under: Boolean,
+)
+
+/** The row's words for the news of [s]; null without any, and where something newer has the row. [away]: its machine is offline. */
+fun newsLine(s: FleetSession, mode: ViewMode, away: Boolean = false): NewsLine? {
+    val news = s.news?.takeIf { s.automated == null } ?: return null
+    val text = oneLine(news.text).ifEmpty { return null }
+    val under = away || asks(s) || s.needsYou != null || boardAsks(s) > 0 || s.moving != null
+    if (under) return if (news.seen) null else NewsLine("", text, unseen = true, under = true)
+    val waits = if (activityOf(s) == ActivityKind.Idle) null else activityLabel(s)
+    val lead = listOfNotNull(if (mode == ViewMode.Folder) stateLabel(s) else null, waits).joinToString("") { "$it · " }
+    return NewsLine(lead, text, unseen = !news.seen, under = false)
+}
 
 /** Before what a flag asks for, where no header says it. */
 private const val NEEDS_YOU = "needs you: "

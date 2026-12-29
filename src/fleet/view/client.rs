@@ -712,6 +712,14 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
+    /// The owner saw the news of a session up to the one told at `at`
+    /// ([`crate::fleet::proto::SessionInfo::news`]).
+    pub async fn news_seen(&self, session_id: &str, at: u64) -> anyhow::Result<()> {
+        let body = json!(crate::fleet::proto::NewsSeen { seen: at });
+        let path = format!("/sessions/{session_id}/news");
+        self.command(&path, Some(body)).await.map(|_| ())
+    }
+
     /// Rename a session on the machine that holds it.
     pub async fn rename(
         &self,

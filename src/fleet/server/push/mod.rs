@@ -1507,15 +1507,35 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
 }
 
 /// The agent of session `session_id` (the id it is reported under) has news for its owner, in its
-/// own words: one push with `message`, in place of what the phone shows of that session. It raises
-/// no flag and gets no reminders. It waits in [`Held`] while the owner is at a view, for the
-/// limits and after a failure, and goes once they left. As the flags do, it follows the `needs_input` event.
+/// own words. The views show it on the session's row until they say it was seen
+/// ([`super::told_news`]), and until then it goes to the phones ([`push_news`]).
 pub async fn news(state: &FleetState, session_id: &str, message: &str) -> NewsOutcome {
-    let cfg = &state.push.cfg;
-    let Some(sender) = state.push.sender.as_ref() else {
+    let Some(message) = super::needs_you::one_line_of(message, NEWS_MAX) else {
         return NewsOutcome::Off;
     };
-    let Some(message) = super::needs_you::one_line_of(message, NEWS_MAX) else {
+    if !may_tell(state, &state.snapshot(), session_id) {
+        return NewsOutcome::Off;
+    }
+    let at = state.tell_news(session_id, &message);
+    match push_news(state, session_id, message, at).await {
+        NewsOutcome::Off => NewsOutcome::Shown,
+        pushed => pushed,
+    }
+}
+
+/// The owner saw the news of `session_id` up to that of `at`, so it goes to no phone any more.
+pub async fn news_seen(state: &FleetState, session_id: &str, at: u64) {
+    if let Some(sender) = state.push.sender.as_ref() {
+        sender.lock().await.held.news_seen(session_id, at);
+    }
+}
+
+/// One push with `message`, told at `at`, in place of what the phone shows of that session. It raises
+/// no flag and gets no reminders. It waits in [`Held`] while the owner is at a view, for the
+/// limits and after a failure, and goes once they left. As the flags do, it follows the `needs_input` event.
+async fn push_news(state: &FleetState, session_id: &str, message: String, at: u64) -> NewsOutcome {
+    let cfg = &state.push.cfg;
+    let Some(sender) = state.push.sender.as_ref() else {
         return NewsOutcome::Off;
     };
     let mut sender = sender.lock().await;
@@ -1546,8 +1566,12 @@ pub async fn news(state: &FleetState, session_id: &str, message: &str) -> NewsOu
         name: watch::display_name(session),
         profile_label: watch::profile_label_of(session),
         message,
-        at: News::now(),
+        at,
     };
+    // Seen already, while this waited for the lock.
+    if !state.registry().news_unseen(session_id, at) {
+        return NewsOutcome::Shown;
+    }
     held.hold_news(n);
     if state.owner_active() {
         return NewsOutcome::Held;
@@ -6660,7 +6684,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn news_nobody_takes_is_off() {
+    async fn news_no_phone_takes_is_in_the_views_only() {
         let fake = fake::fake_fcm().await;
         let off = |change: fn(&mut PushCfg), prefs: PushPrefs| {
             let d = tempfile::tempdir().unwrap();
@@ -6681,7 +6705,7 @@ mod tests {
             (|_| {}, no_needs),
         ] {
             let (_d, state) = off(change, prefs);
-            assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Off);
+            assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Shown);
         }
         let (_d, state) = off(|_| {}, all);
         assert_eq!(news(&state, "gone", "one").await, NewsOutcome::Off);

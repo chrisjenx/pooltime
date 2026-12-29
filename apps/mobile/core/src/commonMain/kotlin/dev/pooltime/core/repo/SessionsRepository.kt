@@ -70,6 +70,14 @@ private class Pending(val sessionId: String, val change: (FleetSession) -> Fleet
     var until: Long? = null
 }
 
+/** News seen on this device, up to that of [at], until the server says so too. */
+private class SeenNews(val at: Long) {
+    /** Unix ms of the last try, and whether one is under way or the server took it. */
+    var tried: Long? = null
+    var going = false
+    var taken = false
+}
+
 /**
  * The fleet's sessions, pushed by the server over `/fleet/v1/events` (SSE): no polling. The stream
  * reconnects with backoff and every (re)connect starts with a full snapshot, so nothing is missed.
@@ -95,7 +103,10 @@ class SessionsRepository(
     private var server: Snapshot? = _state.value.snapshot
     private val pending = mutableListOf<Pending>()
 
-    /** Guards [server] and [pending]: the stream and actions touch them from different coroutines. */
+    /** By session id; under [lock]. */
+    private val seenNews = HashMap<String, SeenNews>()
+
+    /** Guards [server], [seenNews] and [pending]: the stream and actions touch them from different coroutines. */
     private val lock = Mutex()
 
     private fun loadCached(): SessionsState {
@@ -128,6 +139,7 @@ class SessionsRepository(
         stop()
         server = null
         pending.clear() // stopped: nothing else touches it now
+        seenNews.clear()
         cache?.delete(CACHE)
         _state.value = SessionsState()
     }
@@ -168,15 +180,21 @@ class SessionsRepository(
         log("snapshot received at $now (${snap.sessions.size} sessions)")
         lock.withLock {
             _state.value = SessionsState(applyPending(take(snap), now), Link.Live, now)
+            tellSeen(now)
         }
         cache?.write(CACHE, FleetJson.encodeToString(Snapshot.serializer(), snap))
     }
 
     private fun applyPending(snap: Snapshot, now: Long): Snapshot {
         pending.removeAll { p -> p.until?.let { it < now } == true }
-        if (pending.isEmpty()) return snap
+        if (pending.isEmpty() && seenNews.isEmpty()) return snap
+        fun seen(s: FleetSession): FleetSession {
+            val upTo = seenNews[s.sessionId]?.at ?: return s
+            val news = s.news?.takeIf { !it.seen && it.at <= upTo } ?: return s
+            return s.copy(news = news.copy(seen = true))
+        }
         fun changed(rows: List<FleetSession>) = rows.mapNotNull { s ->
-            pending.filter { it.sessionId == s.sessionId }.fold(s as FleetSession?) { acc, p -> acc?.let(p.change) }
+            pending.filter { it.sessionId == s.sessionId }.fold(seen(s) as FleetSession?) { acc, p -> acc?.let(p.change) }
         }
         return snap.copy(sessions = changed(snap.sessions), offlineSessions = changed(snap.offlineSessions))
     }
@@ -196,6 +214,7 @@ class SessionsRepository(
         lock.withLock {
             val read = take(snap)
             _state.update { it.copy(snapshot = applyPending(read, clock()), updatedAt = clock(), cached = false) }
+            tellSeen(clock())
         }
         if (job?.isActive != true) start()
     }
@@ -240,6 +259,56 @@ class SessionsRepository(
                 if (goes()) it.dismissFlag(id, flag.since) else throw TakenBack()
             }
         } catch (_: TakenBack) {
+        }
+    }
+
+    /**
+     * The owner saw the news of session [id] up to the one told at [at]: every screen shows it so at
+     * once, and the server hears of it, again while it still lists it as not seen.
+     */
+    fun seeNews(id: String, at: Long) {
+        scope.launch {
+            lock.withLock {
+                if ((seenNews[id]?.at ?: -1) >= at) return@launch
+                val listed = server?.let { it.sessions + it.offlineSessions }?.firstOrNull { it.sessionId == id }?.news
+                // The server knows.
+                if (listed != null && listed.seen && listed.at >= at) return@launch
+                seenNews[id] = SeenNews(at)
+            }
+            republish()
+            lock.withLock { tell(id, clock()) }
+        }
+    }
+
+    /** Go by the server's list: what it has as seen is settled, the rest is sent (again). Under [lock]. */
+    private fun tellSeen(now: Long) {
+        if (seenNews.isEmpty()) return
+        for (s in server?.let { it.sessions + it.offlineSessions }.orEmpty()) {
+            val seen = seenNews[s.sessionId] ?: continue
+            val news = s.news
+            if (news == null || news.seen || (seen.taken && news.at > seen.at)) seenNews.remove(s.sessionId) else tell(s.sessionId, now)
+        }
+    }
+
+    /** Under [lock]. */
+    private fun tell(id: String, now: Long) {
+        val seen = seenNews[id] ?: return
+        if (seen.going || seen.tried?.let { now - it < SEEN_AGAIN_MS } == true) return
+        seen.going = true
+        seen.tried = now
+        scope.launch {
+            val took = try {
+                connection.api()?.seeNews(id, seen.at) != null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Kept: the next list from the server sends it again.
+                false
+            }
+            lock.withLock {
+                seen.going = false
+                seen.taken = seen.taken || took
+            }
         }
     }
 
@@ -295,5 +364,8 @@ class SessionsRepository(
 
     private companion object {
         const val CACHE = "snapshot.json"
+
+        /** Seen news the server still lists as new is sent again after this long. */
+        const val SEEN_AGAIN_MS = 5_000L
     }
 }
