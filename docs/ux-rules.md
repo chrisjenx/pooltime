@@ -8,7 +8,8 @@ the change had shipped. The strongest rules come first: feedback after shipping 
 evidence is thin, not that the rule matters less. New feedback changes this file: update the rule it touches, or add one.
 
 The owner checks UI work themselves until reviews with no feedback have become the norm; these rules are there to get to
-that point, not to replace the look. "User" below is whoever uses the screen.
+that point, not to replace the look. (One exception: AGENTS.md, "UI changes", step 5.) "User" below is whoever uses the
+screen.
 
 "Automatic test" says whether a machine can check the rule. "Partly" means a person still has to look.
 
