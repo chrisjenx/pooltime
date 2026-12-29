@@ -1,5 +1,5 @@
 //! The view ended from outside: its terminal window closed (`SIGHUP`) or it was told to stop
-//! (`SIGTERM`). It ends as when it is quit, so an answer still held is sent.
+//! (`SIGTERM`). It ends as when it is quit, so a dismissal still held is sent.
 
 use std::io;
 use std::os::fd::AsRawFd;

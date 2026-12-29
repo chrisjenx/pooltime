@@ -2,7 +2,6 @@
 
 pub mod allow;
 pub mod app;
-pub mod assistant;
 pub mod attach_pty;
 mod clicks;
 pub mod client;
@@ -12,6 +11,7 @@ mod crash;
 mod ending;
 pub mod escapes;
 mod flags;
+mod images;
 pub mod input;
 pub mod links;
 mod machines;
@@ -38,7 +38,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
@@ -55,7 +54,7 @@ use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
 use self::model::RowId;
 use self::upgrade::{Newer, Tasks};
-use crate::config::{Care, Level, Paths};
+use crate::config::Paths;
 use crate::fleet::agent::AgentConfig;
 use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo};
 use crate::util::now_ms;
@@ -108,76 +107,6 @@ enum Msg {
         query: String,
         files: Vec<String>,
     },
-    /// The assistant's data, or why it could not be fetched.
-    Assistant(Result<assistant::Fetched, String>),
-    /// The server has the owner's answer to this item.
-    AssistantSent {
-        id: i64,
-        /// What it put in front of that.
-        in_front: Option<String>,
-    },
-    /// It said "later" once more of a job that was put off: that stays, and nothing was sent.
-    AssistantKept { id: i64 },
-    /// The same, with its several answers in one message.
-    AssistantSentAsOne { id: i64, in_front: Option<String> },
-    /// What came of asking an item's session for what its question lacks.
-    AssistantAsked { id: i64, end: assistant::AskEnd },
-    /// An answer did not go through, or (`unconfirmed`) nobody can say whether it did: the
-    /// words go back to their decision, with why.
-    AssistantRestore {
-        id: i64,
-        text: String,
-        reason: String,
-        unconfirmed: bool,
-    },
-    /// The machine has the owner's words for this item's session and could not wake it: they go when
-    /// it next starts.
-    AssistantQueued { id: i64 },
-    /// The server has an answer to the item and keeps no text to tell whose.
-    AssistantCantSay { id: i64 },
-    /// Whether the server has an answer nobody confirmed (`None`: it can't say yet).
-    AssistantSettled { id: i64, arrived: Option<bool> },
-    /// What an open item card asked for.
-    AssistantCard(Box<assistant::CardFetched>),
-    /// What came of opening what an item has to look at.
-    AssistantLooked {
-        id: i64,
-        failed: std::collections::HashMap<String, String>,
-        opened: bool,
-    },
-    /// The tail of an open card's conversation (`None`: it couldn't be read).
-    AssistantTranscript {
-        id: i64,
-        said: Option<Vec<assistant::Said>>,
-    },
-    /// The open card's session as its machine reads it (`None`: it couldn't be read).
-    AssistantPeek {
-        id: i64,
-        peek: Option<Box<pooltime_plugin::Peek>>,
-    },
-    /// A level or care change was stored: the view fetches again to show it.
-    AssistantSettingStored {
-        scope: assistant::Scope,
-        level: Option<Level>,
-        care: Option<Care>,
-        /// The server's answer: the setting as stored and the level in effect.
-        answer: serde_json::Value,
-    },
-    /// A level or care change did not go through: nothing was stored, so what was sent is
-    /// shown no longer.
-    AssistantSettingFailed {
-        scope: assistant::Scope,
-        level: Option<Level>,
-        care: Option<Care>,
-    },
-    /// The server wants the owner's say before sending this answer anyway.
-    AssistantConflict {
-        id: i64,
-        text: String,
-        reason: String,
-    },
-    /// The server's word on whether the owner now drives a session.
-    AssistantDriving { session_id: String, on: bool },
     /// What a session's permission prompts ask, for the one with this id, or why that couldn't be read.
     PromptRead {
         id: String,
@@ -204,31 +133,11 @@ struct Screen;
 /// Whether the terminal takes the kitty keyboard protocol, so Shift+Enter can be told from Enter.
 static KEYS_ENHANCED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the terminal also says that a key is held, or let go of.
-static KEYS_HELD: AtomicBool = AtomicBool::new(false);
-
-/// Have the terminal say, when it can, whether a key is held or pressed anew, only while that counts
-/// ([`App::assistant_asks_held`]): nothing else that reads its keys expects it.
-fn tell_held(on: bool) {
-    if !KEYS_ENHANCED.load(Ordering::Relaxed) || KEYS_HELD.swap(on, Ordering::Relaxed) == on {
-        return;
-    }
-    let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
-    let mut out = io::stdout();
-    let _ = if on {
-        execute!(out, PushKeyboardEnhancementFlags(flags))
-    } else {
-        execute!(out, PopKeyboardEnhancementFlags)
-    };
-}
-
 /// Ask the terminal to tell Shift+Enter from Enter (when it can), as Claude Code does.
 fn enhance_keys(on: bool) {
     if !KEYS_ENHANCED.load(Ordering::Relaxed) {
         return;
     }
-    tell_held(false);
     let mut out = io::stdout();
     let _ = if on {
         execute!(
@@ -372,9 +281,6 @@ pub async fn run(
     });
     let state = ViewState::load(fleet_dir);
     app.place = state.place;
-    app.assistant.since = state
-        .assistant_seen
-        .unwrap_or_else(|| now_ms().saturating_sub(ASSISTANT_SINCE));
     app.here = std::env::current_dir()
         .ok()
         .and_then(|d| crate::fleet::claude::prs::project_at(&d));
@@ -419,29 +325,17 @@ pub async fn run(
         crash::failed(&paths.logs, &e);
         return Err(e);
     }
-    let End { place, seen, .. } = end;
-    ViewState {
-        place,
-        assistant_seen: seen.or(state.assistant_seen),
-    }
-    .save(fleet_dir);
+    ViewState { place: end.place }.save(fleet_dir);
     Ok(())
 }
 
-/// What the view remembers between runs (`view-state.json`): where new sessions go, and when
-/// the assistant was last looked at.
+/// What the view remembers between runs (`view-state.json`): where new sessions go.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ViewState {
     /// ctrl+o's choice ([`App::place`]).
     #[serde(default)]
     place: Option<String>,
-    /// When the view last ran with the assistant on: what its "handled since" counts from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    assistant_seen: Option<u64>,
 }
-
-/// How far back "handled since" looks the first time (ms).
-const ASSISTANT_SINCE: u64 = 24 * 3600 * 1000;
 
 impl ViewState {
     fn path(fleet_dir: &Path) -> std::path::PathBuf {
@@ -528,8 +422,8 @@ fn is_input(ev: &Event) -> bool {
     }
 }
 
-/// The view until it is quit, or its terminal fails: either way what the owner answered or
-/// dismissed and is still held goes now, and what the server did not confirm is in the [`End`].
+/// The view until it is quit, or its terminal fails: either way what the owner dismissed
+/// and is still held goes now, and what the server did not confirm is in the [`End`].
 fn ui_loop(
     mut app: App,
     client: Client,
@@ -552,8 +446,7 @@ fn ui_loop(
         restart,
     );
     let now = Instant::now();
-    // Reorders still waiting for the keys to stop go now, as do answers and dismissals still
-    // held, and all get a moment to land.
+    // Reorders still waiting for the keys to stop go now, as do dismissals still held, and all get a moment to land.
     let mut sends: Vec<_> = places
         .flush()
         .into_iter()
@@ -561,8 +454,8 @@ fn ui_loop(
         .collect();
     sends.append(&mut answers);
     app.flags_quit();
-    for a in app.held_due(now, true) {
-        sends.extend(send_answer(&rt, &client, &tx, with_images(&app, a)));
+    for s in app.held_due(now, true) {
+        sends.push(send_dismissal(&rt, &client, &tx, s));
     }
     if !sends.is_empty() {
         let _ = rt.block_on(async {
@@ -577,8 +470,7 @@ fn ui_loop(
     drain(&mut app, &mut places, &rx, now);
     let end = End {
         place: app.place.clone(),
-        unsent: [app.assistant_unsent(), app.flags_unsent()].concat(),
-        seen: app.assistant.seen.then(now_ms),
+        unsent: app.flags_unsent(),
     };
     (end, res)
 }
@@ -616,7 +508,6 @@ impl Restart {
         relay::drop_spares();
         // The terminal stays raw, and goes on to mark pastes and Shift+Enter: what is typed until the
         // new version reads it is kept for that as it was meant.
-        tell_held(false);
         execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?;
         let version = version.clone();
         let e = upgrade::start(bin, &self.fleet_dir, &version, app.kept());
@@ -645,9 +536,6 @@ fn ui_turns(
 ) -> anyhow::Result<()> {
     let (_screen, mut term) = Screen::enter()?;
     let start = Instant::now();
-    // The dismisses in flight, each finished when its sender drops: a `u` right after waits for it, so
-    // the restore never reaches the server first (and gets a 409).
-    let mut dismissing: Vec<(i64, tokio::sync::oneshot::Receiver<()>)> = Vec::new();
     // Whether a session was open since the last turn, which took the spare for its machine.
     let mut spent = false;
     // Until when the frame of the version before stays up for the list to come.
@@ -678,8 +566,6 @@ fn ui_turns(
         app.page = hit.list_rows().saturating_sub(1).max(1);
         app.set_machines_overflow(hit.machines_overflow);
         app.width = size.width;
-        app.assistant_fits();
-        tell_held(app.assistant_asks_held(now));
         let mut action = Action::None;
         let mut wait = if app.has_linked() {
             Duration::ZERO
@@ -734,53 +620,6 @@ fn ui_turns(
             rt.spawn(async move {
                 let got = c.prompts(&session_id).await.map_err(|e| refusal(&e));
                 let _ = tx.send(Msg::PromptRead { id, got });
-            });
-        }
-
-        if let Some(req) = app.assistant_wanted(now) {
-            let (c, tx) = (client.clone(), tx.clone());
-            rt.spawn(async move {
-                let got = fetch_assistant(&c, req)
-                    .await
-                    .map_err(|e| format!("could not read the assistant: {e:#}"));
-                let _ = tx.send(Msg::Assistant(got));
-            });
-        }
-
-        if let Some(req) = app.assistant_card_wanted() {
-            // The transcript comes from the session's machine, maybe slowly: on its own.
-            let (c, tx2) = (client.clone(), tx.clone());
-            let (id, session_id, machine) = (req.id, req.session_id.clone(), req.machine.clone());
-            rt.spawn(async move {
-                let said = c
-                    .transcript_tail(
-                        &session_id,
-                        machine.as_deref(),
-                        assistant::CARD_TRANSCRIPT_FETCH,
-                    )
-                    .await
-                    .ok()
-                    .map(|p| assistant::said_lines(&p));
-                let _ = tx2.send(Msg::AssistantTranscript { id, said });
-            });
-            // The session's open question and latest message, from its machine: on its own
-            // too, so the card opens at once and fills in when it lands (not for a reply
-            // already sent, whose card doesn't use it).
-            if req.peek {
-                let (c, tx3) = (client.clone(), tx.clone());
-                let (id, session_id) = (req.id, req.session_id.clone());
-                rt.spawn(async move {
-                    let peek = c
-                        .peek(&session_id, Some(0))
-                        .await
-                        .ok()
-                        .map(|(_, p)| Box::new(p));
-                    let _ = tx3.send(Msg::AssistantPeek { id, peek });
-                });
-            }
-            let (c, tx) = (client.clone(), tx.clone());
-            rt.spawn(async move {
-                let _ = tx.send(Msg::AssistantCard(Box::new(fetch_card(&c, req).await)));
             });
         }
 
@@ -860,9 +699,6 @@ fn ui_turns(
                 spawn_change(rt, tx, s, "tag", None, async move {
                     c.set_automated(&id, on).await
                 });
-            }
-            a @ Action::DismissFlag(_) => {
-                answers.extend(send_answer(rt, client, tx, (a, Vec::new())))
             }
             Action::Respawn(s) => {
                 let (c, tx) = (client.clone(), tx.clone());
@@ -945,151 +781,6 @@ fn ui_turns(
                     c.reply(&id, &text, &clipboard::load(&images)?).await
                 });
             }
-            Action::AssistantSaw { id, job } => {
-                let c = client.clone();
-                // Nothing to say when it fails: only another view doesn't know it then.
-                rt.spawn(async move { c.assistant_looked(id, job).await.ok() });
-            }
-            a @ (Action::AssistantAnswer { .. }
-            | Action::AssistantAnswers { .. }
-            | Action::AssistantAsk(_)
-            | Action::AssistantSay { .. }
-            | Action::AssistantSettle { .. }) => {
-                answers.extend(send_answer(rt, client, tx, with_images(app, a)));
-            }
-            Action::AssistantSetting { scope, level, care } => {
-                let (c, tx) = (client.clone(), tx.clone());
-                rt.spawn(async move {
-                    let set = c
-                        .assistant_set(
-                            &scope,
-                            level.map_or(client::Field::Keep, client::Field::Set),
-                            care.map_or(client::Field::Keep, client::Field::Set),
-                        )
-                        .await;
-                    let msg = match set {
-                        // The view says what it did and what it covers.
-                        Ok(answer) => Msg::AssistantSettingStored {
-                            scope,
-                            level,
-                            care,
-                            answer,
-                        },
-                        Err(e) => {
-                            // Nothing was stored: what was sent must not show, or be stepped
-                            // from.
-                            let _ = tx.send(Msg::AssistantSettingFailed { scope, level, care });
-                            Msg::Done {
-                                text: format!("could not change the setting: {e:#}"),
-                                error: true,
-                                open: None,
-                            }
-                        }
-                    };
-                    let _ = tx.send(msg);
-                });
-            }
-            Action::AssistantPause(paused) => {
-                let c = client.clone();
-                spawn_assistant(rt, tx, "pause or resume", move || async move {
-                    c.assistant_pause(paused).await?;
-                    Ok(if paused {
-                        "paused: nothing is sent".to_owned()
-                    } else {
-                        "resumed".to_owned()
-                    })
-                });
-            }
-            Action::AssistantDriving { session_id, on } => {
-                let (c, tx) = (client.clone(), tx.clone());
-                rt.spawn(async move {
-                    let msg = match c.assistant_driving(&session_id, on).await {
-                        Ok(v) => Msg::AssistantDriving {
-                            on: v["driving"].as_bool().unwrap_or(on),
-                            session_id,
-                        },
-                        Err(e) => Msg::Done {
-                            text: format!("could not take over or hand back: {e:#}"),
-                            error: true,
-                            open: None,
-                        },
-                    };
-                    let _ = tx.send(msg);
-                });
-            }
-            Action::AssistantDismiss(id) => {
-                let c = client.clone();
-                let (done, wait) = tokio::sync::oneshot::channel::<()>();
-                dismissing.retain_mut(|(_, w)| {
-                    matches!(
-                        w.try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                    )
-                });
-                dismissing.push((id, wait));
-                spawn_assistant(rt, tx, "dismiss", move || async move {
-                    let sent = c.assistant_dismiss(id).await;
-                    drop(done);
-                    sent?;
-                    Ok("off the list · u to bring it back".to_owned())
-                });
-            }
-            Action::AssistantBringBack(id) => {
-                let c = client.clone();
-                let at = dismissing.iter().rposition(|(d, _)| *d == id);
-                let wait = at.map(|n| dismissing.remove(n).1);
-                spawn_assistant(rt, tx, "bring it back", move || async move {
-                    if let Some(w) = wait {
-                        let _ = w.await;
-                    }
-                    c.assistant_restore(id).await?;
-                    Ok("brought back".to_owned())
-                });
-            }
-            Action::AssistantConfirm(id) => {
-                let c = client.clone();
-                spawn_assistant(rt, tx, "confirm", move || async move {
-                    let v = c.assistant_confirm(id).await?;
-                    Ok(if v["kind"] == "would_reply" {
-                        "noted: it would have been right".to_owned()
-                    } else {
-                        "kept".to_owned()
-                    })
-                });
-            }
-            Action::AssistantDismissSuggestion { profile, project } => {
-                let c = client.clone();
-                spawn_assistant(rt, tx, "dismiss the suggestion", move || async move {
-                    c.assistant_dismiss_suggestion(&profile, &project).await?;
-                    Ok("suggestion dismissed".to_owned())
-                });
-            }
-            Action::AssistantUndo(id) => {
-                let c = client.clone();
-                spawn_assistant(rt, tx, "undo", move || async move {
-                    c.assistant_undo(id).await?;
-                    Ok("undone".to_owned())
-                });
-            }
-            Action::AssistantWrong { id, text } => {
-                let c = client.clone();
-                spawn_assistant(rt, tx, "mark it wrong", move || async move {
-                    c.assistant_wrong(id, text.as_deref()).await?;
-                    Ok("marked wrong".to_owned())
-                });
-            }
-            Action::AssistantLook(o) => {
-                let (c, tx, links) = (client.clone(), tx.clone(), app.links.clone());
-                rt.spawn(async move {
-                    let browser = |url: &str| crate::cli::client::open_browser(url);
-                    let (failed, opened) = assistant::looks::open(&c, links, &o, browser).await;
-                    let _ = tx.send(Msg::AssistantLooked {
-                        id: o.id,
-                        failed,
-                        opened,
-                    });
-                });
-            }
             Action::OpenUrl(url) if !links::shows_here(&url) => {
                 app.set_status("not opened: that file could run something", true, now);
             }
@@ -1124,9 +815,9 @@ fn ui_turns(
             app.hold_place(send.session_id(), now);
             send_place(rt, client, tx, send);
         }
-        // What was held long enough; opening a session leaves the page, so all of it then.
-        for a in app.held_due(now, attach.is_some()) {
-            answers.extend(send_answer(rt, client, tx, with_images(app, a)));
+        // What was held long enough, and all of it when a session opens.
+        for s in app.held_due(now, attach.is_some()) {
+            answers.push(send_dismissal(rt, client, tx, s));
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
@@ -1160,10 +851,7 @@ fn act_on(
         app.news_key(now);
     }
     match ev {
-        Event::Key(k) if k.kind == KeyEventKind::Release => {
-            app.assistant_key_up(k.code);
-            Action::None
-        }
+        Event::Key(k) if k.kind == KeyEventKind::Release => Action::None,
         Event::Key(_) | Event::Paste(_) | Event::Mouse(_) if app.has_linked() => Action::None,
         Event::Key(k) => {
             *moved = true;
@@ -1219,174 +907,35 @@ fn refuse_offline(action: Action, app: &App) -> Result<Action, String> {
     }
 }
 
-/// How the view ended: where new sessions go, when the assistant was last looked at, and a line
-/// for each answer and dismissal of the owner's that the server did not confirm.
+/// How the view ended: where new sessions go, and a line for each dismissal of the owner's that the
+/// server did not confirm.
 struct End {
     place: Option<String>,
-    seen: Option<u64>,
     unsent: Vec<String>,
 }
 
-/// `a` with the images its words name.
-fn with_images(app: &App, a: Action) -> (Action, assistant::Images) {
-    let images = app.images_with(&a);
-    (a, images)
-}
-
-/// An image of answer `id` could not be read: its words come back, as nothing goes without it.
-fn unread(id: i64, text: String, e: &anyhow::Error) -> Msg {
-    Msg::AssistantRestore {
-        id,
-        text,
-        reason: assistant::unread_image(e),
-        unconfirmed: false,
-    }
-}
-
-/// Send one of the owner's answers (or more words for an answered session), ask what became of
-/// one, or dismiss a flag; what comes of it is a message. `None` for any other action.
-fn send_answer(
+/// Dismiss the flag that `s` shows; what comes of it is a [`Msg::Dismissed`].
+fn send_dismissal(
     rt: &Tasks,
     client: &Client,
     tx: &Sender<Msg>,
-    (a, images): (Action, assistant::Images),
-) -> Option<tokio::task::JoinHandle<()>> {
+    s: FleetSession,
+) -> tokio::task::JoinHandle<()> {
     let (c, tx) = (client.clone(), tx.clone());
-    Some(match a {
-        Action::AssistantAnswer { id, text, force } => rt.spawn(async move {
-            let images = match clipboard::load(&images) {
-                Ok(images) => images,
-                Err(e) => {
-                    let _ = tx.send(unread(id, text, &e));
-                    return;
-                }
-            };
-            let msg = match c.assistant_answer(id, &text, &images, force).await {
-                Ok(v) => answer_went(id, 1, &v),
-                Err(e) => answer_failed(id, text, force, &e),
-            };
-            let _ = tx.send(msg);
-        }),
-        Action::AssistantAnswers {
-            id,
-            answers,
-            text,
-            force,
-        } => rt.spawn(async move {
-            let images = match clipboard::load(&images) {
-                Ok(images) => images,
-                Err(e) => {
-                    let _ = tx.send(unread(id, text, &e));
-                    return;
-                }
-            };
-            let msg = match c.assistant_answers(id, &answers, &images, force).await {
-                Ok(v) => answer_went(id, answers.len(), &v),
-                Err(e) => answer_failed(id, text, force, &e),
-            };
-            let _ = tx.send(msg);
-        }),
-        Action::AssistantSay {
-            id,
+    let session_id = s.info.session_id;
+    let since = s.info.needs_you.map(|f| f.since);
+    rt.spawn(async move {
+        let error = match c.dismiss_flag(&session_id, since).await {
+            Ok((_, r)) if r.ok => None,
+            Ok((m, r)) => Some(r.error.unwrap_or_else(|| format!("{m} refused it"))),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        let _ = tx.send(Msg::Dismissed {
             session_id,
-            text,
-        } => rt.spawn(async move {
-            let images = match clipboard::load(&images) {
-                Ok(images) => images,
-                Err(e) => {
-                    let _ = tx.send(unread(id, text, &e));
-                    return;
-                }
-            };
-            let msg = match c.reply(&session_id, &text, &images).await {
-                Ok((_, r)) if r.ok => Msg::AssistantSent { id, in_front: None },
-                Ok((m, r)) => say_refused(id, text, &m, r.error),
-                Err(e) => answer_failed(id, text, true, &e),
-            };
-            let _ = tx.send(msg);
-        }),
-        Action::AssistantAsk(id) => rt.spawn(async move {
-            let end = match c.assistant_ask(id).await {
-                Ok(_) => assistant::AskEnd::Asked,
-                Err(e) => assistant::ask_failed(&e),
-            };
-            let _ = tx.send(Msg::AssistantAsked { id, end });
-        }),
-        Action::AssistantSettle { id, text } => rt.spawn(async move {
-            let item = c.assistant_item(id).await.ok();
-            let _ = tx.send(settled(id, item.as_ref(), &text));
-        }),
-        Action::DismissFlag(s) => {
-            let id = s.info.session_id.clone();
-            let since = s.info.needs_you.as_ref().map(|f| f.since);
-            rt.spawn(async move {
-                let error = match c.dismiss_flag(&id, since).await {
-                    Ok((_, r)) if r.ok => None,
-                    Ok((m, r)) => Some(r.error.unwrap_or_else(|| format!("{m} refused it"))),
-                    Err(e) => Some(format!("{e:#}")),
-                };
-                let _ = tx.send(Msg::Dismissed {
-                    session_id: id,
-                    since,
-                    error,
-                });
-            })
-        }
-        _ => return None,
+            since,
+            error,
+        });
     })
-}
-
-/// What the server's `v` says of answer `id`, given to `n` questions.
-fn answer_went(id: i64, n: usize, v: &serde_json::Value) -> Msg {
-    let in_front = v["in_front"].as_str().map(str::to_owned);
-    match v["sent_as"].as_str() {
-        // A bare "later" to a job that was put off already: nothing went.
-        Some("kept") => Msg::AssistantKept { id },
-        Some("message") if n > 1 => Msg::AssistantSentAsOne { id, in_front },
-        _ => Msg::AssistantSent { id, in_front },
-    }
-}
-
-/// The words `text` to a session that `machine` answered with `error`: it did not take them, or
-/// has them and could not wake the session.
-fn say_refused(id: i64, text: String, machine: &str, error: Option<String>) -> Msg {
-    let error = error.unwrap_or_else(|| format!("{machine} refused it"));
-    if is_queued(&error) {
-        return Msg::AssistantQueued { id };
-    }
-    Msg::AssistantRestore {
-        id,
-        text,
-        reason: error,
-        unconfirmed: false,
-    }
-}
-
-/// Whether a session's machine says that it has the words and could not wake it.
-fn is_queued(error: &str) -> bool {
-    error.contains(crate::fleet::claude::actions::REPLY_QUEUED)
-}
-
-/// What the server's `item` (`None`: it could not be asked) says of the answer `text` to it.
-fn settled(id: i64, item: Option<&serde_json::Value>, text: &str) -> Msg {
-    let arrived = item.and_then(|i| answer_arrived(i, text));
-    // Answered, and by what is not kept: asking again tells no more.
-    if arrived.is_none() && item.is_some_and(|i| i["resolution"].is_string()) {
-        return Msg::AssistantCantSay { id };
-    }
-    Msg::AssistantSettled { id, arrived }
-}
-
-/// Whether `item` (as the server has it now) carries `text` as the owner's answer; `None` while
-/// it is still open, or when it was answered in a profile that keeps no text: by whom and with
-/// what, nobody can say.
-fn answer_arrived(item: &serde_json::Value, text: &str) -> Option<bool> {
-    let resolution = item["resolution"].as_str()?;
-    if resolution != "answered" {
-        return Some(false);
-    }
-    let said = item["owner_text"].as_str()?;
-    Some(said.trim() == text.trim())
 }
 
 /// Send one reorder; its answer comes back as [`Msg::Placed`].
@@ -1549,123 +1098,6 @@ fn spawn_change(
     })
 }
 
-/// Read what Assistant mode and the list header need: the overview, and the projects when
-/// asked for.
-async fn fetch_assistant(
-    c: &Client,
-    req: assistant::Request,
-) -> anyhow::Result<assistant::Fetched> {
-    let profile = req.profile.as_deref();
-    let (overview, projects) =
-        tokio::try_join!(c.assistant_overview(Some(req.since), profile), async {
-            match req.projects {
-                true => c.assistant_projects(profile).await.map(Some),
-                false => Ok(None),
-            }
-        })?;
-    Ok(assistant::Fetched {
-        version: req.version,
-        seq: req.seq,
-        profile: req.profile,
-        overview: serde_json::from_value(overview).context("decode the assistant's overview")?,
-        projects: projects
-            .map(serde_json::from_value)
-            .transpose()
-            .context("decode the assistant's projects")?,
-    })
-}
-
-/// What the item card shows beyond the lists: the item as the server has it now and its
-/// session's latest activity (the tail of its conversation is fetched on its own). Any failing
-/// leaves the card with what the lists gave it.
-async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardFetched {
-    let (item, recent) = tokio::join!(
-        c.assistant_item(req.id),
-        c.assistant_activity(
-            Some(assistant::CARD_RECENT_FETCH),
-            Some(&req.session_id),
-            req.profile.as_deref()
-        )
-    );
-    assistant::CardFetched {
-        id: req.id,
-        item: item.ok().and_then(|v| serde_json::from_value(v).ok()),
-        recent: recent
-            .ok()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default(),
-    }
-}
-
-/// What an answer that did not go through becomes: its words back on their decision with why.
-/// A 409 that `force` gets past (the session moved on, or could not be checked) can be sent
-/// anyway from there, asked once: an answer sent with `force` is never asked about again.
-fn answer_failed(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg {
-    let refused = crate::fleet::retry::refused(e);
-    if let Some(reason) = refused
-        .filter(|r| !force && r.status == reqwest::StatusCode::CONFLICT)
-        .and_then(|r| assistant::force_reason(&r.message))
-    {
-        return Msg::AssistantConflict { id, text, reason };
-    }
-    if refused.is_some_and(|r| is_queued(&r.message)) {
-        return Msg::AssistantQueued { id };
-    }
-    // Once the server had it, it may still be delivering it (a reply waits on the session's
-    // machine): only a refusal, or never having reached the server, is a plain "not sent".
-    let connected = !e.chain().any(|c| {
-        c.downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_connect)
-    });
-    let unconfirmed = match refused {
-        Some(r) => r.status == reqwest::StatusCode::GATEWAY_TIMEOUT,
-        None => connected,
-    };
-    let reason = match refused {
-        Some(r) if r.message.contains("already resolved") => assistant::ALREADY.to_owned(),
-        Some(r) if r.code.as_deref() == Some("answered_first") => {
-            "answered in the session first".to_owned()
-        }
-        Some(r) if r.code.as_deref() == Some("hidden_label") => {
-            "part of that label is hidden: answer in your own words".to_owned()
-        }
-        _ if unconfirmed => assistant::UNCONFIRMED.to_owned(),
-        Some(r) => r.message.lines().next().unwrap_or_default().to_owned(),
-        None => "can't reach the fleet server".to_owned(),
-    };
-    Msg::AssistantRestore {
-        id,
-        text,
-        reason,
-        unconfirmed,
-    }
-}
-
-/// Run an assistant action; its answer is `ok` (shown) or an error that says what could not be
-/// done and why, in the server's words.
-fn spawn_assistant<F, Fut>(rt: &Tasks, tx: &Sender<Msg>, what: &'static str, call: F)
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = anyhow::Result<String>> + Send + 'static,
-{
-    let tx = tx.clone();
-    rt.spawn(async move {
-        let msg = match call().await {
-            Ok(text) => Msg::Done {
-                text,
-                error: false,
-                open: None,
-            },
-            Err(e) => Msg::Done {
-                text: format!("could not {what}: {e:#}"),
-                error: true,
-                open: None,
-            },
-        };
-        let _ = tx.send(msg);
-    });
-}
-
 /// Make each PR number and file reference on screen an OSC 8 hyperlink by writing it again over
 /// itself (ratatui has no hyperlinks of its own); the cursor is left where the frame put it.
 fn paint_links(links: &[ui::Link]) -> io::Result<()> {
@@ -1687,9 +1119,6 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
         }
         if l.bold {
             crossterm::queue!(out, SetAttribute(Attribute::Bold))?;
-        }
-        if l.underlined {
-            crossterm::queue!(out, SetAttribute(Attribute::Underlined))?;
         }
         // The same `id` on each row of one broken over rows: the terminal takes them for one.
         let id = links.iter().position(|o| o.url == l.url).unwrap_or(0);
@@ -1716,9 +1145,9 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
     let mut listed = false;
     while let Ok(m) = rx.try_recv() {
         match m {
-            Msg::Listed(mut arrived) => {
+            Msg::Listed(arrived) => {
                 app.connected = true;
-                app.sessions_passed(std::mem::take(&mut arrived.passed), now);
+                app.sessions_passed(&arrived.gone, now);
                 if let Some(s) = newest.take(&arrived) {
                     app.set_snapshot(s);
                     listed = true;
@@ -1774,55 +1203,6 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                 query,
                 files,
             } => app.files_answered(session_id, query, files),
-            Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
-            Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
-            Msg::AssistantCard(fetched) => app.assistant_card_loaded(*fetched),
-            Msg::AssistantLooked { id, failed, opened } => app.assistant_looked(id, failed, opened),
-            Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
-            Msg::AssistantPeek { id, peek } => app.assistant_card_peek(id, peek.map(|p| *p)),
-            Msg::AssistantSettingStored {
-                scope,
-                level,
-                care,
-                answer,
-            } => {
-                app.assistant_setting_said(&scope, level, care, &answer, now);
-                app.assistant_setting_stored(&scope, level, care);
-            }
-            Msg::AssistantSettingFailed { scope, level, care } => {
-                app.assistant_setting_failed(&scope, level, care);
-            }
-            Msg::AssistantSent { id, in_front } => {
-                app.assistant_sent_with(id, in_front);
-                app.assistant_sent(id, now);
-            }
-            Msg::AssistantKept { id } => app.assistant_kept(id, now),
-            Msg::AssistantSentAsOne { id, in_front } => {
-                app.assistant_sent_with(id, in_front);
-                app.assistant_sent_as_one(id, now);
-            }
-            Msg::AssistantAsked { id, end } => app.assistant_asked(id, end, now),
-            Msg::AssistantRestore {
-                id,
-                text,
-                reason,
-                unconfirmed,
-            } => app.assistant_restore(id, text, reason, unconfirmed, now),
-            Msg::AssistantQueued { id } => app.assistant_queued(id, now),
-            Msg::AssistantCantSay { id } => app.assistant_cant_say(id),
-            Msg::AssistantSettled { id, arrived } => app.assistant_settled(id, arrived, now),
-            Msg::AssistantConflict { id, text, reason } => {
-                app.assistant_conflict(id, text, reason, now);
-            }
-            Msg::AssistantDriving { session_id, on } => {
-                app.assistant_driving(&session_id, on);
-                let text = if on {
-                    "you have the session: the assistant leaves it alone"
-                } else {
-                    "handed the session back to the assistant"
-                };
-                app.set_status(text, false, now);
-            }
             Msg::PromptRead { id, got } => app.ask_read(&id, got, now),
             Msg::PromptAnswered {
                 answer,
