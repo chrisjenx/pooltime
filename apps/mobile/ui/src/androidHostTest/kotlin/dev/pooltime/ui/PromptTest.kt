@@ -448,6 +448,33 @@ class PromptTest {
         shot("not-whole-more")
     }
 
+    /** Cut, and something hidden: [gap] is what a newer agent says of it, or an older one. */
+    private fun cutAndHidden(gap: String, why: String) {
+        standing = prompt(
+            "p1", (1..60).joinToString("\n") { if (it == 2) "TOKEN=••• ./sync" else if (it == 23) "rm -rf dist" else "echo step $it" }, more = ""","gap":"$gap"""", allowable = false,
+            inCommand = ""","deletes":[23]""", fields = "," + field("content", "x".repeat(32_000)),
+        )
+        show()
+        shown(why)
+        rule.onNodeWithText("At least 1 line deletes: 23").assertIsDisplayed()
+        rule.onNodeWithText("Lines 1–8 of at least 60").assertIsDisplayed()
+        rule.onNodeWithText("Also: content").assertIsDisplayed()
+        denyReady()
+        noAllow()
+        assertFalse(koin.koin.get<Prompts>().allow("cards", "p1", "d-p1"))
+        rule.onNodeWithText("Deny").performClick()
+        until("sent") { answers.size == 1 }
+        assertTrue(answers.single().endsWith(""""decision":"deny"}"""))
+    }
+
+    @Test
+    fun cutWithSomethingHiddenFromANewerAgent() =
+        cutAndHidden("cut", "Too long to show or check whole, and something like a password may be hidden: allow it at a terminal.")
+
+    @Test
+    fun cutWithSomethingHiddenFromAnOlderAgent() =
+        cutAndHidden("hidden", "Something like a password in it is hidden: allow it at a terminal.")
+
     @Test
     fun aFieldThatIsntTheMainOneIsNamedAboveItsStart() {
         standing = prompt("p1", "", more = ""","gap":"hidden"""", allowable = false).replace(field("command", ""), field("items", "[1,2]", "array") + "," + field("n", "1", "number"))

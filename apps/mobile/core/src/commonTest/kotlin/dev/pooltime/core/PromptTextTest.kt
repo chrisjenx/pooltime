@@ -232,6 +232,18 @@ class PromptTextTest {
         assertTrue(said.drop(1).none { "check" in it }, "of the others all came")
     }
 
+    /** A newer agent says `cut` of one that has something hidden as well, an older one only `hidden`. */
+    @Test
+    fun oneThatIsCutAndHasSomethingHiddenSaysBoth() {
+        fun of(gap: String, text: String = "TOKEN=••• ./sync", name: String = "command") =
+            prompt(input = listOf(PromptField(name, "string", text, deletes = listOf(9)), PromptField("content", "string", "x".repeat(32_000))), allowable = false, gap = gap)
+        assertEquals("Too long to show or check whole, and something like a password may be hidden: allow it at a terminal.", gapLine(of("cut")))
+        assertEquals(gapLine(of("cut")), gapLine(of("cut", "ls", "TOKEN=•••")), "in a name")
+        assertEquals("Too long to show or check whole: allow it at a terminal.", gapLine(of("cut", "echo • a")))
+        assertEquals("Something like a password in it is hidden: allow it at a terminal.", gapLine(of("hidden")))
+        for (gap in listOf("cut", "hidden")) assertEquals("At least 1 line deletes: 9", deletesLine(of(gap)))
+    }
+
     @Test
     fun oneAllowedLatelyIsSaid() {
         fun of(times: Int, ago: Long?) = beforeLine(prompt(before = AskedBefore(times, ago?.let { 10_000_000 - it })), 10_000_000)

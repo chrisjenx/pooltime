@@ -249,7 +249,7 @@ fun linesLine(p: PermissionPrompt, shown: List<PromptLine>, all: List<PromptLine
 
 /**
  * Whether only a part of [p] may have come, and only that part was looked through for what deletes.
- * Of one with something hidden in it the server doesn't say so: its size does.
+ * Of one with something hidden in it an older agent doesn't say so: its size does.
  */
 private fun cut(p: PermissionPrompt): Boolean =
     !p.allowable && (p.gap == "cut" || p.input.sumOf { it.text.encodeToByteArray().size } > CUT_FROM)
@@ -314,10 +314,16 @@ fun hintLine(p: PermissionPrompt): String? {
     return if (out.isEmpty()) null else "Look closely: ${out.joinToString("; ")}."
 }
 
+/** Whether the server's mask for a password stands in [p]: of one that is cut, too, it doesn't say so otherwise. */
+private fun masked(p: PermissionPrompt): Boolean =
+    MASK in p.tool || MASK in p.cwd || MASK in p.agent.orEmpty() || p.input.any { MASK in it.name || MASK in it.text }
+
+private const val MASK = "•••"
+
 /** Why [p] can't be allowed from here; null when it can. */
 fun gapLine(p: PermissionPrompt): String? = if (p.allowable) null else when (p.gap) {
     // The server looks for what deletes only in what it sends, and of this one it doesn't send all.
-    "cut" -> "Too long to show or check whole"
+    "cut" -> "Too long to show or check whole" + if (masked(p)) ", and something like a password may be hidden" else ""
     "hidden" -> "Something like a password in it is hidden"
     "unseen" -> "It has characters that don’t show"
     else -> "Not all of it can be shown"
