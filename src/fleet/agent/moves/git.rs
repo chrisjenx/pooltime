@@ -1079,6 +1079,25 @@ pub fn unlock_left(top: &Path) -> Result<()> {
     run(top, &["worktree", "unlock", t]).map(drop)
 }
 
+/// Let go of the lock on the worktree `top` of a session that moved away, so that git can remove
+/// it: pooltime's own, or one for processes that are gone (Claude Code locks a session's worktree
+/// in its process's name and leaves the lock when the session is stopped). A process that still
+/// runs, or a lock somebody set by hand, keeps the worktree: an error that says so.
+pub fn unlock_to_remove(top: &Path) -> Result<()> {
+    use crate::fleet::agent::cleanup::live;
+    let Some(why) = lock_reason(top)? else {
+        return Ok(());
+    };
+    if why != LEFT_LOCK && !live::lock_stale(Some(&why), &live::pid_alive) {
+        if live::lock_pids(&why).is_empty() {
+            bail!("its worktree is locked by hand ({why})");
+        }
+        bail!("a running process uses its worktree ({why})");
+    }
+    let t = top.to_str().context("a worktree path that isn't UTF-8")?;
+    run(top, &["worktree", "unlock", t]).map(drop)
+}
+
 /// Why the session can't return to its `home` checkout with the incoming `state` (`None`: it
 /// can). It can when the checkout is still a checkout of `repo` on the same HEAD and branch, its
 /// work tree (tracked and untracked, not-ignored files) is exactly what was kept when it left,

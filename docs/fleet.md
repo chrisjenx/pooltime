@@ -2417,17 +2417,20 @@ record on each agent, so a restart of either carries on or aborts cleanly.
 
    A cleanup that fails (a busy background service, a file in use) is tried three times, about a
    minute in all (after 20 seconds, then 40), each try checking again that the worktree still
-   holds only what the move carried. Meanwhile the row says `cleaning up here failed (try 1 of 3;
-   trying again in 20 s): <why>`. Then the move is done, the old copy (its stopped job, its
-   worktree) stays, and the row says "the session's old copy here is kept: <why>; remove it by
-   hand (claude rm <job> on <machine>)". Its work is in the moved ref either way. The session
+   holds only what the move carried. Meanwhile the row says `cleaning up on <machine> failed (try 1
+   of 3; trying again in 20 s): <why>`. The lock Claude Code leaves on a stopped session's worktree
+   (it names a process that is gone) doesn't count; one for a process that still runs, or set by
+   hand, keeps the worktree. Then the move is done, the old copy (its stopped job, its
+   worktree) stays, and the row says "old copy kept on <machine>: <why>; remove it by
+   hand (claude rm <job> on <machine>)". The agent there tries again each time it starts, after an
+   update say. Its work is in the moved ref either way. The session
    stays marked as moved on the source, so nothing there restarts the old copy (a reply, a stop,
    pooltime's remove) or claims its row back; the owner gets one "Old copy kept" push (held like
    the others while you are at a view); and the server keeps the move's record for as long as the
    copy is there, with the session's newest move (which names the machine holding it, so a later
    move on keeps its place). A move back to that machine is refused until it is gone. Once the job
-   is removed by hand, the source's next report says so ("the session's old copy here was
-   removed"), the marker goes, and the record is forgotten a week later like any other. The server
+   is removed by hand, the source's next report says so ("old copy removed from
+   <machine>"), the marker goes, and the record is forgotten a week later like any other. The server
    also lets go of the copy when the source reports without that move any more (its agent's state
    was wiped) or leaves the fleet (its token revoked).
 
