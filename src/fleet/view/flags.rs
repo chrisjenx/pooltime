@@ -204,6 +204,12 @@ impl App {
         self.dismissing.retain(|d| d.refused.is_none());
     }
 
+    /// No dismissal is held, or waits for the fleet.
+    pub(super) fn flags_settled(&self, now: Instant) -> bool {
+        let sent = |d: &Dismissal| matches!(d.way, Way::Sent(at) if !within(Some(at), now, GRACE));
+        self.dismissals.iter().all(sent) && self.dismissing.iter().all(|d| d.refused.is_some())
+    }
+
     /// What to print after the view closed: a line for each dismissal the server did not confirm.
     pub(super) fn flags_unsent(&self) -> Vec<String> {
         let line = |name: &str, flag: &NeedsYou, why: &str| {

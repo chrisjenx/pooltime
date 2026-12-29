@@ -133,6 +133,8 @@ struct LinksInner {
     slots: Mutex<Slots>,
     /// The pages of the view's own ([`Links::page`]), the newest last.
     pages: Mutex<Vec<(u64, String)>>,
+    /// When a browser last asked for a file.
+    served: Mutex<Option<Instant>>,
     /// How many listeners were started (the tests count them).
     #[cfg(test)]
     listens: std::sync::atomic::AtomicUsize,
@@ -209,6 +211,7 @@ impl Links {
                 how,
                 slots: Mutex::new(Slots::default()),
                 pages: Mutex::default(),
+                served: Mutex::default(),
                 #[cfg(test)]
                 listens: Default::default(),
             }),
@@ -219,6 +222,16 @@ impl Links {
     #[cfg(test)]
     pub fn fixed(prefix: &str) -> Links {
         Links::with(How::Fixed(prefix.to_owned()))
+    }
+
+    /// Whether a page or file from here may still be open in the browser: one was asked for in the
+    /// last [`GRACE`].
+    pub(super) fn in_use(&self, now: Instant) -> bool {
+        super::app::within(
+            *self.inner.served.lock().unwrap_or_else(|e| e.into_inner()),
+            now,
+            GRACE,
+        )
     }
 
     /// Where a remote `session`'s files on `machine` link to, its relative paths joined to
@@ -376,6 +389,7 @@ impl Links {
 impl LinksInner {
     /// `session`'s listener on `machine` was just used: it is the most recently used, and seen.
     fn touch(&self, machine: &str, session: &str, now: Instant) {
+        *self.served.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         let Ok(mut slots) = self.slots.lock() else {
             return;
         };
@@ -1722,7 +1736,9 @@ mod tests {
         for i in 0..MAX_ORIGINS {
             l.base_at("mini", &format!("s-{i}"), t0).unwrap();
         }
+        assert!(!l.in_use(t0), "made, not opened");
         l.inner.touch("mini", "s-0", t0 + GRACE);
+        assert!(l.in_use(t0 + GRACE) && !l.in_use(t0 + GRACE * 2));
         l.keep([], [], t0 + GRACE);
         assert_eq!(
             l.open_bases(),

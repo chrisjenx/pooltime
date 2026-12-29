@@ -2632,6 +2632,51 @@ fn default_session_colours_reach_every_machine_under_its_own_home() {
 }
 
 #[test]
+fn colours_wait_for_a_command_that_holds_the_lock_on_agent_toml() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fx();
+    let at = |i: usize, rel: &str| f.homes[i].join(rel).display().to_string();
+    let lap = agent_toml(&f, 0, &[(at(0, "git/app"), "green")]);
+    // The mini has a colour of its own and never agreed on colours before: what it pushes would win.
+    let mini = agent_toml(&f, 1, &[(at(1, "git/web"), "cyan")]);
+    // A file that is too open: the write makes it private (it holds the machine's token).
+    std::fs::set_permissions(&mini, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (mut a, mut b) = (engine(&f, 0, false), engine(&f, 1, false));
+    pass(&f, &mut a);
+    // A command is changing agent.toml, for longer than the tries a file gets: the agent doesn't wait, writes
+    // nothing, and doesn't give up either (a machine that gave up would push its own list, and win).
+    let fleet = mini.parent().unwrap();
+    let held = super::super::config::AgentConfig::lock(fleet)
+        .unwrap()
+        .unwrap();
+    let before = std::fs::read(&mini).unwrap();
+    for _ in 0..4 {
+        pass(&f, &mut b);
+    }
+    assert_eq!(std::fs::read(&mini).unwrap(), before);
+    assert_eq!(colors_of(&mini).len(), 1);
+    // Let go: the next passes do it, on both machines.
+    drop(held);
+    for _ in 0..2 {
+        pass(&f, &mut b);
+        pass(&f, &mut a);
+    }
+    for (i, file) in [(0, &lap), (1, &mini)] {
+        let c = colors_of(file);
+        assert_eq!(
+            c.get(&at(i, "git/app")).map(String::as_str),
+            Some("green"),
+            "{i}: the fleet's colours are not lost"
+        );
+        assert_eq!(c.len(), 2, "{i}: {c:?}");
+    }
+    assert_eq!(
+        std::fs::metadata(&mini).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
 fn a_machine_with_no_colours_takes_the_fleets() {
     let f = fx();
     let lap = agent_toml(
