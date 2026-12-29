@@ -1520,6 +1520,20 @@ mod tests {
         assert!(rig.list().is_empty());
     }
 
+    /// A hook that prints its answer exits at once, which closes its end before the agent has read its
+    /// word. The next beat to it fails, and must not end the wait: the agent takes that word.
+    #[tokio::test(start_paused = true)]
+    async fn a_beat_to_a_hook_that_has_closed_does_not_end_the_wait_beside_it() {
+        let (agent, hook) = UnixStream::pair().unwrap();
+        drop(hook);
+        let (_read, write) = agent.into_split();
+        let write = tokio::sync::Mutex::new(write);
+        // The clock is held: it moves on when nothing else can, so every beat is due, and fails.
+        let ended =
+            tokio::time::timeout(Duration::from_secs(60), super::super::dialogs::beat(&write));
+        assert!(ended.await.is_err(), "the wait ended with the beat");
+    }
+
     #[tokio::test]
     async fn a_subagents_prompt_makes_its_session_one_that_needs_input() {
         let rig = Rig::new().await;
