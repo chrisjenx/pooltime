@@ -223,6 +223,11 @@ For anything the user sees: the terminal view, the phone app, the Assistant.
    `ux:check-missed` as well when the reviewer in step 4 had not found it. A look
    that brings no feedback is the signal: the owner keeps checking until the record is close to perfect, and only
    they decide when that stops.
+   One exception, which the owner decided: when the built screens match the pictures they approved but for small
+   differences, the project's assistant decides that it merges without another look. The session shows the
+   assistant the built pictures beside the approved ones and names every difference; the owner hears of them on
+   the assistant's list. Label it `ux:assistant`, not `ux:no-feedback`: the owner has not looked. Anything larger,
+   anything they never saw a picture of, or a project without an assistant: they look.
 6. **Feedback given twice becomes a test**, written as a table over every case, not only the one reported.
 
 ## Finished sessions
@@ -255,9 +260,9 @@ knows: a test pins each current text and fails when it changes, saying where the
 ## Releasing
 
 A merged change to pooltime is released and installed without asking the owner again, unless it is
-a breaking change. "Again" means after their look at a visible change ("UI changes", step 5), which
-still comes before the merge. An update that could take the pool down while the owner is away still
-waits for them.
+a breaking change. "Again" means after their look at a visible change, or the assistant's decision in its
+place ("UI changes", step 5), which still comes before the merge. An update that could take the pool down
+while the owner is away still waits for them.
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please)
 (`release-please-config.json`, `.release-please-manifest.json`); nobody edits versions or
