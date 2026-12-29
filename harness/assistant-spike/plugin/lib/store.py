@@ -328,7 +328,7 @@ class Store:
                 continue  # a part of one of its jobs, also when the owner gave it several
             had = [r for r in data["requests"] if name in r["who"] and (r["parent"] or r["id"]) != top]
             if had:
-                raise Refused(f"{name} has its job: {had[0]['id']} {had[0]['title']}. One session, one job: start a new session for this. "
+                raise Refused(f"{name} {'has done its job' if all(r['done_at'] for r in had) else 'has its job'}: {had[0]['id']} {had[0]['title']}. One session, one job, so the owner wants it: start a new session for this. "
                               f"Only if this is needed for that job, or was broken by it: `asks set {request['id']} parent={had[0]['parent'] or had[0]['id']} who={name}`.")
 
     def undone(self, rid, stage, why):
