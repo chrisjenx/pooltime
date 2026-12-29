@@ -1049,11 +1049,8 @@ impl Registry {
         found.next().is_none().then_some(first)
     }
 
-    /// The id that `s` on `machine` takes messages under: the one its process runs with, which a
-    /// `/clear` or a move changes. A sleeping one is started by its own id. `None` when another
-    /// session goes by that id: it would get what is meant for `s`.
-    pub fn runs_as(&self, machine: &str, s: &SessionInfo) -> Option<String> {
-        let report = &self.machines.get(machine)?.report;
+    /// The process of `s` on `machine`, as it says itself.
+    fn peer(&self, machine: &str, s: &SessionInfo) -> Option<&PeerEntry> {
         let its = |p: &&PeerEntry| {
             let same = match s.job_id.is_empty() || p.job_id.is_empty() {
                 true => s.is(&p.session_id),
@@ -1061,7 +1058,22 @@ impl Registry {
             };
             same && s.profile.as_ref() == Some(&p.profile)
         };
-        let peer = report.peers.iter().find(its).filter(|_| s.status.is_some());
+        let peers = &self.machines.get(machine)?.report.peers;
+        peers.iter().find(its).filter(|_| s.status.is_some())
+    }
+
+    /// The turn of `s` on `machine` is over and only a command it left in the background runs. What
+    /// `claude agents` lists calls that `busy`, as it does a turn; the process itself says `shell`.
+    pub fn only_waits(&self, machine: &str, s: &SessionInfo) -> bool {
+        self.peer(machine, s).is_some_and(|p| p.status == "shell")
+    }
+
+    /// The id that `s` on `machine` takes messages under: the one its process runs with, which a
+    /// `/clear` or a move changes. A sleeping one is started by its own id. `None` when another
+    /// session goes by that id: it would get what is meant for `s`.
+    pub fn runs_as(&self, machine: &str, s: &SessionInfo) -> Option<String> {
+        let report = &self.machines.get(machine)?.report;
+        let peer = self.peer(machine, s);
         let id = peer.map_or(&s.session_id, |p| &p.session_id);
         let others = |o: &&SessionInfo| o.session_id != s.session_id && o.profile == s.profile;
         let taken = (report.sessions.iter().filter(others)).any(|o| o.session_id == *id)

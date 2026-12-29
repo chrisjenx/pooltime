@@ -10,6 +10,7 @@ use super::cleanup::claims::By;
 use crate::fleet::git::{git, git_out};
 use crate::util::human_duration;
 
+mod leftover;
 mod lost;
 
 pub use lost::{Lost, LOST};
@@ -24,7 +25,7 @@ pub struct Worktree {
     pub path: PathBuf,
     pub branch: Option<String>,
     pub locked: bool,
-    /// Uncommitted changes or untracked files.
+    /// Uncommitted changes or untracked files, but for [`leftover`]s.
     pub dirty: bool,
     /// Commits on HEAD that no remote ref has.
     pub unpushed: bool,
@@ -344,7 +345,11 @@ pub fn keep_reasons(
 pub fn removal_reason(wt: &Worktree, idle: Option<Duration>) -> String {
     if wt.lost.is_some() {
         return format!(
-            "only empty folders, which git no longer knows, idle {}",
+            "only {}, which git no longer knows, idle {}",
+            match wt.lost {
+                Some(Lost::Output) => "build output",
+                _ => "empty folders",
+            },
             idle.map_or_else(|| "?".to_owned(), human_duration)
         );
     }
@@ -488,18 +493,15 @@ fn inspect(
     default_branch: Option<String>,
 ) -> Worktree {
     let wt = &e.path;
-    let status = git_out(
-        wt,
-        &[
-            "status",
-            "--porcelain",
-            "--ignored=matching",
-            "--untracked-files=normal",
-        ],
-    );
-    let dirty = status.as_deref().is_none_or(|s| dirty_or_local(wt, s));
+    let status = status(wt);
+    let mut budget = Budget::default();
+    let uncommitted =
+        (status.as_deref()).is_none_or(|s| uncommitted(wt, repo_path, s, &mut budget));
+    let local_files =
+        (status.as_deref()).is_some_and(|s| local_files(wt, repo_path, s).next().is_some());
+    let dirty = uncommitted || local_files;
     let ignored_local = match status.as_deref() {
-        Some(s) => ignored_dirs_hold_local(wt, s, IGNORED_WALK_BUDGET),
+        Some(s) => ignored_dirs_hold_local(wt, repo_path, s, budget),
         None => Some(IGNORED_UNSEARCHABLE),
     };
     let unpushed = git_out(
@@ -547,10 +549,10 @@ fn inspect(
         repo_path: repo_path.to_path_buf(),
         touched: last_touched(wt),
         edited: dirty
-            .then(|| last_edited(wt, status.as_deref().unwrap_or_default()))
+            .then(|| last_edited(wt, repo_path, status.as_deref().unwrap_or_default()))
             .flatten(),
-        local_files: (status.as_deref()).is_some_and(|s| local_files(wt, s).next().is_some()),
-        uncommitted: status.as_deref().is_none_or(uncommitted),
+        local_files,
+        uncommitted,
         path: e.path.clone(),
         branch: e.branch,
         locked: e.locked,
@@ -561,23 +563,48 @@ fn inspect(
     }
 }
 
-/// Whether `git status --porcelain --ignored=matching` output means the worktree must be kept:
-/// any change or untracked file, or a git-ignored file that holds this machine's own setup or
-/// secrets (`.env*`, local Claude settings, `local.properties`), which removal would lose.
-fn dirty_or_local(wt: &Path, status: &str) -> bool {
-    uncommitted(status) || local_files(wt, status).next().is_some()
+/// What git says is changed, untracked or ignored in `wt`.
+fn status(wt: &Path) -> Option<String> {
+    git_out(
+        wt,
+        &[
+            "status",
+            "--porcelain",
+            "--ignored=matching",
+            "--untracked-files=normal",
+        ],
+    )
 }
 
-/// Whether `git status --porcelain --ignored=matching` output lists a change or untracked file.
-fn uncommitted(status: &str) -> bool {
+/// Whether [`status`] lists a change or an untracked file that is no [`leftover`]. `main` is the
+/// main checkout.
+fn uncommitted(wt: &Path, main: &Path, status: &str, budget: &mut Budget) -> bool {
     let mut lines = status.lines().filter(|l| !l.trim().is_empty());
-    lines.any(|l| !l.starts_with("!! "))
+    lines.any(|l| match l.strip_prefix("?? ") {
+        // A quoted name (unusual characters): don't guess what it is.
+        Some(rel) if !rel.starts_with('"') => {
+            let path = wt.join(rel.trim_end_matches('/'));
+            !leftover::only_leftovers(wt, main, &path, budget)
+        }
+        _ => !l.starts_with("!! "),
+    })
 }
 
-/// The files of this machine's own that git ignores, in that output.
-fn local_files<'a>(wt: &'a Path, status: &'a str) -> impl Iterator<Item = &'a str> {
+/// The files of this machine's own that git ignores, in that output: `.env*`, local Claude
+/// settings, `local.properties`, which removal would lose, unless the main checkout has the same.
+fn local_files<'a>(wt: &'a Path, main: &'a Path, status: &'a str) -> impl Iterator<Item = &'a str> {
     let ignored = status.lines().filter_map(|l| l.strip_prefix("!! "));
-    ignored.filter(|p| is_local_file(p) && !only_sdk_paths(&wt.join(p)))
+    ignored.filter(move |p| is_own_file(wt, main, &wt.join(p)))
+}
+
+/// `path` in `wt` holds something of this machine's own that is nowhere else. Not what an installed
+/// package brings along.
+fn is_own_file(wt: &Path, main: &Path, path: &Path) -> bool {
+    let package = |rel: &Path| rel.iter().any(|c| c == "node_modules");
+    is_local_file(&path.to_string_lossy())
+        && !path.strip_prefix(wt).is_ok_and(package)
+        && !only_sdk_paths(path)
+        && !leftover::copy_of_main(wt, main, path)
 }
 
 /// Keep reasons for work `git status` doesn't show.
@@ -682,9 +709,26 @@ fn stray_commits(wt: &Path) -> anyhow::Result<Vec<String>> {
     Ok(left)
 }
 
-/// How many entries the search of a worktree's ignored folders looks at before it gives up
-/// (and keeps the worktree).
-const IGNORED_WALK_BUDGET: usize = 1_000_000;
+/// How much the search of a worktree's ignored and untracked folders may look at before it gives
+/// up (and keeps the worktree).
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    entries: usize,
+    /// Clones to ask git about, about a tenth of a second each. Apart from the entries: an iOS app's
+    /// build folder has some fifty checkouts of Swift packages beside half a million files.
+    repos: usize,
+}
+
+const WALK_BUDGET: usize = 1_000_000;
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget {
+            entries: WALK_BUDGET,
+            repos: 300,
+        }
+    }
+}
 
 /// Keep reasons from the search of a worktree's git-ignored folders.
 pub const IGNORED_HOLDS: &str = "a git-ignored folder holds a repo or local files";
@@ -695,9 +739,13 @@ pub const IGNORED_TOO_BIG: &str = "its git-ignored folders are too big to search
 /// the worktree: one holds a `.git` file or folder (a repo or worktree, whose commits and
 /// changes `git worktree remove` would delete unseen) or a machine-local file, at any depth,
 /// symlinks not followed; or one can't be read or has a strange name; or more than `budget`
-/// entries would have to be looked at. `None` when nothing was found.
-fn ignored_dirs_hold_local(wt: &Path, status: &str, budget: usize) -> Option<&'static str> {
-    let mut budget = budget;
+/// would have to be looked at. `None` when nothing was found.
+fn ignored_dirs_hold_local(
+    wt: &Path,
+    main: &Path,
+    status: &str,
+    mut budget: Budget,
+) -> Option<&'static str> {
     for line in status.lines() {
         let Some(rel) = line.strip_prefix("!! ") else {
             continue;
@@ -710,22 +758,18 @@ fn ignored_dirs_hold_local(wt: &Path, status: &str, budget: usize) -> Option<&'s
             continue;
         }
         let dir = wt.join(rel.trim_end_matches('/'));
-        if let Some(why) = holds_local(&dir, &mut budget) {
+        if let Some(why) = holds_local(wt, main, &dir, &mut budget) {
             return Some(why);
         }
     }
     None
 }
 
-/// What looking into a repo in a git-ignored folder takes off the budget: git runs a few times.
-const REPO_COST: usize = 20_000;
-
 /// A `.git` or machine-local file in `dir` or below it (see [`ignored_dirs_hold_local`]), but for
 /// clones with nothing of their own ([`only_a_clone`]) and what installed packages bring along.
-fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
+fn holds_local(wt: &Path, main: &Path, dir: &Path, budget: &mut Budget) -> Option<&'static str> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let package = d.iter().any(|c| c == "node_modules");
         let Ok(rd) = std::fs::read_dir(&d) else {
             return Some(IGNORED_UNSEARCHABLE);
         };
@@ -733,10 +777,10 @@ fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
             let Ok(e) = e else {
                 return Some(IGNORED_UNSEARCHABLE);
             };
-            if *budget == 0 {
+            if budget.entries == 0 {
                 return Some(IGNORED_TOO_BIG);
             }
-            *budget -= 1;
+            budget.entries -= 1;
             let name = e.file_name();
             let Some(name) = name.to_str() else {
                 return Some(IGNORED_UNSEARCHABLE);
@@ -746,16 +790,16 @@ fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
             };
             let rel = e.path();
             if name == ".git" {
+                if budget.repos == 0 {
+                    return Some(IGNORED_TOO_BIG);
+                }
+                budget.repos -= 1;
                 if !ft.is_dir() || !only_a_clone(&d) {
                     return Some(IGNORED_HOLDS);
                 }
-                if *budget < REPO_COST {
-                    return Some(IGNORED_TOO_BIG);
-                }
-                *budget -= REPO_COST;
                 continue;
             }
-            if !package && is_local_file(&rel.to_string_lossy()) && !only_sdk_paths(&rel) {
+            if is_own_file(wt, main, &rel) {
                 return Some(IGNORED_HOLDS);
             }
             if ft.is_dir() {
@@ -925,7 +969,7 @@ fn last_touched(wt: &Path) -> Option<SystemTime> {
 
 /// The newest mtime of its changed and untracked files, and of the ignored ones of this machine's
 /// own that `status` names. Of a deleted one that of the folder it was in.
-fn last_edited(wt: &Path, status: &str) -> Option<SystemTime> {
+fn last_edited(wt: &Path, main: &Path, status: &str) -> Option<SystemTime> {
     // Not `git diff`: it writes the index, whose time says when the worktree was last used.
     let changed = git_out(wt, &["diff-index", "--name-only", "-z", "HEAD"]);
     let new = git_out(wt, &["ls-files", "-o", "--exclude-standard", "-z"]);
@@ -933,7 +977,7 @@ fn last_edited(wt: &Path, status: &str) -> Option<SystemTime> {
         .iter()
         .flatten()
         .flat_map(|l| l.split('\0').filter(|f| !f.is_empty()))
-        .chain(local_files(wt, status))
+        .chain(local_files(wt, main, status))
         .filter_map(|f| {
             let path = wt.join(f);
             let there = path.ancestors().take_while(|p| p.starts_with(wt));
@@ -1082,7 +1126,7 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         if holds == Lost::Files {
             bail!("{LOST}");
         }
-        lost::remove_empty(&wt.path).context("remove empty folders")?;
+        lost::remove(&wt.path, &wt.repo_path)?;
         return Ok(done);
     }
     if tier(wt).is_some_and(Tier::needs_backup) {
@@ -1092,6 +1136,7 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         let kept = keep_commit(wt, &commit, "-stray").context("write a backup ref")?;
         done.strays.push(kept);
     }
+    let leftovers = leftover::find(&wt.path, &wt.repo_path)?;
     let path = wt.path.to_string_lossy();
     if wt.locked {
         if !stale_lock(wt) {
@@ -1106,6 +1151,7 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         }
         done.unlocked = true;
     }
+    leftover::remove(&leftovers).context("remove what tools left")?;
     let out = git(&wt.repo_path, &["worktree", "remove", &path]).context("run git")?;
     if !out.status.success() {
         bail!(
@@ -1268,6 +1314,12 @@ pub(crate) mod tests {
             claimed: true,
             by: By::Session,
         }
+    }
+
+    /// Whether that output keeps the worktree, by what lies outside its ignored folders.
+    fn kept_for(wt: &Path, status: &str) -> bool {
+        uncommitted(wt, wt, status, &mut Budget::default())
+            || local_files(wt, wt, status).next().is_some()
     }
 
     const DAY: Duration = Duration::from_secs(86_400);
@@ -1579,16 +1631,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn status_lines_decide_dirty_or_local() {
-        assert!(!dirty_or_local(Path::new("/r"), ""));
-        assert!(!dirty_or_local(
-            Path::new("/r"),
-            "!! target/\n!! node_modules/\n"
-        ));
-        assert!(dirty_or_local(Path::new("/r"), "!! target/\n!! .env\n"));
-        assert!(dirty_or_local(Path::new("/r"), " M src/a.rs\n!! target/\n"));
-        assert!(dirty_or_local(Path::new("/r"), "M  src/a.rs"));
-        assert!(dirty_or_local(Path::new("/r"), "?? new.txt\n"));
+    fn status_lines_decide_kept_for() {
+        assert!(!kept_for(Path::new("/r"), ""));
+        assert!(!kept_for(Path::new("/r"), "!! target/\n!! node_modules/\n"));
+        assert!(kept_for(Path::new("/r"), "!! target/\n!! .env\n"));
+        assert!(kept_for(Path::new("/r"), " M src/a.rs\n!! target/\n"));
+        assert!(kept_for(Path::new("/r"), "M  src/a.rs"));
+        assert!(kept_for(Path::new("/r"), "?? new.txt\n"));
     }
 
     #[test]
@@ -1597,7 +1646,7 @@ pub(crate) mod tests {
         let wt = tmp.path();
         std::fs::create_dir_all(wt.join("target/debug/deps")).unwrap();
         std::fs::write(wt.join("target/debug/deps/a.rlib"), "x").unwrap();
-        let search = |status: &str| ignored_dirs_hold_local(wt, status, IGNORED_WALK_BUDGET);
+        let search = |status: &str| ignored_dirs_hold_local(wt, wt, status, Budget::default());
         assert_eq!(search("!! target/\n"), None);
         // Files and untracked lines are not searched here.
         assert_eq!(search("!! a.log\n?? new/\n"), None);
@@ -1624,8 +1673,8 @@ pub(crate) mod tests {
             std::fs::write(wt.join(rel), text).unwrap();
         };
         let kept = |status: &str| {
-            dirty_or_local(&wt, status)
-                || ignored_dirs_hold_local(&wt, status, IGNORED_WALK_BUDGET).is_some()
+            kept_for(&wt, status)
+                || ignored_dirs_hold_local(&wt, &wt, status, Budget::default()).is_some()
         };
         put("local.properties", "## by the IDE\n\nsdk.dir=/sdk\n");
         put("x/src/deploy/.env.example", "KEY=");
@@ -1666,6 +1715,16 @@ pub(crate) mod tests {
         };
         made("clean");
         assert!(!kept("!! x/\n"));
+        // Many clones don't use up what the files may cost, and are limited by themselves.
+        let within = |repos| {
+            let budget = Budget {
+                entries: 100,
+                repos,
+            };
+            ignored_dirs_hold_local(&wt, &wt, "!! x/\n", budget)
+        };
+        assert_eq!(within(1), None);
+        assert_eq!(within(0), Some(IGNORED_TOO_BIG));
         type Change = (&'static str, fn(&Path));
         let changes: [Change; 10] = [
             ("untracked", |d| std::fs::write(d.join("new"), "n").unwrap()),
@@ -1825,20 +1884,27 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path();
         std::fs::create_dir_all(wt.join("target/a/b")).unwrap();
+        let entries = |entries| Budget {
+            entries,
+            ..Budget::default()
+        };
         for i in 0..5 {
             std::fs::write(wt.join(format!("target/a/b/{i}.o")), "x").unwrap();
         }
         // 2 folders and 5 files: a budget of 7 searches it all, 6 doesn't.
-        assert_eq!(ignored_dirs_hold_local(wt, "!! target/\n", 7), None);
         assert_eq!(
-            ignored_dirs_hold_local(wt, "!! target/\n", 6),
+            ignored_dirs_hold_local(wt, wt, "!! target/\n", entries(7)),
+            None
+        );
+        assert_eq!(
+            ignored_dirs_hold_local(wt, wt, "!! target/\n", entries(6)),
             Some(IGNORED_TOO_BIG)
         );
         // The budget spans every ignored folder.
         std::fs::create_dir_all(wt.join("build")).unwrap();
         std::fs::write(wt.join("build/out"), "x").unwrap();
         assert_eq!(
-            ignored_dirs_hold_local(wt, "!! target/\n!! build/\n", 7),
+            ignored_dirs_hold_local(wt, wt, "!! target/\n!! build/\n", entries(7)),
             Some(IGNORED_TOO_BIG)
         );
         let wtree = Worktree {

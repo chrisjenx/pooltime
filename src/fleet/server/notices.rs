@@ -174,29 +174,36 @@ fn abandoned(snap: &Snapshot) -> BTreeMap<String, Vec<Left>> {
 }
 
 /// The assistant of `repo`, if a notice interrupts nothing in it: no turn runs, and it waits for
-/// nobody. One that its user stopped stays so.
+/// nobody. A command in the background is no turn: one that looks after others nearly always has
+/// one that waits for them. One that its user stopped stays so.
 fn free_assistant(state: &FleetState, repo: &str) -> Option<FleetSession> {
     let of_repo = |s: &SessionInfo| repo_of(&s.project).as_deref() == Some(repo);
     let id = state.registry().looks_after(of_repo, Instant::now())?;
     let snap = state.snapshot();
     let mut found = snap.sessions.iter().filter(|s| s.info.session_id == id);
     found
-        .find(|s| s.offline_since.is_none() && idle(s))
+        .find(|s| {
+            let only_waits = state.registry().only_waits(&s.machine, &s.info);
+            s.offline_since.is_none() && idle(s, only_waits)
+        })
         .cloned()
 }
 
-fn idle(s: &FleetSession) -> bool {
+fn idle(s: &FleetSession, only_waits: bool) -> bool {
     let i = &s.info;
     i.moving.is_none()
         && i.needs_you.is_none()
         && !covers::asks(i)
         && !matches!(i.state, SessionState::Failed | SessionState::Stopped)
         // Without a status it sleeps: older agents would wake it for this.
-        && matches!(i.status, Some(SessionStatus::Idle | SessionStatus::Unknown))
-        && !i
-            .activity
-            .as_ref()
-            .is_some_and(|a| a.kind == ActivityKind::Active)
+        && match i.status {
+            Some(SessionStatus::Idle | SessionStatus::Unknown) => {
+                let kind = i.activity.as_ref().map(|a| a.kind);
+                only_waits || kind != Some(ActivityKind::Active)
+            }
+            Some(SessionStatus::Busy) => only_waits,
+            _ => false,
+        }
 }
 
 /// `text` from a machine's report (a folder's or branch's name can hold anything), so that it can

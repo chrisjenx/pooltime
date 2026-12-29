@@ -4888,10 +4888,16 @@ Whatever the tier, a worktree is removed only when all of these hold:
   own. What tools make again doesn't count: a `local.properties` that names only SDK folders,
   `.env.example` and the like, such files inside `node_modules`, and clones whose remotes, on other
   machines, have all there is in them (no change, stash or commit of their own), nor the checkouts of
-  Swift's package manager. The search
+  Swift's package manager. Nor does a setup file that the main checkout has too, byte for byte, at the
+  same place. The search
   doesn't follow symlinks, and a folder it can't read, or ignored folders too big to search, over a
-  million entries, keep the worktree. Other ignored files, such as build output, go with it. `git status` failing counts as changes, and so does git
-  failing to say whether the branch was ever pushed;
+  million entries or 300 clones, keep the worktree. Other ignored files, such as build output, go with it. `git status` failing counts as changes, and so does git
+  failing to say whether the branch was ever pushed. Some untracked files are no change, and go with the
+  worktree: folders whose tool marks them as a cache with a [`CACHEDIR.TAG`](https://bford.info/cachedir/)
+  (SwiftPM's `.build`, cargo's `target`), `.gradle`, `.kotlin`, `node_modules` and `__pycache__`, unless they
+  hold a repo or setup file as above; `.DS_Store` and `.metadata_never_index`; and such a copy of the main
+  checkout's setup file. Anything else that only looks like scratch (screenshots, a script, a tool's notes)
+  keeps it: whether that is worth something a person or an agent has to say;
 - it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
   then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
 - it holds no checked-out submodule (git doesn't remove such a worktree);
@@ -4899,7 +4905,8 @@ Whatever the tier, a worktree is removed only when all of these hold:
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
   no process of this user has its working directory inside it (the process list must show the
-  agent's own working directory, else it is not trusted) or names it on its command line, no
+  agent's own working directory, else it is not trusted; `adb`'s server, which stays for good wherever it was
+  first started, doesn't count) or names it on its command line, no
   listed session (of any served profile) works in it (but one that is done with work that landed, above), and no transcript under a served profile's
   `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
   session that started in the main checkout and moved into the worktree; a transcript that only
@@ -4917,7 +4924,10 @@ amended or dropped by a reset, as the log goes with the branch).
 
 **Folders git no longer knows.** What is left in a `.claude/worktrees/` once its worktree is gone: a
 folder that holds only empty folders (a build tool made them again) goes after `unclaimed_hours`, or
-after `stale_days` when a session has it or that can't be told, when nothing uses it. One with any file in it stays, and is reported as an abandoned worktree (below). One that
+after `stale_days` when a session has it or that can't be told, when nothing uses it. So does one with nothing
+but files in `build`, `target`, `.build`, `.gradle`, `.kotlin`, `DerivedData`, `node_modules` or `__pycache__`
+folders, or an IDE's `.idea/*.xml` and `*.iml`, when the main checkout's own rules ignore every one of them and none is a
+`.env` or the like. One with any other file in it stays whole, and is reported as an abandoned worktree (below). One that
 is itself a git repository, or a worktree of another, is left alone, and so is a `.claude/worktrees` that is
 a link.
 
@@ -4943,8 +4953,8 @@ saves what is worth keeping and removes the rest; unsaved work it never throws a
   is older than 10 minutes, or it looks after nobody there now), or more than one, nobody is told:
   `pooltime agent cleanup --dry-run` on the machine lists them.
 - It hears of a project's worktrees at most once a day, of ten at a time, and of each one once unless
-  something in it changed. Only while it runs and neither works nor waits for you: a notice never wakes
-  or restarts a session. The notice is marked as pooltime's, never as yours, and being told of a worktree
+  something in it changed. Only while it runs and neither works nor waits for you (a command it left in the
+  background is no work): a notice never wakes or restarts a session. The notice is marked as pooltime's, never as yours, and being told of a worktree
   doesn't make it the assistant's. What was told is kept in `fleet.db`.
 - Nobody hears of a machine's worktrees while cleanup is off there: which sessions have them isn't looked
   up then. Nor does an assistant in a profile whose `crossSessionInbound` isn't `accept`.
@@ -4990,7 +5000,7 @@ for everything in it:
 - it belongs to this user, and for `temp_days` (7, at least 1) nothing in it was written or changed
   (a time in the future counts as recent). A recent read time keeps it too, but reads often leave
   none: macOS stamps only the first read after a write, and a `noatime` volume none;
-- no process of this user has it open, mapped or as its working folder (by inode, so another name
+- no process of this user has it open, mapped or as its working folder (`adb`'s server aside; by inode, so another name
   of the same file counts), no running process has its name anywhere on its command line, and no
   listed session or transcript written in the last 3 hours works in it;
 - it holds no socket, pipe or device, no lock or pid file, no mount point (on Linux not in any
