@@ -1,6 +1,6 @@
 //! Redeeming a join code: the one exchange agents and views share.
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
