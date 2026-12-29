@@ -210,7 +210,7 @@ impl Setup {
 }
 
 /// Removals and failures as one decision per folder and reason: there can be tens of thousands,
-/// and the cleanup log holds 2,000. (The agent's own log names each one removed.)
+/// and the cleanup log holds 1,000 of a cleaner. (The agent's own log names each one removed.)
 pub(super) fn collapse(ds: Vec<Decision>) -> Vec<Decision> {
     let mut out = Vec::new();
     let mut sums: Vec<Decision> = Vec::new();
