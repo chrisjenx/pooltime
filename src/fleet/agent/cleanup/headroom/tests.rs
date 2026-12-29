@@ -505,43 +505,41 @@ fn unmerged_worktrees_of_every_repo_lose_old_build_output_only() {
 fn downloads_go_after_a_month_unless_their_tool_runs() {
     let (_t, home) = home();
     let spm = "Library/Caches/org.swift.swiftpm";
-    let npx = |c: &str| format!(".npm/_npx/{}/node_modules/a/index.js", c.repeat(16));
     let swift = [
         put(&home, &format!("{spm}/repositories/dep-1/HEAD"), 31),
         put(&home, &format!("{spm}/artifacts/a_zip"), 31),
     ];
     let yarn = put(&home, ".cache/yarn/v6/npm-a/package.json", 31);
-    let ran = put(&home, &npx("a"), 31);
-    let running = put(&home, &npx("b"), 31);
     let stay = [
         put(&home, &format!("{spm}/repositories/dep-2/HEAD"), 29),
         put(&home, &format!("{spm}/manifests/manifest.db"), 90),
-        put(&home, ".npm/_npx/notes/a", 90),
         put(&home, ".cache/yarn/other/a", 90),
         put(&home, ".cache/uv/archive-v0/a", 90),
+        put(&home, ".npm/_npx/0123456789abcdef/node_modules/a/a.js", 90),
     ];
-    let runs = |cmds: &[&str]| Machine {
-        cmds: (cmds.iter().map(|c| (*c).to_owned()))
-            .chain([format!("node {}", running.display())])
-            .collect(),
+    let all = || swift.iter().chain([&yarn]);
+    let runs = |cmd: &str| Machine {
+        cmds: vec![cmd.into()],
         ..quiet()
     };
-    pass(&home, &quiet(), ALL, true);
-    let busy = runs(&[
-        "swift-build -c release",
+    let r = pass(&home, &quiet(), ALL, true);
+    assert_eq!(r.old_caches.len(), 3, "{:?}", r.old_caches);
+    assert!(all().all(|p| p.exists()));
+    for cmd in [
         "node /opt/homebrew/bin/yarn install",
-    ]);
-    pass(&home, &busy, ALL, false);
-    assert!(swift.iter().chain([&yarn]).all(|p| p.exists()));
-    assert!(!ran.exists() && running.exists());
-    pass(
-        &home,
-        &runs(&["swiftly-named", "vim yarn.lock"]),
-        ALL,
-        false,
-    );
-    assert!(swift.iter().chain([&yarn]).all(|p| !p.exists()));
-    assert!(stay.iter().chain([&running]).all(|p| p.exists()));
+        "node .yarn/releases/yarn-1.22.22.cjs install",
+    ] {
+        assert!(yarn_runs(cmd), "{cmd}");
+    }
+    for cmd in ["swift-build -c release", "/x/usr/bin/sourcekit-lsp"] {
+        assert!(swift_runs(cmd), "{cmd}");
+    }
+    assert!(!yarn_runs("vim yarn.lock") && !swift_runs("swiftly-named"));
+    pass(&home, &runs("swift build"), ALL, false);
+    assert!(swift.iter().all(|p| p.exists()) && !yarn.exists());
+    pass(&home, &runs("yarn"), ALL, false);
+    assert!(all().all(|p| !p.exists()));
+    assert!(stay.iter().all(|p| p.exists()));
 }
 
 #[test]
@@ -586,4 +584,13 @@ fn what_takes_the_space_is_listed_largest_first() {
         max_gb: 5.0,
     };
     assert!(go(&own(vec![cap]))[0].trimmed);
+    // Old toolchains go however much is free.
+    put(&home, ".konan/a", 0);
+    let any_space = CleanupConfig {
+        keep_free_percent: 0,
+        ..CleanupConfig::default()
+    };
+    let uses = go(&any_space);
+    let trimmed = |name: &str| uses.iter().find(|u| u.name == name).unwrap().trimmed;
+    assert!(trimmed("Kotlin/Native"));
 }

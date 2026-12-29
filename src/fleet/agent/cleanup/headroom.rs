@@ -149,10 +149,10 @@ const SWIFTPM: [&str; 2] = [
 ];
 /// The cache of Yarn 1, a folder per version of its layout (`v6`). Projects have copies.
 const YARN: [&str; 2] = ["Library/Caches/Yarn", ".cache/yarn"];
-/// The packages `npx` installed to run them, a folder for each request.
-const NPX: &str = ".npm/_npx";
 
-/// What tools downloaded and fetch again by themselves, which goes after [`FETCHED_KEPT`].
+/// What tools downloaded and fetch again by themselves, which goes after [`FETCHED_KEPT`]. Not
+/// what programs run from: one that `npx` installed may have none of its files open, and a title of
+/// its own instead of a command line.
 fn downloads(home: &Path) -> Vec<Unit> {
     let mut out = Vec::new();
     let mut add = |rel: &str, folders: bool, fits: fn(&str) -> bool, guard: Guard| {
@@ -184,8 +184,6 @@ fn downloads(home: &Path) -> Vec<Unit> {
     for yarn in YARN {
         add(yarn, true, version, Guard::Yarn);
     }
-    let request = |name: &str| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
-    add(NPX, true, request, Guard::None);
     out
 }
 
@@ -237,14 +235,19 @@ fn brew_runs(cmd: &str) -> bool {
 fn swift_runs(cmd: &str) -> bool {
     let program = super::argv0(cmd);
     let name = program.rsplit('/').next().unwrap_or(program);
-    // `swift build`, `swift-package`, `swift-frontend`, …
-    name == "swift" || name.starts_with("swift-") || CacheTool::Xcode.runs_in(cmd)
+    // `swift build`, `swift-package`, an editor's `sourcekit-lsp`, …
+    name == "swift"
+        || ["swift-", "sourcekit"].iter().any(|s| name.starts_with(s))
+        || CacheTool::Xcode.runs_in(cmd)
 }
 
-/// Yarn is a script that `node` runs, by its path or a link's.
+/// Yarn is a script that `node` runs, by its path or a link's: `yarn`, `yarn.js`, a project's own
+/// `yarn-1.22.22.cjs`.
 fn yarn_runs(cmd: &str) -> bool {
-    let mut names = cmd.split_whitespace().map(|w| w.rsplit('/').next());
-    names.any(|n| n.is_some_and(|n| matches!(n, "yarn" | "yarnpkg" | "yarn.js" | "yarn.cjs")))
+    let script = |n: &str| [".js", ".cjs", ".mjs"].iter().any(|e| n.ends_with(e));
+    cmd.split_whitespace()
+        .filter_map(|w| w.rsplit('/').next())
+        .any(|n| matches!(n, "yarn" | "yarnpkg") || n.starts_with("yarn") && script(n))
 }
 
 /// Why an entry stays although it is old.
@@ -288,7 +291,6 @@ pub fn finish_left(home: &Path) {
         ".gradle/caches",
         "Library/Developer/Xcode/DerivedData",
         super::leftovers::KONAN,
-        NPX,
     ];
     let others = others.iter().chain(&YARN).map(|r| (*r).to_owned());
     for rel in others.chain(swiftpm) {
@@ -646,7 +648,7 @@ const MEASURED: &[(&str, &[&str], bool)] = &[
     (
         "Swift packages",
         &["Library/Caches/org.swift.swiftpm"],
-        false,
+        true,
     ),
     ("pooltime", &[".pooltime"], false),
 ];
@@ -669,7 +671,8 @@ pub fn measure(
     // By a cap of its own, or below the free space this pass keeps.
     let trims = |rels: &[&str]| {
         cleans("caches")
-            && (policy.builtin_caches && policy.keep_free_percent > 0
+            && (policy.builtin_caches
+                && (policy.keep_free_percent > 0 || rels.contains(&super::leftovers::KONAN))
                 || rels
                     .iter()
                     .any(|r| caps.iter().any(|c| c.starts_with(home.join(r)))))

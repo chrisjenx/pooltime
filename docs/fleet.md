@@ -5014,9 +5014,9 @@ what is older than a day goes too:
   folder at a time; Homebrew's downloads (installed versions stay). A folder is renamed first and then
   deleted, so its tool finds all of it or none;
 - what tools downloaded and fetch again by themselves, but only after 30 days: SwiftPM's repositories and
-  archives (`org.swift.swiftpm` in the user's cache folder), Yarn 1's cache and the packages `npx`
-  installed to run them (`~/.npm/_npx`). Not uv's and pnpm's: environments and projects can link into
-  those;
+  archives (`org.swift.swiftpm` in the user's cache folder) and Yarn 1's cache. Not uv's and pnpm's, as
+  environments and projects can link into those, nor the packages `npx` runs (`~/.npm/_npx`): a running
+  one can't always be told;
 - the build output of linked worktrees on that disk, merged or not, with changed files or not: a
   `target/` or `build/` folder that git ignores, with no tracked file or git checkout inside, once no
   session or process uses the worktree. This covers every repo the machine offers, not only `--repo`
