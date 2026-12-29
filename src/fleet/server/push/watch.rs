@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use super::remind::Wait;
 use super::says;
 use crate::config::PushEvent;
+use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::proto::{
     ActivityKind, FlagSource, FleetSession, NeedsYou, SessionInfo, SessionState, Snapshot,
 };
@@ -161,8 +162,9 @@ impl Question {
 
     fn is(&self, other: &Question) -> bool {
         match (&self.dialog, &other.dialog) {
-            (Some(a), Some(b)) => a == b,
-            // It shows a little after the dialog came up.
+            (Some(a), Some(b)) if is_stand_in(a) == is_stand_in(b) => a == b,
+            // It shows a little after the dialog came up, and may be another one once its call is
+            // written.
             _ => self.needs == other.needs,
         }
     }
@@ -1397,6 +1399,15 @@ mod tests {
         assert!(d.next(&at(Some("d1"), false), now).is_empty(), "the same");
         assert!(d.next(&at(Some("d2"), true), now).is_empty());
         assert_eq!(d.next(&at(Some("d2"), false), now).len(), 1);
+        // One that was not in the transcript, and is by now.
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        assert_eq!(d.next(&at(Some("unwritten:1"), false), now).len(), 1);
+        d.told_question("a");
+        assert!(d.next(&at(Some("unwritten:1"), true), now).is_empty());
+        assert!(d.next(&at(Some("d3"), false), now).is_empty(), "the same");
+        assert!(d.next(&at(Some("unwritten:2"), true), now).is_empty());
+        assert!(d.next(&at(Some("unwritten:3"), true), now).is_empty());
+        assert_eq!(d.next(&at(Some("unwritten:4"), false), now).len(), 1);
     }
 
     #[test]

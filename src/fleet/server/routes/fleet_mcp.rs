@@ -271,7 +271,7 @@ fn tools() -> Value {
                             "additionalProperties": false,
                         },
                     },
-                    "dialog": { "type": "string", "description": "Which dialog the user answered: the tool_use id (toolu_…) of the AskUserQuestion call in that session's transcript. Refused when another one is open by now, also one in the same words" },
+                    "dialog": { "type": "string", "description": "Which dialog the user answered: the tool_use id (toolu_…) of the AskUserQuestion call in that session's transcript, or the unwritten:… id the fleet gives one that isn't there. Refused when another one is open by now, also one in the same words" },
                     "skipped": { "type": "array", "items": { "type": "string" }, "description": "The texts of the questions the user chose not to answer, word for word" },
                     "from": { "type": "string", "description": "Your own session id ($CLAUDE_CODE_SESSION_ID): refused when the dialog is your own" },
                 },

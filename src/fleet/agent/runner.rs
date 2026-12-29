@@ -4497,6 +4497,7 @@ async fn handle(
                 let p = routed.unwrap_or(default);
                 peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
             }
+            profiles.dialogs().fill(&mut peek.question);
             peek.machine = cfg.machine.clone();
             Ok(CommandResult {
                 ok: true,

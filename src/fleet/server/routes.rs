@@ -1621,7 +1621,7 @@ async fn view_reply(
     answers: &[crate::fleet::dialog::DialogAnswer],
     wait: Duration,
 ) -> Result<Json<CommandOutcome>, ApiError> {
-    use crate::fleet::proto::IMAGE_REFUSED;
+    use crate::fleet::proto::{IMAGE_REFUSED, ONLY_THERE};
     use crate::fleet::server::assistant::run;
     let Command::Reply {
         images,
@@ -1700,7 +1700,11 @@ async fn view_reply(
         Some(_) if once && run::unsure(&result) => Err(unsure("it did not say")),
         // Also for one sent before: its machine looked for it first.
         Some(why) if once && !result.ok && passes(why) => Err(passing(why.to_owned())),
-        Some(why) if once && !result.ok && why.contains(IMAGE_REFUSED) => {
+        Some(why)
+            if once
+                && !result.ok
+                && [IMAGE_REFUSED, ONLY_THERE].iter().any(|w| why.contains(w)) =>
+        {
             Err(ApiError::new(StatusCode::CONFLICT, why).coded(assistant::REFUSED))
         }
         _ => Ok(Json(CommandOutcome {

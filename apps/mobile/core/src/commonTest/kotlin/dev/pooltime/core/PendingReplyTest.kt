@@ -16,6 +16,7 @@ import dev.pooltime.core.store.CredentialStore
 import dev.pooltime.core.store.Credentials
 import dev.pooltime.core.store.MemoryStore
 import dev.pooltime.core.transcript.Item
+import dev.pooltime.core.transcript.questionsOf
 import dev.pooltime.core.vm.SessionDetailViewModel
 import androidx.lifecycle.viewModelScope
 import io.ktor.client.engine.mock.MockRequestHandleScope
@@ -48,6 +49,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -195,6 +197,74 @@ class PendingReplyTest {
         settle(120_000)
         assertEquals(Delivery.Held(HeldBy.Approval("approve Bash")), kept.single().kept!!.delivery)
         assertTrue(kept.single().kept!!.answer)
+    }
+
+    /** A session at a question that only its machine knows of ([n] questions), with a hook beside it or not. */
+    private fun unwritten(n: Int, hook: Boolean): String {
+        val one = { q: String -> """{"question":"$q","options":[{"label":"Red","description":"warm"},{"label":"Blue"}]}""" }
+        val all = listOf("Which color?", "Which size?").take(n).joinToString(",") { one(it) }
+        val beside = if (hook) ""","dialog_hook":"unwritten:1"""" else ""
+        return """"state":"blocked","status":"waiting","needs":"answer: Which color? (Red · Blue)","dialog":"unwritten:1","question":{"tool_use_id":"unwritten:1","at":1000,"questions":[$all]}$beside"""
+    }
+
+    /** #560: it was nowhere, as the conversation doesn't have it until it is answered. */
+    @Test
+    fun aQuestionThatIsNotInTheConversationIsAskedAndAnsweredHere() = rig(session = unwritten(1, hook = false)) {
+        val card = assertNotNull(vm.transcript.value.question)
+        assertEquals("unwritten:1", card.id)
+        val asked = questionsOf(card.input).single()
+        assertEquals("Which color?" to listOf("Red", "Blue"), asked.question to asked.options.map { it.label })
+        assertEquals("warm", asked.options.first().description)
+        assertFalse(vm.transcript.value.onlyInSession)
+        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        settle(1)
+        assertEquals("unwritten:1", sent.single()["dialog"]!!.jsonPrimitive.content)
+        assertNull(vm.transcript.value.question)
+        // It comes into the conversation with its answer, by its own id.
+        val result = """{"offset":30,"uuid":"u2","role":"user","at":"1970-01-01T00:00:09Z","blocks":[{"type":"tool_result","tool_use_id":"t1","text":"User has answered your questions: \"Which color?\"=\"Red\". You can now continue."}]}"""
+        rows = rows + asks.replace("a1", "a2") + result
+        vm.stopTranscript()
+        vm.startTranscript()
+        settle()
+        assertEquals(emptyList(), kept)
+        assertNull(vm.transcript.value.question, "answered, though the list doesn't say so yet")
+    }
+
+    @Test
+    fun severalQuestionsThatNothingHereCanAnswerAreOnlyShown() = rig(session = unwritten(2, hook = false)) {
+        assertEquals(2, questionsOf(assertNotNull(vm.transcript.value.question).input).size)
+        assertTrue(vm.transcript.value.onlyInSession)
+        // A message is no answer to it: it waits.
+        send("Also rename the tab")
+        settle(60_000)
+        assertEquals(0, sent.size)
+        assertEquals(Delivery.Waiting(WaitsOn.Question), kept.single().kept!!.delivery)
+        // With a hook beside it each takes its pick, and a message still is no answer.
+        session = unwritten(2, hook = true)
+        again()
+        assertFalse(vm.transcript.value.onlyInSession)
+        settle(60_000)
+        assertEquals(0, sent.size)
+        vm.answer("Which color?: Red\nWhich size?: Blue", listOf(DialogAnswer("Which color?", listOf("Red")), DialogAnswer("Which size?", listOf("Blue"))))
+        settle(1)
+        assertEquals("unwritten:1", sent.single()["dialog"]!!.jsonPrimitive.content)
+    }
+
+    /** Its machine takes it by the id from before, and refuses it if it is another question. */
+    @Test
+    fun anAnswerKeptForAQuestionThatIsInTheConversationByNowStillGoes() = rig(session = unwritten(1, hook = true)) {
+        val ok = answer
+        answer = { respond("""{"error":"away","code":"try_again"}""", HttpStatusCode.Conflict, json) }
+        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        settle(1)
+        val before = sent.size
+        answer = ok
+        session = """"state":"blocked","status":"waiting","needs":"answer: Which color? (Red · Blue)","dialog":"t1","dialog_hook":"t1""""
+        again()
+        settle(120_000)
+        assertTrue(sent.size > before)
+        assertEquals("unwritten:1", sent.last()["dialog"]!!.jsonPrimitive.content)
+        assertTrue(kept.none { it.kept!!.delivery is Delivery.Refused })
     }
 
     /** Another session has the question on its board: here it is open all the same. */

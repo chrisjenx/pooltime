@@ -4,6 +4,7 @@ import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.repo.Link
+import dev.pooltime.core.transcript.standsIn
 import dev.pooltime.core.sessions.OfflineMark
 import dev.pooltime.core.sessions.asks
 import dev.pooltime.core.sessions.runningTurn
@@ -164,7 +165,8 @@ private const val JUST_MS = 10_000L
 /** Whether what [m] answers is over, as its session's state tells: another question is open, or the turn ended. */
 fun answerTooLate(m: OutMessage, session: FleetSession): Boolean {
     if (m.card == null) return false
-    session.dialogHook?.let { return it != m.card }
+    // Its call may be in the conversation by now, under another id: the machine knows, and refuses any other.
+    session.dialogHook?.let { return it != m.card && standsIn(it) == standsIn(m.card) }
     return !asks(session) && session.state != SessionState.Working && session.state != SessionState.Unknown
 }
 

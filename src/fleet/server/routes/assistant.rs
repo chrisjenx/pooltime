@@ -7136,7 +7136,7 @@ mod tests {
     #[tokio::test]
     async fn a_view_is_told_when_to_send_a_reply_again() {
         use crate::fleet::claude::{lock, reply::REPLY_UNSURE};
-        use crate::fleet::proto::IMAGE_REFUSED;
+        use crate::fleet::proto::{IMAGE_REFUSED, ONLY_THERE};
         lock::set_moving("try-again-test", "mini-1");
         lock::set_move_stopped("try-again-test");
         let moving = lock::refuse_reply_if_stopped(&["try-again-test"]).unwrap_err();
@@ -7162,6 +7162,7 @@ mod tests {
                 409,
                 json!("refused"),
             ),
+            (ONLY_THERE.into(), 409, json!("refused")),
             // For good, as far as anyone knows.
             ("the service refused it".into(), 200, Value::Null),
         ] {

@@ -12,6 +12,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.SessionsState
 import dev.pooltime.core.sessions.asks
+import dev.pooltime.core.transcript.standsIn
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -88,8 +89,12 @@ interface Notifier {
 
 /** What a session waits on, to tell one question from the next (the server's `Question`). */
 private class Question(val dialog: String?, val needs: String?) {
-    /** By the dialogs' ids where both are known; else by the words, as the id shows a little after the dialog came up. */
-    fun same(other: Question): Boolean = if (dialog != null && other.dialog != null) dialog == other.dialog else needs == other.needs
+    /**
+     * By the dialogs' ids where both are known; else by the words, as the id shows a little after the
+     * dialog came up, and may be another one once its call is in the conversation.
+     */
+    fun same(other: Question): Boolean =
+        if (dialog != null && other.dialog != null && standsIn(dialog) == standsIn(other.dialog)) dialog == other.dialog else needs == other.needs
 }
 
 /**

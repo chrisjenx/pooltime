@@ -7,7 +7,10 @@ import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.NoticeKind
 import dev.pooltime.core.transcript.Picks
 import dev.pooltime.core.transcript.Question
+import dev.pooltime.core.transcript.ToolKind
+import dev.pooltime.core.transcript.isoMs
 import dev.pooltime.core.transcript.questionsOf
+import dev.pooltime.core.transcript.standsIn
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -306,9 +309,22 @@ private fun joined(messages: List<OutMessage>, row: String): Int {
 private fun hasImages(m: OutMessage, row: Item): Boolean =
     norm(m.text).isNotEmpty() || (row is Item.UserText && (row.images > 0 || IMAGE_TAG.containsMatchIn(row.text)))
 
+/**
+ * The row of the question or plan [m] answers. One that wasn't in the conversation then comes with an
+ * id of its own once it is answered: the newest that asks the same and wasn't over before.
+ */
+private fun cardRow(m: OutMessage, items: List<Item>): Item.Tool? {
+    val rows = items.filterIsInstance<Item.Tool>()
+    if (!standsIn(m.card)) return rows.lastOrNull { it.call.id == m.card }
+    val asked = m.answers.map { norm(it.question) }
+    val after = m.after?.let { key -> items.indexOfFirst { it.key == key } } ?: -1
+    val new = if (after >= 0) items.subList(after + 1, items.size).filterIsInstance<Item.Tool>() else rows.filter { r -> isoMs(r.call.endedAt)?.let { it >= m.createdAt - SKEW_MS } == true }
+    return new.lastOrNull { r -> r.call.kind == ToolKind.AskUserQuestion && questionsOf(r.call.input).map { norm(it.question) }.containsAll(asked) }
+}
+
 /** The row of the question or plan [m] answers, once its result has what [m] said. */
 private fun answerRow(m: OutMessage, items: List<Item>): String? {
-    val row = items.lastOrNull { it is Item.Tool && it.call.id == m.card } as? Item.Tool ?: return null
+    val row = cardRow(m, items) ?: return null
     val result = row.call.result ?: return null
     // A plan's result doesn't repeat an approval.
     if (m.plan) {
@@ -354,4 +370,4 @@ fun reaches(m: OutMessage, items: List<Item>): Boolean =
 /** The conversation shows [m]'s question answered, and not by [m]: it can't be the answer any more. */
 fun answeredElsewhere(m: OutMessage, items: List<Item>): Boolean =
     m.card != null && (m.state == OutState.Waiting || m.state == OutState.Unsure) &&
-        items.any { it is Item.Tool && it.call.id == m.card && !it.call.running }
+        cardRow(m, items)?.call?.running == false

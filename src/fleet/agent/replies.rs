@@ -23,8 +23,10 @@ use crate::fleet::claude::actions::{REPLY_DEADLINE, REPLY_QUEUED};
 use crate::fleet::claude::arrived::{even, letters, Other, Sought};
 use crate::fleet::claude::peek;
 use crate::fleet::claude::reply::{Service, Target, REPLY_UNSURE};
+use crate::fleet::claude::unwritten;
 use crate::fleet::claude::ClaudeCli;
 use crate::fleet::dialog::{self, DialogAnswer};
+use crate::fleet::proto::ONLY_THERE;
 use crate::fleet::proto::{CommandResult, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, NO_HOOK};
 use crate::fsutil::{atomic_write, FileLock};
 use crate::util::{now_ms, random_hex};
@@ -256,6 +258,18 @@ impl Outgoing<'_> {
             crate::fleet::claude::model::note_reply(self.session);
             return Ok(Some(dialog));
         }
+        if let Some(id) = self.dialog.filter(|id| unwritten::is_stand_in(id)) {
+            let transcript = self.cli.transcript_file(self.session, None).await?;
+            let rows = dialogs::read(&transcript).await.unwrap_or_default();
+            let unclear = dialogs::is_open(&transcript, &rows, rows.real(id)).await;
+            let raw = dialogs::raw_of(&transcript, rows, id).await;
+            if raw.is_none() && unclear.is_none() {
+                bail!("{IN_FRONT}");
+            }
+            if raw.is_some_and(|q| q.as_array().is_some_and(|q| q.len() > 1)) {
+                bail!("{ONLY_THERE}");
+            }
+        }
         let text = super::images::attach(&self.image_dir, self.text, self.images)?;
         let left = until.saturating_duration_since(Instant::now());
         self.cli
@@ -457,6 +471,8 @@ impl Outgoing<'_> {
     }
 }
 
+/// Why a text for a dialog that is not in the transcript didn't go, where that will pass.
+const IN_FRONT: &str = "something else is open in the session; try again when that is done";
 const NOT_CONFIRMED: &str = "the session's dialog did not confirm it";
 
 /// A reply that was tried before, as its session is asked for it.
@@ -587,7 +603,7 @@ impl Answers<'_> {
     /// What there is to say when the dialog's text went already, or may have.
     async fn after(&self, before: &Tried, transcript: &Path) -> CommandResult {
         let rows = dialogs::read(transcript).await.unwrap_or_default();
-        let Some(done) = rows.done.iter().find(|d| d.id == self.dialog) else {
+        let Some(done) = (rows.done.iter()).find(|d| d.id == rows.real(self.dialog)) else {
             return CommandResult::err(ANSWER_UNSURE);
         };
         let shown = peek::questions(&serde_json::json!({"questions": done.raw}));
@@ -606,9 +622,9 @@ impl Answers<'_> {
     /// label with a hidden part, or a slash command, which Claude Code would run.
     async fn as_text(&self, transcript: &Path) -> Option<String> {
         let rows = dialogs::read(transcript).await?;
-        let (_, raw) = rows.open.iter().find(|(id, _)| id == self.dialog)?;
+        let raw = dialogs::raw_of(transcript, rows, self.dialog).await?;
         let shown = peek::questions(&serde_json::json!({"questions": raw}));
-        dialog::given(raw, &shown, self.answers).ok()?;
+        dialog::given(&raw, &shown, self.answers).ok()?;
         let text = dialog::as_text(&shown, self.answers);
         let whole = shown.len() == 1
             && raw.as_array().is_some_and(|q| q.len() == 1)
@@ -1431,6 +1447,68 @@ mod tests {
         s.answered(json!({"Which color?": "Red"}));
         let r = s.passed_on(blue(), &[]).await;
         assert_eq!(r.error.as_deref(), Some(ANSWERED_FIRST));
+        assert!(s.sent().is_empty());
+    }
+
+    /// A dialog that only the job's file has, with no hook beside it: one question takes its answer
+    /// as text, from a view too, and several take none.
+    #[tokio::test]
+    async fn a_dialog_that_is_not_written_takes_one_text_or_none() {
+        let id = |s: &Session| {
+            let state = unwritten::state_file(&s.rig.transcript).unwrap();
+            let state = unwritten::read(&state).unwrap();
+            unwritten::of_session(&state, &s.rig.transcript).unwrap().id
+        };
+        let answers: Vec<DialogAnswer> = serde_json::from_value(blue()).unwrap();
+        let pass = async |s: &Session, id: &str| {
+            let all = Answers {
+                cli: &s.cli,
+                text: None,
+                dialogs: s.rig.profiles.dialogs(),
+                session: &s.rig.sid,
+                dialog: id,
+                answers: &answers,
+                images: &[],
+                image_dir: s.fleet.path().join("img"),
+                one_text: true,
+            };
+            all.deliver(s.fleet.path(), None, None).await
+        };
+        let s = Session::new().await;
+        s.rig.waits_unwritten(&json!([color()]));
+        let its = id(&s);
+        let session = async {
+            until(|| !s.sent().is_empty()).await;
+            s.rig.asks("t1", json!([color()]));
+            s.answered(json!({"Which color?": "Blue — a dark one"}));
+        };
+        let (r, ()) = tokio::join!(pass(&s, &its), session);
+        assert!(r.ok, "{r:?}");
+        assert!(pass(&s, &its).await.ok, "the same, sent again");
+        assert_eq!(s.sent(), ["Blue — a dark one"]);
+
+        let s = Session::new().await;
+        s.rig.waits_unwritten(&json!([color()]));
+        assert!(s.deliver("Blue", Some("unwritten:other")).await.is_err());
+        s.deliver("Blue", Some(&id(&s))).await.unwrap();
+        assert_eq!(s.sent(), ["Blue"]);
+
+        let mut size = color();
+        size["question"] = json!("Which size?");
+        let s = Session::new().await;
+        s.rig.waits_unwritten(&json!([color(), size]));
+        let its = id(&s);
+        let r = pass(&s, &its).await;
+        assert_eq!(r.error.as_deref(), Some(NO_HOOK));
+        let why = s.deliver("Blue", Some(&its)).await.unwrap_err();
+        assert_eq!(why.to_string(), ONLY_THERE, "it is open still");
+        s.needs("approve Bash");
+        let state = unwritten::state_file(&s.rig.transcript).unwrap();
+        let mut at = unwritten::read(&state).unwrap();
+        at["tempo"] = json!("blocked");
+        std::fs::write(&state, at.to_string()).unwrap();
+        let why = s.deliver("Blue", Some(&its)).await.unwrap_err();
+        assert_eq!(why.to_string(), IN_FRONT);
         assert!(s.sent().is_empty());
     }
 

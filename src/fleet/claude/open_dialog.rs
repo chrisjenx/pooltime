@@ -1,22 +1,29 @@
 //! Which question dialog a waiting session has open, by the id of its call. A hook that waits
-//! beside the dialog says so too (`agent::dialogs`), but there may be none.
+//! beside the dialog says so too (`agent::dialogs`), but there may be none. One that the transcript
+//! doesn't have goes by an id of pooltime's own ([`unwritten`]).
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use super::peek::{self, DialogRows};
+use super::unwritten::{self, Unwritten};
 use crate::fleet::agent::files::{version, Version};
-use crate::fleet::proto::{Asked, SessionInfo, ASKED_MAX};
+use crate::fleet::proto::{Asked, SessionInfo, SessionStatus, ASKED_MAX};
 
 /// What each waiting session's transcript showed when last read, so it is read again only when it
 /// changed.
 #[derive(Debug, Default)]
 pub struct OpenDialogs {
-    read: Mutex<HashMap<PathBuf, (Version, Open)>>,
+    read: Mutex<HashMap<PathBuf, (Version, DialogRows)>>,
+    /// The dialogs that are not written, by their ids: when each was first and last seen. Its file says
+    /// only when it was last written itself, which may be again while the dialog is open.
+    seen: Mutex<HashMap<String, (Instant, Instant)>>,
 }
 
-/// The dialog that is open and what it asks, where it is one, and whether several are.
-type Open = (Option<String>, bool, Option<Asked>);
+/// How long a dialog that is not looked at any more is remembered.
+const FORGET: Duration = Duration::from_secs(60 * 60);
 
 /// What a dialog called with `questions` asks.
 fn asked(questions: &serde_json::Value) -> Option<Asked> {
@@ -29,9 +36,23 @@ fn asked(questions: &serde_json::Value) -> Option<Asked> {
 }
 
 impl OpenDialogs {
-    /// Set the open dialog of each of `rows` (a session and its transcript), all those of a
-    /// profile, that waits at one by Claude Code's word.
-    pub fn apply(&self, rows: &mut [(SessionInfo, Option<PathBuf>)]) {
+    /// Whether `u` has been open for so long that its call won't come any more ([`unwritten::AFTER`]).
+    pub fn stays(&self, u: &Unwritten) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        seen.retain(|_, (_, last)| now.duration_since(*last) < FORGET);
+        let its = seen.entry(u.id.clone()).or_insert((now, now));
+        its.1 = now;
+        // It may have been open before this agent was there.
+        if let Some(before) = now.checked_sub(unwritten::AFTER).filter(|_| u.stays()) {
+            its.0 = its.0.min(before);
+        }
+        now.duration_since(its.0) >= unwritten::AFTER
+    }
+
+    /// Set the open dialog of each of `rows` (a session and its transcript), all those of the
+    /// profile in `config_dir`, that waits at one by Claude Code's word.
+    pub fn apply(&self, config_dir: &Path, rows: &mut [(SessionInfo, Option<PathBuf>)]) {
         let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
         let mut there = HashSet::new();
         for (s, transcript) in rows {
@@ -45,24 +66,31 @@ impl OpenDialogs {
             let Ok(now) = std::fs::metadata(path).map(|m| version(&m)) else {
                 continue;
             };
-            (s.dialog, s.dialogs, s.asked) = match read.get(path) {
-                Some((then, open)) if *then == now => open.clone(),
-                _ => {
-                    let open = super::peek::dialogs(path).map_or_else(Vec::new, |d| d.open);
-                    let id = match open.as_slice() {
-                        [(id, _)] if !id.is_empty() => Some(id.clone()),
-                        _ => None,
-                    };
-                    let asks = match open.as_slice() {
-                        [(_, questions)] => asked(questions),
-                        _ => None,
-                    };
-                    let open = (id, open.len() > 1, asks);
-                    read.insert(path.clone(), (now, open.clone()));
-                    open
-                }
-            };
+            if read.get(path).is_none_or(|(then, _)| *then != now) {
+                let rows = peek::dialogs(path).unwrap_or_default();
+                read.insert(path.clone(), (now, rows));
+            }
             there.insert(path.clone());
+            let Some((_, dialogs)) = read.get(path) else {
+                continue;
+            };
+            // Only a process that waits is at one: the file of one that ended may still say so.
+            let waits = s.status == Some(SessionStatus::Waiting);
+            let state = waits.then(|| peek::read_state(config_dir, &s.job_id));
+            if let Some(u) = state.flatten().and_then(|s| unwritten::open(&s, dialogs)) {
+                s.asked = asked(&u.raw);
+                if self.stays(&u) {
+                    s.dialog = Some(u.id.clone());
+                    s.question = Some(u.question());
+                }
+                continue;
+            }
+            (s.dialog, s.asked) = match dialogs.open.as_slice() {
+                [(id, questions)] => (Some(id.clone()), asked(questions)),
+                _ => (None, None),
+            };
+            s.dialog.take_if(|id| id.is_empty());
+            s.dialogs = dialogs.open.len() > 1;
         }
         read.retain(|path, _| there.contains(path));
     }
@@ -98,7 +126,7 @@ mod tests {
                 ..Default::default()
             };
             let mut rows = [(s, Some(path.clone()))];
-            dialogs.apply(&mut rows);
+            dialogs.apply(dir.path(), &mut rows);
             let s = &rows[0].0;
             // Said where the one that is open is known.
             let said = s.asked.as_ref().map(|a| (a.text.as_str(), a.more));
@@ -122,5 +150,49 @@ mod tests {
             assert_eq!(look(other, &[ask("d1")]), (None, false));
         }
         assert!(dialogs.read.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dialog_that_is_not_written_is_told_from_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s1.jsonl");
+        std::fs::write(&path, ask("d1") + "\n" + &answer("d1") + "\n").unwrap();
+        let asks = json!([
+            {"question": "Merge it?", "options": [{"label": "Yes", "description": "now"}, {"label": "No"}]},
+            {"question": "When?", "options": [{"label": "Today"}, {"label": "Later"}]}]);
+        let job = dir.path().join("jobs/job1");
+        std::fs::create_dir_all(&job).unwrap();
+        let state = unwritten::tests::state_at("s1", &asks, "2026-12-28T10:00:00Z");
+        std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+        let dialogs = OpenDialogs::default();
+        let look = |status| {
+            let s = SessionInfo {
+                job_id: "job1".into(),
+                needs: Some("answer: Merge it? (Yes · No)".into()),
+                status: Some(status),
+                ..Default::default()
+            };
+            let mut rows = [(s, Some(path.clone()))];
+            dialogs.apply(dir.path(), &mut rows);
+            let [(s, _)] = rows;
+            s
+        };
+        let s = look(SessionStatus::Waiting);
+        let said = s.asked.map(|a| (a.text, a.more));
+        assert_eq!(said, Some(("Merge it?".into(), 1)));
+        let q = s.question.unwrap();
+        assert_eq!(s.dialog.as_ref(), Some(&q.tool_use_id));
+        let labels = q.questions[0].options.iter().map(|o| o.label.as_str());
+        assert_eq!(labels.collect::<Vec<_>>(), ["Yes", "No"]);
+        assert_eq!(q.questions[1].question, "When?");
+        // The file is written again meanwhile.
+        let now = time::OffsetDateTime::now_utc();
+        let now = now.format(&time::format_description::well_known::Rfc3339);
+        let again = unwritten::tests::state_at("s1", &asks, &now.unwrap());
+        std::fs::write(job.join("state.json"), again.to_string()).unwrap();
+        assert!(look(SessionStatus::Waiting).question.is_some());
+        // Its process is gone.
+        let s = look(SessionStatus::Idle);
+        assert_eq!((s.dialog, s.question, s.asked), (None, None, None));
     }
 }

@@ -1738,7 +1738,22 @@ asks in the same words by then.
 
 The plugin also has a `PreToolUse` hook for the tool that does nothing. Claude Code (2.1.358)
 writes an open dialog to the transcript only where such a hook matches; otherwise it does so once
-the dialog is answered, and until then the agent can't see its questions.
+the dialog is answered.
+
+**A dialog that is not in the transcript.** Now and then an open one is missing there all the same, until it is
+answered; when that happens is not known. The agent then takes it from the job's `state.json`, once it has been open
+for 20 seconds:
+
+- It has an id of pooltime's own, `unwritten:…`, in place of `toolu_…`. Should the call be written while the dialog is
+  open, it goes by that one's id from then on, and an answer sent to the old id still reaches it (`fleet_answer`
+  asks for the new one). The same questions asked again are another dialog, with another id.
+- The session has it in full as `question` (`{"tool_use_id", "questions", "at"}`), with `dialog` as its id. Only such a
+  dialog is there: any other is in the transcript.
+- The hook waits beside it as beside any other, so it takes [an answer to each question](#each-question-of-a-dialog-its-own-answer).
+- Without a hook, one question takes its answer as text, as any dialog does. Several questions take none, as a text would
+  close them with only the first answered: that dialog is answered in the session, and the phone app says so.
+- `state.json` has no headers and doesn't say which question takes several labels. The hook knows both. Without one,
+  `header` is missing and `multi_select` is `false`.
 
 **Who can answer.** The hook reaches the agent over a socket in its fleet folder,
 `~/.pooltime/fleet/hook.sock`. Only your user can open the folder and the socket, and the agent
@@ -6788,7 +6803,8 @@ others: you pick there, and it passes on what you chose, in your words. The tool
 from their own judgement; the server can't check that.
 
 - `session`: its id, job id or exact name.
-- `dialog`: the `tool_use` id (`toolu_…`) of the `AskUserQuestion` call in that session's transcript. Refused when
+- `dialog`: the `tool_use` id (`toolu_…`) of the `AskUserQuestion` call in that session's transcript, or the
+  `unwritten:…` id of [one that isn't there](#each-question-of-a-dialog-its-own-answer). Refused when
   another dialog is open by now, also one that asks in the same words ("Merge this PR?" about the next one).
 - `answers`: a list of `{question, picked, words, note}`, as in
   [Each question of a dialog its own answer](#each-question-of-a-dialog-its-own-answer).
