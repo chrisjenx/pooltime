@@ -1365,9 +1365,11 @@ async fn count_prompts(link: &Link, mut from: tokio::sync::mpsc::Receiver<Prompt
             let path = "/fleet/v1/prompts/counted";
             let sent = link.send(reqwest::Method::POST, path, Some(&c), PROMPTS_TIMEOUT);
             let Err(e) = sent.await else { break };
-            // Only where it can't have it already.
+            // Only where it can't have it already: no connection, or it said to come back.
             let connects = |e: &reqwest::Error| e.is_connect();
-            if !e.chain().filter_map(|c| c.downcast_ref()).any(connects) {
+            let unheard = e.chain().filter_map(|c| c.downcast_ref()).any(connects)
+                || retry::refused(&e).is_some_and(|r| [429, 503].contains(&r.status.as_u16()));
+            if !unheard {
                 break;
             }
             tokio::time::sleep(PROMPT_COUNT_RETRY).await;

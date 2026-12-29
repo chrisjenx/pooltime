@@ -44,7 +44,7 @@ pub enum FleetCmd {
 
 #[derive(Debug, Args)]
 pub struct PromptsArgs {
-    /// Only this project, as the list names it (`owner/repo`).
+    /// Only this project, as the list names it (`owner/repo`), and what is in folders of it.
     #[arg(long)]
     pub project: Option<String>,
     /// As JSON.
@@ -155,7 +155,9 @@ async fn prompts(paths: &Paths, args: PromptsArgs) -> anyhow::Result<i32> {
             _ => e,
         })?;
     if let Some(p) = &args.project {
-        all.counts.retain(|c| c.project.eq_ignore_ascii_case(p));
+        let (p, below) = (p.to_lowercase(), format!("{}/", p.to_lowercase()));
+        let its = |of: &str| of == p || of.starts_with(&below);
+        all.counts.retain(|c| its(&c.project.to_lowercase()));
     }
     match args.json {
         true => println!("{}", serde_json::to_string_pretty(&all)?),

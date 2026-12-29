@@ -74,12 +74,12 @@ impl PromptCountStore {
                 now as i64
             ],
         )?;
+        let cutoff = now.saturating_sub(KEEP.as_millis() as u64);
+        tx.execute(
+            "DELETE FROM prompt_counts WHERE last_at < ?1",
+            [cutoff as i64],
+        )?;
         if new > 0 {
-            let cutoff = now.saturating_sub(KEEP.as_millis() as u64);
-            tx.execute(
-                "DELETE FROM prompt_counts WHERE last_at < ?1",
-                [cutoff as i64],
-            )?;
             tx.execute(
                 "DELETE FROM prompt_counts WHERE project = ?1 AND kind NOT IN (
                      SELECT kind FROM prompt_counts WHERE project = ?1
@@ -92,13 +92,15 @@ impl PromptCountStore {
     }
 
     /// All of them, by project, the most asked first.
-    pub fn all(&self) -> anyhow::Result<Vec<PromptCount>> {
+    /// Not those that didn't come up for [`KEEP`] before `now`.
+    pub fn all(&self, now: u64) -> anyhow::Result<Vec<PromptCount>> {
         let conn = self.conn();
+        let cutoff = now.saturating_sub(KEEP.as_millis() as u64);
         let mut q = conn.prepare(
             "SELECT project, kind, asked, allowed, denied, first_at, last_at FROM prompt_counts
-             ORDER BY project, asked DESC, last_at DESC, kind",
+             WHERE last_at >= ?1 ORDER BY project, asked DESC, last_at DESC, kind",
         )?;
-        let rows = q.query_map([], |r| {
+        let rows = q.query_map([cutoff as i64], |r| {
             let n = |i| r.get::<_, i64>(i).map(|n| n as u64);
             let kind: String = r.get(1)?;
             Ok((
@@ -154,7 +156,7 @@ mod tests {
             store.count(project, &kind(word), allowed, now).unwrap();
         }
         drop(store);
-        let all = PromptCountStore::open(&db).unwrap().all().unwrap();
+        let all = PromptCountStore::open(&db).unwrap().all(9).unwrap();
         let of = |project: &str, word, asked, allowed, denied, first_at, last_at| PromptCount {
             project: project.into(),
             kind: kind(word),
@@ -183,7 +185,7 @@ mod tests {
                 .count("a/shop", &kind(&format!("k{i}")), None, now + i)
                 .unwrap();
         }
-        let all = store.all().unwrap();
+        let all = store.all(now).unwrap();
         assert_eq!(all.len(), MAX_KINDS);
         assert!(all
             .iter()

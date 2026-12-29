@@ -5227,7 +5227,7 @@ pub struct PromptCount {
     pub asked: u64,
     pub allowed: u64,
     pub denied: u64,
-    /// When it came up first and last (unix ms).
+    /// When it came up first, and when it last did or was answered (unix ms).
     pub first_at: u64,
     pub last_at: u64,
 }

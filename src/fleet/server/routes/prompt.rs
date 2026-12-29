@@ -87,7 +87,7 @@ pub(super) async fn counts(
 ) -> Result<Json<PromptCounts>, ApiError> {
     owner(&state, &headers)?;
     let counts = match &state.prompt_counts {
-        Some(store) => store.all().map_err(kept)?,
+        Some(store) => store.all(crate::util::now_ms()).map_err(kept)?,
         None => Vec::new(),
     };
     Ok(Json(PromptCounts { counts }))

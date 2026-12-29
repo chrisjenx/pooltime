@@ -7,7 +7,7 @@
 //! so a command that is read wrong still can't leak.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,7 +26,8 @@ const MAX_WORDS: usize = 12;
 /// The most bytes of one of them, and of a tool's name.
 const MAX_WORD: usize = 48;
 const MAX_TOOL: usize = 128;
-/// The most bare words after a program.
+/// The most bare words after a program that starts tasks by name ([`RUNNERS`]). Of any other the second
+/// is as likely a value.
 const MAX_BARE: usize = 4;
 /// The most lines of a command that can be a kind.
 const MAX_LINES: usize = 20;
@@ -133,8 +134,11 @@ impl Kind {
     pub fn well_formed(&self) -> bool {
         let word = |w: &String| {
             let name = w.strip_suffix(VALUE).unwrap_or(w);
-            let char = |c: char| c.is_ascii_alphanumeric() || " _-.:/=[".contains(c);
-            w == PROGRAM || (w.len() <= MAX_WORD + VALUE.len() + 1 && name.chars().all(char))
+            let char = |c: char| c.is_ascii_alphabetic() || " _-.:/=[".contains(c);
+            let char = |c: char| char(c) && !w.starts_with('/');
+            w == PROGRAM
+                || known_program(w)
+                || (w.len() <= MAX_WORD + VALUE.len() + 1 && name.chars().all(char))
         };
         (self.tool == TOOL || tool_name(&self.tool))
             && self.words.len() <= MAX_WORDS
@@ -142,14 +146,73 @@ impl Kind {
     }
 }
 
-/// Of a program's arguments, only its command is a bare word: what follows are refs, paths, filters.
-const ONE_WORD: &[&str] = &["git", "go", "gh", "adb", "xcrun", "pooltime", "claude"];
 /// Their arguments are never bare words.
 const NO_WORDS: &[&str] = &[
-    "[", "awk", "cat", "cd", "cp", "cut", "date", "diff", "du", "echo", "export", "file", "find",
-    "grep", "head", "jq", "kill", "killall", "ln", "ls", "lsof", "mkdir", "mv", "open", "pkill",
-    "printf", "ps", "pwd", "pytest", "rg", "sed", "set", "sleep", "sort", "sqlite3", "stat",
-    "tail", "tee", "test", "touch", "tr", "tree", "true", "uniq", "wc", "which",
+    "[",
+    "ack",
+    "ag",
+    "awk",
+    "cat",
+    "cd",
+    "cp",
+    "cut",
+    "date",
+    "defaults",
+    "diff",
+    "du",
+    "echo",
+    "egrep",
+    "eslint",
+    "export",
+    "fd",
+    "fgrep",
+    "file",
+    "find",
+    "grep",
+    "head",
+    "jest",
+    "jq",
+    "kill",
+    "killall",
+    "launchctl",
+    "less",
+    "ln",
+    "ls",
+    "lsof",
+    "man",
+    "mkdir",
+    "more",
+    "mv",
+    "mysql",
+    "open",
+    "openssl",
+    "pkill",
+    "printf",
+    "ps",
+    "psql",
+    "pwd",
+    "pytest",
+    "redis-cli",
+    "rg",
+    "say",
+    "sed",
+    "set",
+    "sleep",
+    "sort",
+    "sqlite3",
+    "stat",
+    "tail",
+    "tee",
+    "test",
+    "touch",
+    "tr",
+    "tree",
+    "true",
+    "uniq",
+    "vitest",
+    "wc",
+    "which",
+    "zgrep",
 ];
 /// They start tasks by name, which may have a `:` in it.
 const RUNNERS: &[&str] = &[
@@ -165,17 +228,19 @@ const RUNNERS: &[&str] = &[
 ];
 /// Others that are named in what is kept of several commands.
 const TOOLS: &[&str] = &[
+    "adb",
     "cargo",
-    "eslint",
-    "jest",
+    "claude",
+    "git",
+    "go",
     "mvn",
+    "pooltime",
     "rustc",
     "rustfmt",
     "swift",
     "tsc",
-    "vitest",
     "xcodebuild",
-    // A shell's own.
+    "xcrun",
     "case",
     "for",
     "if",
@@ -354,6 +419,11 @@ const SETTINGS_FILES: &[&str] = &[
 pub fn of(hook: &Value, shown: &PermissionPrompt, root: &Path) -> Option<Kind> {
     let (tool, input) = prompt::call(hook)?;
     let text = |k: &str| input.get(k).and_then(Value::as_str);
+    let cwd = hook.get("cwd").and_then(Value::as_str);
+    let at = &At {
+        root,
+        cwd: Path::new(cwd.unwrap_or_default()),
+    };
     let mut kind = Kind {
         tool: if tool_name(tool) { tool } else { TOOL }.to_owned(),
         ..Kind::default()
@@ -372,7 +442,7 @@ pub fn of(hook: &Value, shown: &PermissionPrompt, root: &Path) -> Option<Kind> {
             if off.is_some_and(|v| v != &Value::Bool(false) && !v.is_null()) {
                 add(&mut kind, Why::NoSandbox);
             }
-            command(&mut kind, text("command").unwrap_or_default(), root);
+            command(&mut kind, text("command").unwrap_or_default(), at);
         }
         "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "Read" | "Grep" | "Glob" => {
             let path = ["file_path", "notebook_path", "path"]
@@ -383,7 +453,7 @@ pub fn of(hook: &Value, shown: &PermissionPrompt, root: &Path) -> Option<Kind> {
                     if !p.is_ascii() {
                         add(&mut kind, Why::NotAscii);
                     }
-                    kind.why.extend(place(p, root));
+                    kind.why.extend(place(p, at));
                 }
                 // These look in the folder they are in.
                 None if ["Grep", "Glob"].contains(&tool) => {}
@@ -500,7 +570,7 @@ fn parts(command: &str) -> (Vec<Vec<Word>>, BTreeSet<Why>) {
     (all, why)
 }
 
-fn command(kind: &mut Kind, command: &str, root: &Path) {
+fn command(kind: &mut Kind, command: &str, at: &At) {
     if !command.is_ascii() {
         add(kind, Why::NotAscii);
     }
@@ -529,12 +599,12 @@ fn command(kind: &mut Kind, command: &str, root: &Path) {
             .first()
             .is_some_and(|w| !["done", "fi", "esac", "}"].contains(&w.text.as_str()))
         {
-            judge(kind, words, root);
+            judge(kind, words, at);
             calls.push(words);
         }
     }
     kind.words = match calls.as_slice() {
-        [one] if !kind.several() => said(one, kind.why.is_empty()),
+        [one] if !kind.several() => said(one, kind.why.is_empty(), at),
         many => {
             let mut heads: Vec<String> = Vec::new();
             for head in many.iter().map(|words| known_head(words)) {
@@ -562,15 +632,21 @@ fn base(program: &str) -> &str {
 }
 
 /// Why the command `words` is no kind.
-fn judge(kind: &mut Kind, words: &[Word], root: &Path) {
+fn judge(kind: &mut Kind, words: &[Word], at: &At) {
     let [program, rest @ ..] = words else { return };
     let name = base(&program.text).to_ascii_lowercase();
     let is = |list: &[&str]| list.contains(&name.as_str());
-    let first = rest
-        .iter()
-        .map(|w| w.text.as_str())
-        .find(|w| !w.starts_with('-'));
-    let first = first.unwrap_or_default();
+    let git = name == "git";
+    let own = rest.len() - after_own_options(rest).len();
+    // Which command of it this is. Where an option comes first, that may be its value: any word may be
+    // the command then.
+    let args = after_own_options(rest).iter().map(|w| w.text.as_str());
+    let args = args.filter(|w| !w.starts_with('-'));
+    let first: Vec<&str> = match git || own == 0 {
+        true => args.take(1).collect(),
+        false => args.collect(),
+    };
+    let does = |c: &str| first.contains(&c);
     let has = |o: &str| {
         rest.iter()
             .any(|w| w.text == o || w.text.starts_with(&format!("{o}=")))
@@ -579,32 +655,32 @@ fn judge(kind: &mut Kind, words: &[Word], root: &Path) {
         let v = name.strip_prefix(p);
         v.is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
     });
-    let git = name == "git";
     let runs = |o: &&str| ["-exec", "-execdir", "-ok", "-okdir"].contains(o);
     for (yes, why) in [
-        (is(SENDS) || (git && first == "push"), Why::Sends),
+        (is(SENDS) || (git && does("push")), Why::Sends),
         (
-            is(SECRETS) || (name == "pooltime" && first == "secrets"),
+            is(SECRETS) || (name == "pooltime" && does("secrets")),
             Why::Secrets,
         ),
         (is(PRIVILEGED), Why::Privileged),
         (
-            is(INSTALLERS) || (is(PACKAGES) && INSTALLS.contains(&first)),
+            is(INSTALLERS) || (is(PACKAGES) && INSTALLS.iter().any(|c| does(c))),
             Why::Installs,
         ),
         // It installs by itself.
         (name == "yarn" && first.is_empty(), Why::Installs),
         (is(CLOUD), Why::Cloud),
-        (git && first == "config", Why::Settings),
+        (git && does("config"), Why::Settings),
         (
             is(HANDED)
                 || versioned
-                || HANDS.iter().any(|(p, c)| *p == name && *c == first)
+                || HANDS.iter().any(|(p, c)| *p == name && does(c))
                 || (name == "find" && rest.iter().any(|w| runs(&w.text.as_str()))),
             Why::RunsWhatItIsHanded,
         ),
         (
-            LOADS.iter().any(|o| has(o)) || (git && rest.iter().any(|w| w.text.starts_with("-c"))),
+            LOADS.iter().any(|o| has(o))
+                || (git && rest[..own].iter().any(|w| w.text.starts_with("-c"))),
             Why::LoadsCodeOrSettings,
         ),
     ] {
@@ -612,7 +688,7 @@ fn judge(kind: &mut Kind, words: &[Word], root: &Path) {
             add(kind, why);
         }
     }
-    kind.why.extend(place(&program.text, root));
+    kind.why.extend(place(&program.text, at));
     if never(&program.text) {
         add(kind, Why::NeverWord);
     }
@@ -626,9 +702,17 @@ fn judge(kind: &mut Kind, words: &[Word], root: &Path) {
             if w.text == "--force" {
                 add(kind, Why::NeverWord);
             }
+            // `-C../x`: its value may be attached.
+            if let Some(v) = w
+                .text
+                .get(2..)
+                .filter(|v| *v != "/" && !w.text.starts_with("--"))
+            {
+                kind.why.extend(place(v, at));
+            }
             continue;
         };
-        kind.why.extend(place(value, root));
+        kind.why.extend(place(value, at));
         if never(value) {
             add(kind, Why::NeverWord);
         }
@@ -637,6 +721,19 @@ fn judge(kind: &mut Kind, words: &[Word], root: &Path) {
             add(kind, Why::ValueNotPlain);
         }
     }
+}
+
+/// The words of git, or the like, from its command on: its own options come before that, and some take
+/// a word more.
+fn after_own_options(mut words: &[Word]) -> &[Word] {
+    while let [first, rest @ ..] = words {
+        if !first.text.starts_with('-') {
+            break;
+        }
+        let takes = ["-C", "-c", "--git-dir", "--work-tree"].contains(&first.text.as_str());
+        words = rest.get(usize::from(takes)..).unwrap_or_default();
+    }
+    words
 }
 
 /// Whether one of [`NEVER`] is in `text`, also as a part of a name: `web:deploy`, `publishDebug`.
@@ -659,22 +756,42 @@ fn never(text: &str) -> bool {
     false
 }
 
-/// What is to be said of `path`, or of a word that may be one, in the worktree `root`. It goes by the text
-/// alone: a link that leads elsewhere isn't seen.
-fn place(path: &str, root: &Path) -> BTreeSet<Why> {
+/// Where a call is made.
+struct At<'a> {
+    /// The top of its worktree.
+    root: &'a Path,
+    cwd: &'a Path,
+}
+
+/// `path` with its `..` taken away, by the text alone.
+fn plain_path(path: &Path) -> PathBuf {
+    let mut all = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => drop(all.pop()),
+            Component::CurDir => {}
+            c => all.push(c),
+        }
+    }
+    all
+}
+
+/// What is to be said of `path`, or of a word that may be one. It goes by the text alone: a link that
+/// leads elsewhere isn't seen.
+fn place(path: &str, at: &At) -> BTreeSet<Why> {
     let mut why = BTreeSet::new();
     if path.contains("://") {
         why.insert(Why::Sends);
         return why;
     }
-    let within = match Path::new(path).is_absolute() {
-        true => Path::new(path).strip_prefix(root).ok(),
-        false => Some(Path::new(path)),
-    };
-    let up = path.split('/').any(|p| p == "..");
-    if (within.is_none() || up || path.starts_with('~')) && path != "/dev/null" {
+    // An absolute one takes the place of the folder.
+    let whole = plain_path(&at.cwd.join(path));
+    let within = whole.strip_prefix(at.root).ok();
+    if (within.is_none() || path.starts_with('~')) && path != "/dev/null" {
         why.insert(Why::OutsideWorktree);
     }
+    // Of one in the worktree the part below it: that may be in a `.claude` itself.
+    let within = within.filter(|_| Path::new(path).is_absolute());
     let its = within
         .unwrap_or(Path::new(path))
         .to_string_lossy()
@@ -696,8 +813,8 @@ fn place(path: &str, root: &Path) -> BTreeSet<Why> {
 /// Whether `word` stands in this file as the name of a program.
 fn known_program(word: &str) -> bool {
     [
-        ONE_WORD, NO_WORDS, RUNNERS, TOOLS, DELETES, SENDS, SECRETS, PRIVILEGED, INSTALLERS,
-        PACKAGES, CLOUD, HANDED,
+        NO_WORDS, RUNNERS, TOOLS, DELETES, SENDS, SECRETS, PRIVILEGED, INSTALLERS, PACKAGES, CLOUD,
+        HANDED,
     ]
     .iter()
     .any(|l| l.contains(&word))
@@ -720,11 +837,18 @@ fn known_head(words: &[Word]) -> String {
 }
 
 /// What is kept of one command. `kind`: it could be one, so names of its own are kept, too.
-fn said(words: &[Word], kind: bool) -> Vec<String> {
+fn said(words: &[Word], kind: bool, at: &At) -> Vec<String> {
     let Some((program, rest)) = words.split_first() else {
         return Vec::new();
     };
-    let name = program.text.as_str();
+    // The same command in every checkout, with no folder of its user in it.
+    let whole = plain_path(&at.cwd.join(&program.text));
+    let below = whole.strip_prefix(at.root).ok();
+    let below = below.map_or_else(|| PROGRAM.to_owned(), |p| format!("./{}", p.display()));
+    let name = match program.text.contains('/') {
+        true => below.as_str(),
+        false => program.text.as_str(),
+    };
     // As with [`bare`]: one with a digit that isn't known here may be anything.
     let char = |c: char| c.is_ascii_alphabetic() || "_-./".contains(c);
     let own = kind && !program.quoted && name.len() <= MAX_WORD && name.chars().all(char);
@@ -733,23 +857,38 @@ fn said(words: &[Word], kind: bool) -> Vec<String> {
         false => known_head(&words[..1]),
     }];
     let mut left = match name {
-        "cargo" if rest.first().is_some_and(|w| w.text == "test") => 1,
         n if NO_WORDS.contains(&n) => 0,
-        n if ONE_WORD.contains(&n) => 1,
-        _ => MAX_BARE,
+        // `npm run build`: what follows goes to the script.
+        "bun" | "npm" | "pnpm" | "yarn" => match rest.first() {
+            Some(w) if w.text == "run" => 2,
+            _ => 1,
+        },
+        n if RUNNERS.contains(&n) => MAX_BARE,
+        _ => 1,
     };
+    // Whether what starts with a dash is an option.
+    let mut options = !["echo", "printf"].contains(&name);
     let known = |w: &str| {
         [NEVER, INSTALLS, GIT, COMMANDS]
             .iter()
             .any(|l| l.contains(&w))
     };
+    // Where the word after `-e` or `-m` is most often its value, whatever it looks like.
+    let texts = name == "git" || NO_WORDS.contains(&name);
+    let mut before = "";
     for w in rest {
-        let keep = match option(&w.text) {
+        let handed = texts && before.len() == 2 && before.starts_with('-') && before != "--";
+        before = &w.text;
+        let its = option(&w.text).filter(|_| options && !w.quoted);
+        options &= w.text != "--";
+        let keep = match its {
             // It may be the option's value from here on.
             Some(o) => {
                 left = 0;
-                let ours = !o.starts_with("--") || LOADS.iter().any(|l| o.starts_with(l));
-                match kind || ours {
+                let ours = !o.starts_with("--")
+                    || LOADS.contains(&o.split('=').next().unwrap_or(&o))
+                    || o == "--";
+                match (kind && !handed) || ours {
                     true => o,
                     false => format!("--{VALUE}"),
                 }
@@ -804,7 +943,7 @@ fn option(word: &str) -> Option<String> {
 /// Whether `word`, after `program`, reads as the name of a command or task. One with a digit, a dot
 /// or a `/` is as likely a path, a host or a password.
 fn bare(word: &str, program: &str) -> bool {
-    let colon = RUNNERS.contains(&program);
+    let colon = RUNNERS.contains(&program) && program != "make";
     let char = |c: char| c.is_ascii_alphabetic() || c == '-' || c == '_' || (colon && c == ':');
     word.len() <= MAX_WORD && !word.is_empty() && word.chars().all(char)
 }
@@ -845,10 +984,17 @@ mod tests {
             ),
             (
                 "npm run test:unit -- --shard=2",
-                "npm run test:unit -- --shard=[value]",
+                "npm run test:unit -- [value]",
             ),
             ("./scripts/check.sh fast", "./scripts/check.sh fast"),
             ("make check lint", "make check lint"),
+            ("mytool check lint", "mytool check [value]"),
+            ("make a:b", "make [value]"),
+            ("/w/shop/gradlew test", "./gradlew test"),
+            ("./src/../gradlew test", "./gradlew test"),
+            ("cut -d/ x", "cut -d[value] [value]"),
+            ("git switch -c alice", "git switch -c [value]"),
+            ("cat src/../x", "cat [value]"),
             ("git diff main -- src/pay.rs", "git diff [value] -- [value]"),
             ("git log -20 --oneline", "git log -[value] --oneline"),
             ("ls -la src test", "ls -l[value] [value]"),
@@ -926,6 +1072,25 @@ mod tests {
             ),
             ("/opt/alice/run", "[program]", vec![OutsideWorktree]),
             ("cat .github/x.yml", "cat|[value]", vec![Settings]),
+            (
+                "git switch -c ../x",
+                "git|switch|-c|[value]",
+                vec![OutsideWorktree],
+            ),
+            ("git -C app push", "git|-C|[value]", vec![Sends, NeverWord]),
+            ("git -C app config a b", "git|-C|[value]", vec![Settings]),
+            (
+                "npm --prefix app install x",
+                "npm|--[value]|[value]",
+                vec![Installs],
+            ),
+            (
+                "npm --prefix app exec x",
+                "npm|--[value]|[value]",
+                vec![RunsWhatItIsHanded],
+            ),
+            ("make -C../x", "make|-C[value]", vec![OutsideWorktree]),
+            ("grep x -f.env", "grep|[value]|-f[value]", vec![Secrets]),
             ("sudo ls", "sudo|[value]", vec![Privileged]),
             ("npm install alice", "npm|install|[value]", vec![Installs]),
             ("aws s3 ls", "aws|[value]", vec![Cloud]),
@@ -1015,6 +1180,77 @@ mod tests {
             assert_eq!(call(tool, input), kind);
         }
         assert_eq!(call("Ali ce", json!({})).tool, TOOL);
+    }
+
+    /// `..` goes from the folder that the call is made in.
+    #[test]
+    fn a_path_counts_from_the_folder_of_the_call() {
+        let why = |path: &str| {
+            let (root, cwd) = (Path::new(ROOT), Path::new("/w/shop/app"));
+            place(path, &At { root, cwd })
+        };
+        assert_eq!(why("../README"), [].into());
+        assert_eq!(why("../../x"), [Why::OutsideWorktree].into());
+        assert_eq!(why("/w/shop/../x"), [Why::OutsideWorktree].into());
+        assert_eq!(why("../.git/x"), [Why::Settings].into());
+    }
+
+    /// A value of letters alone reads like a name: where it can be told from one, it isn't kept either.
+    #[test]
+    fn a_value_that_reads_like_a_name_is_not_kept() {
+        for command in [
+            "grep '--alice-smith' src",
+            "grep -- --alice-smith src",
+            "grep -e --alice-smith src",
+            "git commit -m --alice",
+            "npm config set token alice",
+            "npm test alice",
+            "../../w/alice/x",
+            "../alice/x",
+            "echo --alice-smith",
+            "echo alice",
+            "printf --alice",
+            "git commit -m '--alice'",
+            "git commit -m alice",
+            "git commit -malice",
+            "make '--alice'",
+            "make 'alice'",
+            "make a\\lice alice",
+            "make --only alice alice",
+            "make --only=alice",
+            "git checkout alice",
+            "cargo test alice",
+            "cargo test -- --alice",
+            "egrep alice src",
+            "jest alice",
+            "redis-cli auth alice",
+            "openssl passwd alice",
+            "launchctl setenv TOKEN alice",
+            "make user:alice",
+            "sudo x --config-alice",
+            "curl --require-alice x",
+            "/srv/alice/x",
+            "mytool login alice",
+        ] {
+            let kept = serde_json::to_string(&bash(command)).unwrap();
+            assert!(!kept.contains("alice"), "{command:?}: {kept}");
+        }
+        // Not the name of the user in whose home the checkout is.
+        let root = Path::new("/home/user/shop");
+        for (cwd, program) in [
+            ("", "/home/user/shop/gradlew"),
+            ("", "../../user/shop/gradlew"),
+            ("", "/tmp/../home/user/shop/gradlew"),
+            ("app", "../gradlew"),
+        ] {
+            let hook = json!({"session_id": "s", "cwd": root.join(cwd), "permission_mode": "default",
+                "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                "tool_input": {"command": format!("{program} test")}});
+            let shown = prompt::shown(&hook, "p1", 0).unwrap();
+            let kind = of(&hook, &shown, root).unwrap();
+            let got = (kind.words.join(" "), kind.why);
+            assert_eq!(got, ("./gradlew test".into(), [].into()), "{program}");
+        }
     }
 
     /// Wherever a value stands in a call, and however the call is written, it is not in what is kept.
@@ -1155,12 +1391,18 @@ mod tests {
             words: words.iter().map(|w| (*w).to_owned()).collect(),
             why: BTreeSet::new(),
         };
-        assert!(kind("Bash", &["git status", "--a=[value]", PROGRAM, "["]).well_formed());
+        assert!(kind(
+            "Bash",
+            &["python3", "git status", "--a=[value]", PROGRAM, "["]
+        )
+        .well_formed());
         for k in [
             kind("", &[]),
             kind("Ba sh", &[]),
             kind("Bash", &["a\nb"]),
             kind("Bash", &["user@example.com"]),
+            kind("Bash", &["hunter2"]),
+            kind("Bash", &["/w/shop/x"]),
             kind("Bash", &[&"a".repeat(100)]),
             kind("Bash", &["a"; MAX_WORDS + 1]),
         ] {

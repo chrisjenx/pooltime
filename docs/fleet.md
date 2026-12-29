@@ -1079,19 +1079,21 @@ acme/shop
                           no kind: more than one command, the shell fills something in ($ or `)
 ```
 
-- **Kept** are the tool, the program, bare words and option names, the counts, and when it first and last came up:
+- **Kept** are the tool, the program, bare words and option names, the counts, and when it first came up and last came up or was answered:
   in `fleet.db`, until it hasn't come up for 90 days, 1000 kinds a project at most.
-- **Never kept** is a value: `[value]` stands for what follows an option, is quoted, or has a digit, a dot or a `/` in it,
-  for the arguments of programs like `echo`, `cat` or `grep`, and for all after the first word of `git` and its like. Of `-la` only
-  `-l[value]` is kept, as `-psecret` looks the same. An unquoted word that reads like a name (`make check`) is kept, so a
-  command of such words alone (`cargo fmt --check`) is there as you typed it.
+- **Never kept** is a value: `[value]` stands for what follows an option or `--`, is quoted, or has a digit, a dot or a `/`
+  in it, and for the arguments of programs like `echo`, `cat` or `grep`. After a program one bare word is kept (`cargo test`, `git
+  commit`), two for `npm run test:unit` and its like, up to four for `make` or gradle. Of `-la` only
+  `-l[value]` is kept, as `-psecret` looks the same. A program of the worktree is kept from its top on: `./gradlew`.
+  An unquoted word that reads like a name is taken for one, so a command of such words and option names alone
+  (`cargo fmt --check`) is there as you typed it.
 - `no kind` says why a prompt could never be answered by a rule. Then only words from pooltime's own lists are kept,
   `[program]` for any other program (or for one that isn't known and has a digit in its name), and of several
   commands only the known programs they start.
 - `allowed` and `denied` are the answers from a view that the session took. The rest was answered in the session, or not
   at all, or the answer wasn't confirmed.
 - Only prompts that a view could answer are counted: with `[prompts] answers` on, and no plans or question dialogs. An
-  agent sends each count on and tries again while the server is away, but one that restarts then loses what waits, so a
+  agent sends each count on. One that the server doesn't take, or that waits when the agent restarts, may be lost, so a
   count can be a little low.
 
 ### Keys
