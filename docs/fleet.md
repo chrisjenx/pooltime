@@ -4698,7 +4698,9 @@ The agent removes linked git worktrees, never a repo's main checkout, of every p
   them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
   worktrees alone.
 
-How long one must sit untouched first depends on whether a session still has it.
+How long one must sit untouched first depends on whether a session still has it. The time counts from the
+last change to its top folder, its last commit or checkout, or when a session that has it last worked with it,
+whichever is latest.
 
 **No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
 not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
@@ -4712,9 +4714,9 @@ worktree keeps its limit below, as its session may still take the work over, unl
 on a detached HEAD that nothing else has never go.
 
 **Its work landed, and nobody is at it any more:** also after `unclaimed_hours`. That is so when only
-subagents had it and none of them wrote anything for 3 hours, or when the sessions that have it are done or
-stopped and wrote nothing for 3 hours. A session with a pin, a schedule, a question, a board or an open pull
-request still has its worktree, and so does one where any of that can't be told. A done session whose work
+subagents had it and none of them wrote anything for 3 hours (then also when they did nothing in it), or when the sessions that have it are done or
+stopped and wrote nothing for 3 hours. A session with a pin, a schedule, a question or a flag for you, a board
+or an open pull request, or one being moved, still has its worktree, and so does one where any of that can't be told. A done session whose work
 didn't land keeps its own worktree: Claude Code says `done` after every turn, and a session can't be started
 again once its folder is gone.
 

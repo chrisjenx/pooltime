@@ -240,17 +240,15 @@ pub fn active(s: &SessionInfo) -> bool {
 /// Done or stopped, with nothing left that it or its user may come back for: no pin, schedule,
 /// question, board or open pull request, and nothing running. Claude Code says `done` after every
 /// turn, so on its own this doesn't mean that its work is: whoever asks also looks whether that
-/// landed, and how long the session has been quiet. What can't be told counts as something left.
+/// landed, how long the session has been quiet, and for what only the fleet server knows or a move
+/// does ([`super::claims::Claims::over`]). What can't be told counts as something left.
 pub fn over(s: &SessionInfo) -> bool {
     let landed = |state: &str| matches!(state, "merged" | "closed");
     s.finished()
         && !active(s)
         && !s.pinned
         && s.scheduled == Some(false)
-        && s.needs_you.is_none()
         && s.board.is_none()
-        && s.moving.is_none()
-        && s.with.is_none()
         && s.dialog.is_none()
         && !s.dialogs
         && s.prs.iter().all(|p| landed(&p.state))
@@ -284,12 +282,12 @@ pub fn mentions(cmd: &str, path: &Path) -> bool {
 }
 
 impl Snapshot {
-    /// Without the sessions that are [`over`], for a worktree whose work landed. Their
-    /// transcripts still say when they last did something there.
-    pub fn without_over(&self) -> Snapshot {
+    /// Without the sessions `over`, for a worktree whose work landed. Their transcripts still say
+    /// when they last did something there.
+    pub fn without(&self, over: &std::collections::BTreeSet<String>) -> Snapshot {
         let mut out = self.clone();
         if let Some(sessions) = &mut out.sessions {
-            sessions.retain(|s| !over(s));
+            sessions.retain(|s| !over.contains(&s.session_id));
         }
         out
     }
@@ -709,7 +707,7 @@ mod tests {
             ..quiet()
         };
         assert!(snap.why_live(Path::new("/w/a"), None, now).is_some());
-        snap = snap.without_over();
+        snap = snap.without(&["s1".to_owned()].into());
         assert_eq!(snap.why_live(Path::new("/w/a"), None, now), None);
         snap.transcripts = Some(vec![TranscriptHit {
             session_id: "s1".into(),
