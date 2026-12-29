@@ -739,6 +739,27 @@ asks, and works while its machine is offline. The
 The phone gets one push for a new flag, and up to three reminders, only while the session has nothing else to do
 ([push.md](push.md#flags-and-news)).
 
+### What a session last told you
+
+An agent tells you something with Claude Code's `PushNotification` tool ([push.md](push.md#flags-and-news)). That
+is then the text of its session's row, bright, on up to two lines, until you have seen it:
+
+```
+  Working
+  ✻ search index   waiting on 2 subagents · Half of the index is rebuilt                  mini-2   1h
+  ✻ photo upload   The test build is on your phone, you can try it now                    mini-1  50m
+```
+
+A question, a flag or anything else the row has to say keeps its first line, and the news goes under it. The header
+counts the sessions with news you have not seen (`2 news`), offline ones too, but no automated ones. The peek (`Space`)
+has all of it. While a session is open, the news of another shows on its bottom row, after that session's name, and its
+own without one; one at a time.
+
+It counts as seen when you open its session, or when all of it was on screen, in the window you use, and you press a
+key there 5 seconds or more after it came up. Another session's text that is cut (`…`) never counts: after such a
+key, there or in the list, it is off the bottom row, and it stays bright in the list. Once seen it is grey, on one line, in every view and the app, and no phone gets
+it. It makes way for something newer: a question, a flag, other news, the session's result, or your next prompt.
+
 A session shows one flag at a time: its agent's first, then a waiting shell's. An agent can raise a
 dismissed flag again. A shell's stays away for that shell. When the agent's is settled, replaced or dismissed,
 that of a shell running behind it shows once no other covers it. The two often say the same in other words, so it is
@@ -7174,8 +7195,8 @@ An agent sends the server, and the server passes to every view:
 - for each session: name, folder, project, state, the row summary and the question it asks, what it
   [needs you for](#sessions-that-need-you-while-they-work), the title and number of open questions of
   its [board](#a-sessions-board) and that file's path, PR numbers, links and check status, colour, branch and times;
-- the message of a session's `PushNotification` call, for your phone; the server keeps it in `fleet.db` until
-  it has gone there.
+- the message of a session's `PushNotification` call, for its row and your phone; the server keeps it in `fleet.db`
+  until something newer takes its place, and for up to a week until it has gone to the phone.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names
   of the files left out of the pack (never their contents).
 

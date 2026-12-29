@@ -178,24 +178,27 @@ needs you"). The session's agent raises it, or a script of its that waits for yo
 
 **News** is what an agent tells you with Claude Code's `PushNotification` tool: "The build is on the test
 phone" (without `include_names`: "A session has news for you"). It raises no flag and gets no reminders. The
-pooltime plugin hands it over with a hook, and the agent is told that pooltime delivers it, as Claude
+view and the open app show it until you have seen it ([in the view](fleet.md#what-a-session-last-told-you), [in the
+app](mobile.md#news)), and the phone gets a push only for what you did not see there. The
+pooltime plugin hands it over with a hook, and the agent is told that pooltime shows it, as Claude
 Code's own answer says "Mobile push not sent" unless Remote Control is on, or "Not sent" when it takes you for
 active in the session's terminal, which an open `pooltime view` is to it. Only sessions the fleet lists can
 send it.
 
 - It takes the place of the session's notification on the phone, and stays there, also when a question it
   replaced is answered or the session is removed. At most 200 characters are kept.
-- It is delayed, never dropped, until each phone has it. While you are at a view it waits, and goes once you have
-  been away `idle_after`, whatever you did at the view: that you typed there doesn't say you saw it.
+- It is delayed, never dropped, until each phone has it or you have seen it. While you are at a view it waits, and
+  goes once you have been away `idle_after`, unless a view or the app says you saw it.
   `min_interval` and the limits delay it too. A send that fails is tried again, at longer and longer intervals.
-  Only what no phone took for a week is forgotten.
+  Only what no phone took for a week is forgotten, also while the app's notifications are off: turn them on
+  within the week and it comes.
 - What a phone has not got yet of a session's news comes as one, the newest first ("and 2 more" for what there is
   no room for: read those in the session). The newest 100 are kept.
 - When the session asks a question or raises a flag while news waits, that goes first, and the news once it is
   over, or 10 minutes later in its place. News told after the question goes at once, with what waited.
 - It outlasts a restart of the fleet server, and goes also when its session has been removed. Tagging the session
   automated drops it.
-- A reminder waits until it has been there for 10 minutes. A finish within 10 minutes after it is left out on a phone that still shows the news: it would replace what you
+- A reminder waits until it has been there for 10 minutes, counted from the first of several news. A finish within 10 minutes after it is left out on a phone that still shows the news: it would replace what you
   should read. A phone where the news was replaced or removed, or never came, gets the finish.
 
 `min_interval` counts per phone and session. A flag or news within it waits. A question or finish
@@ -217,7 +220,7 @@ out on it too.
   server catches up: one push for each session that still needs input or has a flag up (never dropped, only
   delayed; one past a device's limit goes on a later tick; one whose machine is offline waits
   for it to come back, for up to an hour), and each finish or "Moved to" you did
-  not see at a view (no input there since), and all [news](#flags-and-news). A session you answered meanwhile gets nothing. Only
+  not see at a view (no input there since), and all [news](#flags-and-news) you have not seen. A session you answered meanwhile gets nothing. Only
   the first push of a catch-up sounds. A wait's reminders count from the catch-up.
 - **An update that failed** on a machine of the fleet ([one machine at a
   time](fleet.md#one-machine-first)) waits in the same way, then goes once for each machine and

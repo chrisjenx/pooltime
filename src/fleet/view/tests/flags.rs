@@ -376,7 +376,7 @@ fn the_list_with_three_flags_and_a_question() {
   ∙ old invoices                                                                                       laptop         6d
 
   Idle
-  ◦ analytics spike   idle                                                                             laptop         5h
+  ◦ analytics spike                                                                                    laptop         5h
 
   Automated 4 · 1 waiting · 3 working
 
