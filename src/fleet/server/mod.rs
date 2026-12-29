@@ -20,6 +20,7 @@ pub mod rollout;
 pub mod routes;
 pub mod ssh;
 pub mod sync;
+pub mod told_news;
 pub mod transcripts;
 pub mod tunnel;
 pub mod update;
@@ -411,6 +412,9 @@ pub struct FleetState {
     versions: Mutex<update::VersionBook>,
     /// Peer messages each machine sent lately ([`peers::RateLimit`]).
     peer_sends: Mutex<peers::RateLimit>,
+    /// A test holds the limiter's clock still, so no token refills however slow the machine is.
+    #[cfg(test)]
+    peer_clock: Mutex<Option<Instant>>,
     /// Each machine's `fleet_start` calls lately ([`peers::Starts`]).
     fleet_starts: Mutex<peers::Starts>,
     /// `pooltime fleet update`: the host's update and the nudge.
@@ -534,6 +538,7 @@ impl FleetState {
                     for (id, flag) in store.told()? {
                         registry.tell_flags(&id, &[flag]);
                     }
+                    registry.set_news(store.news()?);
                     Ok(store)
                 })
                 .map_err(|e| {
@@ -625,8 +630,19 @@ impl FleetState {
             sync,
             mcp,
             peer_sends: Mutex::default(),
+            #[cfg(test)]
+            peer_clock: Mutex::new(None),
             fleet_starts: Mutex::default(),
         })
+    }
+
+    /// The time the peer-send limiter reads: `now`, but in a test that holds the clock, that one.
+    fn peer_clock(&self, now: Instant) -> Instant {
+        #[cfg(test)]
+        if let Some(held) = *self.peer_clock.lock().unwrap_or_else(|e| e.into_inner()) {
+            return held;
+        }
+        now
     }
 
     /// Sample what `machine`'s working sessions cost now (at most once per

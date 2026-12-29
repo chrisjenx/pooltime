@@ -90,7 +90,14 @@ import dev.pooltime.core.sessions.prsOf
 import dev.pooltime.core.sessions.rowAge
 import dev.pooltime.core.sessions.startDir
 import dev.pooltime.core.sessions.stateLabel
+import dev.pooltime.core.sessions.asListed
+import dev.pooltime.core.sessions.newsLine
 import dev.pooltime.core.sessions.summary
+import dev.pooltime.ui.components.LocalNewsReader
+import dev.pooltime.ui.components.NewsText
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import dev.pooltime.core.sessions.summaryIn
 import dev.pooltime.core.sessions.summarySpoken
 import dev.pooltime.core.sessions.moveNote
@@ -481,6 +488,7 @@ private fun Counts(ui: SessionsUi, modifier: Modifier) {
     val c = LocalStatusColors.current
     FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(Spacing.s), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
         if (ui.counts.blocked > 0) Pill("${ui.counts.blocked} need input", c.needsInput)
+        if (ui.counts.news > 0) Pill("${ui.counts.news} news", MaterialTheme.colorScheme.onSurface)
         if (ui.counts.working > 0) Pill("${ui.counts.working} working", c.working)
         if (ui.counts.idle > 0) Pill("${ui.counts.idle} idle", c.muted)
         if (ui.counts.completed > 0) Pill("${ui.counts.completed} done", c.muted)
@@ -497,12 +505,23 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
     SideEffect { shown?.let { debugLog("composed snapshot of $it at ${nowMs()} (+${nowMs() - it} ms)") } }
     // Rows never move under the finger (D50): a touch or a scroll freezes the order until shortly after.
     val list = rememberLazyListState()
+    // Where the button over the list's end begins: news under it is not all on screen.
+    val floats = with(LocalDensity.current) { contentPadding.calculateBottomPadding().toPx() }
+    var listEnd by remember { mutableStateOf(0f) }
+    val clear = remember(floats) { { listEnd - floats } }
+    // News on a row listed here needs no banner over it.
+    val reader = LocalNewsReader.current
+    val listed = remember(ui.sections, ui.collapsed) { ui.sections.filter { it.key !in ui.collapsed }.flatMapTo(HashSet()) { sec -> sec.sessions.map { it.sessionId } } }
+    DisposableEffect(reader, listed) {
+        reader?.listed = listed
+        onDispose { reader?.listed = emptySet() }
+    }
     var touching by remember { mutableStateOf(false) }
     val interacting = touching || list.isScrollInProgress
     LaunchedEffect(interacting) { vm.onListInteraction(interacting) }
     LazyColumn(
         state = list,
-        modifier = Modifier.fillMaxSize().pointerInput(Unit) {
+        modifier = Modifier.fillMaxSize().onGloballyPositioned { listEnd = it.boundsInWindow().bottom }.pointerInput(Unit) {
             awaitEachGesture {
                 // Observe only (Initial pass, nothing consumed), so taps and scrolls work as usual.
                 awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -552,10 +571,10 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
                         val offline = ui.offline[s.sessionId]
                         // Nothing can be sent to an offline session: no swipe to pin, no menu.
                         if (offline != null) {
-                            SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm, offline, ui.modelPills[s.sessionId], kept[s.sessionId])
+                            SessionRow(s, now, ui.mode, s.sessionId == selectedId, tag, onOpen, vm, clear, offline, ui.modelPills[s.sessionId], kept[s.sessionId])
                         } else {
                             SwipeActions(s, onPin = vm::togglePin) {
-                                SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm, modelTag = ui.modelPills[s.sessionId], kept = kept[s.sessionId])
+                                SessionRow(s, now, ui.mode, s.sessionId == selectedId, tag, onOpen, vm, clear, modelTag = ui.modelPills[s.sessionId], kept = kept[s.sessionId])
                             }
                         }
                     }
@@ -575,17 +594,20 @@ const val MODEL_TAG = "model-tag"
 private fun SessionRow(
     s: FleetSession,
     now: Long,
-    folderMode: Boolean,
+    mode: ViewMode,
     selected: Boolean,
     profileTag: String?,
     onOpen: (FleetSession) -> Unit,
     vm: SessionsViewModel,
+    /** Where, in the window, the list ends that nothing floats over. */
+    clear: () -> Float,
     offline: OfflineMark? = null,
     /** Its model, when off its profile's default. */
     modelTag: String? = null,
     /** Messages sent to it that this device still keeps. */
     kept: KeptNote? = null,
 ) {
+    val folderMode = mode == ViewMode.Folder
     var menu by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
     Column {
@@ -620,12 +642,15 @@ private fun SessionRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 val blocked = s.state == dev.pooltime.core.proto.SessionState.Blocked && s.with == null
-                val sum = summary(s)
+                val said = asListed(s, mode)
+                val sum = summary(said)
                 val line = if (folderMode) "${stateLabel(s)}${if (sum.isNotEmpty()) " · $sum" else ""}" else sum
                 // What its flag asks for, in place of what it is doing.
                 val flag = flagLine(s, underNeedsInput = !folderMode && groupOf(s) == Group.NeedsInput)
                 // A move (running, or lately ended) says where it is in place of the summary.
                 val move = s.moving?.let(::moveNote)
+                // What it last told its owner: the row's line, or one more under what it asks.
+                val news = newsLine(s, mode, away = offline != null)
                 if (offline != null) {
                     // Where its machine is, in place of what it was doing (not known while away).
                     Text(
@@ -645,19 +670,22 @@ private fun SessionRow(
                     )
                 } else if (flag != null) {
                     FlagText(flag, stateColor(s))
+                } else if (news != null && !news.under) {
+                    NewsText(s, news, clear)
                 } else if (line.isNotEmpty()) {
                     // What a waiting session needs gets two lines, whoever is to answer; anything else one, so rows stay compact.
                     val style = MaterialTheme.typography.bodyMedium
                     val color = if (blocked) stateColor(s) else if (boardAsks(s) > 0) LocalStatusColors.current.needsInput else MaterialTheme.colorScheme.onSurfaceVariant
                     if (s.with != null) {
                         val lead = line.removeSuffix(sum)
-                        TwoLines(s to lead, style, color, Modifier.testTag(WITH_TEXT).spoken(summarySpoken(s)?.let { lead + it })) { fits ->
-                            lead + summaryIn(s) { fits(lead + it) }
+                        TwoLines(s to lead, style, color, Modifier.testTag(WITH_TEXT).spoken(summarySpoken(said)?.let { lead + it })) { fits ->
+                            lead + summaryIn(said) { fits(lead + it) }
                         }
                     } else {
                         Text(line, style = style, color = color, maxLines = if (blocked) 2 else 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
+                if (news?.under == true) NewsText(s, news, clear)
                 kept?.let { KeptLine(it) }
                 Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
