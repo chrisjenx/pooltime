@@ -57,6 +57,10 @@ def same_answer(option, answer):
     return bool(option) and (option == answer or len(option) > 12 and option in answer)
 
 
+def speaks_of_pictures(q):
+    return bool(re.search(r"\b(pictures?|screenshots?|mock-?ups?|mocks?|drawings?|drawn|images?|shown above|as shown)\b", q["text"], re.I))
+
+
 class Store:
     def __init__(self, folder):
         self.dir = os.path.abspath(os.path.expanduser(folder))
@@ -468,7 +472,7 @@ class Store:
                     self.write("questions.json", asked)
                     return q["id"], False
                 if q["open"] and (key and q.get("key") == key or squash(q["text"]) == squash(text)):
-                    if key and q.get("key") == key and (more or {}).get("about_it", {}) and more["about_it"]["items"] and q.get("about_it") and not q["about_it"]["items"]:
+                    if key and q.get("key") == key and (more or {}).get("about_it", {}) and more["about_it"]["items"] and q.get("about_it") and (q["about_it"].get("from") or not q["about_it"]["items"]):
                         q.update(about_it=more["about_it"], page=None, tries=0)  # its pictures turned up after all
                         self.write("questions.json", asked)
                     elif more and "about_it" not in q:
@@ -485,11 +489,36 @@ class Store:
             lost = next((q for q in reversed(asked) if key and q.get("key") == key and q.get("given") and in_dialog({"who": who, "key": key})), None)
             if lost:  # answered here before, and still open there: that answer goes the long way, the owner isn't asked twice
                 more = {**(more or {}), "stuck": True, "failed": True, "held": lost["answer"]}
+            seen = (more or {}).get("about_it")
+            if key and seen and not seen["items"]:
+                more = {**more, "about_it": {**seen, **self.pictures_before(asked, key, text, list(options)[:4])}}
             qid = f"Q{len(asked) + 1}"
             asked.append({"id": qid, "text": text, "options": list(options)[:4], "pick": pick, "why": why, "for": about,
                           "who": who, "key": key, "detail": detail, "open": True, "at": now(), "answer": None, **(more or {})})
             self.write("questions.json", asked)
             return qid, not lost
+
+    @staticmethod
+    def pictures_before(asked, key, text, options):
+        """The pictures of the session's question before this one, for one that comes without any and is about the same: the owner gets both apart, and sees which is which."""
+        its = [q for q in asked if (q.get("key") or "").split(":")[0] == key.split(":")[0] and now() - q["at"] < 24 * 3600]
+        last = next((q for q in reversed(its) if (q.get("page") or {}).get("items") or (q.get("about_it") or {}).get("items")), None)
+        if not last or not (options and options == last["options"] or speaks_of_pictures({"text": text})):
+            return {}
+        items = (last.get("page") or {}).get("items") or last["about_it"]["items"]
+        mark = f" (from {last['id']}, which it asked before)"
+        return {"items": [{**i, "caption": re.sub(r" \(from Q\d+, which it asked before\)$", "", i.get("caption") or os.path.basename(i["path"])) + mark} for i in items], "from": last["id"]}
+
+    def names(self, value):
+        """The sessions in a list with commas. A name can have commas itself: one that is known stays whole."""
+        known = {s["name"] for s in self.read("sessions.json", {"sessions": []})["sessions"]} | {n for r in self.list()["requests"] for n in r["who"]}
+        out, rest = [], value.strip(" ,")
+        while rest:
+            whole = [k for k in known if k and re.match(re.escape(k) + r"\s*(,|$)", rest)]
+            name = max(whole, key=len) if whole else rest.split(",")[0]
+            out.append(name.strip())
+            rest = rest[len(name):].strip(" ,")
+        return out
 
     # what is learned from the owner's answers
 

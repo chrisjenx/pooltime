@@ -31,6 +31,11 @@ class Asks(unittest.TestCase):
             with open(path, "rb") as f:
                 self.s.write("settings.json", {"approved": [hashlib.sha256(f.read()).hexdigest()]})
 
+    def test_a_name_with_commas_stays_whole(self):
+        self.s.write("sessions.json", {"sessions": [{"name": "we're late, I'm"}, {"name": "we're late"}, {"name": "cards"}]})
+        for value, names in (("we're late, I'm", ["we're late, I'm"]), ("cards, we're late, I'm,new one", ["cards", "we're late, I'm", "new one"]), ("we're late,cards", ["we're late", "cards"]), ("", [])):
+            self.assertEqual(self.s.names(value), names)
+
     def test_a_settled_question_does_not_come_back(self):
         ask = lambda key: self.s.ask("Install it?", ["Yes", "No"], who="a", key=key)  # noqa: E731
         qid, new = ask("1:d:0")

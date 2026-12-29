@@ -2,12 +2,14 @@
 """sessions next              wait for news of the project's sessions, print it and end
 sessions list              every session of the project, as last seen
 sessions pictures NAME [WORD]   what it showed the owner, and what they said to it
+sessions look NAME FILE    a copy of one of those pictures you can open with Read
 sessions peek NAME         what it said last, its branch, what it hasn't pushed
 sessions safe-to-remove NAME"""
 import json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 from collect import HOLD, IDLE, one_line, run_on  # noqa: E402
+from look import bring  # noqa: E402
 from store import Store, now  # noqa: E402
 
 
@@ -79,6 +81,25 @@ def peek(store, name, **more):
     return s, seen
 
 
+def copy_of(store, name, path):
+    """A copy of a session's picture in the assistant's own folder: the session's folder is not for it to read, and may be on another machine."""
+    s = find(store, name)
+    if not path.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+        sys.exit("Pictures only: png, jpg, gif, webp.")
+    got = bring(store, [{"session": s["name"], "machine": s["machine"], "path": path}])[0][s["machine"], path]
+    if isinstance(got, str):
+        sys.exit(f"{path}: {got}")
+    folder = os.path.join(os.path.expanduser(store.settings()["repo"]), ".scratch", "look")
+    os.makedirs(folder, exist_ok=True)
+    for old in os.scandir(folder):
+        if old.is_file(follow_symlinks=False) and time.time() - old.stat().st_mtime > 24 * 3600:
+            os.unlink(old.path)
+    copy = os.path.join(folder, f"{s['id'][:8]}-{os.path.basename(path)}")
+    with open(copy, "wb") as f:
+        f.write(got)
+    return copy
+
+
 def main():
     if not os.environ.get("ASKS_DIR"):
         sys.exit("ASKS_DIR is not set")
@@ -101,9 +122,11 @@ def main():
         print("" if had else "It showed no pictures." if not word else "None with that word.")
         there = [(p, at) for p, at in seen.get("lying", []) if word in p.lower()][:25]
         if there and not had:
-            print("In its folder, not shown to the owner (made or used by it; look before you attach one with `asks show-with`):")
+            print("In its folder, not shown to the owner (made or used by it; look before you attach one with `asks show-with`: `sessions look NAME FILE`):")
             for p, at in there:
                 print(f"   {time.strftime('%d %b %H:%M', time.localtime(at))} {p}")
+    elif args[:1] == ["look"] and len(args) == 3:
+        print(copy_of(store, args[1], args[2]))
     elif args[:1] == ["peek"] and len(args) == 2:
         s, seen = peek(store, args[1])
         g = seen["git"] or {}

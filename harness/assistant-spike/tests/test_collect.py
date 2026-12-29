@@ -457,6 +457,25 @@ class Collect(unittest.TestCase):
         q = self.s.asked()[0]
         self.assertEqual((q["page"], [x["path"] for x in q["about_it"]["items"]]), (None, ["/r/list.png"]))
 
+    def test_a_question_without_pictures_gets_those_of_the_one_before(self):
+        ask = lambda key, text, *options, **more: self.took(session(tempo="blocked", dialogs=[{"key": key, "questions": [{"question": text, "options": [{"label": o} for o in options]}]}], **more))  # noqa: E731
+        ask("t1", "Build the card like this?", "Yes", "No", shown=[{"caption": "Card", "path": "/r/card.png", "at": None}])
+        given = [{"session": "cart", "machine": "m", "path": "/r/better.png", "caption": "Better"}]
+        self.s.write("questions.json", [{**self.s.read("questions.json", [])[0], "page": {"path": "/p", "pictures": 1, "items": given}}])
+        ask("t2", "Having seen it, the card?", "Yes", "No")  # the same answers to pick
+        ask("t3", "Good as in the picture?", "Go")
+        ask("t4", "Which price?", "1", "2")  # about something else
+        q = self.s.read("questions.json", [])
+        self.assertEqual([[(x["path"], x["caption"]) for x in x["about_it"]["items"]] for x in q[1:]],
+                         [[("/r/better.png", "Better (from Q1, which it asked before)")], [("/r/better.png", "Better (from Q2, which it asked before)")], []])
+        self.assertIn("those of Q1", "\n".join(self.events()))
+        ask("t4", "Which price?", "1", "2", shown=[{"caption": "Prices", "path": "/r/p.png", "at": None}])
+        self.assertEqual(self.s.read("questions.json", [])[3]["about_it"]["items"][0]["path"], "/r/p.png")
+
+    def test_a_question_that_speaks_of_pictures_without_any_is_said_to_the_assistant(self):
+        self.took(session(tempo="blocked", dialogs=[{"key": "t1", "questions": [{"question": "The pictures are right above now. Build it?", "options": [{"label": "Yes"}]}]}]))
+        self.assertIn("NONE CAME WITH IT", "\n".join(self.events()))
+
     def test_a_question_comes_with_its_pictures(self):
         home, repo = os.path.join(self.tmp.name, "home"), os.path.join(self.tmp.name, "repo")
         subprocess.run(["git", "init", "-q", repo], check=True)
@@ -491,6 +510,14 @@ class Collect(unittest.TestCase):
         env = {**os.environ, "ASKS_DIR": self.tmp.name}
         out = subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "sessions"), "pictures", "cart"], env=env, capture_output=True, text=True).stdout
         self.assertIn("the owner then: 'the second is better'", out)
+        look = lambda path: subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "sessions"), "look", "cart", path], env=env, capture_output=True, text=True)  # noqa: E731
+        self.s.write("sessions.json", {"sessions": [{"name": "cart", "id": "s1", "job": "j1", "machine": "."}]})
+        copy = look(f"{repo}/pics dir/a.png").stdout.strip()
+        self.assertTrue(copy.startswith(f"{repo}/.scratch/look/"), copy)
+        with open(copy, "rb") as f:
+            self.assertEqual(f.read(), b"PNGa.png")
+        self.assertIn("Pictures only", look(f"{repo}/pics dir/id.txt").stderr)
+        self.assertNotEqual(look(f"{repo}/none.png").returncode, 0)
         got = remote_read.fetch({"project": "o/shop", "fetch": [f"{repo}/pics dir/id.txt", "/etc/hosts.png", f"{repo}/none.png"]})
         self.assertTrue(all("why" in x for x in got.values()), got)
 

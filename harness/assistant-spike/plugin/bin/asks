@@ -158,7 +158,9 @@ def main():
             before = list(r["who"])
             for pair in plain[1:]:
                 key, _, value = pair.partition("=")
-                if key in ("who", "links"):
+                if key == "who":
+                    r[key] = store.names(value)
+                elif key == "links":
                     r[key] = [v.strip() for v in value.split(",") if v.strip()]
                 elif key == "parent":
                     store.can_be_part(data, r["id"], value)

@@ -56,7 +56,7 @@ session than the one that built it. Close a request once its stages have passed,
 `asks question`, with up to three options, your pick and one line of why: the decision
 first, in 140 characters ("Merge the exit lanes as pictured?"). They answer from what they see there, so bring it: `sessions pictures NAME`
 has what a session showed and what the owner said to it; give those with --show, one caption each, before and after where there is one,
-and tests or a pull request with --links. No picture of a look yet: have the session make one before you ask. What they said yes to
+and tests or a pull request with --links. No picture of a look yet: have the session make one before you ask. `sessions look NAME FILE` gives you a copy to see one before you attach it. What they said yes to
 already is no question: `asks pass R STAGE --by owner --said "their exact words"`. Settle it when it is answered. Never ask in the chat.
 
 **One thing shows once.** Your list of questions tells the owner's phone by itself: never flag it, or yourself for it, with `fleet_needs_you`. What a session

@@ -3,7 +3,7 @@ import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subproc
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import board  # noqa: E402
-from store import FREED, GONE, LONG, Store, now, their_words  # noqa: E402
+from store import FREED, GONE, LONG, Store, now, speaks_of_pictures, their_words  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
 STRAYS = 3 * 3600  # how often it is shown what each session is for beside what it does
@@ -148,7 +148,7 @@ class Collector:
                 keys.add(key)
                 qid, new = self.store.ask(q.get("question", ""), [o.get("label", "") for o in q.get("options", [])], who=s["name"], key=key, more={**self.seen(s, q), "stuck": s.get("takes") is False})
                 if new:
-                    self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(q.get('question'))}{self.said_before(s, qid)}", urgent=True, key=f"asks:{key}")
+                    self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(q.get('question'))}{self.no_pictures(qid)}{self.said_before(s, qid)}", urgent=True, key=f"asks:{key}")
         if self.stands(state, s):  # its other questions stay as they are: it can't ask them while the prompt is open
             return keys | {q["key"] for q in self.store.read("questions.json", []) if q["open"] and (q.get("key") or "").startswith(f"{s['id']}:")}
         needs = s["needs"] or (s["detail"] if s["state"] == "blocked" and s["tempo"] != "active" else None)
@@ -165,6 +165,16 @@ class Collector:
                               f"this project, and it only wants to know: `asks question … --from \"{s['name']}\"`. One it needs their own yes for (to push, merge, build, spend): tell it to ask "
                               f"that with AskUserQuestion, and it comes onto the list by itself. Else leave it, or tell the session what they decided before.", urgent=True, key=f"waits:{key}")
         return keys
+
+    def no_pictures(self, qid):
+        """What the assistant has to know about the pictures of a new question, or nothing."""
+        q = next((q for q in self.store.read("questions.json", []) if q["id"] == qid), None)
+        seen = (q or {}).get("about_it") or {}
+        if seen.get("from"):
+            return f". It showed no pictures, so the owner gets those of {seen['from']}. Not the right ones? `asks show-with {qid} FILE`"
+        if q and "items" in seen and not seen["items"] and speaks_of_pictures(q):
+            return f". IT SPEAKS OF PICTURES AND NONE CAME WITH IT: the owner can't see them. Find them now (`sessions pictures \"{q['who']}\"`) and give them: `asks show-with {qid} FILE`"
+        return ""
 
     def said_before(self, s, qid):
         """What the owner answered this session here lately: a session that wants their own yes asks the same again in its dialog."""
