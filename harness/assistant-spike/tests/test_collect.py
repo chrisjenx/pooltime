@@ -632,6 +632,15 @@ class Collect(unittest.TestCase):
             self.took(session(**old))
         self.assertEqual(sum("nothing left to do: cart" in e for e in self.events()), 1)
 
+    def test_a_look_approved_before_it_is_built_does_not_end_the_job(self):
+        self.s.change("stages", lambda d: d.update(stages=[{"name": "built", "group": "moving"}, {"name": "look", "group": "yours"}, {"name": "merged", "group": "moving", "check": "pr-merged"},
+                                                          {"name": "live", "group": "moving", "check": "on-server", "out": True}]) or [])
+        rid = self.s.change("added", lambda d: self.s.new(d, {"title": "Names", "words": "names", "who": ["cart"]}))["id"]
+        self.s.passed(rid, "look", "owner", "yes")
+        self.assertEqual(len(self.s.holding("cart")), 1)
+        self.s.passed(rid, "merged", "check", "#1 merged")
+        self.assertEqual(self.s.holding("cart"), [])
+
     def test_a_session_the_owner_wrote_in_is_left_alone_for_four_hours(self):
         old = {"state": "done", "tempo": "idle", "written": int(time.time()) - 1300}
         self.s.hear("and what about the tags", source="worker cart", note=True, at=int(time.time()) - 3 * 3600)

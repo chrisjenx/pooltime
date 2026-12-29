@@ -266,7 +266,7 @@ class Store:
                 stages = self.stages_for(data, r)
                 left = stages[next((n for n, s in enumerate(stages) if s["name"] == r["stage"]), 0):]
                 left = [s for s in left if s["name"] not in r["passed"]]
-                if any(s["group"] in ("yours", "waiting") or s["group"] == "moving" and (s.get("check") or "pr-merged").startswith("pr-merged") for s in left) or not stages:
+                if any(s["group"] in ("yours", "waiting") or (s.get("check") or "").startswith("pr-merged") or s["group"] == "moving" and not s.get("check") for s in left) or not stages:
                     out.append(r)
         return out
 
