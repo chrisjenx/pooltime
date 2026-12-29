@@ -189,8 +189,8 @@ fn blocked(unit: &Unit, cmds: &[String], open: &OpenFiles) -> bool {
         Guard::Pid(p) => live::pid_alive(*p),
     };
     // A file by its name alone: a command may spell the way to it otherwise (`/tmp`, `$TMPDIR`).
-    let name = unit.path.file_name().and_then(|n| n.to_str());
-    let named = |c: &String| match name.filter(|_| !unit.path.is_dir()) {
+    let name = (unit.path.file_name().and_then(|n| n.to_str())).filter(|_| !unit.path.is_dir());
+    let named = |c: &String| match name {
         Some(n) => c.contains(n),
         None => live::mentions(c, &unit.path),
     };
