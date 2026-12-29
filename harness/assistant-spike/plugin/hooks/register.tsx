@@ -104,19 +104,25 @@ const AGAIN = 300_000
 let deaf = 0 // since when nobody waits though it is idle
 let woken = 0
 let looking = false
-let typed = 0
+let there = 0 // when the owner last came, typed or left
+let tries = 0
 const listen = async ($: EngineInterface) => {
   if (looking) return
   looking = true
   try {
     const status = (await $.session.info()).state?.status ?? 'busy'
     const draft = !!(await $.prompt.read()).text
-    const last = Math.floor(Math.max(used, sent, typed) / 1000)
+    if (draft) there = Date.now()
+    const last = Math.floor(Math.max(used, sent, there) / 1000)
     const ran = await $.process.run([`${$.plugin.root}/bin/sessions`, 'here', status, draft ? 'draft' : 'empty', String(last)])
-    if (status !== 'idle' || ran.exitCode !== 3) deaf = 0 // any other end says nothing about who waits
+    if (status !== 'idle' || ran.exitCode !== 3) {
+      deaf = 0 // any other end says nothing about who waits
+      if (ran.exitCode === 0) tries = 0
+    }
     else if (!deaf) deaf = Date.now()
-    else if (Date.now() - deaf > DEAF && Date.now() - woken > AGAIN) {
+    else if (Date.now() - deaf > DEAF && Date.now() - woken > Math.min(AGAIN * 2 ** (tries - 1), 3600_000)) {
       woken = Date.now()
+      tries++ // turns that fail, as when no account has room, must not fill the conversation
       await $.prompt.submit({ text: WAKE })
     }
   } catch {
@@ -191,7 +197,13 @@ export const register: Register = on => {
 
   on('session.attach', async ($, e, next) => {
     used = 0
+    there = Date.now()
     if (mine) await $.process.run([`${$.plugin.root}/bin/asks`, 'anew'])
+    return next(e)
+  })
+
+  on('session.detach', ($, e, next) => {
+    there = Date.now()
     return next(e)
   })
 
@@ -203,7 +215,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'UserMessage' }, ($, e, next) => (mine && e.props.task ? hidden($, e) : next(e)))
 
   on('prompt.submit', async ($, e, next) => {
-    if (/^(composer|bridge|sdk)$/.test(e.origin?.kind ?? '')) typed = Date.now()
+    if (/^(composer|bridge|sdk)$/.test(e.origin?.kind ?? '')) there = Date.now()
     if (mine && /^\s*(q\d+\s*:\s*\S|[1-9]\.?\s*$)/i.test(e.text)) await answered($, e.text)
     return next(e)
   })

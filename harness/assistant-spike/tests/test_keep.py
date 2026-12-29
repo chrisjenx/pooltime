@@ -92,6 +92,10 @@ class Keep(unittest.TestCase):
         self.s.write("collect.json", {"me": {"machine": "m2"}})
         self.look(), self.look(60)
         self.s.write("collect.json", {})
+        self.s.write("keep.json", {"job": JOB, "sid": SID})
+        self.put("sessions/9.json", {"pid": os.getpid(), "sessionId": SID, "pooltimePeer": True})
+        self.look(), self.look(60)
+        os.remove(os.path.join(self.home, "sessions/9.json"))
         self.s.write("settings.json", {**self.s.settings(), "on": False})
         self.look(), self.look(60)
         self.assertEqual(self.ran, [])
@@ -102,8 +106,18 @@ class Keep(unittest.TestCase):
         for minute in range(60):
             self.look(60 * minute)
         told = [c for c in self.ran if c[1] == "--bg"]
+        self.assertEqual(len(told), 1)  # nobody could be told while `claude` itself fails: again in an hour
+        self.assertIsNone(self.s.read("keep.json", {})["told"])
+        self.look(3600 * 2)
+        self.assertEqual(len([c for c in self.ran if c[1] == "--bg"]), 2)
+        self.ran.clear()
+        self.s.write("keep.json", {})
+        self.fails = False
+        for minute in range(60):
+            self.look(60 * minute)
+        told = [c for c in self.ran if c[1] == "--bg"]
         self.assertEqual(len(told), 1)
-        self.assertIn("no such job", told[0][-1])
+        self.assertIn("doesn't run", told[0][-1])
         self.assertEqual(self.ran.index(told[0]), 3)
         self.assertLessEqual(len(self.ran), 6)  # then hourly
         self.up()

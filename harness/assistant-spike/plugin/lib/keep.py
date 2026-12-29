@@ -38,7 +38,7 @@ def process(home, job):
                 one = json.load(f)
         except (OSError, ValueError):
             continue
-        if one.get("jobId") == job and lives(one.get("pid")) and same(one):
+        if one.get("jobId") == job and not one.get("pooltimePeer") and lives(one.get("pid")) and same(one):
             return one
     return None
 
@@ -65,7 +65,7 @@ def quiet(store, home, proc, job):
     here, needs = store.read("here.json", {}), str(job.get("needs") or "")
     if proc.get("status") not in ("idle", "shell") or here.get("busy") is not False:
         return "it is in a turn or at a dialog"
-    if here.get("pid") != proc["pid"] or now() - here.get("at", 0) > 45:
+    if here.get("pid") != proc["pid"] or now() - here.get("at", 0) > 25:
         return "it doesn't say what it is at"
     if needs.startswith(("approve ", "answer: ")) or job.get("block"):
         return "a dialog is open"
@@ -94,8 +94,16 @@ def down(store, proc, had):
     return "it doesn't wait for news", had.get("deaf") or now()
 
 
-def elsewhere(store):
-    """Whether it was last seen on another machine: moved, not down."""
+def elsewhere(store, home, sid):
+    """Whether it runs on another machine, by pooltime's record of the sessions there or by the last look: moved, not down."""
+    for path in glob.glob(os.path.join(home, "sessions", "*.json")) if sid else []:
+        try:
+            with open(path, encoding="utf-8") as f:
+                one = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if one.get("pooltimePeer") and one.get("sessionId") == sid and lives(one.get("pid")):
+            return True
     return ((store.read("collect.json", {}).get("me") or {}).get("machine") or ".") != "."
 
 
@@ -110,7 +118,7 @@ def start_again(store, home, launch):
 
 
 def tell(store, what):
-    """The owner is told by the other assistant (it looks at `failed`). With none that works, a session of its own says it."""
+    """The owner is told by the other assistant (it looks at `failed`). With none that works, a session of its own says it. None: nobody could."""
     s = store.settings()
     for folder in s.get("watch_over") or []:
         other = Store(folder)
@@ -120,8 +128,8 @@ def tell(store, what):
             return "the other assistant"
     text = (f"The {s['assistant']} is down: {what}. Starting it again by itself didn't work. Call the tool fleet_needs_you with exactly this: \"The {s['assistant']} is down and can't be "
             f"started again: {what}\". Then end your turn with that one sentence. Change nothing and try no repair before the owner asks you to.")
-    run(["claude", "--bg", "--name", f"{s['assistant']} is down", "--model", "sonnet", "--", text], env={**os.environ, "CLAUDE_CONFIG_DIR": os.path.expanduser(s["profile"])}, cwd=s["repo"])
-    return "a session of its own"
+    done = run(["claude", "--bg", "--name", f"{s['assistant']} is down", "--model", "sonnet", "--", text], env={**os.environ, "CLAUDE_CONFIG_DIR": os.path.expanduser(s["profile"])}, cwd=s["repo"])
+    return "a session of its own" if done.returncode == 0 else None
 
 
 def note(store, what):
@@ -131,11 +139,14 @@ def note(store, what):
 def look(store, launch, plugin=os.path.dirname(HERE)):
     """One look at one assistant. What was done, or None."""
     s = store.settings()
-    if not s.get("on") or not re.fullmatch(r"[0-9a-f]{8}", s.get("job") or "") or elsewhere(store):
+    if not s.get("on") or not re.fullmatch(r"[0-9a-f]{8}", s.get("job") or ""):
         return None
     home, had = os.path.expanduser(s["profile"]), store.read("keep.json", {})
     if had.get("job") != s["job"]:
         had = {"job": s["job"]}
+    if elsewhere(store, home, had.get("sid")):
+        store.write("keep.json", {**had, "at": now(), "gone": None, "deaf": None})
+        return None
     proc, job = process(home, s["job"]), job_of(home, s["job"]) or {}
     had.update(at=now(), sid=(proc or job).get("sessionId") or had.get("sid"))
     had["name"] = job.get("name") or had.get("name")  # the owner may have given it another
@@ -147,10 +158,12 @@ def look(store, launch, plugin=os.path.dirname(HERE)):
         pass  # what the owner has typed there would be lost
     elif wrong and now() - wrong[1] >= (GONE if kind == "gone" else DEAF):
         tries = had.get("tries") or []
-        if len(tries) >= TRIES and now() - tries[-1] >= BETWEEN and not had.get("failed"):
-            had["failed"] = f"{wrong[0]}{': ' + had['why'] if had.get('why') else ''}"
+        if len(tries) >= TRIES and now() - tries[-1] >= BETWEEN and not had.get("told") and now() - (had.get("told_at") or 0) >= SLOWLY:
+            had["failed"] = had.get("failed") or f"{wrong[0]}{': ' + had['why'] if had.get('why') else ''}"
             store.write("keep.json", had)  # before it is told: the other assistant reads it here
-            note(store, f"gave up, told by {tell(store, had['failed'])}: {had['failed']}")
+            had.update(told=tell(store, had["failed"]), told_at=now())  # again in an hour when nobody could: it may have been slow, not failed
+            if had["told"]:
+                note(store, f"gave up, told by {had['told']}: {had['failed']}")
         if not tries or now() - tries[-1] >= (BETWEEN if len(tries) < TRIES else SLOWLY):
             store.write("keep.json", had)
             had["why"] = start_again(store, home, launch)
@@ -160,7 +173,7 @@ def look(store, launch, plugin=os.path.dirname(HERE)):
             did = f"started again ({wrong[0]})" + (f", which failed: {had['why']}" if had["why"] else "")
     elif not wrong and (had.get("tries") or had.get("failed")) and store.waits(proc["pid"]):
         note(store, "up again, and it waits for news")
-        had.update(tries=[], failed=None, why=None)
+        had.update(tries=[], failed=None, told=None, told_at=None, why=None)
     elif not wrong and role_since(plugin) > proc.get("startedAt", 0) / 1000:
         had["old"] = had.get("old") or now()
         had["not_now"] = quiet(store, home, proc, job)
@@ -171,7 +184,7 @@ def look(store, launch, plugin=os.path.dirname(HERE)):
         elif now() - had["old"] > OVERDUE and not had.get("overdue"):
             had["overdue"] = f"its new role doesn't reach it: {had.get('why') or had['not_now'] or 'it was started again and still runs the old one'}"
             store.write("keep.json", had)
-            note(store, f"told by {tell(store, had['overdue'])}: {had['overdue']}")
+            note(store, f"told by {tell(store, had['overdue']) or 'nobody'}: {had['overdue']}")
     elif not wrong:
         had.update(old=None, not_now=None, renewed=None, overdue=None)
     store.write("keep.json", had)

@@ -36,7 +36,7 @@ Start `sessions next` in the background, look at what is open, and carry on. Wri
 
 
 def claude(*args, cwd, env=None):
-    done = subprocess.run(["claude", *args], cwd=cwd, capture_output=True, text=True, env=env)
+    done = subprocess.run(["claude", *args], cwd=cwd, capture_output=True, text=True, env=env, timeout=120)
     if done.returncode:
         sys.exit(done.stderr or done.stdout)
     return done.stdout
@@ -71,7 +71,7 @@ BACK = "Your job was removed, and you were started again with your conversation.
 def bring_back(store, sid):
     try:
         launch(store, BACK, sid)
-    except (SystemExit, OSError, AttributeError) as why:
+    except (SystemExit, OSError, AttributeError, subprocess.TimeoutExpired) as why:
         return str(why).strip()[-300:] or "claude --bg --resume failed"
     return None
 
