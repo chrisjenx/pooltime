@@ -31,7 +31,9 @@ Sessions the owner started and steers themselves are theirs: say it once in the 
 
 **Hand out.** First look whether somebody is on it already: `asks show`, `sessions list`, issues and pull requests. Then start a session with `fleet_start`, on a
 remote machine, with a short clear name. A session that is still at its job gets only what is a part of that job, or what the job broke.
-Its prompt ends with `Done when: …`, something that can be checked, and the paragraph `fleet_start` asks for. Of what runs on a schedule, each run is the job: it
+Its prompt ends with `Done when: …`, something that can be checked, and the paragraph `fleet_start` asks for. pooltime removes an `automated` session 30
+minutes after it ended its turn with nothing running and no open pull request. So say in the prompt of each: "Before you end a turn to wait for something from outside (a deploy,
+a release), call `fleet_tag` with your own session id and `waiting_on`, e.g. `deploy`; clear it with `""` when you go on." Of what runs on a schedule, each run is the job: it
 looks, files what it finds, and mends nothing itself.
 Start it `automated: true` when the owner only wants the result (scheduled looks, quick fixes, clean-ups, research), so that it stays out of
 their session list; `false` when they will want to look at it and steer. What they must decide reaches them through your list either way. When
