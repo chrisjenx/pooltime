@@ -808,7 +808,7 @@ mod tests {
         assert!(tokio::time::timeout(wait * 100, r.turn("a")).await.is_ok());
     }
 
-    use super::super::dialogs::tests::{heard, until, Rig, SID};
+    use super::super::dialogs::tests::{heard, until, Rig};
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -878,7 +878,7 @@ mod tests {
             Outgoing {
                 cli: &self.cli,
                 dialogs: self.rig.profiles.dialogs(),
-                session: SID,
+                session: &self.rig.sid,
                 text,
                 images: &[],
                 dialog,
@@ -924,7 +924,7 @@ mod tests {
                 cli: &self.cli,
                 text: before.map(|(_, text)| text),
                 dialogs: self.rig.profiles.dialogs(),
-                session: SID,
+                session: &self.rig.sid,
                 dialog: "t1",
                 answers: &answers,
                 images: &[],
@@ -1164,7 +1164,7 @@ mod tests {
     async fn one_queued_for_a_session_that_did_not_start_is_delivered() {
         let s = Session::new().await;
         *s.says.lock().unwrap() = "{\"ok\":false,\"code\":\"ENOJOB\",\"error\":\"no job\"}\n";
-        s.rig.f.sessions(1, &[("job1", SID, "/w/shop")]);
+        s.rig.f.sessions(1, &[("job1", &s.rig.sid, "/w/shop")]);
         let bin = s.rig.f.root().join("bin/claude");
         let script = std::fs::read_to_string(&bin).unwrap();
         std::fs::write(&bin, script.replace("  *) true ;;", "  *) exit 1 ;;")).unwrap();
@@ -1204,7 +1204,7 @@ mod tests {
     async fn one_whose_try_never_ended_is_not_sent_meanwhile() {
         let s = Session::new().await;
         let book = Replies::new(s.fleet.path());
-        let tried = Tried::new("a", SID, "Go on.", now_ms());
+        let tried = Tried::new("a", &s.rig.sid, "Go on.", now_ms());
         book.put("a", tried.clone()).unwrap();
         let e = s.once("a", "Go on.", Some(5)).await.unwrap_err();
         assert!(format!("{e:#}").contains(REPLY_UNSURE), "{e:#}");
@@ -1309,7 +1309,7 @@ mod tests {
     impl Session {
         /// What Claude Code says that the session waits for.
         fn needs(&self, needs: &str) {
-            let state = json!({"sessionId": SID, "state": "blocked", "needs": needs});
+            let state = json!({"sessionId": self.rig.sid, "state": "blocked", "needs": needs});
             let file = self.rig.f.dir(1).join("jobs/job1/state.json");
             std::fs::write(file, state.to_string()).unwrap();
         }
@@ -1321,7 +1321,7 @@ mod tests {
                 cli: &self.cli,
                 text: None,
                 dialogs: self.rig.profiles.dialogs(),
-                session: SID,
+                session: &self.rig.sid,
                 dialog: "t1",
                 answers: &answers,
                 images,
@@ -1381,7 +1381,11 @@ mod tests {
         size["question"] = json!("Which size?");
         let mut hidden = color();
         hidden["options"][0]["label"] = json!("Use xoxb-FAKE-0000-abc");
-        let hides = json!([{"question": "Which color?", "picked": ["Use •••"]}]);
+        // As it is shown, which is how an answer names it.
+        let seen = peek::questions(&json!({"questions": [hidden]}));
+        let label = &seen[0].options[0].label;
+        assert!(label.contains(peek::HIDDEN), "{label}");
+        let hides = json!([{"question": "Which color?", "picked": [label]}]);
         let command = json!([{"question": "Which color?", "words": "/clear"}]);
         let image = PastedImage {
             id: 1,
@@ -1405,7 +1409,7 @@ mod tests {
                 ok(s);
                 *s.says.lock().unwrap() =
                     "{\"ok\":false,\"code\":\"ENOJOB\",\"error\":\"no job\"}\n";
-                s.rig.f.sessions(1, &[("job1", SID, "/w/shop")]);
+                s.rig.f.sessions(1, &[("job1", &s.rig.sid, "/w/shop")]);
             }),
         ];
         for (what, questions, answers, images, then) in cases {
@@ -1777,7 +1781,7 @@ mod tests {
         }
         let book = Replies::new(s.fleet.path());
         for (id, ago, over) in [("c", 9 * min, false), ("d", 11 * min, true)] {
-            let tried = Tried::new(id, SID, "Smaller steps would do.", now_ms() - ago);
+            let tried = Tried::new(id, &s.rig.sid, "Smaller steps would do.", now_ms() - ago);
             let ended = Some(tried.at + 5);
             let given = true;
             book.put(
@@ -1802,7 +1806,7 @@ mod tests {
         s.rig.asks("t1", json!([color()]));
         let book = Replies::new(s.fleet.path());
         let given = true;
-        let tried = Tried::new("a", SID, "", now_ms());
+        let tried = Tried::new("a", &s.rig.sid, "", now_ms());
         book.put("a", Tried { given, ..tried }).unwrap();
         std::fs::remove_file(s.fleet.path().join("replies.lock")).unwrap();
         std::fs::create_dir(s.fleet.path().join("replies.lock")).unwrap();

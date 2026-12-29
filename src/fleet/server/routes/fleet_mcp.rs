@@ -1078,9 +1078,10 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             "no_hook",
             refuse(match of {
                 1 => format!(
-                    "pooltime's hook does not wait beside that dialog on {}, and the answer can't go \
-                     in as its one text either: something may be open in front of it, or the answer \
-                     is a command or picks an option with a hidden part. The user can {there}",
+                    "pooltime's hook does not wait beside that dialog on {}, and the answer could \
+                     not go in as its text either. That takes a pooltime there that can do it and a \
+                     session that runs, with nothing open in front of the dialog, and an answer that \
+                     is no command and picks no option with a hidden part. The user can {there}",
                     s.machine
                 ),
                 _ => format!(

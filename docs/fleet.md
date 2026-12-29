@@ -1644,7 +1644,7 @@ that runs already keeps the hooks it started with until it is restarted or you t
 **When the agent restarts**, as it does for every update, the waiting hooks stay and go to the next agent,
 which has them within seconds. So does the hook of a dialog that opened while no agent was there. A hook
 looks for an agent every second for up to an hour, and ends when the dialog is answered meanwhile,
-`[dialogs]` is turned off or Claude Code is gone. It is for its own dialog only, also when another one
+`[dialogs]` is turned off or Claude Code is gone, also when that crashed or was killed. It is for its own dialog only, also when another one
 asks in the same words by then.
 
 - An agent that lets a hook go says so. A connection that ends without that word was cut off, and the hook comes
@@ -6637,9 +6637,15 @@ before that the machine looks once more: that very dialog has to be the only one
 permission prompt), in a session that runs. A slash command and a label with a hidden part don't go this way. A dialog of
 several questions takes nothing without its hook, as one text would close it with the others unanswered.
 
-So the answer never goes to another dialog or as a message, but for one gap: Claude Code's service can't be told which dialog a
-text is for. If you answer in the session yourself in the moment between that look and the text, the text is a
-message there, and the caller hears `not sure`. A text that may have arrived is never sent a second time.
+So the answer never goes to another dialog or as a message, but for a gap: Claude Code's service can't be told
+which dialog a text is for. Two things can happen in the moment between that look and the text, and after both the
+caller hears `not sure`:
+
+- You answer the dialog in the session yourself: the text is a message there.
+- A permission prompt opens in front of the dialog: Claude Code keeps the text for later, and the dialog goes on
+  waiting.
+
+A text that may have arrived is never sent a second time.
 
 The caller hears one of these:
 

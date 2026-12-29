@@ -14,6 +14,7 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -31,8 +32,8 @@ use crate::fleet::claude::peek;
 use crate::fleet::dialog::{self, Given};
 use crate::fleet::prompt::{self, Verdict};
 
-/// How often it looks whether Claude Code is still there. It is started through a shell, and a
-/// signal to that may not reach it.
+/// How often it looks whether Claude Code is still there ([`unread`]). It is started through a shell,
+/// and a signal to that may not reach it.
 const LOOK: Duration = Duration::from_secs(1);
 /// How long it may take to read its input and hand it to the agent.
 const REACH: Duration = Duration::from_secs(10);
@@ -40,11 +41,7 @@ const REACH: Duration = Duration::from_secs(10);
 /// seconds, and one for an update that fails and is taken back some minutes.
 const AWAY: Duration = Duration::from_secs(60 * 60);
 /// How long it waits before it looks for one again.
-const PAUSE: Duration = if cfg!(test) {
-    Duration::from_millis(20)
-} else {
-    Duration::from_secs(1)
-};
+const PAUSE: Duration = Duration::from_secs(1);
 
 /// When the hook ends if nothing more was heard. `None` once the owner may take their time.
 #[derive(Default)]
@@ -81,7 +78,7 @@ impl Out {
 /// The hook. Always succeeds. `prompts`: the one beside permission prompts.
 pub fn run(home: &Path, prompts: bool) -> i32 {
     let (parent, fleet) = (parent(), home.join("fleet"));
-    let left = move || parent != self::parent();
+    let left = move || parent != self::parent() || unread(std::io::stdout());
     let ask = move |limit: &Limit| {
         let input = std::io::stdin().lock();
         match prompts {
@@ -99,6 +96,23 @@ pub fn run(home: &Path, prompts: bool) -> i32 {
 fn parent() -> i32 {
     // SAFETY: getppid has no preconditions and cannot fail.
     unsafe { libc::getppid() }
+}
+
+/// Whether nobody can read any more what is written to `out`. That tells that Claude Code is gone,
+/// which has the other end of the hook's output: a Claude Code that crashed or was killed leaves the
+/// shell that it ran the hook through, and so the hook's parent, as they were. And a hook whose output
+/// nobody reads is of no use, whatever else is still there. An end to be read that is only shut for
+/// writing doesn't count, nor does an output that is no pipe or socket.
+fn unread(out: impl AsFd) -> bool {
+    let mut at = libc::pollfd {
+        fd: out.as_fd().as_raw_fd(),
+        // Without it macOS doesn't look at the end that writes.
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one pollfd, as said, of a descriptor that is open meanwhile; it doesn't wait.
+    let n = unsafe { libc::poll(&mut at, 1, 0) };
+    n == 1 && at.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
 /// What `ask` comes back with. `None` once what called this is gone (`left`), or when the limit is
@@ -140,7 +154,12 @@ fn read(input: impl Read) -> Option<(String, Value)> {
 fn respond(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<String> {
     let (text, hook) = read(input)?;
     match hook.get("tool_name")?.as_str()? {
-        dialog::TOOL => answer(&hook, fleet_dir, limit, AWAY),
+        dialog::TOOL => answer(
+            &hook,
+            fleet_dir,
+            limit,
+            (AWAY, || std::thread::sleep(PAUSE)),
+        ),
         // A yes may come of it: it has to be clear to what.
         own_worktree::TOOL if prompt::plain(&text) => {
             own_worktree::answer(&hook, fleet_dir, project())
@@ -177,10 +196,15 @@ enum End {
 /// There is no limit while an agent has the input: the dialog can be used meanwhile.
 ///
 /// An agent that stops leaves the hook without a word, and the hook goes to the next one, for as
-/// long as `away` while there is none. It ends when it is let go, which an agent says
+/// long as `away` while there is none, with a `pause` before each look for one. It ends when it is let go, which an agent says
 /// ([`Word::LetGo`]). One of an older pooltime doesn't: there it was let go when the dialog is over,
 /// or when the same agent (the same socket) ends the connection a second time.
-fn answer(hook: &Value, fleet_dir: &Path, limit: &Limit, away: Duration) -> Option<String> {
+fn answer(
+    hook: &Value,
+    fleet_dir: &Path,
+    limit: &Limit,
+    (away, mut pause): (Duration, impl FnMut()),
+) -> Option<String> {
     let input = hook.get("tool_input")?;
     let mut own = Own::of(hook);
     let mut silent = None;
@@ -209,7 +233,7 @@ fn answer(hook: &Value, fleet_dir: &Path, limit: &Limit, away: Duration) -> Opti
         if !own.stands() || !on() {
             return None;
         }
-        std::thread::sleep(PAUSE);
+        pause();
         if limit.over() || !own.stands() {
             return None;
         }
@@ -386,7 +410,7 @@ mod tests {
             serde_json::from_str(&line).ok()
         });
         let hook = serde_json::from_str(input).unwrap();
-        let out = answer(&hook, d.path(), &Limit::default(), LONG);
+        let out = answer(&hook, d.path(), &Limit::default(), (LONG, short));
         (out, agent.join().unwrap())
     }
 
@@ -416,7 +440,12 @@ mod tests {
         // No agent there.
         let d = tempfile::tempdir().unwrap();
         let hook = serde_json::from_str(&input()).unwrap();
-        assert_eq!(answer(&hook, d.path(), &Limit::default(), LONG), None);
+        let to = (LONG, short);
+        assert_eq!(answer(&hook, d.path(), &Limit::default(), to), None);
+    }
+
+    fn short() {
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     /// A session with the dialog `t1` open, and the fleet folder of its machine.
@@ -470,8 +499,14 @@ mod tests {
             UnixListener::bind(path).unwrap()
         }
 
-        fn ends(&self, away: Duration) -> Option<String> {
-            answer(&self.hook(), self.dir.path(), &Limit::default(), away)
+        fn ends(&self) -> Option<String> {
+            self.pausing(short)
+        }
+
+        /// What the hook prints, with `pause` before each look for an agent.
+        fn pausing(&self, pause: impl FnMut()) -> Option<String> {
+            let limit = Limit::default();
+            answer(&self.hook(), self.dir.path(), &limit, (LONG, pause))
         }
     }
 
@@ -495,7 +530,7 @@ mod tests {
             }
             said
         });
-        let out = s.ends(LONG);
+        let out = s.ends();
         (out, run.join().unwrap())
     }
 
@@ -507,13 +542,13 @@ mod tests {
         })
     }
 
-    /// Says `RED` to every hook that comes, for as long as the tests run.
-    fn answers(l: UnixListener) {
+    /// Says `words` to every hook that comes, for as long as the tests run.
+    fn answers(l: UnixListener, words: &'static str) {
         std::thread::spawn(move || {
             while let Ok((mut c, _)) = l.accept() {
                 let mut from = BufReader::new(c.try_clone().unwrap());
                 let _ = from.read_line(&mut String::new());
-                let _ = c.write_all(RED.as_bytes());
+                let _ = c.write_all(words.as_bytes());
             }
         });
     }
@@ -522,7 +557,7 @@ mod tests {
     fn stays(l: &UnixListener, agent: Agent) -> Agent {
         let l = l.try_clone().unwrap();
         Box::new(move |s, hello, c| {
-            answers(l);
+            answers(l, RED);
             agent(s, hello, c);
         })
     }
@@ -579,7 +614,7 @@ mod tests {
         s.answered("t1");
         s.asks("t2");
         let its = s.clone();
-        let hook = std::thread::spawn(move || its.ends(LONG));
+        let hook = std::thread::spawn(move || its.ends());
         let l = s.listen();
         let (mut c, _) = l.accept().unwrap();
         let mut from = BufReader::new(c.try_clone().unwrap());
@@ -595,7 +630,8 @@ mod tests {
         for words in [
             "\"let_go\"\n",
             "{\"beside\":\"t1\"}\n\"let_go\"\n",
-            "{\"beside\":\"t1\"}\n{\"beside\":\"t2\"}\n",
+            // Told that it is beside another dialog, and what to say to that.
+            "{\"beside\":\"t1\"}\n{\"beside\":\"t2\"}\n{\"answers\":{\"Which color?\":\"Red\"}}\n",
         ] {
             let (s, l) = Session::new();
             let agent = stays(&l, says(words));
@@ -613,9 +649,9 @@ mod tests {
                 let mut line = String::new();
                 BufReader::new(c).read_line(&mut line).unwrap();
             }
-            answers(l);
+            answers(l, RED);
         });
-        assert_eq!(s.ends(LONG), None);
+        assert_eq!(s.ends(), None);
     }
 
     /// The dialog was answered in the session as the agent stopped, or while none was there. One in
@@ -650,12 +686,88 @@ mod tests {
         assert_eq!((out, said.len()), (None, 2));
     }
 
+    /// The dialog is over, and another one in the same words is open, by the time that the hook has
+    /// waited for an agent: that is not its own, and it doesn't ask.
     #[test]
-    fn a_hook_gives_up_where_no_agent_comes() {
-        // None within that time.
+    fn a_dialog_that_is_over_after_the_pause_is_not_asked_about() {
+        const BOTH: &str = "{\"beside\":\"t1\"}\n{\"answers\":{\"Which color?\":\"Red\"}}\n";
+        for (next, words) in [(true, RED), (false, BOTH)] {
+            let (s, l) = Session::new();
+            drop(l);
+            let mut waits = true;
+            let out = s.pausing(|| {
+                if std::mem::take(&mut waits) {
+                    s.answered("t1");
+                    if next {
+                        s.asks("t2");
+                    }
+                    answers(s.listen(), words);
+                }
+            });
+            assert_eq!(out, None, "{next}");
+        }
+    }
+
+    /// The time runs while no agent is there: not while one has the hook, whose dialog can be used
+    /// meanwhile, and again once that one is gone.
+    #[test]
+    fn the_time_runs_only_while_no_agent_has_the_hook() {
         let (s, l) = Session::new();
+        let limit = Arc::new(Limit::default());
+        let (its, at) = (s.clone(), limit.clone());
+        let hook = std::thread::spawn(move || {
+            let hook = its.hook();
+            answer(&hook, its.dir.path(), &at, (LONG, short))
+        });
+        let runs = |yes: bool| {
+            let end = Instant::now() + LONG / 2;
+            while limit.0.lock().unwrap().is_some() != yes {
+                assert!(Instant::now() < end, "it runs: {}", !yes);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (c, _) = l.accept().unwrap();
         drop(l);
-        assert_eq!(s.ends(PAUSE * 5), None);
+        let mut line = String::new();
+        BufReader::new(c.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        runs(false);
+        drop(c);
+        runs(true);
+        // Over by now, as if all of it had passed.
+        limit.set(Some(Instant::now()));
+        assert_eq!(hook.join().unwrap(), None);
+    }
+
+    /// What Claude Code gives a hook for its output is a socket, and may be a pipe.
+    #[test]
+    fn a_reader_that_is_gone_is_seen() {
+        if !crate::test_support::alone("cli::dialog_hook::tests::a_reader_that_is_gone_is_seen") {
+            return;
+        }
+        let (theirs, ours) = UnixStream::pair().unwrap();
+        assert!(!unread(&ours));
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!unread(&ours), "it still reads");
+        drop(theirs);
+        assert!(unread(&ours));
+        let (theirs, ours) = std::io::pipe().unwrap();
+        assert!(!unread(&ours));
+        drop(theirs);
+        assert!(unread(&ours));
+        // Nothing that anybody reads as it comes.
+        assert!(!unread(tempfile::tempfile().unwrap()));
+        assert!(!unread(
+            std::fs::File::options()
+                .write(true)
+                .open("/dev/null")
+                .unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_hook_ends_where_no_agent_is_to_come() {
         // Turned off, or gone from this machine.
         for toml in [Some("[dialogs]\nanswers = false"), None] {
             let (s, l) = Session::new();

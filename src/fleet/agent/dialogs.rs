@@ -827,8 +827,6 @@ pub(super) mod tests {
     use serde_json::json;
     use std::io::Write;
 
-    pub(in crate::fleet::agent) const SID: &str = "aaaaaaaa-0000-4000-8000-000000000001";
-
     fn questions() -> Value {
         json!([
             {"question": "Which color?", "header": "Color", "multiSelect": false,
@@ -848,6 +846,8 @@ pub(super) mod tests {
 
     /// An agent's listener over a made-up profile with one session, whose transcript grows.
     pub(in crate::fleet::agent) struct Rig {
+        /// The session's id: its own, as sessions are locked by it for the whole process.
+        pub sid: String,
         pub f: FakeProfiles,
         fleet: PathBuf,
         pub profiles: Arc<ProfileSet>,
@@ -869,11 +869,12 @@ pub(super) mod tests {
             let dir = f.dir(1);
             let job = dir.join("jobs/job1");
             std::fs::create_dir_all(&job).unwrap();
-            let state = json!({"sessionId": SID, "state": "blocked"});
+            let sid = format!("aaaaaaaa-0000-4000-8000-{}", crate::util::random_hex(6));
+            let state = json!({"sessionId": sid, "state": "blocked"});
             std::fs::write(job.join("state.json"), state.to_string()).unwrap();
             let project = dir.join("projects/-w-shop");
             std::fs::create_dir_all(&project).unwrap();
-            let transcript = project.join(format!("{SID}.jsonl"));
+            let transcript = project.join(format!("{sid}.jsonl"));
             std::fs::write(&transcript, "").unwrap();
             let profiles = Arc::new(f.set());
             let fleet = f.root().join("private/fleet");
@@ -887,6 +888,7 @@ pub(super) mod tests {
                 Arc::new(Notify::new()),
             ));
             let rig = Rig {
+                sid,
                 images: f.root().join("img"),
                 f,
                 fleet,
@@ -926,7 +928,7 @@ pub(super) mod tests {
         }
 
         pub fn input(&self) -> Value {
-            json!({"session_id": SID, "transcript_path": self.transcript,
+            json!({"session_id": self.sid, "transcript_path": self.transcript,
                    "hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion",
                    "tool_input": {"questions": questions()}})
         }
@@ -962,7 +964,7 @@ pub(super) mod tests {
         /// The session as it is reported.
         fn reported(&self) -> SessionInfo {
             let mut all = [SessionInfo {
-                session_id: SID.into(),
+                session_id: self.sid.clone(),
                 ..SessionInfo::default()
             }];
             self.profiles.dialogs().mark(&mut all);
@@ -978,7 +980,7 @@ pub(super) mod tests {
         async fn answer(&self, id: &str, answers: &[DialogAnswer]) -> CommandResult {
             let d = self.profiles.dialogs();
             d.answer(
-                SID,
+                &self.sid,
                 &self.transcript,
                 id,
                 answers,

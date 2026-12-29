@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::rig::{self, Machine, Rig, Setup};
 use super::{gate, worktree};
 use crate::support::fake_anthropic::{Recorded, Reply};
+use crate::support::procs;
 
 /// What the owner's first message holds, and what the subagent is told.
 const BEGIN: &str = "BEGIN-WITH-A-SUBAGENT";
@@ -20,7 +21,7 @@ const QUESTION: &str = "Which color?";
 
 /// Sessions of `m`'s profile ask before they run a command, and a hook notes when they do
 /// ([`prompted`]). With `question_hook` the hook the pooltime plugin runs beside a question is there
-/// too, as this build's own and for `m`'s agent.
+/// too, with this build and for `m`'s agent.
 fn ask_first(m: &Machine, question_hook: bool) {
     let file = m.config.join("settings.json");
     let mut v: Value = serde_json::from_str(&rig::read(&file)).unwrap();
@@ -31,9 +32,15 @@ fn ask_first(m: &Machine, question_hook: bool) {
     };
     let mut hooks = vec![hook("Bash", format!("touch '{home}/prompted'; exit 0"))];
     if question_hook {
-        let pooltime = env!("CARGO_BIN_EXE_pooltime");
-        let command = format!("POOLTIME_HOME='{home}' '{pooltime}' agent dialog-hook");
-        hooks.push(hook("AskUserQuestion", command));
+        let bin = procs::with_pooltime(&m.fleet.with_file_name("bin"));
+        let env = format!(
+            "export POOLTIME_HOME='{home}' PATH='{}':\"$PATH\"",
+            bin.display()
+        );
+        hooks.push(hook(
+            "AskUserQuestion",
+            format!("{env}; {}", procs::question_hook()),
+        ));
     }
     v["permissions"] = json!({"defaultMode": "default"});
     // As in the plugin: with this one an open question is in the transcript.
@@ -252,6 +259,12 @@ async fn pass_on(rig: &Rig, sid: &str, answers: Value) -> (bool, String) {
 
 /// A session at its open question, with nothing in front of it.
 async fn at_a_question(rig: &Rig, question_hook: bool) -> rig::Session {
+    ask_first(&rig.laptop, question_hook);
+    asks(rig, "ask", question_hook).await
+}
+
+/// [`at_a_question`] in the worktree `name`, once the profile is set up.
+async fn asks(rig: &Rig, name: &str, question_hook: bool) -> rig::Session {
     rig.fake.route("/v1/messages", |r: &Recorded, _| {
         let body = r.json();
         let stream = body["stream"].as_bool().unwrap_or(false);
@@ -261,8 +274,7 @@ async fn at_a_question(rig: &Rig, question_hook: bool) -> rig::Session {
         }
         rig::answer("ok", stream)
     });
-    ask_first(&rig.laptop, question_hook);
-    let s = rig.start_session(&worktree(rig, "ask")).await;
+    let s = rig.start_session(&worktree(rig, name)).await;
     let (code, out) = reply(rig, &s.sid, json!({ "text": BEGIN })).await;
     assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
     rig.wait("the question", rig::SESSION_WAIT, async |r| {
@@ -299,6 +311,52 @@ async fn e2e_a_question_is_answered_after_the_agent_restarted() {
     assert!(got.contains("Blue") && got.contains("a dark one"), "{got}");
     let t = rig.laptop.transcript(&s.sid).unwrap();
     assert_eq!(typed(&t, "Blue"), 1, "only the question's result");
+}
+
+/// The processes of `m`'s hooks beside a question, by their ids: the plugin's shell and pooltime.
+fn hooks_of(m: &Machine) -> Vec<String> {
+    let home = m.fleet.parent().unwrap().display().to_string();
+    let out =
+        procs::output(std::process::Command::new("ps").args(["-axwwo", "pid=,ppid=,command="]));
+    let all = String::from_utf8_lossy(&out.stdout).into_owned();
+    let rows: Vec<Vec<&str>> = (all.lines())
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let shells = rows
+        .iter()
+        .filter(|r| r.join(" ").contains(&home) && r.contains(&"dialog-hook"));
+    let shells: Vec<&str> = shells.map(|r| r[0]).collect();
+    let its = |r: &&Vec<&str>| shells.contains(&r[0]) || shells.contains(&r[1]);
+    rows.iter().filter(its).map(|r| r[0].to_owned()).collect()
+}
+
+/// However the session ends, nothing goes on waiting for its answer. With no agent, which would let a
+/// hook go once the session is back with another beside the same question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_the_hook_of_a_session_that_is_gone_ends() {
+    let Some(_one) = gate().await else { return };
+    let mut rig = Rig::new(Setup::default()).await;
+    ask_first(&rig.laptop, true);
+    for how in ["stopped", "killed"] {
+        let s = asks(&rig, how, true).await;
+        let row = rig.laptop.row(&s.sid).await.unwrap().unwrap();
+        let pid = row["pid"].to_string();
+        rig.laptop.stop();
+        let hooks = hooks_of(&rig.laptop);
+        assert!(hooks.len() >= 2, "{hooks:?}");
+        match how {
+            "killed" => {
+                procs::output(std::process::Command::new("kill").args(["-9", &pid]));
+            }
+            _ => rig.laptop.cli.stop_session(&s.sid).await.unwrap(),
+        }
+        rig.wait("its hook to end", rig::SESSION_WAIT, async |r| {
+            let now = hooks_of(&r.laptop);
+            (!now.iter().any(|h| hooks.contains(h))).then_some(())
+        })
+        .await;
+        rig.laptop.start();
+    }
 }
 
 /// No hook waits: the question's one text, and never a message.
