@@ -420,6 +420,17 @@ class Collect(unittest.TestCase):
         self.assertEqual(shown(*rows), [])  # it asks nothing
         self.assertEqual(shown(*rows, says, asks), ["/r/list.png"])  # it showed what it meant
 
+    def test_screenshots_do_not_push_out_what_was_said(self):
+        path = os.path.join(self.tmp.name, "s.jsonl")
+        says = {"type": "assistant", "message": {"content": [{"type": "text", "text": "[List](/r/list.png)"}]}}
+        image = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r", "content": [{"type": "image", "source": {"data": "x" * 700_000}}]}]}}
+        asks = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "AskUserQuestion", "input": {"questions": [{"question": "Good?"}]}}]}}
+        with open(path, "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in [{"type": "x", "pad": "." * 50} for _ in range(20000)] + [says, image, image, image, asks]))
+        said, dialogs, shown, _, _ = remote_read.tail_of(path)
+        self.assertEqual((said, dialogs[0]["key"], [x["path"] for x in shown]), ("[List](/r/list.png)", "t1", ["/r/list.png"]))
+        self.assertLess(len(remote_read.last_of(path)), 2_000_000)
+
     def test_a_question_gets_the_pictures_that_turn_up_later(self):
         dialog = [{"key": "t1", "questions": [{"question": "Good as drawn?", "options": [{"label": "Yes"}]}]}]
         self.took(session(tempo="blocked", dialogs=dialog))

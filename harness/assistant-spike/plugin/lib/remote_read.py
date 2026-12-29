@@ -3,7 +3,7 @@ import base64, glob, hashlib, html, json, os, re, subprocess, sys, urllib.parse
 
 os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # a look must not take a lock a session needs
 
-TAIL = 300_000
+TAIL, FAR = 300_000, 20_000_000
 
 
 def text_of(content):
@@ -208,11 +208,24 @@ def answered_before(ask):
     return {"answers": out}
 
 
+def last_of(path):
+    """The last lines of a conversation, `TAIL` bytes of them. Pictures a tool read back don't count, nor come along: a few screenshots would push out all that was said."""
+    size, back = os.path.getsize(path), TAIL
+    with open(path, "rb") as f:
+        while True:
+            f.seek(max(0, size - back))
+            lines = f.read(size - f.tell()).split(b"\n")
+            if back < size:
+                lines = lines[1:]  # begins in the middle
+            kept = [x for x in lines if len(x) < 100_000 or b'"tool_result"' not in x]
+            if back >= size or back >= FAR or sum(map(len, kept)) >= TAIL * 0.8:
+                return b"\n".join(kept)
+            back = min(back * 4, FAR)
+
+
 def tail_of(path):
     """What it said last, the questions of a dialog that is open, and the pictures it showed since the owner last wrote."""
-    with open(path, "rb") as f:
-        f.seek(max(0, os.path.getsize(path) - TAIL))
-        data = f.read()
+    data = last_of(path)
     said, asked, shown, looked, answered, every, flag = "", {}, [], [], [], {}, None
     for row in rows(data):
         if row.get("isSidechain"):
