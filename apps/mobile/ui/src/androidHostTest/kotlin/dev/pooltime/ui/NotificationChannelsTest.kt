@@ -119,8 +119,13 @@ class NotificationChannelsTest {
         assertEquals("finished", s1.channelId)
         assertEquals("Work", s1.group)
         assertEquals("Work", s1.extras.getString("android.subText"))
-        assertEquals(android.app.Notification.VISIBILITY_PRIVATE, s1.visibility)
-        assertEquals("A session finished", s1.publicVersion.extras.getString("android.title"))
+        // The server words its pushes for a locked phone; the app's own notifications hide there.
+        assertEquals(android.app.Notification.VISIBILITY_PUBLIC, s1.visibility)
+        n.waiting(WaitingAlert("s3", "infra", "Deploy?"))
+        val own = manager.activeNotifications.single { it.tag == "s3" }.notification
+        assertEquals(android.app.Notification.VISIBILITY_PRIVATE, own.visibility)
+        assertEquals("A session needs you", own.publicVersion.extras.getString("android.title"))
+        n.clear("s3")
         // Silent: it never alerts by itself.
         assertEquals(android.app.Notification.GROUP_ALERT_SUMMARY, s1.groupAlertBehavior)
         val s2 = children.single { it.tag == "s2" }.notification
@@ -148,6 +153,16 @@ class NotificationChannelsTest {
         assertEquals("system", shown.notification.channelId)
         assertEquals(body, shown.notification.extras.getCharSequence("android.bigText").toString())
         assertEquals(null, org.robolectric.Shadows.shadowOf(shown.notification.contentIntent).savedIntent.dataString)
+    }
+
+    @Test
+    fun a_push_shows_the_session_and_all_of_what_it_needs() {
+        val ask = "The import is at half and slow. Do I stop it and start over with the new index, or let it run on until tomorrow? +2 more"
+        AndroidNotifier(app).remote(push("s1", "needs_input", "fix-login", "body" to ask))
+        val shown = manager.activeNotifications.single().notification
+        assertEquals("fix-login", shown.extras.getString("android.title"))
+        assertEquals(ask, shown.extras.getString("android.text"))
+        assertEquals(ask, shown.extras.getCharSequence("android.bigText").toString())
     }
 
     @Test

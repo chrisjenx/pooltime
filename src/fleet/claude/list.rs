@@ -6,7 +6,9 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::{activity, pins, state, ClaudeCli};
-use crate::fleet::proto::{Activity, ActivityKind, SessionInfo, SessionState, SessionStatus};
+use crate::fleet::proto::{
+    Activity, ActivityKind, SessionInfo, SessionState, SessionStatus, ASKED_MAX,
+};
 use crate::fleet::server::covers;
 
 impl ClaudeCli {
@@ -345,6 +347,10 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         board: None,
         dialog: None,
         dialogs: false,
+        asked: None,
+        result: (job.as_ref().and_then(|j| j.result.as_deref()))
+            .filter(|_| matches!(state, SessionState::Done | SessionState::Failed))
+            .map(|r| r.chars().take(ASKED_MAX).collect()),
         guessed: false,
         with: None,
         needs_you: None,
