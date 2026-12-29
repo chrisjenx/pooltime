@@ -15,6 +15,7 @@ use crate::fleet::proto::{
 };
 
 mod flags;
+mod news;
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -754,7 +755,7 @@ fn sessions_doing_nothing_list_apart_from_working_and_say_why() {
         .any(|l| l.contains("fan out") && l.contains("waiting on 2 subagents · Reviewing")));
     assert!(at("Idle") > at("Working"));
     assert!(lines[at("Idle") + 1].starts_with("◦ stalled"));
-    assert!(lines[at("Idle") + 1].contains("idle · Ran the tests"));
+    assert!(lines[at("Idle") + 1].contains("  Ran the tests  "));
     assert!(lines[at("Idle") + 1].ends_with("20m"));
     assert!(at("Scheduled") > at("Idle"));
     assert!(lines[at("Scheduled") + 1].starts_with("↻ nightly check"));

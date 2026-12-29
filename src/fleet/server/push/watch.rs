@@ -96,10 +96,14 @@ pub fn flag_blocks(s: &SessionInfo) -> bool {
 /// Working, or its turn ended while work it started (subagents, shells, MCP tasks) still runs:
 /// "finished" waits for that work too.
 pub(crate) fn busy(s: &FleetSession) -> bool {
-    s.info.state == SessionState::Working
-        || (s.info.state == SessionState::Done
-            && s.info
-                .activity
+    info_busy(&s.info)
+}
+
+/// [`busy`], of what is reported of a session.
+pub(crate) fn info_busy(s: &SessionInfo) -> bool {
+    s.state == SessionState::Working
+        || (s.state == SessionState::Done
+            && s.activity
                 .as_ref()
                 .is_some_and(|a| a.kind == ActivityKind::Background))
 }

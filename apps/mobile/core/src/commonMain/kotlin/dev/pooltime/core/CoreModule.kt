@@ -44,6 +44,7 @@ val coreModule: Module = module {
     single { ConnectionRepository(get(), get()) }
     single { SessionsRepository(get(), get(), cache = get(), log = ::debugLog) }
     single { SettingsRepository(get()) }
+    single { dev.pooltime.core.repo.NewsReader(get(), get()) }
     single { dev.pooltime.core.repo.ProfileFilterStore(get(), get<ConnectionRepository>().credentials) }
     single { dev.pooltime.core.repo.PaneWidthStore(get()) }
     single { dev.pooltime.core.repo.UpdateNoticeStore(get()) }
@@ -69,7 +70,7 @@ val coreModule: Module = module {
     single { dev.pooltime.core.rewind.Rewinds(get(), { get<ConnectionRepository>().api() }, get()) }
     // Uploads outlive the session screen too (a video takes a while on a phone's uplink).
     single { dev.pooltime.core.upload.Uploads(get(), { get<ConnectionRepository>().api() }, get()) }
-    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get(), uploads = getOrNull(), outbox = get()) }
+    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get(), uploads = getOrNull(), outbox = get(), news = getOrNull()) }
     viewModel { (machine: String, path: String, session: String) -> FileViewerViewModel(machine, path, get(), session, getOrNull(), getOrNull()) }
     // A session's board: answers outlive the screen (one still held goes when it is left), and are
     // kept with the drafts, on the main thread like them.
