@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::fleet::agent::files::{version, Version};
-use crate::fleet::proto::SessionInfo;
+use crate::fleet::proto::{Asked, SessionInfo, ASKED_MAX};
 
 /// What each waiting session's transcript showed when last read, so it is read again only when it
 /// changed.
@@ -15,8 +15,18 @@ pub struct OpenDialogs {
     read: Mutex<HashMap<PathBuf, (Version, Open)>>,
 }
 
-/// The dialog that is open, where it is one, and whether several are.
-type Open = (Option<String>, bool);
+/// The dialog that is open and what it asks, where it is one, and whether several are.
+type Open = (Option<String>, bool, Option<Asked>);
+
+/// What a dialog called with `questions` asks.
+fn asked(questions: &serde_json::Value) -> Option<Asked> {
+    let all = questions.as_array()?;
+    let text = all.first()?.get("question")?.as_str()?;
+    Some(Asked {
+        text: text.chars().take(ASKED_MAX).collect(),
+        more: u32::try_from(all.len() - 1).unwrap_or(u32::MAX),
+    })
+}
 
 impl OpenDialogs {
     /// Set the open dialog of each of `rows` (a session and its transcript), all those of a
@@ -35,7 +45,7 @@ impl OpenDialogs {
             let Ok(now) = std::fs::metadata(path).map(|m| version(&m)) else {
                 continue;
             };
-            (s.dialog, s.dialogs) = match read.get(path) {
+            (s.dialog, s.dialogs, s.asked) = match read.get(path) {
                 Some((then, open)) if *then == now => open.clone(),
                 _ => {
                     let open = super::peek::dialogs(path).map_or_else(Vec::new, |d| d.open);
@@ -43,7 +53,11 @@ impl OpenDialogs {
                         [(id, _)] if !id.is_empty() => Some(id.clone()),
                         _ => None,
                     };
-                    let open = (id, open.len() > 1);
+                    let asks = match open.as_slice() {
+                        [(_, questions)] => asked(questions),
+                        _ => None,
+                    };
+                    let open = (id, open.len() > 1, asks);
                     read.insert(path.clone(), (now, open.clone()));
                     open
                 }
@@ -86,9 +100,16 @@ mod tests {
             let mut rows = [(s, Some(path.clone()))];
             dialogs.apply(&mut rows);
             let s = &rows[0].0;
+            // Said where the one that is open is known.
+            let said = s.asked.as_ref().map(|a| (a.text.as_str(), a.more));
+            assert_eq!(said, s.dialog.is_some().then_some(("Which one?", 0)));
             (s.dialog.clone(), s.dialogs)
         };
         let needs = Some("answer: Which one? (A / B)");
+        let two = json!([{"question": "Which one?"}, {"question": "When?"}]);
+        let said = asked(&two).map(|a| (a.text, a.more));
+        assert_eq!(said, Some(("Which one?".into(), 1)));
+        assert_eq!(asked(&json!([])), None);
         let one = |id: &str| (Some(id.to_owned()), false);
         assert_eq!(look(needs, &[ask("d1")]), one("d1"));
         assert_eq!(look(needs, &[ask("d1"), answer("d1")]), (None, false));

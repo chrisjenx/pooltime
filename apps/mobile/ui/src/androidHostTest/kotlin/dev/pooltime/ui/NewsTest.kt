@@ -443,6 +443,29 @@ class NewsTest {
     }
 
     @Test
+    fun aBannerOverTheStripKeepsItFromBeingSeen() {
+        server.snapshot = only(null)
+        AppForeground.set(true)
+        show()
+        openSession("photo")
+        shown("12 of 12 pass")
+        val news = told(BUILD, 0)
+        fun both(other: SessionNews?) = only(news).let { all -> all.copy(sessions = all.sessions.map { if (it.sessionId == "coupon") it.copy(news = other) else it }) }
+        server.push(both(null))
+        until("the strip") { strip().isNotEmpty() }
+        server.push(both(told("The totals share a column", 0)))
+        shown("The totals share a column")
+        later(5_000)
+        touchChat()
+        assertEquals(emptyList<String>(), server.sent.toList())
+        rule.mainClock.advanceTimeBy(11_000)
+        until("no banner") { rule.onAllNodesWithText("The totals share a column").fetchSemanticsNodes().isEmpty() }
+        later(5_000)
+        touchChat()
+        until("sent") { server.sent.toList() == listOf(seen("photo", news)) }
+    }
+
+    @Test
     fun noStripWhileTheConversationSaysIt() {
         show()
         openSession("trip")

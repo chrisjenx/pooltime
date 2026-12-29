@@ -43,9 +43,11 @@ import dev.pooltime.core.sessions.stillWorking
 import dev.pooltime.core.sessions.summary
 import dev.pooltime.core.sessions.summaryIn
 import dev.pooltime.core.sessions.summarySpoken
+import dev.pooltime.core.sessions.homeOf
 import dev.pooltime.core.sessions.tilde
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** Ported from the tests of `src/fleet/view/model.rs`. */
@@ -412,6 +414,21 @@ class SessionListTest {
         assertEquals("~/x", tilde("/home/me/x"))
         assertEquals("~", tilde("/Users/me"))
         assertEquals("/srv/x", tilde("/srv/x"))
+    }
+
+    @Test
+    fun aHomeIsOnlyTheSessionsOwn() {
+        fun home(cwd: String, projectDir: String = "") = homeOf(FleetSession("mini-2", "s", "j", cwd = cwd, projectDir = projectDir))
+        assertEquals("/home/user", home("/home/user/git/shop"))
+        assertEquals("/Users/me", home("/Users/me/git/shop/.claude/worktrees/a", "/Users/me/git/shop"))
+        assertNull(home("/home/other/git/shop", "/home/user/git/shop"), "which of the two?")
+        assertNull(home("/srv/shop"))
+        assertNull(home(""))
+        assertEquals("~/git/shop", tilde("/home/user/git/shop", "/home/user"))
+        assertEquals("~", tilde("/home/user", "/home/user"))
+        assertEquals("/home/other/git/shop", tilde("/home/other/git/shop", "/home/user"))
+        assertEquals("/srv/shop-old/git", tilde("/srv/shop-old/git", "/srv/shop"))
+        assertEquals("/home/user/git", tilde("/home/user/git", null))
     }
 
     private val fleet = Snapshot(

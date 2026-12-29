@@ -86,6 +86,9 @@ import dev.pooltime.core.vm.Stand
 import dev.pooltime.ui.components.ComposerFocus
 import dev.pooltime.ui.components.composerFocus
 import dev.pooltime.ui.components.windowShare
+import dev.pooltime.ui.screens.prompt.PromptChoices
+import dev.pooltime.ui.screens.prompt.PromptDesk
+import dev.pooltime.ui.screens.prompt.TakenBar
 import dev.pooltime.ui.screens.transcript.AskPanel
 import dev.pooltime.ui.screens.transcript.FoldedRow
 import dev.pooltime.ui.theme.LocalStatusColors
@@ -139,16 +142,17 @@ internal fun rememberNow(counting: Boolean): Long {
  * folding to one line.
  */
 @Composable
-fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, modifier: Modifier = Modifier, viewer: Boolean = false) {
+fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, modifier: Modifier = Modifier, viewer: Boolean = false, desk: PromptDesk? = null) {
     val item = ui.current
     Column(modifier.fillMaxWidth()) {
+        ui.taken?.let { TakenBar(it.session, it.prompts, named = true) }
         // Under a picture only what can be done something about: it needs the room.
         NewsBars(if (viewer) ui.copy(notice = null) else ui, actions, heldOnly = typing)
         if (item == null) return@Column
         Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
             AskPanel(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).testTag(ANSWERS)) {
                 val q = item.question
-                if (item.stand == Stand.Asks && q != null) key(questionKey(item)) { Answers(ui, item, q, actions, focus, typing, viewer) } else StandPanel(ui, item, actions)
+                if (desk != null) PromptChoices(desk, focus) else if (item.stand == Stand.Asks && q != null) key(questionKey(item)) { Answers(ui, item, q, actions, focus, typing, viewer) } else StandPanel(ui, item, actions)
             }
         }
     }

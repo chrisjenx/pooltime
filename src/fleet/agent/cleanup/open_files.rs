@@ -123,7 +123,7 @@ mod platform {
     fn sample_once() -> anyhow::Result<OpenFiles> {
         let uid = crate::fsutil::uid();
         let before = processes(uid)?;
-        let (listed, open) = parse(&lsof(["-u", &uid.to_string()])?)?;
+        let (listed, open) = read(["-u", &uid.to_string()])?;
         let after = processes(uid)?;
         if let Some(pid) = missing(&before, &listed, &after) {
             bail!("lsof doesn't list process {pid}");
@@ -168,7 +168,49 @@ mod platform {
     #[cfg(test)]
     pub fn of(pids: &[u32]) -> anyhow::Result<OpenFiles> {
         let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-        Ok(parse(&lsof(["-p", &list.join(",")])?)?.1)
+        Ok(read(["-p", &list.join(",")])?.1)
+    }
+
+    /// The processes `which` selects, and what they hold open.
+    fn read(which: [&str; 2]) -> anyhow::Result<(HashSet<u32>, OpenFiles)> {
+        let (listed, open, unread) = parse(&lsof(which)?)?;
+        for (pid, name) in unread {
+            if !has_none_open(pid) {
+                bail!("lsof can't read {name}");
+            }
+        }
+        Ok((listed, open))
+    }
+
+    /// The kernel says that the process `pid` has no file open. `lsof` calls that an error
+    /// (`FD info error`, with whatever failed before it), as it takes an empty list for a failed
+    /// call. Xcode's `DTServiceHub` is always like that.
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_none_open(pid: u32) -> bool {
+        let Ok(pid) = libc::c_int::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: all zeroes is a valid value of this plain C struct.
+        let mut one: libc::proc_fdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_fdinfo>() as libc::c_int;
+        // SAFETY: `__error` gives this thread's own `errno`; the call writes at most `size` bytes
+        // to `one`. It answers 0 both for a failure, which sets `errno`, and for no files.
+        unsafe {
+            *libc::__error() = 0;
+            let n = libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                std::ptr::from_mut(&mut one).cast(),
+                size,
+            );
+            n == 0 && *libc::__error() == 0
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn has_none_open(_: u32) -> bool {
+        false
     }
 
     /// `lsof` of the processes `which` selects.
@@ -177,7 +219,7 @@ mod platform {
         let mut child = Command::new("lsof")
             .args(["-w", "-n", "-P"])
             .args(which)
-            .arg("-FpfDin")
+            .arg("-FpcfDin")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -209,21 +251,37 @@ mod platform {
             .map_err(|_| anyhow::anyhow!("reading lsof's output panicked"))??)
     }
 
-    /// The processes `lsof -FpfDin` lists, and what they hold open.
-    pub(super) fn parse(out: &[u8]) -> anyhow::Result<(HashSet<u32>, OpenFiles)> {
+    /// The processes `lsof -FpcfDin` lists, what they hold open, and the id and name of those
+    /// whose list of open files it couldn't read.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn parse(
+        out: &[u8],
+    ) -> anyhow::Result<(HashSet<u32>, OpenFiles, Vec<(u32, String)>)> {
         let (mut pids, mut open) = (HashSet::new(), OpenFiles::default());
+        let mut unread = Vec::new();
+        let (mut pid, mut name) = (0, String::new());
         let (mut dev, mut ino) = (None, None);
-        for line in String::from_utf8_lossy(out).lines() {
+        let text = String::from_utf8_lossy(out);
+        let mut lines = text.lines().peekable();
+        while let Some(line) = lines.next() {
             let Some(kind) = line.chars().next() else {
                 continue;
             };
             let value = &line[kind.len_utf8()..];
             match kind {
                 'p' => {
-                    pids.insert(value.parse()?);
+                    pid = value.parse()?;
+                    name = format!("process {pid}");
+                    pids.insert(pid);
                 }
-                'f' if value == "NOFD" || value == "err" => {
-                    bail!("lsof can't read a process's files")
+                'c' => name = value.to_owned(),
+                'f' if value.trim() == "err"
+                    && (lines.peek()).is_some_and(|n| n.starts_with("nFD info error")) =>
+                {
+                    unread.push((pid, name.clone()));
+                }
+                'f' if value == "NOFD" || value.trim() == "err" => {
+                    bail!("lsof can't read {name}")
                 }
                 'f' => (dev, ino) = (None, None),
                 'D' => {
@@ -239,7 +297,7 @@ mod platform {
                 open.ids.insert((d, i));
             }
         }
-        Ok((pids, open))
+        Ok((pids, open, unread))
     }
 }
 
@@ -480,15 +538,53 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn lsof_output() {
-        let out = b"p12\nfcwd\nD0x100000e\ni2\nn/\nf3\nn->0x1\nf4\nD0x10\ni77\nn/tmp/a b\np13\n";
-        let (pids, open) = platform::parse(out).unwrap();
+        let out =
+            b"p12\nczsh\nfcwd\nD0x100000e\ni2\nn/\nf3\nn->0x1\nf4\nD0x10\ni77\nn/tmp/a b\np13\n";
+        let (pids, open, unread) = platform::parse(out).unwrap();
+        assert!(unread.is_empty());
         assert_eq!(pids, HashSet::from([12, 13]));
         assert_eq!(open.ids, HashSet::from([(0x100000e, 2), (0x10, 77)]));
         assert_eq!(
             open.paths,
             HashSet::from([PathBuf::from("/"), PathBuf::from("/tmp/a b")])
         );
-        assert!(platform::parse(b"p12\nfNOFD\nn/x (denied)\n").is_err());
+        let fails = |out: &[u8]| platform::parse(out).unwrap_err().to_string();
+        let denied = fails(b"p12\ncHub\nfNOFD\nn/x (denied)\n");
+        assert_eq!(denied, "lsof can't read Hub");
+        let ports = fails(b"p12\ncHub\nferr\nnFILEPORT info error: Invalid argument\n");
+        assert_eq!(ports, "lsof can't read Hub");
+        assert_eq!(fails(b"p12\nferr\n"), "lsof can't read process 12");
+        // What it did show counts, whatever the kernel then says of the rest.
+        let hub = b"p12\ncHub\nfcwd\nD0x10\ni7\nn/tmp/w\nferr\nnFD info error: Invalid argument\n";
+        let (_, open, unread) = platform::parse(hub).unwrap();
+        assert!(open.paths.contains(&PathBuf::from("/tmp/w")));
+        assert_eq!(unread, [(12, "Hub".to_owned())]);
+    }
+
+    /// As Xcode's `DTServiceHub` is while it debugs (#372).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_without_any_open_file_is_no_reason_to_give_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let close_all = "use POSIX; POSIX::close($_) for 0..255; sleep 60";
+        let mut child = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", close_all])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !platform::has_none_open(child.id()) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let open = of(&[child.id()]);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(open.unwrap().paths.contains(&dir), "its working folder");
+        // This process has some, and nobody may ask about launchd.
+        assert!(!platform::has_none_open(std::process::id()));
+        assert!(!platform::has_none_open(1));
     }
 
     #[cfg(target_os = "linux")]

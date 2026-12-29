@@ -509,6 +509,7 @@ unclaimed_hours = 3               # how long a worktree that no session has sits
 worktree_idle_hours = 24          # ... a merged one that a session still has
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
 local_days = 30                   # ... one with commits only on its local branch (backup ref first)
+stale_days = 3                    # ... but one in a .claude/worktrees/ never longer than this
 subagent_days = 2                 # ... a subagent's never-pushed worktree (backup ref first)
 merged_settle_minutes = 30        # a finished session whose PR merged loses its worktree after this
 gh = true                         # ask gh whether a PR merged at exactly the worktree's HEAD
@@ -878,7 +879,7 @@ answers = true
 turned on in the file, it counts once the agent restarts, but at once if the agent was started with it on (and
 turned off since). Turned off again, it counts at once, without a restart: the hook looks here first, and
 once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. The
-phone app [has them](mobile.md), too.
+phone app [has them](mobile.md#allow-and-deny), too.
 
 **In `pooltime view`.** Rest the cursor on a session that stands at such a prompt, and a box over the new-session line
 shows who asks and the call:
@@ -1792,6 +1793,7 @@ The agent reports only this on the session, and leaves `board` out when there is
 "board": {
   "title": "shop",
   "waiting": 1,
+  "asks": "Build the card like this?",
   "version": "5f0c2a9be1d34c77",
   "path": "/path/to/profile/jobs/<id>/tmp/board.json",
   "live": true
@@ -1799,7 +1801,8 @@ The agent reports only this on the session, and leaves `board` out when there is
 ```
 
 `title` is one line of at most 120 characters without invisible or direction-changing ones (empty when
-nothing is left), `waiting` counts the open questions, and `version` is
+nothing is left), `waiting` counts the open questions, `asks` is the first of them (at most 1000 characters, for a
+[push](push.md#what-a-push-says)), and `version` is
 made from the content, so it changes exactly when that does, not when the file is only touched.
 `live` says that the file was written in the last 10 minutes (left out otherwise): whoever keeps a
 board touches it now and then, also when nothing changed. A changed board is reported as soon as a renamed session is (the agent watches the job folders;
@@ -2870,7 +2873,7 @@ sender_id = "123456789012"
 | `enabled` | `false` | send pushes |
 | `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
 | `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting), put a [flag](#sessions-that-need-you-while-they-work) up, or has news for you (`PushNotification`). `finished`: a working session ended done or failed. `held`: the same as `needs_input` (it was the removed [Assistant](#assistant-fleetassistant)'s) |
-| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title (at most 60 characters) and what happened as the body ("Needs your input"), with the session's profile label as subtitle and group when the fleet's sessions span more than one profile (apps that draw nothing themselves show "Work · fix-login needs your input"). A flag's words ("Needs you: Plug in your iPhone") and the message of a `PushNotification` are then shown too, so they can be on the lock screen. Never question or file text |
+| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title and what it needs, or came to, as the text: its question, what a permission prompt is for, a flag's or news' words, a finish's result ([what a push says](push.md#what-a-push-says)). These can then be on the lock screen; credentials are masked, and a command's arguments never show. With the session's profile label as subtitle and group when the fleet's sessions span more than one profile |
 | `min_interval` | `60s` | at most one push per device, session and event this often. A repeated question or finish within it is dropped; a flag or news waits until it has passed |
 | `idle_after` | `5m` | pushes wait while you are at a pooltime view (a key or mouse input less than this long ago) and go, what still matters, once you have been away this long. `"0s"`: never held ([push.md](push.md)) |
 | `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |
@@ -2923,7 +2926,7 @@ reminders.
 whenever they change (Settings > Notifications): Needs you, Finished and Reminders on or off, and
 the reminder interval (5, 10, 15, 30 or 60 minutes; other values move up to the next one, at most
 60). Each device gets only the categories it asked for. While a session still needs input, a
-device with Needs you and Reminders on gets a reminder ("fix-login still needs your input", or "A session still
+device with Needs you and Reminders on gets a reminder ("Still waiting: " and the question, or "A session still
 needs your input") at `interval`, `2 × interval` and `3 × interval` after the wait started, then
 no more; answering stops them, and a new wait starts over. A flag gets none while its session has other work; once
 it has none they start ("Still needs you: Plug in your iPhone", or "A session still needs you"), and work now and then
@@ -4788,24 +4791,37 @@ The agent removes linked git worktrees, never a repo's main checkout, of every p
 
 - its `--repo` repos: all their worktrees, wherever they are;
 - any other checkout up to four folders below a `--repo-root` or the clone folder (`~/git`), or that
-  a session of the machine works in: only those in a `.claude/worktrees/`, where Claude Code makes
+  a session of the machine works in, or that Claude Code was ever used in (the `projects` of the
+  `.claude.json` of the machine's profiles; not one that is, or has a worktree, on another volume, behind
+  a link or in a folder macOS guards, such as `~/Documents`): only those in a `.claude/worktrees/`, where Claude Code makes
   them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
   worktrees alone.
 
-How long one must sit untouched first depends on whether a session still has it.
+How long one must sit untouched first depends on whether a session still has it. The time counts from the
+last change to its top folder, its last commit or checkout, or when a session that has it last worked with it,
+whichever is latest.
 
 **No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
 not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
 terminal) and it, or a subagent of it, works in it or named it in a tool call; being in the output of a
-command, as in `git worktree list`, doesn't count, and a subagent's use counts for 2 days after it last
-worked. So does a background session of a Claude Code profile
+command, as in `git worktree list`, or in the news that a subagent or command ended doesn't count, and a
+subagent's use counts for 2 days after it last worked. So does a background session of a Claude Code profile
 the agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7
 days. When any of that, or what programs have open, can't be read, no worktree goes early. A terminal
 session that was closed is not listed any more, and its worktree goes. A subagent's never-pushed
-worktree keeps its limit below, as its session may still take the work over; commits on a detached
-HEAD that nothing else has never go.
+worktree keeps its limit below, as its session may still take the work over, unless that landed; commits
+on a detached HEAD that nothing else has never go.
 
-**A session has it, or it was made by hand:** by removal tiers. The worktree falls under the first that fits:
+**Its work landed, and nobody is at it any more:** also after `unclaimed_hours`. That is so when only
+subagents had it and none of them wrote anything for 3 hours (then also when they did nothing in it), or when the sessions that have it are done or
+stopped and wrote nothing for 3 hours. A session with a pin, a schedule, a question or a flag for you, a board
+or an open pull request, or one being moved, still has its worktree, and so does one where any of that can't be told. A done session whose work
+didn't land keeps its own worktree: Claude Code says `done` after every turn, and a session can't be started
+again once its folder is gone.
+
+**A session has it, or it was made by hand:** by removal tiers. The worktree falls under the first that fits.
+One in a `.claude/worktrees/` never waits longer than `stale_days` (3); the longer limits are for those made by
+hand:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
@@ -4834,9 +4850,12 @@ Whatever the tier, a worktree is removed only when all of these hold:
 - it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
   machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
   `local.properties`) at any depth, and no git-ignored folder that holds a repo or worktree of its
-  own (a `.git`; the search doesn't follow symlinks, and a folder it can't read, or ignored
-  folders too big to search, over a million entries, keep the worktree); other ignored files,
-  such as build output, go with it. `git status` failing counts as changes, and so does git
+  own. What tools make again doesn't count: a `local.properties` that names only SDK folders,
+  `.env.example` and the like, such files inside `node_modules`, and clones whose remotes, on other
+  machines, have all there is in them (no change, stash or commit of their own), nor the checkouts of
+  Swift's package manager. The search
+  doesn't follow symlinks, and a folder it can't read, or ignored folders too big to search, over a
+  million entries, keep the worktree. Other ignored files, such as build output, go with it. `git status` failing counts as changes, and so does git
   failing to say whether the branch was ever pushed;
 - it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
   then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
@@ -4846,7 +4865,7 @@ Whatever the tier, a worktree is removed only when all of these hold:
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
   no process of this user has its working directory inside it (the process list must show the
   agent's own working directory, else it is not trusted) or names it on its command line, no
-  listed session (of any served profile) works in it, and no transcript under a served profile's
+  listed session (of any served profile) works in it (but one that is done with work that landed, above), and no transcript under a served profile's
   `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
   session that started in the main checkout and moved into the worktree; a transcript that only
   mentions the path in text doesn't count; subagents' transcripts do; a transcript that can't be read, or whose end is one
@@ -4861,6 +4880,12 @@ it), then `git branch -d` for its branch unless that is the default branch (git 
 unmerged work, so that branch stays too, and so does one whose log names commits nothing else has,
 amended or dropped by a reset, as the log goes with the branch).
 
+**Folders git no longer knows.** What is left in a `.claude/worktrees/` once its worktree is gone: a
+folder that holds only empty folders (a build tool made them again) goes after `unclaimed_hours`, or
+after `stale_days` when a session has it or that can't be told, when nothing uses it. One with any file in it stays, and is reported as an abandoned worktree (below). One that
+is itself a git repository, or a worktree of another, is left alone, and so is a `.claude/worktrees` that is
+a link.
+
 **When a session is done with it.** The agent also removes a session's worktree at once, without
 the idle wait, when its work is merged (the first two tiers): when the session's pull request has
 merged and the session has been finished (done, failed or stopped) and quiet for
@@ -4873,7 +4898,8 @@ session keeps its worktree. The session stays listed, and its row says
 
 **Abandoned worktrees.** One in a `.claude/worktrees/` that no session has, that nobody changed
 anything in for a day, and that holds something cleanup never deletes (uncommitted changes, commits on
-a detached HEAD, a paused rebase, a `.env`) needs someone to look. The fleet server tells the project's
+a detached HEAD, a paused rebase, a `.env`), or that git no longer knows but still has files, or that a move left behind with something that didn't go
+along, needs someone to look. The fleet server tells the project's
 assistant session of it: what each one is, where, and what it holds. The assistant finds out what it is,
 saves what is worth keeping and removes the rest; unsaved work it never throws away without asking you.
 
@@ -5044,21 +5070,38 @@ its entries are single files that never change, so one that goes is only built a
 runs, the ones over the cap go too, oldest first, but never one less than a day old or one a process
 has open.
 
+**Leftovers of builds** go on every pass, however much of the disk is free (with `builtin_caches` on;
+the modes below hold them back as `caches`): the logs of Gradle daemons that ended (`~/.gradle/daemon`)
+an hour after their last write; and after a day files in Gradle's scratch folder `~/.gradle/.tmp` and the
+memory dumps of Java programs that ended (`java_pid<N>.hprof`, gigabytes each). Dumps are looked for
+directly in the temporary folders (unless `temp-folders` is held back), the home folder,
+`~/.gradle/daemon/<version>`, and the worktrees that stay with their main checkouts (none that git
+tracks); one moved to another folder stays. Nothing goes that a process has open or names, or when that
+can't be told.
+
+A Kotlin/Native toolchain (`~/.konan/kotlin-native-…`, 1 to 6 GB) goes in the same way once no build used
+its version for 30 days, by its `.lock` file, which every build writes; Gradle downloads it again when a
+project needs it. What the toolchains share (`~/.konan/dependencies`) stays.
+
 **Keeping half of the disk free.** Disks slow down and wear faster as they fill up, so each pass ends
 by looking at the free space. With less than `[cleanup] keep_free_percent` (50) of the disk free, what
 nothing wrote to for `old_days` (3) goes, caches first, until enough is free; if that isn't enough,
 what is older than a day goes too:
 
 - entries of Gradle's build cache; a Gradle version's whole folder in `~/.gradle/caches` that no build
-  used that long, and the logs of Gradle daemons that are gone; Xcode's DerivedData, a project's
+  used that long; Xcode's DerivedData, a project's
   folder at a time; Homebrew's downloads (installed versions stay). A folder is renamed first and then
   deleted, so its tool finds all of it or none;
+- what tools downloaded and fetch again by themselves, but only after 30 days: SwiftPM's repositories and
+  archives (`org.swift.swiftpm` in the user's cache folder) and Yarn 1's cache. Not uv's and pnpm's, as
+  environments and projects can link into those, nor the packages `npx` runs (`~/.npm/_npx`): a running
+  one can't always be told;
 - the build output of linked worktrees on that disk, merged or not, with changed files or not: a
   `target/` or `build/` folder that git ignores, with no tracked file or git checkout inside, once no
   session or process uses the worktree. This covers every repo the machine offers, not only `--repo`
   ones. Sources, notes and commits stay, and a main checkout keeps its builds.
 
-Nothing goes that a process has open or names, or whose tool runs (Xcode, Homebrew, a Gradle daemon of
+Nothing goes that a process has open or names, or whose tool runs (Xcode, Swift, Yarn, Homebrew, a Gradle daemon of
 that version), and nothing at all when open files can't be listed. A cache with a `[[cleanup.caches]]`
 entry keeps to its own cap. This only ever deletes: sessions and builds start as before, however full
 the disk is, and with nothing old left it stays that full. The modes below hold it back as `caches`
@@ -7251,8 +7294,8 @@ An agent sends the server, and the server passes to every view:
   command line); its worktrees (path, branch, size, state) and what cleanup
   removed; the state of shared Claude files;
 - for each session: name, folder, project, state, the row summary and the question it asks, what it
-  [needs you for](#sessions-that-need-you-while-they-work), the title and number of open questions of
-  its [board](#a-sessions-board) and that file's path, PR numbers, links and check status, colour, branch and times;
+  [needs you for](#sessions-that-need-you-while-they-work), the title, first open question and number of open
+  questions of its [board](#a-sessions-board) and that file's path, what a finished one came to in a line, PR numbers, links and check status, colour, branch and times;
 - the message of a session's `PushNotification` call, for its row and your phone; the server keeps it in `fleet.db`
   until something newer takes its place, and for up to a week until it has gone to the phone.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names

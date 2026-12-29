@@ -444,6 +444,54 @@ a question in its text doesn't count then: it is listed by what it is doing.
 The app fetches the file when the version on the session changes, and never polls. What you typed and
 answered belongs to the session's job, so it stays when the session gets another id.
 
+## Allow and Deny
+
+When Claude Code asks for a permission, its session stands still until somebody answers. Where the session's
+machine and the fleet server both offer it ([Allow and Deny from a
+view](fleet.md#allow-and-deny-from-a-view)), you can answer on the phone. The panel takes the message field's
+place in the session, under "Stands still 12m":
+
+- It shows the call whole: every field, with its lines numbered, and what the session says it is for. Its folder
+  is left out only where it is the one in the bar and the session is still in it; `~` stands for the session's own
+  home alone. "Same as you allowed 4m ago" shows where that is so. Asked for more often than once in the last 10
+  minutes, it may have been denied since. The server doesn't say, so the app says nothing.
+- What is easily overlooked is marked: characters that may be look-alikes, long blanks and many empty lines (said
+  in words, such as `⟨212 spaces⟩`), and characters that show as nothing or melt into the one before them
+  (`<U+0338>`). The server names the first 200 odd characters of a text; past that it says "and more, not marked".
+  Lines that seem to delete something are red, a long text says at its top which they are, and Allow names them.
+  That is a help for the eye: a line that isn't red may delete too, and the app never calls a command safe.
+- **Hold to allow once** is held for half a second, while a bar fills it. A tap does nothing. It is there only
+  once all of it was on screen. What a message covers was not, and while one covers the call Allow is off. The
+  banners over the app (another session's news, or that it needs you) wait until no prompt is open.
+- Of a call that can't be shown whole (too long, say) only the first lines show, with why, and what else there is:
+  "Lines 1–8 of 60" ("at least 60" where the server cut it), which lines seem to delete something, the names of the
+  other fields, the subagent and the folder. The server looks for such lines only in the part it sends, so of a cut
+  call it says "At least 1 line deletes". It can be denied, or allowed at a terminal.
+- **Deny** is a tap. **Deny with a few words…** opens a field for up to 2000 characters, and while that is
+  open there is no Allow. The words are kept until the session has them.
+- With a screen reader Allow takes two steps: the first says what it lets through (the tool, what deletes, the
+  start of the call, and the subagent and the folder where they are on screen), and a second one within 20 seconds allows it.
+- Both are off for half a second after a prompt appears or changes, and while the phone or the machine is
+  offline. An answer goes at once or not at all: none is kept for later.
+- An answer is for exactly the prompt on screen, and goes once. "Allowed, it runs" means that the session took it
+  and goes on, not that the command worked. When no reply comes, the app asks what waits there now, and says
+  "Allow sent, not confirmed" or "It was answered already, maybe by you". It keeps in mind that such an answer
+  went out, and which, also when you leave the screen or the app is stopped.
+- Of a prompt that was answered elsewhere one line stays until you close it, so that the next one never takes its
+  place under your finger.
+
+A session that looks after others (`manages` in its board) has their prompts first on its **For you**, the
+oldest first, one per session, and they count there. The app answers them itself, as you, and not through that
+session. A session listed there is one of the same profile, whether the board is still kept or not.
+
+Where a prompt can't be answered from the phone, the same place says so, with the way to the session.
+
+What a call says is only in the app's memory, while a screen that shows it is open (also with the app in the
+background) and for a second after. The list of sessions also has the first characters of some, as every view
+gets them. It is in no log, no notification and no file on the phone; a notification and the list kept on the
+phone name the tool alone. Android's picture of the app among the recent ones does show the screen as you left
+it.
+
 ## Sessions that need you
 
 A session can need something only you can do while it works on
@@ -458,12 +506,13 @@ nothing: **Undo** shows for 5 seconds, and leaving the screen or the app sends i
 ## News
 
 What a session last told you ([news](push.md#flags-and-news)) is its row's line: bright, on up to two lines, until you
-have seen it, then grey on one. A question, a flag, a move or an offline machine keeps its own line, with unseen news under it. The counts
+have seen it, then grey on one. A question, a permission prompt, a flag, a move or an offline machine keeps its own line, with unseen news under it. The counts
 over the list say how many sessions have news you have not seen (`2 news`).
 
 With another screen open, news shows as a banner: the session's name, what it told and **Open**; none while the
 session's row is listed beside it. On the session's own screen it is a strip under the bar, left out while the
-conversation in view says it.
+conversation in view says it, and low while a permission prompt is open: long news scrolls there. What the prompt's
+panel covers doesn't count as seen.
 
 News counts as seen when you open its session (also with the banner's Open), or when all of it was on screen and you
 touch the app 5 seconds or more later. Text that is cut doesn't count, nor does a banner that goes by itself. Once seen

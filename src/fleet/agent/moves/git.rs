@@ -1035,7 +1035,8 @@ fn common_dir(dir: &Path) -> Option<PathBuf> {
 
 /// Why a worktree a move left behind is locked. Names no number: a lock naming a process id that
 /// is gone counts as stale ([`crate::fleet::agent::cleanup::live::lock_stale`]).
-const LEFT_LOCK: &str = "pooltime: the session moved to another machine, files here stayed";
+pub(crate) const LEFT_LOCK: &str =
+    "pooltime: the session moved to another machine, files here stayed";
 
 /// The reason the linked worktree `top` is locked with (`""`: none given), `None` when it isn't.
 fn lock_reason(top: &Path) -> Result<Option<String>> {

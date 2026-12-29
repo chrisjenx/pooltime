@@ -4,6 +4,7 @@ import dev.pooltime.core.model.withModelChange
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.outbox.DialogAnswer
+import dev.pooltime.core.prompt.withoutCall
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.Automated
@@ -182,7 +183,8 @@ class SessionsRepository(
             _state.value = SessionsState(applyPending(take(snap), now), Link.Live, now)
             tellSeen(now)
         }
-        cache?.write(CACHE, FleetJson.encodeToString(Snapshot.serializer(), snap))
+        val kept = snap.copy(sessions = snap.sessions.map(::withoutCall), offlineSessions = snap.offlineSessions.map(::withoutCall))
+        cache?.write(CACHE, FleetJson.encodeToString(Snapshot.serializer(), kept))
     }
 
     private fun applyPending(snap: Snapshot, now: Long): Snapshot {

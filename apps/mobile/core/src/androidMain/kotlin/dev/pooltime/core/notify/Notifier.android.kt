@@ -56,6 +56,8 @@ class AndroidNotifier(private val context: Context) : Notifier {
             data["profile"]?.takeIf { it.isNotBlank() },
             silent = data["silent"] == "true",
             session = data["session"]?.takeIf { it.isNotBlank() },
+            // The server words its pushes for a lock screen: no session's name or text unless its owner said so (`include_names`).
+            visibility = android.app.Notification.VISIBILITY_PUBLIC,
         )
     }
 
@@ -69,6 +71,7 @@ class AndroidNotifier(private val context: Context) : Notifier {
         profile: String?,
         silent: Boolean,
         session: String? = tag,
+        visibility: Int = android.app.Notification.VISIBILITY_PRIVATE,
     ) {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -80,7 +83,7 @@ class AndroidNotifier(private val context: Context) : Notifier {
             .apply { launch?.component?.let(::setComponent) }
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         val pending = PendingIntent.getActivity(context, tag.hashCode(), open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        // On a locked screen only a generic line shows; the name and question need unlocking.
+        // What a phone that hides private notifications shows of the app's own while it is locked.
         val public = android.app.Notification.Builder(context, channel)
             .setSmallIcon(smallIcon)
             .setContentTitle(publicText(category))
@@ -93,9 +96,11 @@ class AndroidNotifier(private val context: Context) : Notifier {
             // Unfolded it shows all of it: what to do comes last.
             .setStyle(android.app.Notification.BigTextStyle().bigText(body))
             .apply { profile?.let(::setSubText) }
+            // Android takes a file's name for an address: "Open link" under "Wants to edit README.md".
+            .apply { if (Build.VERSION.SDK_INT >= 29) setAllowSystemGeneratedContextualActions(false) }
             .setCategory(if (category == NotifyCategory.System) android.app.Notification.CATEGORY_STATUS else android.app.Notification.CATEGORY_MESSAGE)
             .setContentIntent(pending)
-            .setVisibility(android.app.Notification.VISIBILITY_PRIVATE)
+            .setVisibility(visibility)
             .setPublicVersion(public)
             .setAutoCancel(true)
             .setGroup(group)
@@ -122,6 +127,8 @@ class AndroidNotifier(private val context: Context) : Notifier {
             .setSmallIcon(smallIcon)
             .setContentTitle(summaryText(children.map { it.notification.channelId }))
             .setGroup(group)
+            // A stack folds under it: private, it would hide pushes that a locked phone may show.
+            .setVisibility(children.minOf { it.notification.visibility })
             .setGroupSummary(true)
             .setGroupAlertBehavior(android.app.Notification.GROUP_ALERT_CHILDREN)
             .setOnlyAlertOnce(true)
