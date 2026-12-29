@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.81.1](https://github.com/chrisjenx/pooltime/compare/v1.81.0...v1.81.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **fleet:** cache entries no longer push worktree removals out of the cleanup log ([#570](https://github.com/chrisjenx/pooltime/issues/570)) ([b85b6ea](https://github.com/chrisjenx/pooltime/commit/b85b6eae06a4901e1f290348bfc0928672031b4c))
+* **fleet:** finished worktrees no longer stay for what tools left in them ([#571](https://github.com/chrisjenx/pooltime/issues/571)) ([f39f76e](https://github.com/chrisjenx/pooltime/commit/f39f76efd7720d70cdc920bb2546814e2a26da8f))
+
 ## [1.81.0](https://github.com/chrisjenx/pooltime/compare/v1.80.0...v1.81.0) (2026-12-29)
 
 
