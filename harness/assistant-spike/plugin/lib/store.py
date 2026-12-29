@@ -468,7 +468,10 @@ class Store:
                     self.write("questions.json", asked)
                     return q["id"], False
                 if q["open"] and (key and q.get("key") == key or squash(q["text"]) == squash(text)):
-                    if more and "about_it" not in q:
+                    if key and q.get("key") == key and (more or {}).get("about_it", {}) and more["about_it"]["items"] and q.get("about_it") and not q["about_it"]["items"]:
+                        q.update(about_it=more["about_it"], page=None, tries=0)  # its pictures turned up after all
+                        self.write("questions.json", asked)
+                    elif more and "about_it" not in q:
                         q.update(more)
                         self.write("questions.json", asked)
                     elif "stuck" in (more or {}) and more["stuck"] != bool(q.get("stuck")) and not q.get("failed"):

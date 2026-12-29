@@ -403,6 +403,34 @@ class Collect(unittest.TestCase):
         said, dialogs, shown, _, _ = remote_read.tail_of(path)
         self.assertEqual((said, dialogs[0]["key"], shown), ("ok", "t1", []))
 
+    def test_pictures_it_only_looked_at_stand_in_for_those_it_should_have_shown(self):
+        path, human = os.path.join(self.tmp.name, "s.jsonl"), {"kind": "human"}
+        looks = lambda p: {"type": "assistant", "timestamp": "2026-01-02T10:00:00Z", "message": {"content": [{"type": "tool_use", "id": p, "name": "Read", "input": {"file_path": p}}]}}  # noqa: E731
+        asks = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "AskUserQuestion", "input": {"questions": [{"question": "Good as drawn?"}]}}]}}
+        says = {"type": "assistant", "message": {"content": [{"type": "text", "text": "[List](/r/list.png)"}]}}
+
+        def shown(*rows):
+            with open(path, "w") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in rows))
+            return [x["path"] for x in remote_read.tail_of(path)[2]]
+        owner = {"type": "user", "uuid": "a", "origin": human, "message": {"content": "go on"}}
+        rows = [looks("/r/old.png"), owner, looks("/r/1b-list.png"), looks("/r/x.py"), looks("/r/2a-page.png"), looks("/r/1b-list.png")]
+        self.assertEqual(shown(*rows, asks), ["/r/2a-page.png", "/r/1b-list.png"])
+        self.assertTrue(remote_read.tail_of(path)[2][1]["caption"].startswith("1b list (it looked at this"))
+        self.assertEqual(shown(*rows), [])  # it asks nothing
+        self.assertEqual(shown(*rows, says, asks), ["/r/list.png"])  # it showed what it meant
+
+    def test_a_question_gets_the_pictures_that_turn_up_later(self):
+        dialog = [{"key": "t1", "questions": [{"question": "Good as drawn?", "options": [{"label": "Yes"}]}]}]
+        self.took(session(tempo="blocked", dialogs=dialog))
+        asked = self.s.read("questions.json", [])
+        self.s.write("questions.json", [{**asked[0], "page": {"path": "/p", "pictures": 0}}])
+        self.took(session(tempo="blocked", dialogs=dialog))
+        self.assertTrue(self.s.asked()[0]["page"])
+        self.took(session(tempo="blocked", dialogs=dialog, shown=[{"caption": "List", "path": "/r/list.png", "at": None}]))
+        q = self.s.asked()[0]
+        self.assertEqual((q["page"], [x["path"] for x in q["about_it"]["items"]]), (None, ["/r/list.png"]))
+
     def test_a_question_comes_with_its_pictures(self):
         home, repo = os.path.join(self.tmp.name, "home"), os.path.join(self.tmp.name, "repo")
         subprocess.run(["git", "init", "-q", repo], check=True)

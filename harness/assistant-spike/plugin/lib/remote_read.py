@@ -213,12 +213,12 @@ def tail_of(path):
     with open(path, "rb") as f:
         f.seek(max(0, os.path.getsize(path) - TAIL))
         data = f.read()
-    said, asked, shown, answered, every, flag = "", {}, [], [], {}, None
+    said, asked, shown, looked, answered, every, flag = "", {}, [], [], [], {}, None
     for row in rows(data):
         if row.get("isSidechain"):
             continue
         if from_owner(row):
-            shown = []
+            shown, looked = [], []
         content = (row.get("message") or {}).get("content")
         if flag and (from_owner(row) or "peer" in ((o.get("origin") or {}).get("kind") for o in (row, row.get("attachment") or {}))):
             flag = {**flag, "fresh": False}  # raised before it was told something: maybe not for what it asks now
@@ -226,17 +226,22 @@ def tail_of(path):
             said = text_of(content).strip() or said
             shown += links_in(text_of(content), row.get("timestamp"))
             for b in content:
+                if b.get("type") == "tool_use" and b.get("name") == "Read" and re.search(r"\.(png|jpe?g|gif|webp)$", str(b["input"].get("file_path")), re.I):
+                    seen = b["input"]["file_path"]
+                    name = re.sub(r"[-_]+", " ", os.path.basename(seen).rpartition(".")[0])
+                    looked = [x for x in looked if x["path"] != seen] + [{"caption": f"{name} (it looked at this before it asked, and didn't show it)", "path": seen, "at": row.get("timestamp")}]
                 if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
                     asked[b["id"]] = every[b["id"]] = b["input"].get("questions", [])
                 elif b.get("type") == "tool_use" and (b.get("name") or "").endswith("fleet_needs_you"):
                     what = b["input"].get("what")
                     flag = {"what": what, "fresh": True} if isinstance(what, str) and not b["input"].get("settled") else None
         elif row.get("type") == "user" and isinstance(content, list):
-            answered += answers_in(row, every)
+            new = answers_in(row, every)
+            answered, looked = answered + new, [] if new else looked
             for b in content:
                 if isinstance(b, dict) and b.get("type") == "tool_result":
                     asked.pop(b.get("tool_use_id"), None)
-    return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:], answered[-8:], flag
+    return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:] or (looked[-8:] if asked else []), answered[-8:], flag
 
 
 def mark_at(f, offset):
