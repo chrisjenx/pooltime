@@ -1,5 +1,5 @@
 //! Which question dialog a waiting session has open, by the id of its call. A hook that waits
-//! beside the dialog says so too (`agent::dialogs`), but none does after the agent restarted.
+//! beside the dialog says so too (`agent::dialogs`), but there may be none.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

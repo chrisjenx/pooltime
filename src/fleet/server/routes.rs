@@ -1645,6 +1645,7 @@ async fn view_reply(
             send_id: send_id.as_deref(),
             tried_ms_ago: *tried_ms_ago,
             text: Some(text),
+            one_text: false,
         };
         match assistant::give_answers(state, &machine, session_id, (answers, images), its).await {
             Ok(true) => {

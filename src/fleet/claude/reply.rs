@@ -101,13 +101,41 @@ pub struct ForDialog {
     pub session_id: String,
     pub job_id: String,
     pub id: String,
+    /// As in [`Target`].
+    pub or_nowhere: bool,
+}
+
+/// The dialog a reply is for.
+#[derive(Clone, Copy, Debug)]
+pub struct Target<'a> {
+    /// The id of its call, empty for a reply that is for none.
+    pub id: &'a str,
+    /// It is a question dialog, and the words go into it or nowhere: they never wait for the session
+    /// to start, and don't go while something else is open in front of the dialog (a permission
+    /// prompt, say), which Claude Code would queue them behind.
+    pub or_nowhere: bool,
+}
+
+impl<'a> From<&'a str> for Target<'a> {
+    fn from(id: &'a str) -> Target<'a> {
+        Target {
+            id,
+            or_nowhere: false,
+        }
+    }
 }
 
 impl ForDialog {
     /// Whether it is what is open there now.
     pub async fn open(&self) -> bool {
         let d = self.clone();
-        let is = move || super::peek::dialog_is(&d.config_dir, &d.session_id, &d.job_id, &d.id);
+        let is = move || {
+            let at = (&*d.config_dir, &*d.session_id, &*d.job_id);
+            match d.or_nowhere {
+                true => super::peek::waits_at(at, &d.id),
+                false => super::peek::dialog_is(at.0, at.1, at.2, &d.id),
+            }
+        };
         tokio::task::spawn_blocking(is).await.unwrap_or(false)
     }
 }
@@ -526,6 +554,7 @@ mod tests {
             session_id: "s-1".into(),
             job_id: "aacb3435".into(),
             id: "t1".into(),
+            or_nowhere: false,
         };
         let words = Words {
             text: "Yes.",

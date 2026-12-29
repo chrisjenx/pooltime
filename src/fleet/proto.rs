@@ -4507,6 +4507,11 @@ pub enum Command {
         /// have sent before: it is looked for where there is a `tried_ms_ago`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// Where no hook waits and the dialog has one question, they go into that dialog as its one
+        /// text, or nowhere: for answers that come without a `send_id` and have no reply to go in
+        /// their place. An older agent knows nothing of it, and answers [`NO_HOOK`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        one_text: bool,
     },
     /// What the session's permission prompts ask that a hook waits beside ([`PermissionPrompt`]).
     /// Only sent for a view, to agents listing [`capability::PROMPT_ANSWERS`].

@@ -384,6 +384,13 @@ impl Machine {
         ));
     }
 
+    /// Stop the agent and wait until it is gone.
+    pub fn stop(&mut self) {
+        let r = self.running.take().expect("the agent runs");
+        let _ = r.stop.send(());
+        tokio::task::block_in_place(|| r.thread.join()).unwrap();
+    }
+
     /// `claude agents --json --all` in this profile, parsed; off the async workers, killed
     /// after [`CLAUDE_TIMEOUT`].
     pub async fn agents(&self) -> Result<Vec<Value>, String> {
@@ -617,6 +624,13 @@ impl Rig {
         )
         .await;
         rig
+    }
+
+    /// What the fleet's MCP server says to `call` from a session on the laptop.
+    pub async fn mcp(&self, call: &Value) -> Value {
+        let path = format!("/fleet/v1/fleet-mcp/{}", &PROFILE[1..]);
+        let r = self.view.req_as(&self.laptop.cfg.token, "POST", &path);
+        r.json(call).send().await.unwrap().json().await.unwrap()
     }
 
     /// The handover the session gives now.

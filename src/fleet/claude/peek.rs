@@ -145,6 +145,18 @@ pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want:
     }
 }
 
+/// Whether the question dialog `want` is the only one open in job `job_id` of `session_id`, and what
+/// that waits at now by Claude Code's word: nothing is open in front of it. In doubt, no.
+pub(super) fn waits_at((config_dir, session_id, job_id): (&Path, &str, &str), want: &str) -> bool {
+    let state = read_state(config_dir, job_id);
+    let needs = state.as_ref().and_then(|s| s.get("needs")?.as_str());
+    if !needs.is_some_and(crate::fleet::dialog::is_line) {
+        return false;
+    }
+    let open = transcript_path(config_dir, session_id, state.as_ref()).and_then(|p| dialogs(&p));
+    open.is_some_and(|d| matches!(&d.open[..], [(id, _)] if id == want))
+}
+
 /// Whether the plan prompt with the id `want` is the one that is open: the last, with no result yet
 /// and no word of the owner's since.
 fn plan_is(path: &Path, want: &str) -> bool {
@@ -190,6 +202,14 @@ impl DialogDone {
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
         (self.answers.as_ref()).is_some_and(|a| all(a) == all(&given.answers))
+    }
+
+    /// Whether `text` answered it, given to it as a whole.
+    pub fn took(&self, text: &str) -> bool {
+        let text = super::arrived::letters(text);
+        let all = self.answers.iter().flatten();
+        let mut said = all.filter_map(|(_, v)| v.as_str());
+        said.any(|v| super::arrived::letters(v) == text)
     }
 
     /// Whether it was `given` that answered it.

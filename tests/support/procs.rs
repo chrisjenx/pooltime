@@ -31,3 +31,24 @@ pub fn assert(c: &mut Command) -> assert_cmd::assert::Assert {
     use assert_cmd::assert::OutputAssertExt;
     output(c.stdin(Stdio::null())).assert()
 }
+
+/// The command Claude Code runs beside an open question dialog, as the pooltime plugin has it.
+pub fn question_hook() -> String {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/plugins/pooltime/hooks/hooks.json"
+    );
+    let hooks: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let all = hooks["hooks"]["PermissionRequest"].as_array().unwrap();
+    let its = |h: &&serde_json::Value| h["matcher"] == "AskUserQuestion";
+    let command = &all.iter().find(its).unwrap()["hooks"][0]["command"];
+    command.as_str().unwrap().to_owned()
+}
+
+/// A folder made at `dir` that has this build as `pooltime`, for the front of a `PATH`.
+pub fn with_pooltime(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pooltime"), dir.join("pooltime")).unwrap();
+    dir.to_owned()
+}

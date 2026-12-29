@@ -984,7 +984,7 @@ impl Passed {
 }
 
 /// `fleet_answer`: hand the owner's answer to the question dialog a session in `profile` has open,
-/// through the hook that waits beside it, or nowhere. The assistant's item for that dialog is
+/// or nowhere ([`super::assistant::answer_dialog`]). The assistant's item for that dialog is
 /// answered as from a view. The answer's words are never logged.
 async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
     let refuse = |why: String| tool_error(format!("{why}. Nothing was sent."));
@@ -1076,10 +1076,22 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
         }
         Err(e) if e.code() == Some(super::assistant::HOOKLESS) => (
             "no_hook",
-            refuse(format!(
-                "nothing on {} can hand an answer to that dialog: {there}",
-                s.machine
-            )),
+            refuse(match of {
+                1 => format!(
+                    "pooltime's hook does not wait beside that dialog on {}, and the answer could \
+                     not go in as its text either. That takes a pooltime there that can do it and a \
+                     session that runs, with nothing open in front of the dialog, and an answer that \
+                     is no command and picks no option with a hidden part. The user can {there}",
+                    s.machine
+                ),
+                _ => format!(
+                    "pooltime's hook does not wait beside that dialog, and without it the dialog \
+                     takes one text, which would close it with the rest of its {of} questions \
+                     unanswered. If pooltime was updated on {} just now, try again in a minute; \
+                     else the user can {there}",
+                    s.machine
+                ),
+            }),
         ),
         Err(e) if e.code() == Some(super::assistant::FIRST) => (
             "answered_first",
@@ -3096,6 +3108,7 @@ mod tests {
                 send_id: None,
                 tried_ms_ago: None,
                 text: None,
+                one_text: true,
             };
             assert_eq!(*seen.lock().unwrap(), [want]);
         }
@@ -3306,6 +3319,32 @@ mod tests {
             let seen = seen.lock().unwrap();
             assert_eq!(seen.len(), usize::from(caps.len() == ANSWERS.len()), "once");
             assert!(seen.iter().all(|c| matches!(c, Command::Answer { .. })));
+        }
+    }
+
+    /// Why nothing took it: a dialog of several questions could take no text either.
+    #[tokio::test]
+    async fn fleet_answer_says_why_no_dialog_takes_it() {
+        for several in [true, false] {
+            let mut p = a_dialog();
+            let asked = &mut p.question.as_mut().unwrap().questions;
+            asked.truncate(if several { 2 } else { 1 });
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            let no = CommandResult::err(crate::fleet::proto::NO_HOOK);
+            let (laptop, task, _) = at_a_dialog(&state, ANSWERS, Some(p), no);
+            let mut args = json!({"session": "s-1111", "dialog": "t1",
+                "answers": [{"question": "Which color?", "picked": ["Red"]}]});
+            if several {
+                args["skipped"] = json!(["Which fruits?"]);
+            }
+            let r = call_tool(&state, &laptop, "fleet_answer", args).await;
+            task.abort();
+            let t = result_text(&r);
+            assert_eq!(t.contains("rest of its 2 questions"), several, "{t}");
+            assert_eq!(t.contains("try again in a minute"), several, "{t}");
+            assert!(t.contains("open \"watch slack\" on mini-1"), "{t}");
+            assert!(t.ends_with("Nothing was sent."), "{t}");
         }
     }
 

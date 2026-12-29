@@ -353,6 +353,7 @@ pub(super) struct Its<'a> {
     pub send_id: Option<&'a str>,
     pub tried_ms_ago: Option<u64>,
     pub text: Option<&'a str>,
+    pub one_text: bool,
 }
 
 impl<'a> Its<'a> {
@@ -360,6 +361,14 @@ impl<'a> Its<'a> {
         Its {
             dialog,
             ..Its::default()
+        }
+    }
+
+    /// For answers that another session passes on, which never go as a message.
+    fn passed_on(dialog: &'a str) -> Its<'a> {
+        Its {
+            one_text: true,
+            ..Its::only(dialog)
         }
     }
 }
@@ -416,6 +425,7 @@ async fn send_answers(
         send_id: its.send_id.map(str::to_owned),
         tried_ms_ago: its.tried_ms_ago,
         text: (its.tried_ms_ago.and(its.text)).map(str::to_owned),
+        one_text: its.one_text,
     };
     let sent = state.call(machine, command, state.settings.command_wait);
     let try_again = |why: &str| ApiError::new(StatusCode::CONFLICT, why).coded(TRY_AGAIN);
@@ -932,8 +942,8 @@ struct Words {
     /// go to its hook, if one waits.
     dialog: Option<String>,
     in_dialog: bool,
-    /// The machine of the session that passes them on, where they don't come from a view. Without a
-    /// hook they are then not sent, in place of going as a message.
+    /// The machine of the session that passes them on, where they don't come from a view. When the
+    /// dialog can't have them they are then not sent, in place of going as a message.
     passed_by: Option<String>,
 }
 
@@ -1311,7 +1321,7 @@ impl Noted {
     }
 }
 
-/// The code of an answer that only a hook may take, where none waits.
+/// The code of an answer that may only go into its dialog, where nothing takes it there.
 pub(super) const HOOKLESS: &str = "no_hook";
 
 fn hookless() -> ApiError {
@@ -1319,8 +1329,9 @@ fn hookless() -> ApiError {
 }
 
 /// Hand the owner's `answers`, which a session on the machine `from` passes on, to the open dialog
-/// `id` of `s`, which asks `asked`: through the hook that waits beside it or not at all ([`HOOKLESS`]). With the assistant on it is noted, and the
-/// dialog's open item answered, as from a view.
+/// `id` of `s`, which asks `asked`: through the hook that waits beside it, as the one text that a
+/// dialog of one question takes without one, or not at all ([`HOOKLESS`]). With the assistant on it is
+/// noted, and the dialog's open item answered, as from a view.
 pub(super) async fn answer_dialog(
     state: &Shared,
     from: &str,
@@ -1340,7 +1351,7 @@ pub(super) async fn answer_dialog(
             &s.machine,
             &sid,
             (answers, &[]),
-            Its::only(id),
+            Its::passed_on(id),
         )
         .await
         {
@@ -1419,7 +1430,11 @@ async fn deliver_answer(
     let sid = &item.session_id;
     let by_question = match &dialog {
         Some(d) if in_dialog => {
-            send_answers(&state, &machine, sid, (&answers, &images), Its::only(d)).await
+            let its = match passed_by {
+                Some(_) => Its::passed_on(d),
+                None => Its::only(d),
+            };
+            send_answers(&state, &machine, sid, (&answers, &images), its).await
         }
         _ => Ok(false),
     };
