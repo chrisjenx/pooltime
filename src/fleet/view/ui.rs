@@ -15,6 +15,7 @@ use super::model::{
     state_group, state_label, summary, truncate, Entry, Group, Head, MoveTone, PrTone, RowId,
     ViewMode,
 };
+use super::news;
 use super::wrapped::{self, Row};
 use crate::fleet::proto::{FlagSource, FleetSession, PrInfo, SessionState};
 use crate::util::human_bytes;
@@ -91,12 +92,14 @@ pub(super) fn tone_color(tone: PrTone) -> Color {
     }
 }
 
-fn counts_line(app: &App) -> String {
+/// The session counts in `width` columns: those at the end that have no room are left out.
+fn counts_line(app: &App, width: usize) -> Vec<Span<'static>> {
     let c = super::model::counts_for(&app.snap, &app.profile);
-    let mut parts = vec![
-        format!("{} awaiting input", c.blocked),
-        format!("{} working", c.working),
-    ];
+    let mut parts = vec![format!("{} awaiting input", c.blocked)];
+    if c.news > 0 {
+        parts.push(format!("{} news", c.news));
+    }
+    parts.push(format!("{} working", c.working));
     if c.idle > 0 {
         parts.push(format!("{} idle", c.idle));
     }
@@ -107,7 +110,20 @@ fn counts_line(app: &App) -> String {
     if c.automated > 0 {
         parts.push(format!("{} automated", c.automated));
     }
-    parts.join(" · ")
+    let bright = Style::new().add_modifier(Modifier::BOLD);
+    let (mut spans, mut used) = (Vec::new(), 0);
+    for (i, part) in parts.into_iter().enumerate() {
+        used += part.width() + if i > 0 { 3 } else { 0 };
+        if i > 0 {
+            if used > width {
+                break;
+            }
+            spans.push(Span::styled(" · ", grey()));
+        }
+        let style = if i == 1 && c.news > 0 { bright } else { grey() };
+        spans.push(Span::styled(part, style));
+    }
+    spans
 }
 
 /// The logo's width, before each header line's text.
@@ -172,10 +188,11 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
             spans
         }),
         Line::from({
-            let mut spans = vec![
-                Span::styled(" ▝▝   ▝▝   ", logo),
-                Span::styled(counts_line(app), grey()),
-            ];
+            let mut spans = vec![Span::styled(" ▝▝   ▝▝   ", logo)];
+            spans.extend(counts_line(
+                app,
+                (width as usize).saturating_sub(LOGO_WIDTH),
+            ));
             // With the assistant on, a quiet clause: how many need the owner, how many it
             // handled.
             spans.extend(app.assistant_clause());
@@ -185,11 +202,17 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
     ]
 }
 
-fn name_style(s: &FleetSession, selected: bool) -> Style {
-    match s.info.color.as_deref().and_then(badge_rgb) {
+/// `news`: it told its owner something they have not seen.
+fn name_style(s: &FleetSession, selected: bool, news: bool) -> Style {
+    let style = match s.info.color.as_deref().and_then(badge_rgb) {
         Some((r, g, b)) => Style::new().fg(Color::Rgb(0, 0, 0)).bg(Color::Rgb(r, g, b)),
         None if selected => Style::new().fg(LAVENDER),
+        None if news => Style::new(),
         None => grey(),
+    };
+    match news {
+        true => style.add_modifier(Modifier::BOLD),
+        false => style,
     }
 }
 
@@ -252,7 +275,25 @@ struct RowState<'a> {
     renaming: Option<&'a str>,
 }
 
-fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> Line<'static> {
+/// `text` in `width` columns, cut or followed by spaces.
+fn cell(text: &str, width: usize) -> String {
+    let text = news::cut(text, width);
+    let fill = width.saturating_sub(text.width());
+    format!("{text}{}", " ".repeat(fill))
+}
+
+/// A session's row as drawn.
+struct Drawn {
+    line: Line<'static>,
+    /// Under it, while there is news the owner has not seen.
+    second: Option<Line<'static>>,
+    /// That news is all there (`None`: there is none).
+    whole: Option<bool>,
+}
+
+fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> Drawn {
+    let told = news::of(&s.info);
+    let unseen = told.as_ref().is_some_and(|(_, _, seen)| !seen);
     let name = match st.renaming {
         Some(text) => tail(text, cols.name),
         None => truncate(&s.info.name, cols.name),
@@ -260,7 +301,7 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     let name_style = if st.renaming.is_some() {
         Style::new().fg(LAVENDER)
     } else {
-        name_style(s, st.selected)
+        name_style(s, st.selected, unseen)
     };
     let asks = cols.narrow && super::allow::at_a_prompt(&s.info);
     let (machine, summary_w) = match asks && cols.machine > 0 {
@@ -269,6 +310,8 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     };
     // What the text starts with that the cut leaves whole.
     let mut note = String::new();
+    // What the row says of its own, which keeps its first line; without that the news is its text.
+    let mut own = true;
     let (text, text_style) = if st.armed {
         (ARMED.to_owned(), Style::new().fg(ROSE))
     } else if let Some(note) = super::model::offline_note(s, &app.snap, app.local_machine(), now_ms)
@@ -299,11 +342,48 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
             ViewMode::Folder => format!("{} · ", state_label(&s.info)),
             _ => String::new(),
         };
-        if let Some(n) = super::model::board_note(&s.info) {
+        let board = super::model::board_note(&s.info);
+        own = board.is_some() || super::model::asks(&s.info);
+        if let Some(n) = board {
             note = format!("{lead}{n}");
         }
-        (format!("{lead}{}", summary(s)), grey())
+        let summary = super::model::row_summary(s, app.mode);
+        (format!("{lead}{summary}"), grey())
     };
+    let room = summary_w;
+    let as_today = || {
+        let text = super::model::truncate_after(&note, &text, room);
+        vec![Span::styled(pad(&text, room), text_style)]
+    };
+    let mut below = String::new();
+    let mut whole = None;
+    let said = match told {
+        None => as_today(),
+        Some((_, _, true)) if own => as_today(),
+        Some((news, ..)) if own => {
+            whole = Some(news.width() <= room);
+            below = news::cut(&news, room);
+            as_today()
+        }
+        Some((news, _, seen)) => {
+            let lead = super::model::news_lead(s, app.mode);
+            if seen {
+                vec![Span::styled(cell(&format!("{lead}{news}"), room), grey())]
+            } else {
+                let (first, second, all) = news::two_lines(&news, lead.width(), room);
+                whole = Some(all);
+                below = second;
+                let lead = match first.is_empty() {
+                    true => news::cut(lead.trim_end_matches(" · "), room),
+                    false => lead,
+                };
+                let left = room.saturating_sub(lead.width());
+                vec![Span::styled(lead, grey()), Span::raw(cell(&first, left))]
+            }
+        }
+    };
+    let second =
+        (!below.is_empty()).then(|| Line::raw(format!("{}{below}", " ".repeat(4 + cols.name + 2))));
     let mut spans = vec![
         Span::styled(
             if st.cursor { "❯ " } else { "  " },
@@ -315,14 +395,8 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         ),
         Span::styled(name.clone(), name_style),
         Span::raw(" ".repeat(cols.name.saturating_sub(name.chars().count()) + 2)),
-        Span::styled(
-            pad(
-                &super::model::truncate_after(&note, &text, summary_w),
-                summary_w,
-            ),
-            text_style,
-        ),
     ];
+    spans.extend(said);
     if machine > 0 {
         spans.push(Span::styled(
             format!("  {:>w$}", machine_cell(app, s), w = machine),
@@ -343,7 +417,11 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
             grey(),
         ));
     }
-    Line::from(spans)
+    Drawn {
+        line: Line::from(spans),
+        second,
+        whole,
+    }
 }
 
 /// A row's machine cell: with every profile shown and more than one in the fleet, the
@@ -539,7 +617,11 @@ struct ListView {
     links: Vec<(usize, usize, Option<Color>, u64, String)>,
     lines: Vec<Line<'static>>,
     ids: Vec<Option<RowId>>,
+    /// The selected row's first line and its last.
     selected_line: usize,
+    selected_last: usize,
+    /// Unseen news: the first line of its row, the last, and whether it is whole on those.
+    news: Vec<(usize, usize, news::Up)>,
     /// The group header under the cursor, for the footer.
     selected_head: Option<Head>,
     /// Where the renamed name ends, for the terminal cursor: (line, column).
@@ -608,6 +690,7 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                 let selected = app.selected.as_ref() == Some(&id);
                 if selected {
                     view.selected_line = view.lines.len();
+                    view.selected_last = view.lines.len();
                     view.selected_head = Some(h.clone());
                 }
                 let mut line = header_line(h, selected, selected && focus);
@@ -640,9 +723,15 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                     armed: armed.contains(id),
                     renaming: renaming.map(|n| n.text.as_str()),
                 };
-                let mut line = row(s, &st, &cols, app, now_ms);
+                let Drawn {
+                    mut line,
+                    mut second,
+                    whole,
+                } = row(s, &st, &cols, app, now_ms);
                 if !selected && app.hover.as_ref() == Some(&row_id) {
-                    line.style = Style::new().bg(HOVER);
+                    for l in std::iter::once(&mut line).chain(&mut second) {
+                        l.style = Style::new().bg(HOVER);
+                    }
                 }
                 if let [pr] = s.info.prs.as_slice() {
                     if let Some((col, fg)) =
@@ -652,7 +741,19 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                         view.links.push((at, col, fg, pr.number, pr.url.clone()));
                     }
                 }
-                view.push(line, Some(row_id));
+                let first = view.lines.len();
+                view.push(line, Some(row_id.clone()));
+                if let Some(l) = second {
+                    view.push(l, Some(row_id));
+                }
+                let last = view.lines.len() - 1;
+                if selected {
+                    view.selected_last = last;
+                }
+                if let (Some(whole), Some(n)) = (whole, &s.info.news) {
+                    let (id, at) = (id.clone(), n.at);
+                    view.news.push((first, last, news::Up { id, at, whole }));
+                }
             }
         }
     }
@@ -1038,7 +1139,12 @@ fn pr_line(pr: &PrInfo, width: usize) -> Line<'static> {
 }
 
 /// What the peek box shows above the reply line. `dismissed`: its flag is, and can be taken back.
-fn peek_body(s: &FleetSession, dismissed: bool, width: usize) -> Vec<Line<'static>> {
+/// Also how many lines it takes to show the session's news whole, when that is unseen.
+fn peek_body(
+    s: &FleetSession,
+    dismissed: bool,
+    width: usize,
+) -> (Vec<Line<'static>>, Option<usize>) {
     let mut lines = Vec::new();
     if let Some(f) = &s.info.needs_you {
         let text = format!(
@@ -1057,11 +1163,24 @@ fn peek_body(s: &FleetSession, dismissed: bool, width: usize) -> Vec<Line<'stati
             lines.push(Line::styled("read from a waiting script", grey()));
         }
     }
-    let text = match summary(s) {
-        t if t.is_empty() => s.info.name.clone(),
-        t => t,
-    };
-    lines.extend(wrap_code(&text, width));
+    let told = news::of(&s.info);
+    let mut unseen = None;
+    if let Some((text, _, seen)) = &told {
+        let style = if *seen { grey() } else { Style::new() };
+        let said = super::assistant::wrap(text, width);
+        lines.extend((said.into_iter()).map(|l| Line::from(Span::styled(l, style))));
+        unseen = (!seen).then_some(lines.len());
+    }
+    match summary(s) {
+        t if t.is_empty() && told.is_some() => {}
+        t if t.is_empty() => lines.extend(wrap_code(&s.info.name, width)),
+        // Not of one piece with what it told.
+        t if unseen.is_some() => {
+            let doing = wrap_code(&t, width).into_iter();
+            lines.extend(doing.map(|l| l.patch_style(grey())));
+        }
+        t => lines.extend(wrap_code(&t, width)),
+    }
     for pr in &s.info.prs {
         lines.push(pr_line(pr, width));
     }
@@ -1089,7 +1208,7 @@ fn peek_body(s: &FleetSession, dismissed: bool, width: usize) -> Vec<Line<'stati
     if let Some(c) = super::model::claude_line(&s.info) {
         lines.push(Line::styled(truncate(&c, width), grey()));
     }
-    lines
+    (lines, unseen)
 }
 
 fn peek_block() -> Block<'static> {
@@ -1460,8 +1579,8 @@ fn peek_room(area: Rect, help: u16) -> u16 {
         .max(5)
 }
 
-/// `peek` is the peek box's wanted height (when it shows) and whether it is beside the input; `input` the bottom input's line count,
-/// `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
+/// `peek` is the peek box's wanted height (when it shows) and whether it is beside the input; `input`
+/// the bottom input's line count, `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
 /// An `input` of no lines takes its rules with it (most of the Assistant mode has none).
 fn layout(
     area: Rect,
@@ -1727,6 +1846,8 @@ pub struct Hit {
     /// The choices under a permission prompt, line by line, and where those are.
     ask: (Rect, Vec<Option<super::allow::Choice>>),
     pub links: Vec<Link>,
+    /// The unseen news on screen.
+    pub news: Vec<news::Up>,
     /// Lines of the machines screen that don't fit.
     pub machines_overflow: usize,
 }
@@ -1818,7 +1939,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
         .as_ref()
-        .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3)
+        .map(|((body, _), reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3)
         .or(ask.as_ref().map(|a| a.lines.len() as u16 + 2));
     // What the Assistant mode's words can be completed with goes over the rows beside them.
     let over = app.mode == ViewMode::Assistant && choices.is_none();
@@ -1844,6 +1965,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         let view = list_view(app, width, now, now_ms);
         let offset = scroll_offset(
             view.selected_line,
+            view.selected_last,
             view.lines.len(),
             areas.list.height as usize,
         );
@@ -1864,6 +1986,10 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                 underlined: false,
             });
         }
+        let shown = offset..offset + areas.list.height as usize;
+        let all = view.news.into_iter();
+        let up = all.filter(|(first, last, _)| shown.contains(first) && shown.contains(last));
+        hit.news.extend(up.map(|(.., up)| up));
         hit.offset = offset;
         hit.ids = view.ids;
         List {
@@ -1873,7 +1999,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             selected_head: view.selected_head,
         }
     });
-    let peek = peeking.zip(peek_parts).map(|(s, (body, reply))| {
+    let peek = peeking.zip(peek_parts).map(|(s, ((body, told), reply))| {
         let inner = peek_block().inner(areas.peek);
         let [text, _gap, reply_area, suggestions] = Layout::vertical([
             Constraint::Min(1),
@@ -1882,6 +2008,16 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             Constraint::Length(reply_rows),
         ])
         .areas(inner);
+        if let (Some(n), true) = (
+            &s.info.news,
+            told.is_some_and(|n| n <= text.height as usize),
+        ) {
+            hit.news.push(news::Up {
+                id: s.info.session_id.clone(),
+                at: n.at,
+                whole: true,
+            });
+        }
         if list.is_some() {
             for (i, line) in body.iter().enumerate().take(text.height as usize) {
                 for pr in s.info.prs.iter().filter(|pr| safe_url(&pr.url)) {

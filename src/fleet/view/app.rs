@@ -488,6 +488,10 @@ pub struct App {
     /// For the tests that still run the removed Assistant's code ([`App::assistant_on`]).
     #[cfg(test)]
     pub(super) old_assistant: bool,
+    /// What sessions told their owner, and what of it was seen here.
+    pub news: super::news::Board,
+    /// The news the list has on screen.
+    pub reading: super::news::Reading,
     pub collapsed: HashSet<GroupKey>,
     pub status: Option<Status>,
     pub tick: u64,
@@ -623,6 +627,8 @@ impl App {
             assistant: assistant::State::default(),
             #[cfg(test)]
             old_assistant: false,
+            news: Default::default(),
+            reading: Default::default(),
             collapsed: HashSet::from([GroupKey::State(super::model::Group::Automated)]),
             status: None,
             tick: 0,
@@ -899,6 +905,7 @@ impl App {
         // `offline_since`, which every action checks.
         let offline = std::mem::take(&mut self.snap.offline_sessions);
         self.snap.sessions.extend(offline);
+        self.news.mark(&mut self.snap.sessions);
         self.notes_seen();
         if let Some(links) = &self.links {
             links.keep(
@@ -932,6 +939,17 @@ impl App {
         self.fix_selection();
         self.ask_saw_places();
         self.ask_sync();
+    }
+
+    /// The owner pressed a key at the list: the news that was up whole for long enough is seen.
+    pub fn news_key(&mut self, now: Instant) {
+        for up in self.reading.key(now) {
+            match up.whole {
+                true => self.news.see(&up.id, up.at, now),
+                false => self.news.pass(&up.id, up.at),
+            }
+        }
+        self.news.mark(&mut self.snap.sessions);
     }
 
     /// Keep unconfirmed changes on screen until a snapshot agrees or the grace runs out.

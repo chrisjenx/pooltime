@@ -853,6 +853,10 @@ pub struct SessionInfo {
     /// say: what an agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_you: Option<NeedsYou>,
+    /// What the session last told its owner, until it has something newer. The server's to say:
+    /// what an agent reports here is ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub news: Option<SessionNews>,
     /// The session's background shells that wait on its owner. The agent's to say, for the
     /// server to make [`SessionInfo::needs_you`] of; not sent on to views.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -948,6 +952,7 @@ impl Default for SessionInfo {
             guessed: false,
             with: None,
             needs_you: None,
+            news: None,
             shell_waits: Vec::new(),
             only_shell: false,
             pid: None,
@@ -1088,6 +1093,35 @@ pub struct NeedsYou {
     pub not_before: Option<std::time::Instant>,
 }
 
+/// News a session's agent told its owner ([`SessionInfo::news`]).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionNews {
+    /// One line: all the owner has not seen yet, the newest first (` · ` between them); once
+    /// seen, the last.
+    pub text: String,
+    /// Unix microseconds: when the newest was told. What a [`NewsSeen`] names it by.
+    pub at: u64,
+    pub seen: bool,
+}
+
+/// Without the text, which is never logged.
+impl std::fmt::Debug for SessionNews {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionNews")
+            .field("at", &self.at)
+            .field("seen", &self.seen)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `POST /fleet/v1/sessions/{id}/news`: the owner saw the session's news, up to the one told at
+/// [`SessionNews::at`].
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct NewsSeen {
+    pub seen: u64,
+}
+
 /// `POST /fleet/v1/notify`: a session's agent has news for its owner (Claude Code's
 /// `PushNotification`). No `Debug`: the message is never logged.
 #[derive(Clone, Serialize, Deserialize)]
@@ -1111,8 +1145,9 @@ pub enum NewsOutcome {
     Sent,
     /// It waits: the owner is at a view, or a limit delays it.
     Held,
-    /// It goes nowhere: push is off, no device wants it, the session is automated, or the push
-    /// failed.
+    /// The views show it, and no phone gets it: push is off, no device wants it, or it failed.
+    Shown,
+    /// It goes nowhere: the session is automated, or there is nothing to tell.
     Off,
 }
 

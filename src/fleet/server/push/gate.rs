@@ -132,6 +132,26 @@ fn waits(event: PushEvent) -> bool {
     )
 }
 
+/// Several news as one text, `texts` being the newest first.
+pub fn joined<'a>(texts: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    let mut more = 0;
+    for text in texts {
+        if out.is_empty() {
+            out.push_str(text);
+        } else if more > 0 || out.len() + text.len() > NEWS_JOINED_MAX {
+            more += 1;
+        } else {
+            out.push_str(" · ");
+            out.push_str(text);
+        }
+    }
+    if more > 0 {
+        out.push_str(&format!(" · and {more} more"));
+    }
+    out
+}
+
 impl Held {
     /// Hold `t`, or give it back when the store is full (it is then sent at once).
     /// A flag raised on top of a held question or assistant item goes with it.
@@ -225,9 +245,7 @@ impl Held {
             done: HashSet::new(),
         });
         self.stored(|s| {
-            for at in &again {
-                s.delete(&n.session_id, *at)?;
-            }
+            s.delete(&n.session_id, &again)?;
             s.add(&n.session_id, &self.news[&n.session_id])
         });
         let all = &self.news[&n.session_id].messages;
@@ -240,21 +258,9 @@ impl Held {
     /// What device `token` has not been told of `session` yet, as one, the newest first.
     pub fn news_for(&self, session: &str, token: &str) -> Option<News> {
         let q = self.news.get(session)?;
-        let mut left = q.messages.iter().rev().filter(|m| !m.done.contains(token));
-        let newest = left.next()?;
-        let mut message = newest.text.clone();
-        let mut more = 0;
-        for m in left {
-            if more > 0 || message.len() + m.text.len() > NEWS_JOINED_MAX {
-                more += 1;
-            } else {
-                message.push_str(" · ");
-                message.push_str(&m.text);
-            }
-        }
-        if more > 0 {
-            message.push_str(&format!(" · and {more} more"));
-        }
+        let left = q.messages.iter().rev().filter(|m| !m.done.contains(token));
+        let newest = left.clone().next()?;
+        let message = joined(left.map(|m| m.text.as_str()));
         Some(News {
             session_id: session.to_owned(),
             name: q.name.clone(),
@@ -288,6 +294,11 @@ impl Held {
         }
     }
 
+    /// The owner saw the news of `session` up to that of `at`: no device needs it any more.
+    pub fn news_seen(&mut self, session: &str, at: u64) {
+        self.drop_news(session, |m| m.at <= at);
+    }
+
     /// Forget the news of sessions that may tell none any more.
     pub fn retain_news(&mut self, may_tell: impl Fn(&str) -> bool) {
         let ids: Vec<String> = (self.news.keys().filter(|id| !may_tell(id)))
@@ -307,7 +318,9 @@ impl Held {
         if q.messages.is_empty() {
             self.news.remove(session);
         }
-        self.stored(|s| gone.iter().try_for_each(|at| s.delete(session, *at)));
+        if !gone.is_empty() {
+            self.stored(|s| s.delete(session, &gone));
+        }
     }
 
     /// The owner is told of a wait of `session` at `now`: its older news doesn't cover that.

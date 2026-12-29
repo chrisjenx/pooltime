@@ -752,7 +752,7 @@ async fn the_hook_hands_the_message_over_and_says_so() {
             out,
             json!({"hookSpecificOutput": {
                 "hookEventName": "PostToolUse",
-                "additionalContext": "pooltime sends this to the user's phone: at once, or, while they use a pooltime view, when they leave it. Ignore \"not sent\".",
+                "additionalContext": "pooltime shows this to the user in its views until they have seen it, and it goes to their phone when they are not at one. Ignore \"not sent\".",
             }})
         );
         assert!(

@@ -8,7 +8,7 @@ use super::super::app::{Action, Pointer};
 use super::*;
 use crate::fleet::prompt;
 use crate::fleet::proto::{
-    capability, server_capability, AskedBefore, PermissionPrompt, PromptGap,
+    capability, server_capability, AskedBefore, PermissionPrompt, PromptGap, SessionNews,
 };
 
 /// A fleet with a prompt in each of three sessions: `p-cards`, `p-checkout` and `p-search`.
@@ -2028,6 +2028,53 @@ fn long_words_for_a_deny_scroll() {
 }
 
 /// Where there is little room, a session at a prompt says more of what it asks, and not where it is.
+/// What a session last told its owner has its own line, and its prompt is still what it waits for.
+#[test]
+fn news_of_a_session_at_a_prompt_stands_beside_its_box() {
+    let mut s = snap();
+    for i in s.sessions.iter_mut().map(|s| &mut s.info) {
+        i.needs = Some("approve Bash: ./gradlew test".into());
+        i.news = Some(SessionNews {
+            text: format!("{} is on your phone", i.name),
+            at: 7,
+            seen: false,
+        });
+    }
+    for (w, h) in [(49, 24), (49, 40), (100, 24), (100, 40)] {
+        let mut r = Rig::of(s.clone(), (w, h));
+        r.app.ask_sync();
+        r.rests();
+        r.answers_with(&bash("git push"));
+        r.rest();
+        let both = |r: &Rig| {
+            let screen = r.screen();
+            let at = |t: &str| screen.lines().position(|l| l.contains(t));
+            let row = at("❯ ✻ Cards ").unwrap_or_else(|| panic!("{w}x{h}\n{screen}"));
+            let rows: Vec<&str> = screen.lines().collect();
+            assert!(
+                rows[row].contains("approve Bash: ./gradlew test"),
+                "{screen}"
+            );
+            assert_eq!(rows[row + 1].trim(), "Cards is on your phone", "{screen}");
+            assert!(at("╭").unwrap() > row + 1, "{screen}");
+            assert!(r.has("Cards wants to run a command") && r.has("git push"));
+            assert!(r.has("Allow once") && r.has("Deny"), "{screen}");
+        };
+        both(&r);
+        assert_eq!(r.footer().split(" · ").next(), Some("tab to answer"));
+        r.key(KeyCode::Tab);
+        both(&r);
+        // Seen, it goes from there.
+        let mut one = r.app.snap.clone();
+        one.sessions[0].info.news.as_mut().unwrap().seen = true;
+        r.app.set_snapshot(one);
+        assert!(!r.screen().contains("Cards is on your phone"));
+        assert!(r.screen().contains("approve Bash: ./gradlew test"));
+        assert_eq!(r.picked().as_deref(), Some("Allow once"));
+        assert!(r.sent(KeyCode::Enter).allow);
+    }
+}
+
 #[test]
 fn a_narrow_row_at_a_prompt_gives_the_machines_room_to_the_command() {
     let mut s = snap();
