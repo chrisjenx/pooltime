@@ -568,6 +568,9 @@ radio buttons (one choice) or checkboxes (several), an "Other" choice with its o
 **Submit**; several questions in one call go one at a time behind tabs. The answer goes to that
 question, choice by choice, where the session's machine can put it in the dialog; otherwise as the
 session's next message (the chosen labels; with several questions one `Header: answer` line each).
+A question that isn't in the conversation yet has its card too, from what the session's machine knows of it. Several
+such questions at once that nothing there can answer are only shown, and the card says to open the session on a
+computer; a message you write meanwhile is kept on the phone until they are answered.
 When Claude instead lists a few options in plain text
 and ends by asking which, they show as chips over the composer; a tap puts the option in the reply
 to send as it is or with more words. Code blocks, diffs and command output keep their lines whole

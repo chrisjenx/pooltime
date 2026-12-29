@@ -32,6 +32,7 @@ pub mod shown;
 pub mod state;
 pub mod transcript;
 pub mod tune;
+pub mod unwritten;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

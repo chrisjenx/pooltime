@@ -15,7 +15,9 @@ use pooltime_plugin::{
 };
 use serde_json::Value;
 
+use super::unwritten::is_stand_in;
 use super::ClaudeCli;
+use crate::fleet::agent::dialogs::same;
 use crate::fleet::ask::{is_ask, is_pooltimes};
 use crate::fleet::looks::from_home;
 use crate::fleet::server::assistant::stall::{
@@ -101,6 +103,10 @@ impl ClaudeCli {
                 }
                 None => Peek::default(),
             };
+            let unwritten = state.as_ref().zip(path.as_deref());
+            if let Some(u) = unwritten.and_then(|(s, p)| super::unwritten::of_session(s, p)) {
+                peek.question = Some(u.question());
+            }
             peek.suggested_reply = state
                 .as_ref()
                 .and_then(|s| s.get("suggestedReply"))
@@ -131,6 +137,9 @@ pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want:
     if !want.is_empty() && plan_is(&path, want) {
         return true;
     }
+    if is_stand_in(want) {
+        return waits_at((config_dir, session_id, job_id), want);
+    }
     match peek.question {
         Some(q) => q.tool_use_id == want,
         None => {
@@ -146,15 +155,24 @@ pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want:
 }
 
 /// Whether the question dialog `want` is the only one open in job `job_id` of `session_id`, and what
-/// that waits at now by Claude Code's word: nothing is open in front of it. In doubt, no.
+/// that waits at now by Claude Code's word: nothing is open in front of it. In doubt, no. One that is
+/// not in the transcript has to have one question: the words would close it with the others unanswered.
 pub(super) fn waits_at((config_dir, session_id, job_id): (&Path, &str, &str), want: &str) -> bool {
     let state = read_state(config_dir, job_id);
     let needs = state.as_ref().and_then(|s| s.get("needs")?.as_str());
     if !needs.is_some_and(crate::fleet::dialog::is_line) {
         return false;
     }
-    let open = transcript_path(config_dir, session_id, state.as_ref()).and_then(|p| dialogs(&p));
-    open.is_some_and(|d| matches!(&d.open[..], [(id, _)] if id == want))
+    let rows = transcript_path(config_dir, session_id, state.as_ref()).and_then(|p| dialogs(&p));
+    let (Some(rows), Some(state)) = (rows, state) else {
+        return false;
+    };
+    match &rows.open[..] {
+        [(id, _)] => id == rows.real(want),
+        [] => super::unwritten::open(&state, &rows)
+            .is_some_and(|u| u.id == want && u.raw.as_array().is_some_and(|q| q.len() == 1)),
+        _ => false,
+    }
 }
 
 /// Whether the plan prompt with the id `want` is the one that is open: the last, with no result yet
@@ -165,19 +183,33 @@ fn plan_is(path: &Path, want: &str) -> bool {
 }
 
 /// The question dialogs in a transcript's end.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DialogRows {
     /// Those with no answer yet: their ids and questions, as the tool was called with.
     pub open: Vec<(String, Value)>,
     pub done: Vec<DialogDone>,
+    /// The transcript's name.
+    pub(super) of: String,
+    /// The id each had while it was not written ([`super::unwritten`]), and its own.
+    stood_in: Vec<(String, String)>,
+}
+
+impl DialogRows {
+    /// The id of the call that `id` is: another one only where that stood in for it.
+    pub fn real<'a>(&'a self, id: &'a str) -> &'a str {
+        let its = self.stood_in.iter().rfind(|(before, _)| before == id);
+        its.map_or(id, |(_, id)| id)
+    }
 }
 
 /// A dialog that is over.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DialogDone {
     pub id: String,
     /// Its questions, as the tool was called with.
     pub raw: Value,
+    /// When that was (Unix ms).
+    pub at: Option<u64>,
     failed: bool,
     /// What each question was answered, by its text.
     answers: Option<serde_json::Map<String, Value>>,
@@ -238,7 +270,10 @@ pub fn dialogs(path: &Path) -> Option<DialogRows> {
 fn dialogs_of(path: &Path, tool: &str) -> Option<DialogRows> {
     let text = read_tail(path)?;
     let live = super::chain::open(path).ok();
-    let mut out = DialogRows::default();
+    let mut out = DialogRows {
+        of: path.file_stem()?.to_string_lossy().into_owned(),
+        ..DialogRows::default()
+    };
     for line in text.lines() {
         if !line.contains(tool) && !line.contains("\"tool_result\"") && !line.contains("\"human\"")
         {
@@ -261,9 +296,12 @@ fn dialogs_of(path: &Path, tool: &str) -> Option<DialogRows> {
             let of = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
             match of("type") {
                 "tool_use" if of("name") == tool => {
-                    let questions = c.pointer("/input/questions").cloned();
-                    out.open
-                        .push((of("id").to_owned(), questions.unwrap_or_default()));
+                    let questions = c.pointer("/input/questions").cloned().unwrap_or_default();
+                    let same = |d: &&DialogDone| same(&d.raw, &questions);
+                    let before = out.done.iter().rfind(same).map(|d| d.id.as_str());
+                    let stood_in = super::unwritten::stand_in(&out.of, &questions, before);
+                    out.stood_in.push((stood_in, of("id").to_owned()));
+                    out.open.push((of("id").to_owned(), questions));
                 }
                 "tool_result" => {
                     let id = of("tool_use_id");
@@ -274,6 +312,7 @@ fn dialogs_of(path: &Path, tool: &str) -> Option<DialogRows> {
                     out.done.push(DialogDone {
                         id: id.to_owned(),
                         raw,
+                        at: written_at(&row),
                         failed: c.get("is_error").and_then(Value::as_bool) == Some(true),
                         answers: row
                             .pointer("/toolUseResult/answers")

@@ -147,6 +147,7 @@ fun AskOrReply(
     promptOpen: Boolean = false,
     prompt: (@Composable () -> Unit)? = null,
     noCard: @Composable () -> Unit = {},
+    onlyInSession: Boolean = false,
     composer: @Composable (showField: Boolean, top: @Composable () -> Unit) -> Unit,
 ) {
     val card = question ?: plan
@@ -163,7 +164,7 @@ fun AskOrReply(
         prompt?.invoke()
         when {
             promptOpen -> {}
-            question != null -> QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply, savedPicks = savedPicks, onPicks = onPicks, onAnswer = onAnswer)
+            question != null -> QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply, savedPicks = savedPicks, onPicks = onPicks, onlyInSession = onlyInSession, onAnswer = onAnswer)
             plan != null -> PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, onAnswer = onAnswer)
             else -> noCard()
         }
@@ -188,6 +189,9 @@ fun AskOrReply(
  * The picks (and the tab shown) start from [savedPicks] and go to [onPicks] as they change, so the
  * screen can keep them past this card: switching to another session and back drops the card and
  * its saved state, but not what was picked.
+ *
+ * With [onlyInSession] it takes no answer: it shows what is asked and the options, and says where to
+ * answer.
  */
 @Composable
 fun QuestionCard(
@@ -198,9 +202,10 @@ fun QuestionCard(
     onReplyInChat: (() -> Unit)? = null,
     savedPicks: (callId: String) -> QuestionDraft? = { null },
     onPicks: (QuestionDraft) -> Unit = {},
+    onlyInSession: Boolean = false,
     onAnswer: (String, List<DialogAnswer>) -> Unit,
 ) {
-    val questions = remember(call.id) { questionsOf(call.input) }
+    val questions = remember(call.id, call.input) { questionsOf(call.input) }
     // Kept through folding and rotating here, and past this card (another session opened, the app
     // killed) by whoever keeps [onPicks].
     val saved = remember(call.id) { savedPicks(call.id) }
@@ -225,7 +230,7 @@ fun QuestionCard(
             CardHeader(
                 onHide = { fold.value = true },
                 hideLabel = "Hide the question",
-                onReplyInChat = onReplyInChat,
+                onReplyInChat = onReplyInChat.takeUnless { onlyInSession },
             ) {
                 if (questions.size > 1) {
                     // One tab per question, ticked once answered, like the CLI's header row.
@@ -268,6 +273,7 @@ fun QuestionCard(
                         multi = q.multiSelect,
                         on = on,
                         enabled = !busy,
+                        plain = onlyInSession,
                         onClick = { picks = picks.toggle(q, i, o.label) },
                         trailing = if (long && !on) {
                             {
@@ -297,16 +303,27 @@ fun QuestionCard(
                     }
                 }
                 // "Other": a choice of its own with the text to send; typing in it picks it.
-                ChoiceRow(multi = q.multiSelect, on = picks.isOther(i), enabled = !busy, onClick = { picks = picks.toggleOther(q, i) }) {
+                if (!onlyInSession) ChoiceRow(multi = q.multiSelect, on = picks.isOther(i), enabled = !busy, onClick = { picks = picks.toggleOther(q, i) }) {
                     OtherField(picks.other[i].orEmpty(), enabled = !busy) { picks = picks.typeOther(q, i, it) }
                 }
             }
+            // Apart from the options, which it would read as part of.
+            if (onlyInSession) HorizontalDivider(Modifier.padding(top = 4.dp))
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(Spacing.s),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val complete = picks.complete(questions)
+                if (onlyInSession) {
+                    Text(
+                        "Can't be answered from here. Open the session on a computer.",
+                        Modifier.weight(1f).padding(horizontal = 4.dp, vertical = 6.dp).testTag(QUESTION_ONLY_THERE),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    return@Row
+                }
                 if (!last) {
                     OutlinedButton(onClick = { page = i + 1 }, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 44.dp)) { Text("Next question", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
@@ -441,6 +458,7 @@ private val PicksSaver = listSaver<Picks, String>(
 const val QUESTION_CARD = "question-card"
 const val QUESTION_TEXT = "question-text"
 const val QUESTION_SUBMIT = "question-submit"
+const val QUESTION_ONLY_THERE = "question-only-there"
 
 /** One choice of a question: a radio button or a checkbox and its content, all one touch target. */
 @Composable
@@ -450,9 +468,11 @@ private fun ChoiceRow(
     enabled: Boolean,
     onClick: () -> Unit,
     trailing: (@Composable () -> Unit)? = null,
+    /** Only to read: nothing to pick. */
+    plain: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val select = if (multi) Modifier.toggleable(value = on, enabled = enabled, role = Role.Checkbox) { onClick() }
+    val select = if (plain) Modifier else if (multi) Modifier.toggleable(value = on, enabled = enabled, role = Role.Checkbox) { onClick() }
     else Modifier.selectable(selected = on, enabled = enabled, role = Role.RadioButton, onClick = onClick)
     val bg = if (on) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
     Row(
@@ -460,7 +480,8 @@ private fun ChoiceRow(
             .padding(end = if (trailing != null) 0.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (multi) Checkbox(on, null, enabled = enabled, modifier = Modifier.padding(start = 10.dp, end = 10.dp))
+        if (plain) Spacer(Modifier.width(10.dp))
+        else if (multi) Checkbox(on, null, enabled = enabled, modifier = Modifier.padding(start = 10.dp, end = 10.dp))
         else RadioButton(on, null, enabled = enabled, modifier = Modifier.padding(start = 10.dp, end = 10.dp))
         Column(Modifier.weight(1f).padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) { content() }
         trailing?.invoke()

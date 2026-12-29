@@ -844,6 +844,12 @@ pub struct SessionInfo {
     /// too, and one question only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<Asked>,
+    /// That dialog in full, only where the session's transcript doesn't have it (so no view finds it
+    /// there): from Claude Code's job file, which has no headers and doesn't say which question takes
+    /// several, or from the hook that waits beside it, which has both. `dialog` is its id. It takes an
+    /// answer where a hook waits, or as the one text of a single question; else only in the session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<pooltime_plugin::OpenQuestion>,
     /// What a finished session came to, in the line Claude Code sums it up in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
@@ -962,6 +968,7 @@ impl Default for SessionInfo {
             dialog: None,
             dialogs: false,
             asked: None,
+            question: None,
             result: None,
             guessed: false,
             with: None,

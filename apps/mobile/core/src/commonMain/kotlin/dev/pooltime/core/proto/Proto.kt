@@ -248,6 +248,28 @@ data class With(
     val pending: Boolean = false,
 )
 
+/** A question dialog as the session's machine knows it (`OpenQuestion`), when its conversation doesn't show it. */
+@Serializable
+data class OpenQuestion(
+    /** One of pooltime's own, as nobody knows its call's id. */
+    @SerialName("tool_use_id") val toolUseId: String = "",
+    val questions: List<AskedQuestion> = emptyList(),
+    /** When it came up (Unix ms). */
+    val at: Long? = null,
+)
+
+@Serializable
+data class AskedQuestion(
+    val question: String = "",
+    val header: String? = null,
+    /** Whether it takes several; false also where nobody knows. */
+    @SerialName("multi_select") val multiSelect: Boolean = false,
+    val options: List<AskedOption> = emptyList(),
+)
+
+@Serializable
+data class AskedOption(val label: String = "", val description: String? = null)
+
 /** A session as the server lists it: the machine holding it plus `SessionInfo` (flattened). */
 @Serializable
 data class FleetSession(
@@ -270,6 +292,8 @@ data class FleetSession(
     val dialog: String? = null,
     /** Several question dialogs of it are open: nobody knows which of them it waits at. */
     val dialogs: Boolean = false,
+    /** That dialog in full, only where the conversation doesn't have it; null from older agents. */
+    val question: OpenQuestion? = null,
     /** The permission prompts of it that can be answered from here, the oldest first: their ids alone. */
     @SerialName("prompt_hooks") val promptHooks: List<String> = emptyList(),
     /** Only Claude Code's reading of its text says that it waits, while it keeps a live board; the server's to say. */

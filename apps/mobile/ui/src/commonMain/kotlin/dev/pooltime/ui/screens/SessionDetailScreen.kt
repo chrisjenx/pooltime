@@ -390,6 +390,7 @@ fun SessionDetailScreen(
             // An open question or plan takes the composer's place; folding it brings the field back.
             AskOrReply(
                 question = transcript.question,
+                onlyInSession = transcript.onlyInSession,
                 plan = transcript.plan,
                 busy = ui.busy,
                 onLink = links,
@@ -435,6 +436,7 @@ fun SessionDetailScreen(
                         ui.gone -> "This session is no longer in the fleet"
                         offline != null -> "Message · sends when ${offline.machine} is back"
                         !canReply -> "This machine's agent can't take replies (update pooltime there)"
+                        transcript.onlyInSession -> "Message · sends once the question is answered"
                         transcript.question != null -> "Message (the question above is still open)"
                         // Answered from here already: what is typed now is another message.
                         kept.any { ((it.delivery as? Delivery.Held)?.by as? HeldBy.Approval)?.here == true } -> "Message · read once you allow or deny"
@@ -444,7 +446,8 @@ fun SessionDetailScreen(
                         else -> "Message, / for commands, @ for files"
                     },
                     onSend = {
-                        if (transcript.question != null) {
+                        // One that only the session itself can answer holds the message back.
+                        if (transcript.question != null && !transcript.onlyInSession) {
                             confirmSend = true
                         } else {
                             haptics.confirm()

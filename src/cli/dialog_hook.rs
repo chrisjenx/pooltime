@@ -25,10 +25,11 @@ use serde_json::Value;
 
 use crate::fleet::agent::config::AgentConfig;
 use crate::fleet::agent::dialogs::{
-    only_open, own_socket, same, which_socket, Changes, Hello, Word, FIND, MAX_LINE, PRINTS, SILENT,
+    not_written, only_open, own_socket, same, which_socket, Changes, Hello, Word, FIND, MAX_LINE,
+    PRINTS, SILENT,
 };
 use crate::fleet::agent::own_worktree;
-use crate::fleet::claude::peek;
+use crate::fleet::claude::{peek, unwritten};
 use crate::fleet::dialog::{self, Given};
 use crate::fleet::prompt::{self, Verdict};
 
@@ -274,16 +275,26 @@ impl Own {
         let Some(path) = &self.transcript else {
             return false;
         };
-        if self.watch.changed(path) {
+        // What is not in the transcript, the job's file tells.
+        let unwritten = match &self.dialog {
+            Some(id) => unwritten::is_stand_in(id),
+            None => self.since.elapsed() >= unwritten::AFTER,
+        };
+        if self.watch.changed(path) || unwritten {
             // One that can't be read now says nothing.
             if let Some(rows) = peek::dialogs(path) {
                 // An agent that says nothing had it, and one in the same words was answered: that
                 // may have been this one, and what is open now another.
                 let over = self.asked && rows.done.iter().any(|d| same(&d.raw, &self.questions));
                 if self.dialog.is_none() && !over {
-                    self.dialog = only_open(&rows, &self.questions);
+                    self.dialog = only_open(&rows, &self.questions)
+                        .or_else(|| not_written(path, &rows, &self.questions));
                 }
+                self.dialog = self.dialog.take().map(|id| rows.real(&id).to_owned());
                 self.open = match &self.dialog {
+                    Some(id) if unwritten::is_stand_in(id) => unwritten::state_file(path)
+                        .and_then(|state| unwritten::is_open(&state, &rows, id))
+                        .unwrap_or(self.open),
                     Some(id) => rows.open.iter().any(|(open, _)| open == id),
                     // Not written yet.
                     None => !over,
@@ -322,7 +333,11 @@ impl Own {
                 return End::Answer { given, ours: told };
             }
             match serde_json::from_str(line) {
-                Ok(Word::Beside(id)) if self.dialog.as_ref().is_none_or(|own| *own == id) => {
+                // Its call may have been written since.
+                Ok(Word::Beside(id))
+                    if (self.dialog.as_ref())
+                        .is_none_or(|own| *own == id || unwritten::is_stand_in(own)) =>
+                {
                     told = true;
                     self.dialog = Some(id);
                 }
@@ -603,6 +618,38 @@ mod tests {
                 assert_eq!(hello["dialog"], "t1");
             }
         }
+    }
+
+    /// Its call is not in the transcript: the job's file has it.
+    #[test]
+    fn a_hook_stays_beside_a_dialog_that_is_not_written() {
+        let d = tempfile::tempdir().unwrap();
+        let (job, project) = (d.path().join("jobs/job1"), d.path().join("projects/w"));
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let (state, transcript) = (job.join("state.json"), project.join("s1.jsonl"));
+        std::fs::write(&transcript, "").unwrap();
+        let mut hook: Value = serde_json::from_str(&input()).unwrap();
+        hook["transcript_path"] = json!(transcript);
+        let questions = &hook["tool_input"]["questions"];
+        let waits = unwritten::tests::state_at("s1", questions, "2026-12-28T10:00:00Z");
+        std::fs::write(&state, waits.to_string()).unwrap();
+        let mut own = Own::of(&hook);
+        assert!(own.stands());
+        std::thread::sleep(unwritten::AFTER);
+        assert!(own.stands());
+        assert!(own.dialog.as_deref().is_some_and(unwritten::is_stand_in));
+        // Another agent may know its call by now.
+        let row = json!({"type": "assistant", "message": {"content": [{"type": "tool_use",
+            "id": "t1", "name": "AskUserQuestion", "input": hook["tool_input"]}]}});
+        let mut came_back = Own::of(&hook);
+        came_back.dialog = own.dialog.clone();
+        std::fs::write(&transcript, format!("{row}\n")).unwrap();
+        assert!(came_back.stands());
+        assert_eq!(came_back.dialog.as_deref(), Some("t1"));
+        std::fs::write(&transcript, "").unwrap();
+        std::fs::write(&state, r#"{"sessionId": "s1"}"#).unwrap();
+        assert!(!own.stands());
     }
 
     /// The question came up while the agent was away.

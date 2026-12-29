@@ -86,7 +86,16 @@ impl ClaudeCli {
             let job = super::peek::job_for_session(&dir, &sid);
             let state = job.and_then(|j| super::peek::read_state(&dir, &j));
             let queued = state.as_ref().and_then(|s| s.get("queuedPrompt")?.as_str());
-            let rows = match super::peek::transcript_path(&dir, &sid, state.as_ref()) {
+            let path = super::peek::transcript_path(&dir, &sid, state.as_ref());
+            // Its call may be written by now, with an id of its own.
+            let stands_in = sought.dialog.is_some_and(super::unwritten::is_stand_in);
+            let dialogs = path.as_deref().filter(|_| stands_in);
+            let dialogs = dialogs.and_then(super::peek::dialogs).unwrap_or_default();
+            let sought = Sought {
+                dialog: sought.dialog.map(|id| dialogs.real(id)),
+                ..sought
+            };
+            let rows = match path {
                 Some(path) => end_from(&path, sought.from())?,
                 // A session that never ran has none.
                 None => String::new(),

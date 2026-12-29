@@ -28,7 +28,7 @@ impl ClaudeCli {
             boards.apply(&config_dir, rows.iter_mut().map(|r| &mut r.info));
             let mut rows: Vec<_> = rows.into_iter().map(Row::by_its_board).collect();
             scanner.apply(&config_dir, &mut rows);
-            dialogs.apply(&mut rows);
+            dialogs.apply(&config_dir, &mut rows);
             anyhow::Ok(rows)
         })
         .await
@@ -343,6 +343,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         claude: super::refresh::info(config_dir, pid, &job_id),
         automated: None,
         dialog_hook: None,
+        question: None,
         prompt_hooks: Vec::new(),
         board: None,
         dialog: None,
