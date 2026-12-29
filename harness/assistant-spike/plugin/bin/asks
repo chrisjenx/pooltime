@@ -29,6 +29,7 @@ asks rule TEXT --from "Q3,Q8" [--kind WORD] [--why TEXT]     asks the owner for 
 asks decide TEXT --answer A --rule L1 --why TEXT             what you decided by a rule instead of asking; they see it and can undo it
 asks pick Q N --why TEXT     your pick for a worker's question
 asks settle Q --why TEXT     a question that is no longer one
+asks reopen Q               the owner didn't mean that answer: the question is theirs again, if it went nowhere yet
 asks same Q                 its session only says the same thing in other words now
 asks close R --note TEXT
 asks propose FILE       the set-up page: {"stages":[{"name","group","check"?,"kinds"?}],"wrong":[..],"sessions":{"take":[..],
@@ -247,6 +248,9 @@ def main():
                 raise Refused(f"{plain[0]} is not an open question from a session.")
             q["key"] = needs_key(s["id"], s["needs"] or s["detail"] or "")
             store.write("questions.json", asked)
+    elif command == "reopen":
+        q = store.reopen(plain[0])
+        print(f"{q['id']} is open again: {q['text'][:120]}" + ("" if q["who"] == "assistant" or in_dialog(q) else f". Was it passed on? Then tell {q['who']} at once that the owner didn't mean it."))
     elif command in ("pick", "settle"):
         with store.lock():
             asked = store.read("questions.json", [])

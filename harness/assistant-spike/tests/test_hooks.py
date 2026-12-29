@@ -4,7 +4,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HOOKS = os.path.join(HERE, "..", "plugin", "hooks")
 sys.path[:0] = [HOOKS, os.path.join(HERE, "..", "plugin", "lib")]
 import guard, hear, stop  # noqa: E402
-from store import ONE_JOB, Store, same_answer  # noqa: E402
+from store import ONE_JOB, Refused, Store, same_answer  # noqa: E402
 
 ALLOWED = """asks show
 asks note R1 'costs $(5) `x`'
@@ -355,6 +355,25 @@ class Hooks(unittest.TestCase):
         call = {"session": "c3", "dialog": "toolu_2", "answers": [{"question": "Which colour?", "picked": ["A"]}, {"question": "Which size?", "words": "a warm red"}]}
         self.assertIn(json.dumps(call), told)
         self.assertIsNone(guard.verdict("mcp__x__fleet_answer", call, self.s, self.s.dir))
+
+    def test_an_answer_they_did_not_mean_is_theirs_again(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        there = {"name": "check", "id": "c3", "machine": ".", "running": [], "dialogs": ["t1"]}
+        self.s.write("sessions.json", {"sessions": [there]})
+        self.s.ask("Which colour?", ["A", "B"], who="check", key="c3:t1:0")
+        self.s.press("Q1: 1")
+        self.assertIn("fleet_answer", hear.hear("Q1: 1", self.s))
+        call = {"session": "c3", "dialog": "t1", "answers": [{"question": "Which colour?", "picked": ["A"]}]}
+        self.assertIsNone(guard.verdict("mcp__x__fleet_answer", call, self.s, self.s.dir))
+        self.s.reopen("Q1")
+        self.assertEqual([q["id"] for q in self.s.asked()], ["Q1"])
+        self.assertTrue(guard.verdict("mcp__x__fleet_answer", call, self.s, self.s.dir))  # it can't go out any more
+        self.assertRaises(Refused, self.s.reopen, "Q1")
+        hear.hear("Q1: 2", self.s)
+        self.s.write("sessions.json", {"sessions": [{**there, "dialogs": []}]})
+        with self.assertRaises(Refused) as why:  # it got there
+            self.s.reopen("Q1")
+        self.assertIn("Tell it at once", str(why.exception))
 
     def test_a_dialog_that_dies_twice_is_not_closed_twice(self):
         self.s.write("settings.json", {**self.s.settings(), "answers": True})

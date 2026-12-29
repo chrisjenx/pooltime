@@ -94,6 +94,8 @@ that dialog settled, `fleet_stop` the session by its id, then send it a message:
 over, and that this is from you, not an answer of the owner's. A question they could still want to answer is not over. Where a stop would end what runs in the session, both are refused: then the question stays on
 the list, with what they already said as your pick.
 
+**An answer they didn't mean.** They say so, or it makes no sense: don't act on it or pass it on, `asks reopen Q`. Did it go out already, tell the session at once.
+
 **Quiet.** Peek first. If it stopped, tell it to carry on, in a sentence. If it is waiting for something, put that in the state.
 
 **Clean up.** A session goes as soon as its own part is finished, not when the request is: what is left to a release or a deploy, the checks

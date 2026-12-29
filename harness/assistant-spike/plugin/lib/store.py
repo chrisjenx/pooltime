@@ -598,6 +598,21 @@ class Store:
         return (f"The owner answered {', '.join(q['id'] for q in all_of_it)}, which {all_of_it[0]['who']} asked in a dialog that waits. Pass it on now, before anything else: `fleet_answer` with exactly "
                 f"{json.dumps(call, ensure_ascii=False)}. If it says that it wasn't taken, say so in one line. It is no new request.")
 
+    def reopen(self, qid):
+        """An answer the owner didn't mean, before it got anywhere: the question is theirs again, as it was."""
+        with self.lock():
+            asked = self.read("questions.json", [])
+            q = next((q for q in asked if q["id"] == qid.upper()), None)
+            if not q or q["open"] and not q.get("held") and not q.get("pressed"):
+                raise Refused(f"{qid} {'is open' if q else 'is no question'}.")
+            sid, dialog = (q.get("key") or ":").split(":")[:2]
+            there = next((s for s in self.read("sessions.json", {"sessions": []})["sessions"] if s["id"] == sid), None)
+            if in_dialog(q) and not (there and dialog in there.get("dialogs", [])):
+                raise Refused(f"{q['who']} doesn't stand at that question any more, so the answer may have reached it. Tell it at once that the owner didn't mean it, and ask with `asks question`.")
+            q.update(open=True, **{k: None for k in ("answer", "answered_at", "given", "held", "pressed", "settled", "freed")})
+            self.write("questions.json", asked)
+            return q
+
     @staticmethod
     def ask_again(sid, its):
         """The owner's answer has to come out of the session's own dialog, or it may not take it for theirs. That one is dead, so it opens a new one."""

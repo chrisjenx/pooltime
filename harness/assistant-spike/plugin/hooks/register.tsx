@@ -4,10 +4,33 @@ import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 import type { Line, Press, Shown } from '../types'
 
 const PANE = 'list'
-const nothing: Shown = { lines: [], columns: 78, rows: 0, opened: [] }
-const shown = atom({ plugin: 'crew', key: 'shown' } as const, nothing, { shape: 'shown-2' })
+const nothing: Shown = { lines: [], columns: 78, rows: 0, opened: [], marked: '' }
+const shown = atom({ plugin: 'crew', key: 'shown' } as const, nothing, { shape: 'shown-3' })
 
 let mine = false // whether this session has a list
+
+// An answer goes out at one press only while the owner is using the list. A press out of nowhere (Enter once too often as the session
+// opens, a click that was to bring the window forward) lands on the first option too: it only marks it, and the next one answers.
+const IN_USE = 30_000
+const MARKED = 10_000
+const TWICE = 350 // two presses closer than this are one: a double click, a key held down
+let used = 0
+let sent = 0
+let focused = false
+let marked = { answer: '', at: 0 }
+
+const means = (answer: string): 'nothing' | 'mark' | 'answer' => {
+  const now = Date.now()
+  if (now - sent < TWICE) return 'nothing' // the next question has moved up under the pointer
+  if (marked.answer === answer && now - marked.at < TWICE) return 'nothing'
+  if (now - used < IN_USE || (marked.answer === answer && now - marked.at < MARKED)) {
+    used = sent = now
+    marked = { answer: '', at: 0 }
+    return 'answer'
+  }
+  marked = { answer, at: now }
+  return 'mark'
+}
 
 const load = async ($: EngineInterface) => {
   try {
@@ -56,8 +79,20 @@ export const register: Register = on => {
   // Down on an empty prompt goes into the list, as it goes from a line to the next.
   on('ui.key', { component: 'Prompt', key: 'down' }, async ($, e, next) => {
     if (!mine || e.ctrl || e.shift || e.meta || (await $.prompt.read()).text) return next(e)
+    used = Date.now()
     void $.ui.open({ id: PANE, title: 'List', focus: true }) // not waited for: a key that takes 50 ms goes on to the footer
     return {}
+  })
+
+  // Up and down in the list is using it. What takes the first option as the list gets the keyboard is not.
+  on('ui.focus', { component: 'Pane', requestId: PANE }, ($, e, next) => {
+    if (e.origin.kind === 'person' && focused) used = Date.now()
+    return next(e)
+  })
+
+  on('session.attach', ($, e, next) => {
+    used = 0
+    return next(e)
   })
 
   // The chat is for the two of them: the list's own upkeep stays out of it. ctrl+o shows all.
@@ -75,6 +110,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Link } = $.ui.resolve(e)
     const now = await read($, shown)
+    focused = e.props.isFocused
     const columns = Math.floor(e.props.bodyColumns)
     const rows = Math.floor(e.props.scroll.bodyRows)
     if (columns !== now.columns || rows !== now.rows) void update($, shown, was => ({ ...was, columns, rows })).then(() => load($))
@@ -88,6 +124,7 @@ export const register: Register = on => {
         if (isCopied && what.of) await $.process.run([`${$.plugin.root}/bin/asks`, 'copied', what.of])
         await load($)
       } else if (what.open) {
+        used = Date.now()
         const id = what.open
         await update($, shown, was => ({
           ...was,
@@ -99,6 +136,10 @@ export const register: Register = on => {
         await $.prompt.fill({ text: what.fill + draft.replace(/^Q\d+: /, '') })
       }
       else if (what.answer ?? what.submit) {
+        const meant = means((what.answer ?? what.submit)!)
+        if (meant === 'nothing') return
+        await update($, shown, was => ({ ...was, marked: marked.answer }))
+        if (meant === 'mark') return
         if (what.answer) await answered($, what.answer)
         await $.prompt.submit({ text: (what.answer ?? what.submit)!, asUser: true })
       }
@@ -114,6 +155,7 @@ export const register: Register = on => {
               {n ? x.t : x.t.slice(lead.length)}
             </Text>
           ))
+          if (now.marked && now.marked === (what?.answer ?? what?.submit)) pieces.splice(2, pieces.length, <Text color="warning">{'  ◂ press again'}</Text>)
           if (!line.p.length) return <Text> </Text>
           if (what?.link)
             return (
