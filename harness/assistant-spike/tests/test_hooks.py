@@ -421,7 +421,8 @@ class Hooks(unittest.TestCase):
         self.s.write("sessions.json", {"sessions": [{"name": "board", "id": "b2", "machine": "."}, {"name": "check", "id": "c3", "machine": "."}]})
         self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c3:toolu_1:0")
         self.s.ask("Which card?", ["Compact", "Graph"], who="board", key="b2:needs:x")
-        told = hear.hear("1", self.s)  # the first that takes an answer, not the first asked
+        self.s.turn_to("Q2")
+        told = hear.hear("1", self.s)  # the one that is open, not the first asked
         self.assertIn("Compact", told)
         self.assertIn('SendMessage to "board"', told)
         self.assertIn("send it nothing", hear.hear("Q1: 1", self.s))  # nothing brings it into that dialog yet: kept
@@ -447,6 +448,7 @@ class Hooks(unittest.TestCase):
         self.s.ask("From a worker?", ["x"], who="cart", key="k")
         self.s.ask("Which?", ["A", "B"])
         self.s.ask("Other?", ["C", "D", "Delete it"])
+        self.s.turn_to("Q2")
         self.assertIn("Kept as", hear.hear("3", self.s))
         self.assertIn("Q3 (Other?): D", hear.hear("q3: 2", self.s))
         self.assertIn("Q2 (Which?): B", hear.hear("2", self.s))

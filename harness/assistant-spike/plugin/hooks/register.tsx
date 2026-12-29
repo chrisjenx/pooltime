@@ -18,6 +18,23 @@ let used = 0
 let sent = 0
 let focused = false
 let marked = { answer: '', at: 0 }
+let stops: string[] = [] // what the ring goes round, from top to bottom
+let start = '' // where it begins: the first answer of the question that is open
+let ring = ''
+
+const keyOf = (x: Press) => (x.turn ?? x.open ?? x.copy ?? x.answer ?? x.fill ?? x.submit)!
+
+const reach = (lines: Line[]) => {
+  const presses = lines.flatMap(l => (l.press && !l.press.link ? [l.press] : []))
+  return { presses, first: presses.find(x => x.key && x.answer) ?? presses.find(x => x.answer ?? x.submit) ?? presses[0] }
+}
+
+// The engine moves the ring with the arrows only while the whole list fits: a longer one it scrolls, and the ring stays behind.
+const move = ($: EngineInterface, key: string) => {
+  ring = key
+  const to = key === stops[0] ? 'start' : key === stops[stops.length - 1] ? 'end' : { key }
+  return $.ui.focus({ requestId: PANE, key }).then(() => $.ui.scroll({ to, in: PANE })).catch(() => {})
+}
 
 const means = (answer: string): 'nothing' | 'mark' | 'answer' => {
   const now = Date.now()
@@ -44,6 +61,12 @@ const load = async ($: EngineInterface) => {
   } catch (why) {
     await update($, shown, was => ({ ...was, lines: [{ p: [{ t: `The list can't be shown: ${String(why).slice(0, 160)}`, c: 'error' }] }] }))
   }
+}
+
+// They opened or answered one: the ring goes to the first choice of the question that is open now.
+const toStart = async ($: EngineInterface) => {
+  const { first } = reach((await read($, shown)).lines)
+  if (first) await move($, keyOf(first))
 }
 
 const told = /^(SendMessage|AskUserQuestion|.*__fleet_(start|stop|remove|answer|move))$/ // what it does to other sessions and asks the owner is shown
@@ -87,11 +110,21 @@ export const register: Register = on => {
   // Up and down in the list is using it. What takes the first option as the list gets the keyboard is not.
   on('ui.focus', { component: 'Pane', requestId: PANE }, ($, e, next) => {
     if (e.origin.kind === 'person' && focused) used = Date.now()
+    ring = e.element ?? ''
     return next(e)
   })
 
-  on('session.attach', ($, e, next) => {
+  on('ui.key', { component: 'Pane', requestId: PANE, key: ['up', 'down'] }, ($, e, next) => {
+    if (!mine || e.ctrl || e.shift || e.meta || !stops.length) return next(e)
+    used = Date.now()
+    const at = stops.indexOf(ring)
+    void move($, at < 0 ? start : stops[Math.min(stops.length - 1, Math.max(0, at + (e.key === 'up' ? -1 : 1)))]) // not waited for: a key has 50 ms
+    return {}
+  })
+
+  on('session.attach', async ($, e, next) => {
     used = 0
+    if (mine) await $.process.run([`${$.plugin.root}/bin/asks`, 'anew'])
     return next(e)
   })
 
@@ -115,14 +148,20 @@ export const register: Register = on => {
     const rows = Math.floor(e.props.scroll.bodyRows)
     if (columns !== now.columns || rows !== now.rows) void update($, shown, was => ({ ...was, columns, rows })).then(() => load($))
 
-    const presses = now.lines.flatMap(l => (l.press && !l.press.link ? [l.press] : []))
-    const first = presses.find(x => x.answer ?? x.submit) ?? presses[0] // the ring starts on the first answer
+    const { presses, first } = reach(now.lines)
+    stops = presses.map(keyOf)
+    start = first ? keyOf(first) : ''
     const press = async (what: Press, surface?: RenderSurface) => {
       if (what.copy) {
         const { isCopied } = await $.ui.copy({ text: what.copy, surface })
         $.ui.toast(isCopied ? "Copied. Nothing new to paste? Select the command's lines." : "Can't copy from here: select the command's lines.")
         if (isCopied && what.of) await $.process.run([`${$.plugin.root}/bin/asks`, 'copied', what.of])
         await load($)
+      } else if (what.turn) {
+        used = Date.now()
+        await $.process.run([`${$.plugin.root}/bin/asks`, 'turn', what.turn])
+        await load($)
+        await toStart($)
       } else if (what.open) {
         used = Date.now()
         const id = what.open
@@ -141,6 +180,7 @@ export const register: Register = on => {
         await update($, shown, was => ({ ...was, marked: marked.answer }))
         if (meant === 'mark') return
         if (what.answer) await answered($, what.answer)
+        if (what.answer && focused) void toStart($)
         await $.prompt.submit({ text: (what.answer ?? what.submit)!, asUser: true })
       }
     }
@@ -169,13 +209,13 @@ export const register: Register = on => {
             return (
               <Box key={`row-${what.key}`} flexDirection="row">
                 <Text>{'    '}</Text>
-                <Button key={what.copy ?? what.answer ?? what.fill} plain hotkey={what.key} autoFocus={what === first ? true : undefined} onPress={at => press(what, at.surface)}>
+                <Button key={keyOf(what)} plain hotkey={what.key} autoFocus={what === first ? true : undefined} onPress={at => press(what, at.surface)}>
                   {pieces}
                 </Button>
               </Box>
             )
           return (
-            <Button key={what.open ?? what.copy ?? what.answer ?? what.fill ?? what.submit} plain autoFocus={what === first ? true : undefined} onPress={at => press(what, at.surface)}>
+            <Button key={keyOf(what)} plain autoFocus={what === first ? true : undefined} onPress={at => press(what, at.surface)}>
               {pieces}
             </Button>
           )

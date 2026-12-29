@@ -111,7 +111,7 @@ def hear(text, store, images=()):
     if number:
         which, word = number.groups()
         early = sorted((q for q in store.pressed() if (q["id"].lower() == which if which else q["pressed"].get("bare") == word)), key=lambda q: q["pressed"]["at"])
-        for q in early + store.asked() + (store.held() if which else []):
+        for q in early + (store.asked() + store.held() if which else [q for q in [store.current()] if q]):
             if not which or q["id"].lower() == which:
                 if len(q["options"]) < int(word):
                     break

@@ -336,6 +336,10 @@ def main():
         print("The owner sees it in the pane. It holds once they approve.")
     elif command == "press":
         store.press(plain[0])
+    elif command == "turn":
+        store.turn_to(plain[0])
+    elif command == "anew":
+        store.looks_anew()
     elif command == "copied":
         with store.lock():
             asked = store.read("questions.json", [])

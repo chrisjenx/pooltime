@@ -79,6 +79,7 @@ class Pane(unittest.TestCase):
             self.fill(stages)
             for columns in (24, 40, 49, 59, 60, 78, 120):
                 for opened in ((), ("R1", "R2", "R4", "Q2", "own")):
+                    self.s.write("place.json", {"at": "Q1", "also": ["Q2"]} if opened else {})
                     lines = screen(self.s, columns, opened)
                     self.assertNotIn("can't be read", text(lines))
                     for row in lines:
@@ -103,8 +104,9 @@ class Pane(unittest.TestCase):
         for r in ("R4", "R2", "R5"):
             for stage in ("ticket", "building"):
                 self.s.passed(r, stage, "check", "x")
-        wide, thin = text(screen(self.s, 78, ["Q4"])), text(screen(self.s, 40))
-        self.assertIn("    1: Yes", wide)
+        self.s.turn_to("Q4")
+        wide, thin = text(screen(self.s, 78)), text(screen(self.s, 40))
+        self.assertIn("    ○  Yes", wide)
         self.assertEqual(wide.count("✎ In my own words"), 2)
         self.assertIn("Yes", thin)
         self.assertIn("waits for you", wide)
@@ -114,7 +116,8 @@ class Pane(unittest.TestCase):
     def test_a_session_opens_from_its_name(self):
         self.fill(LOOSE)
         self.s.write("sessions.json", {"sessions": [{"id": "s-1", "name": "cart-copy", "active": True, "last": now()}]})
-        links = lambda: [l["press"]["link"] for l in screen(self.s, 78, ["Q2", "sessions"]) if (l.get("press") or {}).get("link")]  # noqa: E731,E741
+        self.s.turn_to("Q2")
+        links = lambda: [l["press"]["link"] for l in screen(self.s, 78, ["sessions"]) if (l.get("press") or {}).get("link")]  # noqa: E731,E741
         self.assertEqual(links(), [])
         self.s.write("settings.json", {"title": "shop", "doors": True})
         self.assertEqual(links(), ["pooltime://session/s-1"] * 2)
@@ -122,10 +125,11 @@ class Pane(unittest.TestCase):
     def test_a_sessions_question_takes_an_answer_here(self):
         self.s.ask("Which card?", ["Compact", "Graph"], 2, "less to read", who="board", key="b:needs:x")
         self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c:toolu_1:0")
-        presses = lambda: [x["press"].get("answer") for x in screen(self.s, 80, ["Q1", "Q2"]) if x.get("press")]  # noqa: E731
-        self.assertEqual(presses()[:2], ["Q1: 1", "Q1: 2"])  # the first question itself is no stop
-        self.assertIn("Q2: 1", presses())  # an open dialog's options can be picked too
-        self.assertIn("kept here until", text(screen(self.s, 80, ["Q2"])))
+        presses = lambda: [x["press"].get("answer") for x in screen(self.s, 80) if x.get("press")]  # noqa: E731
+        self.assertEqual(presses()[:2], ["Q1: 1", "Q1: 2"])  # the open question itself is no stop
+        self.s.turn_to("Q2")
+        self.assertTrue({"Q1: 1", "Q2: 1"} <= set(presses()))  # the first stays open, and an open dialog's options can be picked too
+        self.assertIn("kept here until", text(screen(self.s, 80)))
         self.s.hold("Q2", "There")
         seen = text(screen(self.s, 80))
         self.assertIn("1 question waiting", seen)
@@ -159,16 +163,64 @@ class Pane(unittest.TestCase):
         self.s.hand_over("Q1")
         self.assertIn("On its way", text(screen(self.s, 80)))
 
-    def test_a_session_at_a_prompt_stands_on_top(self):
+    def test_a_session_at_a_prompt_is_counted_on_top_and_pushes_no_question_down(self):
         self.s.write("settings.json", {**self.s.settings(), "doors": True})
         self.s.write("sessions.json", {"sessions": [{"id": "x1", "name": "Shop: cards", "active": False, "prompt": {"what": "Entering worktree", "since": now() - 7200}}]})
         self.s.ask("Which one?", ["A"])
         for columns in (30, 78):
             seen = screen(self.s, columns)
-            self.assertLess(text(seen).index("Entering worktree"), text(seen).index("Which one?"))
+            self.assertLess(text(seen).index("Which one?"), text(seen).index("Entering worktree"))
+            self.assertIn("1 to allow", text(seen[:1]))
             self.assertTrue(all(width("".join(x["t"] for x in r["p"])) <= columns for r in seen), text(seen))
         self.assertIn("1 session stands still until you allow something there", text(seen))
         self.assertIn("pooltime://session/x1", json.dumps(seen))
+
+    def test_what_they_look_at_changes_only_by_what_they_do(self):
+        rows = lambda: text(screen(self.s, 78)).split("\n")  # noqa: E731
+        above = lambda what: (lambda seen: seen[1:next(n for n, x in enumerate(seen) if what in x)])(rows())  # noqa: E731
+        self.s.write("settings.json", {**self.s.settings(), "answers": True, "doors": True})
+        cart = {"id": "c3", "name": "cart", "active": True, "last": now()}
+        self.s.write("sessions.json", {"sessions": [cart]})
+        self.s.ask("From a session?", ["A", "B"], who="cart", key="c3:toolu_1:0")
+        self.s.ask("Mine?", ["C", "D"])
+        self.s.turn_to("Q2")
+        was = above("D")
+        self.s.ask("New?", ["E", "F"])  # one comes in, one can be answered now, a session stands still, a message waits to be sorted
+        self.s.write("sessions.json", {"sessions": [{**cart, "dialogs": ["toolu_1"], "prompt": {"what": "x", "since": now()}}]})
+        self.s.hear("one more thing")
+        self.assertEqual(above("D")[3:], was[3:])
+        self.assertEqual([q["id"] for q in self.s.asked()], ["Q1", "Q2", "Q3"])
+        self.assertEqual(self.s.current()["id"], "Q2")
+        self.s.turn_to("Q3")  # opening another leaves the first as it was
+        self.assertTrue(all(any(x in row for row in rows()) for x in "CDEF"))
+        self.assertEqual(self.s.current()["id"], "Q3")
+        self.s.turn_to("Q2")  # and one open beside it closes
+        self.assertEqual(self.s.placed()["also"], ["Q1"])
+
+    def test_one_that_ends_without_them_leaves_its_line(self):
+        for n in (1, 2, 3):
+            self.s.ask(f"Which {n}?", ["A", "B"])
+        self.s.turn_to("Q2")
+        asked = self.s.read("questions.json", [])
+        asked[1].update(open=False, answer=None, settled="x", answered_at=now())
+        self.s.write("questions.json", asked)
+        seen = text(screen(self.s, 78))
+        self.assertIn("– Which 2?", seen)
+        self.assertIn("no longer needed", seen)
+        self.assertIsNone(self.s.current())  # a number typed now is for no other question
+        self.s.press("1")
+        self.assertEqual(self.s.pressed(), [])
+        self.s.looks_anew()
+        self.assertNotIn("Which 2?", text(screen(self.s, 78)))
+        self.assertEqual(self.s.current()["id"], "Q1")
+
+    def test_their_own_answer_opens_the_next(self):
+        for n in (1, 2, 3):
+            self.s.ask(f"Which {n}?", ["A", "B"])
+        self.s.turn_to("Q2")
+        self.s.press("1")
+        self.assertEqual([q["id"] for q in self.s.pressed()], ["Q2"])
+        self.assertEqual(self.s.current()["id"], "Q3")
 
     def test_down_is_said(self):
         self.s.write("beat.json", {"at": now() - 400})

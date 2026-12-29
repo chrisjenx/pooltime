@@ -37,6 +37,9 @@ def in_dialog(q):
     return q["who"] != "assistant" and ":needs:" not in (q.get("key") or "")
 
 
+GONE_FOR = 600  # how long a question that ended without the owner keeps its place
+
+
 def dialog_id(dialog):
     """As pooltime knows it: a dialog that isn't in its session's conversation has an id of pooltime's own."""
     return re.sub(r"^unwritten-", "unwritten:", dialog)
@@ -568,8 +571,53 @@ class Store:
             return made[-1]["id"]
 
     def asked(self):
-        """The open questions without an answer, those whose answer gets there at once first: `1` is for the first of these."""
-        return sorted((q for q in self.read("questions.json", []) if q["open"] and not q.get("held") and not self.on_its_way(q)), key=lambda q: not self.answerable(q))
+        """The open questions without an answer, each at the place it got in the owner's list: a new one, or one that comes back, is the last."""
+        order = {i: n for n, i in enumerate(self.read("place.json", {}).get("order", []))}
+        return sorted((q for q in self.read("questions.json", []) if q["open"] and not q.get("held") and not self.on_its_way(q)), key=lambda q: order.get(q["id"], len(order)))
+
+    def placed(self):
+        """Where the owner is in the list. What they look at changes only by what they do: a question they answered makes room for the next, one that
+        ended without them stays as a line in its place, and nothing opens by itself but where nothing was open."""
+        place = self.read("place.json", {})
+        ids, order, at, since = [q["id"] for q in self.asked()], place.get("order", []), place.get("at"), None
+        if at not in ids:
+            q = next((q for q in self.read("questions.json", []) if q["id"] == at), None)
+            since = place.get("since") or now()
+            if not q or q.get("given") or q.get("held") or self.on_its_way(q) or now() - since > GONE_FOR:
+                behind = order[order.index(at) + 1:] if at in order and q else []
+                at, since = next((i for i in behind + ids if i in ids), None), None
+        order = [i for i in order if i in ids or i == at]
+        return {"order": order + [i for i in ids if i not in order], "at": at, "also": [i for i in place.get("also", []) if i in ids and i != at], "since": since}
+
+    def current(self):
+        """The question that stands open for the owner: a bare `1` is for this one. None where that one is over and they opened no other yet."""
+        at = self.placed()["at"]
+        return next((q for q in self.asked() if q["id"] == at), None)
+
+    def arrange(self):
+        with self.lock():
+            place = self.placed()
+            if place != self.read("place.json", {}):
+                self.write("place.json", place)
+        return place
+
+    def turn_to(self, qid):
+        """The owner opens a question: the keys are for it now, and what was open stays so. One that is open beside it closes."""
+        self.arrange()
+        with self.lock():
+            place = self.read("place.json", {})
+            if qid in place["also"]:
+                place["also"].remove(qid)
+            elif qid in place["order"] and qid != place["at"]:
+                place.update(also=[*place["also"], *([place["at"]] if place["at"] and not place["since"] else [])], at=qid, since=None)
+            self.write("place.json", place)
+
+    def looks_anew(self):
+        """The owner comes to the session: what ended while they were away needs no line."""
+        with self.lock():
+            place = self.read("place.json", {})
+            if place.get("since"):
+                self.write("place.json", {**place, "at": None, "since": None})
 
     @staticmethod
     def on_its_way(q):
@@ -581,7 +629,7 @@ class Store:
 
     def press(self, text):
         """`Q7: 1`, `Q7: own words`, or a bare `1` for the top question, at the moment it is given."""
-        bare, top = text.strip().rstrip("."), self.asked()[:1]
+        bare, top = text.strip().rstrip("."), [q for q in [self.current()] if q]
         if re.fullmatch("[1-9]", bare):
             if not top or int(bare) > len(top[0]["options"]):
                 return
