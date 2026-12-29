@@ -33,8 +33,10 @@ class Asks(unittest.TestCase):
 
     def test_a_name_with_commas_stays_whole(self):
         self.s.write("sessions.json", {"sessions": [{"name": "we're late, I'm"}, {"name": "we're late"}, {"name": "cards"}]})
-        for value, names in (("we're late, I'm", ["we're late, I'm"]), ("cards, we're late, I'm,new one", ["cards", "we're late, I'm", "new one"]), ("we're late,cards", ["we're late", "cards"]), ("", [])):
+        for value, names in (("we're late, I'm", ["we're late, I'm"]), ("cards, we're late, I'm", ["cards", "we're late, I'm"]), ("new one", ["new one"]), ("we're late,cards", ["we're late", "cards"]), ("", [])):
             self.assertEqual(self.s.names(value), names)
+        with self.assertRaises(Refused):
+            self.s.names("just started, with why")
 
     def test_a_settled_question_does_not_come_back(self):
         ask = lambda key: self.s.ask("Install it?", ["Yes", "No"], who="a", key=key)  # noqa: E731
@@ -137,6 +139,9 @@ esac
         mid, _ = self.s.hear("also make the search faster please, it is slow", source="worker cards")
         d = self.s.sort(mid, {"requests": [{"title": "Faster search", "words": "make the search faster"}], "left_out": [{"quote": "it is slow", "why": "why"}]})[0]["id"]
         self.assertEqual(put(d, "who=cards").returncode, 0)  # the owner asked for it there
+        for job in (a, d):  # it has two jobs now: a part of either is its own, anything else is not
+            self.assertEqual(put(own("A part"), "who=cards", f"parent={job}").returncode, 0)
+        self.assertTrue(put(own("Something else"), "who=cards").returncode)
 
     def test_an_answer_under_a_question_passes_a_stage(self):
         rid = self.one()

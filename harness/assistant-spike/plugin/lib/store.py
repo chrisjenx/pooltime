@@ -324,6 +324,8 @@ class Store:
         for name in names:
             if name == self.settings().get("maker") or "scheduled" in name.lower() or typed == f"worker {name}":
                 continue  # who mends these tools; what runs on a schedule; where the owner asked for it themselves
+            if any(name in r["who"] and (r["parent"] or r["id"]) == top for r in data["requests"] if r["id"] != request["id"]):
+                continue  # a part of one of its jobs, also when the owner gave it several
             had = [r for r in data["requests"] if name in r["who"] and (r["parent"] or r["id"]) != top]
             if had:
                 raise Refused(f"{name} has its job: {had[0]['id']} {had[0]['title']}. One session, one job: start a new session for this. "
@@ -519,7 +521,9 @@ class Store:
         out, rest = [], value.strip(" ,")
         while rest:
             whole = [k for k in known if k and re.match(re.escape(k) + r"\s*(,|$)", rest)]
-            name = max(whole, key=len) if whole else rest.split(",")[0]
+            if not whole and "," in value:  # cut at the comma, a new session's name would become two that nobody has
+                raise Refused(f"No session is called {rest.split(',')[0].strip()!r}. A name with a comma is only known once `sessions list` has the session, a minute after its start: set it then.")
+            name = max(whole, key=len) if whole else rest
             out.append(name.strip())
             rest = rest[len(name):].strip(" ,")
         return out
