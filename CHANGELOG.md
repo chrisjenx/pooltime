@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.80.0](https://github.com/chrisjenx/pooltime/compare/v1.79.0...v1.80.0) (2026-12-29)
+
+
+### Features
+
+* a session's line says the last thing it told you, bright until you saw it ([#532](https://github.com/chrisjenx/pooltime/issues/532)) ([b85a19a](https://github.com/chrisjenx/pooltime/commit/b85a19a1c29c160b07d0ccc0988acbf386deaf31))
+* **app:** allow or deny a session's permission prompt ([#504](https://github.com/chrisjenx/pooltime/issues/504)) ([7ed685d](https://github.com/chrisjenx/pooltime/commit/7ed685d718d701ce604f6916a98c88156adabbc2))
+* **fleet:** a push says what the session needs, not only its name ([#547](https://github.com/chrisjenx/pooltime/issues/547)) ([a794ce4](https://github.com/chrisjenx/pooltime/commit/a794ce4a9944d29eca031b8fd26429d42fed88b6))
+* **fleet:** a session is asked to go after 3 idle days instead of 7 ([#552](https://github.com/chrisjenx/pooltime/issues/552)) ([714b25f](https://github.com/chrisjenx/pooltime/commit/714b25fa0c64b444513cb08030f338d6eaac34bc))
+* **fleet:** a session that did nothing for a week is asked to save its work and go ([#525](https://github.com/chrisjenx/pooltime/issues/525)) ([99e7843](https://github.com/chrisjenx/pooltime/commit/99e7843ca702dcbf779c5e36181b2d4af8a998dd))
+* **fleet:** Allow and Deny a permission prompt in pooltime view ([#503](https://github.com/chrisjenx/pooltime/issues/503)) ([b030199](https://github.com/chrisjenx/pooltime/commit/b030199e86831c11d38cd96bdc981722c86fdf15))
+* **fleet:** cleanup finds folders git no longer knows and projects anywhere on the machine ([#548](https://github.com/chrisjenx/pooltime/issues/548)) ([18b770c](https://github.com/chrisjenx/pooltime/commit/18b770c010b95fad5ef078637e01749072b1f600))
+* **fleet:** cleanup takes old Kotlin/Native toolchains and downloads ([#549](https://github.com/chrisjenx/pooltime/issues/549)) ([33a43be](https://github.com/chrisjenx/pooltime/commit/33a43becf1eda66ee296b1c94313f9f6abbafcfa))
+* **fleet:** cleanup takes the logs, scratch files and memory dumps that builds leave ([#539](https://github.com/chrisjenx/pooltime/issues/539)) ([1b24032](https://github.com/chrisjenx/pooltime/commit/1b2403227332f8c714f468773ac0fe4f393b5055))
+
+
+### Bug Fixes
+
+* **fleet:** a command that saves agent.toml no longer undoes another's change ([#527](https://github.com/chrisjenx/pooltime/issues/527)) ([d123af3](https://github.com/chrisjenx/pooltime/commit/d123af30a29ffa8ef16750053c33d7da745812e0))
+* **fleet:** an Allow or Deny that the session took is no longer reported as not used ([#545](https://github.com/chrisjenx/pooltime/issues/545)) ([a819097](https://github.com/chrisjenx/pooltime/commit/a819097926ad2c5db063e4ef1f7da7546b2a80e7))
+* **fleet:** an open question can still be answered after an update ([#537](https://github.com/chrisjenx/pooltime/issues/537)) ([281c7e5](https://github.com/chrisjenx/pooltime/commit/281c7e50ab0abaf2abca918c5500e716d43670db))
+* **fleet:** dead worktrees no longer stay for weeks ([#538](https://github.com/chrisjenx/pooltime/issues/538)) ([a1a7585](https://github.com/chrisjenx/pooltime/commit/a1a7585c1b088e3372c42c873181991f951335aa))
+* **fleet:** temp folder cleanup no longer stops while Xcode debugs ([#546](https://github.com/chrisjenx/pooltime/issues/546)) ([3fa6602](https://github.com/chrisjenx/pooltime/commit/3fa6602166629fa8294a62101c84cd643a6c37f1))
+* **view:** an open view moves to the new version after an upgrade ([#529](https://github.com/chrisjenx/pooltime/issues/529)) ([ffc1559](https://github.com/chrisjenx/pooltime/commit/ffc1559355622f01752e1510b816d8aafc5e5401))
+
 ## [1.79.0](https://github.com/chrisjenx/pooltime/compare/v1.78.0...v1.79.0) (2026-12-29)
 
 
