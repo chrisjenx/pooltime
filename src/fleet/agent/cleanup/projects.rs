@@ -48,7 +48,7 @@ pub fn used(home: &Path, served: &[PathBuf]) -> Vec<PathBuf> {
         .flatten()
         .collect();
     let mains: BTreeSet<PathBuf> = (folders.iter())
-        .filter_map(|c| main_checkout(c, &look))
+        .filter_map(|c| Some(without_dots(&main_checkout(c, &look)?)))
         .collect();
     let near = |main: &PathBuf| worktrees_of(main).is_some_and(|w| w.iter().all(|p| look(p)));
     mains.into_iter().filter(near).collect()
@@ -61,9 +61,25 @@ fn worktrees_of(main: &Path) -> Option<Vec<PathBuf>> {
         .iter()
         .map(|dir| {
             let text = std::fs::read_to_string(dir.join("gitdir")).ok()?;
-            Some(dir.join(text.trim()))
+            Some(without_dots(&dir.join(text.trim())))
         })
         .collect()
+}
+
+/// `path` with its `..` worked out by its words alone, as git writes them (`worktree add
+/// --relative-paths`): right where no part of it is a link.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 /// `path` lies on the volume of `home`, by the `mounts`, and not in a folder macOS guards, and no
@@ -149,7 +165,7 @@ fn main_checkout(cwd: &Path, look: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     // `<main>/.git/worktrees/<name>`
     let common = gitdir.parent()?.parent()?;
     let linked = gitdir.parent()?.file_name()? == "worktrees" && common.file_name()? == ".git";
-    (linked && look(common) && common.is_dir())
+    (linked && look(&without_dots(common)) && common.is_dir())
         .then(|| common.parent().map(Path::to_path_buf))
         .flatten()
 }
@@ -221,6 +237,13 @@ mod tests {
         worktree(&far, &far.join(".claude/worktrees/w"));
         worktree(&by_wt, &home.join("Documents/by-hand"));
         worktree(&guarded, &home.join("of-guarded"));
+        // With paths relative to each other.
+        let near = other.join(".claude/worktrees/w");
+        worktree(&other, &near);
+        let to = "../../../.claude/worktrees/w/.git\n";
+        std::fs::write(other.join(".git/worktrees/w/gitdir"), to).unwrap();
+        let to = "gitdir: ../../../.git/worktrees/w\n";
+        std::fs::write(near.join(".git"), to).unwrap();
         std::os::unix::fs::symlink(&other, &linked).unwrap();
         let all = [
             far.join("src/gone"),
@@ -234,7 +257,7 @@ mod tests {
         put(".claude-work/.claude.json", &all);
         std::fs::create_dir(home.join(".claude")).unwrap();
         put(".claude.json", &[home.join("no-checkout")]);
-        put("elsewhere/.claude.json", std::slice::from_ref(&other));
+        put("elsewhere/.claude.json", &[near.join("src")]);
         let used = used(&home, &[home.join("elsewhere")]);
         assert_eq!(used, [far, other]);
         assert_eq!(find(&[], &used).len(), 2);
