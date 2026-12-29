@@ -18,7 +18,10 @@ fn nothing_typed_open_said_or_on_its_way_is_lost_to_a_restart() {
     };
     let ctrl = |a: &mut App, c| key(a, KeyCode::Char(c), KeyModifiers::CONTROL, now);
     type Do<'a> = &'a dyn Fn(&mut App);
-    let cases: [(&str, bool, Do); 17] = [
+    let cases: [(&str, bool, Do); 18] = [
+        ("news seen that the server doesn't know of", false, &|a| {
+            a.news.see("s", 1, now)
+        }),
         ("the list", true, &|_| {}),
         ("moved", true, &|a| {
             key(a, KeyCode::Down, KeyModifiers::NONE, now)

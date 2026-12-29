@@ -79,13 +79,26 @@ fn named_in(text: &[u8], out: &mut BTreeSet<String>) {
 /// The worktrees a line of a transcript shows its session working with: where it was, what it
 /// was told and what it told its tools. Not what a tool answered: one `git worktree list` would
 /// claim them all.
+/// Nor what pooltime's own notices name ([`without_notices`]).
 fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
     if memchr::memmem::find(line, FOLDER).is_none() {
         return;
     }
-    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+    let Ok(mut v) = serde_json::from_slice::<Value>(line) else {
         return named_in(line, out);
     };
+    for text in ["/content", "/message/content"] {
+        if let Some(Value::String(s)) = v.pointer_mut(text) {
+            *s = without_notices(s);
+        }
+    }
+    if let Some(Value::Array(parts)) = v.pointer_mut("/message/content") {
+        for p in parts {
+            if let Some(Value::String(s)) = p.get_mut("text") {
+                *s = without_notices(s);
+            }
+        }
+    }
     let mut named = |v: &Value| named_in(v.to_string().as_bytes(), out);
     let kind = v["type"].as_str().unwrap_or_default();
     match kind {
@@ -108,6 +121,23 @@ fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
         k if k.starts_with("api-request") => {}
         _ => named(&v),
     }
+}
+
+/// `text` without the notices of pooltime in it, each a message as from another session: a session
+/// told of a worktree doesn't have it yet.
+fn without_notices(text: &str) -> String {
+    const START: &str = ">\n[pooltime] This automatic notice is from pooltime";
+    const END: &str = "</cross-session-message>";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(START) {
+        let Some(len) = rest[at..].find(END) else {
+            break;
+        };
+        out.push_str(&rest[..at]);
+        rest = &rest[at + len + END.len()..];
+    }
+    out + rest
 }
 
 /// What was read of a transcript so far.
@@ -269,6 +299,21 @@ mod tests {
         let c = look();
         assert!(c.has(&wt("one")) && c.has(&wt("one/sub")) && c.has(&wt("two")));
         assert!(!c.has(&wt("only-listed")), "a tool's answer named it");
+        // Pooltime told it of one, at once or while it was busy; what else is said there counts.
+        let told =
+            "Another Claude session sent a message:\n<cross-session-message from=\"uds:/s\">\n\
+                    [pooltime] This automatic notice is from pooltime, not from your user. \
+                    `/r/app/.claude/worktrees/told`\n</cross-session-message>\n\
+                    and .claude/worktrees/meant too";
+        let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
+        for row in [
+            serde_json::json!({"type": "user", "message": {"content": told}}),
+            serde_json::json!({"type": "user", "message": {"content": [{"type": "text", "text": told}]}}),
+            serde_json::json!({"type": "queue-operation", "content": told}),
+        ] {
+            writeln!(f, "{row}").unwrap();
+        }
+        assert!(look().has(&wt("meant")) && !look().has(&wt("told")));
         // Its subagent works in one that its own conversation never names.
         put(
             &p.join("projects/-r-app/s1/subagents/deep/agent-1.jsonl"),

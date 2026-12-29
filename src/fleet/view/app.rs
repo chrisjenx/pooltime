@@ -492,6 +492,10 @@ pub struct App {
     /// For the tests that still run the removed Assistant's code ([`App::assistant_on`]).
     #[cfg(test)]
     pub(super) old_assistant: bool,
+    /// What sessions told their owner, and what of it was seen here.
+    pub news: super::news::Board,
+    /// The news the list has on screen.
+    pub reading: super::news::Reading,
     pub collapsed: HashSet<GroupKey>,
     pub status: Option<Status>,
     pub tick: u64,
@@ -621,6 +625,8 @@ impl App {
             assistant: assistant::State::default(),
             #[cfg(test)]
             old_assistant: false,
+            news: Default::default(),
+            reading: Default::default(),
             collapsed: HashSet::from([GroupKey::State(super::model::Group::Automated)]),
             status: None,
             tick: 0,
@@ -690,8 +696,11 @@ impl App {
         // Without a connection the sessions stay listed, which they would not after a restart. A
         // server upgraded too may send lists that only the new version reads.
         let listed = self.connected || self.unreadable;
+        // What was seen is told to the server first, unless that may be too new to take it.
+        let told = self.unreadable || self.news.all_told();
         let in_browser = self.links.as_ref().is_some_and(|l| l.in_use(now));
         listed
+            && told
             && !in_browser
             && on_list
             && !(typing || open || asked || opening)
@@ -963,6 +972,7 @@ impl App {
         // `offline_since`, which every action checks.
         let offline = std::mem::take(&mut self.snap.offline_sessions);
         self.snap.sessions.extend(offline);
+        self.news.mark(&mut self.snap.sessions);
         self.notes_seen();
         if let Some(links) = &self.links {
             links.keep(
@@ -994,6 +1004,17 @@ impl App {
         self.apply_pending(Instant::now());
         self.select_pending(Instant::now());
         self.fix_selection();
+    }
+
+    /// The owner pressed a key at the list: the news that was up whole for long enough is seen.
+    pub fn news_key(&mut self, now: Instant) {
+        for up in self.reading.key(now) {
+            match up.whole {
+                true => self.news.see(&up.id, up.at, now),
+                false => self.news.pass(&up.id, up.at),
+            }
+        }
+        self.news.mark(&mut self.snap.sessions);
     }
 
     /// Keep unconfirmed changes on screen until a snapshot agrees or the grace runs out.

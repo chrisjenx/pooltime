@@ -18,6 +18,7 @@ pub mod marks;
 mod mirror;
 pub mod model;
 mod newest;
+pub mod news;
 pub mod pool;
 pub mod presence;
 pub mod relay;
@@ -313,7 +314,10 @@ pub async fn run(
             let _ = tx.send(Msg::Pool(p));
         }))
     });
+    let news = news::Board::default();
     let mut incoming = newest::Incoming::default();
+    incoming.news = news.clone();
+    let teller = tokio::spawn(news::tell(news.clone(), client.clone()));
     let newest = incoming.newest();
     let follower = {
         let (client, tx) = (client.clone(), tx.clone());
@@ -347,6 +351,7 @@ pub async fn run(
     }
     let mut app = App::new(AgentConfig::load(fleet_dir).ok().map(|c| c.machine));
     app.profile = profile.filter;
+    app.news = news.clone();
     links::raise_open_files();
     app.links = links::serve(client.clone()).ok();
     // Copies of media earlier versions downloaded to open in the Mac's apps.
@@ -374,6 +379,7 @@ pub async fn run(
     if let Some(h) = before {
         h.into_app(&mut app);
     }
+    let last = client.clone();
     let tasks = Tasks::from(tokio::runtime::Handle::current());
     let res = tokio::task::spawn_blocking(move || {
         ui_loop(app, client, tasks, tx, (rx, newest), &restart)
@@ -386,6 +392,8 @@ pub async fn run(
     for line in &end.unsent {
         let _ = writeln!(io::stderr(), "{line}");
     }
+    teller.abort();
+    news::tell_last(&news, &last).await;
     follower.abort();
     heartbeat.abort();
     if let Some(t) = pool_task {
@@ -643,6 +651,7 @@ fn ui_turns(
             }
             let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
             paint_links(&hit.links)?;
+            app.reading.drawn(&hit.news, Instant::now());
             if first {
                 io::stdout().write_all(relay::SYNC_END)?;
                 io::stdout().flush()?;
@@ -1102,6 +1111,10 @@ fn act_on(
     moved: &mut bool,
     now: Instant,
 ) -> Action {
+    let key = matches!(&ev, Event::Key(k) if k.kind != KeyEventKind::Release);
+    if key || matches!(ev, Event::Paste(_)) {
+        app.news_key(now);
+    }
     match ev {
         Event::Key(k) if k.kind == KeyEventKind::Release => {
             app.assistant_key_up(k.code);
@@ -1126,10 +1139,12 @@ fn act_on(
         }
         Event::FocusGained => {
             presence::set_focus(Some(true));
+            app.reading.focus(true);
             Action::None
         }
         Event::FocusLost => {
             presence::set_focus(Some(false));
+            app.reading.focus(false);
             Action::None
         }
         _ => Action::None,
@@ -2045,6 +2060,12 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     // An earlier attach of this session that never left is not left beside the new one.
     relay::reap_stuck(&session);
     let own = app.link_ids(s);
+    let (board, profile) = (app.news.clone(), app.profile.clone());
+    let line = news::Line {
+        board: &board,
+        profile: &profile,
+        own: &s.info.session_id,
+    };
     let mut opening = |w: &relay::Waiting| -> io::Result<()> {
         term.draw(|f| ui::render_opening(f, app, s, w))?;
         Ok(())
@@ -2072,8 +2093,12 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         links.as_ref(),
         &own,
         (!local).then_some(&paste as relay::PasteImage),
+        Some(line),
         Some(&mut opening),
     );
+    // Seen there, and nothing of the list was on screen.
+    app.news.mark(&mut app.snap.sessions);
+    app.reading.focus(true);
     let back = Instant::now();
     // A session that ends at once could not be opened: say why instead of flashing back.
     let quick = started.elapsed() < Duration::from_secs(5);
