@@ -283,7 +283,7 @@ def tail_of(path):
     return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:] or (looked[-8:] if asked else []), answered[-8:], flag
 
 
-def unwritten(job, answered):
+def unwritten(job, answered, sid=""):
     """The dialog a session stands at by its own state, where its conversation doesn't have it: Claude Code writes some only once they are answered.
     Not in the first moments (the conversation may be a little behind), nor once it was answered."""
     asked = (job.get("block") or {}).get("questions") if isinstance(job.get("block"), dict) else None
@@ -297,7 +297,11 @@ def unwritten(job, answered):
         return []
     if not asked or old < 90 or any(a["question"] == q["question"] and str(a["at"] or "") >= at for a in answered for q in asked):
         return []
-    return [{"key": "unwritten-" + hashlib.sha256(json.dumps([at, [q["question"] for q in asked]]).encode()).hexdigest()[:10], "questions": asked}]
+    # pooltime's own id for it (src/fleet/claude/unwritten.rs), with `-` for its `:`, as keys here are cut at those. A wrong one is refused there, nothing is sent.
+    names, keys = [q["question"] for q in asked], list(dict.fromkeys(a["key"] for a in answered if a.get("key")))
+    before = next((k for k in reversed(keys) if {a["question"] for a in answered if a.get("key") == k} == set(names)), None)
+    parts = json.dumps([sid, names, before], ensure_ascii=False, separators=(",", ":"))
+    return [{"key": "unwritten-" + hashlib.sha256(parts.encode("utf-8", "replace")).hexdigest()[:24], "questions": asked}]
 
 
 def mark_at(f, offset):
@@ -363,13 +367,16 @@ def takes_answers(home, sid, running):
     return False
 
 
-def straight(dialogs, running):
+def straight(dialogs, running, since=(1, 80)):
     """Whether pooltime can put an answer into the dialog without its hook: from 1.80.0, where one question is all that is open."""
-    if len(dialogs) != 1 or len(dialogs[0]["questions"]) != 1:
-        return False
+    return len(dialogs) == 1 and len(dialogs[0]["questions"]) == 1 and runs(running, since)
+
+
+def runs(running, since):
+    """Whether pooltime's agent here is of that version or a newer one."""
     for _, command in (running or {}).values():
         agent = re.match(r"\S*/slots/(\d+)\.(\d+)\.\d+/pooltime agent run\b", command)
-        if agent and (int(agent[1]), int(agent[2])) >= (1, 80):
+        if agent and (int(agent[1]), int(agent[2])) >= since:
             return True
     return False
 
@@ -407,18 +414,21 @@ def read(ask):
             found["written"] = int(os.path.getmtime(path))
             found["said"], found["dialogs"], found["shown"], found["answered"], found["flag"] = tail_of(path)
             found["said"] = found["said"][-3000:]
-            if not found["dialogs"]:
-                found["dialogs"] = unwritten(job, found["answered"])
-                found["there"] = bool(found["dialogs"])
+            hidden = not found["dialogs"]
+            if hidden:
+                found["dialogs"] = unwritten(job, found["answered"], sid)
             if found["dialogs"]:
                 if all(x.get("looked") for x in found["shown"]):  # it linked none
                     files = lying(cwd)
                     for q in (q for d in found["dialogs"] for q in d["questions"] if isinstance(q, dict)):
                         q["named"] = named_in(q, files)
                 known["ps"] = known.get("ps") or processes()
-                found["takes"] = not found["there"] and takes_answers(home, sid, known["ps"])
-                if found["takes"] is False and not found["there"]:
+                found["takes"] = takes_answers(home, sid, known["ps"])
+                if found["takes"] is False:
                     found["takes"] = straight(found["dialogs"], known["ps"])
+                if hidden:  # pooltime knows such a dialog from 1.81.0
+                    found["takes"] = bool(found["takes"]) and runs(known["ps"], (1, 81))
+                    found["there"] = not found["takes"]
             if ask.get("pictures"):
                 found["messages"], found["lying"] = pictures(path), lying(cwd)
             if not ask.get("name"):

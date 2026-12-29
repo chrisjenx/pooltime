@@ -271,6 +271,9 @@ class Pane:
             for n, words in enumerate(wrap(f"⧉ Copy {again}, and run it in Terminal on {on}{said}:", c - 8)):
                 out.append(line(p("" if first and not n else "    "), p(words), **({"copy": run["text"], "of": q["id"], **({"key": "c"} if first else {})} if not n else {})))
             out += [line(p("      " + r)) for r in shell(run["text"], c - 8)]
+        if q.get("there"):  # said before the choices: as plain text they look like buttons that don't work
+            out += [line(p("    " + r, AMBER)) for r in wrap("You can't pick this one here. Open its session and pick there:", c - 5, 3)]
+            out.append(self.door(who or q["who"], "    ", "open "))
         for n, option in enumerate(q["options"], 1):
             pick = q.get("pick") == n
             keyed = first and n < 10 and not q.get("there")  # its key is drawn before it; a bare number typed answers the first one too
@@ -288,7 +291,7 @@ class Pane:
             out.append(line(p("" if keyed else f"    {n}: "), p(cut("✎ In my own words" if q["options"] else "✎ Answer in my own words", c - 8)), fill=f"{q['id']}: ", **({"key": str(n)} if keyed else {})))
         if q.get("why"):
             out += [line(p("    " + r, dim=True)) for r in wrap(("✦ " if q.get("pick") or not q["options"] else "") + q["why"], c - 5, 3)]
-        if who:
+        if who and not q.get("there"):
             out.append(self.door(who, "    ", "asked by "))
             if not self.store.answerable(q):
                 out += [line(p("    " + r, dim=True)) for r in wrap(self.late(q), c - 5, 3)]
@@ -299,7 +302,7 @@ class Pane:
         if q.get("freed"):
             return "On its way: it gets there in a minute or two."
         if q.get("there"):
-            return "It only takes your answer there: open it above and pick."
+            return "Open its session and pick there."
         if q.get("stuck") and self.store.settings().get("answers"):
             if self.store.frees(q):
                 return "Pick again to change it." if q.get("held") else "Your pick takes a minute or two to get there."

@@ -49,7 +49,7 @@ class Pane(unittest.TestCase):
         self.s.ask("What may it cost?", ["A (Recommended)", "B"], who="check", key="c3:unwritten-1:0", more={"stuck": True, "there": True})
         rows = screen(self.s, 80, opened=[])
         said = text(rows)
-        for words in ("What may it cost?", "• A", "• B", "asked by check", "open it above and pick"):
+        for words in ("What may it cost?", "• A", "• B", "can't pick this one here", "open check"):
             self.assertIn(words, said)
         self.assertNotIn("own words", said)
         self.assertNotIn("1-", said)

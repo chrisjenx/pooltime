@@ -1,9 +1,9 @@
-import base64, json, os, subprocess, sys, tempfile, time, unittest
+import base64, hashlib, json, os, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "plugin", "lib"))
-import collect, remote_read, store as st  # noqa: E402
+sys.path[:0] = [os.path.join(HERE, "..", "plugin", "lib"), os.path.join(HERE, "..", "plugin", "hooks")]
+import board, collect, guard, remote_read, store as st  # noqa: E402
 from store import Store  # noqa: E402
 
 
@@ -231,7 +231,9 @@ class Collect(unittest.TestCase):
         said = [{"question": "What may it cost?", "at": at(10), "answer": "A"}]
         for no, answered in (({**job, "tempo": "active"}, []), ({**job, "needs": "a look"}, []), ({**job, "updatedAt": at(20)}, []), ({**job, "block": None}, []), ({**job, "block": {"questions": "x"}}, []), (job, said)):
             self.assertEqual(remote_read.unwritten(no, answered), [])
-        self.assertTrue(remote_read.unwritten(job, [{**said[0], "at": at(9000)}]))  # the same question, answered before this one
+        before = [{**said[0], "key": "toolu_1", "at": at(9000)}]
+        ids = [remote_read.unwritten(job, a, "s-1")[0]["key"] for a in ([], before)]  # the same question, answered before this one
+        self.assertEqual(ids, ["unwritten-" + hashlib.sha256(x.encode()).hexdigest()[:24] for x in ('["s-1",["What may it cost?"],null]', '["s-1",["What may it cost?"],"toolu_1"]')])
         self.took(session(tempo="blocked", needs=job["needs"], running=["local_agent"], dialogs=found, takes=False, there=True))
         q = self.s.asked()[0]
         self.assertEqual((q["text"], q["options"], q["there"], self.s.frees(q)), ("What may it cost?", ["A", "B"], True, False))
@@ -242,6 +244,24 @@ class Collect(unittest.TestCase):
         self.assertEqual((q["id"], q["key"], q["there"], q["stuck"], q["open"]), ("Q1", "id-cart:t9:0", False, False, True))
         self.took(session(tempo="active"))
         self.assertEqual(self.s.asked(), [])
+
+    def test_a_dialog_only_pooltime_knows_takes_the_pick_under_its_id(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        one = [{"question": "What may it cost?", "options": [{"label": "A"}, {"label": "B"}]}]
+        self.took(session(tempo="blocked", needs="answer: x", dialogs=[{"key": "unwritten-old", "questions": one}], takes=False, there=True))
+        for _ in range(2):  # pooltime is new enough now: the same question, to be picked here
+            self.took(session(tempo="blocked", needs="answer: x", dialogs=[{"key": "unwritten-abc", "questions": one}], takes=True))
+        q = self.s.asked()
+        self.assertEqual([(x["id"], x["key"], x["there"], x["stuck"]) for x in q], [("Q1", "id-cart:unwritten-abc:0", False, False)])
+        self.assertTrue(self.s.answerable(q[0]))
+        self.assertFalse(self.s.frees(q[0]))  # its session is never stopped for it
+        self.assertEqual(board.covers(q[0]), {"session": "id-cart", "dialog": "unwritten:abc"})
+        self.s.hold("Q1", "A")
+        said = self.s.hand_over("Q1")
+        self.assertIn('"dialog": "unwritten:abc"', said)
+        call = {"session": "id-cart", "dialog": "unwritten:abc", "answers": [{"question": "What may it cost?", "picked": ["A"]}]}
+        self.assertIsNone(guard.verdict("mcp__x__fleet_answer", call, self.s, self.s.dir))
+        self.assertTrue(guard.verdict("mcp__x__fleet_answer", {**call, "answers": [{"question": "What may it cost?", "picked": ["B"]}]}, self.s, self.s.dir))
 
     def test_what_a_move_left_behind_is_not_the_session(self):
         names = lambda: [(s["name"], s["machine"]) for s in self.s.read("sessions.json", {"sessions": []})["sessions"]]  # noqa: E731

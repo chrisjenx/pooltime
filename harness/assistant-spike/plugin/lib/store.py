@@ -37,6 +37,11 @@ def in_dialog(q):
     return q["who"] != "assistant" and ":needs:" not in (q.get("key") or "")
 
 
+def dialog_id(dialog):
+    """As pooltime knows it: a dialog that isn't in its session's conversation has an id of pooltime's own."""
+    return re.sub(r"^unwritten-", "unwritten:", dialog)
+
+
 def settled_here(q):
     """Ended by the assistant with a reason, not by the session that asked."""
     return not q["open"] and q.get("settled") not in (None, GONE)
@@ -474,7 +479,7 @@ class Store:
                     self.write("questions.json", asked)
                     return q["id"], False
                 if q["open"] and (key and q.get("key") == key or squash(q["text"]) == squash(text)):
-                    if q.get("there") and key and q["key"] != key and q["key"].split(":")[0] == key.split(":")[0] and in_dialog({"who": who, "key": key}):
+                    if key and q.get("key") and (q.get("there") or ":unwritten-" in q["key"]) and q["key"] != key and q["key"].split(":")[0] == key.split(":")[0] and in_dialog({"who": who, "key": key}):
                         q.update(key=key, there=bool((more or {}).get("there")), stuck=bool((more or {}).get("stuck")))  # its conversation has it now
                         self.write("questions.json", asked)
                         return q["id"], False
@@ -604,7 +609,7 @@ class Store:
     def frees(self, q):
         """Whether a dialog that nothing reaches any more can be closed: a stop ends what runs in its session. Once only, or it could go on for ever."""
         s = next((s for s in self.read("sessions.json", {"sessions": []})["sessions"] if s["id"] == (q.get("key") or "").split(":")[0]), None)
-        return bool(s and self.settings().get("answers") and not s.get("running") and not s.get("prompt") and not q.get("tried") and not q.get("there"))
+        return bool(s and self.settings().get("answers") and not s.get("running") and not s.get("prompt") and not q.get("tried") and ":unwritten-" not in (q.get("key") or ""))
 
     def hold(self, qid, answer):
         with self.lock():
@@ -633,7 +638,7 @@ class Store:
                 q.update(open=False, answer=q.pop("held"), answered_at=now(), given=True)
             self.write("questions.json", asked)
         me = (self.read("collect.json", {}).get("me") or {}).get("id")
-        call = {"session": sid, "dialog": dialog, **({"from": me} if me else {}),
+        call = {"session": sid, "dialog": dialog_id(dialog), **({"from": me} if me else {}),
                 "answers": [{"question": q["text"], **({"picked": [q["answer"]]} if q["answer"] in q["options"] else {"words": q["answer"]})} for q in all_of_it]}
         return (f"The owner answered {', '.join(q['id'] for q in all_of_it)}, which {all_of_it[0]['who']} asked in a dialog that waits. Pass it on now, before anything else: `fleet_answer` with exactly "
                 f"{json.dumps(call, ensure_ascii=False)}. If it says that it wasn't taken, say so in one line. It is no new request.")

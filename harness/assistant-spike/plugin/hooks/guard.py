@@ -286,6 +286,7 @@ def answering(given, store):
     which = str(given.get("session", ""))
     ids = {s["id"] for s in known(store) if which in (s["id"], s["name"], s.get("job"))}
     answers, dialog = given.get("answers"), given.get("dialog")
+    dialog = re.sub(r"^unwritten:", "unwritten-", dialog) if isinstance(dialog, str) else dialog  # as keys have it here
     if given.get("skipped") or set(given) - {"session", "dialog", "from", "answers"}:
         return "Only the session, its dialog, from and the answers: exactly what you were given to send."
     if not ids or not isinstance(answers, list) or not answers:

@@ -2,6 +2,8 @@
 say a second time that a session needs the owner when its question is on this list."""
 import json, os, re, tempfile, time
 
+from store import dialog_id  # noqa: E402
+
 MOST = 200 << 10  # the reader takes 256 KiB
 NEEDS = 300  # characters of a session's `needs` that its key keeps
 TRIED = 300  # seconds an answer handed to its session may take before the wait is the owner's again
@@ -35,7 +37,7 @@ def covers(q):
         return None
     if rest.startswith("needs:"):
         return {"session": sid, "needs": rest[len("needs:"):][:NEEDS]}
-    return {"session": sid, "dialog": rest.rsplit(":", 1)[0]}
+    return {"session": sid, "dialog": dialog_id(rest.rsplit(":", 1)[0])}
 
 
 def board(store):
