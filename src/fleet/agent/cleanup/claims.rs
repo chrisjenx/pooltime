@@ -27,7 +27,32 @@ const SUBAGENT_FOR: Duration = Duration::from_secs(2 * 86_400);
 /// Names of worktrees in a `.claude/worktrees/` (whatever the project: one name too many only
 /// keeps more), each with the ids of the sessions that have it.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Claims(pub BTreeMap<String, BTreeSet<String>>);
+pub struct Claims {
+    /// By what the session itself did.
+    pub own: Names,
+    /// By what subagents did that are quiet by now.
+    pub helpers: Names,
+    /// The sessions that are done and quiet, with nothing left to come back for ([`live::over`]).
+    pub over: BTreeSet<String>,
+    /// The sessions that told their user of something only they can do, and didn't take it back.
+    pub asked: BTreeSet<String>,
+    /// When a session, or a subagent of it, last worked with a worktree (ms since 1970).
+    pub used: BTreeMap<String, u64>,
+}
+
+/// Who has a worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    /// A session that may go on, or that can't be told.
+    Session,
+    /// Only sessions that are done and quiet.
+    Done,
+    /// Only subagents, which are quiet by now.
+    Subagent,
+    Nobody,
+}
+
+pub type Names = BTreeMap<String, BTreeSet<String>>;
 
 impl Claims {
     /// A session has the worktree at `path`. Always for one that isn't in Claude's folder.
@@ -38,13 +63,35 @@ impl Claims {
     /// [`Claims::has`] for a session other than `owner`.
     pub fn has_besides(&self, path: &Path, owner: Option<&str>) -> bool {
         let Some(n) = name_of(path) else { return true };
-        let by = self.0.get(&n).into_iter().flatten();
-        by.into_iter().any(|id| owner != Some(id))
+        let by = |names: &Names| {
+            let mut ids = names.get(&n).into_iter().flatten();
+            ids.any(|id| owner != Some(id))
+        };
+        by(&self.own) || by(&self.helpers)
     }
 
-    fn add(&mut self, session: &str, names: BTreeSet<String>) {
-        for n in names {
-            self.0.entry(n).or_default().insert(session.to_owned());
+    /// Who has the worktree at `path`, by the strongest claim.
+    pub fn by(&self, path: &Path) -> By {
+        let Some(n) = name_of(path) else {
+            return By::Session;
+        };
+        match (self.own.get(&n), self.helpers.get(&n)) {
+            (Some(ids), _) if !ids.is_subset(&self.over) => By::Session,
+            (Some(_), _) => By::Done,
+            (None, Some(_)) => By::Subagent,
+            (None, None) => By::Nobody,
+        }
+    }
+
+    /// When a session last worked with the worktree at `path`, as far as conversations say when.
+    pub fn last_used(&self, path: &Path) -> Option<SystemTime> {
+        let ms = *self.used.get(&name_of(path)?)?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms))
+    }
+
+    fn add(names: &mut Names, session: &str, more: BTreeSet<String>) {
+        for n in more {
+            names.entry(n).or_default().insert(session.to_owned());
         }
     }
 }
@@ -79,7 +126,8 @@ fn named_in(text: &[u8], out: &mut BTreeSet<String>) {
 /// The worktrees a line of a transcript shows its session working with: where it was, what it
 /// was told and what it told its tools. Not what a tool answered: one `git worktree list` would
 /// claim them all.
-/// Nor what pooltime's own notices name ([`without_notices`]).
+/// Nor what pooltime's own notices name, or the news that a subagent or command ended
+/// ([`without_notices`]): it gives a finished subagent's worktree to nobody.
 fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
     if memchr::memmem::find(line, FOLDER).is_none() {
         return;
@@ -123,9 +171,17 @@ fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
     }
 }
 
-/// `text` without the notices of pooltime in it, each a message as from another session: a session
-/// told of a worktree doesn't have it yet.
+/// `text` without the notices of pooltime in it, each a message as from another session, and
+/// without Claude Code's notification it starts with: a session told of a worktree doesn't have it
+/// yet.
 fn without_notices(text: &str) -> String {
+    const TASK: &str = "<task-notification>";
+    const TASK_END: &str = "</task-notification>";
+    let mut text = text;
+    // Several can come at once. One that quotes the end tag leaves its rest, which keeps more.
+    while let (true, Some(end)) = (text.trim_start().starts_with(TASK), text.find(TASK_END)) {
+        text = &text[end + TASK_END.len()..];
+    }
     const START: &str = ">\n[pooltime] This automatic notice is from pooltime";
     const END: &str = "</cross-session-message>";
     let mut out = String::new();
@@ -144,13 +200,59 @@ fn without_notices(text: &str) -> String {
 #[derive(Clone, Default)]
 struct Read {
     upto: u64,
-    names: BTreeSet<String>,
+    seen: Seen,
+}
+
+/// What a conversation says.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Seen {
+    /// The worktrees it worked with, and when last (ms since 1970; 0: it doesn't say).
+    names: BTreeMap<String, u64>,
+    /// `fleet_needs_you` was called and not settled since.
+    asked: bool,
+}
+
+impl Seen {
+    fn line(&mut self, line: &[u8]) {
+        if memchr::memmem::find(line, ASKS).is_some() {
+            if let Some(asked) = asks(line) {
+                self.asked = asked;
+            }
+        }
+        let mut names = BTreeSet::new();
+        worked_with(line, &mut names);
+        if names.is_empty() {
+            return;
+        }
+        // Rows that only repeat where a session once was have no time.
+        let at = serde_json::from_slice::<Value>(line)
+            .ok()
+            .and_then(|v| crate::fleet::claude::state::parse_iso_ms(v.get("timestamp")?.as_str()?));
+        for n in names {
+            let last = self.names.entry(n).or_default();
+            *last = (*last).max(at.unwrap_or(0));
+        }
+    }
+}
+
+/// The tool a session tells its user with that it needs something only they can do.
+const ASKS: &[u8] = b"fleet_needs_you";
+
+/// Whether the call of [`ASKS`] in a line of a transcript asks, or settles what was asked.
+fn asks(line: &[u8]) -> Option<bool> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let parts = v.pointer("/message/content")?.as_array()?;
+    let call = parts.iter().rev().find(|p| {
+        let name = p["name"].as_str().unwrap_or_default();
+        p["type"] == "tool_use" && name.as_bytes().ends_with(ASKS)
+    })?;
+    Some(call["input"]["settled"] != true)
 }
 
 /// Transcripts only grow: each pass reads what is new in them.
 static READ: Mutex<Option<HashMap<PathBuf, Read>>> = Mutex::new(None);
 
-fn names_in(path: &Path) -> std::io::Result<BTreeSet<String>> {
+fn seen_in(path: &Path) -> std::io::Result<Seen> {
     let known = READ
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -166,7 +268,7 @@ fn names_in(path: &Path) -> std::io::Result<BTreeSet<String>> {
     };
     f.seek(SeekFrom::Start(read.upto))?;
     let mut f = std::io::BufReader::with_capacity(1 << 20, f);
-    let mut names = read.names.clone();
+    let mut seen = read.seen.clone();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -174,12 +276,12 @@ fn names_in(path: &Path) -> std::io::Result<BTreeSet<String>> {
         if n == 0 {
             break;
         }
-        worked_with(&line, &mut names);
+        seen.line(&line);
         // A line still being written is read again.
         if line.ends_with(b"\n") {
             read.upto += n as u64;
-            if read.names.len() != names.len() {
-                read.names.clone_from(&names);
+            if read.seen != seen {
+                read.seen.clone_from(&seen);
             }
         }
     }
@@ -187,7 +289,7 @@ fn names_in(path: &Path) -> std::io::Result<BTreeSet<String>> {
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_default()
         .insert(path.to_path_buf(), read);
-    Ok(names)
+    Ok(seen)
 }
 
 /// The worktrees that the sessions `listed` (each id they go by, with the one they are known by)
@@ -207,7 +309,7 @@ pub fn find(
         for (id, text) in &jobs {
             let mut names = BTreeSet::new();
             named_in(text.as_bytes(), &mut names);
-            claims.add(id, names);
+            Claims::add(&mut claims.own, id, names);
         }
         for t in live::transcripts(dir)? {
             let ago = now.duration_since(t.written).unwrap_or_default();
@@ -223,7 +325,20 @@ pub fn find(
                     None => continue,
                 },
             };
-            claims.add(session, names_in(&t.path).ok()?);
+            // One at work now counts like its session.
+            let by = match t.subagent && ago > live::ACTIVITY_WINDOW {
+                true => &mut claims.helpers,
+                false => &mut claims.own,
+            };
+            let seen = seen_in(&t.path).ok()?;
+            for (n, at) in &seen.names {
+                let last = claims.used.entry(n.clone()).or_default();
+                *last = (*last).max(*at);
+            }
+            Claims::add(by, session, seen.names.into_keys().collect());
+            if seen.asked {
+                claims.asked.insert(session.clone());
+            }
         }
     }
     Some(claims)
@@ -322,6 +437,21 @@ mod tests {
         assert!(look().has(&wt("helper")));
         assert!(!look().has_besides(&wt("helper"), Some("s1")));
         assert!(look().has_besides(&wt("helper"), Some("s2")));
+        let by = |over: &str, name: &str| {
+            let mut c = look();
+            c.over.insert(over.to_owned());
+            c.by(&wt(name))
+        };
+        assert_eq!(by("s2", "helper"), By::Session, "it works there now");
+        let helper = p.join("projects/-r-app/s1/subagents/deep/agent-1.jsonl");
+        let hours = SystemTime::now() - Duration::from_secs(4 * 3600);
+        filetime::set_file_mtime(&helper, hours.into()).unwrap();
+        assert_eq!(by("s2", "helper"), By::Subagent);
+        assert_eq!((by("s2", "one"), by("s1", "one")), (By::Session, By::Done));
+        assert_eq!(
+            (by("s2", "left"), by("s2", "with space")),
+            (By::Nobody, By::Session)
+        );
         // For two days after it last worked.
         let helper = p.join("projects/-r-app/s1/subagents/deep/agent-1.jsonl");
         let long_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
@@ -336,12 +466,54 @@ mod tests {
         assert!(look().has(&wt("left")));
         // Not one of Claude's, or a name that can't be told from the text around it.
         assert!(c.has(Path::new("/r/app-2")) && c.has(&wt("with space")));
+        // The news that a subagent or command ended names it, not the session.
+        let one = "<task-notification>\n<worktree>/r/app/.claude/worktrees/ended</worktree>\n\
+                   </task-notification>\n";
+        let news = format!("{one}{one}then .claude/worktrees/next");
+        let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
+        for row in [
+            serde_json::json!({"type": "user", "message": {"content": news}}),
+            serde_json::json!({"type": "queue-operation", "content": news}),
+        ] {
+            writeln!(f, "{row}").unwrap();
+        }
+        assert!(look().has(&wt("next")) && !look().has(&wt("ended")));
         // What was added since, a line half written too.
         let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
         write!(f, "{{\"cwd\":\"/r/app/.claude/worktrees/thr").unwrap();
         assert!(!look().has(&wt("three")));
         writeln!(f, "ee\"}}").unwrap();
         assert!(look().has(&wt("three")) && look().has(&wt("one")));
+    }
+
+    #[test]
+    fn a_conversation_says_when_it_last_used_a_worktree_and_what_it_asked() {
+        let mut seen = Seen::default();
+        let mut say = |row: Value| {
+            seen.line(row.to_string().as_bytes());
+            seen.clone()
+        };
+        let used = |at: &str| {
+            serde_json::json!({"type": "assistant", "timestamp": at, "message": {"content": [
+                {"type": "tool_use", "name": "Bash",
+                 "input": {"command": "git -C /r/app/.claude/worktrees/w status"}}]}})
+        };
+        let ms = |at| crate::fleet::claude::state::parse_iso_ms(at).unwrap();
+        let (first, last) = ("2026-12-01T10:00:00Z", "2026-12-03T10:00:00Z");
+        say(used(last));
+        assert_eq!(say(used(first)).names["w"], ms(last));
+        // Where it once was, with no time.
+        let was = serde_json::json!({"type": "worktree-state", "path": "/r/.claude/worktrees/old"});
+        assert_eq!(say(was).names["old"], 0);
+        let ask = |input: Value| {
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "mcp__fleet__fleet_needs_you", "input": input}]}})
+        };
+        assert!(!say(used(first)).asked);
+        assert!(say(ask(serde_json::json!({"what": "Look at the mock"}))).asked);
+        let about = serde_json::json!({"type": "user", "message": {"content": "fleet_needs_you?"}});
+        assert!(say(about).asked);
+        assert!(!say(ask(serde_json::json!({"settled": true}))).asked);
     }
 
     #[test]

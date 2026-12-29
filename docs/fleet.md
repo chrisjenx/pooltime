@@ -509,6 +509,7 @@ unclaimed_hours = 3               # how long a worktree that no session has sits
 worktree_idle_hours = 24          # ... a merged one that a session still has
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
 local_days = 30                   # ... one with commits only on its local branch (backup ref first)
+stale_days = 3                    # ... but one in a .claude/worktrees/ never longer than this
 subagent_days = 2                 # ... a subagent's never-pushed worktree (backup ref first)
 merged_settle_minutes = 30        # a finished session whose PR merged loses its worktree after this
 gh = true                         # ask gh whether a PR merged at exactly the worktree's HEAD
@@ -4723,20 +4724,31 @@ The agent removes linked git worktrees, never a repo's main checkout, of every p
   them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
   worktrees alone.
 
-How long one must sit untouched first depends on whether a session still has it.
+How long one must sit untouched first depends on whether a session still has it. The time counts from the
+last change to its top folder, its last commit or checkout, or when a session that has it last worked with it,
+whichever is latest.
 
 **No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
 not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
 terminal) and it, or a subagent of it, works in it or named it in a tool call; being in the output of a
-command, as in `git worktree list`, doesn't count, and a subagent's use counts for 2 days after it last
-worked. So does a background session of a Claude Code profile
+command, as in `git worktree list`, or in the news that a subagent or command ended doesn't count, and a
+subagent's use counts for 2 days after it last worked. So does a background session of a Claude Code profile
 the agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7
 days. When any of that, or what programs have open, can't be read, no worktree goes early. A terminal
 session that was closed is not listed any more, and its worktree goes. A subagent's never-pushed
-worktree keeps its limit below, as its session may still take the work over; commits on a detached
-HEAD that nothing else has never go.
+worktree keeps its limit below, as its session may still take the work over, unless that landed; commits
+on a detached HEAD that nothing else has never go.
 
-**A session has it, or it was made by hand:** by removal tiers. The worktree falls under the first that fits:
+**Its work landed, and nobody is at it any more:** also after `unclaimed_hours`. That is so when only
+subagents had it and none of them wrote anything for 3 hours (then also when they did nothing in it), or when the sessions that have it are done or
+stopped and wrote nothing for 3 hours. A session with a pin, a schedule, a question or a flag for you, a board
+or an open pull request, or one being moved, still has its worktree, and so does one where any of that can't be told. A done session whose work
+didn't land keeps its own worktree: Claude Code says `done` after every turn, and a session can't be started
+again once its folder is gone.
+
+**A session has it, or it was made by hand:** by removal tiers. The worktree falls under the first that fits.
+One in a `.claude/worktrees/` never waits longer than `stale_days` (3); the longer limits are for those made by
+hand:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
@@ -4765,9 +4777,12 @@ Whatever the tier, a worktree is removed only when all of these hold:
 - it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
   machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
   `local.properties`) at any depth, and no git-ignored folder that holds a repo or worktree of its
-  own (a `.git`; the search doesn't follow symlinks, and a folder it can't read, or ignored
-  folders too big to search, over a million entries, keep the worktree); other ignored files,
-  such as build output, go with it. `git status` failing counts as changes, and so does git
+  own. What tools make again doesn't count: a `local.properties` that names only SDK folders,
+  `.env.example` and the like, such files inside `node_modules`, and clones whose remotes, on other
+  machines, have all there is in them (no change, stash or commit of their own), nor the checkouts of
+  Swift's package manager. The search
+  doesn't follow symlinks, and a folder it can't read, or ignored folders too big to search, over a
+  million entries, keep the worktree. Other ignored files, such as build output, go with it. `git status` failing counts as changes, and so does git
   failing to say whether the branch was ever pushed;
 - it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
   then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
@@ -4777,7 +4792,7 @@ Whatever the tier, a worktree is removed only when all of these hold:
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
   no process of this user has its working directory inside it (the process list must show the
   agent's own working directory, else it is not trusted) or names it on its command line, no
-  listed session (of any served profile) works in it, and no transcript under a served profile's
+  listed session (of any served profile) works in it (but one that is done with work that landed, above), and no transcript under a served profile's
   `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
   session that started in the main checkout and moved into the worktree; a transcript that only
   mentions the path in text doesn't count; subagents' transcripts do; a transcript that can't be read, or whose end is one
@@ -4804,7 +4819,8 @@ session keeps its worktree. The session stays listed, and its row says
 
 **Abandoned worktrees.** One in a `.claude/worktrees/` that no session has, that nobody changed
 anything in for a day, and that holds something cleanup never deletes (uncommitted changes, commits on
-a detached HEAD, a paused rebase, a `.env`) needs someone to look. The fleet server tells the project's
+a detached HEAD, a paused rebase, a `.env`), or that a move left behind with something that didn't go
+along, needs someone to look. The fleet server tells the project's
 assistant session of it: what each one is, where, and what it holds. The assistant finds out what it is,
 saves what is worth keeping and removes the rest; unsaved work it never throws away without asking you.
 
