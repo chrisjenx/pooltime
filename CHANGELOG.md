@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.81.0](https://github.com/chrisjenx/pooltime/compare/v1.80.0...v1.81.0) (2026-12-29)
+
+
+### Features
+
+* **fleet:** cleanup removes old conversations of sessions that are gone and keeps their text ([#555](https://github.com/chrisjenx/pooltime/issues/555)) ([62f1689](https://github.com/chrisjenx/pooltime/commit/62f16895feedcf89135132d1da23b7997874d2f2))
+
+
+### Bug Fixes
+
+* **fleet:** a clone out of time leaves nothing behind, and an answer that waits says so at once ([#562](https://github.com/chrisjenx/pooltime/issues/562)) ([6caef9b](https://github.com/chrisjenx/pooltime/commit/6caef9b3807c94175ae93d9e45d3d52c59db6b85))
+* **fleet:** a question that isn't in its session's transcript is shown and can be answered ([#565](https://github.com/chrisjenx/pooltime/issues/565)) ([87dc183](https://github.com/chrisjenx/pooltime/commit/87dc183c4909521162780c09d80ff28f4f938165))
+* **fleet:** the permission-prompt hook uses no answer that nobody reads, and its tests no longer hang ([#561](https://github.com/chrisjenx/pooltime/issues/561)) ([c30fa63](https://github.com/chrisjenx/pooltime/commit/c30fa63323a7ca128406dbafb42a0d211538b1c4))
+
 ## [1.80.0](https://github.com/chrisjenx/pooltime/compare/v1.79.0...v1.80.0) (2026-12-29)
 
 
