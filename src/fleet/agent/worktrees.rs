@@ -67,6 +67,8 @@ pub struct Worktree {
     /// Some session on this machine has it, or nobody could tell ([`super::cleanup::claims`],
     /// filled in by a cleanup pass).
     pub claimed: bool,
+    /// Only a subagent worked in it, not the session itself.
+    pub helper_only: bool,
     /// In a project outside the agent's list, and not in a `.claude/worktrees/`: someone may
     /// have made it by hand for good, so it is never removed.
     pub by_hand: bool,
@@ -153,14 +155,19 @@ impl Limits {
         }
     }
 
-    /// How long `wt` must sit untouched. One of Claude's that no session has needs no long wait;
-    /// a subagent's always does: its session may yet take the work over.
+    /// How long `wt` must sit untouched. One of Claude's that no session has needs no long wait.
+    /// A subagent's does, as its session may yet take the work over, unless that landed.
     fn for_worktree(self, wt: &Worktree, tier: Tier) -> Duration {
         let limit = self.of(tier);
-        if wt.claimed || !made_by_claude(&wt.path) || subagent_unpushed(wt) {
-            limit
-        } else {
+        let landed = matches!(tier, Tier::Merged | Tier::UpstreamGone);
+        let left = match landed {
+            true => !wt.claimed || wt.helper_only,
+            false => !wt.claimed && !subagent_unpushed(wt),
+        };
+        if left && made_by_claude(&wt.path) {
             limit.min(self.unclaimed)
+        } else {
+            limit
         }
     }
 
@@ -223,6 +230,11 @@ pub fn stale_lock(wt: &Worktree) -> bool {
         )
 }
 
+/// Its session moved to another machine, and something in it didn't go along.
+fn left_by_move(wt: &Worktree) -> bool {
+    wt.locked && wt.lock_reason.as_deref() == Some(crate::fleet::agent::moves::git::LEFT_LOCK)
+}
+
 /// Why the policy keeps a worktree; empty means it may be removed.
 pub fn keep_reasons(
     wt: &Worktree,
@@ -232,7 +244,11 @@ pub fn keep_reasons(
 ) -> Vec<String> {
     let mut why = Vec::new();
     if wt.locked && !stale_lock(wt) {
-        why.push("locked".to_owned());
+        let why_locked = match left_by_move(wt) {
+            true => LEFT_BY_MOVE,
+            false => "locked",
+        };
+        why.push(why_locked.to_owned());
     }
     if wt.local_files {
         why.push(LOCAL_FILES.to_owned());
@@ -421,7 +437,7 @@ fn inspect(
             "--untracked-files=normal",
         ],
     );
-    let dirty = status.as_deref().is_none_or(dirty_or_local);
+    let dirty = status.as_deref().is_none_or(|s| dirty_or_local(wt, s));
     let ignored_local = match status.as_deref() {
         Some(s) => ignored_dirs_hold_local(wt, s, IGNORED_WALK_BUDGET),
         None => Some(IGNORED_UNSEARCHABLE),
@@ -456,6 +472,7 @@ fn inspect(
         hidden_work: hidden_work(wt),
         by_hand: false,
         claimed: true,
+        helper_only: false,
         has_git: std::fs::symlink_metadata(wt.join(".git")).is_ok(),
         has_upstream,
         head: e.head.clone(),
@@ -471,7 +488,7 @@ fn inspect(
         edited: dirty
             .then(|| last_edited(wt, status.as_deref().unwrap_or_default()))
             .flatten(),
-        local_files: (status.as_deref()).is_some_and(|s| local_files(s).next().is_some()),
+        local_files: (status.as_deref()).is_some_and(|s| local_files(wt, s).next().is_some()),
         uncommitted: status.as_deref().is_none_or(uncommitted),
         path: e.path.clone(),
         branch: e.branch,
@@ -486,11 +503,8 @@ fn inspect(
 /// Whether `git status --porcelain --ignored=matching` output means the worktree must be kept:
 /// any change or untracked file, or a git-ignored file that holds this machine's own setup or
 /// secrets (`.env*`, local Claude settings, `local.properties`), which removal would lose.
-fn dirty_or_local(status: &str) -> bool {
-    status
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .any(|l| l.strip_prefix("!! ").is_none_or(is_local_file))
+fn dirty_or_local(wt: &Path, status: &str) -> bool {
+    uncommitted(status) || local_files(wt, status).next().is_some()
 }
 
 /// Whether `git status --porcelain --ignored=matching` output lists a change or untracked file.
@@ -500,12 +514,13 @@ fn uncommitted(status: &str) -> bool {
 }
 
 /// The files of this machine's own that git ignores, in that output.
-fn local_files(status: &str) -> impl Iterator<Item = &str> {
+fn local_files<'a>(wt: &'a Path, status: &'a str) -> impl Iterator<Item = &'a str> {
     let ignored = status.lines().filter_map(|l| l.strip_prefix("!! "));
-    ignored.filter(|p| is_local_file(p))
+    ignored.filter(|p| is_local_file(p) && !only_sdk_paths(&wt.join(p)))
 }
 
 /// Keep reasons for work `git status` doesn't show.
+pub const LEFT_BY_MOVE: &str = "locked: its session moved away and something here didn't go along";
 pub const LOCAL_FILES: &str = "ignored files of this machine's own (.env or the like)";
 pub const HALFWAY: &str = "in the middle of a rebase, merge or bisect";
 pub const OVERLOOKED: &str = "git overlooks changes to some of its files";
@@ -639,10 +654,16 @@ fn ignored_dirs_hold_local(wt: &Path, status: &str, budget: usize) -> Option<&'s
     None
 }
 
-/// A `.git` or machine-local file in `dir` or below it (see [`ignored_dirs_hold_local`]).
+/// How many repos in its git-ignored folders are looked into before the worktree is kept.
+const IGNORED_REPOS: usize = 50;
+
+/// A `.git` or machine-local file in `dir` or below it (see [`ignored_dirs_hold_local`]), but for
+/// clones with nothing of their own ([`only_a_clone`]) and what installed packages bring along.
 fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
     let mut stack = vec![dir.to_path_buf()];
+    let mut repos = 0;
     while let Some(d) = stack.pop() {
+        let package = d.iter().any(|c| c == "node_modules");
         let Ok(rd) = std::fs::read_dir(&d) else {
             return Some(IGNORED_UNSEARCHABLE);
         };
@@ -662,7 +683,14 @@ fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
                 return Some(IGNORED_UNSEARCHABLE);
             };
             let rel = e.path();
-            if name == ".git" || is_local_file(&rel.to_string_lossy()) {
+            if name == ".git" {
+                repos += 1;
+                if repos > IGNORED_REPOS || !ft.is_dir() || !only_a_clone(&d) {
+                    return Some(IGNORED_HOLDS);
+                }
+                continue;
+            }
+            if !package && is_local_file(&rel.to_string_lossy()) && !only_sdk_paths(&rel) {
                 return Some(IGNORED_HOLDS);
             }
             if ft.is_dir() {
@@ -673,10 +701,50 @@ fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
     None
 }
 
+/// The repo at `dir` has nothing that its remotes don't: no change or untracked file, no commit
+/// (in its history either), stash or worktree of its own. False when any of it can't be told.
+fn only_a_clone(dir: &Path) -> bool {
+    let none = |args: &[&str]| git_out(dir, args).is_some_and(|s| s.trim().is_empty());
+    let git = dir.join(".git");
+    // Without a `HEAD` git would answer for the worktree around it.
+    git.join("HEAD").is_file()
+        && std::fs::symlink_metadata(git.join("worktrees")).is_err()
+        && std::fs::symlink_metadata(git.join("modules")).is_err()
+        && hidden_work(dir).is_none()
+        && none(&["status", "--porcelain", "--untracked-files=all"])
+        && none(&["for-each-ref", "refs/stash"])
+        && none(&[
+            "rev-list",
+            "--max-count=1",
+            "HEAD",
+            "--branches",
+            "--reflog",
+            "--not",
+            "--remotes",
+        ])
+}
+
+/// A `local.properties` that only says where this machine has its SDKs, as Android's tools write
+/// it by themselves.
+fn only_sdk_paths(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "local.properties")
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && std::fs::read_to_string(path).is_ok_and(|text| {
+            let mut lines = text.lines().map(str::trim);
+            lines.all(|l| {
+                let key = l.split('=').next().unwrap_or_default().trim();
+                l.is_empty() || l.starts_with('#') || matches!(key, "sdk.dir" | "ndk.dir")
+            })
+        })
+}
+
+/// Named like a file of this machine's own: not `.env.example` and the like, which show what one
+/// looks like.
 fn is_local_file(path: &str) -> bool {
     let path = path.trim_end_matches('/');
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.starts_with(".env")
+    let sample = [".example", ".sample", ".template"];
+    (name.starts_with(".env") && !sample.iter().any(|s| name.ends_with(s)))
         || name == "CLAUDE.local.md"
         || name == "local.properties"
         || path.ends_with(".claude/settings.local.json")
@@ -757,7 +825,7 @@ fn last_edited(wt: &Path, status: &str) -> Option<SystemTime> {
         .iter()
         .flatten()
         .flat_map(|l| l.split('\0').filter(|f| !f.is_empty()))
-        .chain(local_files(status))
+        .chain(local_files(wt, status))
         .filter_map(|f| {
             let path = wt.join(f);
             let there = path.ancestors().take_while(|p| p.starts_with(wt));
@@ -771,8 +839,8 @@ fn last_edited(wt: &Path, status: &str) -> Option<SystemTime> {
 const ABANDONED_AFTER: Duration = Duration::from_secs(86_400);
 
 /// What a worktree that no session has holds, so that cleanup never removes it by itself: someone
-/// has to look. Empty when it isn't abandoned (used, locked, touched in the last day, or one that
-/// goes by its idle limit).
+/// has to look. Empty when it isn't abandoned (used, locked by anything but a move that left it,
+/// touched in the last day, or one that goes by its idle limit).
 pub fn abandoned(wt: &Worktree, in_use: bool, now: SystemTime) -> Vec<String> {
     let quiet = wt.touched.is_some()
         && wt
@@ -780,7 +848,8 @@ pub fn abandoned(wt: &Worktree, in_use: bool, now: SystemTime) -> Vec<String> {
             .is_some_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= ABANDONED_AFTER);
     let left = !wt.claimed && !in_use && quiet;
     // Without a `.git` of its own, git would answer whoever looks for the main checkout.
-    if !left || wt.by_hand || !wt.has_git || (wt.locked && !stale_lock(wt)) {
+    let locked = wt.locked && !stale_lock(wt) && !left_by_move(wt);
+    if !left || wt.by_hand || !wt.has_git || locked {
         return Vec::new();
     }
     // Without its idle time, what is left are the reasons that don't pass by waiting.
@@ -796,6 +865,7 @@ pub fn recheck(wt: &Worktree) -> Option<Worktree> {
         .map(|w| Worktree {
             by_hand: wt.by_hand,
             claimed: wt.claimed,
+            helper_only: wt.helper_only,
             ..w
         })
 }
@@ -1071,6 +1141,7 @@ pub(crate) mod tests {
             hidden_work: None,
             by_hand: false,
             claimed: true,
+            helper_only: false,
         }
     }
 
@@ -1383,12 +1454,15 @@ pub(crate) mod tests {
 
     #[test]
     fn status_lines_decide_dirty_or_local() {
-        assert!(!dirty_or_local(""));
-        assert!(!dirty_or_local("!! target/\n!! node_modules/\n"));
-        assert!(dirty_or_local("!! target/\n!! .env\n"));
-        assert!(dirty_or_local(" M src/a.rs\n!! target/\n"));
-        assert!(dirty_or_local("M  src/a.rs"));
-        assert!(dirty_or_local("?? new.txt\n"));
+        assert!(!dirty_or_local(Path::new("/r"), ""));
+        assert!(!dirty_or_local(
+            Path::new("/r"),
+            "!! target/\n!! node_modules/\n"
+        ));
+        assert!(dirty_or_local(Path::new("/r"), "!! target/\n!! .env\n"));
+        assert!(dirty_or_local(Path::new("/r"), " M src/a.rs\n!! target/\n"));
+        assert!(dirty_or_local(Path::new("/r"), "M  src/a.rs"));
+        assert!(dirty_or_local(Path::new("/r"), "?? new.txt\n"));
     }
 
     #[test]
@@ -1413,6 +1487,134 @@ pub(crate) mod tests {
         // A folder that can't be read, a quoted name or a vanished folder: kept.
         assert_eq!(search("!! gone/\n"), Some(IGNORED_UNSEARCHABLE));
         assert_eq!(search("!! \"we\\tird/\"\n"), Some(IGNORED_UNSEARCHABLE));
+    }
+
+    #[test]
+    fn what_tools_make_again_is_no_file_of_the_machines_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().canonicalize().unwrap();
+        let put = |rel: &str, text: &str| {
+            std::fs::create_dir_all(wt.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(wt.join(rel), text).unwrap();
+        };
+        let kept = |status: &str| {
+            dirty_or_local(&wt, status)
+                || ignored_dirs_hold_local(&wt, status, IGNORED_WALK_BUDGET).is_some()
+        };
+        put("local.properties", "## by the IDE\n\nsdk.dir=/sdk\n");
+        put("x/src/deploy/.env.example", "KEY=");
+        put("x/src/local.properties", "sdk.dir = /sdk\nndk.dir=/ndk\n");
+        put("x/node_modules/pkg/.claude/settings.local.json", "{}");
+        assert!(!kept("!! local.properties\n!! .env.example\n!! x/\n"));
+        // With anything else in it, or one that can't be read, it is.
+        put("local.properties", "sdk.dir=/sdk\napi.key=abc\n");
+        assert!(kept("!! local.properties\n") && kept("!! gone/local.properties\n"));
+        put("x/src/.env", "KEY=abc");
+        assert!(kept("!! x/\n"));
+        std::fs::remove_file(wt.join("x/src/.env")).unwrap();
+
+        // A clone goes as long as its remote has all there is in it.
+        let origin = wt.join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        g(&origin, &["init", "-q"]);
+        std::fs::write(origin.join("a"), "a").unwrap();
+        g(&origin, &["add", "a"]);
+        g(&origin, &["commit", "-q", "-m", "base"]);
+        let made = |n: &str| {
+            let dir = wt.join("x/clones").join(n);
+            std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+            g(
+                &wt,
+                &[
+                    "clone",
+                    "-q",
+                    origin.to_str().unwrap(),
+                    dir.to_str().unwrap(),
+                ],
+            );
+            dir
+        };
+        made("clean");
+        assert!(!kept("!! x/\n"));
+        type Change = (&'static str, fn(&Path));
+        let changes: [Change; 7] = [
+            ("untracked", |d| std::fs::write(d.join("new"), "n").unwrap()),
+            ("changed", |d| std::fs::write(d.join("a"), "b").unwrap()),
+            ("local-file", |d| {
+                std::fs::write(d.join(".git/info/exclude"), ".env\n").unwrap();
+                std::fs::write(d.join(".env"), "KEY=abc").unwrap();
+            }),
+            ("commit", |d| {
+                g(d, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+            }),
+            ("dropped-commit", |d| {
+                g(d, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+                g(d, &["reset", "-q", "--hard", "HEAD~1"]);
+            }),
+            ("stash", |d| {
+                std::fs::write(d.join("a"), "b").unwrap();
+                g(d, &["stash", "-q"]);
+            }),
+            ("no-remote", |d| {
+                g(d, &["remote", "remove", "origin"]);
+            }),
+        ];
+        for (name, change) in changes {
+            let d = made(name);
+            change(&d);
+            assert!(kept("!! x/\n"), "{name}");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+        std::fs::create_dir_all(wt.join("x/broken/.git")).unwrap();
+        assert!(kept("!! x/\n"));
+    }
+
+    #[test]
+    fn somebody_hears_of_what_a_move_left_behind() {
+        let now = SystemTime::now();
+        let locked = |why: Option<&str>| Worktree {
+            path: "/r/app/.claude/worktrees/w".into(),
+            claimed: false,
+            touched: Some(now - 2 * DAY),
+            locked: true,
+            lock_reason: why.map(str::to_owned),
+            ..safe()
+        };
+        let left = locked(Some(crate::fleet::agent::moves::git::LEFT_LOCK));
+        assert_eq!(abandoned(&left, false, now), [LEFT_BY_MOVE]);
+        assert_eq!(
+            keep_reasons(&left, false, Some(9 * DAY), &limits()),
+            [LEFT_BY_MOVE]
+        );
+        assert!(abandoned(&locked(None), false, now).is_empty());
+        assert!(abandoned(&locked(Some("on a usb disk")), false, now).is_empty());
+    }
+
+    #[test]
+    fn a_finished_subagents_landed_worktree_goes_after_hours() {
+        let landed = Worktree {
+            path: "/r/app/.claude/worktrees/agent-a834c138fe4670ddf".into(),
+            has_upstream: Some(false),
+            helper_only: true,
+            ..safe()
+        };
+        let hours = |h: u32| Some(DAY / 24 * h);
+        assert!(!keep_reasons(&landed, false, hours(2), &limits()).is_empty());
+        assert!(keep_reasons(&landed, false, hours(4), &limits()).is_empty());
+        // The session itself works with it, or its work hasn't landed.
+        let had = Worktree {
+            helper_only: false,
+            ..landed.clone()
+        };
+        assert!(!keep_reasons(&had, false, hours(4), &limits()).is_empty());
+        let not_landed = Worktree {
+            in_default: false,
+            merged: false,
+            unpushed: true,
+            ..landed
+        };
+        assert!(!keep_reasons(&not_landed, false, hours(47), &limits()).is_empty());
+        assert!(keep_reasons(&not_landed, false, hours(49), &limits()).is_empty());
     }
 
     #[test]
@@ -1462,6 +1664,7 @@ pub(crate) mod tests {
             "node_modules/",
             "build/out.env.txt",
             ".claude/settings.json",
+            "deploy/.env.example",
         ] {
             assert!(!is_local_file(drop), "{drop}");
         }

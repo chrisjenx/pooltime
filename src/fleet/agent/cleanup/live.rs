@@ -237,6 +237,21 @@ pub fn active(s: &SessionInfo) -> bool {
         || s.needs.is_some()
 }
 
+/// Done or stopped, with nothing left that it or its user may come back for: no pin, schedule,
+/// question or open pull request, and nothing running. It has its worktree no longer. Claude Code
+/// says `done` after every turn, so whoever asks also looks at how long it has been quiet. What
+/// can't be told counts as something left.
+pub fn over(s: &SessionInfo) -> bool {
+    let landed = |state: &str| matches!(state, "merged" | "closed");
+    s.finished()
+        && !active(s)
+        && !s.pinned
+        && s.scheduled == Some(false)
+        && s.needs_you.is_none()
+        && s.prs.iter().all(|p| landed(&p.state))
+        && s.pr.iter().all(|p| landed(&p.state))
+}
+
 /// `inner` is `outer` or inside it, as given or resolved (a symlinked home must still match).
 pub fn inside(inner: &Path, outer: &Path) -> bool {
     if inner.starts_with(outer) {
@@ -288,6 +303,10 @@ impl Snapshot {
                 continue;
             }
             let own = owner.is_some_and(|o| o.session_id == s.session_id);
+            // Its transcript, below, still says when it last did something here.
+            if !own && over(s) {
+                continue;
+            }
             if !own {
                 return Some(format!("session {:?} works in it", s.name));
             }
@@ -637,5 +656,52 @@ mod tests {
         assert!(!lock_stale(Some("on a usb disk"), &dead), "no pid: never");
         assert!(!lock_stale(None, &dead));
         assert!(pid_alive(std::process::id()));
+    }
+
+    #[test]
+    fn a_session_is_over_only_with_nothing_left_to_come_back_for() {
+        use crate::fleet::proto::PrInfo;
+        let pr = |state: &str| PrInfo {
+            state: state.into(),
+            ..PrInfo::default()
+        };
+        let done = SessionInfo {
+            scheduled: Some(false),
+            prs: vec![pr("merged"), pr("closed")],
+            ..session("s1", "/w/a", SessionState::Done)
+        };
+        assert!(over(&done));
+        let left: [fn(&mut SessionInfo); 8] = [
+            |s| s.state = SessionState::Working,
+            |s| s.state = SessionState::Blocked,
+            |s| s.status = Some(SessionStatus::Busy),
+            |s| s.pinned = true,
+            |s| s.scheduled = Some(true),
+            |s| s.scheduled = None,
+            |s| s.needs = Some("an answer".into()),
+            |s| s.prs[0].state = "open".into(),
+        ];
+        for (i, change) in left.iter().enumerate() {
+            let mut s = done.clone();
+            change(&mut s);
+            assert!(!over(&s), "case {i}");
+        }
+        let mut unknown = done.clone();
+        unknown.prs[1].state = String::new();
+        assert!(!over(&unknown));
+        // Its folder is in use only while its transcript is new.
+        let now = SystemTime::now();
+        let mut snap = Snapshot {
+            sessions: Some(vec![done]),
+            ..quiet()
+        };
+        assert_eq!(snap.why_live(Path::new("/w/a"), None, now), None);
+        snap.transcripts = Some(vec![TranscriptHit {
+            session_id: "s1".into(),
+            project_dir: "-w-a".into(),
+            cwds: Some(vec![]),
+            written: now,
+        }]);
+        assert!(snap.why_live(Path::new("/w/a"), None, now).is_some());
     }
 }

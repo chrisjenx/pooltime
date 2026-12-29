@@ -27,7 +27,14 @@ const SUBAGENT_FOR: Duration = Duration::from_secs(2 * 86_400);
 /// Names of worktrees in a `.claude/worktrees/` (whatever the project: one name too many only
 /// keeps more), each with the ids of the sessions that have it.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Claims(pub BTreeMap<String, BTreeSet<String>>);
+pub struct Claims {
+    /// By what the session itself did.
+    pub own: Names,
+    /// By what its subagents did.
+    pub helpers: Names,
+}
+
+pub type Names = BTreeMap<String, BTreeSet<String>>;
 
 impl Claims {
     /// A session has the worktree at `path`. Always for one that isn't in Claude's folder.
@@ -38,13 +45,32 @@ impl Claims {
     /// [`Claims::has`] for a session other than `owner`.
     pub fn has_besides(&self, path: &Path, owner: Option<&str>) -> bool {
         let Some(n) = name_of(path) else { return true };
-        let by = self.0.get(&n).into_iter().flatten();
-        by.into_iter().any(|id| owner != Some(id))
+        let by = |names: &Names| {
+            let mut ids = names.get(&n).into_iter().flatten();
+            ids.any(|id| owner != Some(id))
+        };
+        by(&self.own) || by(&self.helpers)
     }
 
-    fn add(&mut self, session: &str, names: BTreeSet<String>) {
-        for n in names {
-            self.0.entry(n).or_default().insert(session.to_owned());
+    /// No session itself has the worktree at `path`, only subagents of one.
+    pub fn only_helpers(&self, path: &Path) -> bool {
+        name_of(path).is_some_and(|n| !self.own.contains_key(&n) && self.helpers.contains_key(&n))
+    }
+
+    /// Without what the sessions `over` had.
+    pub fn without(mut self, over: &BTreeSet<String>) -> Self {
+        for names in [&mut self.own, &mut self.helpers] {
+            names.retain(|_, ids| {
+                ids.retain(|id| !over.contains(id));
+                !ids.is_empty()
+            });
+        }
+        self
+    }
+
+    fn add(names: &mut Names, session: &str, more: BTreeSet<String>) {
+        for n in more {
+            names.entry(n).or_default().insert(session.to_owned());
         }
     }
 }
@@ -79,7 +105,8 @@ fn named_in(text: &[u8], out: &mut BTreeSet<String>) {
 /// The worktrees a line of a transcript shows its session working with: where it was, what it
 /// was told and what it told its tools. Not what a tool answered: one `git worktree list` would
 /// claim them all.
-/// Nor what pooltime's own notices name ([`without_notices`]).
+/// Nor what pooltime's own notices name, or the news that a subagent or command ended
+/// ([`without_notices`]): it gives a finished subagent's worktree to nobody.
 fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
     if memchr::memmem::find(line, FOLDER).is_none() {
         return;
@@ -123,9 +150,16 @@ fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
     }
 }
 
-/// `text` without the notices of pooltime in it, each a message as from another session: a session
-/// told of a worktree doesn't have it yet.
+/// `text` without the notices of pooltime in it, each a message as from another session, and
+/// without Claude Code's notification it starts with: a session told of a worktree doesn't have it
+/// yet.
 fn without_notices(text: &str) -> String {
+    const TASK: &str = "<task-notification>";
+    const TASK_END: &str = "</task-notification>";
+    let text = match text.rfind(TASK_END) {
+        Some(end) if text.trim_start().starts_with(TASK) => &text[end + TASK_END.len()..],
+        _ => text,
+    };
     const START: &str = ">\n[pooltime] This automatic notice is from pooltime";
     const END: &str = "</cross-session-message>";
     let mut out = String::new();
@@ -207,7 +241,7 @@ pub fn find(
         for (id, text) in &jobs {
             let mut names = BTreeSet::new();
             named_in(text.as_bytes(), &mut names);
-            claims.add(id, names);
+            Claims::add(&mut claims.own, id, names);
         }
         for t in live::transcripts(dir)? {
             let ago = now.duration_since(t.written).unwrap_or_default();
@@ -223,7 +257,11 @@ pub fn find(
                     None => continue,
                 },
             };
-            claims.add(session, names_in(&t.path).ok()?);
+            let by = match t.subagent {
+                true => &mut claims.helpers,
+                false => &mut claims.own,
+            };
+            Claims::add(by, session, names_in(&t.path).ok()?);
         }
     }
     Some(claims)
@@ -322,6 +360,10 @@ mod tests {
         assert!(look().has(&wt("helper")));
         assert!(!look().has_besides(&wt("helper"), Some("s1")));
         assert!(look().has_besides(&wt("helper"), Some("s2")));
+        assert!(look().only_helpers(&wt("helper")) && !look().only_helpers(&wt("one")));
+        let over = |id: &str| look().without(&[id.to_owned()].into());
+        assert!(!over("s1").has(&wt("helper")) && !over("s1").has(&wt("one")));
+        assert!(over("s2").has(&wt("helper")) && over("s2").has(&wt("one")));
         // For two days after it last worked.
         let helper = p.join("projects/-r-app/s1/subagents/deep/agent-1.jsonl");
         let long_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
@@ -336,6 +378,18 @@ mod tests {
         assert!(look().has(&wt("left")));
         // Not one of Claude's, or a name that can't be told from the text around it.
         assert!(c.has(Path::new("/r/app-2")) && c.has(&wt("with space")));
+        // The news that a subagent or command ended names it, not the session.
+        let news = "<task-notification>\n<result>see </task-notification></result>\n<worktree>\
+                    /r/app/.claude/worktrees/ended</worktree>\n</task-notification>\n\
+                    then .claude/worktrees/next";
+        let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
+        for row in [
+            serde_json::json!({"type": "user", "message": {"content": news}}),
+            serde_json::json!({"type": "queue-operation", "content": news}),
+        ] {
+            writeln!(f, "{row}").unwrap();
+        }
+        assert!(look().has(&wt("next")) && !look().has(&wt("ended")));
         // What was added since, a line half written too.
         let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
         write!(f, "{{\"cwd\":\"/r/app/.claude/worktrees/thr").unwrap();
