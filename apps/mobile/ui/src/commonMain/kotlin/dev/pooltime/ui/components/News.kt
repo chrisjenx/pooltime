@@ -33,10 +33,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -44,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import dev.pooltime.core.notify.NewsAlert
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.SessionNews
@@ -57,6 +63,8 @@ import kotlinx.coroutines.delay
 /** Test tags: a row's news, and the strip on its session's own screen. */
 const val NEWS_TEXT = "news-text"
 const val NEWS_STRIP = "news-strip"
+
+private val FADE = 32.dp
 
 /** Who is told what news is on screen; null where nobody reads (previews). */
 val LocalNewsReader = staticCompositionLocalOf<NewsReader?> { null }
@@ -123,7 +131,14 @@ fun NewsStrip(session: String, news: SessionNews, modifier: Modifier = Modifier)
     val scroll = rememberScrollState()
     Column(modifier.fillMaxWidth().testTag(NEWS_STRIP)) {
         Row(Modifier.padding(horizontal = Spacing.edge, vertical = Spacing.m)) {
-            Box(Modifier.weight(1f).alignByBaseline().heightIn(max = windowShare(0.3f, max = Dp.Infinity)).verticalScroll(scroll)) {
+            // It fades out where there is more to scroll to.
+            val fade = MaterialTheme.colorScheme.background
+            val fades = Modifier.drawWithContent {
+                drawContent()
+                val from = size.height - FADE.toPx()
+                if (scroll.canScrollForward) drawRect(Brush.verticalGradient(listOf(Color.Transparent, fade), startY = from, endY = size.height), Offset(0f, from))
+            }
+            Box(Modifier.weight(1f).alignByBaseline().then(fades).heightIn(max = windowShare(0.3f, max = Dp.Infinity)).verticalScroll(scroll)) {
                 Text(news.text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
             }
             Text(
@@ -153,6 +168,8 @@ fun Cue(data: SnackbarData) {
     val news = (data.visuals as? NewsVisuals)?.news ?: return Snackbar(data)
     Snackbar(
         Modifier.padding(Spacing.m),
+        // Large text needs the width.
+        actionOnNewLine = LocalDensity.current.fontScale > 1.3f,
         action = {
             TextButton(data::performAction, colors = ButtonDefaults.textButtonColors(contentColor = SnackbarDefaults.actionColor)) { Text("Open") }
         },

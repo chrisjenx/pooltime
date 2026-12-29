@@ -27,11 +27,11 @@ use super::needs_you::AGENTS;
 use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use super::push::watch::info_busy;
-use super::told_news::Told;
+use super::told_news::{Doing, Told};
 use crate::fleet::proto::{
-    capability, server_capability, Automated, Command, CommandResult, FlagSource, FleetSession,
-    MachineInfo, MachineReport, Moving, NeedsYou, Placement, QueuedCommand, SessionInfo, ShellWait,
-    Snapshot, StartOn, With,
+    capability, server_capability, ActivityKind, Automated, Command, CommandResult, FlagSource,
+    FleetSession, MachineInfo, MachineReport, Moving, NeedsYou, Placement, QueuedCommand,
+    SessionInfo, ShellWait, Snapshot, StartOn, With,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -592,12 +592,22 @@ impl Registry {
                 let text = r.info.detail.as_deref().unwrap_or_default();
                 let has_text = !text.trim().is_empty();
                 let id = r.info.session_id.clone();
-                (id, info_busy(r.info), asks_owner(r.info), has_text)
+                let kind = r.info.activity.as_ref().map(|a| a.kind);
+                // Claude Code may go on saying that it works after its turn.
+                let rests = matches!(kind, Some(ActivityKind::Idle | ActivityKind::Scheduled));
+                let busy = info_busy(r.info) && !rests;
+                let doing = Doing {
+                    busy,
+                    turn: busy && kind != Some(ActivityKind::Background),
+                    asks: asks_owner(r.info),
+                    has_text,
+                };
+                (id, doing)
             })
             .collect();
-        for (id, busy, asks, has_text) in rows {
+        for (id, doing) in rows {
             let told = self.news.get_mut(&id);
-            if told.is_some_and(|t| t.reported(busy, asks, has_text)) {
+            if told.is_some_and(|t| t.reported(doing)) {
                 self.note_news(&id);
             }
         }

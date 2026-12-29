@@ -1210,8 +1210,8 @@ pub fn badge_rgb(name: &str) -> Option<(u8, u8, u8)> {
 
 /// First row of the list window: the selected line sits mid-screen once the list outgrows the
 /// screen, and the end of the list scrolls up `SCROLL_PAD` lines clear of the input.
-/// The first line shown of `total` in `height`, with the selected row, which is on the lines from
-/// `selected` to `last`, all in view.
+/// Of `total` lines in `height`; the selected row is on those from `selected` to `last`, and all
+/// of it is in view.
 pub fn scroll_offset(selected: usize, last: usize, total: usize, height: usize) -> usize {
     if total <= height {
         return 0;

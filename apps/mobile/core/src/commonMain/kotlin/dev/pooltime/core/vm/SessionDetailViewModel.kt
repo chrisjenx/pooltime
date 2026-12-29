@@ -436,9 +436,10 @@ class SessionDetailViewModel(
     @kotlin.concurrent.Volatile
     private var offlineNow = false
 
-    /** Follow the live transcript while the screen is visible (only the device's copy while offline). */
+    /** Sees the session's news while its screen is open. */
     private var newsOpened: Job? = null
 
+    /** Follow the live transcript while the screen is visible (only the device's copy while offline). */
     fun startTranscript() {
         visible = true
         newsOpened?.cancel()

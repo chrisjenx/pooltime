@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::client::Client;
-use super::escapes::{pieces, reply_kind};
-use super::model::{glyph, plain, truncate, ProfileFilter};
+use super::escapes::{pieces, reply_kind, whole_len};
+use super::model::{glyph, plain, ProfileFilter};
 use super::ui::GREY;
 use crate::fleet::proto::{FleetSession, SessionInfo, Snapshot};
 
@@ -44,8 +44,7 @@ pub fn unseen(s: &SessionInfo) -> bool {
 struct Mark {
     /// Up to when.
     seen: u64,
-    /// Up to when it had its turn on a session's bottom row, or was cut in the list: it doesn't
-    /// come up there again.
+    /// Up to when it had its turn on a session's bottom row, cut: it doesn't come up there again.
     passed: u64,
     /// When the server is to be told.
     due: Option<Instant>,
@@ -170,6 +169,15 @@ impl Board {
         own.or_else(|| b.listed.iter().find(shows)).cloned()
     }
 
+    /// Session `id` was opened: what it told so far is seen, also what was cut elsewhere.
+    fn opened(&self, id: &str, now: Instant) {
+        let listed = |s: &&SessionInfo| s.session_id == id;
+        let at = self.lock().listed.iter().find(listed).and_then(of);
+        if let Some((_, at, _)) = at {
+            self.see(id, at, now);
+        }
+    }
+
     /// The news of `id` as listed now, unless it was seen or had its turn.
     fn still(&self, id: &str) -> Option<SessionInfo> {
         let b = self.lock();
@@ -252,11 +260,6 @@ impl Reading {
         self.away = !on;
     }
 
-    /// Nothing of the list is on screen.
-    pub fn clear(&mut self) {
-        self.up.clear();
-    }
-
     /// A key was pressed: what was up for long enough to be read.
     pub fn key(&mut self, now: Instant) -> Vec<Up> {
         let read = |(_, since): &(Up, Instant)| now.saturating_duration_since(*since) >= READ;
@@ -280,13 +283,14 @@ pub fn cut(text: &str, width: usize) -> String {
     out
 }
 
-/// The start of `text` that fits `width` columns.
+/// The start of `text` that fits `width` columns, measured as the terminal does: what follows a
+/// character can make it wider (`⚠️`) or join it to the one before.
 fn head(text: &str, width: usize) -> &str {
-    let mut used = 0;
-    let end = text.char_indices().find(|(_, c)| {
-        used += c.width().unwrap_or(0);
-        used > width
-    });
+    if text.is_ascii() {
+        return &text[..text.len().min(width)];
+    }
+    let wide = |(i, c): &(usize, char)| text[..i + c.len_utf8()].width() > width;
+    let end = text.char_indices().find(wide);
     &text[..end.map_or(text.len(), |(i, _)| i)]
 }
 
@@ -321,6 +325,8 @@ pub fn pressed(data: &[u8]) -> bool {
         _ if p[0] == 0x1b && reply_kind(p).is_some() => false,
         Some(b"I" | b"O") => false,
         Some(rest) if rest.starts_with(b"<") => false,
+        // A status report, such as of a change to light or dark colours.
+        Some(rest) if rest.starts_with(b"?") && rest.ends_with(b"n") => false,
         Some(rest) => !rest.windows(2).any(|w| w == b":3"),
         None => true,
     })
@@ -353,7 +359,12 @@ pub(super) struct Bottom<'a> {
     away: bool,
     opened: bool,
     size: (u16, u16),
+    /// When what was typed in last ended inside a sequence: the next read may be its rest.
+    split: Option<Instant>,
 }
+
+/// How long after a read that ended inside a sequence the next one is taken for its rest.
+const SPLIT: Duration = Duration::from_millis(100);
 
 /// How often the news is drawn again over what the session draws.
 const DRAW_EVERY: Duration = Duration::from_millis(100);
@@ -367,6 +378,7 @@ impl<'a> Bottom<'a> {
             away: false,
             opened: false,
             size: (0, 0),
+            split: None,
         }
     }
 
@@ -390,10 +402,7 @@ impl<'a> Bottom<'a> {
     pub fn turn(&mut self, now: Instant, (rows, cols): (u16, u16)) -> Option<Result<Vec<u8>, ()>> {
         let board = self.line.board;
         if !std::mem::replace(&mut self.opened, true) {
-            // What it told before is seen by its being opened.
-            if let Some((_, at, _)) = board.still(self.line.own).as_ref().and_then(of) {
-                board.see(self.line.own, at, now);
-            }
+            board.opened(self.line.own, now);
         }
         let resized = std::mem::replace(&mut self.size, (rows, cols)) != (rows, cols);
         // One stays until it was seen, also when a newer comes.
@@ -430,7 +439,7 @@ impl<'a> Bottom<'a> {
         let mut room = usize::from(cols).saturating_sub(2);
         let mut out = format!("\x1b7\x1b[{rows};1H\x1b[0m\x1b[2K  ");
         if s.session_id != self.line.own {
-            let name = truncate(&plain(&s.name), NAME_MAX.min(room / 2));
+            let name = cut(&plain(&s.name), NAME_MAX.min(room / 2));
             let glyph = glyph(s, 0);
             if let ratatui::style::Color::Rgb(r, g, b) = GREY {
                 out.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
@@ -445,6 +454,10 @@ impl<'a> Bottom<'a> {
 
     /// `data` was typed in while the session was on the screen.
     pub fn typed(&mut self, data: &[u8], now: Instant) {
+        let rest = (self.split.take()).is_some_and(|t| now.saturating_duration_since(t) < SPLIT);
+        if whole_len(data) < data.len() {
+            self.split = Some(now);
+        }
         for p in pieces(data).filter(|p| matches!(*p, b"\x1b[I" | b"\x1b[O")) {
             self.away = p == b"\x1b[O";
             if let Some(o) = &mut self.on {
@@ -452,11 +465,13 @@ impl<'a> Bottom<'a> {
             }
         }
         let read = |o: &&OnRow| now.saturating_duration_since(o.since) >= READ;
-        if self.away || !pressed(data) {
+        // The rest of a terminal's long reply looks like text.
+        if self.away || rest || !pressed(data) {
             return;
         }
         if let Some(o) = self.on.as_ref().filter(read) {
-            match o.up.whole {
+            // Its own is in the conversation above, too.
+            match o.up.whole || o.up.id == self.line.own {
                 true => self.line.board.see(&o.up.id, o.up.at, now),
                 false => self.line.board.pass(&o.up.id, o.up.at),
             }
@@ -528,6 +543,10 @@ mod tests {
             assert_eq!(got, want, "{text:?} after {taken} in {width}");
             assert!(second.width() <= width);
         }
+        // A sign made an emoji by what follows it is two columns wide.
+        assert_eq!(two_lines("⚠️ no", 0, 4), ("⚠️".into(), "no".into(), true));
+        assert_eq!(cut("⚠️⚠️⚠️", 5), "⚠️⚠️…");
+        assert_eq!(cut("👩‍💻👩‍💻", 3), "👩‍💻…");
         assert_eq!(cut("日本語", 5), "日本…");
         assert_eq!(cut("日本語", 4), "日…");
         assert_eq!(cut("abc", 3), "abc");
@@ -558,6 +577,7 @@ mod tests {
             "\x1b[?62;4c",
             "\x1b[12;40R",
             "\x1b[97;1:3u",
+            "\x1b[?997;1n",
             "\x1b]11;rgb:0000/0000/0000\x1b\\",
         ] {
             assert!(!pressed(no.as_bytes()), "{no:?}");
@@ -754,6 +774,53 @@ mod tests {
         b.listed(&two, t);
         let first = row.turn(t, (4, 60));
         assert_eq!(shown(first, 60), "  It works", "its own first");
+    }
+
+    #[test]
+    fn opening_a_session_and_a_key_there_see_its_own_news_also_where_it_was_cut() {
+        let (t, all) = (Instant::now(), ProfileFilter::All);
+        let b = Board::default();
+        b.listed(&list(vec![session("own", LONG, 5, false)]), t);
+        // Cut on another session's bottom row before.
+        b.pass("own", 5);
+        let mut row = line(&b, &all);
+        assert!(row.turn(t, (4, 40)).is_none());
+        assert_eq!(b.due(t, true), [("own".to_owned(), 5)]);
+        b.listed(&list(vec![session("own", LONG, 6, false)]), t);
+        assert!(shown(row.turn(t, (4, 40)), 40).ends_with('…'));
+        row.typed(b"x", t + secs(5));
+        assert_eq!(b.due(t + secs(5), true), [("own".to_owned(), 6)]);
+    }
+
+    #[test]
+    fn a_wide_name_leaves_the_news_its_room() {
+        let (t, all) = (Instant::now(), ProfileFilter::All);
+        let b = Board::default();
+        let mut s = session("a", "It works", 5, false);
+        s.info.name = "日本語日本語日本語日本語日本語".into();
+        b.listed(&list(vec![s]), t);
+        let got = shown(line(&b, &all).turn(t, (4, 40)), 40);
+        assert_eq!(got, "  ✻ 日本語日本語日本語…  It works");
+    }
+
+    #[test]
+    fn the_rest_of_a_reply_read_in_two_is_no_key() {
+        let (t, all) = (Instant::now(), ProfileFilter::All);
+        let b = Board::default();
+        b.listed(&list(vec![session("a", "It works", 5, false)]), t);
+        let mut row = line(&b, &all);
+        row.turn(t, (4, 60));
+        row.typed(b"\x1b]11;rgb:0000/", t + secs(6));
+        row.typed(b"0000/0000\x1b\\", t + secs(6));
+        assert_eq!(b.due(t + secs(6), true), []);
+        // A lone Esc is one, and so is what is typed after it.
+        row.typed(b"\x1b", t + secs(7));
+        assert_eq!(b.due(t + secs(7), true), [("a".to_owned(), 5)]);
+        b.listed(&list(vec![session("a", "more", 6, false)]), t);
+        row.turn(t + secs(7), (4, 60));
+        row.typed(b"\x1b", t + secs(8));
+        row.typed(b"x", t + secs(13));
+        assert_eq!(b.due(t + secs(13), true), [("a".to_owned(), 6)]);
     }
 
     #[test]

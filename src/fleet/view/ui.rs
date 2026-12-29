@@ -1115,7 +1115,7 @@ fn pr_line(pr: &PrInfo, width: usize) -> Line<'static> {
 }
 
 /// What the peek box shows above the reply line. `dismissed`: its flag is, and can be taken back.
-/// The peek's lines, and how many it takes to show the session's news whole when that is unseen.
+/// Also how many lines it takes to show the session's news whole, when that is unseen.
 fn peek_body(
     s: &FleetSession,
     dismissed: bool,
@@ -1150,6 +1150,11 @@ fn peek_body(
     match summary(s) {
         t if t.is_empty() && told.is_some() => {}
         t if t.is_empty() => lines.extend(wrap_code(&s.info.name, width)),
+        // Not of one piece with what it told.
+        t if unseen.is_some() => {
+            let doing = wrap_code(&t, width).into_iter();
+            lines.extend(doing.map(|l| l.patch_style(grey())));
+        }
         t => lines.extend(wrap_code(&t, width)),
     }
     for pr in &s.info.prs {

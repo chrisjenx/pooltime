@@ -1327,7 +1327,7 @@ fn dismiss_flag(
 /// `POST /fleet/v1/sessions/{id}/news`: the owner saw the session's news, up to the one told at
 /// `seen`. The server's own, as for a flag; fine when that was seen already.
 async fn see_news(
-    state: &FleetState,
+    state: &Shared,
     session_id: &str,
     body: &[u8],
 ) -> Result<CommandOutcome, ApiError> {
@@ -1335,7 +1335,12 @@ async fn see_news(
     let row = state.registry().listed(session_id, Instant::now());
     let row =
         row.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no machine has that session"))?;
-    state.see_news(&row.info.session_id, req.seen).await;
+    // To its end also when the caller hangs up: shown as seen, it must not go to a phone.
+    let (state, id) = (state.clone(), row.info.session_id);
+    let seen = tokio::spawn(async move { state.see_news(&id, req.seen).await });
+    if let Err(e) = seen.await {
+        tracing::warn!("news that was seen may still go to a phone: {e}");
+    }
     Ok(CommandOutcome {
         machine: row.machine,
         result: crate::fleet::proto::CommandResult {

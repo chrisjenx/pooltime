@@ -1853,7 +1853,7 @@ fn pump(
         if let Some(b) = news.as_mut() {
             if out.waiting() || notice.is_some() || pasting.is_some() {
                 b.hidden();
-            } else {
+            } else if !out.mid_frame(now) {
                 let (rows, cols) = screen.screen().size();
                 match b.turn(now, (rows.get(), cols.get())) {
                     Some(Ok(bytes)) => out.overlay(&bytes)?,
@@ -2332,7 +2332,12 @@ struct Shown {
     links: Option<Relink>,
     /// See [`Hold::on_view_screen`].
     on_view_screen: bool,
+    /// Since when the child is inside a synchronized frame of its own.
+    frame: Option<Instant>,
 }
+
+/// How long a frame the child began is waited for: one that isn't ended by then never is.
+const FRAME_MAX: Duration = Duration::from_secs(1);
 
 impl Shown {
     /// `hold`: the session is not shown until the first hold ends, then after these bytes.
@@ -2345,7 +2350,14 @@ impl Shown {
             cap: Capture::open(),
             links: links.map(|t| Relink::new(t.clone(), dim(24, 24), dim(80, 80))),
             on_view_screen: false,
+            frame: None,
         }
+    }
+
+    /// Whether the child is in the middle of a frame: what is drawn into it would end it early,
+    /// and show it half done.
+    fn mid_frame(&self, now: Instant) -> bool {
+        (self.frame).is_some_and(|t| now.saturating_duration_since(t) < FRAME_MAX)
     }
 
     fn point(&mut self, b: &[u8]) -> Vec<u8> {
@@ -2397,6 +2409,7 @@ impl Shown {
     fn rehold(&mut self, lead: &[u8]) {
         self.pending = Some([SYNC_BEGIN, lead].concat());
         self.holding = true;
+        self.frame = None;
         self.carry.clear();
         if let Some(r) = self.links.as_mut() {
             r.restart();
@@ -2427,6 +2440,13 @@ impl Shown {
     fn show(&mut self, buf: Vec<u8>) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());
+        }
+        for p in pieces(&buf) {
+            match p {
+                SYNC_BEGIN => self.frame = Some(Instant::now()),
+                SYNC_END => self.frame = None,
+                _ => {}
+            }
         }
         let buf = if self.on_view_screen {
             without_screen_switches(&buf)
@@ -4491,6 +4511,24 @@ mod tests {
         wait_until(|| bottom() == "own again");
         std::fs::write(&end, "").unwrap();
         joined(h).unwrap();
+    }
+
+    /// Nothing is drawn into a frame of the session's that came in part.
+    #[test]
+    fn a_frame_is_open_from_its_start_to_its_end_and_not_for_ever() {
+        let out = pipe();
+        let mut s = Shown::new(out.w.as_raw_fd(), None, None);
+        let now = Instant::now;
+        assert!(!s.mid_frame(now()));
+        s.pass(b"a\x1b[?2026l\x1b[?2026hb\x1b[?20").unwrap();
+        assert!(s.mid_frame(now()));
+        assert!(!s.mid_frame(now() + FRAME_MAX));
+        s.pass(b"26").unwrap();
+        assert!(s.mid_frame(now()));
+        s.pass(b"lc").unwrap();
+        assert!(!s.mid_frame(now()));
+        s.pass(b"\x1b[?2026hd\x1b[?2026l").unwrap();
+        assert!(!s.mid_frame(now()));
     }
 
     /// The helper gives up: its reason comes back as how the attach ended.

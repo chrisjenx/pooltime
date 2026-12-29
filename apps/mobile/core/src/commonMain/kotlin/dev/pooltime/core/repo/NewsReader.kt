@@ -35,7 +35,7 @@ class NewsReader(
     /** News seen by opening its session, which that screen shows until it was there long enough to read. */
     val held: StateFlow<Map<String, SessionNews>> = _held.asStateFlow()
 
-    /** The sessions whose rows are listed on screen now: their news needs no banner. */
+    /** The sessions in the sections that are open on the list now, scrolled to or not: their news needs no banner. */
     var listed: Set<String> = emptySet()
 
     /** The app is in front ([on]), or not any more. What it shows appears anew then. */

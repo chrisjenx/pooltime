@@ -34,8 +34,25 @@ pub struct Told {
     over: bool,
     /// Whether a turn, or work it started, ran when the session was last reported.
     busy: bool,
+    /// Whether a turn ran then.
+    turn: bool,
+    /// A turn began since, while work the session started before still ran.
+    again: bool,
     /// Whether it waited for an answer then.
     asks: bool,
+}
+
+/// What a session was reported to be doing.
+#[derive(Clone, Copy)]
+pub struct Doing {
+    /// A turn, or work it started, runs.
+    pub busy: bool,
+    /// A turn runs.
+    pub turn: bool,
+    /// It asks its owner something.
+    pub asks: bool,
+    /// It has a text of its own to show.
+    pub has_text: bool,
 }
 
 impl Told {
@@ -57,6 +74,8 @@ impl Told {
             over: false,
             // Its own turn told it, whatever the last report says.
             busy: true,
+            turn: true,
+            again: false,
             asks,
         }
     }
@@ -82,15 +101,24 @@ impl Told {
         !std::mem::replace(&mut self.over, true)
     }
 
-    /// The session was reported `busy` or not, asking its owner something or not, and with a
-    /// text of its own or not. Its next prompt, its question and its result are newer than this.
-    /// Whether anything changes.
-    pub fn reported(&mut self, busy: bool, asks: bool, has_text: bool) -> bool {
+    /// The session was reported `doing` this. Its next prompt, its question and its result are
+    /// newer than this. While work it started goes on, the end of the turn that told this is no
+    /// result yet, but that of a later turn is. Whether anything changes.
+    pub fn reported(&mut self, doing: Doing) -> bool {
+        let Doing {
+            busy,
+            turn,
+            asks,
+            has_text,
+        } = doing;
+        let before = (self.busy, self.turn, self.again, self.asks);
         let prompt = busy && !self.busy && !self.asks;
-        let result = !busy && self.busy && !asks && has_text;
+        let ended = (!busy && self.busy) || (!turn && self.turn && self.again);
+        let result = ended && !asks && has_text;
         let question = asks && !self.asks;
-        let changed = (busy, asks) != (self.busy, self.asks);
-        (self.busy, self.asks) = (busy, asks);
+        self.again |= turn && !self.turn && self.busy && !self.asks;
+        (self.busy, self.turn, self.asks) = (busy, turn, asks);
+        let changed = before != (self.busy, self.turn, self.again, self.asks);
         let outdated = (prompt || result || question) && self.outdate();
         changed || outdated
     }
@@ -101,13 +129,17 @@ impl Told {
     }
 
     /// As the views get it: all that is unseen as one, the newest first, or what was seen last.
+    /// None of it is left out, as seeing this is seeing all of it.
     pub fn shown(&self) -> Option<SessionNews> {
         if self.is_done() {
             return None;
         }
         let text = match self.unseen.is_empty() {
             true => self.last.text.clone(),
-            false => gate::joined(self.unseen.iter().rev().map(|l| l.text.as_str())),
+            false => {
+                let texts: Vec<_> = self.unseen.iter().rev().map(|l| l.text.as_str()).collect();
+                texts.join(" · ")
+            }
         };
         Some(SessionNews {
             text,
@@ -128,7 +160,7 @@ impl FleetState {
 
     /// The owner saw the news of `session_id` up to that of `at`: every view shows it so, and
     /// what of it waits to go to a phone doesn't go.
-    pub async fn see_news(&self, session_id: &str, at: u64) {
+    pub(super) async fn see_news(&self, session_id: &str, at: u64) {
         if self.registry().see_news(session_id, at) {
             self.keep_news();
             self.bump();
@@ -200,8 +232,35 @@ mod tests {
         assert_eq!(text(&again), is("two", false));
     }
 
-    /// `busy`, `asks` and `has_text` of one report.
+    /// `busy`, `asks` and `has_text` of one report, with no work of its own in the background.
     type Reported = (bool, bool, bool);
+
+    fn doing(busy: bool, turn: bool, asks: bool, has_text: bool) -> Doing {
+        Doing {
+            busy,
+            turn,
+            asks,
+            has_text,
+        }
+    }
+
+    #[test]
+    fn a_later_turns_result_is_newer_while_background_work_goes_on() {
+        let mut t = Told::new(None, "news", false);
+        t.see(t.at());
+        // The turn that told it ends, and its background work goes on.
+        t.reported(doing(true, false, false, true));
+        t.reported(doing(true, false, false, true));
+        assert_eq!(text(&t), is("news", true));
+        // A later turn: until that ends, there is nothing newer.
+        t.reported(doing(true, true, false, true));
+        assert_eq!(text(&t), is("news", true));
+        let mut silent = t.clone();
+        t.reported(doing(true, false, false, true));
+        assert_eq!(text(&t), None);
+        silent.reported(doing(true, false, false, false));
+        assert_eq!(text(&silent), is("news", true));
+    }
 
     #[test]
     fn seen_news_goes_for_something_newer_and_unseen_news_waits_for_the_owner() {
@@ -234,8 +293,8 @@ mod tests {
             let mut seen = unseen.clone();
             seen.see(seen.at());
             for (busy, asks, has_text) in reports {
-                unseen.reported(*busy, *asks, *has_text);
-                seen.reported(*busy, *asks, *has_text);
+                unseen.reported(doing(*busy, *busy && !*asks, *asks, *has_text));
+                seen.reported(doing(*busy, *busy && !*asks, *asks, *has_text));
             }
             assert_eq!(text(&unseen), is("news", false), "{what}");
             assert_eq!(seen.shown().is_none(), newer, "{what}");
@@ -249,9 +308,18 @@ mod tests {
     fn news_told_at_a_question_outlasts_its_answer() {
         let mut t = Told::new(None, "news", true);
         t.see(t.at());
-        t.reported(false, true, false);
-        t.reported(true, false, false);
+        t.reported(doing(false, false, true, false));
+        t.reported(doing(true, true, false, false));
         assert_eq!(text(&t), is("news", true));
+    }
+
+    #[test]
+    fn all_that_is_unseen_shows_however_long() {
+        let texts = ["a".repeat(900), "b".repeat(900)];
+        let one = Told::new(None, &texts[0], false);
+        let two = Told::new(Some(&one), &texts[1], false);
+        let all = format!("{} · {}", texts[1], texts[0]);
+        assert_eq!(text(&two), is(&all, false));
     }
 
     #[test]

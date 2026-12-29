@@ -442,6 +442,13 @@ fn news_whole_on_screen_is_seen_by_a_key_and_cut_news_only_in_the_peek() {
         peek.contains("Running the unit tests on the simulator"),
         "{peek}"
     );
+    let buf = rendered(&a, 80, 60);
+    let colour = |text: &str| {
+        let (x, y) = find_below(&buf, text, 35);
+        buf[(x, y)].fg
+    };
+    let doing = colour("Running the unit tests on the simulator");
+    assert_eq!((colour("twice, then"), doing), (Color::Reset, GREY));
     let t = t + Duration::from_secs(10);
     a.reading.drawn(&up(&a, 60), t);
     a.news_key(t + Duration::from_secs(5));
