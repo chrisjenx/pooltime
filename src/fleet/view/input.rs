@@ -22,6 +22,19 @@ impl Input {
         self.text.is_empty()
     }
 
+    /// What [`Self::yank`] puts back.
+    pub fn killed(&self) -> &str {
+        &self.killed
+    }
+
+    /// Nothing typed, with `killed` to put back.
+    pub fn after(killed: String) -> Input {
+        Input {
+            killed,
+            ..Input::EMPTY
+        }
+    }
+
     /// Replace the text; the cursor goes to the end.
     pub fn set(&mut self, text: &str) {
         self.text = text.to_owned();

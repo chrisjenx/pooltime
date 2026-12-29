@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 use crate::view_ends::View;
 
 /// A fleet server whose lists are what `lists` is sent.
-async fn fleet(first: Snapshot, lists: broadcast::Sender<Snapshot>) -> String {
+pub(crate) async fn fleet(first: Snapshot, lists: broadcast::Sender<Snapshot>) -> String {
     fn event(s: &Snapshot) -> String {
         format!(
             "event: snapshot\ndata: {}\n\n",
@@ -35,7 +35,7 @@ async fn fleet(first: Snapshot, lists: broadcast::Sender<Snapshot>) -> String {
     url
 }
 
-fn session(machine: &str, id: &str, claude: &str) -> FleetSession {
+pub(crate) fn session(machine: &str, id: &str, claude: &str) -> FleetSession {
     FleetSession {
         machine: machine.into(),
         info: SessionInfo {

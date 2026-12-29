@@ -482,13 +482,18 @@ fn service_line(sup: Option<&SupervisorState>, supervised: Option<bool>) -> Stri
 /// This binary (canonical path) and how it was installed.
 pub fn this_install() -> anyhow::Result<(PathBuf, Method)> {
     let exe = crate::fsutil::command_bin().context("locating the pooltime binary")?;
+    let method = install_method(&exe);
+    Ok((exe, method))
+}
+
+/// How the binary at `exe` (canonical path) was installed.
+pub fn install_method(exe: &Path) -> Method {
     let cargo_bin = std::env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| crate::config::home_dir().map(|h| h.join(".cargo")))
         .map(|c| c.join("bin"));
-    let method = detect(&exe, cargo_bin.as_deref(), &dir_writable);
-    Ok((exe, method))
+    detect(exe, cargo_bin.as_deref(), &dir_writable)
 }
 
 /// The latest release's tag (`v1.2.3`), from `POOLTIME_RELEASES_API` or GitHub.

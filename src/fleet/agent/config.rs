@@ -1024,22 +1024,20 @@ impl AgentConfig {
     /// Waits up to [`LOCK_WAIT`] for another command to let go, then fails: a command that holds it must not
     /// leave this one hanging without a word. `None` when the folder isn't there (`load` then says what is wrong).
     pub fn lock(fleet_dir: &Path) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
-        Self::lock_for(fleet_dir, LOCK_WAIT)
+        Self::lock_within(fleet_dir, LOCK_WAIT)
     }
 
-    fn lock_for(
+    /// [`Self::lock`], waiting `wait` at most.
+    pub fn lock_within(
         fleet_dir: &Path,
         wait: std::time::Duration,
     ) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
         if !fleet_dir.is_dir() {
             return Ok(None);
         }
-        let path = fleet_dir.join("agent.toml.lock");
         let until = std::time::Instant::now() + wait;
         loop {
-            match crate::fsutil::FileLock::try_acquire(&path)
-                .with_context(|| format!("lock {}", path.display()))?
-            {
+            match Self::try_lock(fleet_dir)? {
                 Some(lock) => return Ok(Some(lock)),
                 None if std::time::Instant::now() >= until => anyhow::bail!(
                     "another pooltime command is changing agent.toml; nothing was changed"
@@ -1048,10 +1046,53 @@ impl AgentConfig {
             }
         }
     }
+
+    /// The lock if nobody holds it now, else `None`, with no wait: for the running agent, which must never stand
+    /// still for a command. The folder has to be there.
+    pub fn try_lock(fleet_dir: &Path) -> anyhow::Result<Option<crate::fsutil::FileLock>> {
+        let path = fleet_dir.join("agent.toml.lock");
+        crate::fsutil::FileLock::try_acquire(&path)
+            .with_context(|| format!("lock {}", path.display()))
+    }
+
+    /// Change `agent.toml` as it is now: lock, read it again, let `change` set what that command is about and
+    /// nothing else, write it, and give back what was written. A command that read its config earlier and
+    /// saved it would bring back what another changed meanwhile (`agent set --own-worktrees off`, say).
+    pub fn update(
+        fleet_dir: &Path,
+        change: impl FnOnce(&mut AgentConfig) -> anyhow::Result<()>,
+    ) -> anyhow::Result<AgentConfig> {
+        let _lock = Self::lock(fleet_dir)?;
+        let mut cfg = Self::load(fleet_dir)?;
+        change(&mut cfg)?;
+        cfg.save(fleet_dir)?;
+        Ok(cfg)
+    }
+
+    /// [`Self::update`] for a file that may not be there (or not read): `make` gets what is there, if anything.
+    pub fn update_or_new(
+        fleet_dir: &Path,
+        make: impl FnOnce(Option<AgentConfig>) -> anyhow::Result<AgentConfig>,
+    ) -> anyhow::Result<AgentConfig> {
+        let lock = Self::lock(fleet_dir)?.context("the folder of agent.toml is not there")?;
+        Self::update_or_new_held(fleet_dir, &lock, make)
+    }
+
+    /// [`Self::update_or_new`] by one that holds the lock already (`_held`), over more than the write: a join
+    /// holds it from before the code is redeemed.
+    pub fn update_or_new_held(
+        fleet_dir: &Path,
+        _held: &crate::fsutil::FileLock,
+        make: impl FnOnce(Option<AgentConfig>) -> anyhow::Result<AgentConfig>,
+    ) -> anyhow::Result<AgentConfig> {
+        let cfg = make(Self::load(fleet_dir).ok())?;
+        cfg.save(fleet_dir)?;
+        Ok(cfg)
+    }
 }
 
 /// How long a command that changes `agent.toml` waits for another to finish.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The command a view runs to attach to a session of the profile in `dir`, run as `argv`:
 /// the program as an absolute path (per `PATH`) and the profile's dir always given.
@@ -1415,6 +1456,51 @@ mod tests {
     }
 
     #[test]
+    fn update_changes_the_file_as_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.prompts.own_worktrees = OwnWorktrees::All(true);
+        c.save(dir.path()).unwrap();
+        // What a command read before another changed the file.
+        let stale = AgentConfig::load(dir.path()).unwrap();
+        assert!(!stale.prompts.own_worktrees.is_off());
+        let after = AgentConfig::update(dir.path(), |c| {
+            c.prompts.own_worktrees = OwnWorktrees::All(false);
+            Ok(())
+        })
+        .unwrap();
+        assert!(after.prompts.own_worktrees.is_off());
+        // Its own change goes on the new file, and what the other set stays.
+        let after = AgentConfig::update(dir.path(), |c| {
+            c.share.seed = true;
+            Ok(())
+        })
+        .unwrap();
+        let now = AgentConfig::load(dir.path()).unwrap();
+        assert!(now.share.seed && now.prompts.own_worktrees.is_off());
+        assert!(after == now);
+        // A change that fails writes nothing; a missing file is an error, not a new one.
+        let err = AgentConfig::update(dir.path(), |_| anyhow::bail!("no")).unwrap_err();
+        assert!(format!("{err:#}").contains("no"));
+        assert!(AgentConfig::load(dir.path()).unwrap() == now);
+        let empty = tempfile::tempdir().unwrap();
+        assert!(AgentConfig::update(empty.path(), |_| Ok(())).is_err());
+        assert!(!AgentConfig::path(empty.path()).exists());
+        // `update_or_new` makes one from what it finds.
+        let made = AgentConfig::update_or_new(empty.path(), |old| {
+            assert!(old.is_none());
+            Ok(AgentConfig::new(
+                "s".into(),
+                "t".into(),
+                "m".into(),
+                "/c".into(),
+            ))
+        })
+        .unwrap();
+        assert!(AgentConfig::load(empty.path()).unwrap() == made);
+    }
+
+    #[test]
     fn the_lock_on_agent_toml_is_held_by_one_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
         let first = AgentConfig::lock(dir.path()).unwrap().unwrap();
@@ -1429,8 +1515,8 @@ mod tests {
         // One that doesn't let go: the other fails after the wait, and says so.
         let held = AgentConfig::lock(dir.path()).unwrap().unwrap();
         let t = std::time::Instant::now();
-        let err =
-            AgentConfig::lock_for(dir.path(), std::time::Duration::from_millis(300)).unwrap_err();
+        let err = AgentConfig::lock_within(dir.path(), std::time::Duration::from_millis(300))
+            .unwrap_err();
         assert!(
             format!("{err:#}")
                 .contains("another pooltime command is changing agent.toml; nothing was changed"),

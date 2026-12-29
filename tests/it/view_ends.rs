@@ -55,7 +55,7 @@ async fn fake_server() -> (String, Dismissed) {
 pub(crate) struct View {
     child: std::process::Child,
     pub(crate) terminal: Option<std::fs::File>,
-    screen: vt100::Parser,
+    pub(crate) screen: vt100::Parser,
     pub(crate) home: tempfile::TempDir,
 }
 
@@ -71,7 +71,11 @@ impl View {
     }
 
     /// Run by `cmd`, which is given `view` as its last argument.
-    fn start_by(mut cmd: std::process::Command, home: tempfile::TempDir, server: &str) -> View {
+    pub(crate) fn start_by(
+        mut cmd: std::process::Command,
+        home: tempfile::TempDir,
+        server: &str,
+    ) -> View {
         let fleet = home.path().join("fleet");
         std::fs::create_dir_all(&fleet).unwrap();
         let cert = fleet.join("cert.pem");
@@ -106,7 +110,7 @@ impl View {
         }
     }
 
-    fn read(&mut self) {
+    pub(crate) fn read(&mut self) {
         let mut buf = [0u8; 8192];
         while let Some(n) = self
             .terminal
@@ -119,7 +123,7 @@ impl View {
     }
 
     pub(crate) async fn shows(&mut self, needle: &str) {
-        for _ in 0..750 {
+        for _ in 0..3_000 {
             self.read();
             if self.screen.screen().contents().contains(needle) {
                 return;

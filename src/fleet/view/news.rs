@@ -152,6 +152,11 @@ impl Board {
         }
     }
 
+    /// The server was told all that was seen here.
+    pub(super) fn all_told(&self) -> bool {
+        self.lock().marks.values().all(|m| m.due.is_none())
+    }
+
     /// What `line` shows next: the session's own news first, then the newest.
     fn next(&self, line: &Line) -> Option<SessionInfo> {
         let b = self.lock();

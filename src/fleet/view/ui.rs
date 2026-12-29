@@ -38,14 +38,24 @@ const HEAD_HEIGHT: u16 = 5;
 const HEAD_ROOMY: u16 = 30;
 
 /// The header's rows on a screen `height` tall.
-fn head_height(height: u16) -> u16 {
-    HEAD_HEIGHT - u16::from(height < HEAD_ROOMY)
+fn head_height(app: &App, height: u16) -> u16 {
+    HEAD_HEIGHT + u16::from(reopen_line(app).is_some()) - u16::from(height < HEAD_ROOMY)
+}
+
+/// The header's last line, when a newer pooltime is installed that can't take this view's place.
+fn reopen_line(app: &App) -> Option<Line<'static>> {
+    let Some(super::upgrade::Newer::Reopen { version }) = &app.newer else {
+        return None;
+    };
+    let said = format!("pooltime v{version} is installed: reopen the view");
+    Some(Line::styled(format!("{:LOGO_WIDTH$}{said}", ""), grey()))
 }
 
 /// Draw the header in `area`, without its blank first row where that has no room.
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
-    let skip = HEAD_HEIGHT.saturating_sub(area.height);
-    let head = Paragraph::new(header(app, area.width)).scroll((skip.min(1), 0));
+    let head = header(app, area.width);
+    let skip = (head.len() as u16).saturating_sub(area.height);
+    let head = Paragraph::new(head).scroll((skip.min(1), 0));
     frame.render_widget(head, area);
 }
 const INPUT_MAX_LINES: usize = 6;
@@ -158,7 +168,7 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
             version.push_str(&cc);
         }
     }
-    vec![
+    let mut lines = vec![
         Line::raw(""),
         Line::from(vec![
             Span::styled(" ▐▛███▛█   ", logo),
@@ -196,8 +206,10 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
             spans.extend(app.assistant_clause());
             spans
         }),
-        Line::raw(""),
-    ]
+    ];
+    lines.extend(reopen_line(app));
+    lines.push(Line::raw(""));
+    lines
 }
 
 /// `news`: it told its owner something they have not seen.
@@ -1535,25 +1547,30 @@ fn words_from(app: &App, line: &str, col: usize) -> usize {
 }
 
 /// The peek box's tallest height in `area` (see [`layout`]).
-fn peek_room(area: Rect, help: u16) -> u16 {
+fn peek_room(area: Rect, head: u16, help: u16) -> u16 {
     let foot = help.max(1);
-    area.height
-        .saturating_sub(head_height(area.height) + foot + 3)
-        .max(5)
+    area.height.saturating_sub(head + foot + 3).max(5)
 }
 
-/// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
-/// `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
+/// `head` is the header's height, `peek` the peek box's wanted height (when it shows), `input` the
+/// bottom input's line count, `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
 /// An `input` of no lines takes its rules with it (most of the Assistant mode has none).
-fn layout(area: Rect, help: u16, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
+fn layout(
+    area: Rect,
+    head: u16,
+    help: u16,
+    peek: Option<u16>,
+    input: usize,
+    suggestions: usize,
+) -> Areas {
     let foot = help.max(1);
     // The peek box takes the input's place, as in Claude Code.
     let (peek, input, rules) = match peek {
-        Some(wanted) => (wanted.min(peek_room(area, help)), 0, 0),
+        Some(wanted) => (wanted.min(peek_room(area, head, help)), 0, 0),
         None => (0, input.min(INPUT_MAX_LINES) as u16, input.min(1) as u16),
     };
     let [head, list, peek, rule1, input, rule2, foot] = Layout::vertical([
-        Constraint::Length(head_height(area.height)),
+        Constraint::Length(head),
         Constraint::Min(1),
         Constraint::Length(peek),
         Constraint::Length(rules),
@@ -1866,8 +1883,12 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     };
     // They take what the box has left after its borders, a line of text, the gap and the reply.
     let reply_room = peek_parts.as_ref().map_or(0, |(_, reply)| {
-        peek_room(area, foot_rows(app, area.width as usize))
-            .saturating_sub(reply.0.len() as u16 + 4)
+        peek_room(
+            area,
+            head_height(app, area.height),
+            foot_rows(app, area.width as usize),
+        )
+        .saturating_sub(reply.0.len() as u16 + 4)
     });
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
@@ -1877,6 +1898,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let over = app.mode == ViewMode::Assistant && choices.is_none();
     let areas = layout(
         area,
+        head_height(app, area.height),
         foot_rows(app, area.width as usize),
         wanted,
         input.0.len(),
@@ -2352,7 +2374,7 @@ pub fn render_opening(
 ) {
     let area = frame.area();
     let [head, body] = Layout::vertical([
-        Constraint::Length(head_height(area.height)),
+        Constraint::Length(head_height(app, area.height)),
         Constraint::Min(0),
     ])
     .areas(area);
