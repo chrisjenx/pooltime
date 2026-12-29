@@ -20,6 +20,7 @@ pub mod rollout;
 pub mod routes;
 pub mod ssh;
 pub mod sync;
+pub mod told_news;
 pub mod transcripts;
 pub mod tunnel;
 pub mod update;
@@ -537,6 +538,7 @@ impl FleetState {
                     for (id, flag) in store.told()? {
                         registry.tell_flags(&id, &[flag]);
                     }
+                    registry.set_news(store.news()?);
                     Ok(store)
                 })
                 .map_err(|e| {

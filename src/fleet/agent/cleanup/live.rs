@@ -287,7 +287,7 @@ impl Snapshot {
     pub fn without(&self, over: &std::collections::BTreeSet<String>) -> Snapshot {
         let mut out = self.clone();
         if let Some(sessions) = &mut out.sessions {
-            sessions.retain(|s| !over.contains(&s.session_id));
+            sessions.retain(|s| !(self::over(s) && over.contains(&s.session_id)));
         }
         out
     }

@@ -33,6 +33,8 @@ pub struct Incoming {
     slot: Slot,
     n: u64,
     places: HashMap<String, Place>,
+    /// Every list goes there too, also while a session is open.
+    pub news: super::news::Board,
 }
 
 /// Where the newest is taken.
@@ -58,6 +60,7 @@ impl Incoming {
         let passed = changed.map(|(id, p)| (id.clone(), Some(p.clone())));
         let passed = passed.chain(gone).collect();
         self.places = places;
+        self.news.listed(&snap, std::time::Instant::now());
         self.n += 1;
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.n, snap));
         Arrived { n: self.n, passed }
