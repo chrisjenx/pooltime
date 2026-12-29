@@ -3040,7 +3040,9 @@ async fn resource_loop(
                 cfg.all_repos(),
             );
             let (repos, policy) = (cfg.repos.clone(), cfg.cleanup.clone());
-            let (roots, at) = (opts.roots.clone(), lock(tracker).session_folders());
+            let (roots, mut at) = (opts.roots.clone(), lock(tracker).session_folders());
+            let served: Vec<PathBuf> = clis().iter().map(|c| c.resolved_config_dir()).collect();
+            let home = home.clone();
             // Those of projects outside the list are only for show here: less often.
             let scan_others = Instant::now() >= next_others;
             if scan_others {
@@ -3056,6 +3058,8 @@ async fn resource_loop(
                 tokio::task::spawn_blocking(move || {
                     let mut wts = cleanup::scan(&repos);
                     if let (true, true) = (scan_others, policy.every_repo) {
+                        let used = |home: &PathBuf| cleanup::projects::used(home, &served);
+                        at.extend(home.as_ref().map(used).unwrap_or_default());
                         let more = cleanup::projects::find(&roots, &at);
                         others = cleanup::scan_more(&cleanup::other_repos(&repos, &more));
                     }

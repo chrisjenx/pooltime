@@ -946,7 +946,7 @@ pub fn run_pass_with(
                 let dry = dry_run || build_mode == CleanupMode::Report;
                 clean_build_output(&wt, cwds, live, dry, now, &mut report);
             }
-            if stays {
+            if stays && wt.lost.is_none() {
                 staying.push(wt.clone());
             }
             if wt_mode != CleanupMode::Off {
@@ -1496,7 +1496,7 @@ fn why_open(
             by: claims::By::Session,
             ..wt.clone()
         };
-        let early = !keep_reasons(&claimed, false, idle, limits).is_empty();
+        let early = wt.lost.is_some() || !keep_reasons(&claimed, false, idle, limits).is_empty();
         return early.then(|| "whether a program has it open is unknown".to_owned());
     };
     let real = wt.path.canonicalize().ok();
@@ -1729,6 +1729,7 @@ pub async fn run_once(
     if let Ok(s) = &sessions {
         at.extend(s.iter().map(|s| PathBuf::from(&s.cwd)));
     }
+    let served: Vec<PathBuf> = clis.iter().map(|c| c.resolved_config_dir()).collect();
     let procs = tokio::task::spawn_blocking(process_cwds).await;
     let cwds = match (sessions, procs) {
         (Ok(s), Ok(Ok(mut p))) => {
@@ -1753,6 +1754,8 @@ pub async fn run_once(
         let no = prs::NoPrs;
         let home = crate::config::home_dir();
         let disk = || home.as_deref().and_then(disk_usage);
+        let used = |home| projects::used(home, &served);
+        at.extend(home.as_deref().map(used).unwrap_or_default());
         let extras = Extras {
             prs: opts.prs.as_deref().unwrap_or(&no),
             sessions_root: opts.sessions_root.clone(),
@@ -2112,7 +2115,10 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
             .bytes
             .map(|b| human_bytes(b, false))
             .unwrap_or_else(|| "?".into());
-        let branch = w.branch.as_deref().unwrap_or("(detached)");
+        let branch = match w.lost {
+            Some(_) => "(no worktree)",
+            None => w.branch.as_deref().unwrap_or("(detached)"),
+        };
         if v.keep.is_empty() {
             let path = w.path.to_string_lossy();
             let backup = v
@@ -4276,6 +4282,99 @@ mod tests {
         assert!(look(None).0.abandoned.is_empty(), "who has it is unknown");
         std::fs::write(&deep, "y").unwrap();
         assert!(look(nobody_has).0.abandoned.is_empty());
+    }
+
+    /// Every folder and file in `dir` was last written `by` ago.
+    fn age_all(dir: &Path, by: Duration) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                age_all(&e.path(), by);
+            } else {
+                filetime::set_file_mtime(e.path(), (SystemTime::now() - by).into()).unwrap();
+            }
+        }
+        filetime::set_file_mtime(dir, (SystemTime::now() - by).into()).unwrap();
+    }
+
+    #[test]
+    fn folders_git_no_longer_knows_go_when_empty_and_are_reported_with_files() {
+        let f = unlisted(&["pruned"]);
+        let folder = f.repo.join(".claude/worktrees");
+        let nested = folder.join("feat/nested");
+        let to = nested.to_str().unwrap();
+        sh_git(&f.repo, &["worktree", "add", "-q", "-b", "nested", to]);
+        let make = |rel: &str| {
+            std::fs::create_dir_all(folder.join(rel)).unwrap();
+            folder.join(rel.split('/').next().unwrap())
+        };
+        let skeleton = make("skeleton/app/build");
+        let new = make("new/app");
+        let busy = make("busy/app");
+        let open = make("open/app");
+        let notes = make("notes/.scratch");
+        std::fs::write(notes.join(".scratch/a.md"), "x").unwrap();
+        let own = make("own");
+        sh_git(&own, &["init", "-q"]);
+        let of_another = make("of-another");
+        let elsewhere = f.repo.parent().unwrap().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let to = format!("gitdir: {}\n", elsewhere.display());
+        std::fs::write(of_another.join(".git"), to).unwrap();
+        // Git forgot this one, as after a prune while its disk was away.
+        let pruned = f.wt["pruned"].clone();
+        std::fs::remove_dir_all(f.repo.join(".git/worktrees/pruned")).unwrap();
+        for d in [&skeleton, &busy, &open, &notes, &own, &of_another, &pruned] {
+            age_all(d, 2 * DAY);
+        }
+        age_all(&new, DAY / 24);
+
+        let mut t = Tracker::default();
+        t.set_claims(Some(claims::Claims::default()));
+        t.set_worktrees(scan(&f.repos()));
+        let now = SystemTime::now();
+        let r = t.resources(&[], &CleanupConfig::default(), now);
+        let mut told: Vec<&str> = (r.worktrees.iter())
+            .filter(|w| w.abandoned == [worktrees::LOST])
+            .map(|w| w.path.rsplit('/').next().unwrap())
+            .collect();
+        told.sort_unstable();
+        assert_eq!(told, ["notes", "pruned"]);
+        assert!(r.worktrees.iter().all(|w| !w.path.ends_with("/feat")
+            && !w.path.ends_with("/own")
+            && !w.path.ends_with("/of-another")));
+
+        let mut live = headroom::tests::quiet();
+        live.cwds = vec![busy.join("app")];
+        let files = live.open.as_mut().unwrap();
+        files.paths.insert(open.join("app"));
+        let pass = |live: &dyn Live, dry_run| {
+            run_pass_with(
+                &f.repos(),
+                &CleanupConfig::default(),
+                live.cwds().as_deref(),
+                &HashMap::new(),
+                dry_run,
+                now,
+                None,
+                live,
+                &Extras::default(),
+            )
+        };
+        assert!(pass(&live, true).removed.is_empty() && skeleton.is_dir());
+        let blind = headroom::tests::Machine {
+            open: None,
+            ..headroom::tests::quiet()
+        };
+        pass(&blind, false);
+        assert!(skeleton.is_dir(), "what is open is unknown");
+        let done = pass(&live, false);
+        let removed: Vec<&str> = done.removed.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(removed, [skeleton.to_str().unwrap()], "{:?}", done.errors);
+        assert!(!skeleton.exists());
+        for d in [&new, &busy, &open, &own, &of_another, &nested] {
+            assert!(d.is_dir(), "{}", d.display());
+        }
+        assert!(notes.join(".scratch/a.md").exists() && pruned.join(".git").exists());
     }
 
     #[test]

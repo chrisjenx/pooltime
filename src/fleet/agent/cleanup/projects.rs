@@ -1,6 +1,6 @@
 //! The git checkouts of a machine whose worktrees the cleanup looks after beside the listed
 //! ones (`--repo`): those in the repo and clone folders, a few levels deep, and those a session
-//! works in, wherever they are. Only finds them; the rules for removing are the same for all.
+//! works in or Claude Code was used in before, wherever they are. Only finds them; the rules for removing are the same for all.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,49 @@ pub fn find(roots: &[PathBuf], cwds: &[PathBuf]) -> Vec<(String, PathBuf)> {
         .filter(|p| p.canonicalize().is_ok_and(|real| seen.insert(real)))
         .filter_map(|p| Some((p.file_name()?.to_str()?.to_owned(), p)))
         .collect()
+}
+
+/// The folders Claude Code was ever used in, by the profiles in `home` and the `served` ones: a
+/// project far from the repo and clone folders is found by them once no session works there any
+/// more. Not in places where only looking may hang (another volume, which can be a dead network
+/// one) or ask the user for leave (macOS guards some folders of theirs).
+pub fn used(home: &Path, served: &[PathBuf]) -> Vec<PathBuf> {
+    let others = super::claims::unserved(home, served).unwrap_or_default();
+    let mut out: Vec<PathBuf> = (served.iter().chain(&others))
+        .filter_map(|dir| {
+            let profile = crate::claude_code::Profile::from_dir(dir, home);
+            crate::claude_code::read_top_key(&profile.claude_json, "projects")
+        })
+        .filter_map(|v| Some(v.as_object()?.keys().map(PathBuf::from).collect::<Vec<_>>()))
+        .flatten()
+        .filter(|p| may_look(p, home))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn may_look(path: &Path, home: &Path) -> bool {
+    const GUARDED: [&str; 7] = [
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Library",
+        "Movies",
+        "Music",
+        "Pictures",
+    ];
+    const VOLUMES: [&str; 6] = [
+        "/Volumes",
+        "/Network",
+        "/net",
+        "/mnt",
+        "/media",
+        "/run/media",
+    ];
+    path.is_absolute()
+        && !GUARDED.iter().any(|g| path.starts_with(home.join(g)))
+        && !VOLUMES.iter().any(|v| path.starts_with(v))
 }
 
 /// Checkouts below `root`: links aren't followed, hidden folders and what lies inside a
@@ -115,6 +158,43 @@ mod tests {
                 ("app".to_owned(), root.join("group/app")),
             ]
         );
+    }
+
+    #[test]
+    fn projects_claude_code_was_used_in_are_known_without_a_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let put = |rel: &str, dirs: &[PathBuf]| {
+            let path = home.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let all: serde_json::Map<_, _> = dirs
+                .iter()
+                .map(|d| (d.to_string_lossy().into_owned(), serde_json::json!({})))
+                .collect();
+            std::fs::write(path, serde_json::json!({ "projects": all }).to_string()).unwrap();
+        };
+        let far = home.join("far/away/app");
+        checkout(&far);
+        let guarded = home.join("Documents/app");
+        put(
+            ".claude-work/.claude.json",
+            &[far.join("src/gone"), guarded, "rel".into()],
+        );
+        std::fs::create_dir(home.join(".claude")).unwrap();
+        put(
+            ".claude.json",
+            &["/Volumes/old/app".into(), home.join("mine")],
+        );
+        put(
+            "elsewhere/.claude.json",
+            &[home.join("mine"), home.join("other")],
+        );
+        let used = used(&home, &[home.join("elsewhere")]);
+        assert_eq!(
+            used,
+            [far.join("src/gone"), home.join("mine"), home.join("other")]
+        );
+        assert_eq!(find(&[], &used), [("app".to_owned(), far)]);
     }
 
     #[test]

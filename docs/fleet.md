@@ -4720,7 +4720,9 @@ The agent removes linked git worktrees, never a repo's main checkout, of every p
 
 - its `--repo` repos: all their worktrees, wherever they are;
 - any other checkout up to four folders below a `--repo-root` or the clone folder (`~/git`), or that
-  a session of the machine works in: only those in a `.claude/worktrees/`, where Claude Code makes
+  a session of the machine works in, or that Claude Code was ever used in (the `projects` of the
+  `.claude.json` of the machine's profiles; not on another volume, nor in a folder macOS guards, such as
+  `~/Documents`): only those in a `.claude/worktrees/`, where Claude Code makes
   them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
   worktrees alone.
 
@@ -4807,6 +4809,11 @@ it), then `git branch -d` for its branch unless that is the default branch (git 
 unmerged work, so that branch stays too, and so does one whose log names commits nothing else has,
 amended or dropped by a reset, as the log goes with the branch).
 
+**Folders git no longer knows.** What is left in a `.claude/worktrees/` once its worktree is gone: a
+folder that holds only empty folders (a build tool made them again) goes after `unclaimed_hours`, when
+nothing uses it. One with any file in it stays, and is reported as an abandoned worktree (below). One with
+a git repository of its own, or a worktree of another, is left alone.
+
 **When a session is done with it.** The agent also removes a session's worktree at once, without
 the idle wait, when its work is merged (the first two tiers): when the session's pull request has
 merged and the session has been finished (done, failed or stopped) and quiet for
@@ -4819,7 +4826,7 @@ session keeps its worktree. The session stays listed, and its row says
 
 **Abandoned worktrees.** One in a `.claude/worktrees/` that no session has, that nobody changed
 anything in for a day, and that holds something cleanup never deletes (uncommitted changes, commits on
-a detached HEAD, a paused rebase, a `.env`), or that a move left behind with something that didn't go
+a detached HEAD, a paused rebase, a `.env`), or that git no longer knows but still has files, or that a move left behind with something that didn't go
 along, needs someone to look. The fleet server tells the project's
 assistant session of it: what each one is, where, and what it holds. The assistant finds out what it is,
 saves what is worth keeping and removes the rest; unsaved work it never throws away without asking you.

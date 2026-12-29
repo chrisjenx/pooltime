@@ -14,6 +14,7 @@ use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{covers, FleetState};
+use crate::fleet::agent::worktrees::LOST;
 use crate::fleet::peers::line;
 use crate::fleet::proto::{
     capability, ActivityKind, Command, FleetSession, SessionInfo, SessionState, SessionStatus,
@@ -236,6 +237,16 @@ fn about_worktrees(repo: &str, left: &[Left], now_ms: u64) -> String {
             "- and {} more, which you hear of another day\n",
             n - MAX_NAMED
         ));
+    }
+    if left
+        .iter()
+        .any(|l| l.wt.abandoned.iter().any(|a| a == LOST))
+    {
+        text.push_str(
+            "Where it says that git no longer knows a folder, git commands run in it answer for the \
+             project's main checkout: read its files instead, and delete the folder only once nothing \
+             in it is worth keeping. For the others:\n",
+        );
     }
     text.push_str(
         "Find out what each one is (`git status --ignored`, `git log HEAD --not --remotes`, `git \

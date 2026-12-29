@@ -10,6 +10,10 @@ use super::cleanup::claims::By;
 use crate::fleet::git::{git, git_out};
 use crate::util::human_duration;
 
+mod lost;
+
+pub use lost::{Lost, LOST};
+
 /// One linked worktree (never a repo's main checkout). Anything git could not answer is set to
 /// the value that keeps the worktree.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +77,8 @@ pub struct Worktree {
     /// In a project outside the agent's list, and not in a `.claude/worktrees/`: someone may
     /// have made it by hand for good, so it is never removed.
     pub by_hand: bool,
+    /// Not a worktree any more: a folder git no longer knows, and what it holds.
+    pub lost: Option<Lost>,
 }
 
 impl Worktree {
@@ -258,6 +264,24 @@ pub fn keep_reasons(
     limits: &Limits,
 ) -> Vec<String> {
     let mut why = Vec::new();
+    if let Some(holds) = wt.lost {
+        if holds == Lost::Files {
+            why.push(LOST.to_owned());
+        }
+        if in_use {
+            why.push("in use".to_owned());
+        }
+        match idle {
+            None => why.push("idle time unknown".to_owned()),
+            Some(d) if d < limits.unclaimed => why.push(format!(
+                "idle {} (< {})",
+                human_duration(d),
+                human_duration(limits.unclaimed)
+            )),
+            Some(_) => {}
+        }
+        return why;
+    }
     if wt.locked && !stale_lock(wt) {
         let why_locked = match left_by_move(wt) {
             true => LEFT_BY_MOVE,
@@ -313,6 +337,12 @@ pub fn keep_reasons(
 /// `merged, clean, idle 3d`, `merged (PR #12), clean, idle 31m`, `local commits only, clean,
 /// idle 31d`.
 pub fn removal_reason(wt: &Worktree, idle: Option<Duration>) -> String {
+    if wt.lost.is_some() {
+        return format!(
+            "only empty folders, which git no longer knows, idle {}",
+            idle.map_or_else(|| "?".to_owned(), human_duration)
+        );
+    }
     let what = match (tier(wt), wt.merged_pr) {
         (Some(Tier::Merged), Some(n)) if !wt.in_default => format!("merged (PR #{n})"),
         (Some(t), _) => t.label().to_owned(),
@@ -392,17 +422,18 @@ fn default_ref(repo: &Path) -> Option<String> {
     })
 }
 
-/// The linked worktrees of the repo checked out at `repo_path`.
+/// The linked worktrees of the repo checked out at `repo_path`, and the folders among them that
+/// are none any more ([`Worktree::lost`]).
 pub fn discover(repo: &str, repo_path: &Path) -> anyhow::Result<Vec<Worktree>> {
-    discover_only(repo, repo_path, None)
+    let entries = entries(repo_path)?;
+    let lost = lost::find(repo, repo_path, &entries);
+    let mut out = inspect_all(repo, repo_path, entries, None);
+    out.extend(lost);
+    Ok(out)
 }
 
-/// [`discover`], or just the one at `only`.
-fn discover_only(
-    repo: &str,
-    repo_path: &Path,
-    only: Option<&Path>,
-) -> anyhow::Result<Vec<Worktree>> {
+/// What `git worktree list` says there.
+fn entries(repo_path: &Path) -> anyhow::Result<Vec<Entry>> {
     let out = git(repo_path, &["worktree", "list", "--porcelain"])
         .with_context(|| format!("run git in {}", repo_path.display()))?;
     if !out.status.success() {
@@ -412,13 +443,22 @@ fn discover_only(
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let entries = parse_porcelain(&String::from_utf8_lossy(&out.stdout));
+    Ok(parse_porcelain(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The linked worktrees of `entries`, or just the one at `only`.
+fn inspect_all(
+    repo: &str,
+    repo_path: &Path,
+    entries: Vec<Entry>,
+    only: Option<&Path>,
+) -> Vec<Worktree> {
     let default = default_ref(repo_path);
     let default_branch = default
         .as_deref()
         .and_then(|r| r.strip_prefix("refs/remotes/")?.split_once('/'))
         .map(|(_, b)| b.to_owned());
-    Ok(entries
+    entries
         .into_iter()
         .skip(1)
         .filter(|e| only.is_none_or(|p| e.path == p))
@@ -432,7 +472,7 @@ fn discover_only(
                 default_branch.clone(),
             )
         })
-        .collect())
+        .collect()
 }
 
 fn inspect(
@@ -486,6 +526,7 @@ fn inspect(
         ignored_local,
         hidden_work: hidden_work(wt),
         by_hand: false,
+        lost: None,
         claimed: true,
         by: By::Session,
         has_git: std::fs::symlink_metadata(wt.join(".git")).is_ok(),
@@ -909,6 +950,10 @@ pub fn abandoned(wt: &Worktree, in_use: bool, now: SystemTime) -> Vec<String> {
             .changed()
             .is_some_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= ABANDONED_AFTER);
     let left = !wt.claimed && !in_use && quiet;
+    if let Some(holds) = wt.lost {
+        let look = left && holds == Lost::Files;
+        return look.then(|| LOST.to_owned()).into_iter().collect();
+    }
     // Without a `.git` of its own, git would answer whoever looks for the main checkout.
     let locked = wt.locked && !stale_lock(wt) && !left_by_move(wt);
     if !left || wt.by_hand || !wt.has_git || locked {
@@ -920,8 +965,12 @@ pub fn abandoned(wt: &Worktree, in_use: bool, now: SystemTime) -> Vec<String> {
 
 /// The worktree's state right now, for a last check before removing it.
 pub fn recheck(wt: &Worktree) -> Option<Worktree> {
-    discover_only(&wt.repo, &wt.repo_path, Some(&wt.path))
-        .ok()?
+    let entries = entries(&wt.repo_path).ok()?;
+    let found = match wt.lost {
+        Some(_) => lost::find(&wt.repo, &wt.repo_path, &entries),
+        None => inspect_all(&wt.repo, &wt.repo_path, entries, Some(&wt.path)),
+    };
+    found
         .into_iter()
         .find(|w| w.path == wt.path)
         .map(|w| Worktree {
@@ -1023,6 +1072,14 @@ fn log_has_more(repo: &Path, b: &str) -> bool {
 /// work, which then keeps its branch too) or its log has commits nothing else has. A failed branch delete is not an error.
 pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
     let mut done = Removal::default();
+    // Nothing here may ask git, which would answer for the main checkout.
+    if let Some(holds) = wt.lost {
+        if holds == Lost::Files {
+            bail!("{LOST}");
+        }
+        lost::remove_empty(&wt.path).context("remove empty folders")?;
+        return Ok(done);
+    }
     if tier(wt).is_some_and(Tier::needs_backup) {
         done.backup = Some(write_backup_ref(wt).context("write a backup ref")?);
     }
@@ -1202,6 +1259,7 @@ pub(crate) mod tests {
             ignored_local: None,
             hidden_work: None,
             by_hand: false,
+            lost: None,
             claimed: true,
             by: By::Session,
         }
