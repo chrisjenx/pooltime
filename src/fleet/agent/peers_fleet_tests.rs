@@ -223,6 +223,7 @@ impl Server {
             from_name,
             hop: 1,
             line: req.line.clone(),
+            wakes: false,
         };
         match target.deliver(&args).await {
             Ok(()) => {
@@ -570,6 +571,7 @@ async fn three_machines_never_forward() {
         from_name: "on a".into(),
         hop: 1,
         line: peer_line(Path::new("/tmp/cc-socks/1.sock"), "m7", "via b", None),
+        wakes: false,
     };
     let err = b.mgr.deliver(&args).await.unwrap_err().to_string();
     assert!(err.contains("not running"), "{err}");
@@ -624,6 +626,7 @@ async fn profiles_never_cross() {
         from_name: "work on a".into(),
         hop: 1,
         line,
+        wakes: false,
     };
     let err = b.mgr.deliver(&args).await.unwrap_err().to_string();
     assert!(err.contains("not served"), "{err}");
