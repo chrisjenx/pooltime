@@ -23,6 +23,7 @@ use crate::fleet::claude::actions::{REPLY_DEADLINE, REPLY_QUEUED};
 use crate::fleet::claude::arrived::{even, letters, Other, Sought};
 use crate::fleet::claude::peek;
 use crate::fleet::claude::reply::{Service, Target, REPLY_UNSURE};
+use crate::fleet::claude::unwritten;
 use crate::fleet::claude::ClaudeCli;
 use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::proto::{CommandResult, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, NO_HOOK};
@@ -256,6 +257,14 @@ impl Outgoing<'_> {
             crate::fleet::claude::model::note_reply(self.session);
             return Ok(Some(dialog));
         }
+        if let Some(id) = self.dialog.filter(|id| unwritten::is_stand_in(id)) {
+            let transcript = self.cli.transcript_file(self.session, None).await?;
+            let rows = dialogs::read(&transcript).await.unwrap_or_default();
+            let raw = dialogs::raw_of(&transcript, rows, id).await;
+            if raw.is_some_and(|q| q.as_array().is_some_and(|q| q.len() > 1)) {
+                bail!("{ONLY_THERE}");
+            }
+        }
         let text = super::images::attach(&self.image_dir, self.text, self.images)?;
         let left = until.saturating_duration_since(Instant::now());
         self.cli
@@ -457,6 +466,9 @@ impl Outgoing<'_> {
     }
 }
 
+/// Why a text for a dialog that is not in the transcript didn't go: it would close it with only the first
+/// question answered, and nothing waits beside it that takes each answer.
+const ONLY_THERE: &str = "these questions can only be answered in the session now";
 const NOT_CONFIRMED: &str = "the session's dialog did not confirm it";
 
 /// A reply that was tried before, as its session is asked for it.
@@ -1438,7 +1450,6 @@ mod tests {
     /// as text, from a view too, and several take none.
     #[tokio::test]
     async fn a_dialog_that_is_not_written_takes_one_text_or_none() {
-        use crate::fleet::claude::unwritten;
         let id = |s: &Session| {
             let state = unwritten::state_file(&s.rig.transcript).unwrap();
             let state = unwritten::read(&state).unwrap();
@@ -1485,7 +1496,8 @@ mod tests {
         let its = id(&s);
         let r = pass(&s, &its).await;
         assert_eq!(r.error.as_deref(), Some(NO_HOOK));
-        assert!(s.deliver("Blue", Some(&its)).await.is_err());
+        let why = s.deliver("Blue", Some(&its)).await.unwrap_err();
+        assert_eq!(why.to_string(), ONLY_THERE, "it is open still");
         assert!(s.sent().is_empty());
     }
 

@@ -17,9 +17,11 @@ fun standsIn(id: String?): Boolean = id?.startsWith("unwritten:") == true
 fun questionNow(s: FleetSession?, items: List<Item>): ToolCall? =
     s?.question?.takeUnless { shows(items, it) }?.let(::callOf) ?: openQuestion(items)
 
-/** Whether [question] takes its answer only in the session: one text would close it with the others unanswered. */
-fun onlyInSession(s: FleetSession?, question: ToolCall?): Boolean =
-    question != null && standsIn(question.id) && s?.dialogHook != question.id && questionsOf(question.input).size > 1
+/** Whether [question] takes no message as its answer: that would close it with the others unanswered. */
+fun takesNoText(question: ToolCall?): Boolean = question != null && standsIn(question.id) && questionsOf(question.input).size > 1
+
+/** Whether [question] takes its answer only in the session: nothing there takes the picks of each. */
+fun onlyInSession(s: FleetSession?, question: ToolCall?): Boolean = takesNoText(question) && s?.dialogHook != question?.id
 
 /** The conversation has it by now, open or answered; the same asked before doesn't count. */
 private fun shows(items: List<Item>, q: OpenQuestion): Boolean {

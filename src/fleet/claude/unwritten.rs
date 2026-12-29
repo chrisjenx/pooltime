@@ -104,17 +104,10 @@ pub fn open(state: &Value, rows: &DialogRows) -> Option<Unwritten> {
     })
 }
 
-/// [`open`], once that is sure ([`Unwritten::stays`]).
-pub fn stays(state: &Value, rows: &DialogRows) -> Option<Unwritten> {
-    open(state, rows).filter(Unwritten::stays)
-}
-
-/// [`stays`], by the session's transcript, which is read only while it waits at a dialog.
+/// [`open`], by the session's transcript, which is read only while it waits at a dialog.
 pub fn of_session(state: &Value, transcript: &Path) -> Option<Unwritten> {
-    stays(
-        state,
-        &at_dialog(state).then(|| peek::dialogs(transcript))??,
-    )
+    let rows = at_dialog(state).then(|| peek::dialogs(transcript))??;
+    open(state, &rows)
 }
 
 fn at_dialog(state: &Value) -> bool {
@@ -122,10 +115,15 @@ fn at_dialog(state: &Value) -> bool {
     needs.is_some_and(crate::fleet::dialog::is_line)
 }
 
-/// Whether the dialog with the stand-in `id` is open by the file at `state`. `None` while that can't
-/// be read.
+/// Whether the dialog with the stand-in `id` is open by the file at `state`. `None` where that can't be
+/// told: the file can't be read, or the session waits for something else, which may be in front of the
+/// dialog (a subagent's permission prompt, say).
 pub fn is_open(state: &Path, rows: &DialogRows, id: &str) -> Option<bool> {
     let state = read(state)?;
+    let blocked = state.get("tempo").and_then(Value::as_str) == Some("blocked");
+    if !at_dialog(&state) && blocked {
+        return None;
+    }
     Some(open(&state, rows).is_some_and(|u| u.id == id))
 }
 
@@ -210,7 +208,9 @@ pub(crate) mod tests {
         let now = time::OffsetDateTime::now_utc() + time::Duration::seconds(5);
         let now = now.format(&time::format_description::well_known::Rfc3339);
         let new = state_at("s1", &asks, &now.unwrap());
-        assert!(open(&new, &rows).is_some());
-        assert!(stays(&new, &rows).is_none(), "it may be written yet");
+        assert!(
+            open(&new, &rows).is_some_and(|u| !u.stays()),
+            "it may be written yet"
+        );
     }
 }

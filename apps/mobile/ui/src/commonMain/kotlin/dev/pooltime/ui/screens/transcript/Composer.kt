@@ -148,6 +148,7 @@ fun AskOrReply(
     prompt: (@Composable () -> Unit)? = null,
     noCard: @Composable () -> Unit = {},
     onlyInSession: Boolean = false,
+    takesNoText: Boolean = false,
     composer: @Composable (showField: Boolean, top: @Composable () -> Unit) -> Unit,
 ) {
     val card = question ?: plan
@@ -164,7 +165,7 @@ fun AskOrReply(
         prompt?.invoke()
         when {
             promptOpen -> {}
-            question != null -> QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply, savedPicks = savedPicks, onPicks = onPicks, onlyInSession = onlyInSession, onAnswer = onAnswer)
+            question != null -> QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply.takeUnless { takesNoText }, savedPicks = savedPicks, onPicks = onPicks, onlyInSession = onlyInSession, onAnswer = onAnswer)
             plan != null -> PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, onAnswer = onAnswer)
             else -> noCard()
         }
@@ -230,7 +231,7 @@ fun QuestionCard(
             CardHeader(
                 onHide = { fold.value = true },
                 hideLabel = "Hide the question",
-                onReplyInChat = onReplyInChat.takeUnless { onlyInSession },
+                onReplyInChat = onReplyInChat,
             ) {
                 if (questions.size > 1) {
                     // One tab per question, ticked once answered, like the CLI's header row.
@@ -317,7 +318,7 @@ fun QuestionCard(
                 val complete = picks.complete(questions)
                 if (onlyInSession) {
                     Text(
-                        "Can't be answered from here. Open the session on a computer.",
+                        "Answer these in the session, on a computer.",
                         Modifier.weight(1f).padding(horizontal = 4.dp, vertical = 6.dp).testTag(QUESTION_ONLY_THERE),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -476,7 +477,7 @@ private fun ChoiceRow(
     else Modifier.selectable(selected = on, enabled = enabled, role = Role.RadioButton, onClick = onClick)
     val bg = if (on) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
     Row(
-        Modifier.fillMaxWidth().padding(vertical = 1.dp).heightIn(min = 48.dp).clip(MaterialTheme.shapes.medium).background(bg).then(select)
+        Modifier.fillMaxWidth().padding(vertical = 1.dp).heightIn(min = if (plain) 0.dp else 48.dp).clip(MaterialTheme.shapes.medium).background(bg).then(select)
             .padding(end = if (trailing != null) 0.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

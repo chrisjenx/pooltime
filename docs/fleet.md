@@ -1744,8 +1744,9 @@ the dialog is answered.
 answered; when that happens is not known. The agent then takes it from the job's `state.json`, once it has been open
 for 20 seconds:
 
-- It has an id of pooltime's own, `unwritten:…`, in place of `toolu_…`. Everything takes that as the dialog's id,
-  also after its call was written. The same questions asked again are another dialog, with another id.
+- It has an id of pooltime's own, `unwritten:…`, in place of `toolu_…`. Should the call be written while the dialog is
+  open, it goes by that one's id from then on, and an answer sent to the old id still reaches it (`fleet_answer`
+  asks for the new one). The same questions asked again are another dialog, with another id.
 - The session has it in full as `question` (`{"tool_use_id", "questions", "at"}`), with `dialog` as its id. Only such a
   dialog is there: any other is in the transcript.
 - The hook waits beside it as beside any other, so it takes [an answer to each question](#each-question-of-a-dialog-its-own-answer).

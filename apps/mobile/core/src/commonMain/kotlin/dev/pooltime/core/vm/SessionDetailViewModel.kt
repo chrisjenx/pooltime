@@ -62,6 +62,7 @@ import dev.pooltime.core.transcript.Picks
 import dev.pooltime.core.transcript.onlyInSession
 import dev.pooltime.core.transcript.questionNow
 import dev.pooltime.core.transcript.standsIn
+import dev.pooltime.core.transcript.takesNoText
 import dev.pooltime.core.transcript.closingChoices
 import dev.pooltime.core.sessions.asks
 import dev.pooltime.core.sessions.OfflineMark
@@ -207,6 +208,8 @@ data class TranscriptUi(
     val question: ToolCall? = null,
     /** It takes its answer only in the session itself ([dev.pooltime.core.transcript.onlyInSession]). */
     val onlyInSession: Boolean = false,
+    /** A message is no answer to it, and waits until it is over ([dev.pooltime.core.transcript.takesNoText]). */
+    val takesNoText: Boolean = false,
     /** An `ExitPlanMode` waiting for approval. */
     val plan: ToolCall? = null,
     /** Options Claude listed in its last message and asked to pick from, as tappable chips. */
@@ -381,6 +384,7 @@ class SessionDetailViewModel(
                 // Hidden once answered from here: an answer may not show up in the transcript.
                 question = question,
                 onlyInSession = onlyInSession(session, question),
+                takesNoText = takesNoText(question),
                 plan = plan,
                 choices = if (idle && question == null && plan == null && !t.cached) closingChoices(items).orEmpty() else emptyList(),
                 receivedAt = t.receivedAt,
@@ -698,8 +702,9 @@ class SessionDetailViewModel(
         val t = transcript.value
         val items = shown()
         val s = ui.value.session
-        // One that takes no answer from here holds the message back until it is over.
-        val question = t.question?.takeUnless { t.onlyInSession }
+        // One that takes no message as its answer holds it back until it is over.
+        val message = answers.isEmpty() && t.takesNoText
+        val question = t.question?.takeUnless { message }
         val plan = t.plan?.takeIf { t.question == null }
         return keeping {
             // Nothing is taken from the composer or the card when it fails.
@@ -708,7 +713,7 @@ class SessionDetailViewModel(
                     outbox.id(), currentId, s?.jobId.orEmpty(), s?.name.orEmpty(), text, createdAt = clock(),
                     card = question?.id ?: plan?.id, plan = plan != null,
                     dialog = question?.id ?: plan?.id, answers = answers,
-                    asked = !t.onlyInSession && s?.let(::asksOwner) == true,
+                    asked = !message && s?.let(::asksOwner) == true,
                     // This device's own copy may lack what came since: the time tells then.
                     known = saying(items, text), after = items.lastOrNull()?.key?.takeIf { t.loaded && !t.cached },
                 ),

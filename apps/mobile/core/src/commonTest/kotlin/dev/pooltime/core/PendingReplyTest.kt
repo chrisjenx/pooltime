@@ -239,9 +239,32 @@ class PendingReplyTest {
         settle(60_000)
         assertEquals(0, sent.size)
         assertEquals(Delivery.Waiting(WaitsOn.Question), kept.single().kept!!.delivery)
+        // With a hook beside it each takes its pick, and a message still is no answer.
         session = unwritten(2, hook = true)
         again()
         assertFalse(vm.transcript.value.onlyInSession)
+        settle(60_000)
+        assertEquals(0, sent.size)
+        vm.answer("Which color?: Red\nWhich size?: Blue", listOf(DialogAnswer("Which color?", listOf("Red")), DialogAnswer("Which size?", listOf("Blue"))))
+        settle(1)
+        assertEquals("unwritten:1", sent.single()["dialog"]!!.jsonPrimitive.content)
+    }
+
+    /** Its machine takes it by the id from before, and refuses it if it is another question. */
+    @Test
+    fun anAnswerKeptForAQuestionThatIsInTheConversationByNowStillGoes() = rig(session = unwritten(1, hook = true)) {
+        val ok = answer
+        answer = { respond("""{"error":"away","code":"try_again"}""", HttpStatusCode.Conflict, json) }
+        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        settle(1)
+        val before = sent.size
+        answer = ok
+        session = """"state":"blocked","status":"waiting","needs":"answer: Which color? (Red · Blue)","dialog":"t1","dialog_hook":"t1""""
+        again()
+        settle(120_000)
+        assertTrue(sent.size > before)
+        assertEquals("unwritten:1", sent.last()["dialog"]!!.jsonPrimitive.content)
+        assertTrue(kept.none { it.kept!!.delivery is Delivery.Refused })
     }
 
     /** Another session has the question on its board: here it is open all the same. */

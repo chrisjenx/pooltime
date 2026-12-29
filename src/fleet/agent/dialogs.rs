@@ -51,7 +51,15 @@ pub const MAX_LINE: u64 = 1 << 20;
 /// How long a hook may take to say what it is for.
 const HELLO: Duration = Duration::from_secs(5);
 /// How long the transcript, or the job's file, may take to show the dialog a hook was started for.
-pub const FIND: Duration = Duration::from_secs(60);
+/// Something else may be in front of it meanwhile, which is what that file says then.
+pub const FIND: Duration = Duration::from_secs(10 * 60);
+/// How long a dialog that is not in the transcript has to be gone from the job's file to be over: that may
+/// be between two things the session waits for.
+const GONE: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(5)
+};
 /// How often the transcript is looked at while a hook waits (only read when it changed).
 pub(super) const LOOK: Duration = if cfg!(test) {
     Duration::from_millis(20)
@@ -325,7 +333,8 @@ impl Dialogs {
                 _ => CommandResult::err(ANSWERED_FIRST),
             };
         }
-        if !is_open(transcript, &rows, real).await {
+        // With something in front of it that can't be told, and its hook knows.
+        if is_open(transcript, &rows, real).await == Some(false) {
             return CommandResult::err(MOVED_ON);
         }
         let bad = |why: String| CommandResult::err(format!("{BAD_ANSWER}: {why}"));
@@ -825,7 +834,7 @@ pub fn names(raw: &Value) -> Option<Vec<&str>> {
 async fn find(transcript: &Path, raw: &Value) -> String {
     let mut watch = Changes::default();
     let since = Instant::now();
-    let mut rows = None;
+    let (mut rows, mut state) = (None, None);
     loop {
         if watch.changed(transcript) {
             rows = read(transcript).await;
@@ -834,21 +843,28 @@ async fn find(transcript: &Path, raw: &Value) -> String {
             }
         }
         if let Some(rows) = rows.clone().filter(|_| since.elapsed() >= unwritten::AFTER) {
-            let (path, raw) = (transcript.to_owned(), raw.clone());
-            let its = move || not_written(&path, &rows, &raw);
-            if let Some(id) = tokio::task::spawn_blocking(its).await.ok().flatten() {
+            let (path, raw, known) = (transcript.to_owned(), raw.clone(), state.take());
+            let its = move || {
+                let state = known.or_else(|| unwritten::state_file(&path))?;
+                let id = not_written(&state, &rows, &raw);
+                Some((state, id))
+            };
+            let its = tokio::task::spawn_blocking(its).await.ok().flatten();
+            let (file, id) = its.unzip();
+            if let Some(id) = id.flatten() {
                 return id;
             }
+            state = file;
         }
         tokio::time::sleep(LOOK).await;
     }
 }
 
-/// The id of the dialog that asks `raw`, where the session waits at it and its transcript, with
-/// these `rows`, doesn't have it. Blocking.
-pub fn not_written(transcript: &Path, rows: &DialogRows, raw: &Value) -> Option<String> {
-    let state = unwritten::read(&unwritten::state_file(transcript)?)?;
-    let u = unwritten::stays(&state, rows)?;
+/// The id of the dialog that asks `raw`, where the session waits at it by its file at `state`, and its
+/// transcript, with these `rows`, doesn't have it. For a hook that has waited for
+/// [`unwritten::AFTER`]. Blocking.
+pub fn not_written(state: &Path, rows: &DialogRows, raw: &Value) -> Option<String> {
+    let u = unwritten::open(&unwritten::read(state)?, rows)?;
     same(&u.raw, raw).then_some(u.id)
 }
 
@@ -868,14 +884,14 @@ pub(super) async fn raw_of(transcript: &Path, rows: DialogRows, id: &str) -> Opt
 }
 
 /// Whether the dialog `id` is open: by the transcript, with these `rows`, or for one that is not in it
-/// by the job's file. In doubt, no.
-async fn is_open(transcript: &Path, rows: &DialogRows, id: &str) -> bool {
+/// by the job's file, which may not tell ([`unwritten::is_open`]).
+async fn is_open(transcript: &Path, rows: &DialogRows, id: &str) -> Option<bool> {
     if !unwritten::is_stand_in(id) {
-        return rows.open.iter().any(|(open, _)| open == id);
+        return Some(rows.open.iter().any(|(open, _)| open == id));
     }
     let (path, id, rows) = (transcript.to_owned(), id.to_owned(), rows.clone());
     let by_state = move || unwritten::is_open(&unwritten::state_file(&path)?, &rows, &id);
-    tokio::task::spawn_blocking(by_state).await.ok().flatten() == Some(true)
+    tokio::task::spawn_blocking(by_state).await.ok().flatten()
 }
 
 /// The one open dialog of `rows` that asks `raw`.
@@ -900,7 +916,7 @@ async fn still(transcript: &Path, raw: &Value, id: &str) -> Option<String> {
         if let Some(rows) = read(transcript).await {
             let id = rows.real(id);
             let open = match unwritten::is_stand_in(id) {
-                true => is_open(transcript, &rows, id).await,
+                true => is_open(transcript, &rows, id).await != Some(false),
                 false => (rows.open.iter()).any(|(open, q)| open == id && same(q, raw)),
             };
             return open.then(|| id.to_owned());
@@ -912,7 +928,7 @@ async fn still(transcript: &Path, raw: &Value, id: &str) -> Option<String> {
 /// Resolves when the dialog `id` is open no more, or, with the id of its call, once that is written.
 async fn over(transcript: &Path, id: &str) -> Option<String> {
     let (mut watch, mut state_watch) = (Changes::default(), Changes::default());
-    let mut state = None;
+    let (mut state, mut gone) = (None, None::<Instant>);
     if unwritten::is_stand_in(id) {
         let path = transcript.to_owned();
         let file = tokio::task::spawn_blocking(move || unwritten::state_file(&path));
@@ -920,7 +936,7 @@ async fn over(transcript: &Path, id: &str) -> Option<String> {
     }
     loop {
         let in_state = (state.as_ref()).is_some_and(|state| state_watch.changed(state));
-        if watch.changed(transcript) || in_state {
+        if watch.changed(transcript) || in_state || gone.is_some() {
             // One that can't be read now says nothing.
             if let Some(rows) = read(transcript).await {
                 let real = rows.real(id);
@@ -932,10 +948,14 @@ async fn over(transcript: &Path, id: &str) -> Option<String> {
                         let (state, id) = (state.clone(), id.to_owned());
                         let look = move || unwritten::is_open(&state, &rows, &id);
                         let open = tokio::task::spawn_blocking(look).await.ok().flatten();
-                        if open == Some(false) {
+                        gone = match open {
+                            Some(false) => Some(gone.unwrap_or_else(Instant::now)),
+                            _ => None,
+                        };
+                        if gone.is_some_and(|since| since.elapsed() >= GONE) {
                             return None;
                         }
-                        // It can't be read now: once more.
+                        // It may not have been readable: once more.
                         if open.is_none() {
                             state_watch = Changes::default();
                         }
@@ -1385,6 +1405,13 @@ pub(super) mod tests {
         std::fs::write(rig.state_file(), "{").unwrap();
         tokio::time::sleep(LOOK * 10).await;
         assert_eq!(rig.marked().as_ref(), Some(&id));
+        // A subagent's permission prompt in front of it doesn't end it, and an answer gets there.
+        let state = json!({"sessionId": rig.sid, "tempo": "blocked", "needs": "approve Bash"});
+        std::fs::write(rig.state_file(), state.to_string()).unwrap();
+        tokio::time::sleep(GONE * 3).await;
+        assert_eq!(rig.marked().as_ref(), Some(&id));
+        let r = rig.answer(&id, &color("Green")).await;
+        assert!(r.error.unwrap().starts_with(BAD_ANSWER));
         rig.goes_on();
         assert_eq!(
             words(&heard(c).await),

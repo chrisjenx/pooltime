@@ -287,8 +287,10 @@ impl Own {
                 // may have been this one, and what is open now another.
                 let over = self.asked && rows.done.iter().any(|d| same(&d.raw, &self.questions));
                 if self.dialog.is_none() && !over {
-                    self.dialog = only_open(&rows, &self.questions)
-                        .or_else(|| not_written(path, &rows, &self.questions));
+                    self.dialog = only_open(&rows, &self.questions).or_else(|| {
+                        let state = unwritten::state_file(path).filter(|_| unwritten)?;
+                        not_written(&state, &rows, &self.questions)
+                    });
                 }
                 self.dialog = self.dialog.take().map(|id| rows.real(&id).to_owned());
                 self.open = match &self.dialog {

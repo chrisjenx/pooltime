@@ -69,6 +69,7 @@ impl ClaudeCli {
             job_id.clone(),
         );
         let tools = tools.clamp(1, MAX_TOOLS);
+        let dialogs_seen = self.dialogs.clone();
         let mut peek = tokio::task::spawn_blocking(move || {
             let state = read_state(&dir, &job);
             let path = transcript_path(&dir, &sid, state.as_ref());
@@ -104,7 +105,8 @@ impl ClaudeCli {
                 None => Peek::default(),
             };
             let unwritten = state.as_ref().zip(path.as_deref());
-            if let Some(u) = unwritten.and_then(|(s, p)| super::unwritten::of_session(s, p)) {
+            let unwritten = unwritten.and_then(|(s, p)| super::unwritten::of_session(s, p));
+            if let Some(u) = unwritten.filter(|u| dialogs_seen.stays(u)) {
                 peek.question = Some(u.question());
             }
             peek.suggested_reply = state

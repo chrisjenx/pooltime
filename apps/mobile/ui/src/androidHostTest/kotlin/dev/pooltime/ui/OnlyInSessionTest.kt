@@ -26,6 +26,7 @@ import dev.pooltime.core.transcript.Item
 import dev.pooltime.core.transcript.groupTools
 import dev.pooltime.core.transcript.onlyInSession
 import dev.pooltime.core.transcript.questionNow
+import dev.pooltime.core.transcript.takesNoText
 import dev.pooltime.core.vm.TranscriptUi
 import dev.pooltime.ui.screens.transcript.QUESTION_ONLY_THERE
 import dev.pooltime.ui.screens.transcript.QuestionCard
@@ -70,7 +71,7 @@ class OnlyInSessionTest {
         val call = questionNow(s, items)!!
         rule.setContent {
             PooltimeTheme(if (dark) ThemeMode.Dark else ThemeMode.Light) {
-                Scaffold(bottomBar = { QuestionCard(call, busy = false, onLink = {}, onReplyInChat = {}, onlyInSession = onlyInSession(s, call)) { _, _ -> } }) { pad ->
+                Scaffold(bottomBar = { QuestionCard(call, busy = false, onLink = {}, onReplyInChat = {}.takeUnless { takesNoText(call) }, onlyInSession = onlyInSession(s, call)) { _, _ -> } }) { pad ->
                     Box(Modifier.padding(pad).fillMaxSize()) { TranscriptList(TranscriptUi(items = items, rows = groupTools(items), loaded = true), {}, {}, {}, Modifier.fillMaxSize()) }
                 }
             }
