@@ -16,7 +16,16 @@ import androidx.compose.ui.unit.dp
 import dev.pooltime.ui.components.rememberHaptics
 import dev.pooltime.core.repo.NewsReader
 import dev.pooltime.ui.components.Cue
+import dev.pooltime.ui.components.CueVisuals
 import dev.pooltime.ui.components.LocalNewsReader
+import dev.pooltime.ui.components.LocalPromptGuard
+import dev.pooltime.ui.components.PromptGuard
+import dev.pooltime.ui.components.floats
+import dev.pooltime.core.sessions.Group
+import dev.pooltime.core.sessions.stateGroup
+import androidx.compose.material3.SnackbarVisuals
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.buffer
 import dev.pooltime.ui.components.NewsVisuals
 import dev.pooltime.ui.components.readsNews
 import kotlinx.coroutines.coroutineScope
@@ -146,37 +155,45 @@ private fun Main() {
     // short banner over the screen instead (none for the session on screen).
     val cue = remember { SnackbarHostState() }
     val haptics = rememberHaptics()
+    // Over a permission prompt none may stand: they wait until it is gone.
+    val guard = remember { PromptGuard() }
+    /** Shows [visuals] until its time is up or it is [over]; whether Open was tapped. */
+    suspend fun banner(visuals: SnackbarVisuals, over: (dev.pooltime.core.repo.SessionsState) -> Boolean): Boolean = coroutineScope {
+        val goes = launch {
+            val shown = snapshotFlow { cue.currentSnackbarData }.first { it?.visuals === visuals }
+            sessions.state.first(over)
+            shown?.dismiss()
+        }
+        val r = cue.showSnackbar(visuals)
+        goes.cancel()
+        r == SnackbarResult.ActionPerformed
+    }
     LaunchedEffect(waiting) {
         waiting.inApp.collect { alert ->
             haptics.confirm()
-            cue.currentSnackbarData?.dismiss()
+            // One that waits for a prompt to go keeps its turn.
+            if (!guard.open) cue.currentSnackbarData?.dismiss()
             launch {
-                val r = cue.showSnackbar(alert.cue, actionLabel = "Open", withDismissAction = true, duration = SnackbarDuration.Short)
-                if (r == SnackbarResult.ActionPerformed) nav = nav.openSession(alert.sessionId)
+                snapshotFlow { guard.open }.first { !it }
+                // Answered, or opened, meanwhile: it goes.
+                fun over(st: dev.pooltime.core.repo.SessionsState) =
+                    waiting.viewing == alert.sessionId || st.snapshot?.sessions?.firstOrNull { it.sessionId == alert.sessionId }?.let { stateGroup(it) != Group.NeedsInput } == true
+                if (!over(sessions.state.value) && banner(CueVisuals(alert.cue), ::over)) nav = nav.openSession(alert.sessionId)
             }
         }
     }
     // News of another session, unless its row is on screen: the same banner, after any other.
     LaunchedEffect(waiting) {
-        waiting.news.collect { news ->
-            snapshotFlow { cue.currentSnackbarData }.first { it == null }
+        waiting.news.buffer(Channel.UNLIMITED).collect { news ->
+            snapshotFlow { !guard.open && cue.currentSnackbarData == null }.first { it }
             fun unseen(st: dev.pooltime.core.repo.SessionsState) =
                 st.snapshot?.let { it.sessions + it.offlineSessions }?.firstOrNull { it.sessionId == news.sessionId }?.news?.let { !it.seen && it.at == news.at } == true
             if (!unseen(sessions.state.value) || waiting.viewing == news.sessionId || news.sessionId in reader.listed) return@collect
             haptics.confirm()
-            coroutineScope {
-                // Seen in another view meanwhile: it goes.
-                val seen = launch {
-                    val shown = snapshotFlow { cue.currentSnackbarData }.first { (it?.visuals as? NewsVisuals)?.news == news }
-                    sessions.state.first { !unseen(it) }
-                    shown?.dismiss()
-                }
-                val r = cue.showSnackbar(NewsVisuals(news))
-                seen.cancel()
-                if (r == SnackbarResult.ActionPerformed) {
-                    reader.saw(news.sessionId, news.at)
-                    nav = nav.openSession(news.sessionId)
-                }
+            // Seen in another view meanwhile: it goes.
+            if (banner(NewsVisuals(news)) { !unseen(it) }) {
+                reader.saw(news.sessionId, news.at)
+                nav = nav.openSession(news.sessionId)
             }
         }
     }
@@ -184,7 +201,7 @@ private fun Main() {
     // every machine was short, for longer).
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     fun showStarted(started: dev.pooltime.core.vm.Started) {
-        cue.currentSnackbarData?.dismiss()
+        if (!guard.open) cue.currentSnackbarData?.dismiss()
         scope.launch {
             val text = listOfNotNull(started.headline, started.warning).joinToString("\n")
             val r = cue.showSnackbar(
@@ -330,10 +347,11 @@ private fun Main() {
     // screen carries the switcher under it (TabFrame), on a phone and beside a session alike.
     // The list and the detail side by side get a handle between them to drag (and double tap).
     val split = rememberResizableSplit()
-    CompositionLocalProvider(LocalNewsReader provides reader) {
+    CompositionLocalProvider(LocalNewsReader provides reader, LocalPromptGuard provides guard) {
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).readsNews(reader)) {
             AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
-            SnackbarHost(cue, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp).testTag(WAITING_CUE)) { Cue(it) }
+            // Without its host a banner's time stands still: it is back, all of it, once the prompt is gone.
+            if (!guard.open) SnackbarHost(cue, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp).testTag(WAITING_CUE).floats()) { Cue(it) }
         }
     }
 }

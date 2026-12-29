@@ -46,6 +46,8 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
             "$answer is kept: ${askerOf(item.question)} doesn't have it yet"
         }
         Stand.Unsent -> "No longer asked. What you typed was not sent."
+        Stand.Prompt -> null
+        Stand.PromptOver -> "No longer waits here"
     }
 }
 
@@ -68,6 +70,8 @@ fun standWord(item: BoardItem): String? = when (item.stand) {
     Stand.OnItsWay -> if (item.answer?.maybe == true) "Not confirmed" else if (item.answer?.step == AnswerStep.Sent) "Sent" else "On its way"
     Stand.Kept -> "Kept"
     Stand.Unsent -> "Not sent"
+    Stand.Prompt -> null
+    Stand.PromptOver -> "Over"
 }
 
 /** What became of an answer that was not sent, for its owner. */

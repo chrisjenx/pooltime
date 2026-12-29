@@ -26,6 +26,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.Dp
+import dev.pooltime.ui.components.floats
+import dev.pooltime.ui.components.windowShare
+import dev.pooltime.ui.screens.prompt.LocalBarRoom
+import dev.pooltime.ui.screens.prompt.PROMPT_LEAST
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -71,6 +84,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.prompt.PromptStep
+import dev.pooltime.core.prompt.Prompts
+import dev.pooltime.core.prompt.SessionPrompts
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.sessions.prsOf
 import dev.pooltime.core.sessions.rowAge
@@ -103,6 +119,11 @@ import dev.pooltime.ui.screens.board.QuestionsPane
 import dev.pooltime.ui.screens.board.QuestionsSheet
 import dev.pooltime.ui.screens.board.rememberAnswerActions
 import dev.pooltime.ui.screens.board.rememberForYou
+import dev.pooltime.ui.screens.board.rememberNow
+import dev.pooltime.ui.screens.prompt.PromptDesk
+import dev.pooltime.ui.screens.prompt.PromptPanel
+import dev.pooltime.ui.screens.prompt.TakenBar
+import androidx.compose.runtime.DisposableEffect
 import dev.pooltime.ui.screens.transcript.Composer
 import dev.pooltime.ui.screens.transcript.AttachmentDialog
 import dev.pooltime.ui.screens.transcript.AskOrReply
@@ -171,6 +192,10 @@ import dev.pooltime.ui.screens.transcript.RewindSheetContent
 
 /** What of a session a screen shows: all of it, or on a wide window with a board one of the two sides. */
 private enum class SessionPart { Whole, Questions, Chat }
+
+/** `Stands still 12m`, while [p] says that its session does and since when. */
+private fun standsStill(p: SessionPrompts, now: Long): String? =
+    p.first?.takeIf { p.stands && it.step != PromptStep.Over && it.prompt.askedAt > 0 }?.let { "Stands still ${age(now, it.prompt.askedAt)}" }
 
 /** Test tag: the banner of a session whose machine is offline. */
 const val OFFLINE_BANNER = "offline-banner"
@@ -243,10 +268,32 @@ fun SessionDetailScreen(
     // The questions it keeps for its owner, when it has a board: they come first, its chat is beside.
     val boardVm: BoardViewModel = koinViewModel(key = "board:$sessionId") { parametersOf(sessionId) }
     val board by boardVm.ui.collectAsStateWithLifecycle()
-    val forYou = rememberForYou(board, boardVm, focus, dialog = transcript.question?.id ?: transcript.plan?.id)
+    // The permission prompts it stands still at, before anything else it asks.
+    val promptStore = org.koin.compose.koinInject<Prompts>()
+    val own = s?.sessionId ?: sessionId
+    val standing by remember(promptStore, own) { promptStore.of(own) }.collectAsStateWithLifecycle()
+    DisposableEffect(promptStore, own) {
+        promptStore.watch(own)
+        onDispose { promptStore.unwatch(own) }
+    }
+    // What the sessions it looks after ask is in memory while this screen shows, not while it is under another.
+    DisposableEffect(boardVm) {
+        boardVm.screenShown()
+        onDispose { boardVm.screenLeft() }
+    }
+    val putInChat = { words: String ->
+        vm.setReply(withChoice(ui.reply, words))
+        vm.saveNow()
+    }
+    val desk = s?.takeIf { standing.any }?.let { PromptDesk(promptStore, it, standing, startDir(it), haptics, onOpenSession = null, putInChat = putInChat) }
+    val promptFocus = rememberComposerFocus()
+    // One that comes while they type in the composer doesn't take it away.
+    val promptFold = rememberSaveable(standing.first?.id) { mutableStateOf(focus.focused) }
+    val promptOpen = standing.first?.let { it.step != PromptStep.Over } == true && !promptFold.value
+    val forYou = rememberForYou(board, boardVm, focus, dialog = standing.first?.id ?: transcript.question?.id ?: transcript.plan?.id)
     val hasBoard = board.info != null
     // Its own open question takes the place of the board's, unless they are writing there or opened one.
-    val asking = transcript.question != null || transcript.plan != null
+    val asking = transcript.question != null || transcript.plan != null || standing.any
     val dialog = asking && !forYou.focus.focused && !forYou.past
     // It went by itself from over a question of the board: a tap on its answers was not for that one.
     val stood = remember(boardVm) { booleanArrayOf(false) }
@@ -353,6 +400,14 @@ fun SessionDetailScreen(
                 savedPicks = vm::questionDraft,
                 onPicks = { vm.saveQuestion(it.callId, it.picks, it.page) },
                 unfold = unfold,
+                promptOpen = promptOpen,
+                prompt = {
+                    // The answer just taken stands over whatever comes next.
+                    Column(Modifier.heightIn(max = LocalBarRoom.current)) {
+                        TakenBar(s, standing, named = false)
+                        if (desk != null) PromptPanel(desk, promptFocus, rememberNow(false), promptFold)
+                    }
+                },
                 noCard = {
                     BackgroundBar(transcript.background, transcript.live) { focus.leave(); background = true }
                     if (transcript.choices.isNotEmpty()) {
@@ -382,6 +437,7 @@ fun SessionDetailScreen(
                         !canReply -> "This machine's agent can't take replies (update pooltime there)"
                         transcript.question != null -> "Message (the question above is still open)"
                         // Answered from here already: what is typed now is another message.
+                        kept.any { ((it.delivery as? Delivery.Held)?.by as? HeldBy.Approval)?.here == true } -> "Message · read once you allow or deny"
                         kept.any { (it.delivery as? Delivery.Held)?.by is HeldBy.Approval } -> "Message · read after the approval in a terminal"
                         kept.any { it.answer && !it.delivery.stuck } -> "Message, / for commands, @ for files"
                         s.state == SessionState.Blocked -> "Answer ${s.name}…"
@@ -413,15 +469,17 @@ fun SessionDetailScreen(
             }
         }
     }
-    val answerActions = rememberAnswerActions(boardVm, forYou, haptics) { words ->
-        vm.setReply(withChoice(ui.reply, words))
-        vm.saveNow()
-    }
+    val answerActions = rememberAnswerActions(boardVm, forYou, haptics, putInChat)
+    // What a session that this one looks after stands still at, when that is what For you shows.
+    val boardDesk = board.current?.prompt?.let { p -> PromptDesk(promptStore, p.session, p.prompts, s?.let(::startDir).orEmpty(), haptics, onOpenSession = { onOpenSession(p.session.sessionId) }, putInChat = null) }
     val openPath: (String) -> Unit = { links.open(FILE_LINK + it) }
     // The composer where For you has it: what became of the answers stands over it.
     val composerForYou: @Composable (Modifier) -> Unit = { mod ->
         Column(mod) {
-            if (forYou.tab == BoardTab.ForYou) NewsBars(board, answerActions, heldOnly = typing)
+            if (forYou.tab == BoardTab.ForYou) {
+                board.taken?.let { TakenBar(it.session, it.prompts, named = true) }
+                NewsBars(board, answerActions, heldOnly = typing)
+            }
             composerBox(Modifier)
         }
     }
@@ -431,16 +489,26 @@ fun SessionDetailScreen(
         when {
             !board.loaded || s == null -> {}
             dialog || forYou.calm -> composerForYou(mod)
-            else -> AnswerArea(board, answerActions, forYou.focus, typing, mod, viewer = viewer)
+            else -> AnswerArea(board, answerActions, forYou.focus, typing, mod, viewer = viewer, desk = boardDesk)
         }
     }
     val screen: @Composable (Boolean, SessionPart) -> Unit = { withComposer, part ->
     val questions = part == SessionPart.Questions
     // This bar is the session's only one: on a wide window over the questions too.
     val whole = !questions || forYou.wide
+    // A prompt is open under these bars, and needs the room.
+    val overPrompt = promptOpen || (questions && boardDesk != null)
+    val density = LocalDensity.current
+    // How far down the bars at the top go, and where what is at the bottom begins (in the window).
+    var top by remember { mutableIntStateOf(0) }
+    var end by remember { mutableFloatStateOf(0f) }
+    var under by remember { mutableFloatStateOf(0f) }
+    val nav = WindowInsets.navigationBars.getBottom(density)
+    val room = (windowShare(1f, max = Dp.Infinity) - with(density) { (top + nav).toDp() }).coerceAtLeast(PROMPT_LEAST)
     Scaffold(
+        modifier = Modifier.onGloballyPositioned { end = it.boundsInWindow().bottom },
         topBar = {
-            Column bar@{
+            Column(Modifier.onSizeChanged { top = it.height }) bar@{
                 if (part == SessionPart.Chat) {
                     // Beside the questions, whose bar has the session.
                     TopAppBar(
@@ -462,7 +530,7 @@ fun SessionDetailScreen(
                                 if (s != null && !typing) {
                                     Text(
                                         listOfNotNull(
-                                            offline?.let { if (it.reconnecting) "Reconnecting…" else "Offline" } ?: stateLabel(s),
+                                            offline?.let { if (it.reconnecting) "Reconnecting…" else "Offline" } ?: standsStill(standing, nowMs()) ?: stateLabel(s),
                                             s.machine,
                                             profileLabelOf(s, emptyList()),
                                             tilde(startDir(s)),
@@ -536,7 +604,7 @@ fun SessionDetailScreen(
                 )
                 // What it needs you to do: also while it works, or its machine is away.
                 if (!typing && !ui.gone) s?.needsYou?.let { f ->
-                    NeedsYouBar(f, overCard = transcript.question != null || transcript.plan != null, onDismiss = {
+                    NeedsYouBar(f, overCard = transcript.question != null || transcript.plan != null || overPrompt, onDismiss = {
                         haptics.tap()
                         vm.dismissFlag()
                     })
@@ -555,7 +623,7 @@ fun SessionDetailScreen(
                 }
                 // Its news waits for the conversation, which may have it in view.
                 val conversation = !questions && !transcript.unsupported && (transcript.loaded && transcript.items.isNotEmpty() || !transcript.loaded && transcript.loadError == null && offline == null)
-                if (!typing && s != null && news != null && newsInView != true && !(conversation && newsInView == null)) NewsStrip(s.sessionId, news)
+                if (!typing && s != null && news != null && newsInView != true && !(conversation && newsInView == null)) NewsStrip(s.sessionId, news, overPrompt = overPrompt, clear = end - under)
                 // A move runs for minutes: where it is, under the bar.
                 if (!typing) s?.moving?.let { MoveBanner(it) }
                 // A rewind runs for minutes: a line under the bar, and the session stays usable.
@@ -573,16 +641,18 @@ fun SessionDetailScreen(
             }
         },
         // Side by side, one for both panes ([BoardPanes]).
-        snackbarHost = { if (!(hasBoard && forYou.wide)) SnackbarHost(snackbar) },
-        bottomBar = { if (withComposer) { if (questions) answersBox(false, false) else if (part == SessionPart.Chat) composerForYou(Modifier) else Column {
+        snackbarHost = { if (!(hasBoard && forYou.wide)) SnackbarHost(snackbar, Modifier.floats()) },
+        bottomBar = { if (withComposer) CompositionLocalProvider(LocalBarRoom provides room) { if (questions) answersBox(false, false) else if (part == SessionPart.Chat) composerForYou(Modifier) else Column {
             // What became of an answer is said also once the board is gone.
             if (!hasBoard && board.notice != null) NewsBars(BoardUi(name = board.name, notice = board.notice), answerActions, heldOnly = typing)
             composerBox(Modifier)
         } } },
     ) { pad ->
+        val covered = with(density) { pad.calculateBottomPadding().toPx() }
+        SideEffect { under = covered }
         if (questions && s != null) {
             if (forYou.wide) QuestionsPane(board, boardVm, forYou, Modifier.padding(pad))
-            else QuestionScreen(board, boardVm, forYou, links, openPath, onOpenSession, typing, dialog, Modifier.padding(pad))
+            else QuestionScreen(board, boardVm, forYou, links, openPath, onOpenSession, boardDesk, typing, dialog, Modifier.padding(pad))
             return@Scaffold
         }
         if (s == null) {
@@ -637,7 +707,7 @@ fun SessionDetailScreen(
                 if (forYou.chatBeside || dialog) {
                     TabletopSplit(normal = { screen(true, SessionPart.Chat) }, top = { screen(false, SessionPart.Chat) }, bottom = { composerForYou(Modifier.fillMaxSize()) })
                 } else {
-                    val question: @Composable (Boolean) -> Unit = { QuestionPane(board, boardVm, forYou, links, openPath, onOpenSession, typing) { if (it) answersBox(false, false) } }
+                    val question: @Composable (Boolean) -> Unit = { QuestionPane(board, boardVm, forYou, links, openPath, onOpenSession, boardDesk, typing) { if (it) answersBox(false, false) } }
                     TabletopSplit(normal = { question(true) }, top = { question(false) }, bottom = { answersBox(false, true) })
                 }
             },

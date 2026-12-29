@@ -12,6 +12,9 @@ import dev.pooltime.core.proto.MoveRequest
 import dev.pooltime.core.proto.MoveStarted
 import dev.pooltime.core.proto.PROTOCOL_VERSION
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.PermissionPrompt
+import dev.pooltime.core.proto.PromptAnswer
+import dev.pooltime.core.proto.PromptList
 import dev.pooltime.core.proto.RewindOutcome
 import dev.pooltime.core.proto.RewindPoints
 import dev.pooltime.core.proto.RewindRequest
@@ -308,6 +311,38 @@ class FleetApi(
             "/sessions/${seg(sessionId)}/reply",
             FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images, sendId, triedMsAgo, dialog, answers)),
         )
+    }
+
+    /**
+     * The permission prompts of the session that can be answered from here, the oldest first. No error
+     * of this says anything of what they ask.
+     */
+    suspend fun prompts(sessionId: String): List<PermissionPrompt> = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/sessions/${seg(sessionId)}/prompt")
+            timeout { requestTimeoutMillis = PROMPT_TIMEOUT }
+        }
+        decodeQuietly(checked(resp).bodyAsText(), PromptList.serializer()).prompts
+    }
+
+    /**
+     * Allow or deny (with [words], if any) exactly the prompt [id] with this [digest]. Returns only
+     * once the session took it; sent at most once, and when it fails without an answer the session
+     * may have it all the same. It isn't tried for long where there is no connection: it must not
+     * arrive when its owner has put the phone away.
+     */
+    suspend fun answerPrompt(sessionId: String, id: String, digest: String, allow: Boolean, words: String? = null) = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/sessions/${seg(sessionId)}/prompt")
+            timeout {
+                requestTimeoutMillis = COMMAND_TIMEOUT
+                connectTimeoutMillis = PROMPT_CONNECT_TIMEOUT
+            }
+            contentType(ContentType.Application.Json)
+            setBody(FleetJson.encodeToString(PromptAnswer.serializer(), PromptAnswer(id, digest, if (allow) "allow" else "deny", words.takeIf { !allow })))
+        }
+        // Anything but a plain yes is no yes.
+        if (!decodeQuietly(checked(resp).bodyAsText(), PromptTaken.serializer()).ok) throw ApiError.DecodeQuietly()
     }
 
     /**
@@ -644,6 +679,10 @@ class FleetApi(
          */
         const val REWIND_TIMEOUT = 10 * 60_000L
         const val SNAPSHOT_TIMEOUT = 15_000L
+
+        /** What a session asks is read on its machine: longer than an answer from the server itself. */
+        const val PROMPT_TIMEOUT = 30_000L
+        const val PROMPT_CONNECT_TIMEOUT = 5_000L
         const val EVENTS_IDLE_TIMEOUT = 45_000L
         const val STREAM_IDLE_TIMEOUT = 120_000L
         const val FILE_RETRIES = 3
@@ -717,6 +756,12 @@ class FleetApi(
             throw ApiError.Decode(e)
         }
 
+        private fun <T> decodeQuietly(text: String, s: kotlinx.serialization.KSerializer<T>): T = try {
+            FleetJson.decodeFromString(s, text)
+        } catch (_: Exception) {
+            throw ApiError.DecodeQuietly()
+        }
+
         fun mapNetworkError(e: Throwable): ApiError {
             platformNetworkError(e)?.let { return it }
             if (e.causes().any { it is PinMismatchException }) return ApiError.CertificateMismatch(e)
@@ -726,6 +771,9 @@ class FleetApi(
         }
     }
 }
+
+@Serializable
+private class PromptTaken(val ok: Boolean = false)
 
 @Serializable
 private data class JoinRequest(val code: String)

@@ -20,6 +20,9 @@ import dev.pooltime.core.board.boardKey
 import dev.pooltime.core.board.boardOf
 import dev.pooltime.core.board.noticeLine
 import dev.pooltime.core.board.readsWhen
+import dev.pooltime.core.prompt.PromptStep
+import dev.pooltime.core.prompt.Prompts
+import dev.pooltime.core.prompt.SessionPrompts
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.Link
@@ -50,7 +53,16 @@ enum class Stand {
 
     /** Answered; the session that asked doesn't have it yet. */
     Kept,
+
+    /** A session that the board's looks after stands still at a permission prompt. */
+    Prompt,
+
+    /** That prompt can't be answered from here any more, but was on screen. */
+    PromptOver,
 }
+
+/** The permission prompts of [session], one of those that the board's session looks after. */
+data class PromptAt(val session: FleetSession, val prompts: SessionPrompts)
 
 data class BoardItem(
     val id: String,
@@ -64,7 +76,12 @@ data class BoardItem(
     val unsent: Unsent? = null,
     /** When the session reads [answer], once it has it and while its row tells that. */
     val reads: String? = null,
-)
+    /** What a session stands still at, for [Stand.Prompt] and [Stand.PromptOver]. */
+    val prompt: PromptAt? = null,
+) {
+    /** Waits for its owner. */
+    val waits: Boolean get() = stand == Stand.Asks || stand == Stand.Prompt
+}
 
 data class BoardUi(
     /** What the session's row says; null for a session without a board. */
@@ -73,7 +90,7 @@ data class BoardUi(
     val name: String = "",
     /** The list was read at least once (or the device had a copy). */
     val loaded: Boolean = false,
-    /** Those that need an answer first, in the board's order; then the rest ([Stand]). */
+    /** Sessions that stand still first; then those that need an answer, in the board's order; then the rest ([Stand]). */
     val items: List<BoardItem> = emptyList(),
     /** The one shown; null when nothing needs its owner. */
     val current: BoardItem? = null,
@@ -90,8 +107,10 @@ data class BoardUi(
     /** The sessions the fleet lists: an asker among them is a link. */
     val sessions: Set<String> = emptySet(),
     val machine: String = "",
+    /** The last answer to a permission prompt that a session took, for a while. */
+    val taken: PromptAt? = null,
 ) {
-    val asks: List<BoardItem> get() = items.filter { it.stand == Stand.Asks }
+    val asks: List<BoardItem> get() = items.filter { it.waits }
 
     /** How many need an answer; what the row says until the list is read. */
     val waiting: Int get() = if (loaded) asks.size else info?.waiting ?: 0
@@ -121,6 +140,8 @@ class BoardViewModel(
     private val clock: () -> Long = ::nowMs,
     /** Counts ms, whatever the wall clock does. */
     private val ticks: () -> Long = TimeSource.Monotonic.markNow().let { { it.elapsedNow().inWholeMilliseconds } },
+    /** The permission prompts of the sessions it looks after: they come first. */
+    private val prompts: Prompts? = null,
 ) : ViewModel() {
     private val answers = boards.answers
     private val reader = boards.reader
@@ -149,6 +170,12 @@ class BoardViewModel(
     private var changed: Long? = null
     private var restored = false
     private var later: Job? = null
+
+    /** The sessions it looks after, each with its prompts' follower. */
+    private val managed = HashMap<String, Job>()
+
+    /** So many screens show them now. */
+    private var screens = 0
 
     init {
         find(repo.state.value)
@@ -182,7 +209,49 @@ class BoardViewModel(
         refresh()
     }
 
-    override fun onCleared() = reader.unwatch(key)
+    override fun onCleared() {
+        reader.unwatch(key)
+        if (screens > 0) managed.keys.forEach { prompts?.unwatch(it) }
+        managed.clear()
+    }
+
+    /** Its screen is there: what the sessions it looks after ask is read, and in memory until [screenLeft]. */
+    fun screenShown() {
+        if (screens++ == 0) managed.keys.forEach { prompts?.watch(it) }
+    }
+
+    /** Its screen is gone, though it may still be under another one. */
+    fun screenLeft() {
+        if (--screens == 0) managed.keys.forEach { prompts?.unwatch(it) }
+    }
+
+    /** Follow the prompts of the sessions this board looks after: those of its own profile, as the server takes it. */
+    private fun followManaged(): List<FleetSession> {
+        val store = prompts ?: return emptyList()
+        val own = session ?: return emptyList()
+        val ids = board?.manages.orEmpty().toSet()
+        val rows = if (ids.isEmpty()) emptyList() else repo.state.value.snapshot?.let(::listed).orEmpty().filter { s ->
+            boardKey(s) != key && s.profile == own.profile && (s.sessionId in ids || s.otherIds.any { it in ids })
+        }
+        val now = rows.mapTo(HashSet()) { it.sessionId }
+        for (id in managed.keys - now) {
+            managed.remove(id)?.cancel()
+            if (screens > 0) store.unwatch(id)
+        }
+        for (id in now - managed.keys) {
+            if (screens > 0) store.watch(id)
+            managed[id] = viewModelScope.launch { store.of(id).collect { refresh() } }
+        }
+        return rows
+    }
+
+    private fun standing(rows: List<FleetSession>): List<BoardItem> = rows.mapNotNull { s ->
+        val p = prompts?.of(s.sessionId)?.value?.takeIf { it.any } ?: return@mapNotNull null
+        val first = p.first
+        val over = if (first != null) first.step == PromptStep.Over else !p.stands
+        // Its name alone: what it wants to do is never part of anything that is kept.
+        BoardItem("prompt:${s.sessionId}", s.name, if (over) Stand.PromptOver else Stand.Prompt, prompt = PromptAt(s, p))
+    }.sortedBy { it.prompt?.prompts?.first?.prompt?.askedAt ?: Long.MAX_VALUE }
 
     /** Ask for the list again now. */
     fun reload() = reader.reload(key)
@@ -208,6 +277,8 @@ class BoardViewModel(
     }
 
     private fun items(): List<BoardItem> {
+        // One with nothing but words typed before is no session that stands still: after those that wait.
+        val (standing, words) = standing(followManaged()).partition { it.waits || it.prompt?.prompts?.first != null }
         val given: SessionAnswers = answers.of(key).value
         val questions = board?.questions.orEmpty()
         val reads = readsWhen(reader.live(key))
@@ -217,7 +288,8 @@ class BoardViewModel(
             val a = given.of(q.id)
             if (a?.underWay == true && !answers.asksAgain(key, a)) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a, reads = reads) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a)
         }
-        return asks.sortedBy { !it.question!!.prepared } +
+        return standing + asks.sortedBy { !it.question!!.prepared } +
+            words +
             // The same words may have been typed for two questions of one id.
             given.unsent.map { BoardItem("unsent:${it.question}:${it.asked}:${it.words}", it.asked, Stand.Unsent, unsent = it) } +
             way +
@@ -226,7 +298,7 @@ class BoardViewModel(
 
     /** What to show once [id] needs nothing: the next that asks after it in [order], else the first. */
     private fun after(id: String, order: List<BoardItem>): String? {
-        val asks = items().filter { it.stand == Stand.Asks && it.id != id }.map { it.id }
+        val asks = items().filter { it.waits && it.id != id }.map { it.id }
         val at = order.indexOfFirst { it.id == id }
         return order.drop(at + 1).firstOrNull { it.id in asks }?.id ?: asks.firstOrNull()
     }
@@ -236,12 +308,18 @@ class BoardViewModel(
         val reading = reader.reading(key).value
         reading.board?.takeIf { it !== board }?.let(::onBoard)
         val items = items()
+        // The session shown goes on: the next in line, not the first.
+        val was = _ui.value.current?.takeIf { it.id == selected && it.stand == Stand.Prompt }
+        val still = items.firstOrNull { it.id == selected }?.let { was == null || it.waits || it.prompt?.prompts?.first != null } == true
+        if (board != null && selected?.startsWith("prompt:") == true && !still) selected = after(selected.orEmpty(), _ui.value.items)
         val current = items.firstOrNull { it.id == selected }
-            ?: items.firstOrNull { it.stand == Stand.Asks }
-            ?: items.firstOrNull { it.stand == Stand.Unsent }
+            ?: items.firstOrNull { it.waits }
+            ?: items.firstOrNull { it.stand == Stand.Unsent || it.stand == Stand.PromptOver }
         // Until the list is there, the one to show is only remembered.
-        if (board != null) selected = current?.id
-        val shows = current?.let { listOf(it.id, it.asked, it.question?.at, it.question?.look) }
+        // Nor does it stay on one that wasn't picked while a prompt isn't read yet: that may be older.
+        val unread = selected == null && items.any { i -> i.stand == Stand.Prompt && i.prompt?.prompts?.let { it.here && !it.failed && it.first == null } == true }
+        if (board != null && !unread) selected = current?.id
+        val shows = current?.let { listOf(it.id, it.asked, it.question?.at, it.question?.look, it.prompt?.prompts?.first?.digest) }
         if (own) changed = null else if (shows != showing && shows != null) changed = ticks()
         showing = shows
         askLater(items)
@@ -262,6 +340,8 @@ class BoardViewModel(
             unread = board?.unread?.size ?: 0,
             sessions = snap?.let(::listed).orEmpty().mapTo(HashSet()) { it.sessionId },
             machine = session?.machine.orEmpty(),
+            taken = snap?.let(::listed).orEmpty().filter { it.sessionId in managed }
+                .mapNotNull { s -> prompts?.of(s.sessionId)?.value?.takeIf { it.taken != null }?.let { PromptAt(s, it) } }.maxByOrNull { it.prompts.taken!!.at },
         )
     }
 

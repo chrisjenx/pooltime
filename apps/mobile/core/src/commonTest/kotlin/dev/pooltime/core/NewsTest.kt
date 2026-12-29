@@ -4,6 +4,7 @@ import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.notify.Notifier
 import dev.pooltime.core.notify.WaitingAlert
 import dev.pooltime.core.notify.WaitingNotifications
+import dev.pooltime.core.notify.alertOf
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.Automated
@@ -13,6 +14,7 @@ import dev.pooltime.core.proto.Moving
 import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.SessionNews
 import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.Link
@@ -22,10 +24,12 @@ import dev.pooltime.core.repo.SessionsState
 import dev.pooltime.core.repo.openNews
 import dev.pooltime.core.repo.saysNews
 import dev.pooltime.core.sessions.Filter
+import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.NewsLine
 import dev.pooltime.core.sessions.ViewMode
 import dev.pooltime.core.sessions.asListed
 import dev.pooltime.core.sessions.counts
+import dev.pooltime.core.sessions.groupOf
 import dev.pooltime.core.sessions.newsLine
 import dev.pooltime.core.sessions.summary
 import dev.pooltime.core.store.CredentialStore
@@ -92,6 +96,24 @@ class NewsTest {
         )
         for ((s, line) in cases) assertEquals(line, newsLine(s, ViewMode.State), "$s")
         assertEquals("working · ", newsLine(row, ViewMode.Folder)?.lead?.lowercase())
+    }
+
+    /** At a permission prompt, and with news told before or beside it (by a subagent, say). */
+    private val prompted = row.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, needs = "approve Bash: git push", waitingFor = "permission prompt", promptHooks = listOf("p1"))
+
+    @Test
+    fun aPermissionPromptIsWhatWaitsAndTheNewsGoesUnderIt() {
+        assertEquals(Group.NeedsInput, groupOf(prompted))
+        for (mode in ViewMode.entries) {
+            assertEquals("approve Bash: git push", summary(asListed(prompted, mode)))
+            assertEquals(NewsLine("", NEWS, unseen = true, under = true), newsLine(prompted, mode))
+            assertNull(newsLine(prompted.seen(), mode))
+        }
+        val all = counts(Snapshot(sessions = listOf(prompted)))
+        assertEquals(1 to 1, all.blocked to all.news)
+        val alert = alertOf(prompted)
+        assertEquals("Asks for a permission: Bash", alert.body, "and nothing of its news or its command")
+        assertEquals("photo upload needs you", alert.cue)
     }
 
     @Test
@@ -354,6 +376,14 @@ class NewsTest {
         w.viewing = null
         // With a question: that has the banner.
         assertEquals(emptyList(), lists(at(600).copy(state = SessionState.Blocked, needs = "Which one?")))
+        // With a permission prompt, too. News told later, while it still stands there, is new.
+        val cues = mutableListOf<String?>()
+        backgroundScope.launch { w.inApp.collect { cues += it.body } }
+        assertEquals(listOf("photo upload: News 650"), lists(at(650)))
+        assertEquals(emptyList(), lists(prompted.copy(news = SessionNews("News 660", 660))))
+        assertEquals(listOf<String?>("Asks for a permission: Bash"), cues)
+        assertEquals(listOf("photo upload: News 670"), lists(prompted.copy(news = SessionNews("News 670", 670))))
+        assertEquals(1, cues.size)
         // Away: the server's push tells it, nothing from here.
         front.value = false
         system.clear()

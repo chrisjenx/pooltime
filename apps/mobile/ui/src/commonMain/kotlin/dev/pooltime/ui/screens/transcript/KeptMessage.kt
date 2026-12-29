@@ -132,7 +132,7 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
         is Delivery.Held -> sent to when (val by = d.by) {
             HeldBy.Work -> "Claude reads $it at its next step"
             HeldBy.Question -> "Claude reads $it after you answer its question"
-            is HeldBy.Approval -> by.needs?.takeIf { n -> n.isNotBlank() }?.let { n -> "Claude reads $it after you answer in a terminal: “$n”" }
+            is HeldBy.Approval -> if (by.here) "Claude reads $it once you allow or deny what it asks" else by.needs?.takeIf { n -> n.isNotBlank() }?.let { n -> "Claude reads $it after you answer in a terminal: “$n”" }
                 ?: "Claude is waiting for you in a terminal first"
             is HeldBy.Machine -> by.why.trim().trimEnd('.')
             HeldBy.Start -> null

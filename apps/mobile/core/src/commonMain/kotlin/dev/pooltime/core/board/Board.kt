@@ -48,7 +48,13 @@ internal object VersionText : KSerializer<String> {
  * A session's board (`board.json`, version 1). [unread]: the questions in it that can't be shown,
  * by id where that much could be read.
  */
-data class Board(val title: String, val questions: List<BoardQuestion>, val unread: List<String?> = emptyList()) {
+data class Board(
+    val title: String,
+    val questions: List<BoardQuestion>,
+    val unread: List<String?> = emptyList(),
+    /** The sessions it looks after, by any id they go by. */
+    val manages: List<String> = emptyList(),
+) {
     /** Question [id], or null when it isn't open here. */
     fun open(id: String): BoardQuestion? = questions.firstOrNull { it.id == id && it.open }
 
@@ -189,7 +195,8 @@ fun parseBoard(text: String): Board {
         val q = (e as? JsonObject)?.let(::question)
         if (q != null && questions.none { it.id == q.id }) questions += q else unread += (e as? JsonObject)?.text("id")?.ifBlank { null }
     }
-    return Board(top.text("title").orEmpty().trim(), questions, unread)
+    val manages = top.list("manages").mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.ifBlank { null } }
+    return Board(top.text("title").orEmpty().trim(), questions, unread, manages)
 }
 
 private fun question(o: JsonObject): BoardQuestion? = BoardQuestion(

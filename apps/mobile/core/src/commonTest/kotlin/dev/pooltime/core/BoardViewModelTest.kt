@@ -27,6 +27,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.With
+import dev.pooltime.core.prompt.Prompts
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.ExtraTime
 import dev.pooltime.core.repo.Link
@@ -55,6 +56,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -105,6 +107,12 @@ class BoardViewModelTest {
         /** What came, in order: `file s1`, `s1 Q1: 1`. */
         val log = mutableListOf<String>()
 
+        /** Other sessions that stand still at a permission prompt: its id, and each prompt with when it was asked. */
+        var standing = emptyMap<String, List<Pair<String, Long>>>()
+        var slow = ""
+        var profileOf = emptyMap<String, String>()
+        var otherIds = emptyMap<String, List<String>>()
+
         /** The id `s1` has now, and where it runs. */
         var id = "s1"
         var machine = "mini-1"
@@ -121,6 +129,14 @@ class BoardViewModelTest {
         private val engine = testEngine(scope.testScheduler) { req ->
             val path = req.url.encodedPath
             when {
+                path.endsWith("/prompt") && req.method == HttpMethod.Get -> path.substringAfter("/sessions/").substringBefore('/').let { id ->
+                    if (id == slow) delay(300)
+                    respond("""{"prompts":[${standing[id].orEmpty().joinToString(",") { (p, at) -> """{"id":"$p","digest":"$p","tool":"Bash","allowable":true,"asked_at":$at}""" }}]}""", HttpStatusCode.OK, json)
+                }
+                path.endsWith("/prompt") -> {
+                    log += "${path.substringAfter("/sessions/").substringBefore('/')} ${req.body.toByteArray().decodeToString()}"
+                    respond("""{"ok":true}""", HttpStatusCode.OK, json)
+                }
                 path.endsWith("/events") -> respond(ByteChannel().also { stream = it; if (connects) it.event(snapshot()) }, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/event-stream"))
                 "/files/" in path -> {
                     val name = req.url.parameters["path"].orEmpty()
@@ -182,10 +198,12 @@ class BoardViewModelTest {
             Dispatchers.setMain(StandardTestDispatcher(scope.testScheduler))
         }
 
+        lateinit var prompts: Prompts
         var boards = boards()
             private set
         private fun boards(): Boards {
             val reader = BoardReader(repo.state, conn, BoardCache(files), app, StandardTestDispatcher(scope.testScheduler), clock)
+            prompts = Prompts(repo.state, conn::api, drafts, app, ticksOn)
             return Boards(BoardAnswers(AnswerSender(outbox, repo.state, clock), reader, drafts, app, clock, ticksOn), reader, BoardPictures(conn, app))
         }
 
@@ -195,12 +213,15 @@ class BoardViewModelTest {
         )
 
         private fun rows() = if (!listed) emptyList() else listOf(row()) + listOfNotNull(
+            *standing.map { (id, all) ->
+                FleetSession(machine = machine, sessionId = id, jobId = "j-$id", name = id, profile = profileOf[id], otherIds = otherIds[id].orEmpty(), state = if (all.isEmpty()) SessionState.Working else SessionState.Blocked, status = if (all.isEmpty()) SessionStatus.Busy else SessionStatus.Waiting, waitingFor = "permission prompt".takeIf { all.isNotEmpty() }, promptHooks = all.map { it.first })
+            }.toTypedArray(),
             other?.let { row().copy(sessionId = "s2", jobId = "j2", name = "bakery assistant", board = BoardInfo("bakery", 1, "${it.hashCode()}", "/home/user/j2/board.json")) },
         )
 
         private fun snapshot() = Snapshot(
-            machines = listOf(MachineInfo(name = machine, online = online, capabilities = if (once) listOf(Capability.REPLY_ONCE) else emptyList())),
-            serverCapabilities = if (once) listOf(Capability.REPLY_ONCE) else emptyList(),
+            machines = listOf(MachineInfo(name = machine, online = online, capabilities = listOf(Capability.PROMPT_ANSWERS) + if (once) listOf(Capability.REPLY_ONCE) else emptyList())),
+            serverCapabilities = listOf(Capability.PROMPT_ANSWERS) + if (once) listOf(Capability.REPLY_ONCE) else emptyList(),
             sessions = if (online) rows() else emptyList(),
             offlineSessions = if (online) emptyList() else rows().map { it.copy(offlineSince = 1) },
         )
@@ -246,7 +267,10 @@ class BoardViewModelTest {
 
         fun open(start: Boolean = true, session: String = "s1"): BoardViewModel {
             if (start) repo.start()
-            return BoardViewModel(session, repo, boards, clock, ticks).also { scope.runCurrent() }
+            return BoardViewModel(session, repo, boards, clock, ticks, prompts).also {
+                it.screenShown()
+                scope.runCurrent()
+            }
         }
 
         /** The screen of [vm] is left, and gone. */
@@ -1974,5 +1998,131 @@ class BoardViewModelTest {
         advanceTimeBy(Presence.LINGER_MS * 2)
         assertEquals(Link.Live, f.repo.state.value.link)
         assertEquals(listOf("Q1: 1"), f.replies)
+    }
+
+    private fun managing(vararg ids: String) = """{"v":1,"title":"shop","manages":[${ids.joinToString(",") { "\"$it\"" }}],"questions":[${q("Q1")},${q("Q2")}]}"""
+
+    /** The prompt that [vm] shows was read, and is allowed. */
+    private fun TestScope.allow(f: Fleet, vm: BoardViewModel): Boolean {
+        val at = vm.now.current!!.prompt!!
+        val x = at.prompts.first!!
+        f.prompts.shown(at.session.sessionId, x.id, x.digest, this)
+        f.prompts.saw(at.session.sessionId, x.id, x.digest, listOf(1L), listOf(1L))
+        advanceTimeBy(Prompts.SETTLE_MS + 1)
+        return f.prompts.allow(at.session.sessionId, x.id, x.digest).also { runCurrent() }
+    }
+
+    @Test
+    fun aSessionThatStandsStillComesFirst() = runTest {
+        val f = Fleet(this)
+        f.file = managing("a", "b", "old-c", "d", "s1")
+        f.standing = mapOf("a" to listOf("p1" to 90L), "b" to listOf("p2" to 10L), "c" to listOf("p3" to 50L), "d" to listOf("p4" to 1L), "e" to listOf("p5" to 1L))
+        // Under another id; of another profile; and one that it doesn't look after.
+        f.otherIds = mapOf("c" to listOf("old-c"))
+        f.profileOf = mapOf("d" to "claude-work")
+        // The oldest is the last to say what it asks.
+        f.slow = "b"
+        val vm = f.open()
+        advanceTimeBy(301)
+        assertEquals(listOf("prompt:b", "prompt:c", "prompt:a", "Q1", "Q2"), vm.now.items.map { it.id }, "the oldest first")
+        assertEquals("prompt:b", vm.shown)
+        assertEquals(5, vm.now.waiting)
+        assertTrue(allow(f, vm))
+        assertEquals("""b {"id":"p2","digest":"p2","decision":"allow"}""", f.log.last())
+        assertEquals("prompt:c", vm.shown, "the next in line")
+        assertEquals("b", vm.now.taken!!.session.name)
+        assertEquals(4, vm.now.waiting)
+        // Also where one before it still waits.
+        f.standing = mapOf("a" to listOf("p1" to 90L), "b" to listOf("p6" to 10L), "c" to listOf("p3" to 50L))
+        f.push()
+        advanceTimeBy(301)
+        assertEquals(listOf("prompt:b", "prompt:c", "prompt:a", "Q1", "Q2"), vm.now.items.map { it.id })
+        assertEquals("prompt:c", vm.shown)
+        assertTrue(allow(f, vm))
+        assertEquals("prompt:a", vm.shown)
+        assertTrue(f.log.none { it.startsWith("s1 ") }, "not through the session of the board")
+    }
+
+    @Test
+    fun aQuestionThatComesUpWhereAPromptStoodIsNotAnsweredByThatFinger() = runTest {
+        val f = Fleet(this)
+        f.hurried = true
+        f.file = managing("a")
+        f.standing = mapOf("a" to listOf("p1" to 1L))
+        val vm = f.open()
+        advanceTimeBy(10_000)
+        assertTrue(allow(f, vm))
+        assertEquals("Q1", vm.shown)
+        assertTrue(!vm.yes("Q1"))
+        advanceTimeBy(BoardViewModel.SETTLE_MS)
+        assertTrue(vm.yes("Q1"))
+    }
+
+    @Test
+    fun oldWordsDontKeepTheNextOneBack() = runTest {
+        val f = Fleet(this)
+        f.file = managing("a", "b")
+        f.standing = mapOf("a" to listOf("p1" to 1L), "b" to listOf("p2" to 2L))
+        f.drafts.update(DraftKeys.prompt("a"), dev.pooltime.core.drafts.Draft("""{"id":"p0","words":"why?"}"""))
+        val vm = f.open()
+        assertEquals("prompt:a", vm.shown)
+        assertTrue(allow(f, vm))
+        f.standing = mapOf("a" to emptyList(), "b" to listOf("p2" to 2L))
+        f.push()
+        assertEquals("prompt:b", vm.shown)
+        // The words are further down, and there to be picked.
+        assertEquals(listOf("prompt:b", "Q1", "Q2", "prompt:a"), vm.now.items.map { it.id })
+        vm.select("prompt:a")
+        assertEquals("why?", vm.now.current!!.prompt!!.prompts.left!!.words)
+        f.push()
+        assertEquals("prompt:a", vm.shown)
+    }
+
+    @Test
+    fun underAnotherScreenItKnowsNoneOfTheCalls() = runTest {
+        val f = Fleet(this)
+        f.file = managing("a", "b", "c")
+        f.standing = mapOf("a" to listOf("p1" to 1L), "b" to listOf("p2" to 2L))
+        val vm = f.open()
+        vm.select("prompt:b")
+        // Made anew, folded say: the new one is there before the old one goes.
+        vm.screenShown()
+        vm.screenLeft()
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
+        assertEquals(listOf(1, 1), vm.now.items.mapNotNull { it.prompt?.prompts?.items?.size })
+        vm.screenLeft()
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
+        assertEquals(listOf(0, 0), vm.now.items.mapNotNull { it.prompt?.prompts?.items?.size })
+        assertEquals(4, vm.now.waiting, "they still count")
+        f.standing = mapOf("a" to listOf("p1" to 1L, "p3" to 3L), "b" to listOf("p2" to 2L), "c" to listOf("p4" to 4L))
+        f.push()
+        assertTrue(listOf("a", "b", "c").all { f.prompts.of(it).value.items.isEmpty() }, "nor is a new one read")
+        vm.screenShown()
+        runCurrent()
+        assertEquals(listOf(2, 1, 1), vm.now.items.mapNotNull { it.prompt?.prompts?.items?.size })
+        assertEquals("prompt:b", vm.shown)
+    }
+
+    @Test
+    fun aPromptThatComesDoesntTakeTheQuestionShown() = runTest {
+        val f = Fleet(this)
+        f.file = managing("a")
+        val vm = f.open()
+        vm.select("Q2")
+        f.standing = mapOf("a" to listOf("p1" to 1L))
+        f.push()
+        assertEquals("Q2", vm.shown)
+        assertEquals("prompt:a", vm.now.items.first().id)
+        // Seen, and answered there: it stays while it is on screen, and doesn't count.
+        vm.select("prompt:a")
+        f.prompts.shown("a", "p1", "p1", this)
+        f.standing = emptyMap()
+        f.push()
+        assertEquals(Stand.PromptOver, vm.now.items.firstOrNull { it.id == "prompt:a" }?.stand ?: Stand.PromptOver)
+        assertEquals(2, vm.now.waiting)
+        // Its screen gone, nothing of it is kept.
+        f.close(vm)
+        advanceTimeBy(Prompts.LEAVE_MS + 1)
+        assertTrue(f.prompts.of("a").value.items.isEmpty())
     }
 }
