@@ -839,23 +839,19 @@ impl InUse {
         open: anyhow::Result<OpenFiles>,
     ) -> InUse {
         let forms = forms(root);
-        let mut unknown = None;
+        let (open, mut unknown) = match open {
+            // This process holds the root open: a listing without it may miss anything.
+            Ok(o) if o.ids.contains(&root_id) => (o, None),
+            Ok(_) => (OpenFiles::default(), Some("open files unknown".to_owned())),
+            // It names the process that couldn't be read.
+            Err(e) => (
+                OpenFiles::default(),
+                Some(format!("open files unknown: {e:#}")),
+            ),
+        };
         let mut need = |ok: bool, what: &str| {
             if !ok && unknown.is_none() {
                 unknown = Some(format!("{what} unknown"));
-            }
-        };
-        let open = match open {
-            // This process holds the root open: a listing without it may miss anything.
-            Ok(o) if o.ids.contains(&root_id) => o,
-            Ok(_) => {
-                need(false, "open files");
-                OpenFiles::default()
-            }
-            Err(e) => {
-                tracing::debug!("listing open files: {e:#}");
-                need(false, "open files");
-                OpenFiles::default()
             }
         };
         let mounts = mounts(root).inspect_err(|e| tracing::debug!("listing mount points: {e:#}"));
