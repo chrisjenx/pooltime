@@ -238,9 +238,9 @@ pub fn active(s: &SessionInfo) -> bool {
 }
 
 /// Done or stopped, with nothing left that it or its user may come back for: no pin, schedule,
-/// question or open pull request, and nothing running. It has its worktree no longer. Claude Code
-/// says `done` after every turn, so whoever asks also looks at how long it has been quiet. What
-/// can't be told counts as something left.
+/// question, board or open pull request, and nothing running. Claude Code says `done` after every
+/// turn, so on its own this doesn't mean that its work is: whoever asks also looks whether that
+/// landed, and how long the session has been quiet. What can't be told counts as something left.
 pub fn over(s: &SessionInfo) -> bool {
     let landed = |state: &str| matches!(state, "merged" | "closed");
     s.finished()
@@ -248,6 +248,11 @@ pub fn over(s: &SessionInfo) -> bool {
         && !s.pinned
         && s.scheduled == Some(false)
         && s.needs_you.is_none()
+        && s.board.is_none()
+        && s.moving.is_none()
+        && s.with.is_none()
+        && s.dialog.is_none()
+        && !s.dialogs
         && s.prs.iter().all(|p| landed(&p.state))
         && s.pr.iter().all(|p| landed(&p.state))
 }
@@ -279,6 +284,16 @@ pub fn mentions(cmd: &str, path: &Path) -> bool {
 }
 
 impl Snapshot {
+    /// Without the sessions that are [`over`], for a worktree whose work landed. Their
+    /// transcripts still say when they last did something there.
+    pub fn without_over(&self) -> Snapshot {
+        let mut out = self.clone();
+        if let Some(sessions) = &mut out.sessions {
+            sessions.retain(|s| !over(s));
+        }
+        out
+    }
+
     /// Why `path` is in use (or must be taken as in use); `None` when nothing uses it.
     pub fn why_live(&self, path: &Path, owner: Option<&Owner>, now: SystemTime) -> Option<String> {
         let canon = path.canonicalize().ok();
@@ -303,10 +318,6 @@ impl Snapshot {
                 continue;
             }
             let own = owner.is_some_and(|o| o.session_id == s.session_id);
-            // Its transcript, below, still says when it last did something here.
-            if !own && over(s) {
-                continue;
-            }
             if !own {
                 return Some(format!("session {:?} works in it", s.name));
             }
@@ -671,7 +682,9 @@ mod tests {
             ..session("s1", "/w/a", SessionState::Done)
         };
         assert!(over(&done));
-        let left: [fn(&mut SessionInfo); 8] = [
+        let left: [fn(&mut SessionInfo); 10] = [
+            |s| s.board = Some(Default::default()),
+            |s| s.dialogs = true,
             |s| s.state = SessionState::Working,
             |s| s.state = SessionState::Blocked,
             |s| s.status = Some(SessionStatus::Busy),
@@ -689,12 +702,14 @@ mod tests {
         let mut unknown = done.clone();
         unknown.prs[1].state = String::new();
         assert!(!over(&unknown));
-        // Its folder is in use only while its transcript is new.
+        // For a worktree whose work landed only its transcript counts, while that is new.
         let now = SystemTime::now();
         let mut snap = Snapshot {
             sessions: Some(vec![done]),
             ..quiet()
         };
+        assert!(snap.why_live(Path::new("/w/a"), None, now).is_some());
+        snap = snap.without_over();
         assert_eq!(snap.why_live(Path::new("/w/a"), None, now), None);
         snap.transcripts = Some(vec![TranscriptHit {
             session_id: "s1".into(),

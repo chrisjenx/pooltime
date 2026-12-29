@@ -261,12 +261,10 @@ impl Tracker {
     }
 }
 
-/// Working directories of the sessions that aren't [`live::over`], raw and resolved (a symlinked
-/// home must still match).
+/// Session working directories, raw and resolved (a symlinked home must still match).
 pub fn session_cwds(sessions: &[SessionInfo]) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let works = |s: &&SessionInfo| !s.cwd.is_empty() && !live::over(s);
-    for s in sessions.iter().filter(works) {
+    for s in sessions.iter().filter(|s| !s.cwd.is_empty()) {
         let p = PathBuf::from(&s.cwd);
         if let Ok(c) = p.canonicalize() {
             out.push(c);
@@ -742,7 +740,22 @@ fn fill_merged_prs(wts: &mut [Worktree], prs: &dyn prs::PrLookup) {
 /// Fill in who has `wt`; `None` when that can't be told.
 fn mark_claimed(wt: &mut Worktree, claims: Option<&claims::Claims>) {
     wt.claimed = claims.is_none_or(|c| c.has(&wt.path));
-    wt.helper_only = claims.is_some_and(|c| c.only_helpers(&wt.path));
+    wt.by = claims.map_or(claims::By::Session, |c| c.by(&wt.path));
+}
+
+/// The machine as it counts for `wt`, when that is another than `seen`: one whose work landed isn't
+/// used by a session that is over.
+fn without_over(wt: &Worktree, seen: &live::Snapshot) -> Option<live::Snapshot> {
+    let there = |s: &SessionInfo| live::over(s) && live::inside(Path::new(&s.cwd), &wt.path);
+    let any = seen.sessions.as_ref().is_some_and(|l| l.iter().any(there));
+    (wt.work_done() && any).then(|| seen.without_over())
+}
+
+/// A session or process of `seen` works in `wt`, or that can't be told.
+fn works_in(wt: &Worktree, seen: &live::Snapshot) -> bool {
+    let sessions = seen.sessions.as_ref().map(|s| session_cwds(s));
+    let any = |cwds: &Option<Vec<PathBuf>>| cwds.as_ref().is_none_or(|c| wt.contains_any(c));
+    any(&seen.processes) || any(&sessions)
 }
 
 /// Another listed worktree lies inside `wt` (made from inside it): it goes first.
@@ -807,7 +820,11 @@ pub fn run_pass_with(
         report.claims = claims;
         for wt in wts {
             let idle = wt.idle(now);
-            let in_use = cwds.is_none_or(|c| wt.contains_any(c));
+            let quieter = without_over(&wt, &snap);
+            let in_use = match &quieter {
+                Some(seen) => works_in(&wt, seen),
+                None => cwds.is_none_or(|c| wt.contains_any(c)),
+            };
             let mut keep = keep_reasons(&wt, in_use, idle, &limits);
             if cwds.is_none() {
                 keep.retain(|r| r != "in use");
@@ -817,7 +834,8 @@ pub fn run_pass_with(
                 keep.push("holds another worktree".to_owned());
             }
             if keep.is_empty() {
-                if let Some(why) = snap.why_live(&wt.path, None, now) {
+                let seen = quieter.as_ref().unwrap_or(&snap);
+                if let Some(why) = seen.why_live(&wt.path, None, now) {
                     keep.push(why);
                 }
             }
@@ -1461,6 +1479,7 @@ fn why_open(
     let Some(open) = open else {
         let claimed = Worktree {
             claimed: true,
+            by: claims::By::Session,
             ..wt.clone()
         };
         let early = !keep_reasons(&claimed, false, idle, limits).is_empty();
@@ -1494,16 +1513,9 @@ fn remove_worktree(
     limits: &worktrees::Limits,
     owner: Option<&live::Owner>,
 ) -> anyhow::Result<worktrees::Removal> {
-    let in_use = match owner {
-        // The snapshot below judges the sessions, the owner discounted.
-        Some(_) => false,
-        None => {
-            let Some(cwds) = live.cwds() else {
-                bail!("running processes unknown at a last check");
-            };
-            wt.contains_any(&cwds)
-        }
-    };
+    if owner.is_none() && live.cwds().is_none() {
+        bail!("running processes unknown at a last check");
+    }
     let Some(mut now) = worktrees::recheck(wt) else {
         bail!("it changed or vanished before removal");
     };
@@ -1516,12 +1528,25 @@ fn remove_worktree(
         bail!("kept after a last check: {TAKEN}");
     }
     mark_claimed(&mut now, live.claims().as_ref());
-    now.helper_only &= wt.helper_only || !wt.claimed;
-    now.claimed |= wt.claimed;
+    if wt.claimed && !now.claimed {
+        (now.claimed, now.by) = (true, wt.by);
+    }
+    let mut seen = live.last_look();
+    let in_use = match owner {
+        // The snapshot below judges the sessions, the owner discounted.
+        Some(_) => false,
+        None => match without_over(&now, &seen) {
+            Some(quieter) => {
+                seen = quieter;
+                works_in(&now, &seen)
+            }
+            None => live.cwds().is_none_or(|c| now.contains_any(&c)),
+        },
+    };
     let at = SystemTime::now();
     let mut keep = keep_reasons(&now, in_use, now.idle(at), limits);
     keep.extend(why_open(&now, live.open().as_ref(), now.idle(at), limits));
-    if let Some(why) = live.last_look().why_live(&now.path, owner, at) {
+    if let Some(why) = seen.why_live(&now.path, owner, at) {
         keep.push(why);
     }
     if !keep.is_empty() {
@@ -1600,7 +1625,7 @@ impl Live for Fresh {
         let unserved = claims::unserved(self.home.as_deref()?, &served)?;
         // Done, and it wrote nothing for a while: `done` alone only means that a turn ended.
         let wrote: std::collections::HashSet<String> = self
-            .transcripts(false)?
+            .transcripts(true)?
             .into_iter()
             .map(|t| t.session_id)
             .collect();
@@ -1625,7 +1650,9 @@ impl Live for Fresh {
         for id in self.clis.iter().flat_map(|c| c.listed()).map(|l| l.id) {
             listed.entry(id.clone()).or_insert(id);
         }
-        Some(claims::find(&served, &listed, &unserved, SystemTime::now())?.without(&over))
+        let mut claims = claims::find(&served, &listed, &unserved, SystemTime::now())?;
+        claims.over = over;
+        Some(claims)
     }
 
     fn open(&self) -> Option<open_files::OpenFiles> {
@@ -2347,22 +2374,13 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} not listed"))
     }
 
-    /// Work that didn't land waits longer than the fixtures are old.
-    fn month() -> CleanupConfig {
-        CleanupConfig {
-            on_remote_days: 30,
-            local_days: 30,
-            ..CleanupConfig::default()
-        }
-    }
-
     #[test]
     fn real_worktrees_are_classified_and_a_dry_run_deletes_nothing() {
         let f = fixture();
         let busy_cwd = vec![f.wt["busy"].join("sub")];
         let pass = run_pass(
             &f.repos(),
-            &month(),
+            &CleanupConfig::default(),
             Some(&busy_cwd),
             &HashMap::new(),
             true,
@@ -2381,7 +2399,7 @@ mod tests {
         assert!(squashed.keep.is_empty(), "{:?}", squashed.keep);
 
         assert_eq!(by_name(&f, &pass, "dirty").keep, ["uncommitted changes"]);
-        // Commits only on its local branch: kept for days (then a backup ref keeps them).
+        // Commits only on its local branch: kept for 30 days (then a backup ref keeps them).
         assert_eq!(
             by_name(&f, &pass, "unpushed").keep,
             ["idle 3d (< 30d, local commits only)"]
@@ -2411,7 +2429,7 @@ mod tests {
         let busy_cwd = vec![f.wt["busy"].clone()];
         let pass = run_pass(
             &f.repos(),
-            &month(),
+            &CleanupConfig::default(),
             Some(&busy_cwd),
             &HashMap::new(),
             false,
@@ -3317,7 +3335,7 @@ mod tests {
         assert!(f.wt["reused"].is_dir());
         assert_eq!(
             by_name(&f, &pass, "reused").keep,
-            ["idle 2d (< 3d, on a remote, not merged)"]
+            ["idle 2d (< 30d, on a remote, not merged)"]
         );
         // Without gh's answer nothing is merged.
         let f = tier_fixture(&["squashed"]);
@@ -3771,6 +3789,60 @@ mod tests {
                 _ => assert!(!f.wt[name].exists() && kept == *sha, "{name}"),
             }
         }
+    }
+
+    /// Done, quiet, and its work landed: its worktree goes. One with other work is asked instead.
+    #[test]
+    fn a_done_sessions_own_worktree_goes_once_its_work_landed() {
+        struct Sits(live::Snapshot, claims::Claims);
+        impl Live for Sits {
+            fn cwds(&self) -> Option<Vec<PathBuf>> {
+                Some(session_cwds(self.0.sessions.as_ref()?))
+            }
+            fn commands(&self) -> Option<Vec<String>> {
+                Some(vec![])
+            }
+            fn snapshot(&self) -> live::Snapshot {
+                self.0.clone()
+            }
+            fn claims(&self) -> Option<claims::Claims> {
+                Some(self.1.clone())
+            }
+            fn open(&self) -> Option<open_files::OpenFiles> {
+                Some(Default::default())
+            }
+        }
+        const NAMES: [&str; 2] = ["landed", "open"];
+        let f = unlisted(&NAMES);
+        commit(&f.wt["open"], "more");
+        sh_git(&f.wt["open"], &["push", "-q", "-u", "origin", "HEAD"]);
+        let sits = |pinned: bool| {
+            let session = |n: &&str| SessionInfo {
+                session_id: (*n).into(),
+                cwd: f.wt[*n].to_string_lossy().into_owned(),
+                state: crate::fleet::proto::SessionState::Done,
+                scheduled: Some(false),
+                pinned,
+                ..SessionInfo::default()
+            };
+            let seen = live::Snapshot {
+                sessions: Some(NAMES.iter().map(session).collect()),
+                ..nobody().snapshot()
+            };
+            let over = NAMES.iter().filter(|_| !pinned);
+            let claims = claims::Claims {
+                own: NAMES.iter().map(|n| had(n, n)).collect(),
+                over: over.map(|n| (*n).to_owned()).collect(),
+                ..Default::default()
+            };
+            Sits(seen, claims)
+        };
+        let r = unlisted_pass(&f, &CleanupConfig::default(), &sits(true));
+        assert!(r.removed.is_empty(), "{:?}", r.removed);
+        let r = unlisted_pass(&f, &CleanupConfig::default(), &sits(false));
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let there = NAMES.map(|n| f.wt[n].exists());
+        assert_eq!(there, [false, true], "{:?}", r.removed);
     }
 
     /// What cleanup itself deletes in a worktree doesn't count as somebody working there.
@@ -4280,9 +4352,9 @@ mod tests {
         assert!(has("of-term") && has("of-bg") && !has("of-gone"));
     }
 
-    /// `done` only says that a turn ended: its worktree is its own until it was quiet for a while.
+    /// `done` only says that a turn ended.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_done_session_has_its_worktree_until_it_is_quiet() {
+    async fn a_done_session_counts_as_one_until_it_is_quiet() {
         let d = tempfile::tempdir().unwrap();
         let profile = d.path().join(".claude");
         let project = profile.join("projects/-r-app");
@@ -4301,19 +4373,19 @@ mod tests {
         ]);
         cli.config_dir = Some(profile);
         let home = d.path().to_path_buf();
-        let has = tokio::task::spawn_blocking(move || {
+        let by = tokio::task::spawn_blocking(move || {
             [Duration::ZERO, DAY].map(|ago| {
                 let at = SystemTime::now() - ago;
                 filetime::set_file_mtime(&log, at.into()).unwrap();
                 let mut fresh = Fresh::new(std::slice::from_ref(&cli));
                 fresh.home = Some(home.clone());
                 let w = Path::new("/r/app/.claude/worktrees/w");
-                fresh.claims().unwrap().has(w)
+                fresh.claims().unwrap().by(w)
             })
         })
         .await
         .unwrap();
-        assert_eq!(has, [true, false]);
+        assert_eq!(by, [claims::By::Session, claims::By::Done]);
     }
 
     #[test]
