@@ -741,14 +741,26 @@ fn fill_merged_prs(wts: &mut [Worktree], prs: &dyn prs::PrLookup) {
 fn mark_claimed(wt: &mut Worktree, claims: Option<&claims::Claims>) {
     wt.claimed = claims.is_none_or(|c| c.has(&wt.path));
     wt.by = claims.map_or(claims::By::Session, |c| c.by(&wt.path));
+    // A session can work in one from elsewhere (`git -C`) and leave no trace in its folder.
+    let used = claims.and_then(|c| c.last_used(&wt.path));
+    if wt.claimed && wt.touched.is_some() {
+        wt.touched = wt.touched.max(used);
+    }
 }
 
 /// The machine as it counts for `wt`, when that is another than `seen`: one whose work landed isn't
 /// used by a session that is over.
-fn without_over(wt: &Worktree, seen: &live::Snapshot) -> Option<live::Snapshot> {
-    let there = |s: &SessionInfo| live::over(s) && live::inside(Path::new(&s.cwd), &wt.path);
+fn without_over(
+    wt: &Worktree,
+    seen: &live::Snapshot,
+    claims: Option<&claims::Claims>,
+) -> Option<live::Snapshot> {
+    let over = &claims?.over;
+    let there = |s: &SessionInfo| {
+        live::over(s) && over.contains(&s.session_id) && live::inside(Path::new(&s.cwd), &wt.path)
+    };
     let any = seen.sessions.as_ref().is_some_and(|l| l.iter().any(there));
-    (wt.work_done() && any).then(|| seen.without_over())
+    (wt.work_done() && any).then(|| seen.without(over))
 }
 
 /// A session or process of `seen` works in `wt`, or that can't be told.
@@ -820,7 +832,7 @@ pub fn run_pass_with(
         report.claims = claims;
         for wt in wts {
             let idle = wt.idle(now);
-            let quieter = without_over(&wt, &snap);
+            let quieter = without_over(&wt, &snap, report.claims.as_ref());
             let in_use = match &quieter {
                 Some(seen) => works_in(&wt, seen),
                 None => cwds.is_none_or(|c| wt.contains_any(c)),
@@ -1529,7 +1541,8 @@ fn remove_worktree(
     if owner.is_some_and(|o| taken_by_another(&now, live, o)) {
         bail!("kept after a last check: {TAKEN}");
     }
-    mark_claimed(&mut now, live.claims().as_ref());
+    let claims = live.claims();
+    mark_claimed(&mut now, claims.as_ref());
     if wt.claimed && !now.claimed {
         (now.claimed, now.by) = (true, wt.by);
     }
@@ -1537,7 +1550,7 @@ fn remove_worktree(
     let in_use = match owner {
         // The snapshot below judges the sessions, the owner discounted.
         Some(_) => false,
-        None => match without_over(&now, &seen) {
+        None => match without_over(&now, &seen, claims.as_ref()) {
             Some(quieter) => {
                 seen = quieter;
                 works_in(&now, &seen)
@@ -1637,7 +1650,13 @@ impl Live for Fresh {
         let quiet = |s: &&SessionInfo| {
             !wrote.contains(&s.session_id) && !s.other_ids.iter().any(|id| wrote.contains(id))
         };
-        let over = sessions.iter().filter(|s| live::over(s)).filter(quiet);
+        // A move stops its session and takes the worktree along.
+        let moves = |s: &SessionInfo| {
+            let mut ids = s.other_ids.iter().chain([&s.session_id]);
+            ids.any(|id| crate::fleet::claude::lock::moving_to(id).is_some())
+        };
+        let over = sessions.iter().filter(|s| live::over(s) && !moves(s));
+        let over = over.filter(quiet);
         let over: std::collections::BTreeSet<String> = over.map(|s| s.session_id.clone()).collect();
         for s in &sessions {
             for id in &s.other_ids {
@@ -1653,7 +1672,7 @@ impl Live for Fresh {
             listed.entry(id.clone()).or_insert(id);
         }
         let mut claims = claims::find(&served, &listed, &unserved, SystemTime::now())?;
-        claims.over = over;
+        claims.over = over.difference(&claims.asked).cloned().collect();
         Some(claims)
     }
 
@@ -3845,6 +3864,44 @@ mod tests {
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         let there = NAMES.map(|n| f.wt[n].exists());
         assert_eq!(there, [false, true], "{:?}", r.removed);
+    }
+
+    /// Its session works in it by path (`git -C`), which leaves no trace in its folder.
+    #[test]
+    fn a_worktree_a_session_used_lately_stays() {
+        struct Used(SystemTime);
+        impl Live for Used {
+            fn cwds(&self) -> Option<Vec<PathBuf>> {
+                Some(vec![])
+            }
+            fn commands(&self) -> Option<Vec<String>> {
+                Some(vec![])
+            }
+            fn snapshot(&self) -> live::Snapshot {
+                nobody().snapshot()
+            }
+            fn claims(&self) -> Option<claims::Claims> {
+                let ms = self.0.duration_since(UNIX_EPOCH).unwrap().as_millis();
+                Some(claims::Claims {
+                    own: [had("w", "s1")].into(),
+                    used: [("w".to_owned(), ms as u64)].into(),
+                    ..Default::default()
+                })
+            }
+            fn open(&self) -> Option<open_files::OpenFiles> {
+                Some(Default::default())
+            }
+        }
+        let f = unlisted(&["w"]);
+        commit(&f.wt["w"], "more");
+        let pass = |ago: Duration| {
+            let live = Used(SystemTime::now() - ago);
+            unlisted_pass(&f, &CleanupConfig::default(), &live)
+        };
+        let r = pass(2 * DAY);
+        assert!(f.wt["w"].exists(), "{:?}", r.removed);
+        let r = pass(4 * DAY);
+        assert!(!f.wt["w"].exists(), "{:?}", by_name(&f, &r, "w").keep);
     }
 
     /// What cleanup itself deletes in a worktree doesn't count as somebody working there.

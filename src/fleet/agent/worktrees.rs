@@ -178,6 +178,7 @@ impl Limits {
         let left = match by {
             By::Session => false,
             By::Done => wt.work_done(),
+            // Also when nothing was done in it: a reviewer's, say.
             By::Subagent => landed,
             By::Nobody => landed || !subagent_unpushed(wt),
         };
@@ -719,19 +720,22 @@ fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
     None
 }
 
-/// The repo at `dir` has nothing that its remotes don't: no change or untracked file, no commit
+/// The repo at `dir` has no work that its remotes don't: no change or untracked file, no commit
 /// (in any ref or its history), stash or worktree of its own. Its remotes are on other machines
 /// (one on this disk may go with the worktree), but for the checkouts Swift's package manager
 /// makes from its own copies. False when any of it can't be told.
 fn only_a_clone(dir: &Path) -> bool {
     let none = |args: &[&str]| git_out(dir, args).is_some_and(|s| s.trim().is_empty());
     let git = dir.join(".git");
-    // Without a `HEAD` git would answer for the worktree around it.
-    if !git.join("HEAD").is_file() {
+    // Git answers for the worktree around it when it can't make sense of this one.
+    let own = git_out(dir, &["rev-parse", "--absolute-git-dir"])
+        .and_then(|d| Path::new(d.trim_end_matches('\n')).canonicalize().ok());
+    if own.is_none() || own != git.canonicalize().ok() {
         return false;
     }
     let package = swift_package(dir);
-    // A package's checkout is at a tag, which no branch may have.
+    // A package's checkout is at a tag, which no branch may have (a tag made there by hand is
+    // taken for one of those).
     let refs: &[&str] = match package {
         true => &[
             "HEAD",
@@ -1656,6 +1660,20 @@ pub(crate) mod tests {
         std::fs::write(package.join("a"), "edited").unwrap();
         assert!(kept("!! x/\n"));
         g(&package, &["checkout", "-q", "a"]);
+        // One that git can't read, inside a repo with nothing of its own.
+        assert!(!kept("!! x/\n"));
+        let broken = made("broken");
+        g(&broken, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        std::fs::remove_dir_all(broken.join(".git/refs")).unwrap();
+        g(&wt, &["init", "-q"]);
+        g(
+            &wt,
+            &["remote", "add", "origin", "https://example.test/o/r.git"],
+        );
+        std::fs::write(wt.join(".git/info/exclude"), "*\n").unwrap();
+        assert!(kept("!! x/\n"));
+        std::fs::remove_dir_all(&broken).unwrap();
+        assert!(!kept("!! x/\n"));
         std::fs::create_dir_all(wt.join("x/broken/.git")).unwrap();
         assert!(kept("!! x/\n"));
     }
