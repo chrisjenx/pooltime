@@ -6,7 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pooltime::fleet::proto::{MachineInfo, Snapshot};
+use pooltime::fleet::proto::{
+    capability, server_capability, MachineInfo, SessionState, SessionStatus, Snapshot,
+};
 use tokio::sync::broadcast;
 
 use crate::view_crash::{fleet, session};
@@ -18,7 +20,7 @@ const LINE: &str = "pooltime v99.0.0 is installed";
 struct Installed {
     v: View,
     bin: PathBuf,
-    _lists: broadcast::Sender<Snapshot>,
+    lists: broadcast::Sender<Snapshot>,
 }
 
 fn executable(at: &Path, text: &str) {
@@ -86,11 +88,7 @@ impl Installed {
         };
         let mut v = View::start_by(std::process::Command::new(&bin), home, &server);
         v.shows(text).await;
-        Installed {
-            v,
-            bin,
-            _lists: lists,
-        }
+        Installed { v, bin, lists }
     }
 
     async fn start() -> Installed {
@@ -244,6 +242,49 @@ async fn keys_pressed_meanwhile_reach_the_new_version() {
     i.v.shows("enter to create").await;
     let text = i.v.screen.screen().contents();
     assert!(text.contains("❯ line one"), "{text}");
+    i.quits().await;
+}
+
+/// Not while the owner answers a permission prompt, and nothing is picked in the one after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_is_answered_before_the_new_version_starts() {
+    let mut i = Installed::start().await;
+    let mut asks = session("desk", "asks", "claude");
+    asks.info.state = SessionState::Blocked;
+    asks.info.status = Some(SessionStatus::Waiting);
+    asks.info.waiting_for = Some("permission prompt".into());
+    asks.info.prompt_hooks = vec!["p-1".into()];
+    let list = Snapshot {
+        machines: vec![MachineInfo {
+            name: "desk".into(),
+            online: true,
+            capabilities: vec![capability::PROMPT_ANSWERS.into()],
+            ..Default::default()
+        }],
+        sessions: vec![asks],
+        server_capabilities: vec![server_capability::PROMPT_ANSWERS.into()],
+        ..Default::default()
+    };
+    i.lists.send(list.clone()).unwrap();
+    i.v.shows("Allow once").await;
+    // In with space, which picks nothing.
+    i.v.keys(b" ");
+    i.v.shows("↓ to choose").await;
+    i.v.keys(b"\x1b[B");
+    i.v.shows("❯ Allow once").await;
+    i.upgrade("true");
+    i.asked().await;
+    i.a_while().await;
+    assert_eq!(i.started(), "", "not while the owner is in the box");
+    i.v.shows("❯ Allow once").await;
+    i.v.keys(b"\x1b");
+    i.v.shows("tab to answer").await;
+    i.v.shows(LINE).await;
+    assert_eq!(i.started(), "view\n");
+    // That gets the first list from this server.
+    i.v.shows("the three").await;
+    i.lists.send(list).unwrap();
+    i.v.shows("  Allow once").await;
     i.quits().await;
 }
 

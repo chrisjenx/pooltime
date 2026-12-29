@@ -187,9 +187,9 @@ struct Call {
     stray: Option<Instant>,
     /// One of those may have been meant as words: a yes takes an ↑ from Deny from now on.
     worded: bool,
-    /// A key came since the last frame, and a letter.
+    /// A key came since the last frame, and how many letters.
     keyed: Cell<bool>,
-    lettered: Cell<bool>,
+    lettered: Cell<usize>,
     /// What the line under the box says first, for a moment, and since when.
     hint: Option<(&'static str, Instant)>,
     /// The first unit in sight ([`Row::from`]).
@@ -1306,7 +1306,7 @@ impl Ask {
         };
         at.size.set(size);
         call.keyed.set(false);
-        call.lettered.set(false);
+        call.lettered.set(0);
         at.since.set(at.since.get().or(Some(now)));
         // What the session says comes last there, so what was read before it still counts.
         at.all_in_body.set(says);
@@ -1792,6 +1792,14 @@ impl App {
         self.ask_out.get(id).is_some_and(|n| *n > 0)
     }
 
+    /// Whether no answer is out, nor one whose fate is open or that the list doesn't show yet: another
+    /// view in this one's place would know nothing of it.
+    pub(super) fn ask_told(&self) -> bool {
+        let mut waiting = (self.snap.sessions.iter()).flat_map(|s| &s.info.prompt_hooks);
+        self.ask_flying.is_empty()
+            && !waiting.any(|id| self.ask_done.contains(id) || self.ask_may_count(id))
+    }
+
     /// Whether there is one to go on to.
     pub(super) fn ask_has_next(&self) -> bool {
         self.ask_next().is_some()
@@ -1840,7 +1848,7 @@ impl App {
         };
         call.keyed.set(true);
         if matches!(key.code, KeyCode::Char(c) if c != ' ') {
-            call.lettered.set(true);
+            call.lettered.set(call.lettered.get() + 1);
         }
         // With one picked the line says what `Enter` does.
         if call.pick.get().is_some() {
@@ -1922,8 +1930,8 @@ impl App {
                 if call.enters(now) && call.settled(now) {
                     return Some(self.ask_choose(pick, now));
                 }
-                // One of a paste isn't the owner's.
-                if !call.lettered.get() {
+                // One of a paste isn't the owner's. The last letter alone may come with theirs.
+                if call.lettered.get() < 2 {
                     self.ask_hint(NOT_SENT, now);
                 }
             }

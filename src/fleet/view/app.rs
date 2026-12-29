@@ -726,6 +726,7 @@ impl App {
         let told = self.unreadable || self.news.all_told();
         let in_browser = self.links.as_ref().is_some_and(|l| l.in_use(now));
         listed
+            && self.ask_told()
             && told
             && !in_browser
             && on_list
@@ -749,6 +750,7 @@ impl App {
             ),
             images: (self.input_images.clone(), self.reply_images.clone()),
             cleared: self.cleared,
+            places: self.ask_places.clone(),
         }
     }
 
@@ -766,6 +768,7 @@ impl App {
         self.reply = Input::after(k.cut.1);
         (self.input_images, self.reply_images) = k.images;
         self.cleared = k.cleared;
+        self.ask_places = k.places;
     }
 
     /// The machine this view runs on: the name in this machine's own agent config. A reported

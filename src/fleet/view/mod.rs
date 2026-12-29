@@ -627,6 +627,11 @@ impl Restart {
     }
 }
 
+/// Whether the view can start itself again now, `quiet` after the owner's last key.
+fn may_restart(app: &App, quiet: Duration, now: Instant) -> bool {
+    quiet >= upgrade::STILL && app.settled(now)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ui_turns(
     app: &mut App,
@@ -705,8 +710,8 @@ fn ui_turns(
             warm_machines(app);
         }
         app.unreadable = client.unreadable();
-        let still = action == Action::None && now.duration_since(last_input) >= upgrade::STILL;
-        if still && idle && places.is_idle() && app.settled(now) {
+        let quiet = now.duration_since(last_input);
+        if action == Action::None && idle && places.is_idle() && may_restart(app, quiet, now) {
             spent = restart.go(app)?;
         }
         if let Some((session_id, query)) = app.files_wanted(now) {

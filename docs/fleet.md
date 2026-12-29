@@ -581,7 +581,9 @@ shows the same profile's sessions as the view would (below).
 
 An open view starts itself again when pooltime is upgraded under it (by a release; not a
 build of your own): in the same terminal, with the same cursor, folds and find, and only while you are at the
-list with nothing typed, open or being sent, and no file of a session read in the browser for 10 minutes. A session you have open stays open; the view follows once you leave
+list with nothing typed, open or being sent, and no file of a session read in the browser for 10 minutes. The box of a
+[permission prompt](#allow-and-deny-from-a-view) holds it back while you are in it, or an answer isn't confirmed; after
+the change you read the prompt anew. A session you have open stays open; the view follows once you leave
 it. When the new version can't take over, the header says that it is installed: reopen the view.
 
 A view follows the fleet over `GET /fleet/v1/events`: Server-Sent Events, each a `snapshot` with the

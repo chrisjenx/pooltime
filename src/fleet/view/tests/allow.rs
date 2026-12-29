@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use super::super::allow::{Answer, Choice, Outcome};
 use super::super::app::{Action, Pointer};
+use super::super::upgrade::{Newer, STILL};
 use super::*;
 use crate::fleet::prompt;
 use crate::fleet::proto::{
@@ -1851,6 +1852,16 @@ fn an_enter_that_comes_too_soon_says_so() {
     }
     assert_eq!(r.key(KeyCode::Enter), Action::None);
     assert_eq!(r.footer(), said);
+    // With the last letter of the words in one go, which may be the owner's.
+    let mut r = Rig::asks(&hook, (49, 40));
+    for k in [KeyCode::Char('n'), KeyCode::Down, KeyCode::Char('n')] {
+        r.key(k);
+        r.now += Duration::from_millis(200);
+    }
+    r.press(KeyCode::Char('o'));
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+    assert_eq!(r.footer(), said);
+    assert_eq!(r.sent(KeyCode::Enter).words.as_deref(), Some("no"));
     // With letters it is a paste.
     for text in [
         "\tno, use the branch\n",
@@ -2103,4 +2114,204 @@ fn a_narrow_row_at_a_prompt_gives_the_machines_room_to_the_command() {
         row(49, "Cards").trim_end().chars().count(),
         row(49, "Checkout").trim_end().chars().count()
     );
+}
+
+impl Rig {
+    /// Whether the view may start itself again on a newer version, `quiet` ms after the last key.
+    fn may_restart(&self, quiet: u64) -> bool {
+        super::super::may_restart(&self.app, Duration::from_millis(quiet), self.now)
+    }
+
+    /// The view that the newer version starts in this one's place, with the same list.
+    fn restarted(&self) -> Rig {
+        let kept = serde_json::to_string(&self.app.kept()).unwrap();
+        let mut app = App::new(None);
+        app.restore(serde_json::from_str(&kept).unwrap());
+        app.connected = true;
+        app.width = self.size.0;
+        app.set_snapshot(self.app.snap.clone());
+        Rig {
+            app,
+            now: self.now,
+            size: self.size,
+        }
+    }
+}
+
+const LONG_STILL: u64 = 60_000;
+
+#[test]
+fn no_other_version_takes_over_while_the_owner_is_in_the_box() {
+    let hook = bash("git push");
+    // Only there beside the list, it holds nothing back.
+    let mut r = beside(&hook, (100, 40));
+    r.rest();
+    assert!(r.has("Allow once") && r.may_restart(LONG_STILL));
+    let still = STILL.as_millis() as u64;
+    assert!(r.may_restart(still) && !r.may_restart(still - 1));
+    // Stepped in, with one picked, and with words for a Deny.
+    r.key(KeyCode::Char(' '));
+    assert!(r.picked().is_none() && !r.may_restart(LONG_STILL));
+    r.key(KeyCode::Down);
+    assert!(r.picked().is_some() && !r.may_restart(LONG_STILL));
+    r.key(KeyCode::Down);
+    r.types("no", Some(200));
+    assert!(r.picked().unwrap().starts_with("Deny") && !r.may_restart(LONG_STILL));
+    // Out again.
+    r.key(KeyCode::Esc);
+    assert!(r.has("Allow once") && r.may_restart(LONG_STILL));
+}
+
+#[test]
+fn no_other_version_takes_over_before_it_is_known_what_came_of_an_answer() {
+    let hook = bash("git push");
+    let sent = || {
+        let mut r = beside(&hook, (100, 40));
+        r.rest();
+        r.key(KeyCode::Tab);
+        let a = r.sent(KeyCode::Enter);
+        r.key(KeyCode::Esc);
+        r.now += Duration::from_secs(60);
+        assert!(!r.app.peek && !r.may_restart(LONG_STILL), "on its way");
+        (r, a)
+    };
+    // The line that says what came of it is over.
+    let came = |r: &mut Rig, a: &Answer, outcome| {
+        r.app.ask_answered(a, "Cards", outcome, r.now);
+        r.now += Duration::from_secs(60);
+    };
+    // Taken, and the list still has the prompt: the next version would show it as one that waits.
+    let (mut r, a) = sent();
+    came(&mut r, &a, Outcome::Taken);
+    assert!(!r.may_restart(LONG_STILL));
+    r.gone("cards", |_| {});
+    assert!(r.may_restart(LONG_STILL));
+    // Nobody knows: so for as long as it is there, also while its machine is away.
+    let (mut r, a) = sent();
+    came(&mut r, &a, Outcome::Unsure);
+    assert!(!r.may_restart(LONG_STILL));
+    let mut away = r.app.snap.clone();
+    away.sessions[0].offline_since = Some(NOW);
+    r.app.set_snapshot(away);
+    assert!(!r.may_restart(LONG_STILL));
+    r.gone("cards", |_| {});
+    assert!(r.may_restart(LONG_STILL));
+    // The prompt is gone before the server says a word, which is still to be told.
+    let (mut r, a) = sent();
+    r.gone("cards", |_| {});
+    assert!(!r.may_restart(LONG_STILL));
+    came(&mut r, &a, Outcome::Late);
+    assert!(r.may_restart(LONG_STILL));
+    // It is known that it wasn't used.
+    let (mut r, a) = sent();
+    came(&mut r, &a, Outcome::Offline);
+    assert!(r.may_restart(LONG_STILL));
+}
+
+#[test]
+fn after_a_change_of_version_everything_counts_as_unseen() {
+    let hook = bash("git push");
+    let mut r = beside(&hook, (100, 40));
+    r.rest();
+    r.key(KeyCode::Tab);
+    assert!(r.picked().is_some());
+    r.key(KeyCode::Esc);
+    // The same row, and what it asks is fetched anew.
+    let mut r = r.restarted();
+    assert_eq!(r.cursor(), Some("cards"));
+    assert!(!r.app.peek && !r.has("Allow once"));
+    r.rests();
+    r.answers_with(&hook);
+    assert!(r.has("Allow once") && r.picked().is_none());
+    // Half a second again.
+    r.now += Duration::from_millis(400);
+    r.key(KeyCode::Tab);
+    assert_eq!((r.key(KeyCode::Enter), r.picked()), (Action::None, None));
+
+    // Keys typed while it started: the box isn't there yet.
+    let mut r = beside(&hook, (100, 40));
+    r.rest();
+    let mut r = r.restarted();
+    for k in [KeyCode::Tab, KeyCode::Enter] {
+        assert_eq!(r.press(k), Action::None);
+    }
+    r.answers_with(&hook);
+    assert_eq!((r.key(KeyCode::Enter), r.picked()), (Action::None, None));
+
+    // A long call that was read to its end is read again.
+    let mut r = Rig::asks(&bash(&script()), (49, 40));
+    while r.has("after the last line") {
+        r.key(KeyCode::Down);
+    }
+    r.key(KeyCode::Esc);
+    let mut r = r.restarted();
+    r.rests();
+    r.answers_with(&bash(&script()));
+    r.key(KeyCode::Char(' '));
+    assert!(r.has(" 1 echo line-1 ") && r.has("after the last line"));
+    r.rest();
+    r.key(KeyCode::Up);
+    assert!(r.picked().unwrap().starts_with("Deny"));
+
+    // An answer sent just before isn't sent again, nor is its prompt there.
+    let mut r = beside(&hook, (100, 40));
+    r.rest();
+    r.key(KeyCode::Tab);
+    let a = r.sent(KeyCode::Enter);
+    r.key(KeyCode::Esc);
+    r.app.ask_answered(&a, "Cards", Outcome::Taken, r.now);
+    r.gone("cards", |_| {});
+    r.now += Duration::from_secs(60);
+    assert!(r.may_restart(LONG_STILL));
+    let mut r = r.restarted();
+    assert_eq!(r.app.ask_wanted(r.now), None);
+    assert!(r.app.ask.is_none() && r.app.ask_flying.is_empty());
+    r.key(KeyCode::Tab);
+    assert!(!r.app.peek);
+}
+
+/// It left its worktree before the change of version: the box goes on to say where it is.
+#[test]
+fn where_a_session_was_seen_goes_over_to_the_next_version() {
+    let mut s = snap();
+    s.sessions[0].info.cwd = "/home/me/shop/.claude/worktrees/cards".into();
+    let mut r = Rig::of(s, (100, 40));
+    r.app.set_snapshot(snap());
+    let mut r = r.restarted();
+    r.app.ask_sync();
+    r.rests();
+    r.answers_with(&bash("git push"));
+    assert!(r.has("in ~/shop"), "{}", r.screen());
+}
+
+/// The header has a line more when a newer version can't take over: that is the box's, not the list's.
+#[test]
+fn the_line_of_a_newer_version_leaves_the_list_its_rows() {
+    let mut less = 0;
+    for hook in [bash("git push"), bash(&script())] {
+        for w in [49, 100] {
+            for h in 5..60 {
+                let mut r = beside(&hook, (w, h));
+                let was = r.height();
+                r.app.newer = Some(Newer::Reopen {
+                    version: "9.9.9".into(),
+                });
+                let area = ratatui::layout::Rect::new(0, 0, w, h);
+                let hit = super::super::ui::hit(&r.app, area, r.now, NOW);
+                let (height, screen) = (r.height(), r.screen());
+                assert!(height <= was, "{w}x{h}\n{screen}");
+                assert!(height == 0 || hit.list_rows() >= 5, "{w}x{h}\n{screen}");
+                less += usize::from(height < was);
+                // Stepped in, it ends above the footer, and leaves the header and three rows.
+                r.app.ask_step_in(false, r.now);
+                let screen = r.screen();
+                let end = screen.lines().position(|l| l.starts_with('╰'));
+                assert!(end.is_none_or(|e| e < h as usize - 1), "{w}x{h}\n{screen}");
+                let hit = super::super::ui::hit(&r.app, area, r.now, NOW);
+                let rest = screen.contains("pooltime v9.9.9") && hit.list_rows() >= 3;
+                assert!(rest || h < 14, "{w}x{h}\n{screen}");
+            }
+        }
+    }
+    assert!(less > 0);
 }

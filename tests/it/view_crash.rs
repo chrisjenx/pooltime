@@ -28,7 +28,16 @@ pub(crate) async fn fleet(first: Snapshot, lists: broadcast::Sender<Snapshot>) -
         let first = futures_util::stream::once(async move { Ok(event(&first)) });
         axum::body::Body::from_stream(first.chain(later))
     };
-    let app = Router::new().route("/fleet/v1/events", get(events));
+    // A session that says it is at the prompt `p-1` asks this.
+    let call = serde_json::json!({
+        "cwd": "/home/me/shop", "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash", "tool_input": {"command": "git push"},
+    });
+    let asks = pooltime::fleet::prompt::shown(&call, "p-1", 1).unwrap();
+    let prompt = move || async move { axum::Json(serde_json::json!({ "prompts": [asks] })) };
+    let app = Router::new()
+        .route("/fleet/v1/events", get(events))
+        .route("/fleet/v1/sessions/{id}/prompt", get(prompt));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
