@@ -21,25 +21,27 @@
 //! - Hooks run too where nothing can be asked, and what waits for them then is the session: a hook of
 //!   the session itself is kept only once the session shows a prompt ([`SHOWS`]).
 //!
-//! What a prompt says is only in memory, and is never logged.
+//! What a prompt says is only in memory, and is never logged. The fleet server counts its [`Kind`], which
+//! has no value of it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Take};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use super::dialogs::{gone, Changes, CONFIRM, LOOK, PRINTS, SILENT};
 use crate::fleet::claude::peek::{self, CallRows};
 use crate::fleet::prompt::{self, Verdict, DENIED};
+use crate::fleet::prompt_kind::{self, Kind};
 use crate::fleet::proto::{
-    AskedBefore, CommandResult, PermissionPrompt, SessionInfo, SessionState, SessionStatus,
-    ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON, NO_HOOK, STOPPED_FOR_MOVE,
+    AskedBefore, CommandResult, PermissionPrompt, PromptCounted, SessionInfo, SessionState,
+    SessionStatus, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON, NO_HOOK, STOPPED_FOR_MOVE,
 };
 
 /// How long the session may take to show the prompt a hook was started for.
@@ -94,6 +96,7 @@ struct Held {
     shown: PermissionPrompt,
     /// [`prompt::same`].
     same: String,
+    kind: Option<Kind>,
     watch: Watch,
     /// The session doesn't show it while the hook waits.
     unseen: bool,
@@ -127,6 +130,7 @@ struct Lately {
 pub struct Prompts {
     held: Mutex<HashMap<String, Held>>,
     lately: Mutex<Vec<Lately>>,
+    counts: OnceLock<mpsc::Sender<PromptCounted>>,
 }
 
 impl std::fmt::Debug for Prompts {
@@ -142,6 +146,22 @@ impl Prompts {
 
     fn lately(&self) -> MutexGuard<'_, Vec<Lately>> {
         self.lately.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// From now on, what is to be counted goes to `to`. What it has no room for is left out.
+    pub fn count_to(&self, to: mpsc::Sender<PromptCounted>) {
+        let _ = self.counts.set(to);
+    }
+
+    /// `allowed`: what the owner answered from a view; `None` when the prompt came up.
+    fn count(&self, session: &str, kind: Option<&Kind>, allowed: Option<bool>) {
+        if let (Some(to), Some(kind)) = (self.counts.get(), kind) {
+            let _ = to.try_send(PromptCounted {
+                session_id: session.to_owned(),
+                kind: kind.clone(),
+                allowed,
+            });
+        }
     }
 
     /// Whether the call `same` was asked for before `now`, not long ago; from now on it was.
@@ -220,13 +240,13 @@ impl Prompts {
         if crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]).is_err() {
             return CommandResult::err(STOPPED_FOR_MOVE);
         }
-        let (watch, same) = match self.held().get(id) {
+        let (watch, same, kind) = match self.held().get(id) {
             Some(h) if h.session == session && h.shown.digest == verdict.digest => {
                 if allow && !h.shown.allowable {
                     let why = "not all of that prompt can be shown";
                     return CommandResult::err(format!("{BAD_ANSWER}: {why}"));
                 }
-                (h.watch.clone(), h.same.clone())
+                (h.watch.clone(), h.same.clone(), h.kind.clone())
             }
             _ => return CommandResult::err(MOVED_ON),
         };
@@ -253,6 +273,9 @@ impl Prompts {
             Some(Word::None) => CommandResult::err(ANSWER_UNSURE),
             None => CommandResult::err(NO_HOOK),
         };
+        if r.ok {
+            self.count(session, kind.as_ref(), Some(allow));
+        }
         if r.ok && allow {
             self.allowed(&same, crate::util::now_ms());
         }
@@ -282,6 +305,7 @@ impl Prompts {
             session: session.to_owned(),
             shown: shown.clone(),
             same: String::new(),
+            kind: None,
             watch,
             unseen,
             give: Some(oneshot::channel().0),
@@ -574,6 +598,7 @@ pub(super) async fn serve(
         }
     };
     let before = before(&transcript, tool, input).await;
+    let kind = kind(hook, &shown).await;
     let watch = Watch {
         sessions: asked.dir.join("sessions"),
         runs: runs.unwrap_or_default().to_owned(),
@@ -592,8 +617,12 @@ pub(super) async fn serve(
     };
     let holds = tokio::select! {
         yes = holds => yes,
-        () = &mut gone => false,
+        () = &mut gone => return,
     };
+    // A subagent's prompt that isn't kept comes up in its session.
+    if holds || watch.unseen {
+        prompts.count(&asked.session, kind.as_ref(), None);
+    }
     if !holds {
         return;
     }
@@ -603,6 +632,7 @@ pub(super) async fn serve(
         session: asked.session.clone(),
         shown,
         same,
+        kind,
         watch: watch.clone(),
         unseen: watch.unseen,
         give: Some(give),
@@ -649,6 +679,17 @@ pub(super) async fn serve(
         Ok(_) => {}
         Err(_) => drop(told.send(Word::None)),
     }
+}
+
+/// What is counted of the call: it depends on the worktree it is made in.
+async fn kind(hook: &Value, shown: &PermissionPrompt) -> Option<Kind> {
+    let cwd = PathBuf::from(hook.get("cwd").and_then(Value::as_str)?);
+    let top = {
+        let cwd = cwd.clone();
+        let has_git = |d: &&Path| d.join(".git").symlink_metadata().is_ok();
+        in_time(move || cwd.ancestors().find(has_git).map(Path::to_owned)).await
+    };
+    prompt_kind::of(hook, shown, &top.unwrap_or(cwd))
 }
 
 /// The hook goes on hearing that this agent is there until it has said its word.
@@ -905,6 +946,55 @@ mod tests {
         let read = tokio::time::timeout(Duration::from_secs(20), read);
         read.await.expect("let go");
         (answer, c)
+    }
+
+    #[tokio::test]
+    async fn a_prompt_and_its_owners_answer_are_counted_without_its_values() {
+        let command = "make check --only hunter2";
+        for (unseen, allow) in [(false, true), (false, false), (true, true)] {
+            let rig = Rig::new().await;
+            let (to, mut counted) = mpsc::channel(9);
+            rig.profiles.prompts().count_to(to);
+            rig.status(if unseen { "busy" } else { "waiting" }, true);
+            let c = rig.hook(&rig.input(command, unseen)).await;
+            until(|| !rig.list().is_empty()).await;
+            let p = rig.list().remove(0);
+            let session = async {
+                heard(c).await;
+                let said = if allow { "ok" } else { DENIED };
+                rig.ran(command, "t1", unseen, Some((!allow, said)));
+                rig.status("busy", true);
+            };
+            let (r, ()) = tokio::join!(rig.answer(&p, allow), session);
+            assert_eq!(error(&r), "none");
+            let mut all = Vec::new();
+            while let Ok(c) = counted.try_recv() {
+                assert_eq!(c.session_id, rig.sid);
+                assert_eq!(c.kind.words, ["make", "check", "--only", "[value]"]);
+                all.push(c.allowed);
+            }
+            assert_eq!(all, [None, Some(allow)], "unseen: {unseen}");
+        }
+    }
+
+    /// One that nobody was asked isn't counted; one that goes to its session is, with no answer.
+    #[tokio::test]
+    async fn only_a_prompt_that_comes_up_is_counted() {
+        for (subagent, unwatched, want) in [(false, true, 0), (true, false, 1)] {
+            let rig = Rig::new().await;
+            let (to, mut counted) = mpsc::channel(9);
+            rig.profiles.prompts().count_to(to);
+            // The session never stands at a prompt, or somebody has it open.
+            rig.status("busy", unwatched);
+            let c = rig.hook(&rig.input("make check", subagent)).await;
+            assert_eq!(heard(c).await, "");
+            let mut n = 0;
+            while let Ok(c) = counted.try_recv() {
+                assert_eq!(c.allowed, None);
+                n += 1;
+            }
+            assert_eq!(n, want, "subagent: {subagent}");
+        }
     }
 
     /// The hook looks once more whether this is on and the answer is for its call. When it doesn't use

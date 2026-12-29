@@ -1055,8 +1055,44 @@ of it. The exception is a subagent's prompt: the tool and up to 200 characters o
 its session `needs`, as Claude Code says it itself of a prompt it shows. That is in the agent's report, so every view gets
 it in its list.
 
+The other exception is what is [counted](#which-prompts-come-up) of it, which has no value.
+
 **Not answered from here:** question dialogs (they have their own way), plans (they come with a choice of mode), and
 sessions in the `dontAsk` mode, where nothing is asked.
+
+### Which prompts come up
+
+The fleet server counts which kinds of permission prompts come up in each project, and how often you allowed or denied
+them from a view. Nothing is offered or answered by it. Any joined view reads the counts:
+
+```sh
+pooltime fleet prompts                        # every project, the most asked first
+pooltime fleet prompts --project acme/shop
+pooltime fleet prompts --json                 # with the first and last time of each, and the reasons by name
+```
+
+```
+acme/shop
+  asked  allowed  denied
+     12        9       0  Bash ./gradlew :app:testDebugUnitTest --tests [value]
+      4        1       0  Bash cd; git status; for
+                          no kind: more than one command, the shell fills something in ($ or `)
+```
+
+- **Kept** are the tool, the program, bare words and option names, the counts, and when it first and last came up:
+  in `fleet.db`, until it hasn't come up for 90 days, 1000 kinds a project at most.
+- **Never kept** is a value: `[value]` stands for what follows an option, is quoted, or has a digit, a dot or a `/` in it,
+  for the arguments of programs like `echo`, `cat` or `grep`, and for all after the first word of `git` and its like. Of `-la` only
+  `-l[value]` is kept, as `-psecret` looks the same. An unquoted word that reads like a name (`make check`) is kept, so a
+  command of such words alone (`cargo fmt --check`) is there as you typed it.
+- `no kind` says why a prompt could never be answered by a rule. Then only words from pooltime's own lists are kept,
+  `[program]` for any other program (or for one that isn't known and has a digit in its name), and of several
+  commands only the known programs they start.
+- `allowed` and `denied` are the answers from a view that the session took. The rest was answered in the session, or not
+  at all, or the answer wasn't confirmed.
+- Only prompts that a view could answer are counted: with `[prompts] answers` on, and no plans or question dialogs. An
+  agent sends each count on and tries again while the server is away, but one that restarts then loses what waits, so a
+  count can be a little low.
 
 ### Keys
 

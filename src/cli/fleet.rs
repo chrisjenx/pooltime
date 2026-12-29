@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 
 use crate::config::Paths;
 use crate::fleet::onboard::{self, FleetApi, Outcome, Plan, SetupScript, Ssh};
-use crate::fleet::proto::{FleetSession, MachineInfo, Snapshot};
+use crate::fleet::proto::{FleetSession, MachineInfo, PromptCount, Snapshot};
 use crate::fleet::retry::refused;
 use crate::fleet::server::moves::MoveRecord;
 use crate::fleet::setup::{self, SetupOptions};
@@ -36,6 +36,20 @@ pub enum FleetCmd {
     /// still on an older one). A busy session is restarted when its work ends. Machines do this
     /// for idle sessions by themselves; this is for sooner. Any joined view may.
     Respawn(RespawnArgs),
+    /// Which kinds of permission prompts came up in each project, how often, and how often you
+    /// allowed or denied them from a view. Counted are the tool, bare words and option names,
+    /// never a value. Any joined view may.
+    Prompts(PromptsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PromptsArgs {
+    /// Only this project, as the list names it (`owner/repo`).
+    #[arg(long)]
+    pub project: Option<String>,
+    /// As JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -127,6 +141,59 @@ pub struct OnboardArgs {
     pub server_url: Option<String>,
 }
 
+async fn prompts(paths: &Paths, args: PromptsArgs) -> anyhow::Result<i32> {
+    let client = Client::new(&ViewConfig::load(&paths.fleet_dir())?)?;
+    let mut all = client
+        .prompt_counts()
+        .await
+        .map_err(|e| match refused(&e) {
+            Some(r) if r.status.as_u16() == 404 => {
+                anyhow::anyhow!(
+                    "the fleet server is too old to count permission prompts: update it"
+                )
+            }
+            _ => e,
+        })?;
+    if let Some(p) = &args.project {
+        all.counts.retain(|c| c.project.eq_ignore_ascii_case(p));
+    }
+    match args.json {
+        true => println!("{}", serde_json::to_string_pretty(&all)?),
+        false => print!("{}", prompts_text(&all.counts)),
+    }
+    Ok(0)
+}
+
+/// The counts as they are printed, by project.
+fn prompts_text(all: &[PromptCount]) -> String {
+    if all.is_empty() {
+        return "No permission prompt was counted yet.\n".into();
+    }
+    let mut out = String::new();
+    let mut project = None;
+    for c in all {
+        if project != Some(&c.project) {
+            let gap = if project.is_some() { "\n" } else { "" };
+            out += &format!("{gap}{}\n  asked  allowed  denied\n", c.project);
+            project = Some(&c.project);
+        }
+        let words = c.kind.words.join(if c.kind.several() { "; " } else { " " });
+        let what = format!("{} {words}", c.kind.tool);
+        out += &format!(
+            "  {:>5}  {:>7}  {:>6}  {}\n",
+            c.asked,
+            c.allowed,
+            c.denied,
+            what.trim_end()
+        );
+        if !c.kind.why.is_empty() {
+            let why: Vec<_> = c.kind.why.iter().map(|w| w.says()).collect();
+            out += &format!("{:26}no kind: {}\n", "", why.join(", "));
+        }
+    }
+    out + "\nAllowed and denied are answers from a view. The rest was answered in the session, or not at all.\n"
+}
+
 /// The machine name `target` suggests: its host, up to the first dot (an IP address whole).
 pub fn default_name(target: &str) -> String {
     let host = target.rsplit_once('@').map_or(target, |(_, h)| h);
@@ -207,6 +274,7 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
         FleetCmd::Update(args) => update(paths, args).await,
         FleetCmd::Move(args) => move_session(paths, args).await,
         FleetCmd::Respawn(args) => respawn(paths, args).await,
+        FleetCmd::Prompts(args) => prompts(paths, args).await,
         FleetCmd::Onboard(args) => {
             let cfg = ViewConfig::load(&paths.fleet_dir())?;
             let system = cfg.trust == Trust::System;
@@ -1231,5 +1299,39 @@ mod tests {
             .collect();
         assert_eq!(ids, ["s1"]);
         assert_eq!(unchecked(&snap), ["old", "off"]);
+    }
+
+    #[test]
+    fn counts_of_prompts_are_listed_by_project_with_why_one_is_no_kind() {
+        use crate::fleet::prompt_kind::{Kind, Why};
+        let count = |project: &str, words: &[&str], why: &[Why], asked| PromptCount {
+            project: project.into(),
+            kind: Kind {
+                tool: "Bash".into(),
+                words: words.iter().map(|w| (*w).to_owned()).collect(),
+                why: why.iter().copied().collect(),
+            },
+            asked,
+            allowed: 2,
+            ..Default::default()
+        };
+        let several = [Why::SeveralCommands, Why::ShellExpansion];
+        let text = prompts_text(&[
+            count("acme/books", &["make", "check"], &[], 3),
+            count("acme/shop", &["cd", "git status", "for"], &several, 12),
+        ]);
+        let want = "acme/books
+  asked  allowed  denied
+      3        2       0  Bash make check
+
+acme/shop
+  asked  allowed  denied
+     12        2       0  Bash cd; git status; for
+                          no kind: more than one command, the shell fills something in ($ or `)
+
+Allowed and denied are answers from a view. The rest was answered in the session, or not at all.
+";
+        assert_eq!(text, want);
+        assert_eq!(prompts_text(&[]), "No permission prompt was counted yet.\n");
     }
 }

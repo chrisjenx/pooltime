@@ -23,8 +23,8 @@ use crate::fleet::attach::host::MAX_ATTACHES;
 use crate::fleet::claude::list::Listed;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
-    Command, CommandResult, Load, MachineReport, QueuedCommand, SessionInfo, ACKS_HEADER,
-    INTERRUPTED, PROTOCOL_VERSION, VERSION_HEADER,
+    Command, CommandResult, Load, MachineReport, PromptCounted, QueuedCommand, SessionInfo,
+    ACKS_HEADER, INTERRUPTED, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -238,6 +238,11 @@ impl Link {
 const PEERS_TICK: Duration = Duration::from_secs(2);
 /// How long the server may take to say which prompts it lists: they are hidden meanwhile.
 const PROMPTS_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most prompts that wait to be counted.
+const PROMPT_COUNTS: usize = 500;
+/// How often, and how long apart, it is tried to have one counted while the server is away.
+const PROMPT_COUNT_TRIES: usize = 60;
+const PROMPT_COUNT_RETRY: Duration = Duration::from_secs(30);
 /// A relayed message's limit: the server waits up to 75 s for the target machine.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(80);
 /// Inbound lines being relayed at once (each in its own task).
@@ -604,11 +609,14 @@ pub async fn run_launched(
         dialogs: cfg.dialogs.answers,
         prompts: cfg.prompts.answers.then(|| prompts_listed(&link)),
     };
+    let (count, counted) = tokio::sync::mpsc::channel(PROMPT_COUNTS);
+    profiles.prompts().count_to(count);
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
         _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone())) => {}
         _ = relay_task => {}
+        () = count_prompts(&link, counted) => {}
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
@@ -1347,6 +1355,25 @@ fn prompts_listed(link: &Link) -> super::prompts::Reach {
             Some(listed.ids)
         })
     })
+}
+
+/// Has the server count the permission prompts that come up here, one after the other. What it
+/// doesn't take in time is left out: a count that is a little low does no harm, one twice might.
+async fn count_prompts(link: &Link, mut from: tokio::sync::mpsc::Receiver<PromptCounted>) {
+    while let Some(c) = from.recv().await {
+        for _ in 0..PROMPT_COUNT_TRIES {
+            let path = "/fleet/v1/prompts/counted";
+            let sent = link.send(reqwest::Method::POST, path, Some(&c), PROMPTS_TIMEOUT);
+            let Err(e) = sent.await else { break };
+            // Only where it can't have it already.
+            let connects = |e: &reqwest::Error| e.is_connect();
+            if !e.chain().filter_map(|c| c.downcast_ref()).any(connects) {
+                break;
+            }
+            tokio::time::sleep(PROMPT_COUNT_RETRY).await;
+        }
+    }
+    std::future::pending().await
 }
 
 /// What a file read may open, for reads in one profile.
@@ -7161,5 +7188,49 @@ esac
         );
         assert_eq!(parse_version("2.1.333").as_deref(), Some("2.1.333"));
         assert_eq!(parse_version(" \n"), None);
+    }
+
+    /// One the server doesn't take doesn't hold up the next, and isn't sent twice.
+    #[tokio::test]
+    async fn prompts_to_count_are_sent_once_each() {
+        use axum::http::StatusCode;
+        let got: Arc<std::sync::Mutex<Vec<PromptCounted>>> = Arc::default();
+        let app = {
+            let got = got.clone();
+            let take = move |axum::Json(c): axum::Json<PromptCounted>| async move {
+                let mut got = got.lock().unwrap();
+                got.push(c);
+                match got.len() {
+                    1 => StatusCode::NOT_FOUND,
+                    _ => StatusCode::NO_CONTENT,
+                }
+            };
+            axum::Router::new().route("/fleet/v1/prompts/counted", axum::routing::post(take))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let _server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (to, from) = tokio::sync::mpsc::channel(9);
+        let sent: Vec<PromptCounted> = ["s1", "s2"]
+            .map(|s| PromptCounted {
+                session_id: s.into(),
+                kind: Default::default(),
+                allowed: None,
+            })
+            .into();
+        for c in &sent {
+            to.send(c.clone()).await.unwrap();
+        }
+        let link = Link::plain(&url, "t");
+        let all = async {
+            while got.lock().unwrap().len() < sent.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            () = count_prompts(&link, from) => unreachable!(),
+            () = all => {}
+        }
+        assert_eq!(*got.lock().unwrap(), sent);
     }
 }
