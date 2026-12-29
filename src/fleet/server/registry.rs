@@ -914,6 +914,17 @@ impl Registry {
             .collect()
     }
 
+    /// The one session whose live board looks after sessions that are `of` something; `None` when
+    /// there is none, or more than one. Only here: a snapshot leaves out whom a board looks after.
+    pub fn looks_after(&self, of: impl Fn(&SessionInfo) -> bool, now: Instant) -> Option<String> {
+        let rows = self.rows(now);
+        let theirs: Vec<&SessionInfo> = rows.iter().map(|r| r.info).filter(|s| of(s)).collect();
+        let boards = self.boards(now);
+        let mut found = (boards.iter()).filter(|b| theirs.iter().any(|s| b.manages(s)));
+        let first = found.next()?.keeper().to_owned();
+        found.next().is_none().then_some(first)
+    }
+
     /// Whether `machine` reported within [`BOARDS_REPORTED`]: a poll is no report.
     fn fresh(&self, machine: &str, now: Instant) -> bool {
         let at = self.machines.get(machine).map(|e| e.reported_at);
@@ -1715,14 +1726,19 @@ impl Registry {
         true
     }
 
-    /// Forget a command nobody waits for any more (timeout), queued or not.
-    pub fn cancel(&mut self, id: &str) {
-        if let Some(p) = self.pending.remove(id) {
-            if let Some(e) = self.machines.get_mut(&p.machine) {
-                e.queue.retain(|q| q.id != id);
-                e.in_flight.retain(|f| f.command.id != id);
-            }
-        }
+    /// Forget a command nobody waits for any more (timeout), queued or not. Whether it was still
+    /// queued: its machine never got it.
+    pub fn cancel(&mut self, id: &str) -> bool {
+        let Some(p) = self.pending.remove(id) else {
+            return false;
+        };
+        let Some(e) = self.machines.get_mut(&p.machine) else {
+            return false;
+        };
+        let queued = e.queue.len();
+        e.queue.retain(|q| q.id != id);
+        e.in_flight.retain(|f| f.command.id != id);
+        e.queue.len() < queued
     }
 }
 
@@ -2309,9 +2325,19 @@ mod tests {
         let mut r = Registry::new(Duration::from_secs(15));
         r.report("a", report(&[]), t0);
         let (id, _rx) = r.enqueue("a", stop("s"), t0).unwrap();
-        r.cancel(&id);
+        assert!(r.cancel(&id), "never handed out");
         assert!(r.take_commands("a").is_empty());
         assert!(!r.complete("a", &id, CommandResult::default(), t0));
+        for acks in [true, false] {
+            let (id, _rx) = r.enqueue("a", stop("s"), t0).unwrap();
+            let got = if acks {
+                r.deliver("a")
+            } else {
+                r.take_commands("a")
+            };
+            assert_eq!(got.len(), 1);
+            assert!(!r.cancel(&id), "its machine has it");
+        }
     }
 
     #[test]
