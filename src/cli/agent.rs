@@ -2713,6 +2713,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     &agent::runner::state_dir(&cfg),
                 ),
                 roots: cfg.project_roots(),
+                state_dir: Some(agent::runner::state_dir(&cfg)),
                 log: Some(log_path),
             };
             let pass = agent::cleanup::run_once(

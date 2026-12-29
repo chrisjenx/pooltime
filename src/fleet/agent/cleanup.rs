@@ -2,7 +2,8 @@
 //! remote, the build output (untracked, git-ignored `target/` and `build/` folders) of merged
 //! worktrees, caches over their size cap (configured ones and the usual build caches), the
 //! folders of sessions with no project once they are done with them, and old leftovers in the
-//! system's temporary folders ([`temp`]). Nothing else is ever deleted.
+//! system's temporary folders ([`temp`]), and the conversations of sessions that are gone, their
+//! text kept ([`conversations`]). Nothing else is ever deleted.
 //!
 //! Since Part 1 of the cleanup design (`docs/superpowers/specs/2026-12-19-fleet-cleanup-design.md`):
 //! every cleaner has a mode ([`registry`]), every deletion asks the shared fail-closed
@@ -11,6 +12,7 @@
 //! ([`events`]), and every pass is logged ([`log`]).
 
 pub mod claims;
+pub mod conversations;
 pub mod events;
 pub mod folders;
 pub mod headroom;
@@ -469,6 +471,11 @@ pub trait Live {
     fn open(&self) -> Option<open_files::OpenFiles> {
         None
     }
+    /// Every session each profile lists, terminal ones too; `None` when a listing failed. A
+    /// profile whose list proves nothing (empty, or with a row without an id) is left out.
+    fn listed(&self) -> Option<Vec<conversations::Listed>> {
+        None
+    }
 }
 
 /// Nothing known: deletes that need a fresh look are skipped.
@@ -661,6 +668,8 @@ pub struct Extras<'a> {
     /// Checkouts beside the configured ones ([`projects::find`]). Without `[cleanup]
     /// every_repo` their worktrees stay, and only lose old build output when the disk fills up.
     pub more_repos: Vec<(String, PathBuf)>,
+    /// The agent's state folder; `None` skips the conversations' cleaner.
+    pub state_dir: Option<PathBuf>,
     /// The disk now; `None` doesn't look at it.
     pub disk: Option<&'a dyn Fn() -> Option<headroom::Disk>>,
 }
@@ -672,6 +681,7 @@ impl Default for Extras<'_> {
             sessions_root: None,
             temp: None,
             more_repos: Vec::new(),
+            state_dir: None,
             disk: None,
         }
     }
@@ -1015,6 +1025,10 @@ pub fn run_pass_with(
     }
     if let Some(setup) = &extras.temp {
         clean_temp(setup, now, dry_run, &snap, live, &mut report);
+    }
+    if let Some(state_dir) = &extras.state_dir {
+        let cx = conversations::Setup::new(state_dir, live, now, dry_run);
+        conversations::run(policy, &cx, &mut report);
     }
     // Last, with what the rest freed: whether enough of the disk is free.
     if let Some(disk) = extras
@@ -1676,6 +1690,35 @@ impl Live for Fresh {
         Some(claims)
     }
 
+    fn listed(&self) -> Option<Vec<conversations::Listed>> {
+        let served: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
+        let mut profiles = claims::unserved(self.home.as_deref()?, &served)?;
+        profiles.extend(served);
+        let mut out = Vec::new();
+        for cli in &self.clis {
+            let profile = cli.resolved_config_dir();
+            let sessions = self.rt.block_on(cli.list()).ok()?;
+            let everyone = cli.listed();
+            let unsure = everyone.is_empty() || everyone.iter().any(|l| l.id.is_empty());
+            if unsure || conversations::shared(&profile, &profiles) {
+                tracing::info!(
+                    profile = %profile.display(),
+                    unsure,
+                    "cleanup: old conversations stay, whose they are can't be told"
+                );
+                continue;
+            }
+            let mut ids: std::collections::BTreeSet<String> =
+                everyone.into_iter().map(|l| l.id).collect();
+            for s in sessions {
+                ids.extend(s.other_ids);
+                ids.insert(s.session_id);
+            }
+            out.push(conversations::Listed { profile, ids });
+        }
+        Some(out)
+    }
+
     fn open(&self) -> Option<open_files::OpenFiles> {
         open_files::sample()
             .map_err(|e| tracing::debug!("cleanup: open files unknown: {e:#}"))
@@ -1703,6 +1746,8 @@ pub struct Options {
     /// Folders to look for checkouts in ([`projects::find`]); those the sessions work in are
     /// found without.
     pub roots: Vec<PathBuf>,
+    /// The agent's state folder: with it, old conversations go ([`conversations`]).
+    pub state_dir: Option<PathBuf>,
     /// Where the cleanup log is written (never on a dry run).
     pub log: Option<PathBuf>,
 }
@@ -1761,6 +1806,7 @@ pub async fn run_once(
             sessions_root: opts.sessions_root.clone(),
             temp: opts.temp.clone(),
             more_repos: projects::find(&opts.roots, &at),
+            state_dir: opts.state_dir.clone(),
             disk: Some(&disk),
         };
         let report = run_pass_with(
@@ -2201,6 +2247,7 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
         ));
     }
     lines.extend(temp::describe(&report.decisions, dry_run));
+    lines.extend(conversations::describe(&report.decisions));
     for s in &report.skipped {
         lines.push(format!("skipped {s}"));
     }
