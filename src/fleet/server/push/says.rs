@@ -2,9 +2,10 @@
 //! `include_names` ([`super::Notice::of`]). One line with credentials masked, short enough to read
 //! on a lock screen. Of a command only the program is named, as its arguments may hold anything.
 
-use crate::fleet::asking::{asking, sentences};
-use crate::fleet::claude::peek::redact;
-use crate::fleet::proto::{hides, FleetSession};
+use crate::fleet::asking::sentences;
+use crate::fleet::claude::peek::{redact, HIDDEN};
+use crate::fleet::proto::{hides, FleetSession, SessionState, SessionStatus};
+use crate::fleet::server::assistant::stall::speaks_of_approval;
 use crate::fleet::{dialog, guess};
 
 use super::watch;
@@ -12,76 +13,126 @@ use super::watch;
 /// The most characters of a question or a result.
 const MAX: usize = 200;
 
-/// What the session waits for: its own question or prompt, else the first on its board. `None` where
-/// nobody knows, or another session has it.
+/// The most characters a phone shows of a text while it is folded, about.
+const FOLDED: usize = 45;
+
+/// What the session waits for: its own question or prompt, else the first on its board, and how many
+/// more there are. `None` where nobody knows, or another session has it.
 pub fn ask(s: &FleetSession) -> Option<String> {
+    let board = s.info.board.as_ref().filter(|b| b.live && b.waiting > 0);
+    let listed = board.map_or(0, |b| b.waiting);
     if !watch::needs_input(s) {
-        let board = s.info.board.as_ref().filter(|b| b.live && b.waiting > 0)?;
-        return question(board.asks.as_deref()?, board.waiting - 1);
+        return question(board?.asks.as_deref()?, listed - 1);
     }
     let needs = s.info.needs.as_deref().unwrap_or_default().trim();
-    if let Some(line) = needs.strip_prefix(dialog::LINE) {
+    let approve = needs.strip_prefix("approve ");
+    let at_line = dialog::is_line(needs);
+    let by_word = (s.info.waiting_for.as_deref()).is_some_and(speaks_of_approval);
+    let waits = s.info.status == Some(SessionStatus::Waiting);
+    // In doubt it is a prompt, as `covers::wait` has it: those may show a command.
+    if by_word || (waits && !at_line) || approve.is_some_and(names_tool) {
+        let wants = approve.and_then(wants);
+        // Without either word it may also be a sign-in, or some other choice.
+        let asks = by_word || approve.is_some();
+        let wants = wants.or_else(|| asks.then(|| "Needs your approval".into()))?;
+        return Some(counted(wants, listed));
+    }
+    if at_line {
         return match &s.info.asked {
-            Some(a) => question(&a.text, a.more),
-            None => question(without_options(line), 0),
+            Some(a) => question(&a.text, a.more.saturating_add(listed)),
+            None => question(without_options(needs), listed),
         };
     }
-    match needs.strip_prefix("approve ").and_then(wants) {
-        Some(wants) => Some(wants),
-        None => question(needs, 0),
+    // Claude Code's own words, which start small.
+    let mut text = needs.to_owned();
+    let word = text.split(' ').next().unwrap_or_default();
+    if !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase()) {
+        text.replace_range(..1, &text[..1].to_ascii_uppercase());
     }
+    question(&text, listed)
 }
 
-/// What the finished session came to.
+/// What the finished session came to. Of one that failed only its state: a result may be of the turn
+/// before.
 pub fn result(s: &FleetSession) -> Option<String> {
-    let said = s.info.result.as_ref().or(s.info.detail.as_ref())?;
-    start(&line(said)?)
+    let of_turn = (s.info.result.as_ref()).filter(|_| s.info.state != SessionState::Failed);
+    start(&line(of_turn.or(s.info.detail.as_ref())?)?)
 }
 
 /// `text` on one line, as anybody may see it over the owner's shoulder.
 pub fn line(text: &str) -> Option<String> {
-    let mut text = redact(text);
-    // A key block that was cut off before its end isn't one to `redact`.
-    let key = text.match_indices("-----BEGIN ").find(|(at, begin)| {
-        let rest = &text[at + begin.len()..];
-        let kind = rest.split("-----").next().unwrap_or_default();
-        kind.contains("PRIVATE KEY") && !rest.contains("-----END ")
-    });
-    if let Some((at, _)) = key {
-        text.truncate(at);
-        text.push_str(crate::fleet::claude::peek::HIDDEN);
-    }
+    // First as it will read: a credential may have a line end or something unseen in it.
     let shown: String = (text.chars().filter(|c| !hides(*c)))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let one = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut one = without_logins(&redact(&one));
+    // A key block that was cut off before its end isn't one to `redact`.
+    let key = one.match_indices("-----BEGIN ").find(|(at, begin)| {
+        let rest = &one[at + begin.len()..];
+        let kind = rest.split("-----").next().unwrap_or_default();
+        let ends = rest
+            .split_once("-----END ")
+            .is_some_and(|(_, e)| e.contains("-----"));
+        kind.contains("PRIVATE KEY") && !ends
+    });
+    if let Some((at, _)) = key {
+        one.truncate(at);
+        one.push_str(HIDDEN);
+    }
     let one = guess::no_home_paths(&one);
     (!one.is_empty()).then_some(one)
 }
 
-/// `text`, shortened to the sentence that asks and what fits before it, and how many `more` there are.
-fn question(text: &str, more: u32) -> Option<String> {
-    let all = line(text)?;
-    let mut said = if all.chars().count() <= MAX {
-        all
-    } else {
-        let a = asking(&all);
-        let mut said = a.ask;
-        for r in sentences(&a.before).into_iter().rev() {
-            let longer = format!("{} {said}", a.before[r].trim());
-            if longer.chars().count() > MAX {
-                break;
-            }
-            said = longer;
-        }
-        cut(&said)
+/// `text` with the password masked in each address like `scheme://name:password@host`.
+fn without_logins(text: &str) -> String {
+    let word = |w: &str| {
+        let (scheme, rest) = w.split_once("://")?;
+        let (login, host) = rest.rsplit_once('@')?;
+        let (name, _) = login.split_once(':')?;
+        Some(format!("{scheme}://{name}:{HIDDEN}@{host}"))
     };
-    if let Some(first) = said.chars().next().filter(char::is_ascii_lowercase) {
-        said.replace_range(..1, &first.to_ascii_uppercase().to_string());
-    }
-    Some(match more {
+    let words = text
+        .split(' ')
+        .map(|w| word(w).unwrap_or_else(|| w.to_owned()));
+    words.collect::<Vec<_>>().join(" ")
+}
+
+fn counted(said: String, more: u32) -> String {
+    match more {
         0 => said,
         n => format!("{said} +{n} more"),
+    }
+}
+
+/// `text`, and how many `more` there are. One too long for a folded notification starts with the
+/// sentence that asks, and goes on with what fits of what came before it.
+fn question(text: &str, more: u32) -> Option<String> {
+    let all = line(text)?;
+    let said: Vec<&str> = sentences(&all).into_iter().map(|r| all[r].trim()).collect();
+    let asks = said
+        .iter()
+        .rposition(|s| s.trim_end_matches(['"', ')', '*']).ends_with(['?', '？']));
+    let (Some(n), true) = (asks, said.len() > 1 && all.chars().count() > FOLDED) else {
+        return Some(counted(cut(&all), more));
+    };
+    let ask = cut(said[n]);
+    let mut around = String::new();
+    // After it, what it leaves open; before it, the nearest first.
+    for (at, s) in said.iter().enumerate().rev().filter(|(at, _)| *at != n) {
+        let longer = format!("{s} {around}").trim_end().to_owned();
+        if longer.chars().count() + ask.chars().count() + 3 > MAX {
+            if at > n {
+                continue;
+            }
+            break;
+        }
+        around = longer;
+    }
+    let ask = counted(ask, more);
+    Some(match around.is_empty() {
+        true => ask,
+        false => format!("{ask} · {around}"),
     })
 }
 
@@ -109,9 +160,10 @@ fn cut(text: &str) -> String {
     format!("{head}…")
 }
 
-/// Claude Code's line of a dialog without the options it ends in: `Which one? (A · B)`.
+/// Claude Code's line of a dialog without what it puts around the question:
+/// `answer: Which one? (A · B)`.
 fn without_options(line: &str) -> &str {
-    let line = line.trim();
+    let line = line.trim().trim_start_matches(dialog::LINE).trim();
     let mut depth = 0;
     for (at, c) in line.char_indices().rev() {
         match c {
@@ -120,29 +172,50 @@ fn without_options(line: &str) -> &str {
             _ => {}
         }
         if depth == 0 {
-            let asks = line[..at].trim_end();
-            return if asks.is_empty() || !line.ends_with(')') {
-                line
-            } else {
-                asks
-            };
+            let (asks, options) = (line[..at].trim_end(), &line[at..]);
+            let are = options.contains(" · ") || options.contains(" / ");
+            return if asks.is_empty() || !are { line } else { asks };
         }
     }
     line
 }
 
-/// What a permission prompt is for, from Claude Code's `<tool>: <what>`. `None` when it names no
-/// tool ("approve the plan").
+/// Tools that Claude Code asks to use, to tell its line of a prompt from a session's words.
+const TOOLS: [&str; 13] = [
+    "Bash",
+    "PowerShell",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "Write",
+    "Read",
+    "WebFetch",
+    "WebSearch",
+    "ExitPlanMode",
+    "Skill",
+    "Glob",
+    "Grep",
+];
+
+fn names_tool(what: &str) -> bool {
+    let tool = what.split(':').next().unwrap_or_default().trim();
+    TOOLS.contains(&tool) || (tool.starts_with("mcp__") && !tool.contains(' '))
+}
+
+/// What a permission prompt is for, from Claude Code's `<tool>: <what>`. `None` when that names no
+/// tool.
 fn wants(what: &str) -> Option<String> {
     let (tool, of) = what.split_once(':').unwrap_or((what, ""));
     let (tool, of) = (tool.trim(), of.trim());
-    let is_tool = tool.starts_with(|c: char| c.is_ascii_uppercase()) || tool.starts_with("mcp__");
-    if !is_tool || tool.contains(char::is_whitespace) {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    if tool.is_empty() || !tool.chars().all(plain) || redact(tool) != tool {
         return None;
     }
     let file = || {
-        let name = of.rsplit('/').next().unwrap_or_default();
-        line(name).map_or_else(|| "a file".into(), |n| cut(&n))
+        let (folder, name) = of.rsplit_once('/').unwrap_or(("", of));
+        // `/Users/me` names only the owner.
+        let named = line(name).filter(|_| !["/Users", "/home"].contains(&folder));
+        named.map_or_else(|| "a file".into(), |n| cut(&n))
     };
     Some(match tool {
         "Bash" | "PowerShell" => match program(of) {
@@ -159,27 +232,33 @@ fn wants(what: &str) -> Option<String> {
         "WebSearch" => "Wants to search the web".into(),
         "ExitPlanMode" => "Wants you to approve its plan".into(),
         _ => match tool.strip_prefix("mcp__").and_then(|t| t.split_once("__")) {
-            Some((server, name)) => line(&format!("Wants to use {name} of {server}"))?,
-            None => format!("Wants to use {tool}"),
+            Some((server, name)) => cut(&format!("Wants to use {name} of {server}")),
+            None => cut(&format!("Wants to use {tool}")),
         },
     })
 }
 
-/// The host of `url`, without a name and password before it.
+/// The host of `url`, without a name and password before it. `None` when it isn't sure which part
+/// that is.
 fn host(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
-    let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
-    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':');
-    (!host.is_empty() && host.chars().all(plain)).then(|| host.to_owned())
+    let at = rest.split(['/', '?', '#']).next()?;
+    let host = at.rsplit('@').next()?;
+    let (name, port) = host.split_once(':').unwrap_or((host, ""));
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+    let sure =
+        !name.is_empty() && name.chars().all(plain) && port.chars().all(|c| c.is_ascii_digit());
+    // A password may have a `/` in it: then the host only comes after the `@`.
+    let split = host.contains(':') && rest[at.len()..].contains('@');
+    (sure && !split).then(|| host.to_owned())
 }
 
 /// Programs whose first word says what they do.
-const WITH_VERB: [&str; 18] = [
+const WITH_VERB: [&str; 17] = [
     "adb",
     "brew",
     "bun",
     "cargo",
-    "claude",
     "docker",
     "gcloud",
     "gh",
@@ -194,6 +273,9 @@ const WITH_VERB: [&str; 18] = [
     "systemctl",
     "yarn",
 ];
+
+/// Words of the shell itself: no program.
+const SYNTAX: [&str; 7] = ["for", "while", "until", "if", "case", "select", "function"];
 
 /// The program that `command` starts with, after the folder and variables it sets: `git push`, and
 /// `git push and more` where others follow. `None` unless that is sure to be a program: what stands
@@ -222,7 +304,10 @@ fn program(command: &str) -> Option<String> {
         !w.is_empty() && w.len() <= 40 && w.chars().all(ok) && redact(w) == w
     };
     let first = words.next()?;
-    let name = first.rsplit('/').next().filter(|n| plain(n))?;
+    let name = first
+        .rsplit('/')
+        .next()
+        .filter(|n| plain(n) && !SYNTAX.contains(n))?;
     let verb = words.next().filter(|w| {
         let word = w.chars().all(|c| c.is_ascii_lowercase() || c == '-');
         WITH_VERB.contains(&name) && word && !w.starts_with('-') && plain(w)
@@ -274,6 +359,16 @@ mod tests {
             ("answer: (A · B)", "(A · B)"),
             ("answer: Odd) one", "Odd) one"),
             (
+                "answer: Keep the old one (or not)",
+                "Keep the old one (or not)",
+            ),
+            ("answer: iPhone or iPad?", "iPhone or iPad?"),
+            ("approve PR", "Approve PR"),
+            (
+                "approve Release: 2.0 or wait?",
+                "Approve Release: 2.0 or wait?",
+            ),
+            (
                 "add notes on the mocks\nor approve them",
                 "Add notes on the mocks or approve them",
             ),
@@ -313,13 +408,37 @@ mod tests {
     }
 
     #[test]
-    fn a_long_question_keeps_the_sentence_that_asks() {
+    fn its_own_question_counts_those_on_its_board() {
+        let mut s = at("answer: Which one? (A · B)");
+        s.info.board = Some(SessionBoard {
+            live: true,
+            waiting: 2,
+            asks: Some("Build it?".into()),
+            ..SessionBoard::default()
+        });
+        assert_eq!(ask(&s).unwrap(), "Which one? +2 more");
+    }
+
+    #[test]
+    fn a_long_question_starts_with_the_sentence_that_asks() {
+        let said = says(
+            "answer: The import is at half. It is slow. Do I stop it and start over? (Yes · No)",
+        );
+        assert_eq!(
+            said,
+            "Do I stop it and start over? · The import is at half. It is slow."
+        );
+        // Short ones stay as they are.
+        assert_eq!(
+            says("answer: It is slow. Do I stop it?"),
+            "It is slow. Do I stop it?"
+        );
         let before = "The import has been running for a while now and it is slow. ".repeat(6);
         let said = says(&format!(
             "answer: {before}It is at half. Do I stop it? (Yes · No)"
         ));
-        assert!(said.ends_with("It is at half. Do I stop it?"), "{said}");
-        assert!(said.starts_with("The import"), "whole sentences: {said}");
+        assert!(said.starts_with("Do I stop it? · The import has"), "{said}");
+        assert!(said.ends_with("slow. It is at half."), "{said}");
         assert!(said.chars().count() <= MAX, "{said}");
         let said = says(&format!("answer: {}?", "word ".repeat(100)));
         assert!(
@@ -333,6 +452,30 @@ mod tests {
             more: 3,
         });
         assert!(ask(&s).unwrap().ends_with("wörd… +3 more"));
+        s.info.asked = Some(Asked {
+            text: "The import is at half and slow. Do I stop it?".repeat(2),
+            more: 1,
+        });
+        assert!(ask(&s).unwrap().starts_with("Do I stop it? +1 more · "));
+    }
+
+    #[test]
+    fn at_a_prompt_nothing_but_its_kind_is_said() {
+        for needs in [
+            "approve linear - create_issue (MCP): title hunter2",
+            "approve AKIAFAKEFAKE1234: x",
+            "answer: Which one did you want? (A · B)",
+            "",
+        ] {
+            let mut s = at(needs);
+            s.info.waiting_for = Some("permission prompt".into());
+            assert_eq!(ask(&s).unwrap(), "Needs your approval", "{needs}");
+        }
+        let mut s = at("approve bash: mysql -phunter2");
+        s.info.status = Some(SessionStatus::Waiting);
+        assert_eq!(ask(&s).unwrap(), "Wants to use bash");
+        s.info.needs = Some("choose: hunter2".into());
+        assert_eq!(ask(&s), None);
     }
 
     #[test]
@@ -372,6 +515,24 @@ mod tests {
             ("approve Bash: echo hunter2", "Wants to run echo"),
             ("approve Bash: mysql -phunter2 shop", "Wants to run mysql"),
             ("approve Bash", "Wants to run a command"),
+            (
+                "approve Bash: for f in a; do x; done",
+                "Wants to run a command",
+            ),
+            ("approve Bash: claude hunter", "Wants to run claude"),
+            ("approve Read: /home/me", "Wants to read a file"),
+            (
+                "approve WebFetch: https://me:hunt/er2@example.com/a",
+                "Wants to open a web page",
+            ),
+            (
+                "approve WebFetch: https://example.com:8080/@me",
+                "Wants to open a web page",
+            ),
+            (
+                "approve WebFetch: https://example.com/@me",
+                "Wants to open example.com",
+            ),
             (
                 "approve Edit: /home/me/shop/src/app.rs",
                 "Wants to edit app.rs",
@@ -424,7 +585,21 @@ mod tests {
             ("Use token=FAKE1234?", "Use token=•••?"),
             ("Is ghp_FAKEFAKEFAKE yours?", "Is ghp_••• yours?"),
             (&format!("This one: {pem}"), "This one: •••"),
-            ("See /home/someone/work/plan.md?", "See plan.md?"),
+            (
+                &format!("This one: {pem}\n-----END RSA PRIV"),
+                "This one: •••",
+            ),
+            (
+                "Is this the password:\nhunter2 right?",
+                "Is this the password: ••• right?",
+            ),
+            ("API_KEY =\n  hunter2?", "API_KEY = •••?"),
+            ("tok\u{200B}en=hunter2?", "token=•••?"),
+            (
+                "Use db://me:hunter2@db.example.com/shop?",
+                "Use db://me:•••@db.example.com/shop?",
+            ),
+            ("See /home/me/work/plan.md?", "See plan.md?"),
             ("Pick\u{202E} one\u{7}?", "Pick one ?"),
         ] {
             assert_eq!(says(&format!("answer: {text}")), said);

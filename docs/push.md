@@ -258,6 +258,7 @@ removals.
 | A flag and a question at once | A session needs you | Needs you: Plug in your iPhone · Which database should the import use? |
 | News | A session has news for you | the agent's words |
 | A reminder | A session still needs your input / needs you | "Still waiting: " and the question / "Still needs you: " and the flag |
+| A move | Moved to mini-2 / Move failed / Move stuck, "A session …" | the same with the session's name, and why it is stuck |
 | Finished | A session finished | "Finished: " (or "Failed: ") and the line Claude Code sums the turn up in |
 
 **With `include_names` your lock screen shows words from your sessions**, so turn it on only if whoever sees your
@@ -266,9 +267,9 @@ phone may read them; without it none of them leaves the server for Firebase. Wha
 - Credentials are masked (`token=•••`), as in the views, and folders in a home directory are left out of paths. That is
   best effort: a secret in a shape nobody knows, in a question an agent wrote, would show.
 - Of a permission prompt only the tool is named, and of a command only the program and its verb ("and more" when others
-  may follow in it): its arguments may hold anything. Of a page only the host.
-- A question or result is one line of at most 200 characters. A longer question keeps the sentence that asks and as
-  much as fits before it, a longer result its first sentences. A flag has up to 120, and news 200, more when several waited.
+  may follow in it): its arguments may hold anything. Of a page only the host. What isn't sure is "Needs your approval".
+- A question or result is one line of at most 200 characters. Of a question too long for a folded notification the
+  sentence that asks comes first, then what fits of what came before it; a longer result keeps its first sentences. A flag has up to 120, and news 200, more when several waited.
 
 Where a session doesn't say what it needs, or its machine's pooltime is older than the server's, a push falls back on "Needs your
 input" and "Finished"; an older one still sends a dialog's first question, but not how many more there are, nor a board's.

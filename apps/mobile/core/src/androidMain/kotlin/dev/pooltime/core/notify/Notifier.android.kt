@@ -56,7 +56,7 @@ class AndroidNotifier(private val context: Context) : Notifier {
             data["profile"]?.takeIf { it.isNotBlank() },
             silent = data["silent"] == "true",
             session = data["session"]?.takeIf { it.isNotBlank() },
-            // The server's words are chosen for a lock screen: it names nothing unless its owner said so (`include_names`).
+            // The server words its pushes for a lock screen: no session's name or text unless its owner said so (`include_names`).
             visibility = android.app.Notification.VISIBILITY_PUBLIC,
         )
     }

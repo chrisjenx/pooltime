@@ -471,8 +471,18 @@ impl Notice {
         };
         let mut what = self.body.clone();
         // One of our own sentences goes on from the name, a session's own words don't.
-        const OURS: [&str; 5] = ["Needs ", "Still ", "Finished", "Failed", "Wants "];
-        let ours = self.event != NEWS && OURS.iter().any(|o| what.starts_with(o));
+        const OURS: [&str; 7] = [
+            "Needs you",
+            "Still needs you",
+            "Still waiting: ",
+            "Finished: ",
+            "Failed: ",
+            "Wants to ",
+            "Wants you to ",
+        ];
+        let ours = self.event != NEWS
+            && (["Finished", "Failed"].contains(&what.as_str())
+                || OURS.iter().any(|o| what.starts_with(o)));
         let text = if !ours {
             format!("{name}: {what}")
         } else {
@@ -1760,6 +1770,7 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
     if let (true, false, Some(e)) = (rec.committed(), rec.target_done, rec.error.as_deref()) {
         // The error may name folders and branches: only with names on.
         let body = if include_names {
+            let e = says::line(e).unwrap_or_default();
             let mut short: String = e.chars().take(STUCK_ERROR_MAX).collect();
             if e.chars().count() > STUCK_ERROR_MAX {
                 short.pop();

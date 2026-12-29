@@ -608,9 +608,8 @@ impl Transition {
     /// Say what the session says by now: this may have been held for a while.
     pub fn look(&mut self, snap: &Snapshot) {
         let mut all = snap.sessions.iter();
-        let session = all.find(|s| s.info.session_id == self.session_id);
-        if let Some(said) = session.and_then(|s| words(s, self.event)) {
-            self.says = Some(said);
+        if let Some(s) = all.find(|s| s.info.session_id == self.session_id) {
+            self.says = words(s, self.event);
         }
     }
 
