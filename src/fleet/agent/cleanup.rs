@@ -428,6 +428,22 @@ pub struct CacheReport {
     pub stopped: Option<String>,
 }
 
+impl CacheReport {
+    /// All that went as one line, and how many entries that was; the agent's own log names each.
+    /// `None` when nothing went.
+    fn as_one(&self) -> Option<(Cleanup, u32)> {
+        let last = self.removals.last()?;
+        let n = u32::try_from(self.removals.len()).unwrap_or(u32::MAX);
+        let one = Cleanup {
+            at: last.at,
+            path: self.path.to_string_lossy().into_owned(),
+            bytes: self.removals.iter().map(|r| r.bytes).sum(),
+            reason: last.reason.clone(),
+        };
+        Some((one, n))
+    }
+}
+
 /// What one pass found and did.
 #[derive(Debug, Default)]
 pub struct PassReport {
@@ -1048,18 +1064,17 @@ pub fn run_pass_with(
         };
         headroom::run(policy, disk, &cx, &mut report);
     }
-    // Build output and cache entries, as their own decisions.
+    // Build output and caches, as their own decisions.
     let removed: std::collections::HashSet<&str> =
         report.removed.iter().map(|c| c.path.as_str()).collect();
     let mut more = Vec::new();
-    for (cleaner, c) in report.builds.iter().map(|c| ("build-output", c)).chain(
-        report
-            .caches
-            .iter()
-            .flat_map(|r| r.removals.iter())
-            .chain(&report.old_caches)
-            .map(|c| ("caches", c)),
-    ) {
+    let builds = report.builds.iter().cloned();
+    let trimmed = report.caches.iter().filter_map(CacheReport::as_one);
+    let old = report.old_caches.iter().cloned();
+    for (cleaner, c, count) in (builds.map(|c| ("build-output", c, None)))
+        .chain(trimmed.map(|(c, n)| ("caches", c, Some(n))))
+        .chain(old.map(|c| ("caches", c, None)))
+    {
         let action = if removed.contains(c.path.as_str()) {
             log::Action::Removed
         } else {
@@ -1068,11 +1083,11 @@ pub fn run_pass_with(
         more.push(log::Decision {
             at: c.at,
             cleaner: cleaner.into(),
-            target: c.path.clone(),
+            target: c.path,
             bytes: Some(c.bytes),
-            count: None,
+            count,
             action,
-            why: vec![c.reason.clone()],
+            why: vec![c.reason],
         });
     }
     report.decisions.extend(more);
@@ -1195,7 +1210,7 @@ fn trim_caches(
                     for r in &c.removals {
                         tracing::info!(path = %r.path, bytes = r.bytes, reason = %r.reason, "removed cache entry");
                     }
-                    report.removed.extend(c.removals.iter().cloned());
+                    report.removed.extend(c.as_one().map(|(one, _)| one));
                 }
                 report.caches.push(c);
             }
@@ -3210,6 +3225,57 @@ mod tests {
         let pass = pass_with(&idle);
         assert!(pass.skipped.is_empty());
         assert!(!cache.join("old.crate").exists() && cache.join("new.crate").exists());
+    }
+
+    #[test]
+    fn a_trimmed_cache_is_one_line_in_the_log_with_all_that_went() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..7 {
+            file(&dir.join(format!("e{i}")), MIB, 1000 - i);
+        }
+        let policy = CleanupConfig {
+            caches: vec![cache(&dir, 1.5)],
+            builtin_caches: false,
+            ..CleanupConfig::default()
+        };
+        let state = tmp.path().join("log.json");
+        let pass = |dry_run| {
+            run_pass(
+                &BTreeMap::new(),
+                &policy,
+                Some(&[]),
+                &HashMap::new(),
+                dry_run,
+                SystemTime::now(),
+                None,
+                &nobody(),
+            )
+        };
+        let only = |r: &PassReport| {
+            assert_eq!(r.decisions.len(), 1, "{:?}", r.decisions);
+            let d = r.decisions[0].clone();
+            assert_eq!(d.target, dir.to_string_lossy());
+            assert_eq!(d.count, Some(6));
+            assert!(d.bytes.unwrap() >= 6 * MIB as u64);
+            d.action
+        };
+        let dry = pass(true);
+        assert_eq!(only(&dry), log::Action::WouldRemove);
+        assert!(dry.removed.is_empty() && dir.join("e0").exists());
+        assert!(describe(&dry, true).iter().any(|l| l.contains("/e5")));
+        let done = pass(false);
+        assert_eq!(only(&done), log::Action::Removed);
+        assert_eq!(done.removed.len(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        write_log(&state, &done, None);
+        let log = log::Log::load(&state);
+        assert_eq!(log.decisions.len(), 1);
+        assert_eq!(log.passes[0].cleaners["caches"].removed, 6);
+        assert!(log::describe(&log)[0].contains("(6 entries)"));
+        // Under its cap by now: nothing to say.
+        assert!(pass(false).decisions.is_empty());
     }
 
     #[test]
