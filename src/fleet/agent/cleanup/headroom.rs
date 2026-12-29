@@ -41,7 +41,7 @@ pub fn missing((free, total): Disk, percent: u64) -> u64 {
 
 /// What must be true for an entry to go, besides its age and nothing having it open.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Guard {
+pub(super) enum Guard {
     None,
     /// None of the tool's programs runs.
     Tool(CacheTool),
@@ -55,22 +55,22 @@ enum Guard {
 
 /// One entry of a cache: a file, or a folder that goes as a whole.
 #[derive(Clone, Debug)]
-struct Unit {
-    path: PathBuf,
+pub(super) struct Unit {
+    pub path: PathBuf,
     /// The cache it is in, which the log names.
-    cache: PathBuf,
-    guard: Guard,
+    pub cache: PathBuf,
+    pub guard: Guard,
 }
 
 /// The real folder at `home`/`rel`, when it is a plain folder.
-fn cache_dir(home: &Path, rel: &str) -> Option<PathBuf> {
+pub(super) fn cache_dir(home: &Path, rel: &str) -> Option<PathBuf> {
     let dir = home.join(rel);
     check_cache_dir(&dir, Some(home)).ok()?;
     dir.canonicalize().ok()
 }
 
 /// The names in `dir`, folders or plain files only (never links).
-fn children(dir: &Path, folders: bool) -> Vec<(String, PathBuf)> {
+pub(super) fn children(dir: &Path, folders: bool) -> Vec<(String, PathBuf)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -119,19 +119,6 @@ fn units(home: &Path) -> Vec<Unit> {
             }
         }
     }
-    if let Some(dir) = cache_dir(home, ".gradle/daemon") {
-        for (_, version) in children(&dir, true) {
-            for (name, path) in children(&version, false) {
-                let pid = name
-                    .strip_prefix("daemon-")
-                    .and_then(|n| n.strip_suffix(".out.log"))
-                    .and_then(|n| n.parse().ok());
-                if let Some(pid) = pid {
-                    add(&dir, path, Guard::Pid(pid));
-                }
-            }
-        }
-    }
     if let Some(dir) = cache_dir(home, "Library/Developer/Xcode/DerivedData") {
         for (name, path) in children(&dir, true) {
             if !name.starts_with('.') {
@@ -150,7 +137,7 @@ fn units(home: &Path) -> Vec<Unit> {
 /// When `path` or anything in it was last written (links not followed), if that is at least
 /// `age` ago. `None` when it is more recent (found out from the top down, so a folder in use is
 /// not walked whole) or some of it can't be read. A time in the future is recent.
-fn last_write(path: &Path, now: SystemTime, age: Duration) -> Option<SystemTime> {
+pub(super) fn last_write(path: &Path, now: SystemTime, age: Duration) -> Option<SystemTime> {
     let old = |m: &std::fs::Metadata| m.modified().ok().filter(|t| older_than(*t, now, age));
     let meta = std::fs::symlink_metadata(path).ok()?;
     let mut newest = old(&meta)?;
@@ -239,10 +226,13 @@ struct Sum {
     bytes: u64,
 }
 
-/// Delete `go`, oldest first, until `want` bytes went. One line per cache.
-fn trim_units(
+/// Delete `go`, oldest first, until `want` bytes went, none written to within `age`. One line per
+/// cache.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn trim_units(
     mut go: Vec<(SystemTime, Unit)>,
     want: u64,
+    age: Duration,
     why: &str,
     dry_run: bool,
     now: SystemTime,
@@ -269,7 +259,7 @@ fn trim_units(
         }
         let folder = unit.path.is_dir();
         let bytes = dir_size(&unit.path);
-        if last_write(&unit.path, now, NEWEST_KEPT) != Some(written) {
+        if last_write(&unit.path, now, age) != Some(written) {
             continue;
         }
         if folder && !dry_run {
@@ -286,7 +276,7 @@ fn trim_units(
             let done = if folder {
                 remove_folder(&unit.path)
             } else {
-                std::fs::remove_file(&unit.path)
+                super::keeping_time(unit.path.parent(), || std::fs::remove_file(&unit.path))
             };
             if let Err(e) = done {
                 report
@@ -357,7 +347,7 @@ pub fn trim_build_cache(
         })
         .collect();
     let why = format!("over {}", crate::util::human_bytes(max_bytes, false));
-    trim_units(go, over, &why, dry_run, now, live, report)
+    trim_units(go, over, NEWEST_KEPT, &why, dry_run, now, live, report)
         .0
         .pop()
 }
@@ -414,7 +404,7 @@ pub fn run(policy: &CleanupConfig, disk: Disk, cx: &Setup<'_>, report: &mut Pass
             .cloned()
             .collect();
         let why = format!("not written to for {}", days_label(days));
-        let (done, gone) = trim_units(go, want, &why, dry, cx.now, cx.live, report);
+        let (done, gone) = trim_units(go, want, NEWEST_KEPT, &why, dry, cx.now, cx.live, report);
         units.retain(|(_, u)| !gone.contains(&u.path));
         for c in done {
             // What a cleaner in report mode only lists frees nothing.
@@ -629,4 +619,4 @@ pub fn measure(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

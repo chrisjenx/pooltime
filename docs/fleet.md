@@ -4956,13 +4956,21 @@ its entries are single files that never change, so one that goes is only built a
 runs, the ones over the cap go too, oldest first, but never one less than a day old or one a process
 has open.
 
+**Leftovers of builds** go on every pass, however much of the disk is free (with `builtin_caches` on;
+the modes below hold them back as `caches`): the logs of Gradle daemons that ended
+(`~/.gradle/daemon`) and the memory dumps of Java programs that ended (`java_pid<N>.hprof`, gigabytes
+each) an hour after their last write, and files in Gradle's scratch folder `~/.gradle/.tmp` after a
+day. Dumps are looked for directly in the temporary folders, the home folder, `~/.gradle/daemon/<version>`,
+the worktrees and their main checkouts (none that git tracks); one moved to another folder stays.
+Nothing goes that a process has open or names, or when that can't be told.
+
 **Keeping half of the disk free.** Disks slow down and wear faster as they fill up, so each pass ends
 by looking at the free space. With less than `[cleanup] keep_free_percent` (50) of the disk free, what
 nothing wrote to for `old_days` (3) goes, caches first, until enough is free; if that isn't enough,
 what is older than a day goes too:
 
 - entries of Gradle's build cache; a Gradle version's whole folder in `~/.gradle/caches` that no build
-  used that long, and the logs of Gradle daemons that are gone; Xcode's DerivedData, a project's
+  used that long; Xcode's DerivedData, a project's
   folder at a time; Homebrew's downloads (installed versions stay). A folder is renamed first and then
   deleted, so its tool finds all of it or none;
 - the build output of linked worktrees on that disk, merged or not, with changed files or not: a
