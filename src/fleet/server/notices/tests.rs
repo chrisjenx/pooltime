@@ -372,12 +372,13 @@ async fn an_assistant_of_two_projects_hears_of_one_at_a_time_and_never_over_its_
     let second = look(&st, NOW + HOUR, ok()).await;
     assert!(second.len() == 1 && second[0].1.contains("worktrees/site"));
     let free = |s: SessionInfo| {
-        idle(&FleetSession {
+        let row = FleetSession {
             machine: "m1".into(),
             info: s,
             offline_since: None,
             placement: Default::default(),
-        })
+        };
+        idle(&row, false)
     };
     assert!(free(lead.clone()));
     assert!(!free(SessionInfo {
@@ -606,6 +607,58 @@ async fn a_session_is_told_under_the_id_it_runs_with() {
     r.sessions[0].status = Some(SessionStatus::Idle);
     r.sessions.push(left("after-clear"));
     assert_eq!(to(&r), None);
+}
+
+/// `claude agents` calls it `busy` while a command it left in the background runs, which one that
+/// looks after others nearly always has: it would never hear of anything.
+#[tokio::test]
+async fn an_assistant_that_only_waits_in_the_background_is_told() {
+    use crate::fleet::proto::{Activity, PeerEntry};
+    let told = |status: &str, info: SessionInfo| {
+        let status = status.to_owned();
+        async move {
+            let d = tempfile::tempdir().unwrap();
+            let st = state(d.path());
+            let mut r = MachineReport {
+                machine: "m1".into(),
+                capabilities: vec![capability::PEERS.into(), capability::PEERS_INBOUND.into()],
+                sessions: vec![info, worker()],
+                ..Default::default()
+            };
+            r.resources.worktrees = vec![wt("one", NOW - HOUR)];
+            r.peers = vec![PeerEntry {
+                profile: "a".into(),
+                session_id: "lead".into(),
+                status,
+                ..Default::default()
+            }];
+            st.registry().report("m1", r, Instant::now());
+            look(&st, NOW, ok()).await.len()
+        }
+    };
+    let busy = || SessionInfo {
+        state: SessionState::Working,
+        status: Some(SessionStatus::Busy),
+        activity: Some(Activity {
+            kind: ActivityKind::Active,
+            ..Default::default()
+        }),
+        ..lead()
+    };
+    assert_eq!(told("shell", busy()).await, 1);
+    assert_eq!(told("busy", busy()).await, 0, "a turn runs");
+    // It waits for its user, whatever runs beside that.
+    let asks = SessionInfo {
+        state: SessionState::Blocked,
+        waiting_for: Some("permission prompt".into()),
+        ..busy()
+    };
+    assert_eq!(told("shell", asks).await, 0);
+    let stopped = SessionInfo {
+        state: SessionState::Stopped,
+        ..busy()
+    };
+    assert_eq!(told("shell", stopped).await, 0);
 }
 
 #[test]

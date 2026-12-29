@@ -21,6 +21,59 @@ pub struct OpenFiles {
     pub paths: HashSet<PathBuf>,
 }
 
+/// A process with these arguments (after its program's name, `adb`) is `adb`'s own server: it stays
+/// for good in whatever folder the first `adb` command was run in, and does nothing there. The
+/// commands themselves, which end, count as any other process.
+fn is_adb_server<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    let args: Vec<&str> = args.collect();
+    args.windows(2).any(|w| w == ["fork-server", "server"])
+}
+
+/// The process at `proc` (`/proc/<pid>`) only happens to have its working folder: [`is_adb_server`].
+#[cfg(target_os = "linux")]
+pub(super) fn only_started_there(proc: &std::path::Path) -> bool {
+    let Ok(cmd) = std::fs::read(proc.join("cmdline")) else {
+        return false;
+    };
+    let cmd = String::from_utf8_lossy(&cmd);
+    let mut args = cmd.split('\0');
+    let program = args.next().unwrap_or_default();
+    program.rsplit('/').next() == Some("adb") && is_adb_server(args)
+}
+
+/// The processes in `lsof -Fpc…` output that only happen to have their working folder:
+/// [`is_adb_server`]. None when `ps` can't tell.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn only_started_there(lsof: &str) -> HashSet<u32> {
+    let mut pid = None;
+    let mut named = Vec::new();
+    for line in lsof.lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            pid = p.parse::<u32>().ok();
+        } else if line == "cadb" {
+            named.extend(pid);
+        }
+    }
+    if named.is_empty() {
+        return HashSet::new();
+    }
+    let list: Vec<String> = named.iter().map(u32::to_string).collect();
+    let out = std::process::Command::new("ps")
+        .args(["-ww", "-o", "pid=,args=", "-p", &list.join(",")])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let mut servers = HashSet::new();
+    for line in text.unwrap_or_default().lines() {
+        let mut words = line.split_whitespace();
+        let pid = words.next().and_then(|p| p.parse().ok());
+        if let Some(pid) = pid.filter(|p| named.contains(p) && is_adb_server(words)) {
+            servers.insert(pid);
+        }
+    }
+    servers
+}
+
 /// Listing normally takes a second at most.
 const LIMIT: Duration = Duration::from_secs(40);
 
@@ -173,7 +226,9 @@ mod platform {
 
     /// The processes `which` selects, and what they hold open.
     fn read(which: [&str; 2]) -> anyhow::Result<(HashSet<u32>, OpenFiles)> {
-        let (listed, open, unread) = parse(&lsof(which)?)?;
+        let out = lsof(which)?;
+        let elsewhere = only_started_there(&String::from_utf8_lossy(&out));
+        let (listed, open, unread) = parse(&out, &elsewhere)?;
         for (pid, name) in unread {
             if !has_none_open(pid) {
                 bail!("lsof can't read {name}");
@@ -251,16 +306,18 @@ mod platform {
             .map_err(|_| anyhow::anyhow!("reading lsof's output panicked"))??)
     }
 
-    /// The processes `lsof -FpcfDin` lists, what they hold open, and the id and name of those
-    /// whose list of open files it couldn't read.
+    /// The processes `lsof -FpcfDin` lists, what they hold open (but for the working folders of
+    /// those `elsewhere`), and the id and name of those whose list of open files it couldn't read.
     #[allow(clippy::type_complexity)]
     pub(super) fn parse(
         out: &[u8],
+        elsewhere: &HashSet<u32>,
     ) -> anyhow::Result<(HashSet<u32>, OpenFiles, Vec<(u32, String)>)> {
         let (mut pids, mut open) = (HashSet::new(), OpenFiles::default());
         let mut unread = Vec::new();
         let (mut pid, mut name) = (0, String::new());
         let (mut dev, mut ino) = (None, None);
+        let mut skip = false;
         let text = String::from_utf8_lossy(out);
         let mut lines = text.lines().peekable();
         while let Some(line) = lines.next() {
@@ -283,7 +340,11 @@ mod platform {
                 'f' if value == "NOFD" || value.trim() == "err" => {
                     bail!("lsof can't read {name}")
                 }
-                'f' => (dev, ino) = (None, None),
+                'f' => {
+                    (dev, ino) = (None, None);
+                    skip = value.trim() == "cwd" && elsewhere.contains(&pid);
+                }
+                'D' | 'i' | 'n' if skip => {}
                 'D' => {
                     dev = Some(u64::from_str_radix(value.trim_start_matches("0x"), 16)?);
                 }
@@ -422,7 +483,9 @@ mod platform {
 
     fn read_process(dir: &Path, open: &mut OpenFiles) -> std::io::Result<()> {
         for link in ["cwd", "root", "exe"] {
-            add(&dir.join(link), open)?;
+            if link != "cwd" || !only_started_there(dir) {
+                add(&dir.join(link), open)?;
+            }
         }
         for fd in std::fs::read_dir(dir.join("fd"))? {
             add(&fd?.path(), open)?;
@@ -540,7 +603,7 @@ mod tests {
     fn lsof_output() {
         let out =
             b"p12\nczsh\nfcwd\nD0x100000e\ni2\nn/\nf3\nn->0x1\nf4\nD0x10\ni77\nn/tmp/a b\np13\n";
-        let (pids, open, unread) = platform::parse(out).unwrap();
+        let (pids, open, unread) = platform::parse(out, &HashSet::new()).unwrap();
         assert!(unread.is_empty());
         assert_eq!(pids, HashSet::from([12, 13]));
         assert_eq!(open.ids, HashSet::from([(0x100000e, 2), (0x10, 77)]));
@@ -548,7 +611,11 @@ mod tests {
             open.paths,
             HashSet::from([PathBuf::from("/"), PathBuf::from("/tmp/a b")])
         );
-        let fails = |out: &[u8]| platform::parse(out).unwrap_err().to_string();
+        let fails = |out: &[u8]| {
+            platform::parse(out, &HashSet::new())
+                .unwrap_err()
+                .to_string()
+        };
         let denied = fails(b"p12\ncHub\nfNOFD\nn/x (denied)\n");
         assert_eq!(denied, "lsof can't read Hub");
         let ports = fails(b"p12\ncHub\nferr\nnFILEPORT info error: Invalid argument\n");
@@ -556,9 +623,77 @@ mod tests {
         assert_eq!(fails(b"p12\nferr\n"), "lsof can't read process 12");
         // What it did show counts, whatever the kernel then says of the rest.
         let hub = b"p12\ncHub\nfcwd\nD0x10\ni7\nn/tmp/w\nferr\nnFD info error: Invalid argument\n";
-        let (_, open, unread) = platform::parse(hub).unwrap();
+        let (_, open, unread) = platform::parse(hub, &HashSet::new()).unwrap();
         assert!(open.paths.contains(&PathBuf::from("/tmp/w")));
         assert_eq!(unread, [(12, "Hub".to_owned())]);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_working_folder_that_says_nothing_is_left_out_and_other_files_are_not() {
+        let out = b"p12\ncadb\nfcwd\nD0x10\ni7\nn/tmp/w\nftxt\nD0x10\ni8\nn/sdk/adb\nf3\nD0x10\ni9\nn/tmp/w/log\n\
+                    p13\nczsh\nfcwd\nD0x10\ni5\nn/tmp/v\n";
+        let (pids, open, _) = platform::parse(out, &HashSet::from([12])).unwrap();
+        assert_eq!(pids, HashSet::from([12, 13]));
+        let paths = ["/sdk/adb", "/tmp/w/log", "/tmp/v"].map(PathBuf::from);
+        assert_eq!(open.paths, HashSet::from(paths));
+        assert_eq!(open.ids, HashSet::from([(0x10, 8), (0x10, 9), (0x10, 5)]));
+    }
+
+    /// The server `adb` leaves running keeps no folder; its commands, and other programs, do.
+    #[test]
+    fn the_adb_server_does_not_use_the_folder_it_was_started_in() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        // Bash leaves what follows its script alone, and waits without a child of its own.
+        let start = |name: &str, program: &str, args: &[&str]| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let child = std::process::Command::new("/bin/bash")
+                .arg0(program)
+                .args(["-c", "read x"])
+                .args(args)
+                .current_dir(&dir)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            (dir, child)
+        };
+        let server = ["-L", "tcp:5037", "fork-server", "server", "--reply-fd", "4"];
+        let mut all = [
+            start("server", "/sdk/adb", &server),
+            start("command", "/sdk/adb", &["logcat"]),
+            start("other", "/sdk/other", &server),
+        ];
+        let ids = all.each_ref().map(|(_, c)| c.id());
+        #[cfg(target_os = "linux")]
+        let seen = {
+            let elsewhere = ids.map(|i| only_started_there(&PathBuf::from(format!("/proc/{i}"))));
+            (elsewhere, of(&ids), super::super::process_cwds())
+        };
+        // `lsof` names a program by its file, which is Bash here: its answer is made up.
+        #[cfg(not(target_os = "linux"))]
+        let seen = {
+            let [a, b, c] = ids;
+            only_started_there(&format!("p{a}\ncadb\nfcwd\np{b}\ncadb\np{c}\ncother\n"))
+        };
+        for (_, c) in &mut all {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(seen, HashSet::from([ids[0]]));
+        #[cfg(target_os = "linux")]
+        {
+            let (elsewhere, open, cwds) = seen;
+            assert_eq!(elsewhere, [true, false, false]);
+            let (open, cwds) = (open.unwrap(), cwds.unwrap());
+            for (i, (dir, _)) in all.iter().enumerate() {
+                assert_eq!(open.paths.contains(dir), i != 0, "{i}");
+                assert_eq!(cwds.contains(dir), i != 0, "{i}");
+            }
+        }
     }
 
     /// As Xcode's `DTServiceHub` is while it debugs (#372).

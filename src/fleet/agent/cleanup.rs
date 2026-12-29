@@ -372,7 +372,9 @@ fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
         {
             // Other users' processes are unreadable, and are not ours to protect.
             if let Ok(cwd) = std::fs::read_link(e.path().join("cwd")) {
-                out.push(cwd);
+                if !open_files::only_started_there(&e.path()) {
+                    out.push(cwd);
+                }
             }
         }
     }
@@ -386,14 +388,11 @@ fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
 fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
     let uid = crate::fsutil::uid();
     let out = std::process::Command::new("lsof")
-        .args(["-w", "-a", "-u", &uid.to_string(), "-d", "cwd", "-Fn"])
+        .args(["-w", "-a", "-u", &uid.to_string(), "-d", "cwd", "-Fpcn"])
         .stdin(std::process::Stdio::null())
         .output()?;
-    let cwds: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.strip_prefix('n'))
-        .map(PathBuf::from)
-        .collect();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let cwds = cwds_in(&text, &open_files::only_started_there(&text));
     if cwds.is_empty() {
         bail!(
             "lsof listed no working directories: {}",
@@ -401,6 +400,21 @@ fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
         );
     }
     Ok(cwds)
+}
+
+/// The working folders in `lsof -Fpcn` output, but for those of the processes `elsewhere`.
+#[cfg(not(target_os = "linux"))]
+fn cwds_in(text: &str, elsewhere: &std::collections::HashSet<u32>) -> Vec<PathBuf> {
+    let mut cwds = Vec::new();
+    let mut counts = true;
+    for l in text.lines() {
+        if let Some(pid) = l.strip_prefix('p') {
+            counts = !pid.parse().is_ok_and(|p| elsewhere.contains(&p));
+        } else if let (Some(cwd), true) = (l.strip_prefix('n'), counts) {
+            cwds.push(PathBuf::from(cwd));
+        }
+    }
+    cwds
 }
 
 /// One worktree as a cleanup pass judged it.
@@ -3871,6 +3885,287 @@ mod tests {
         assert!(f.wt.values().all(|p| p.is_dir()));
     }
 
+    /// What tools make again, and copies of the main checkout's setup files, go with a worktree.
+    /// Beside anything else, or when it only looks like that, everything stays as it was.
+    #[test]
+    fn what_tools_left_keeps_no_worktree_and_anything_else_does() {
+        const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# by a tool\n";
+        const SETTINGS: &str = ".claude/settings.local.json";
+        fn put(p: &Path, rel: &str, text: &str) {
+            let file = p.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        fn link(p: &Path, rel: &str, to: &Path) {
+            std::os::unix::fs::symlink(to, p.join(rel)).unwrap();
+        }
+        fn main_of(p: &Path) -> &Path {
+            p.ancestors().nth(3).unwrap()
+        }
+        type Do = fn(&Path);
+        let go: [(&'static str, Do); 7] = [
+            ("tagged", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                put(p, ".build/debug/a.o", "x");
+                // Only the link goes.
+                link(p, ".build/out", &main_of(p).join("precious"));
+            }),
+            ("tagged-deeper", |p| {
+                put(p, "tools/gen/.build/CACHEDIR.TAG", TAG);
+                put(p, "tools/gen/.build/a.o", "x");
+            }),
+            ("named", |p| {
+                put(p, "app/.gradle/9.9/lock", "x");
+                put(p, ".DS_Store", "x");
+            }),
+            ("settings-copy", |p| put(p, SETTINGS, "{\"main\":1}")),
+            ("env-copy", |p| put(p, "app/.env", "KEY=main")),
+            ("env-copy-in-ignored", |p| put(p, "build/x/.env", "KEY=x")),
+            ("all", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                put(p, SETTINGS, "{\"main\":1}");
+                put(p, "app/.env", "KEY=main");
+                put(p, "build/out.bin", "x");
+            }),
+        ];
+        let stay: [(&'static str, Do); 20] = [
+            ("node-modules-by-hand", |p| {
+                put(p, "fixtures/a/node_modules/dep/index.js", "mine")
+            }),
+            ("node-modules-env", |p| {
+                put(p, "fixtures/b/node_modules/dep/.env", "KEY=mine")
+            }),
+            ("settings-edited", |p| put(p, SETTINGS, "{\"main\":2}")),
+            ("env-edited", |p| put(p, "app/.env", "KEY=mine")),
+            ("env-only-here", |p| put(p, "web/.env", "KEY=main")),
+            ("env-in-ignored-edited", |p| put(p, "build/x/.env", "KEY=y")),
+            ("env-main-links-here", |p| {
+                put(p, "linked/.env", "KEY=only");
+                std::fs::create_dir(main_of(p).join("linked")).unwrap();
+                link(main_of(p), "linked/.env", &p.join("linked/.env"));
+            }),
+            ("folder-main-links-here", |p| {
+                put(p, "linked-dir/.env", "KEY=only");
+                link(main_of(p), "linked-dir", &p.join("linked-dir"));
+            }),
+            ("other-copy", |p| put(p, "notes.md", "same in main")),
+            ("no-tag", |p| put(p, ".build/debug/a.o", "x")),
+            ("wrong-tag", |p| put(p, "qa/CACHEDIR.TAG", "my notes")),
+            ("tag-by-link", |p| {
+                put(p, "qa/shot.png", "x");
+                put(main_of(p), "tag", TAG);
+                link(p, "qa/CACHEDIR.TAG", &main_of(p).join("tag"));
+            }),
+            ("tag-beside", |p| {
+                put(p, "qa/.build/CACHEDIR.TAG", TAG);
+                put(p, "qa/shot.png", "x");
+            }),
+            ("tagged-with-env", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                put(p, ".build/a/.env", "KEY=mine");
+            }),
+            ("tagged-with-repo", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                std::fs::create_dir_all(p.join(".build/r")).unwrap();
+                sh_git(&p.join(".build/r"), &["init", "-q"]);
+                commit(&p.join(".build/r"), "only-here");
+            }),
+            ("named-is-a-file", |p| put(p, ".gradle", "my notes")),
+            ("named-is-a-link", |p| {
+                link(p, "node_modules", &main_of(p).join("precious"))
+            }),
+            ("plain-build", |p| put(p, "target/a.o", "x")),
+            ("beside-an-edit", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                put(p, "base", "edited");
+            }),
+            ("beside-a-script", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                put(p, "hook.py", "x");
+            }),
+        ];
+        let all: Vec<_> = go.iter().chain(&stay).collect();
+        let names: Vec<&'static str> = all.iter().map(|c| c.0).collect();
+        let f = unlisted(&names);
+        let ignored =
+            ".claude/worktrees/\nbuild/\n.env\nnode_modules/\n!fixtures/**/node_modules/\n";
+        std::fs::write(f.repo.join(".git/info/exclude"), ignored).unwrap();
+        put(&f.repo, SETTINGS, "{\"main\":1}");
+        put(&f.repo, "app/.env", "KEY=main");
+        put(&f.repo, "build/x/.env", "KEY=x");
+        put(&f.repo, "notes.md", "same in main");
+        put(&f.repo, "precious/a", "x");
+        for (name, change) in all {
+            change(&f.wt[name]);
+        }
+        // Every file and link in `dir`, with what it holds.
+        fn held(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+            let mut out = BTreeMap::new();
+            let mut todo = vec![dir.to_path_buf()];
+            while let Some(d) = todo.pop() {
+                for e in std::fs::read_dir(d).unwrap().flatten() {
+                    let kind = e.file_type().unwrap();
+                    if kind.is_dir() {
+                        todo.push(e.path());
+                    } else if kind.is_symlink() {
+                        out.insert(e.path(), b"link".to_vec());
+                    } else {
+                        out.insert(e.path(), std::fs::read(e.path()).unwrap());
+                    }
+                }
+            }
+            out
+        }
+        let main_files = || {
+            let mut all = BTreeMap::new();
+            for d in ["app", "build", "precious", "linked", "linked-dir"] {
+                all.extend(held(&f.repo.join(d)));
+            }
+            all.extend(
+                held(&f.repo.join(".claude"))
+                    .into_iter()
+                    .filter(|(p, _)| !p.starts_with(f.repo.join(".claude/worktrees"))),
+            );
+            all
+        };
+        let (main_before, before): (_, Vec<_>) = (
+            main_files(),
+            stay.iter().map(|(n, _)| held(&f.wt[n])).collect(),
+        );
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        for (name, _) in &go {
+            let keep = &by_name(&f, &pass, name).keep;
+            assert!(!f.wt[name].exists(), "{name} stayed: {keep:?}");
+        }
+        for ((name, _), before) in stay.iter().zip(before) {
+            assert!(f.wt[name].is_dir(), "{name} was removed");
+            assert!(!by_name(&f, &pass, name).keep.is_empty(), "{name}");
+            assert_eq!(held(&f.wt[name]), before, "{name}");
+        }
+        assert_eq!(main_files(), main_before);
+        assert!(f.repo.join("tag").exists() && f.repo.join("notes.md").exists());
+    }
+
+    /// Between the last look and the removal somebody writes a file.
+    #[test]
+    fn a_file_that_comes_up_at_the_last_moment_keeps_the_worktree_and_all_in_it() {
+        let f = unlisted(&["w"]);
+        let p = &f.wt["w"];
+        std::fs::create_dir(p.join(".gradle")).unwrap();
+        std::fs::write(p.join(".gradle/lock"), "x").unwrap();
+        let wts = scan(&f.repos());
+        assert!(!wts[0].dirty, "{:?}", wts[0]);
+        std::fs::write(p.join("new.md"), "x").unwrap();
+        let e = worktrees::remove(&wts[0]).unwrap_err();
+        assert!(format!("{e:#}").contains("uncommitted changes"), "{e:#}");
+        assert!(p.join("new.md").exists() && p.join(".gradle/lock").exists());
+        std::fs::remove_file(p.join("new.md")).unwrap();
+        worktrees::remove(&wts[0]).unwrap();
+        assert!(!p.exists());
+    }
+
+    /// A folder git no longer knows, with nothing but what a build or an IDE writes and the
+    /// project's own rules ignore, goes like an empty one. With any other file all of it stays.
+    #[test]
+    fn a_lost_folder_with_only_build_output_goes_and_any_other_file_keeps_it() {
+        let f = unlisted(&[]);
+        let rules = ".claude/\nbuild/\n.idea/\n.env\nscratch/\n*.log\n";
+        std::fs::write(f.repo.join(".git/info/exclude"), rules).unwrap();
+        // Tracked in the project although its rules ignore it.
+        std::fs::create_dir_all(f.repo.join("ci/build")).unwrap();
+        std::fs::write(f.repo.join("ci/build/run.sh"), "x").unwrap();
+        sh_git(&f.repo, &["add", "-f", "ci/build/run.sh"]);
+        sh_git(&f.repo, &["commit", "-qm", "ci"]);
+        let folder = f.repo.join(".claude/worktrees");
+        let make = |name: &str, files: &[&str]| {
+            for file in files {
+                let p = folder.join(name).join(file);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, "x").unwrap();
+            }
+            age_all(&folder.join(name), 4 * DAY);
+            folder.join(name)
+        };
+        let marker = "build-logic/build/.metadata_never_index";
+        let go = [
+            make("marker", &[marker]),
+            make("log", &["build/evidence/test.log", "app/build/a b\tc\n.o"]),
+            make("ide", &[".idea/workspace.xml", ".idea/app.iml"]),
+        ];
+        let linked = make("linked", &[marker]);
+        let link = linked.join("build-logic/build/ci");
+        std::os::unix::fs::symlink(f.repo.join("ci"), &link).unwrap();
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - 4 * DAY);
+        for p in [&link, &linked.join("build-logic/build")] {
+            filetime::set_symlink_file_times(p, old, old).unwrap();
+        }
+        let stay = [
+            make("source", &[marker, "app/Main.kt"]),
+            make("not-ignored", &[marker, "target/a.o"]),
+            make("ignored-notes", &[marker, "scratch/plan.md"]),
+            make("ignored-log", &[marker, "run.log"]),
+            make("shelved", &[".idea/workspace.xml", ".idea/shelf/a.patch"]),
+            make("shelved-xml", &[".idea/shelf/a.xml"]),
+            make("env", &["build/.env"]),
+            make("tracked", &["ci/build/run.sh"]),
+            make("package", &["app/src/com/build/Plan.java"]),
+            make("repo", &["build/r/.git/HEAD"]),
+            make("own-git", &[".git/build/x"]),
+        ];
+        let not_utf8 = folder.join("not-utf8");
+        std::fs::create_dir_all(not_utf8.join("build")).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"a\xff");
+            std::fs::write(not_utf8.join("build").join(name), "x").unwrap();
+        }
+        let new = make("new", &[marker]);
+        std::fs::write(new.join(marker), "y").unwrap();
+        let pass = |live: &dyn Live| {
+            run_pass_with(
+                &f.repos(),
+                &CleanupConfig::default(),
+                live.cwds().as_deref(),
+                &HashMap::new(),
+                false,
+                SystemTime::now(),
+                None,
+                live,
+                &Extras::default(),
+            )
+        };
+        let blind = headroom::tests::Machine {
+            open: None,
+            ..headroom::tests::quiet()
+        };
+        assert!(pass(&blind).removed.is_empty(), "what is open is unknown");
+        let done = pass(&headroom::tests::quiet());
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        for d in go.iter().chain([&linked]) {
+            assert!(!d.exists(), "{}", d.display());
+        }
+        assert!(f.repo.join("ci/build/run.sh").exists());
+        for d in stay.iter().chain([&new]) {
+            assert!(d.is_dir(), "{} was removed", d.display());
+        }
+        #[cfg(target_os = "linux")]
+        assert!(not_utf8.is_dir());
+        let files = |d: &Path| crate::fleet::agent::resources::dir_size(d);
+        assert!(stay.iter().all(|d| files(d) > 0));
+        assert!(stay[0].join(marker).exists() && stay[2].join(marker).exists());
+
+        // Somebody puts a file there after it was judged.
+        let late = make("late", &[marker]);
+        let judged = worktrees::discover("app", &f.repo).unwrap();
+        let judged = judged.iter().find(|w| w.path == late).unwrap();
+        assert_eq!(judged.lost, Some(worktrees::Lost::Output));
+        std::fs::write(late.join("notes.md"), "x").unwrap();
+        assert!(worktrees::remove(judged).is_err());
+        assert!(late.join("notes.md").exists() && late.join(marker).exists());
+    }
+
     /// An entry of [`claims::Claims`].
     fn had(name: &str, by: &str) -> (String, std::collections::BTreeSet<String>) {
         (name.to_owned(), [by.to_owned()].into())
@@ -5000,6 +5295,15 @@ mod tests {
         let last = f.last_look();
         let hits = last.transcripts.unwrap();
         assert_eq!(hits.len(), 2, "the last look does not");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_working_folder_that_says_nothing_is_not_listed() {
+        let text = "p12\ncadb\nfcwd\nn/w/a\np13\nczsh\nfcwd\nn/w/b\n";
+        let of = |elsewhere: &[u32]| cwds_in(text, &elsewhere.iter().copied().collect());
+        assert_eq!(of(&[12]), [PathBuf::from("/w/b")]);
+        assert_eq!(of(&[]).len(), 2);
     }
 
     #[test]
