@@ -70,6 +70,11 @@ class Collector:
         latest = {}
         for s in sorted(here, key=lambda s: s.get("written") or 0):
             latest[s["id"]] = s
+        # What a move left on the machine it came from is not the session: not when the moved one is removed, nor while its machine doesn't answer.
+        for sid, s in list(latest.items()):
+            was = state["seen"].get(sid)
+            if was and s["machine"] != was["machine"] and max(s.get("written") or 0, seconds(s["updated"])) < was["last"]:
+                del latest[sid]
         met = state.setdefault("met", [])  # machines looked at before: what they have at the first look is no news
         shown, open_keys = [], set()
         for sid, s in latest.items():

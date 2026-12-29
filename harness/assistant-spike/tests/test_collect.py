@@ -223,6 +223,22 @@ class Collect(unittest.TestCase):
         self.s.write("sessions.json", {"sessions": [{**self.s.read("sessions.json", {})["sessions"][0], "prompt": {"what": "Bash"}}]})
         self.assertEqual(ask("look").returncode, 0)  # at a permission prompt it can't ask
 
+    def test_what_a_move_left_behind_is_not_the_session(self):
+        names = lambda: [(s["name"], s["machine"]) for s in self.s.read("sessions.json", {"sessions": []})["sessions"]]  # noqa: E731
+        t = int(time.time())
+        old, new = ({**session(), "written": w, "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(w))} for w in (t - 500, t - 100))
+        self.took(old)
+        self.took(old, m2={"sessions": [new]})
+        self.assertEqual(names(), [("cart", "m2")])
+        self.took(old, m2=None)  # its machine doesn't answer
+        self.assertEqual(names(), [("cart", "m2")])
+        for _ in range(4):
+            self.took(old, m2={"sessions": []})  # removed there
+        self.assertEqual(names(), [])
+        self.assertEqual(sum(e == "gone: cart" for e in self.events()), 1)
+        self.took({**old, "written": t}, m2={"sessions": []})  # it came back and worked on
+        self.assertEqual(names(), [("cart", ".")])
+
     def test_a_choice_of_look_goes_through_where_the_session_said_so(self):
         self.took(session(needs="1a or 1b?", said="Two drawings: 1a and 1b.\nThe assistant may pass on your words."))
         env = {**os.environ, "ASKS_DIR": self.tmp.name}
