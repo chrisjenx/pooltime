@@ -502,7 +502,7 @@ auto_update = true                # agent set --auto-update: keep pooltime on th
 enabled = true                    # automatic cleanup on or off
 mode = "on"                       # on | report (plan and log only, delete nothing) | off
 off = []                          # cleaners turned off here: worktrees, build-output, caches,
-                                  # session-folders, temp-folders, processes
+                                  # session-folders, temp-folders, processes, conversations
 report_only = []                  # cleaners that only plan and log here
 every_repo = true                 # worktrees of every project here, not only the --repo ones
 unclaimed_hours = 3               # how long a worktree that no session has sits untouched before removal
@@ -524,6 +524,10 @@ folder_trash_days = 2             # and is deleted from the trash this much late
 temp_folders = "on"               # delete old leftovers in $TMPDIR and /tmp; "report" (log only), "off"
 temp_days = 7                     # a leftover there is old once nothing in it changed this long
 temp_repo_days = 30               # ... one that holds a git repository with no remote (0: keep them)
+conversation_extras_days = 1      # a session on no list any more, untouched this long: its subagents'
+                                  # conversations and tool output in files go (0: keep them)
+conversation_days = 7             # ... and its conversation after this long (0: keep it); its text is kept
+conversation_text_days = 365      # ... for this long (0: for good)
 
 [rewind]                          # see "Rewinding a session"
 enabled = true                    # false: refuse rewinds on this machine
@@ -2429,7 +2433,8 @@ Claude Code versions, a compaction. (In its job's `state.json` they are `session
 - The conversation from before a `/clear` is another one: its transcript stays in the source's
   profile. When a session comes back to a machine that has it under the same file name, it is kept
   there under a new id with its tasks and rewind copies, never written over (the agent's log says
-  the id; `claude --resume <id>` opens it).
+  the id; `claude --resume <id>` opens it, until the cleanup takes it as a session that is gone:
+  after a week untouched).
 - The ids it had before the move keep finding it on the target (kept in the job's folder, in
   `pooltime-former-ids.json`), also after the next move.
 - When the current conversation's transcript isn't on the source, or the job's file can't be read,
@@ -5008,9 +5013,39 @@ little longer to settle what it already moved (one huge entry can take longer); 
 one line per folder for what went (the agent's own log names each entry). `pooltime agent cleanup --log` ends
 with the last report's counts, and `pooltime agent cleanup --dry-run` lists every entry.
 
+**Old conversations** (`conversations`, on by default). Claude Code keeps every conversation in
+`<profile>/projects/` until its own `cleanupPeriodDays`, and a busy week can write tens of GB: most of
+it subagents' conversations, and most of that the same screenshots two or three times over. Of a session
+that is gone, untouched for
+
+- `conversation_extras_days` (1), its subagents' conversations and the tool output kept in files go;
+  the conversation still opens with `claude --resume <id>`, but its old subagents can't be asked again;
+- `conversation_days` (7), the conversation goes too.
+
+A session is gone when for a day the profile's `claude agents` list hasn't had it (those open in a
+terminal are on it; one closed there is not), and no job, running session, process, open file, or move
+of the last week names it. That day counts only while the agent looks: a machine that sleeps takes
+longer. Beside a listed background session that got a new id (a `/clear`, a compaction) everything
+stays, as an earlier part of it may be there. Sessions on the list, sleeping ones too, keep every byte
+whatever their age, and when any of this can't be told, everything stays. Only profiles this agent
+serves are looked at (not one whose `projects/` another profile links to), and in them never Claude
+Code's memory.
+
+The text is saved first, and read back before anything is deleted: what you and Claude wrote, questions
+and answers, tool calls, errors and results. Pictures, Claude Code's log of its API requests and what it
+adds by itself (lists of skills, reminders) aren't kept, and of long tool output and other files in the
+session's folder only the start and the end (errors are kept whole). It is a few percent of the size, in
+`~/.pooltime/fleet/conversation-text/<profile>/<project>/<session>.jsonl.gz`, with the subagents' in
+`<session>/`, readable only by you, on the machine the session ran on. Nothing opens it as a session. It
+goes `conversation_text_days` (365) after it was saved. To search it: `find
+~/.pooltime/fleet/conversation-text -name '*.gz' -exec zgrep -l WORDS {} +`.
+
+A pass saves for five minutes at most, which an update waits for too; the next one goes on. `off =
+["conversations"]` turns this cleaner off, `report_only` makes it only count.
+
 **Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without
 deleting anything; `off = [...]` and `report_only = [...]` do the same per cleaner (`worktrees`,
-`build-output`, `caches`, `session-folders`, `temp-folders`, `processes`). Every removal and failure is written to
+`build-output`, `caches`, `session-folders`, `temp-folders`, `processes`, `conversations`). Every removal and failure is written to
 `~/.pooltime/fleet/cleanup-log.json` (the last 2,000 entries and 30 days), with one summary per pass
 that counts what each cleaner kept, by reason, and what one in report mode would have removed.
 

@@ -2968,6 +2968,7 @@ async fn resource_loop(
             &state_dir(cfg),
         ),
         roots: cfg.project_roots(),
+        state_dir: Some(state_dir(cfg)),
         log: Some(cleanup::log::Log::path(&state_dir(cfg))),
     };
     let mut next_measure = start + FIRST_CLEANUP_AFTER;

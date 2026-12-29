@@ -183,7 +183,7 @@ pub struct CleanupConfig {
     /// `on` (the default), `report` (every cleaner plans and logs, nothing is deleted) or `off`.
     pub mode: CleanupMode,
     /// Cleaner ids turned off on this machine (`worktrees`, `build-output`, `caches`,
-    /// `session-folders`, `temp-folders`).
+    /// `session-folders`, `temp-folders`, `conversations`).
     pub off: Vec<String>,
     /// Cleaner ids that only plan and log here.
     pub report_only: Vec<String>,
@@ -221,6 +221,13 @@ pub struct CleanupConfig {
     /// One that holds a git repository with no remote waits this many days instead (never less
     /// than `temp_days`); 0 keeps them all. One with a remote always stays.
     pub temp_repo_days: u64,
+    /// Of a session on no list any more, untouched this many days, its subagents' conversations
+    /// and the tool output kept in files go; 0 keeps them as long as the conversation.
+    pub conversation_extras_days: u64,
+    /// And its conversation after this many; 0 keeps it. Text is kept of all that goes.
+    pub conversation_days: u64,
+    /// That text goes this many days after it was saved; 0 keeps it for good.
+    pub conversation_text_days: u64,
 }
 
 /// `[cleanup] mode`.
@@ -261,6 +268,9 @@ impl Default for CleanupConfig {
             temp_folders: CleanupMode::On,
             temp_days: 7,
             temp_repo_days: 30,
+            conversation_extras_days: 1,
+            conversation_days: 7,
+            conversation_text_days: 365,
         }
     }
 }

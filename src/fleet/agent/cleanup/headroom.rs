@@ -701,7 +701,7 @@ pub fn measure(
     out.push(DiskUse {
         name: "Claude Code conversations".into(),
         bytes: sum(inside(profiles, "projects")),
-        trimmed: false,
+        trimmed: cleans(super::conversations::ID),
     });
     out.retain(|u| u.bytes > 0);
     out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
