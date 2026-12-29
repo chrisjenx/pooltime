@@ -38,9 +38,12 @@ pub struct Joined {
     pub inference: Option<(String, String)>,
 }
 
-/// How long the server has to answer a join code: the code is spent by then, so a wait with no end would leave
-/// a machine standing still with a code it can't use again.
+/// How long the server has to present its certificate and to answer a join code: the code is spent by then, so
+/// a wait with no end would leave a machine standing still with a code it can't use again.
 const REDEEM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a failure after the request went out has to say: redeeming revokes the machine's old token.
+const MAYBE_SPENT: &str = "the server may have used this code, and this machine's old token may no longer work: make a new code on the fleet server and join again";
 
 pub async fn redeem(code: &str) -> anyhow::Result<Joined> {
     redeem_with_roots(code, &[]).await
@@ -49,10 +52,23 @@ pub async fn redeem(code: &str) -> anyhow::Result<Joined> {
 /// [`redeem`], also trusting the CA certificates in `extra_roots` for a system-trust code
 /// (tests' throwaway CA). A pinned code ignores them: it trusts its fingerprint only.
 pub async fn redeem_with_roots(code: &str, extra_roots: &[&str]) -> anyhow::Result<Joined> {
+    redeem_within(code, extra_roots, REDEEM_TIMEOUT).await
+}
+
+/// [`redeem_with_roots`] with `limit` for each of the two exchanges (a test's short one).
+async fn redeem_within(
+    code: &str,
+    extra_roots: &[&str],
+    limit: std::time::Duration,
+) -> anyhow::Result<Joined> {
     let jc = JoinCode::decode(code)?;
     let (trust, pem, http) = match jc.trust_mode() {
         CodeTrust::Pinned(fp) => {
-            let pem = tls::join_trust(&jc.url, fp).await?;
+            let pem = tokio::time::timeout(limit, tls::join_trust(&jc.url, fp))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("the fleet server did not present its certificate in time")
+                })??;
             let http = tls::pinned_client(&pem)?;
             (tls::Trust::Pinned, Some(pem), http)
         }
@@ -67,13 +83,25 @@ pub async fn redeem_with_roots(code: &str, extra_roots: &[&str]) -> anyhow::Resu
         .post(format!("{}/fleet/v1/join", jc.url.trim_end_matches('/')))
         .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
         .header("content-type", "application/json")
-        .timeout(REDEEM_TIMEOUT)
+        .timeout(limit)
         .body(body)
         .send()
         .await
-        .map_err(|e| reach_error(e, trust))?;
+        .map_err(|e| {
+            // Not reaching the server at all costs nothing; anything later may have reached it.
+            let reached = !e.is_connect();
+            let e = reach_error(e, trust);
+            if reached {
+                e.context(MAYBE_SPENT)
+            } else {
+                e
+            }
+        })?;
     let status = resp.status();
-    let bytes = resp.bytes().await?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| anyhow::Error::new(e).context(MAYBE_SPENT))?;
     if !status.is_success() {
         let msg = serde_json::from_slice::<Value>(&bytes)
             .ok()
@@ -81,7 +109,9 @@ pub async fn redeem_with_roots(code: &str, extra_roots: &[&str]) -> anyhow::Resu
             .unwrap_or_else(|| status.to_string());
         bail!("the server refused the join code: {msg}");
     }
-    let joined: JoinResponse = serde_json::from_slice(&bytes).context("decode join response")?;
+    let joined: JoinResponse = serde_json::from_slice(&bytes)
+        .context("decode join response")
+        .map_err(|e| e.context(MAYBE_SPENT))?;
     Ok(Joined {
         server: jc.url,
         trust,
@@ -132,6 +162,77 @@ mod tests {
     fn code(auth: &FleetAuth, url: &str, trust: CodeTrust<'_>) -> String {
         auth.create_join_code(Role::View, "phone", JOIN_TTL, url, trust)
             .unwrap()
+    }
+
+    const SHORT: std::time::Duration = std::time::Duration::from_millis(300);
+    const SAYS: &str = "make a new code on the fleet server and join again";
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_may_have_used_the_code_and_the_message_says_so() {
+        let ca = TestCa::new();
+        let (_d, auth, _) = fleet_with(&ca.leaf(&["localhost"])).await;
+        // Takes the request and answers after the limit.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let slow = axum::Router::new().route(
+            "/fleet/v1/join",
+            axum::routing::post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                "late"
+            }),
+        );
+        let cfg = tls::server_config(&ca.leaf(&["localhost"])).unwrap();
+        tokio::spawn(server::serve(listener, cfg, slow));
+        let url = format!("https://localhost:{port}");
+        let c = code(&auth, &url, CodeTrust::System);
+        let err = redeem_within(&c, &[&ca.pem], SHORT)
+            .await
+            .err()
+            .expect("no answer in time");
+        assert!(format!("{err:#}").contains(SAYS), "{err:#}");
+        // A server that is not there at all, and one that refuses the code, say nothing of the kind.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gone = closed.local_addr().unwrap().port();
+        drop(closed);
+        let c = code(
+            &auth,
+            &format!("https://localhost:{gone}"),
+            CodeTrust::System,
+        );
+        let err = redeem_within(&c, &[&ca.pem], SHORT).await.err().unwrap();
+        assert!(!format!("{err:#}").contains(SAYS), "{err:#}");
+        let (_d, auth, port) = fleet_with(&ca.leaf(&["localhost"])).await;
+        let url = format!("https://localhost:{port}");
+        let c = code(&auth, &url, CodeTrust::System);
+        redeem_within(&c, &[&ca.pem], SHORT).await.unwrap();
+        let err = redeem_within(&c, &[&ca.pem], SHORT).await.err().unwrap();
+        assert!(format!("{err:#}").contains("refused"), "{err:#}");
+        assert!(!format!("{err:#}").contains(SAYS), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_presents_its_certificate_ends_the_join_in_time() {
+        // Accepts the connection and says nothing: the handshake never ends.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _mute = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(c) = listener.accept().await {
+                held.push(c);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+        let url = format!("https://127.0.0.1:{port}");
+        let c = code(&auth, &url, CodeTrust::Pinned("00"));
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            redeem_within(&c, &[], SHORT),
+        )
+        .await
+        .expect("the join ends in time");
+        let err = done.err().unwrap();
+        assert!(format!("{err:#}").contains("in time"), "{err:#}");
     }
 
     #[tokio::test]

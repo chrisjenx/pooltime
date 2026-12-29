@@ -516,6 +516,26 @@ fn describe_project_colors(cfg: &AgentConfig) -> String {
     format!("default session colours: {}", pairs.join(", "))
 }
 
+/// After `claude` ran with the lock let go: what was checked is what is saved only if `agent.toml` is as it was
+/// when `before` was read. Not counting `colors`, which the running agent writes by itself: the file's go into
+/// `cfg`, so that saving doesn't bring back the old ones.
+fn ensure_unchanged_since(
+    dir: &std::path::Path,
+    before: &AgentConfig,
+    cfg: &mut AgentConfig,
+) -> anyhow::Result<()> {
+    let mut now = AgentConfig::load(dir)?;
+    let colors = std::mem::take(&mut now.colors);
+    let mut was = before.clone();
+    was.colors.clear();
+    anyhow::ensure!(
+        now == was,
+        "agent.toml changed while the profiles were checked; nothing was changed: run it again"
+    );
+    cfg.colors = colors;
+    Ok(())
+}
+
 /// What `agent join` saves after asking which profiles to serve: the list, onto the file as it is now (not as it
 /// was when the questions began: `agent set` may have changed other things meanwhile).
 fn save_join_profiles(dir: &std::path::Path, serving: Vec<String>) -> anyhow::Result<AgentConfig> {
@@ -2440,11 +2460,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 drop(lock.take());
                 verify_profiles(&cfg).await?;
                 lock = AgentConfig::lock(&dir)?;
-                // What was checked is what is saved only if nothing changed meanwhile.
-                anyhow::ensure!(
-                    AgentConfig::load(&dir)? == before,
-                    "agent.toml changed while the profiles were checked; nothing was changed: run it again"
-                );
+                ensure_unchanged_since(&dir, &before, &mut cfg)?;
             }
             let coloring = !project_colors.is_empty();
             if coloring {
@@ -3088,6 +3104,45 @@ mod tests {
         c.location = Some(MachineLocation::Local);
         assert!(!apply_headless_location(&mut c, true));
         assert_eq!(c.location, Some(MachineLocation::Local));
+    }
+
+    #[test]
+    fn a_profile_check_saves_only_onto_a_file_that_is_as_it_was() {
+        use crate::fleet::agent::config::OwnWorktrees;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.prompts.own_worktrees = OwnWorktrees::All(true);
+        c.save(dir.path()).unwrap();
+        let before = AgentConfig::load(dir.path()).unwrap();
+        let mut cfg = before.clone();
+        cfg.claude_profiles = vec!["/x/.claude-a".into()];
+        // Nothing changed: fine.
+        ensure_unchanged_since(dir.path(), &before, &mut cfg).unwrap();
+        // The running agent wrote colours meanwhile: no reason to run it again, and they are kept.
+        AgentConfig::update(dir.path(), |c| {
+            c.colors.insert("/x/app".into(), "green".into());
+            Ok(())
+        })
+        .unwrap();
+        ensure_unchanged_since(dir.path(), &before, &mut cfg).unwrap();
+        assert_eq!(cfg.colors.get("/x/app").map(String::as_str), Some("green"));
+        assert_eq!(cfg.claude_profiles, ["/x/.claude-a"]);
+        // Anything else changed: it says so, and changes nothing.
+        AgentConfig::update(dir.path(), |c| {
+            c.prompts.own_worktrees = OwnWorktrees::All(false);
+            Ok(())
+        })
+        .unwrap();
+        let on_disk = std::fs::read(AgentConfig::path(dir.path())).unwrap();
+        let err = ensure_unchanged_since(dir.path(), &before, &mut cfg).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed while the profiles were checked"),
+            "{err:#}"
+        );
+        assert_eq!(
+            std::fs::read(AgentConfig::path(dir.path())).unwrap(),
+            on_disk
+        );
     }
 
     #[test]
