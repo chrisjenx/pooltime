@@ -1080,140 +1080,195 @@ fn set_prompts_edits_only_those_keys_and_says_when_they_count() {
     assert!(!set(&["--prompt-answers", "maybe"]).status.success());
 }
 
-#[test]
-fn set_prompts_beside_other_flags_saves_both_and_two_at_once_lose_neither() {
+/// `pooltime agent ARGS` with a temporary home and no output.
+fn spawn_cli(home: &Path, args: &[&str]) -> std::process::Child {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env("POOLTIME_HOME", home)
+        .env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .arg("agent")
+        .args(args);
+    c.spawn().unwrap()
+}
+
+/// Each of `commands` is started with the lock on `agent.toml` held and is still waiting for it a moment later
+/// (one that wasn't would be saving a config it had read before the change below); then the file changes under
+/// them, the lock is let go, and every command's change and the one made meanwhile are all there. No race: the
+/// order is the test's. On code with no lock, a command is done within the moment, and the test says so.
+fn commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+    commands: &[&[&str]],
+    changed: impl Fn(&AgentConfig) -> bool,
+    done: impl Fn(&AgentConfig) -> bool,
+) {
+    use pooltime::fleet::agent::config::OwnWorktrees;
     let home = tempfile::tempdir().unwrap();
     let fleet = home.path().join("fleet");
     std::fs::create_dir_all(&fleet).unwrap();
-    let text =
-        "server = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"mini\"\ncert = \"/c\"\n";
-    let path = AgentConfig::path(&fleet);
-    let start = |args: &[&str]| {
-        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
-        c.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .env("POOLTIME_HOME", home.path())
-            .args(["agent", "set"])
-            .args(args);
-        c.spawn().unwrap()
-    };
-    // A setting that isn't `[prompts]` is saved, too.
-    std::fs::write(&path, text).unwrap();
-    assert!(start(&["--own-worktrees", "acme/shop", "--peers", "off"])
-        .wait()
-        .unwrap()
-        .success());
-    let cfg = AgentConfig::load(&fleet).unwrap();
-    assert!(!cfg.peers.enabled && !cfg.prompts.own_worktrees.is_off());
-    // Two at once, one a full rewrite and one an edit in place: both changes stay.
-    for round in 0..12 {
-        std::fs::write(&path, format!("{text}[prompts]\nanswers = true\n")).unwrap();
-        let mut a = start(&["--prompt-answers", "off"]);
-        let mut b = start(&["--peers", "off"]);
-        let mut c = start(&["--own-worktrees", "all"]);
-        assert!(a.wait().unwrap().success() && b.wait().unwrap().success());
-        assert!(c.wait().unwrap().success());
-        let cfg = AgentConfig::load(&fleet).unwrap();
+    let mut cfg = AgentConfig::new(
+        "https://fleet.example".into(),
+        "t".into(),
+        "mini".into(),
+        "cert.pem".into(),
+    );
+    cfg.prompts.own_worktrees = OwnWorktrees::All(true);
+    cfg.prompts.answers = true;
+    cfg.credentials.adopt = true;
+    cfg.mcp_broker.adopt = true;
+    cfg.share.server = true;
+    cfg.save(&fleet).unwrap();
+    // The first start of a new binary can take seconds on a Mac (the system looks at it): not part of the wait.
+    let _ = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"))
+        .arg("--version")
+        .output();
+    let lock = AgentConfig::lock(&fleet).unwrap().unwrap();
+    let mut children: Vec<_> = commands.iter().map(|a| spawn_cli(home.path(), a)).collect();
+    // Long enough for a command that doesn't wait to be done (a few ms), and no test of the other kind.
+    std::thread::sleep(Duration::from_millis(1000));
+    for (c, args) in children.iter_mut().zip(commands) {
         assert!(
-            !cfg.prompts.answers && !cfg.peers.enabled && !cfg.prompts.own_worktrees.is_off(),
-            "round {round}: {cfg:?}",
-            cfg = (cfg.prompts, cfg.peers.enabled)
+            c.try_wait().unwrap().is_none(),
+            "{args:?} did not wait for the lock on agent.toml"
         );
     }
-}
-
-/// A command that changes one setting of `agent.toml` while `agent set --own-worktrees off` runs: both stay.
-/// (Before, a command that had read the file earlier saved it whole and brought back what was switched off.)
-#[test]
-fn commands_that_save_agent_toml_keep_what_agent_set_changed_at_once() {
-    use pooltime::fleet::agent::config::OwnWorktrees;
-    use pooltime::fleet::agent::mcp::BrokerMode;
-    type Check = fn(&AgentConfig) -> bool;
-    let cases: [(&[&str], Check); 6] = [
-        (&["credentials", "adopt", "--auto", "off"], |c| {
-            !c.credentials.adopt
-        }),
-        (&["mcp", "adopt", "--auto", "off"], |c| !c.mcp_broker.adopt),
-        (&["mcp", "use", "off"], |c| {
-            c.mcp_broker.mode == BrokerMode::Off
-        }),
-        (&["share", "--server", "--seed"], |c| {
-            c.share.server && c.share.seed
-        }),
-        (&["share", "--off"], |c| !c.share.server),
-        (&["share", "--secrets-profile", "claude-x"], |c| {
-            c.share.secrets_profile == "claude-x"
-        }),
-    ];
-    let home = tempfile::tempdir().unwrap();
-    let fleet = home.path().join("fleet");
-    std::fs::create_dir_all(&fleet).unwrap();
-    let run = |args: &[&str]| {
-        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
-        c.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .env("POOLTIME_HOME", home.path())
-            .env("HOME", home.path())
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .args(["agent"])
-            .args(args);
-        c.spawn().unwrap()
-    };
-    for (args, done) in cases {
-        for round in 0..8 {
-            let mut cfg = AgentConfig::new(
-                "https://fleet.example".into(),
-                "t".into(),
-                "mini".into(),
-                "cert.pem".into(),
-            );
-            cfg.prompts.own_worktrees = OwnWorktrees::All(true);
-            cfg.credentials.adopt = true;
-            cfg.mcp_broker.adopt = true;
-            cfg.share.server = true;
-            cfg.save(&fleet).unwrap();
-            let mut a = run(args);
-            let mut b = run(&["set", "--own-worktrees", "off"]);
-            a.wait().unwrap();
-            assert!(b.wait().unwrap().success());
-            let cfg = AgentConfig::load(&fleet).unwrap();
-            assert!(
-                cfg.prompts.own_worktrees.is_off(),
-                "{args:?} round {round}: own_worktrees came back"
-            );
-            assert!(done(&cfg), "{args:?} round {round}: its own change is gone");
-        }
+    // The change of another command (`agent set --own-worktrees off`, say), made as the file is.
+    let mut other = AgentConfig::load(&fleet).unwrap();
+    other.prompts.own_worktrees = OwnWorktrees::All(false);
+    other.prompts.answers = false;
+    other.save(&fleet).unwrap();
+    drop(lock);
+    for (c, args) in children.iter_mut().zip(commands) {
+        assert!(c.wait().unwrap().success(), "{args:?}");
     }
+    let cfg = AgentConfig::load(&fleet).unwrap();
+    assert!(
+        changed(&cfg),
+        "the change made meanwhile is gone: {:?}",
+        cfg.prompts
+    );
+    assert!(done(&cfg), "the command's own change is gone");
 }
 
-/// `agent join` writes the file as it is when the code has been redeemed, not as it was before.
+fn own_worktrees_and_answers_are_off(c: &AgentConfig) -> bool {
+    c.prompts.own_worktrees.is_off() && !c.prompts.answers
+}
+
+#[test]
+fn set_waits_for_the_lock_and_keeps_what_was_changed_meanwhile() {
+    // An edit in place, a full rewrite, and the other way round: the three of them at once.
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["set", "--prompt-answers", "on"]],
+        |c| c.prompts.own_worktrees.is_off(),
+        |c| c.prompts.answers,
+    );
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["set", "--own-worktrees", "acme/shop", "--peers", "off"]],
+        |c| !c.prompts.answers,
+        |c| !c.peers.enabled && !c.prompts.own_worktrees.is_off(),
+    );
+}
+
+#[test]
+fn two_sets_at_once_keep_both_changes() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[
+            &["set", "--peers", "off"],
+            &["set", "--auto-respawn", "off"],
+        ],
+        own_worktrees_and_answers_are_off,
+        |c| !c.peers.enabled && !c.respawn.enabled,
+    );
+}
+
+#[test]
+fn credentials_adopt_auto_waits_for_the_lock() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["credentials", "adopt", "--auto", "off"]],
+        own_worktrees_and_answers_are_off,
+        |c| !c.credentials.adopt,
+    );
+}
+
+#[test]
+fn mcp_adopt_auto_waits_for_the_lock() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["mcp", "adopt", "--auto", "off"]],
+        own_worktrees_and_answers_are_off,
+        |c| !c.mcp_broker.adopt,
+    );
+}
+
+#[test]
+fn mcp_use_waits_for_the_lock() {
+    use pooltime::fleet::agent::mcp::BrokerMode;
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["mcp", "use", "off"]],
+        own_worktrees_and_answers_are_off,
+        |c| c.mcp_broker.mode == BrokerMode::Off,
+    );
+}
+
+#[test]
+fn share_server_waits_for_the_lock() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["share", "--server", "--seed"]],
+        own_worktrees_and_answers_are_off,
+        |c| c.share.server && c.share.seed,
+    );
+}
+
+#[test]
+fn share_off_waits_for_the_lock() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["share", "--off"]],
+        own_worktrees_and_answers_are_off,
+        |c| !c.share.server,
+    );
+}
+
+#[test]
+fn share_secrets_profile_waits_for_the_lock() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["share", "--secrets-profile", "claude-x"]],
+        own_worktrees_and_answers_are_off,
+        |c| c.share.secrets_profile == "claude-x",
+    );
+}
+
+/// A join that finds the file in use fails before it redeems the code: the code still works, and the machine's
+/// token and certificate are as they were.
 #[tokio::test]
-async fn join_keeps_what_agent_set_changed_at_once() {
-    use pooltime::fleet::agent::config::OwnWorktrees;
+async fn join_with_the_lock_held_fails_before_it_spends_the_code() {
     let server = Server::new();
     let home = tempfile::tempdir().unwrap();
     let fleet = home.path().join("fleet");
-    for round in 0..6 {
-        let code = server.code(Role::Machine, "mini");
-        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
-        c.stdin(std::process::Stdio::null())
-            .env("POOLTIME_HOME", home.path())
-            .args(["agent", "set", "--own-worktrees", "off"]);
-        if round == 0 {
-            agent::join(&fleet, &code).await.unwrap();
-            continue;
-        }
-        let mut cfg = AgentConfig::load(&fleet).unwrap();
-        cfg.prompts.own_worktrees = OwnWorktrees::All(true);
-        cfg.save(&fleet).unwrap();
-        let mut set = c.spawn().unwrap();
-        agent::join(&fleet, &code).await.unwrap();
-        assert!(set.wait().unwrap().success());
-        let cfg = AgentConfig::load(&fleet).unwrap();
-        assert!(cfg.prompts.own_worktrees.is_off(), "round {round}");
-    }
+    agent::join(&fleet, &server.code(Role::Machine, "mini"))
+        .await
+        .unwrap();
+    let before = std::fs::read(AgentConfig::path(&fleet)).unwrap();
+    let cert = std::fs::read(fleet.join("agent-server.pem")).unwrap();
+    let code = server.code(Role::Machine, "mini");
+    let lock = AgentConfig::lock(&fleet).unwrap().unwrap();
+    let err = agent::join_within(&fleet, &code, Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("nothing was changed"),
+        "{err:#}"
+    );
+    assert_eq!(std::fs::read(AgentConfig::path(&fleet)).unwrap(), before);
+    assert_eq!(std::fs::read(fleet.join("agent-server.pem")).unwrap(), cert);
+    drop(lock);
+    // The code was not spent, so it joins now, and the old token is gone only now.
+    let (cfg, _) = agent::join(&fleet, &code).await.unwrap();
+    assert_ne!(
+        std::fs::read(AgentConfig::path(&fleet)).unwrap(),
+        before,
+        "{:?}",
+        cfg.machine
+    );
 }
 
 #[test]

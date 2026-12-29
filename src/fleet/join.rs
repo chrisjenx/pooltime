@@ -38,6 +38,10 @@ pub struct Joined {
     pub inference: Option<(String, String)>,
 }
 
+/// How long the server has to answer a join code: the code is spent by then, so a wait with no end would leave
+/// a machine standing still with a code it can't use again.
+const REDEEM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub async fn redeem(code: &str) -> anyhow::Result<Joined> {
     redeem_with_roots(code, &[]).await
 }
@@ -63,6 +67,7 @@ pub async fn redeem_with_roots(code: &str, extra_roots: &[&str]) -> anyhow::Resu
         .post(format!("{}/fleet/v1/join", jc.url.trim_end_matches('/')))
         .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
         .header("content-type", "application/json")
+        .timeout(REDEEM_TIMEOUT)
         .body(body)
         .send()
         .await

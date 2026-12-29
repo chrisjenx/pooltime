@@ -2145,6 +2145,15 @@ impl Engine {
                 };
                 let colors = super::colors::from_shared(&b, &self.home)?;
                 let file = self.file_of(place);
+                // A command that changes agent.toml holds this: the agent never waits for it. Skipped, as for
+                // a file that changed since it was read, and tried again at a later pass.
+                let _held = match file.parent().filter(|_| file.exists()) {
+                    Some(dir) => match super::config::AgentConfig::try_lock(dir)? {
+                        Some(lock) => Some(lock),
+                        None => return Ok(false),
+                    },
+                    None => None,
+                };
                 guarded_write(&file, &expect, |cur| {
                     // No agent.toml: not an agent's folder; nothing to write into.
                     let Some(cur) = cur else { return Ok(None) };

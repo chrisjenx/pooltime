@@ -2632,6 +2632,39 @@ fn default_session_colours_reach_every_machine_under_its_own_home() {
 }
 
 #[test]
+fn colours_wait_for_a_command_that_holds_the_lock_on_agent_toml() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fx();
+    let at = |i: usize, rel: &str| f.homes[i].join(rel).display().to_string();
+    let _lap = agent_toml(&f, 0, &[(at(0, "git/app"), "green")]);
+    let mini = agent_toml(&f, 1, &[]);
+    let (mut a, mut b) = (engine(&f, 0, false), engine(&f, 1, false));
+    pass(&f, &mut a);
+    // A command is changing agent.toml: the agent doesn't wait, and writes nothing.
+    let fleet = mini.parent().unwrap();
+    let held = super::super::config::AgentConfig::lock(fleet)
+        .unwrap()
+        .unwrap();
+    let before = std::fs::read(&mini).unwrap();
+    pass(&f, &mut b);
+    assert_eq!(std::fs::read(&mini).unwrap(), before);
+    assert!(colors_of(&mini).is_empty());
+    // Let go, the next passes do it (tried again, not given up on), and the file stays private.
+    drop(held);
+    for _ in 0..2 {
+        pass(&f, &mut b);
+    }
+    assert_eq!(
+        colors_of(&mini).get(&at(1, "git/app")).map(String::as_str),
+        Some("green")
+    );
+    assert_eq!(
+        std::fs::metadata(&mini).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
 fn a_machine_with_no_colours_takes_the_fleets() {
     let f = fx();
     let lap = agent_toml(

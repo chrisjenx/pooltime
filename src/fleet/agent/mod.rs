@@ -113,6 +113,21 @@ pub async fn join(
     fleet_dir: &Path,
     code: &str,
 ) -> anyhow::Result<(AgentConfig, Option<(String, String)>)> {
+    join_within(fleet_dir, code, config::LOCK_WAIT).await
+}
+
+/// [`join`], waiting `lock_wait` at most for another command that changes `agent.toml`. The lock is taken before
+/// the code is redeemed and held to the end: redeeming revokes this machine's old token and spends the code, so
+/// a busy lock must fail before that, not after, which would leave the machine with neither token.
+#[doc(hidden)]
+pub async fn join_within(
+    fleet_dir: &Path,
+    code: &str,
+    lock_wait: std::time::Duration,
+) -> anyhow::Result<(AgentConfig, Option<(String, String)>)> {
+    tls::create_private_dir(fleet_dir)?;
+    let lock = AgentConfig::lock_within(fleet_dir, lock_wait)?
+        .context("the folder of agent.toml is not there")?;
     let joined = redeem(code).await?;
     if joined.role != "machine" {
         bail!(
@@ -120,11 +135,11 @@ pub async fn join(
             joined.role
         );
     }
-    tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
     save_cert(&cert, joined.pem.as_deref())?;
-    // The file as it is now, not as it was before the code was redeemed: a setting changed meanwhile stays.
-    let cfg = AgentConfig::update_or_new(fleet_dir, |old| Ok(joined_config(old, &joined, cert)))?;
+    let cfg = AgentConfig::update_or_new_held(fleet_dir, &lock, |old| {
+        Ok(joined_config(old, &joined, cert))
+    })?;
     Ok((cfg, joined.inference))
 }
 
