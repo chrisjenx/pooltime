@@ -1618,8 +1618,23 @@ once and says nothing, and the dialog is as without it. So it does when two ques
 options of one, look the same because what differs is hidden. An agent brings the plugin up to date when
 it starts and once a day (see [Through the fleet server](#through-the-fleet-server)); a session
 that runs already keeps the hooks it started with until it is restarted or you type
-`/reload-plugins` there. When the agent restarts, its waiting hooks end, and the dialogs open then
-take one text.
+`/reload-plugins` there.
+
+**When the agent restarts**, as it does for every update, the waiting hooks stay and go to the next agent,
+which has them within seconds. So does the hook of a dialog that opened while no agent was there. A hook
+looks for an agent every second for up to an hour, and ends when the dialog is answered meanwhile,
+`[dialogs]` is turned off or Claude Code is gone. It is for its own dialog only, also when another one
+asks in the same words by then.
+
+- An agent that lets a hook go says so. A connection that ends without that word was cut off, and the hook comes
+  back.
+- An agent of an older pooltime (after a rollback, say) never says it. The hook then goes by the dialog, which is over
+  or not, and by the agent: one that is still the same and ends the connection a second time let it go.
+- A hook of an older pooltime ends when its agent does. Its dialog takes one text from then on.
+- When the agent stops right after it handed over an answer, nobody hears whether the session took it: the sender
+  is told that it isn't sure.
+- The hook beside a [permission prompt](#allow-and-deny-from-a-view) ends with its agent, as the prompt may be
+  hidden for as long as the hook runs.
 
 The plugin also has a `PreToolUse` hook for the tool that does nothing. Claude Code (2.1.358)
 writes an open dialog to the transcript only where such a hook matches; otherwise it does so once
@@ -6595,13 +6610,22 @@ from their own judgement; the server can't check that.
 Anything else in the call is refused, so that nothing you said is dropped unseen.
 
 The server looks at the session first and sends the answer only when a dialog is open that has those questions and
-labels, and only to the [hook that waits beside it](#each-question-of-a-dialog-its-own-answer). It never goes as a
-message. The caller hears one of these:
+labels. It goes to the [hook that waits beside it](#each-question-of-a-dialog-its-own-answer). Where none does, a
+dialog of one question gets it as its one text, with a note after a dash, through Claude Code's background service. Right
+before that the machine looks once more: that very dialog has to be the only one open, with nothing in front of it (such as a
+permission prompt), in a session that runs. A slash command and a label with a hidden part don't go this way. A dialog of
+several questions takes nothing without its hook, as one text would close it with the others unanswered.
+
+So the answer never goes to another dialog or as a message, but for one gap: Claude Code's service can't be told which dialog a
+text is for. If you answer in the session yourself in the moment between that look and the text, the text is a
+message there, and the caller hears `not sure`. A text that may have arrived is never sent a second time.
+
+The caller hears one of these:
 
 | What it hears | When |
 |---|---|
 | the session took the answer | it is in the dialog; says how many questions were skipped |
-| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or no hook waits. Where part of the question is hidden (`•••`) or no hook waits, open the session and answer there |
+| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or nothing can hand it to the dialog (above), which the reason says. Where part of the question is hidden (`•••`) or nothing can hand it over, open the session and answer there; for a dialog of several questions right after an update, try again in a minute first |
 | it was answered already | you or another view were first; this answer was not used |
 | not sure | nothing confirmed it: look at the session before sending it again |
 

@@ -149,10 +149,15 @@ impl View {
     }
 
     pub(crate) fn req(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+        self.req_as(&self.token, method, path)
+    }
+
+    /// A request of another caller's, such as a machine.
+    pub(crate) fn req_as(&self, token: &str, method: &str, path: &str) -> reqwest::RequestBuilder {
         self.client
             .request(method.parse().unwrap(), format!("{}{path}", self.base))
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
-            .bearer_auth(&self.token)
+            .bearer_auth(token)
     }
 
     pub(crate) async fn snapshot(&self) -> Option<Snapshot> {

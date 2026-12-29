@@ -22,6 +22,7 @@ mod codex_translate_req;
 mod codex_translate_stream;
 mod compression;
 mod count_tokens;
+mod dialog_hook;
 mod docs;
 mod fleet_agent;
 mod fleet_launcher;

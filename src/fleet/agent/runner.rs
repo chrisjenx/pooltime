@@ -4334,6 +4334,7 @@ async fn handle(
             send_id,
             tried_ms_ago,
             text,
+            one_text,
         } => {
             let answers = super::replies::Answers {
                 cli,
@@ -4344,6 +4345,7 @@ async fn handle(
                 answers,
                 images,
                 image_dir: super::images::dir(),
+                one_text: *one_text,
             };
             let r = answers
                 .deliver(&state_dir(cfg), send_id.as_deref(), *tried_ms_ago)

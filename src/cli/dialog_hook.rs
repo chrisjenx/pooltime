@@ -1,6 +1,7 @@
 //! `pooltime agent dialog-hook`: what Claude Code runs beside an open question dialog (the
 //! pooltime plugin's `PermissionRequest` hook). It hands its input to this machine's agent and
-//! waits for the owner's answers from there ([`crate::fleet::agent::dialogs`]). Beside the prompt to
+//! waits for the owner's answers from there ([`crate::fleet::agent::dialogs`]), also when the agent
+//! restarts meanwhile, as it does for every update ([`answer`]). Beside the prompt to
 //! enter a worktree it answers itself, without the agent: yes, where that is turned on and the
 //! worktree is the project's own ([`own_worktree`]).
 //!
@@ -14,14 +15,19 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use crate::fleet::agent::config::AgentConfig;
-use crate::fleet::agent::dialogs::{own_socket, Hello, MAX_LINE, PRINTS, SILENT};
+use crate::fleet::agent::dialogs::{
+    only_open, own_socket, same, which_socket, Changes, Hello, Word, FIND, MAX_LINE, PRINTS, SILENT,
+};
 use crate::fleet::agent::own_worktree;
+use crate::fleet::claude::peek;
 use crate::fleet::dialog::{self, Given};
 use crate::fleet::prompt::{self, Verdict};
 
@@ -30,6 +36,15 @@ use crate::fleet::prompt::{self, Verdict};
 const LOOK: Duration = Duration::from_secs(1);
 /// How long it may take to read its input and hand it to the agent.
 const REACH: Duration = Duration::from_secs(10);
+/// How long the hook beside a question waits for an agent while none is there. A restart takes
+/// seconds, and one for an update that fails and is taken back some minutes.
+const AWAY: Duration = Duration::from_secs(60 * 60);
+/// How long it waits before it looks for one again.
+const PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(1)
+};
 
 /// When the hook ends if nothing more was heard. `None` once the owner may take their time.
 #[derive(Default)]
@@ -114,7 +129,7 @@ fn watched<T: Send + 'static>(
 }
 
 /// The hook's input, as it came and as it reads.
-fn read(input: impl Read) -> Option<(String, serde_json::Value)> {
+fn read(input: impl Read) -> Option<(String, Value)> {
     let mut text = String::new();
     input.take(MAX_LINE).read_to_string(&mut text).ok()?;
     let hook = serde_json::from_str(&text).ok()?;
@@ -125,7 +140,7 @@ fn read(input: impl Read) -> Option<(String, serde_json::Value)> {
 fn respond(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<String> {
     let (text, hook) = read(input)?;
     match hook.get("tool_name")?.as_str()? {
-        dialog::TOOL => answer(&hook, &own_socket(fleet_dir)?, limit),
+        dialog::TOOL => answer(&hook, fleet_dir, limit, AWAY),
         // A yes may come of it: it has to be clear to what.
         own_worktree::TOOL if prompt::plain(&text) => {
             own_worktree::answer(&hook, fleet_dir, project())
@@ -141,23 +156,156 @@ fn project() -> Option<OsString> {
 
 /// Whether the agent is to be asked about this permission prompt: not where the hook that is there
 /// for worktrees alone says yes.
-fn for_agent(hook: &serde_json::Value, fleet_dir: &Path, project: Option<OsString>) -> bool {
+fn for_agent(hook: &Value, fleet_dir: &Path, project: Option<OsString>) -> bool {
     hook["tool_name"] != own_worktree::TOOL
         || own_worktree::answer(hook, fleet_dir, project).is_none()
 }
 
-/// What to print: the dialog's answer, once the agent at `socket` has one. `None` when there is
-/// none to be had. There is no limit once the agent has the input: the dialog can be used meanwhile.
-fn answer(hook: &serde_json::Value, socket: &Path, limit: &Limit) -> Option<String> {
-    // No agent, or one that doesn't listen.
-    let mut conn = UnixStream::connect(socket).ok()?;
-    hand_over(&mut conn, hook, false)?;
-    limit.set(None);
-    let mut said = Vec::new();
-    conn.take(MAX_LINE).read_to_end(&mut said).ok()?;
-    // Whole, or not at all.
-    let given: Given = serde_json::from_slice(said.strip_suffix(b"\n")?).ok()?;
-    Some(dialog::output(hook.get("tool_input")?, &given)?.to_string())
+/// How a connection to an agent ended.
+enum End {
+    /// With the owner's answer. `ours`: the agent said which dialog it is for, and it is this one.
+    Answer { given: Given, ours: bool },
+    /// It said that there is nothing to wait for, or something that makes no sense.
+    LetGo,
+    /// With neither. `told`: that agent says so when it lets a hook go, so it stopped.
+    Cut { told: bool },
+    /// There was none: nobody listens.
+    None,
+}
+
+/// What to print: the dialog's answer, once an agent has one. `None` when there is none to be had.
+/// There is no limit while an agent has the input: the dialog can be used meanwhile.
+///
+/// An agent that stops leaves the hook without a word, and the hook goes to the next one, for as
+/// long as `away` while there is none. It ends when it is let go, which an agent says
+/// ([`Word::LetGo`]). One of an older pooltime doesn't: there it was let go when the dialog is over,
+/// or when the same agent (the same socket) ends the connection a second time.
+fn answer(hook: &Value, fleet_dir: &Path, limit: &Limit, away: Duration) -> Option<String> {
+    let input = hook.get("tool_input")?;
+    let mut own = Own::of(hook);
+    let mut silent = None;
+    let wait = || limit.set(Some(Instant::now() + away));
+    wait();
+    loop {
+        if let Some(path) = own_socket(fleet_dir) {
+            let socket = which_socket(&path);
+            match own.ask(hook, &path, limit) {
+                // An older agent finds the dialog by its words, which another one may have by now.
+                End::Answer { given, ours } if ours || own.dialog.is_none() || own.stands() => {
+                    return Some(dialog::output(input, &given)?.to_string());
+                }
+                End::Answer { .. } | End::LetGo => return None,
+                End::Cut { told: false } if silent.is_some() && silent == socket => return None,
+                End::Cut { told } => {
+                    silent = socket.filter(|_| !told);
+                    wait();
+                }
+                End::None => {}
+            }
+        }
+        // Turned off, or no agent's folder: none comes that would answer.
+        let on = || AgentConfig::load(fleet_dir).is_ok_and(|c| c.dialogs.answers);
+        // Looked at before the pause too: the dialog open now is the one this hook is beside.
+        if !own.stands() || !on() {
+            return None;
+        }
+        std::thread::sleep(PAUSE);
+        if limit.over() || !own.stands() {
+            return None;
+        }
+    }
+}
+
+/// The dialog the hook is beside.
+struct Own {
+    questions: Value,
+    transcript: Option<PathBuf>,
+    /// Its id, once that is known. It stays the same whatever is open later.
+    dialog: Option<String>,
+    /// Whether an agent had the hook.
+    asked: bool,
+    open: bool,
+    watch: Changes,
+    since: Instant,
+}
+
+impl Own {
+    fn of(hook: &Value) -> Own {
+        let transcript = hook.get("transcript_path").and_then(Value::as_str);
+        let questions = hook.pointer("/tool_input/questions");
+        Own {
+            questions: questions.cloned().unwrap_or_default(),
+            transcript: transcript.map(PathBuf::from),
+            dialog: None,
+            asked: false,
+            open: true,
+            watch: Changes::default(),
+            since: Instant::now(),
+        }
+    }
+
+    /// Whether the dialog is still open, as far as the session's transcript says. Not when it can't
+    /// be told which one it is: the next agent could take another one in the same words for it.
+    fn stands(&mut self) -> bool {
+        let Some(path) = &self.transcript else {
+            return false;
+        };
+        if self.watch.changed(path) {
+            // One that can't be read now says nothing.
+            if let Some(rows) = peek::dialogs(path) {
+                // An agent that says nothing had it, and one in the same words was answered: that
+                // may have been this one, and what is open now another.
+                let over = self.asked && rows.done.iter().any(|d| same(&d.raw, &self.questions));
+                if self.dialog.is_none() && !over {
+                    self.dialog = only_open(&rows, &self.questions);
+                }
+                self.open = match &self.dialog {
+                    Some(id) => rows.open.iter().any(|(open, _)| open == id),
+                    // Not written yet.
+                    None => !over,
+                };
+            }
+        }
+        self.open && (self.dialog.is_some() || self.since.elapsed() < FIND)
+    }
+
+    /// Hand `hook` to the agent at `socket`, and wait for what it says.
+    fn ask(&mut self, hook: &Value, socket: &Path, limit: &Limit) -> End {
+        let Ok(mut conn) = UnixStream::connect(socket) else {
+            return End::None;
+        };
+        let hello = Hello {
+            hook: hook.clone(),
+            says: false,
+            again: true,
+            dialog: self.dialog.clone(),
+        };
+        let mut told = false;
+        if hand_over(&mut conn, &hello).is_none() {
+            return End::Cut { told };
+        }
+        limit.set(None);
+        self.asked = true;
+        let mut said = BufReader::new(conn.take(MAX_LINE));
+        loop {
+            let mut line = String::new();
+            let read = said.read_line(&mut line);
+            // Whole, or not at all.
+            let Some(line) = read.ok().and_then(|_| line.strip_suffix('\n')) else {
+                return End::Cut { told };
+            };
+            if let Ok(given) = serde_json::from_str(line) {
+                return End::Answer { given, ours: told };
+            }
+            match serde_json::from_str(line) {
+                Ok(Word::Beside(id)) if self.dialog.as_ref().is_none_or(|own| *own == id) => {
+                    told = true;
+                    self.dialog = Some(id);
+                }
+                _ => return End::LetGo,
+            }
+        }
+    }
 }
 
 /// What to print beside a permission prompt: to allow or deny the call, once the agent says so. The
@@ -165,6 +313,10 @@ fn answer(hook: &serde_json::Value, socket: &Path, limit: &Limit) -> Option<Stri
 /// where that is off, whatever listens at the socket. And the agent has to say again and again that
 /// it is there, or the limit is over: a connection alone doesn't tell, the system makes that for an
 /// agent that hangs.
+///
+/// It does not go to the next agent as [`answer`] does. An agent ends this connection without a word
+/// both when it stops and when it lets the prompt come up, for somebody who just opened the session,
+/// and the prompt must not stay hidden then.
 fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<Out> {
     let (text, hook) = read(input)?;
     let on = || AgentConfig::load(fleet_dir).is_ok_and(|c| c.prompts.answers);
@@ -173,7 +325,13 @@ fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<Out> {
         return None;
     }
     let mut conn = UnixStream::connect(own_socket(fleet_dir)?).ok()?;
-    hand_over(&mut conn, &hook, true)?;
+    let hello = Hello {
+        hook: hook.clone(),
+        says: true,
+        again: false,
+        dialog: None,
+    };
+    hand_over(&mut conn, &hello)?;
     let agent = conn.try_clone().ok()?;
     let mut said = BufReader::new(conn.take(MAX_LINE));
     loop {
@@ -196,10 +354,8 @@ fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<Out> {
     }
 }
 
-/// `says`: this will say [`PRINTS`].
-fn hand_over(conn: &mut UnixStream, hook: &serde_json::Value, says: bool) -> Option<()> {
-    let hook = hook.clone();
-    let mut line = serde_json::to_vec(&Hello { hook, says }).ok()?;
+fn hand_over(conn: &mut UnixStream, hello: &Hello) -> Option<()> {
+    let mut line = serde_json::to_vec(hello).ok()?;
     line.push(b'\n');
     conn.write_all(&line).ok()
 }
@@ -219,9 +375,7 @@ mod tests {
 
     /// An agent that reads the hook's line and says `reply`.
     fn against(reply: &'static str, input: &str) -> (Option<String>, Option<Value>) {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("s");
-        let l = UnixListener::bind(&path).unwrap();
+        let (d, l) = fleet("");
         let agent = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
             let mut line = String::new();
@@ -232,7 +386,7 @@ mod tests {
             serde_json::from_str(&line).ok()
         });
         let hook = serde_json::from_str(input).unwrap();
-        let out = answer(&hook, &path, &Limit::default());
+        let out = answer(&hook, d.path(), &Limit::default(), LONG);
         (out, agent.join().unwrap())
     }
 
@@ -262,8 +416,263 @@ mod tests {
         // No agent there.
         let d = tempfile::tempdir().unwrap();
         let hook = serde_json::from_str(&input()).unwrap();
-        let none = d.path().join("none");
-        assert_eq!(answer(&hook, &none, &Limit::default()), None);
+        assert_eq!(answer(&hook, d.path(), &Limit::default(), LONG), None);
+    }
+
+    /// A session with the dialog `t1` open, and the fleet folder of its machine.
+    struct Session {
+        dir: tempfile::TempDir,
+        transcript: PathBuf,
+    }
+
+    /// One agent: how it takes the hook.
+    type Agent = Box<dyn FnOnce(&Session, &Value, &mut UnixStream) + Send>;
+
+    impl Session {
+        fn new() -> (Arc<Session>, UnixListener) {
+            let (dir, l) = fleet("");
+            let transcript = dir.path().join("t.jsonl");
+            let s = Session { dir, transcript };
+            s.asks("t1");
+            (Arc::new(s), l)
+        }
+
+        fn row(&self, v: Value) {
+            let mut all = std::fs::read_to_string(&self.transcript).unwrap_or_default();
+            all.push_str(&format!("{v}\n"));
+            std::fs::write(&self.transcript, all).unwrap();
+        }
+
+        fn asks(&self, id: &str) {
+            let input: Value = serde_json::from_str(&input()).unwrap();
+            self.row(json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": "AskUserQuestion",
+                 "input": input["tool_input"]}]}}));
+        }
+
+        fn answered(&self, id: &str) {
+            self.row(
+                json!({"type": "user", "toolUseResult": {"answers": {"Which color?": "Blue"}},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": id}]}}),
+            );
+        }
+
+        fn hook(&self) -> Value {
+            let mut hook: Value = serde_json::from_str(&input()).unwrap();
+            hook["transcript_path"] = json!(self.transcript);
+            hook
+        }
+
+        /// A new agent's socket in place of the last one's.
+        fn listen(&self) -> UnixListener {
+            let path = socket(self.dir.path());
+            let _ = std::fs::remove_file(&path);
+            UnixListener::bind(path).unwrap()
+        }
+
+        fn ends(&self, away: Duration) -> Option<String> {
+            answer(&self.hook(), self.dir.path(), &Limit::default(), away)
+        }
+    }
+
+    /// What the hook prints when these agents run one after the other, each until it has done its
+    /// part: and what the hook said to each. None listens after the last.
+    fn one_after_another(s: &Arc<Session>, first: UnixListener, agents: Vec<Agent>) -> Ended {
+        let its = s.clone();
+        let run = std::thread::spawn(move || {
+            let (mut said, mut next) = (Vec::new(), Some(first));
+            for agent in agents {
+                let l = next.take().unwrap_or_else(|| its.listen());
+                let (mut c, _) = l.accept().unwrap();
+                // Before its connection ends, or the hook could come back to this one.
+                drop(l);
+                let mut line = String::new();
+                let mut from = BufReader::new(c.try_clone().unwrap());
+                from.read_line(&mut line).unwrap();
+                let hello: Value = serde_json::from_str(&line).unwrap();
+                agent(&its, &hello, &mut c);
+                said.push(hello);
+            }
+            said
+        });
+        let out = s.ends(LONG);
+        (out, run.join().unwrap())
+    }
+
+    type Ended = (Option<String>, Vec<Value>);
+
+    fn says(words: &'static str) -> Agent {
+        Box::new(move |_, _, c| {
+            let _ = c.write_all(words.as_bytes());
+        })
+    }
+
+    /// Says `RED` to every hook that comes, for as long as the tests run.
+    fn answers(l: UnixListener) {
+        std::thread::spawn(move || {
+            while let Ok((mut c, _)) = l.accept() {
+                let mut from = BufReader::new(c.try_clone().unwrap());
+                let _ = from.read_line(&mut String::new());
+                let _ = c.write_all(RED.as_bytes());
+            }
+        });
+    }
+
+    /// `agent`, which still listens at `l` afterwards and has an answer for whoever comes back.
+    fn stays(l: &UnixListener, agent: Agent) -> Agent {
+        let l = l.try_clone().unwrap();
+        Box::new(move |s, hello, c| {
+            answers(l);
+            agent(s, hello, c);
+        })
+    }
+
+    const BESIDE: &str = "{\"beside\":\"t1\"}\n";
+    const RED: &str = "{\"answers\":{\"Which color?\":\"Red\"}}\n";
+
+    fn red(out: Option<String>) {
+        assert!(out.expect("the answer").contains("\"Red\""));
+    }
+
+    /// Each agent that stops is followed by the next, of this version or an older one, and the
+    /// answer of the last is the one that counts.
+    #[test]
+    fn a_hook_goes_from_an_agent_that_stopped_to_the_next() {
+        let new = || says(BESIDE);
+        let old = || says("");
+        let cut = || says("{\"beside\":\"t1\"}\n{\"answers\":{\"Which color?\":\"Blue\"}}");
+        let last = |new: bool| match new {
+            true => says("{\"beside\":\"t1\"}\n{\"answers\":{\"Which color?\":\"Red\"}}\n"),
+            false => says(RED),
+        };
+        for (before, new) in [
+            (vec![new()], true),
+            (vec![new()], false),
+            (vec![old()], true),
+            (vec![old()], false),
+            (vec![cut()], true),
+            (vec![new(), old(), old(), new(), new()], true),
+        ] {
+            let n = before.len();
+            let (s, l) = Session::new();
+            let agents = before.into_iter().chain([last(new)]).collect();
+            let (out, said) = one_after_another(&s, l, agents);
+            red(out);
+            assert_eq!(said.len(), n + 1);
+            for hello in &said {
+                assert_eq!(hello["hook"], s.hook(), "the same input");
+                assert_eq!(hello["again"], true);
+            }
+            assert_eq!(said[0].get("dialog"), None);
+            for hello in &said[1..] {
+                assert_eq!(hello["dialog"], "t1");
+            }
+        }
+    }
+
+    /// The question came up while the agent was away.
+    #[test]
+    fn a_hook_waits_for_an_agent_that_is_not_there_yet() {
+        let (s, l) = Session::new();
+        drop(l);
+        // It was asked before in the same words.
+        s.answered("t1");
+        s.asks("t2");
+        let its = s.clone();
+        let hook = std::thread::spawn(move || its.ends(LONG));
+        let l = s.listen();
+        let (mut c, _) = l.accept().unwrap();
+        let mut from = BufReader::new(c.try_clone().unwrap());
+        from.read_line(&mut String::new()).unwrap();
+        c.write_all(RED.as_bytes()).unwrap();
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        red(hook.join().unwrap());
+    }
+
+    /// Let go on purpose, it doesn't come back though that agent still listens.
+    #[test]
+    fn a_hook_that_is_let_go_ends() {
+        for words in [
+            "\"let_go\"\n",
+            "{\"beside\":\"t1\"}\n\"let_go\"\n",
+            "{\"beside\":\"t1\"}\n{\"beside\":\"t2\"}\n",
+        ] {
+            let (s, l) = Session::new();
+            let agent = stays(&l, says(words));
+            assert_eq!(one_after_another(&s, l, vec![agent]).0, None, "{words}");
+        }
+    }
+
+    /// An older agent lets go without a word. It is still there then, and does so again.
+    #[test]
+    fn an_older_agent_that_ends_it_twice_let_it_go() {
+        let (s, l) = Session::new();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (c, _) = l.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(c).read_line(&mut line).unwrap();
+            }
+            answers(l);
+        });
+        assert_eq!(s.ends(LONG), None);
+    }
+
+    /// The dialog was answered in the session as the agent stopped, or while none was there. One in
+    /// the same words may be open by now, with a hook of its own.
+    #[test]
+    fn a_hook_does_not_come_back_for_a_dialog_that_is_over() {
+        for (first, next) in [(BESIDE, true), (BESIDE, false), ("", true), ("", false)] {
+            let (s, l) = Session::new();
+            let over: Agent = Box::new(move |s, _, c| {
+                s.answered("t1");
+                if next {
+                    s.asks("t2");
+                }
+                let _ = c.write_all(first.as_bytes());
+            });
+            let agent = stays(&l, over);
+            let out = one_after_another(&s, l, vec![agent]).0;
+            assert_eq!(out, None, "{first} {next}");
+        }
+    }
+
+    /// An older agent goes by the words of the questions, and took another dialog for this one.
+    #[test]
+    fn an_older_agents_answer_is_not_used_once_the_dialog_is_over() {
+        let (s, l) = Session::new();
+        let late: Agent = Box::new(|s, _, c| {
+            s.answered("t1");
+            s.asks("t2");
+            let _ = c.write_all(RED.as_bytes());
+        });
+        let (out, said) = one_after_another(&s, l, vec![says(BESIDE), late]);
+        assert_eq!((out, said.len()), (None, 2));
+    }
+
+    #[test]
+    fn a_hook_gives_up_where_no_agent_comes() {
+        // None within that time.
+        let (s, l) = Session::new();
+        drop(l);
+        assert_eq!(s.ends(PAUSE * 5), None);
+        // Turned off, or gone from this machine.
+        for toml in [Some("[dialogs]\nanswers = false"), None] {
+            let (s, l) = Session::new();
+            let path = AgentConfig::path(s.dir.path());
+            let off: Agent = Box::new(move |_, _, c| {
+                match toml {
+                    Some(off) => {
+                        let on = std::fs::read_to_string(&path).unwrap();
+                        std::fs::write(&path, on + off).unwrap();
+                    }
+                    None => std::fs::remove_file(&path).unwrap(),
+                }
+                let _ = c.write_all(BESIDE.as_bytes());
+            });
+            let agent = stays(&l, off);
+            assert_eq!(one_after_another(&s, l, vec![agent]).0, None, "{toml:?}");
+        }
     }
 
     fn bash() -> Value {

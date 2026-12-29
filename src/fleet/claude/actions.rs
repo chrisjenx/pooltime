@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{bail, Result};
 
 use super::jobfiles::valid_job_id;
-use super::reply::{Delivery, ForDialog, Words};
+use super::reply::{Delivery, ForDialog, Target, Words};
 use super::ClaudeCli;
 
 /// How the error of a reply begins that is with the session, which did not start: it goes when that
@@ -456,7 +456,7 @@ impl ClaudeCli {
         text: &str,
         dialog: Option<&str>,
     ) -> Result<()> {
-        self.reply_session_within(session_id, text, dialog, REPLY_DEADLINE)
+        self.reply_session_within(session_id, text, dialog.map(Into::into), REPLY_DEADLINE)
             .await
     }
 
@@ -465,7 +465,7 @@ impl ClaudeCli {
         &self,
         session_id: &str,
         text: &str,
-        dialog: Option<&str>,
+        dialog: Option<Target<'_>>,
         left: std::time::Duration,
     ) -> Result<()> {
         self.reply_session_within(session_id, text, dialog, left)
@@ -479,7 +479,7 @@ impl ClaudeCli {
         &self,
         session_id: &str,
         text: &str,
-        dialog: Option<&str>,
+        dialog: Option<Target<'_>>,
         budget: std::time::Duration,
     ) -> Result<()> {
         if text.trim().is_empty() {
@@ -510,7 +510,7 @@ impl ClaudeCli {
     async fn reply_timed(
         &self,
         session_id: &str,
-        (text, dialog): (&str, Option<&str>),
+        (text, dialog): (&str, Option<Target<'_>>),
         deadline: tokio::time::Instant,
         timing: &mut ReplyTiming,
     ) -> Result<()> {
@@ -549,11 +549,12 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let step = tokio::time::Instant::now();
-        let mut only = dialog.map(|id| ForDialog {
+        let mut only = dialog.map(|to| ForDialog {
             config_dir: dir.clone(),
             session_id: session_id.to_owned(),
             job_id: job_id.clone(),
-            id: id.to_owned(),
+            id: to.id.to_owned(),
+            or_nowhere: to.or_nowhere,
         });
         let mut delivery = self
             .deliver(
@@ -600,6 +601,11 @@ impl ClaudeCli {
             }
             Delivery::Failed(e) => bail!("could not send the reply: {e}"),
             Delivery::MovedOn => bail!(crate::fleet::proto::MOVED_ON),
+            Delivery::NotRunning | Delivery::Unreachable(_)
+                if dialog.is_some_and(|to| to.or_nowhere) =>
+            {
+                bail!("the session does not run")
+            }
             missed @ (Delivery::NotRunning | Delivery::Unreachable(_)) => {
                 if let Some(d) = &only {
                     if !d.open().await {
