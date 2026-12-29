@@ -26,6 +26,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.Dp
+import dev.pooltime.ui.components.floats
+import dev.pooltime.ui.components.windowShare
+import dev.pooltime.ui.screens.prompt.LocalBarRoom
+import dev.pooltime.ui.screens.prompt.PROMPT_LEAST
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -390,8 +403,10 @@ fun SessionDetailScreen(
                 promptOpen = promptOpen,
                 prompt = {
                     // The answer just taken stands over whatever comes next.
-                    TakenBar(s, standing, named = false)
-                    if (desk != null) PromptPanel(desk, promptFocus, rememberNow(false), promptFold)
+                    Column(Modifier.heightIn(max = LocalBarRoom.current)) {
+                        TakenBar(s, standing, named = false)
+                        if (desk != null) PromptPanel(desk, promptFocus, rememberNow(false), promptFold)
+                    }
                 },
                 noCard = {
                     BackgroundBar(transcript.background, transcript.live) { focus.leave(); background = true }
@@ -481,9 +496,19 @@ fun SessionDetailScreen(
     val questions = part == SessionPart.Questions
     // This bar is the session's only one: on a wide window over the questions too.
     val whole = !questions || forYou.wide
+    // A prompt is open under these bars, and needs the room.
+    val overPrompt = promptOpen || (questions && boardDesk != null)
+    val density = LocalDensity.current
+    // How far down the bars at the top go, and where what is at the bottom begins (in the window).
+    var top by remember { mutableIntStateOf(0) }
+    var end by remember { mutableFloatStateOf(0f) }
+    var under by remember { mutableFloatStateOf(0f) }
+    val nav = WindowInsets.navigationBars.getBottom(density)
+    val room = (windowShare(1f, max = Dp.Infinity) - with(density) { (top + nav).toDp() }).coerceAtLeast(PROMPT_LEAST)
     Scaffold(
+        modifier = Modifier.onGloballyPositioned { end = it.boundsInWindow().bottom },
         topBar = {
-            Column bar@{
+            Column(Modifier.onSizeChanged { top = it.height }) bar@{
                 if (part == SessionPart.Chat) {
                     // Beside the questions, whose bar has the session.
                     TopAppBar(
@@ -579,7 +604,7 @@ fun SessionDetailScreen(
                 )
                 // What it needs you to do: also while it works, or its machine is away.
                 if (!typing && !ui.gone) s?.needsYou?.let { f ->
-                    NeedsYouBar(f, overCard = transcript.question != null || transcript.plan != null, onDismiss = {
+                    NeedsYouBar(f, overCard = transcript.question != null || transcript.plan != null || overPrompt, onDismiss = {
                         haptics.tap()
                         vm.dismissFlag()
                     })
@@ -598,7 +623,7 @@ fun SessionDetailScreen(
                 }
                 // Its news waits for the conversation, which may have it in view.
                 val conversation = !questions && !transcript.unsupported && (transcript.loaded && transcript.items.isNotEmpty() || !transcript.loaded && transcript.loadError == null && offline == null)
-                if (!typing && s != null && news != null && newsInView != true && !(conversation && newsInView == null)) NewsStrip(s.sessionId, news, overPrompt = if (questions) boardDesk != null else promptOpen)
+                if (!typing && s != null && news != null && newsInView != true && !(conversation && newsInView == null)) NewsStrip(s.sessionId, news, overPrompt = overPrompt, clear = end - under)
                 // A move runs for minutes: where it is, under the bar.
                 if (!typing) s?.moving?.let { MoveBanner(it) }
                 // A rewind runs for minutes: a line under the bar, and the session stays usable.
@@ -616,13 +641,15 @@ fun SessionDetailScreen(
             }
         },
         // Side by side, one for both panes ([BoardPanes]).
-        snackbarHost = { if (!(hasBoard && forYou.wide)) SnackbarHost(snackbar) },
-        bottomBar = { if (withComposer) { if (questions) answersBox(false, false) else if (part == SessionPart.Chat) composerForYou(Modifier) else Column {
+        snackbarHost = { if (!(hasBoard && forYou.wide)) SnackbarHost(snackbar, Modifier.floats()) },
+        bottomBar = { if (withComposer) CompositionLocalProvider(LocalBarRoom provides room) { if (questions) answersBox(false, false) else if (part == SessionPart.Chat) composerForYou(Modifier) else Column {
             // What became of an answer is said also once the board is gone.
             if (!hasBoard && board.notice != null) NewsBars(BoardUi(name = board.name, notice = board.notice), answerActions, heldOnly = typing)
             composerBox(Modifier)
         } } },
     ) { pad ->
+        val covered = with(density) { pad.calculateBottomPadding().toPx() }
+        SideEffect { under = covered }
         if (questions && s != null) {
             if (forYou.wide) QuestionsPane(board, boardVm, forYou, Modifier.padding(pad))
             else QuestionScreen(board, boardVm, forYou, links, openPath, onOpenSession, boardDesk, typing, dialog, Modifier.padding(pad))

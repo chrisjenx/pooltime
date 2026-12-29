@@ -40,13 +40,17 @@ import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.ServerCapability
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.SessionNews
+import dev.pooltime.core.repo.NewsReader
+import org.koin.dsl.module
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.ui.components.COMPOSER_FIELD
+import dev.pooltime.ui.components.NEEDS_YOU_BAR
 import dev.pooltime.ui.components.NEWS_STRIP
 import dev.pooltime.ui.screens.board.FOR_YOU_TAB
 import dev.pooltime.ui.screens.board.PLACE
@@ -103,6 +107,16 @@ class PromptTest {
     private var serverCaps = listOf(ServerCapability.PROMPT_ANSWERS)
     private var online = true
 
+    /** What the app takes for the time when it judges how long news has been on screen. */
+    @Volatile
+    private var clock = now
+
+    /** Another session, which `shop` doesn't look after. */
+    private var maps: FleetSession? = null
+    private var shopHooks = emptyList<String>()
+    private var flag: NeedsYou? = null
+    private var assistantsFlag: NeedsYou? = null
+
     /** What `cards` last told its owner. */
     private var news: SessionNews? = null
     private var assistantsNews: SessionNews? = null
@@ -117,15 +131,15 @@ class PromptTest {
         val shop = FleetSession(
             machine = "mini-2", sessionId = "shop", jobId = "shop", name = "Shop assistant", cwd = folder, projectDir = folder,
             state = SessionState.Working, status = SessionStatus.Busy, createdAt = now - 3_600_000, order = 9,
-            board = BoardInfo("shop", 1, "1", "$folder/board.json", live = true), news = assistantsNews,
-        )
-        val cards = shop.copy(sessionId = "cards", jobId = "cards", name = "Shop: cards", board = null, order = 5, cwd = runsIn, projectDir = startedIn, news = news).let {
+            board = BoardInfo("shop", 1, "1", "$folder/board.json", live = true), news = assistantsNews, needsYou = assistantsFlag,
+        ).let { if (shopHooks.isEmpty()) it else it.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = shopHooks) }
+        val cards = shop.copy(sessionId = "cards", jobId = "cards", name = "Shop: cards", board = null, needsYou = flag, state = SessionState.Working, status = SessionStatus.Busy, waitingFor = null, needs = null, promptHooks = emptyList(), order = 5, cwd = runsIn, projectDir = startedIn, news = news).let {
             if (hooks.isEmpty()) it else it.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = hooks)
         }
-        val stock = shop.copy(sessionId = "stock", jobId = "stock", name = "Shop: stock", board = null, news = null, order = 1, state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = listOf("p9"))
+        val stock = shop.copy(sessionId = "stock", jobId = "stock", name = "Shop: stock", board = null, news = null, needsYou = null, order = 1, state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = listOf("p9"))
         return Snapshot(
             machines = listOf(MachineInfo(name = "mini-2", online = online, capabilities = caps)),
-            sessions = if (online) listOfNotNull(shop, cards, stock.takeIf { third }) else emptyList(),
+            sessions = if (online) listOfNotNull(shop, cards, stock.takeIf { third }, maps) else emptyList(),
             offlineSessions = if (online) emptyList() else listOf(shop, cards),
             serverCapabilities = serverCaps,
         )
@@ -152,7 +166,7 @@ class PromptTest {
     }
 
     private fun show(session: String = "cards", theme: ThemeMode = ThemeMode.Light) {
-        koin = koinApplication { modules(server.modules(theme)) }
+        koin = koinApplication { modules(server.modules(theme) + module { single { NewsReader(get(), get()) { clock } } }) }
         rule.activityRule.scenario.onActivity { it.setContent { KoinIsolatedContext(koin) { PooltimeApp() } } }
         shown("Shop assistant")
         DeepLinks.handle("pooltime://session/$session")
@@ -435,6 +449,7 @@ class PromptTest {
         shot("assistant-not-whole")
         rule.onNodeWithText("Open the session").performClick()
         tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
     }
 
     /** Nothing about it looks as if this were all. */
@@ -576,6 +591,7 @@ class PromptTest {
         assertFalse("the folder wasn't on screen", item().readAll)
         rule.onNodeWithText("Shop: cards").performClick()
         tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
         ready()
         rule.onNodeWithText("In ~/git/cart").assertDoesNotExist()
     }
@@ -721,6 +737,7 @@ class PromptTest {
         // In the session: once each, and the prompt can be answered.
         DeepLinks.handle("pooltime://session/cards")
         tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
         tagged(NEWS_STRIP)
         ready()
         assertEquals(1, rule.onAllNodesWithText(told).fetchSemanticsNodes().size)
@@ -764,6 +781,7 @@ class PromptTest {
         standing = prompt("p1", long)
         show()
         tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
         tagged(NEWS_STRIP)
         assertTrue("${strip()} over ${panel()}", strip().bottom <= panel().top)
     }
@@ -778,6 +796,252 @@ class PromptTest {
     @Test
     @Config(qualifiers = "w840dp-h412dp-xxhdpi")
     fun longNewsLeavesALongPromptItsRoomInALowWindow() = longWithLongNews()
+
+    // Nothing may cover it
+
+    private val far = "Another map is ready, with the new colours and all the names in it, and it loads twice as fast as before"
+    private fun mapsSession() = FleetSession(
+        machine = "mini-2", sessionId = "maps", jobId = "maps", name = "Map tiles", cwd = "/home/user/git/maps", projectDir = "/home/user/git/maps",
+        state = SessionState.Working, status = SessionStatus.Busy, createdAt = now - 3_600_000, order = 3,
+    )
+    private fun mapsTells() {
+        maps = mapsSession().copy(news = SessionNews(far, now * 1000))
+        server.push(snapshot())
+    }
+    private fun banners() = rule.onAllNodes(hasAnyAncestor(hasTestTag(WAITING_CUE))).fetchSemanticsNodes().size
+    /** To its end, however little of it fits. */
+    private fun read(label: String = allow) {
+        tagged(PROMPT_TEXT)
+        until("$label, all read") {
+            rule.onAllNodesWithTag(PROMPT_TEXT).fetchSemanticsNodes().firstOrNull()?.let { rule.onNodeWithTag(PROMPT_TEXT).performTouchInput { swipeUp(durationMillis = 500) } }
+            rule.onAllNodes(hasText(label) and hasAnyAncestor(hasTestTag(PROMPT_ALLOW)), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        ready(label)
+    }
+    private fun noNewsSeen() = assertTrue(server.sent.filter { "/sessions/maps/news" in it }.toString(), server.sent.none { "/sessions/maps/news" in it })
+
+    /** News of another session comes while the prompt is open: it waits, and is there once that is gone. */
+    private fun newsWaits(session: String) {
+        maps = mapsSession()
+        AppForeground.set(true)
+        show(session)
+        read()
+        mapsTells()
+        rule.mainClock.advanceTimeBy(2_000)
+        rule.waitForIdle()
+        assertEquals(0, banners())
+        allowButton.assertIsEnabled()
+        hold()
+        until("sent") { answers.size == 1 }
+        stands()
+        shown(far)
+        noNewsSeen()
+    }
+
+    /** It is there already when the prompt comes: it goes, and comes back. */
+    private fun newsGoes(session: String) {
+        maps = mapsSession()
+        AppForeground.set(true)
+        if (session == "shop") {
+            // On For you they are at a question, and go back to the prompt.
+            show(session)
+            shown("2 for you")
+            rule.onNodeWithContentDescription("Next question").performClick()
+            shown("Build the cart card?")
+        } else {
+            hooks = emptyList()
+            show(session)
+            shown("The art is in")
+        }
+        mapsTells()
+        shown(far)
+        if (session == "shop") rule.onNodeWithContentDescription("Previous question").performSemanticsAction(SemanticsActions.OnClick) else stands("p1" to standing)
+        tagged(PROMPT_TEXT)
+        assertEquals(0, banners())
+        read()
+        hold()
+        until("sent") { answers.size == 1 }
+        stands()
+        shown(far)
+        noNewsSeen()
+    }
+
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun newsWaitsWhileAPromptIsOpenInItsSession() = newsWaits("cards")
+
+    @Test
+    fun newsWaitsWhileAPromptIsOpenOnForYou() = newsWaits("shop")
+
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun aBannerGoesWhenAPromptComesInItsSession() = newsGoes("cards")
+
+    @Test
+    fun aBannerGoesWhenAPromptComesOnForYou() = newsGoes("shop")
+
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun theCueOfAnotherSessionWaitsToo() {
+        maps = mapsSession()
+        AppForeground.set(true)
+        show()
+        read()
+        val asks = mapsSession().copy(state = SessionState.Blocked, status = SessionStatus.Waiting, needs = "Which colours?")
+        maps = asks
+        server.push(snapshot())
+        third = true
+        server.prompts["stock"] = prompt("p9", "ls stock")
+        server.push(snapshot())
+        rule.mainClock.advanceTimeBy(2_000)
+        rule.waitForIdle()
+        assertEquals(0, banners())
+        // One is answered elsewhere meanwhile.
+        third = false
+        server.push(snapshot())
+        hold()
+        until("sent") { answers.size == 1 }
+        stands()
+        shown("Map tiles needs you")
+        rule.mainClock.advanceTimeBy(11_000)
+        rule.waitForIdle()
+        rule.onNodeWithText("Shop: stock needs you", substring = true).assertDoesNotExist()
+        assertEquals(0, banners())
+    }
+
+    /** The screen's own snackbar, over the end of what For you shows. */
+    @Test
+    fun whatASnackbarCoversWasNotSeen() {
+        standing = prompt("p1", (1..60).joinToString("\n") { "echo step $it" }, cwd = "/home/user/git/cart")
+        assistantsFlag = NeedsYou("Look at the art", since = now - 60_000)
+        show("shop")
+        shown("echo step 1")
+        rule.onNodeWithText("Dismiss").performClick()
+        shown("Dismissed: Look at the art")
+        for (row in listOf(20, 40, 61)) {
+            rule.onNodeWithTag(PROMPT_TEXT).performScrollToIndex(row)
+            rule.waitForIdle()
+        }
+        offers("A message covers it")
+        allowButton.assertIsNotEnabled()
+        shot("covered")
+        assertFalse("the end is under it", koin.koin.get<Prompts>().of("cards").value.first!!.readAll)
+        rule.mainClock.advanceTimeBy(11_000)
+        gone("Dismissed: Look at the art")
+        ready()
+        // All was read, and then something comes over it.
+        assistantsFlag = NeedsYou("Look at the sizes", since = now)
+        server.push(snapshot())
+        shown("Needs you: Look at the sizes")
+        ready()
+        rule.onNodeWithText("Dismiss").performClick()
+        shown("Dismissed: Look at the sizes")
+        offers("A message covers it")
+        assertTrue(koin.koin.get<Prompts>().of("cards").value.first!!.readAll)
+        allowButton.assertIsNotEnabled()
+        hold()
+        release()
+        rule.waitForIdle()
+        assertEquals(emptyList<String>(), answers)
+    }
+
+    /** What waited is no banner any more where its row says it. */
+    @Test
+    fun newsThatWaitedIsNoBannerOverItsRow() {
+        maps = mapsSession()
+        AppForeground.set(true)
+        show()
+        read()
+        mapsTells()
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("Back").performClick()
+        shown("1 news")
+        shown(far)
+        rule.mainClock.advanceTimeBy(1_000)
+        rule.waitForIdle()
+        assertEquals(0, banners())
+        noNewsSeen()
+    }
+
+    /** The assistant itself stands at a long prompt, with long news: neither the news nor the tabs go under it. */
+    private fun assistantsOwn() {
+        hooks = emptyList()
+        shopHooks = listOf("p1")
+        assistantsNews = SessionNews(List(6) { told }.joinToString(" · "), (now - 120_000) * 1000)
+        server.prompts["shop"] = prompt("p1", long)
+        show("shop")
+        tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
+        tagged(NEWS_STRIP)
+        assertTrue("${strip()} over ${panel()}", strip().bottom <= panel().top)
+        val tab = rule.onNodeWithTag(FOR_YOU_TAB).fetchSemanticsNode().boundsInRoot
+        assertTrue("$tab over ${panel()}", tab.bottom <= panel().top)
+        assertTrue(rule.onNodeWithTag(PROMPT_TEXT).fetchSemanticsNode().boundsInRoot.height >= 40 * 3)
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi")
+    fun anAssistantsOwnPromptLeavesTheBarsTheirRoom() = assistantsOwn()
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
+    fun anAssistantsOwnPromptLeavesTheBarsTheirRoomAtDoubleTextSize() = assistantsOwn()
+
+    private fun flagBar() = rule.onNodeWithTag(NEEDS_YOU_BAR).fetchSemanticsNode().boundsInRoot
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
+    fun aFlagAndALongPromptAtDoubleTextSize() {
+        flag = NeedsYou("Plug in the phone and look at the art in all three sizes, then say which one you like best", since = now - 60_000)
+        standing = prompt("p1", (1..12).joinToString("\n") { "echo step $it" })
+        show()
+        tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
+        tagged(NEEDS_YOU_BAR)
+        assertTrue("${flagBar()} over ${panel()}", flagBar().bottom <= panel().top)
+        val text = rule.onNodeWithTag(PROMPT_TEXT).fetchSemanticsNode().boundsInRoot
+        assertTrue("$text", text.height >= 90 * 3)
+        shot("with-a-flag-fs2")
+        read()
+    }
+
+    /** News that comes while the panel is open, and a touch long after. */
+    private lateinit var strips: Pair<androidx.compose.ui.geometry.Rect, androidx.compose.ui.geometry.Rect>
+    private fun flagNewsAndPrompt() {
+        flag = NeedsYou("Plug in the phone", since = now - 60_000)
+        standing = prompt("p1", long)
+        show()
+        tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
+        news = SessionNews(told, now * 1000)
+        server.push(snapshot())
+        tagged(NEWS_STRIP)
+        rule.waitForIdle()
+        strips = strip() to panel()
+        clock += 6_000
+        rule.onNodeWithTag(PROMPT_TEXT).performTouchInput { down(center); up() }
+        rule.waitForIdle()
+    }
+
+    @Test
+    @Config(qualifiers = "w840dp-h412dp-xxhdpi")
+    fun withAFlagTooTheNewsIsInViewAndCountsAsSeen() {
+        flagNewsAndPrompt()
+        assertTrue("$strips", strips.first.bottom <= strips.second.top)
+        until("seen") { server.sent.any { "/sessions/cards/news" in it } }
+    }
+
+    /** So low that nothing helps: what the panel covers was not seen. */
+    @Test
+    @Config(qualifiers = "w840dp-h330dp-xxhdpi")
+    fun newsUnderThePanelIsNotSeen() {
+        flagNewsAndPrompt()
+        assertTrue("$strips", strips.first.bottom > strips.second.top)
+        // What would be sent goes a moment later.
+        settle()
+        rule.waitForIdle()
+        assertTrue(server.sent.toString(), server.sent.none { "/news" in it })
+    }
 
     @Test
     fun anAssistantHasThemFirst() {
@@ -811,6 +1075,7 @@ class PromptTest {
         ready()
         rule.onNodeWithText("Shop: cards").performClick()
         tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
         ready()
         hold()
         until("sent") { answers.size == 1 }
@@ -829,6 +1094,7 @@ class PromptTest {
         assertEquals(1, known())
         rule.onNodeWithText("Shop: cards").performClick()
         tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
         rule.waitUntil("forgotten", 10_000) {
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
             known() == 0
@@ -844,6 +1110,7 @@ class PromptTest {
         ready()
         rule.onNodeWithText("Shop: cards").performClick()
         tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
         ready()
         rule.onNodeWithContentDescription("Back").performClick()
         until("no panel") { rule.onAllNodesWithTag(PROMPT_PANEL).fetchSemanticsNodes().isEmpty() }

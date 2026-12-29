@@ -461,7 +461,8 @@ place in the session, under "Stands still 12m":
   Lines that seem to delete something are red, a long text says at its top which they are, and Allow names them.
   That is a help for the eye: a line that isn't red may delete too, and the app never calls a command safe.
 - **Hold to allow once** is held for half a second, while a bar fills it. A tap does nothing. It is there only
-  once all of it was on screen.
+  once all of it was on screen. What a message covers was not, and while one covers the call Allow is off. The
+  banners over the app (another session's news, or that it needs you) wait until no prompt is open.
 - Of a call that can't be shown whole (too long, say) only the first lines show, with why, and what else there is:
   "Lines 1–8 of 60" ("at least 60" where the server cut it), which lines seem to delete something, the names of the
   other fields, the subagent and the folder. The server looks for such lines only in the part it sends, so of a cut
@@ -510,7 +511,8 @@ over the list say how many sessions have news you have not seen (`2 news`).
 
 With another screen open, news shows as a banner: the session's name, what it told and **Open**; none while the
 session's row is listed beside it. On the session's own screen it is a strip under the bar, left out while the
-conversation in view says it, and low while a permission prompt is open: long news scrolls there.
+conversation in view says it, and low while a permission prompt is open: long news scrolls there. What the prompt's
+panel covers doesn't count as seen.
 
 News counts as seen when you open its session (also with the banner's Open), or when all of it was on screen and you
 touch the app 5 seconds or more later. Text that is cut doesn't count, nor does a banner that goes by itself. Once seen

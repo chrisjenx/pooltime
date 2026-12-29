@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -19,11 +20,19 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.unit.toSize
+import dev.pooltime.ui.components.LocalPromptGuard
+import dev.pooltime.ui.components.SaysPrompt
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -149,15 +158,26 @@ internal fun PromptText(p: PermissionPrompt, title: Boolean, folder: String?, no
     val list = rememberLazyListState()
     val seen by rememberUpdatedState(onSeen)
     val sight = remember { Sight() }
-    LaunchedEffect(list, parts) {
+    // Where the list is in the window: a banner may stand over some of it.
+    val guard = LocalPromptGuard.current
+    var at by remember { mutableStateOf<Rect?>(null) }
+    // As far down as there is text in it.
+    var text by remember { mutableStateOf(Rect.Zero) }
+    SaysPrompt(text)
+    LaunchedEffect(list, parts, guard) {
         val all = parts.map { it.id }
-        snapshotFlow { list.layoutInfo }.collect { info ->
+        snapshotFlow { Triple(list.layoutInfo, at, guard.floats()) }.collect { (info, at, floats) ->
             // Laid out for what was there before.
-            if (info.totalItemsCount != all.size) return@collect
-            sight.look(info).ifEmpty { null }?.let { rows -> seen(rows.map(all::get), all) }
+            if (info.totalItemsCount != all.size || at == null) return@collect
+            fun hidden(row: LazyListItemInfo): Boolean {
+                val top = at.top + row.offset - info.viewportStartOffset
+                return floats.any { it.overlaps(Rect(at.left, top, at.right, top + row.size)) }
+            }
+            info.visibleItemsInfo.lastOrNull()?.let { text = at.copy(bottom = minOf(at.bottom, at.top + it.offset + it.size - info.viewportStartOffset)) }
+            sight.look(info, ::hidden).ifEmpty { null }?.let { rows -> seen(rows.map(all::get), all) }
         }
     }
-    LazyColumn(modifier.fillMaxWidth().testTag(PROMPT_TEXT), state = list, contentPadding = padding) {
+    LazyColumn(modifier.fillMaxWidth().testTag(PROMPT_TEXT).onGloballyPositioned { at = Rect(it.positionInWindow(), it.size.toSize()) }, state = list, contentPadding = padding) {
         itemsIndexed(parts) { i, part -> PartRow(part, after = parts.getOrNull(i - 1), whole = p.allowable) }
     }
 }
@@ -167,10 +187,10 @@ private class Sight {
     /** By row: its height, and how much of it was on screen from its top and from its bottom. */
     private val parts = HashMap<Int, IntArray>()
 
-    /** The rows that are now known to have been on screen whole. */
-    fun look(info: LazyListLayoutInfo): List<Int> {
+    /** The rows that are now known to have been on screen whole, but for those [hidden] by something now. */
+    fun look(info: LazyListLayoutInfo, hidden: (LazyListItemInfo) -> Boolean): List<Int> {
         val bottom = info.viewportEndOffset - info.afterContentPadding
-        return info.visibleItemsInfo.mapNotNull { row ->
+        return info.visibleItemsInfo.filterNot(hidden).mapNotNull { row ->
             val from = (info.viewportStartOffset - row.offset).coerceAtLeast(0)
             val to = (bottom - row.offset).coerceAtMost(row.size)
             if (to <= from) return@mapNotNull null

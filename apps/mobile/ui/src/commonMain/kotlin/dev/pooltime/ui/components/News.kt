@@ -35,12 +35,15 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
@@ -121,9 +124,10 @@ fun NewsText(s: FleetSession, line: NewsLine, clear: () -> Float, modifier: Modi
 /**
  * News of the session on screen, under its bar: all of it, and how long ago it was told. Long news
  * scrolls, and soon where a permission prompt ([overPrompt]) needs the room: that one waits, and must not cover it.
+ * It counts as on screen only above [clear], the end (in the window) of what no panel covers, and with nothing over it.
  */
 @Composable
-fun NewsStrip(session: String, news: SessionNews, modifier: Modifier = Modifier, overPrompt: Boolean = false) {
+fun NewsStrip(session: String, news: SessionNews, modifier: Modifier = Modifier, overPrompt: Boolean = false, clear: Float = Float.POSITIVE_INFINITY) {
     val style = MaterialTheme.typography.bodyMedium
     val most = if (overPrompt) windowShare(0.06f, max = Dp.Infinity, min = with(LocalDensity.current) { style.lineHeight.toDp() }) else windowShare(0.3f, max = Dp.Infinity)
     var now by remember { mutableStateOf(nowMs()) }
@@ -134,7 +138,9 @@ fun NewsStrip(session: String, news: SessionNews, modifier: Modifier = Modifier,
         }
     }
     val scroll = rememberScrollState()
-    Column(modifier.fillMaxWidth().testTag(NEWS_STRIP)) {
+    var at by remember { mutableStateOf(Rect.Zero) }
+    val guard = LocalPromptGuard.current
+    Column(modifier.fillMaxWidth().testTag(NEWS_STRIP).onGloballyPositioned { at = Rect(it.positionInWindow(), it.size.toSize()) }) {
         Row(Modifier.padding(horizontal = Spacing.edge, vertical = if (overPrompt) Spacing.s else Spacing.m)) {
             // It fades out where there is more to scroll to.
             val fade = MaterialTheme.colorScheme.background
@@ -156,12 +162,19 @@ fun NewsStrip(session: String, news: SessionNews, modifier: Modifier = Modifier,
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
-    NewsOnScreen(session, news.at, whole = scroll.value >= scroll.maxValue)
+    NewsOnScreen(session, news.at, whole = scroll.value >= scroll.maxValue && !at.isEmpty && at.bottom <= clear && !guard.covers(at))
 }
 
 /** The banner of another session's news. */
 class NewsVisuals(val news: NewsAlert) : SnackbarVisuals {
     override val message get() = "${news.name}: ${news.text}"
+    override val actionLabel get() = "Open"
+    override val withDismissAction get() = true
+    override val duration get() = SnackbarDuration.Short
+}
+
+/** The banner of another session that has just started waiting. */
+class CueVisuals(override val message: String) : SnackbarVisuals {
     override val actionLabel get() = "Open"
     override val withDismissAction get() = true
     override val duration get() = SnackbarDuration.Short

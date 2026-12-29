@@ -43,6 +43,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -90,7 +91,9 @@ import dev.pooltime.core.prompt.wants
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.ui.components.ComposerFocus
 import dev.pooltime.ui.components.Haptics
+import dev.pooltime.ui.components.LocalPromptGuard
 import dev.pooltime.ui.components.composerFocus
+import dev.pooltime.ui.components.saysPrompt
 import dev.pooltime.ui.components.windowShare
 import dev.pooltime.ui.screens.board.Quote
 import dev.pooltime.ui.screens.transcript.AskPanel
@@ -105,6 +108,12 @@ const val PROMPT_ALLOW = "prompt-allow"
 const val PROMPT_WORDS = "prompt-words"
 const val PROMPT_OUTCOME = "prompt-outcome"
 const val PROMPT_TAKEN = "prompt-taken"
+
+/** An open prompt's panel needs at least this much, or little of the call shows over its choices. */
+internal val PROMPT_LEAST = 220.dp
+
+/** What the bars at the top leave of the window for a panel at its bottom. */
+internal val LocalBarRoom = compositionLocalOf { Dp.Infinity }
 
 /** The permission prompts of [session], as a screen shows and answers them. */
 class PromptDesk(
@@ -156,8 +165,8 @@ fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: Mutable
         key(x.id, x.digest) {
             val accent = LocalStatusColors.current.needsInput
             // Never more than this much of the screen: past it the text scrolls, the choices stay.
-            Column(Modifier.heightIn(max = windowShare(0.72f, max = Dp.Infinity, min = 220.dp))) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = Spacing.edge, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.heightIn(max = windowShare(0.72f, max = Dp.Infinity, min = PROMPT_LEAST))) {
+                Row(Modifier.saysPrompt().fillMaxWidth().heightIn(min = 44.dp).padding(start = Spacing.edge, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         buildAnnotatedString {
                             withStyle(SpanStyle(color = accent, fontWeight = FontWeight.SemiBold)) { append("Claude Code asks") }
@@ -294,6 +303,8 @@ private fun PromptAnswers(desk: PromptDesk, x: PromptItem, focus: ComposerFocus)
 private fun Choices(desk: PromptDesk, x: PromptItem, onEarly: (Boolean) -> Unit) {
     val p = x.prompt
     val on = x.ready && desk.ui.here && !desk.ui.offline
+    // Something floats over what it asks.
+    val covered = LocalPromptGuard.current.covered
     val lines = remember(p) { p.input.map(::linesOf) }
     val where = desk.where(x)
     // The folder may be said only since all the rest was read.
@@ -304,11 +315,12 @@ private fun Choices(desk: PromptDesk, x: PromptItem, onEarly: (Boolean) -> Unit)
             HoldButton(
                 label = when {
                     desk.ui.offline -> "No connection"
+                    covered -> "A message covers it"
                     !read -> readLabel(p, lines, x::saw)
                     else -> allowLabel(p)
                 },
                 spoken = remember(p, where) { spoken(p, where) },
-                enabled = on && read,
+                enabled = on && read && !covered,
                 danger = deleteLines(p).isNotEmpty(),
                 onHeld = { onEarly(false); desk.allow(x) },
                 onShort = { onEarly(true) },

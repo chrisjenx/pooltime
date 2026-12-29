@@ -56,6 +56,7 @@ import dev.pooltime.ui.components.ComposerFocus
 import dev.pooltime.ui.components.Haptics
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.barHeight
+import dev.pooltime.ui.components.floats
 import dev.pooltime.ui.components.rememberComposerFocus
 import dev.pooltime.ui.components.rememberResizableSplit
 import dev.pooltime.ui.platform.rememberBeingRemade
@@ -326,6 +327,6 @@ fun BoardPanes(snackbar: SnackbarHostState, list: @Composable () -> Unit, detail
         paneExpansionDragHandle = split.handle,
         paneExpansionState = split.state,
     )
-    SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).safeDrawingPadding())
+    SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).safeDrawingPadding().floats())
     }
 }
