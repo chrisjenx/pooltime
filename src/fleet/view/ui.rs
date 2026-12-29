@@ -711,7 +711,7 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         None => DISMISS,
     });
     if let Some(ask) = app.ask.as_ref().filter(|_| app.ask_in()) {
-        return ask.footer(app.ask_has_next(), width.saturating_sub(2));
+        return ask.footer(app.ask_has_next(), width.saturating_sub(2), now);
     }
     if app.peek {
         let keys = if app.reply.is_empty() {

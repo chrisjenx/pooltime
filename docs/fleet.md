@@ -890,11 +890,12 @@ It goes when the cursor or the prompt does. `Tab`, with nothing typed, steps in:
 There is no undo, so nothing is quick by accident:
 
 - Only `Tab` picks an Allow by itself, and only after that half second, which starts again with every other prompt and
-  after a session was open. No letter or number answers. In the box a click on a choice is that choice and `Enter`. `Enter` twice doesn't answer the
-  next prompt as well.
-- A letter, a paste, or any other key that does nothing there takes a picked Allow away, and `Enter` allows nothing
-  right after. So `no, not that` and `Enter` sends nothing: go `↓` to Deny and type it there. A paste that comes as
-  keys, from a terminal that doesn't mark it, allows nothing either.
+  after a session was open. No letter or number answers. In the box a click on a choice is that choice and `Enter`.
+  `Enter` twice doesn't answer the next prompt as well.
+- A letter, a paste, or any other key that does nothing there takes a picked Allow away. So `no, not that` and
+  `Enter` sends nothing. From then on `↓` goes to Deny at once, where you can type it, and `Tab` picks nothing: Allow is
+  one `↑` up from Deny. A paste that comes as keys, from a terminal that doesn't mark it, allows nothing either.
+- An `Enter` that comes too soon, or in one go with another key, sends nothing and says `not sent: enter again`.
 - Allow can't be picked before the last line was on the screen. A window too small for that has no choices.
 - A call that can't be shown whole has no Allow. There are its first lines, how many it has (`lines 1-8 of 60`, with a
   `+` where it was cut), the names of the fields that come after, the way to the session, and Deny.

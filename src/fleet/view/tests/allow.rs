@@ -269,14 +269,15 @@ fn nothing_is_picked_at_the_start_and_nothing_but_a_choice_and_enter_answers() {
     for k in keys.chain(others).chain([KeyCode::Char(' ')]) {
         r.app.status = None;
         assert_eq!(r.key(k), Action::None, "{k:?}");
-        let said = r.app.status_now(r.now).map(|s| s.text.clone());
-        let letter = matches!(k, KeyCode::Char(c) if c != ' ');
-        let hint = letter.then_some("no letter answers: ↓ to Deny, then type why");
-        assert_eq!(said.as_deref(), hint, "{k:?}");
+        if matches!(k, KeyCode::Char(c) if c != ' ') {
+            let hint = "no letter answers: ↓ to Deny, then type why";
+            assert_eq!(r.footer(), hint, "{k:?}");
+        }
         assert_eq!(r.picked(), None, "{k:?}");
         assert!(r.app.peek && r.has("Allow once"), "{k:?}");
     }
-    r.rest();
+    let mut r = Rig::asks(&hook, (100, 40));
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
     r.key(KeyCode::Down);
     let a = r.sent(KeyCode::Enter);
     let want = Answer {
@@ -661,6 +662,12 @@ fn a_call_that_was_cut_is_known_by_its_size_too() {
     assert!(rows.contains("At least 1 line deletes: 2"), "{rows}");
     let rows = rows.replace('\n', " ");
     assert!(rows.contains("Too long to show or check whole here, and something like a password"));
+    // All of it came, though it is almost as large.
+    let r = old(&bash(&format!("{start}{}", "x = 1\n".repeat(5400))));
+    assert!(r.has("lines 1-8 of 5403") && !r.has("5403+") && !r.has("Too long"));
+    // Cut in the middle of a character, and in a field after the first.
+    let input = json!({"a": "API_KEY=FAKE123456", "command": "😀".repeat(9000)});
+    assert!(old(&call("Bash", input)).has("Too long to show or check whole"));
     // By its many fields.
     let mut input = json!({"a": "API_KEY=FAKE123456"});
     for n in 0..80 {
@@ -1694,21 +1701,29 @@ fn words_after_tab_allow_nothing() {
             assert_eq!(r.key(KeyCode::Enter), Action::None, "{what}");
             assert_eq!(r.picked(), None, "{what}");
         }
-        assert!(r.footer().contains("↓"), "{what}: {}", r.footer());
-        // Picked again, it can be allowed.
-        r.key(KeyCode::Tab);
+        // Tab picks nothing any more, here and from the list.
+        for from_list in [false, true] {
+            if from_list {
+                r.key(KeyCode::Esc);
+                r.rest();
+            }
+            r.key(KeyCode::Tab);
+            assert!(r.app.ask_in() && r.picked().is_none(), "{what}");
+            assert_eq!(r.key(KeyCode::Enter), Action::None, "{what}");
+        }
+        // ↓ is Deny, and Allow is over that.
+        r.key(KeyCode::Down);
+        assert!(r.picked().unwrap().starts_with("Deny"), "{what}");
+        r.key(KeyCode::Up);
         assert!(r.sent(KeyCode::Enter).allow, "{what}");
     };
-    for words in ["n", "y", "no, use the branch", "1", " "] {
+    for words in ["n", "y", "no, use the branch", "1"] {
         let mut r = stepped();
         for a in r.types(words, Some(60)) {
             assert_eq!(a, Action::None);
         }
-        if words != " " {
-            let hint = "no letter answers: ↓ to Deny, then type why";
-            assert_eq!(r.footer(), hint, "{words}");
-            r.app.status = None;
-        }
+        let hint = "no letter answers: ↓ to Deny, then type why";
+        assert_eq!(r.footer(), hint, "{words}");
         nothing(&mut r, words);
     }
     for text in ["no, use the branch", "no\n", "\t\n", ""] {
@@ -1716,7 +1731,6 @@ fn words_after_tab_allow_nothing() {
         assert_eq!(r.app.paste(text, r.now), Action::None);
         assert_eq!(r.footer(), "not pasted: ↓ to Deny, then paste");
         assert!(r.app.input.text.is_empty());
-        r.app.status = None;
         nothing(&mut r, text);
     }
     // Other keys that do nothing there.
@@ -1726,6 +1740,7 @@ fn words_after_tab_allow_nothing() {
         plain(KeyCode::Left),
         plain(KeyCode::F(5)),
         plain(KeyCode::PageDown),
+        plain(KeyCode::Char(' ')),
         KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
         KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -1740,7 +1755,122 @@ fn words_after_tab_allow_nothing() {
     }
 }
 
-/// A paste comes as keys where the terminal doesn't mark it.
+/// What the hint says is what happens: ↓ goes to Deny, and then the line says what Enter does.
+#[test]
+fn after_a_letter_or_a_paste_the_first_down_is_deny() {
+    let thirty = (1..=30).map(|n| format!("rm -rf dist/{n}"));
+    let thirty = thirty.collect::<Vec<_>>().join("\n");
+    // Short, long and read to its end, and long with more to read.
+    for (command, height, read) in [
+        ("rm -rf dist", 40, true),
+        (&thirty, 24, true),
+        (&thirty, 24, false),
+    ] {
+        for how in ["n", "marked paste", "paste as keys"] {
+            for up in [0, 1, 2] {
+                let mut r = beside(&bash(command), (49, height));
+                r.rest();
+                r.key(KeyCode::Tab);
+                for _ in 0..60 {
+                    if read && r.picked().is_none() {
+                        r.key(KeyCode::Tab);
+                    }
+                }
+                assert_eq!(r.picked().is_some(), read, "{}", r.screen());
+                r.now += Duration::from_millis(600);
+                match how {
+                    "n" => drop(r.key(KeyCode::Char('n'))),
+                    "marked paste" => drop(r.app.paste("no, use the branch\n", r.now)),
+                    _ => drop(r.types("no, use the branch\n", None)),
+                }
+                assert!(r.footer().contains("↓ to Deny"), "{how}: {}", r.footer());
+                // Scrolled back, too.
+                for _ in 0..up {
+                    r.app.ask_wheel(-1);
+                    r.screen();
+                }
+                r.key(KeyCode::Down);
+                let picked = r.picked();
+                assert_eq!(picked.as_deref().map(|p| &p[..4]), Some("Deny"), "{how}");
+                let line = r.footer();
+                assert!(
+                    line.starts_with("enter to deny · or type why"),
+                    "{how}: {line}"
+                );
+                r.now += Duration::from_millis(100);
+                assert!(!r.sent(KeyCode::Enter).allow, "{how}");
+            }
+        }
+    }
+    // Reading on goes with the other keys.
+    let mut r = beside(&bash(&thirty), (49, 24));
+    r.rest();
+    r.key(KeyCode::Tab);
+    r.key(KeyCode::Char('n'));
+    r.now += Duration::from_secs(7);
+    assert_eq!(r.footer(), "↓ deny · space to read on · → open · esc");
+    for _ in 0..9 {
+        r.key(KeyCode::Char(' '));
+    }
+    assert!(r.has("of 30") && r.footer().starts_with("↓ deny · →"));
+    r.key(KeyCode::Down);
+    r.key(KeyCode::Up);
+    assert!(r.picked().unwrap().starts_with("Allow once, with the 30"));
+}
+
+/// An Enter that is refused says so, but not one that is a part of a paste.
+#[test]
+fn an_enter_that_comes_too_soon_says_so() {
+    let hook = bash("rm -rf dist");
+    let said = "not sent: enter again";
+    // In one go with the key before it.
+    for k in [KeyCode::Tab, KeyCode::Down] {
+        let mut r = Rig::asks(&hook, (49, 40));
+        r.press(k);
+        assert_eq!(r.key(KeyCode::Enter), Action::None);
+        assert_eq!(r.footer(), said);
+        assert!(r.sent(KeyCode::Enter).allow);
+        assert!(!r.screen().contains(said));
+    }
+    // Before it stood there for half a second.
+    let mut r = beside(&hook, (49, 40));
+    r.screen();
+    r.now += Duration::from_millis(100);
+    for k in [KeyCode::Tab, KeyCode::Down] {
+        r.key(k);
+    }
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+    assert_eq!(r.footer(), said);
+    // Another key: the line says again what Enter does.
+    r.key(KeyCode::Down);
+    assert!(r.footer().starts_with("enter to deny"), "{}", r.footer());
+    // Right after a letter.
+    let mut r = Rig::asks(&hook, (49, 40));
+    for k in [KeyCode::Char('n'), KeyCode::Down, KeyCode::Up] {
+        r.key(k);
+    }
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+    assert_eq!(r.footer(), said);
+    // With letters it is a paste.
+    for text in [
+        "\tno, use the branch\n",
+        "\tno\t\n",
+        "\t\tno\n",
+        "\t\nno\n",
+        "no\n",
+    ] {
+        for apart in [None, Some(5)] {
+            if apart.is_some() && text.contains("\t\n") && !text.contains("no\t") {
+                continue;
+            }
+            let mut r = Rig::asks(&hook, (49, 40));
+            r.types(text, apart);
+            assert!(!r.screen().contains(said), "{text:?} {apart:?}");
+        }
+    }
+}
+
+/// Typed slowly by hand, or a paste that comes as keys where the terminal doesn't mark it.
 #[test]
 fn a_paste_that_comes_as_keys_allows_nothing() {
     let hook = bash("rm -rf dist");
@@ -1754,7 +1884,7 @@ fn a_paste_that_comes_as_keys_allows_nothing() {
         "\t\tno\t\n",
     ] {
         // All at once, and in pieces with a frame after each key: then two keys alone are Tab, Enter.
-        for apart in [None, Some(1), Some(20)] {
+        for apart in [None, Some(1), Some(20), Some(300)] {
             for inside in [false, true] {
                 if apart.is_some() && text == "\t\n" {
                     continue;

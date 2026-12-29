@@ -7,7 +7,8 @@
 //! There is no undo, so nothing here is quick by accident: only Tab picks an Allow by itself, and only
 //! where all of the call was on the screen for a while. Otherwise nothing is picked at first, and Enter
 //! alone does nothing. No letter answers, and one takes a picked Allow away: words that were meant for
-//! the session must not end in a yes ([`App::ask_stray`]). Allow can be picked only once all of the call was drawn. In
+//! the session must not end in a yes ([`App::ask_stray`]). After one ↓ goes to Deny, as the line under
+//! the box says, and Tab picks nothing. Allow can be picked only once all of the call was drawn. In
 //! the box what is on the screen never makes way for another prompt but after the owner's own answer
 //! or Enter. An answer goes to the very prompt that was drawn. What came of it is said in one line, and
 //! never more than is known.
@@ -24,7 +25,7 @@ use super::app::{Action, App};
 use super::input::Input;
 use super::model::{plain, RowId, ViewMode};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
-use crate::fleet::prompt::{joins, only_spelled, seen, MAX_FIELDS, MAX_WORDS};
+use crate::fleet::prompt::{joins, only_spelled, seen, MAX_FIELDS, MAX_SHOWN, MAX_WORDS};
 use crate::fleet::proto::{
     capability, server_capability, FleetSession, PermissionPrompt, PromptField, PromptGap,
     PromptType, SessionInfo, SessionState, SessionStatus, HINT_BLANK_RUN, HINT_ODD,
@@ -34,6 +35,8 @@ use crate::util::human_duration;
 /// For this long after a prompt was first drawn nothing answers it: a key or click then was meant for
 /// what was there before.
 const SETTLE: Duration = Duration::from_millis(500);
+/// How long a hint stands in the line under the box.
+const HINT: Duration = Duration::from_secs(6);
 /// How long the list's cursor rests on a session before what it asks is fetched.
 const REST: Duration = Duration::from_millis(150);
 /// How long a fetch holds up the next one, at the most: the client gives up on it by then.
@@ -52,13 +55,13 @@ const FIRST: usize = 8;
 const WORDS: usize = 4;
 /// The fewest columns: an Allow has to say what it holds.
 const NARROW: usize = 34;
-/// From this size on, in bytes, a call may have been cut: that happens at 32 KB, names and all.
-const CUT_FROM: usize = 30_000;
 /// What stands for a password that is hidden.
 const MASK: &str = "•••";
 /// To someone who typed right away, a no most likely.
 const HOW_TO_DENY: &str = "no letter answers: ↓ to Deny, then type why";
 const HOW_TO_PASTE: &str = "not pasted: ↓ to Deny, then paste";
+/// To someone whose `Enter` came too soon.
+const NOT_SENT: &str = "not sent: enter again";
 /// What a session at a permission prompt waits for, as Claude Code says it.
 const AT_A_PROMPT: &str = "permission prompt";
 
@@ -182,8 +185,13 @@ struct Call {
     sent: Option<(Choice, Instant)>,
     /// When a key or paste came last that does nothing here ([`App::ask_stray`]).
     stray: Option<Instant>,
-    /// A key came since the last frame.
+    /// One of those may have been meant as words: a yes takes an ↑ from Deny from now on.
+    worded: bool,
+    /// A key came since the last frame, and a letter.
     keyed: Cell<bool>,
+    lettered: Cell<bool>,
+    /// What the line under the box says first, for a moment, and since when.
+    hint: Option<(&'static str, Instant)>,
     /// The first unit in sight ([`Row::from`]).
     top: usize,
     drawn: Drew,
@@ -358,11 +366,14 @@ struct Part {
 }
 
 /// Whether only a part of the call may be here. Of one with something hidden in it an agent of 1.78
-/// gives only that as the reason; its size tells then.
+/// gives only that as the reason. Its size tells then: all that is shown fills the room for it, but for
+/// what is left of a character.
 fn cut(p: &PermissionPrompt) -> bool {
-    let size: usize = p.input.iter().map(|f| f.text.len()).sum();
-    !p.allowable
-        && (p.gap == Some(PromptGap::Cut) || size > CUT_FROM || p.input.len() >= MAX_FIELDS)
+    let fields = p.input.iter().map(|f| f.name.len() + f.text.len());
+    let agent = p.agent.as_ref().map_or(0, String::len);
+    let size = p.tool.len() + p.cwd.len() + agent + fields.sum::<usize>();
+    let full = size + 3 >= MAX_SHOWN || p.input.len() >= MAX_FIELDS;
+    !p.allowable && (p.gap == Some(PromptGap::Cut) || full)
 }
 
 fn body(p: &PermissionPrompt) -> Body {
@@ -563,7 +574,10 @@ impl Call {
             words: Input::default(),
             sent: None,
             stray: None,
+            worded: false,
             keyed: Cell::default(),
+            lettered: Cell::default(),
+            hint: None,
             top: 0,
             drawn: Drew::default(),
         }
@@ -1292,6 +1306,7 @@ impl Ask {
         };
         at.size.set(size);
         call.keyed.set(false);
+        call.lettered.set(false);
         at.since.set(at.since.get().or(Some(now)));
         // What the session says comes last there, so what was read before it still counts.
         at.all_in_body.set(says);
@@ -1314,7 +1329,7 @@ impl Ask {
     }
 
     /// The hint line under the box: always what Enter would do.
-    pub fn footer(&self, next: bool, width: usize) -> String {
+    pub fn footer(&self, next: bool, width: usize, now: Instant) -> String {
         // The longest of these that fits: what is said first counts most.
         let fit = |first: &str, more: &[&str]| {
             let all = |more: &[&str], open: &str| {
@@ -1339,8 +1354,16 @@ impl Ask {
         if call.sent.is_some() {
             return "sent… · esc to close".into();
         }
+        if let Some((hint, at)) = call.hint {
+            if now.saturating_duration_since(at) < HINT {
+                return hint.into();
+            }
+        }
         match call.pick.get() {
-            None if !call.prompt.allowable => fit("↓ deny", &[]),
+            None if call.worded && call.prompt.allowable && !call.read() => {
+                fit("↓ deny", &["space to read on"])
+            }
+            None if call.worded || !call.prompt.allowable => fit("↓ deny", &[]),
             None if !call.read() && call.drawn.since.get().is_some() => {
                 fit("↓ to read on", &["↑ deny"])
             }
@@ -1554,7 +1577,7 @@ impl App {
             at.is_some_and(|at| now.saturating_duration_since(at) >= SETTLE)
         };
         if call.can(Choice::Allow) {
-            if long(&call.drawn.full) {
+            if long(&call.drawn.full) && !call.worded {
                 call.pick.set(Some(Choice::Allow));
             }
         } else if long(&call.drawn.since) {
@@ -1802,16 +1825,34 @@ impl App {
         if self.ask_in() {
             if let Some(call) = self.ask.as_mut().and_then(Ask::call_mut) {
                 call.stray(now);
+                call.worded = true;
             }
         }
     }
 
     /// After any key but `Enter`: the next frame shows first what it did.
     pub(super) fn ask_after(&mut self, key: KeyEvent) {
-        if key.code != KeyCode::Enter && self.ask_in() {
-            if let Some(call) = self.ask.as_ref().and_then(Ask::call) {
-                call.keyed.set(true);
-            }
+        if key.code == KeyCode::Enter || !self.ask_in() {
+            return;
+        }
+        let Some(call) = self.ask.as_mut().and_then(Ask::call_mut) else {
+            return;
+        };
+        call.keyed.set(true);
+        if matches!(key.code, KeyCode::Char(c) if c != ' ') {
+            call.lettered.set(true);
+        }
+        // With one picked the line says what `Enter` does.
+        if call.pick.get().is_some() {
+            call.hint = None;
+        }
+    }
+
+    /// Say `hint` under the box for a moment.
+    fn ask_hint(&mut self, hint: &'static str, now: Instant) {
+        if let Some(call) = self.ask.as_mut().and_then(Ask::call_mut) {
+            call.hint = Some((hint, now));
+            self.status = None;
         }
     }
 
@@ -1846,6 +1887,11 @@ impl App {
             }
             KeyCode::Down if deny && call.words.down(words) => {}
             KeyCode::Up if deny && call.words.up(words) => {}
+            // As the hint says, also where there is more to read.
+            KeyCode::Down if call.worded && call.pick.get().is_none() => {
+                call.pick.set(Some(Choice::Deny));
+            }
+            KeyCode::Tab if call.worded && call.pick.get().is_none() => {}
             KeyCode::Down | KeyCode::Tab if call.pick.get().is_none() && call.scroll(1) => {}
             KeyCode::Up if call.pick.get().is_none() && call.scroll(-1) => {}
             KeyCode::Down | KeyCode::Tab => call.step(true),
@@ -1870,8 +1916,16 @@ impl App {
             }
             KeyCode::Enter if deny && call.words.continue_line() => {}
             KeyCode::Enter => {
-                let pick = call.pick.get().filter(|_| call.enters(now));
-                return Some(pick.map_or(Action::None, |c| self.ask_choose(c, now)));
+                let Some(pick) = call.pick.get() else {
+                    return Some(Action::None);
+                };
+                if call.enters(now) && call.settled(now) {
+                    return Some(self.ask_choose(pick, now));
+                }
+                // One of a paste isn't the owner's.
+                if !call.lettered.get() {
+                    self.ask_hint(NOT_SENT, now);
+                }
             }
             KeyCode::Char(c) if deny && !ctrl && !alt => {
                 if call.words.text.chars().count() < MAX_WORDS {
@@ -1880,7 +1934,7 @@ impl App {
             }
             _ if deny => drop(self.edit_key(key)),
             KeyCode::Char(c) if !ctrl && !alt && c != ' ' => {
-                self.set_status(HOW_TO_DENY, false, now);
+                self.ask_hint(HOW_TO_DENY, now);
             }
             _ => {}
         }
@@ -1975,7 +2029,7 @@ impl App {
             return false;
         };
         if words.is_none() && open {
-            self.set_status(HOW_TO_PASTE, false, now);
+            self.ask_hint(HOW_TO_PASTE, now);
             return true;
         }
         if let Some(words) = words {
