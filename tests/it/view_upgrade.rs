@@ -235,8 +235,9 @@ async fn keys_pressed_meanwhile_reach_the_new_version() {
         i.v.read();
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // ctrl+c, which would end a program on a terminal that isn't raw, then a paste of two lines,
-    // which would send the first if it weren't marked as one.
+    // The terminal still marks a paste as one, or its line ends would send it.
+    assert!(i.v.screen.screen().bracketed_paste());
+    // ctrl+c, which would end a program on a terminal that isn't raw, then a paste.
     i.v.keys(b"\x03\x1b[200~line one\nline two\x1b[201~");
     i.v.shows(LINE).await;
     i.v.shows("line two").await;

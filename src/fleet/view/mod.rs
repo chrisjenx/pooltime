@@ -242,8 +242,8 @@ impl Screen {
         }
         let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
-        if kept && enhanced {
-            // That version's; this one asks for its own.
+        if kept {
+            // That version's, also when the terminal didn't answer this one, which asks for its own.
             execute!(out, PopKeyboardEnhancementFlags)?;
         }
         enhance_keys(true);
