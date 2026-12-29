@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.79.0](https://github.com/chrisjenx/pooltime/compare/v1.78.0...v1.79.0) (2026-12-29)
+
+
+### Features
+
+* **fleet:** a project's assistant hears of its abandoned worktrees ([#523](https://github.com/chrisjenx/pooltime/issues/523)) ([bada7bb](https://github.com/chrisjenx/pooltime/commit/bada7bbb6cc1859d73281ff7794fc21d4aff95de))
+* **fleet:** sessions wait on GitHub's events instead of polling CI ([#528](https://github.com/chrisjenx/pooltime/issues/528)) ([713c9f9](https://github.com/chrisjenx/pooltime/commit/713c9f9bcba2e5216b476dcad2430791b2c5aaeb))
+
+
+### Bug Fixes
+
+* **fleet:** three tests no longer depend on how busy the machine is ([#531](https://github.com/chrisjenx/pooltime/issues/531)) ([347a6d0](https://github.com/chrisjenx/pooltime/commit/347a6d0037383f07ae431061051e301a3bf1c2d7))
+
 ## [1.78.0](https://github.com/chrisjenx/pooltime/compare/v1.77.0...v1.78.0) (2026-12-28)
 
 

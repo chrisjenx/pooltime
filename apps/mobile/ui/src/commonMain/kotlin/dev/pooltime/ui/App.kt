@@ -14,6 +14,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import dev.pooltime.ui.components.rememberHaptics
+import dev.pooltime.core.repo.NewsReader
+import dev.pooltime.ui.components.Cue
+import dev.pooltime.ui.components.LocalNewsReader
+import dev.pooltime.ui.components.NewsVisuals
+import dev.pooltime.ui.components.readsNews
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import dev.pooltime.ui.theme.Spacing
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
@@ -38,6 +46,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.NavEntry
@@ -126,6 +136,12 @@ private fun Main() {
     val settings by koinInject<SettingsRepository>().settings.collectAsStateWithLifecycle()
     val askPermission = rememberNotificationPermission()
     LaunchedEffect(waiting) { waiting.start() }
+    // Whether the owner has seen a session's news: while the app is in front, by what they touch.
+    val reader = koinInject<NewsReader>()
+    LifecycleResumeEffect(reader) {
+        reader.front(true)
+        onPauseOrDispose { reader.front(false) }
+    }
     // In the foreground a session that starts waiting gets no system notification: a tick and a
     // short banner over the screen instead (none for the session on screen).
     val cue = remember { SnackbarHostState() }
@@ -137,6 +153,30 @@ private fun Main() {
             launch {
                 val r = cue.showSnackbar(alert.cue, actionLabel = "Open", withDismissAction = true, duration = SnackbarDuration.Short)
                 if (r == SnackbarResult.ActionPerformed) nav = nav.openSession(alert.sessionId)
+            }
+        }
+    }
+    // News of another session, unless its row is on screen: the same banner, after any other.
+    LaunchedEffect(waiting) {
+        waiting.news.collect { news ->
+            snapshotFlow { cue.currentSnackbarData }.first { it == null }
+            fun unseen(st: dev.pooltime.core.repo.SessionsState) =
+                st.snapshot?.let { it.sessions + it.offlineSessions }?.firstOrNull { it.sessionId == news.sessionId }?.news?.let { !it.seen && it.at == news.at } == true
+            if (!unseen(sessions.state.value) || waiting.viewing == news.sessionId || news.sessionId in reader.listed) return@collect
+            haptics.confirm()
+            coroutineScope {
+                // Seen in another view meanwhile: it goes.
+                val seen = launch {
+                    val shown = snapshotFlow { cue.currentSnackbarData }.first { (it?.visuals as? NewsVisuals)?.news == news }
+                    sessions.state.first { !unseen(it) }
+                    shown?.dismiss()
+                }
+                val r = cue.showSnackbar(NewsVisuals(news))
+                seen.cancel()
+                if (r == SnackbarResult.ActionPerformed) {
+                    reader.saw(news.sessionId, news.at)
+                    nav = nav.openSession(news.sessionId)
+                }
             }
         }
     }
@@ -290,9 +330,11 @@ private fun Main() {
     // screen carries the switcher under it (TabFrame), on a phone and beside a session alike.
     // The list and the detail side by side get a handle between them to drag (and double tap).
     val split = rememberResizableSplit()
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
-        SnackbarHost(cue, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp).testTag(WAITING_CUE))
+    CompositionLocalProvider(LocalNewsReader provides reader) {
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).readsNews(reader)) {
+            AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
+            SnackbarHost(cue, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp).testTag(WAITING_CUE)) { Cue(it) }
+        }
     }
 }
 

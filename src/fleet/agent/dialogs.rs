@@ -470,10 +470,18 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
                 super::prompts::serve(&prompts, asked, &hook, &write, &mut read, ways).await;
             }
         };
-        // In the same task: an agent that hangs is silent.
+        // In the same task: an agent that hangs is silent. The first beat, "the agent takes this
+        // one", goes out before anything else, not only when the look at the files is slow enough:
+        // what the agent says must not depend on timing.
+        if write.lock().await.write_all(b"\n").await.is_err() {
+            return;
+        }
         let beats = async {
-            while write.lock().await.write_all(b"\n").await.is_ok() {
+            loop {
                 tokio::time::sleep(BEAT).await;
+                if write.lock().await.write_all(b"\n").await.is_err() {
+                    break;
+                }
             }
         };
         tokio::select! {

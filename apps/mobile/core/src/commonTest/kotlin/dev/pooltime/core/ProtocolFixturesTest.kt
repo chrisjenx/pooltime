@@ -10,6 +10,7 @@ import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.JoinCode
 import dev.pooltime.core.proto.JoinResponse
 import dev.pooltime.core.proto.NeedsYou
+import dev.pooltime.core.proto.SessionNews
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
@@ -18,6 +19,7 @@ import dev.pooltime.core.vm.Started
 import dev.pooltime.core.vm.suggestionText
 import dev.pooltime.core.vm.weightLine
 import dev.pooltime.core.sessions.Group
+import dev.pooltime.core.sessions.counts
 import dev.pooltime.core.sessions.flagLine
 import dev.pooltime.core.sessions.groupOf
 import dev.pooltime.core.sessions.OfflineMark
@@ -108,6 +110,19 @@ class ProtocolFixturesTest {
         assertEquals(NeedsYou("Send feedback on the cart mock", blocked = true, FlagSource.Shell, "b1", since = 1796071376760), flagged[1].needsYou)
         assertEquals("Plug in your iPhone · still working", flagLine(flagged[0], true)?.let { it.text + it.tail })
         assertTrue(flagged.all { groupOf(it) == Group.NeedsInput })
+    }
+
+    @Test
+    fun snapshotNewsParses() {
+        val told = snap.sessions.filter { it.news != null }.associate { it.name to it.news }
+        assertEquals(
+            mapOf(
+                "add dark mode" to SessionNews("Dark mode is on your phone", at = 1796073416760000, seen = true),
+                "fan out review" to SessionNews("The first half is reviewed · Two findings so far", at = 1796073656760000),
+            ),
+            told,
+        )
+        assertEquals(1, counts(snap).news)
     }
 
     @Test

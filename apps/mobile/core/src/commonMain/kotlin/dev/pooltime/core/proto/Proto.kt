@@ -229,6 +229,16 @@ data class NeedsYou(
     val since: Long = 0,
 )
 
+/** What a session last told its owner, until it has something newer ([FleetSession.news]). */
+@Serializable
+data class SessionNews(
+    /** One line: all the owner has not seen yet, the newest first (` · ` between them); once seen, the last. */
+    val text: String = "",
+    /** Unix microseconds: when the newest was told. What names it when it was seen. */
+    val at: Long = 0,
+    val seen: Boolean = false,
+)
+
 /** The session whose board has what another one waits for: the server's to say. */
 @Serializable
 data class With(
@@ -308,6 +318,8 @@ data class FleetSession(
     @SerialName("model_info") val modelInfo: ModelInfo? = null,
     /** What it needs its owner to do; null when nothing, and from older servers. */
     @SerialName("needs_you") val needsYou: NeedsYou? = null,
+    /** What it last told its owner; null when it has something newer, and from older servers. */
+    val news: SessionNews? = null,
     /** The questions it keeps for its owner; null when it publishes no board, and from older agents. */
     val board: dev.pooltime.core.board.BoardInfo? = null,
     /** The flag taken off [needsYou] because it was dismissed here, while the server still lists it. */

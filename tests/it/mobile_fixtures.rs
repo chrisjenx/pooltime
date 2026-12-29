@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use pooltime::fleet::proto::{
     capability, model_change, Activity, ActivityKind, CommandInfo, CommandResult, FlagSource,
     FleetSession, Load, MachineInfo, MachineRole, ModelInfo, NeedsYou, PendingModel, Placement,
-    PrBadge, PrInfo, ProfileInfo, Repo, Resources, RolloutStatus, SessionInfo, SessionState,
-    SessionStatus, Snapshot, UpdateProblem, WorktreeInfo,
+    PrBadge, PrInfo, ProfileInfo, Repo, Resources, RolloutStatus, SessionInfo, SessionNews,
+    SessionState, SessionStatus, Snapshot, UpdateProblem, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -398,6 +398,17 @@ fn snapshot() -> Snapshot {
         kind: ActivityKind::Background,
         label: "waiting on 2 subagents".into(),
         ..Activity::default()
+    });
+    // It told its owner something meanwhile, which they have not seen; `done` did too, and they have.
+    background.info.news = Some(SessionNews {
+        text: "The first half is reviewed · Two findings so far".into(),
+        at: (T - 2 * MIN) * 1000,
+        seen: false,
+    });
+    done.info.news = Some(SessionNews {
+        text: "Dark mode is on your phone".into(),
+        at: (T - 6 * MIN) * 1000,
+        seen: true,
     });
 
     // Claude Code says working, but nothing runs and its transcript has gone quiet.
