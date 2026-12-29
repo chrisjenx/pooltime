@@ -62,9 +62,10 @@ can find something:
   checks on Linux only; `scripts/ci-needs-macos.sh` has the list, and everything not on it runs on
   macOS too.
 - For a pull request, macOS leaves out the tests of parts that are the same on every system (the
-  view's screens, the Assistant, push and the API translation, among others); Linux runs them. The list is
-  `profile.ci-macos` in `.config/nextest.toml`. On `main`, macOS runs every test, so a failure only
-  macOS shows in a listed part comes up there, before the release.
+  view's screens, the Assistant, push and the API translation, among others); Linux runs them. The
+  list is `profile.ci-macos` in `.config/nextest.toml`. Clippy leaves out the test code there. On
+  `main`, macOS runs every test and lints everything, so what only macOS shows in those parts comes
+  up there, before the release.
 - On `main`, a macOS check that still waits gives way to a newer merge's, and shows as cancelled;
   the newer one tests both. Before merging the release pull request, see that the macOS check of the
   newest commit on `main` that has one is green (a release or docs commit has none), and that the
@@ -244,6 +245,7 @@ it is read by every session, in every project.
 | Fleet MCP instructions and tool descriptions | `src/fleet/server/routes/fleet_mcp.rs` |
 | Pool MCP instructions | `src/mcp/mod.rs` |
 | Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
+| Notices of the fleet server (abandoned worktrees) | `about_worktrees`, `src/fleet/server/notices.rs` |
 | Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) |
 
 Installed copies of the fleet rule and the guard rules are upgraded only from texts pooltime

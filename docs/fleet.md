@@ -738,6 +738,27 @@ asks, and works while its machine is offline. The
 The phone gets one push for a new flag, and up to three reminders, only while the session has nothing else to do
 ([push.md](push.md#flags-and-news)).
 
+### What a session last told you
+
+An agent tells you something with Claude Code's `PushNotification` tool ([push.md](push.md#flags-and-news)). That
+is then the text of its session's row, bright, on up to two lines, until you have seen it:
+
+```
+  Working
+  ✻ search index   waiting on 2 subagents · Half of the index is rebuilt                  mini-2   1h
+  ✻ photo upload   The test build is on your phone, you can try it now                    mini-1  50m
+```
+
+A question, a flag or anything else the row has to say keeps its first line, and the news goes under it. The header
+counts the sessions with news you have not seen (`2 news`), offline ones too, but no automated ones. The peek (`Space`)
+has all of it. While a session is open, the news of another shows on its bottom row, after that session's name, and its
+own without one; one at a time.
+
+It counts as seen when you open its session, or when all of it was on screen, in the window you use, and you press a
+key there 5 seconds or more after it came up. Another session's text that is cut (`…`) never counts: after such a
+key, there or in the list, it is off the bottom row, and it stays bright in the list. Once seen it is grey, on one line, in every view and the app, and no phone gets
+it. It makes way for something newer: a question, a flag, other news, the session's result, or your next prompt.
+
 A session shows one flag at a time: its agent's first, then a waiting shell's. An agent can raise a
 dismissed flag again. A shell's stays away for that shell. When the agent's is settled, replaced or dismissed,
 that of a shell running behind it shows once no other covers it. The two often say the same in other words, so it is
@@ -4776,6 +4797,25 @@ limit. A pinned
 session keeps its worktree. The session stays listed, and its row says
 `worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their limit.
 
+**Abandoned worktrees.** One in a `.claude/worktrees/` that no session has, that nobody changed
+anything in for a day, and that holds something cleanup never deletes (uncommitted changes, commits on
+a detached HEAD, a paused rebase, a `.env`) needs someone to look. The fleet server tells the project's
+assistant session of it: what each one is, where, and what it holds. The assistant finds out what it is,
+saves what is worth keeping and removes the rest; unsaved work it never throws away without asking you.
+
+- A project's assistant is the one session whose live board ([`manages`](#a-sessions-board)) looks
+  after sessions of that GitHub repo in its own profile, wherever it works itself. With none (its board
+  is older than 10 minutes, or it looks after nobody there now), or more than one, nobody is told:
+  `pooltime agent cleanup --dry-run` on the machine lists them.
+- It hears of a project's worktrees at most once a day, of ten at a time, and of each one once unless
+  something in it changed. Only while it runs and neither works nor waits for you: a notice never wakes
+  or restarts a session. The notice is marked as pooltime's, never as yours, and being told of a worktree
+  doesn't make it the assistant's. What was told is kept in `fleet.db`.
+- Nobody hears of a machine's worktrees while cleanup is off there: which sessions have them isn't looked
+  up then. Nor does an assistant in a profile whose `crossSessionInbound` isn't `accept`.
+- A process that works in one (an editor, a dev server) doesn't count as somebody using it here; the
+  notice asks the assistant to check for that before it removes one.
+
 **No-project folders** (`@home`): only direct children of `sessions_root` that carry a
 `.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a
 `sessions_root` that is a symlink is left alone). A folder goes to `sessions_root/.trash/` when its
@@ -6260,7 +6300,8 @@ and the conversation, nothing else), how to show you a file (left in the worktre
 machine and linked by its full path, in a type both the app and the view open, never copied to
 your laptop), keys (a missing one: ask you,
 then add it on your laptop through the tunnel, the value on stdin, for you to approve with Touch
-ID), sign-ins, sessions, headless tools, cleaning up, and other machines. In a shared folder,
+ID), sign-ins, sessions, headless tools, waiting on GitHub's events rather than polling (every
+session shares your account's hourly limits), cleaning up, and other machines. In a shared folder,
 upgrade the machines together when a release changes the text: an older pooltime takes the newer text for
 one it wrote and puts its own back, until every machine has the new one. A new pooltime brings
 its newer text while the file still holds text
@@ -7121,8 +7162,8 @@ An agent sends the server, and the server passes to every view:
 - for each session: name, folder, project, state, the row summary and the question it asks, what it
   [needs you for](#sessions-that-need-you-while-they-work), the title and number of open questions of
   its [board](#a-sessions-board) and that file's path, PR numbers, links and check status, colour, branch and times;
-- the message of a session's `PushNotification` call, for your phone; the server keeps it in `fleet.db` until
-  it has gone there.
+- the message of a session's `PushNotification` call, for its row and your phone; the server keeps it in `fleet.db`
+  until something newer takes its place, and for up to a week until it has gone to the phone.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names
   of the files left out of the pack (never their contents).
 

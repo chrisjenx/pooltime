@@ -297,6 +297,11 @@
         "effort": "low",
         "model_flag": "opus",
         "effort_fixed_by": "CLAUDE_CODE_EFFORT_LEVEL"
+      },
+      "news": {
+        "text": "Dark mode is on your phone",
+        "at": 1796073416760000,
+        "seen": true
       }
     },
     {
@@ -545,6 +550,11 @@
       "activity": {
         "kind": "background",
         "label": "waiting on 2 subagents"
+      },
+      "news": {
+        "text": "The first half is reviewed · Two findings so far",
+        "at": 1796073656760000,
+        "seen": false
       }
     },
     {

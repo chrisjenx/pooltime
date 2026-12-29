@@ -45,6 +45,9 @@ data class WaitingAlert(
     val cue: String get() = "$title needs you" + what?.let { ": $it" }.orEmpty()
 }
 
+/** News a session has just told, for the banner over another screen. [at] names it ([dev.pooltime.core.proto.SessionNews.at]). */
+data class NewsAlert(val sessionId: String, val name: String, val text: String, val at: Long)
+
 /** The group (Android) / thread (iOS) of notifications not tied to a profile, as the server names it. */
 const val DEFAULT_GROUP = "pooltime"
 
@@ -264,11 +267,42 @@ class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
 }
 
 /**
+ * Turns the stream of snapshots into news that has just come: not seen anywhere, and newer than the
+ * last of its session. The first snapshot only sets the baseline.
+ */
+class NewsWatcher {
+    /** When the last news of each session was told, also of one that is away. */
+    private var known: Map<String, Long>? = null
+
+    fun next(snap: Snapshot): List<NewsAlert> {
+        val before = known
+        val now = HashMap(before.orEmpty())
+        val told = mutableListOf<NewsAlert>()
+        for (s in snap.sessions + snap.offlineSessions) {
+            val news = s.news ?: continue
+            if (news.at <= (before?.get(s.sessionId) ?: -1)) continue
+            now[s.sessionId] = news.at
+            if (before != null && !news.seen && s.automated == null && news.text.isNotBlank()) {
+                told += NewsAlert(s.sessionId, nameOf(s), news.text, news.at)
+            }
+        }
+        known = now
+        return told
+    }
+
+    fun reset() {
+        known = null
+    }
+}
+
+private fun nameOf(s: FleetSession) = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
+
+/**
  * The alert for [s]: what its new [flag] asks for (as the server's push says it), else its question,
  * or how many stand on its [board].
  */
 fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null, board: Boolean = false): WaitingAlert {
-    val name = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
+    val name = nameOf(s)
     // `needs` is the question itself; `waiting_for` only says what kind of answer. Of a permission
     // prompt only the tool is named: never what it is to do.
     val what = if (atPrompt(s)) "Asks for a permission" + s.needs?.let(::toolOf)?.let { ": $it" }.orEmpty() else s.needs?.takeIf { it.isNotBlank() } ?: when (s.waitingFor) {
@@ -339,11 +373,17 @@ class WaitingNotifications(
     ) : this(sessions.state, { settings.settings.value.let { it.notifications && it.notify.needsInput } }, notifier, scope)
 
     private val watcher = WaitingWatcher()
+    private val newsWatcher = NewsWatcher()
     private var job: Job? = null
     private val cues = MutableSharedFlow<WaitingAlert>(extraBufferCapacity = 8)
 
     /** A session started waiting while the app is on screen (not the one open): a cue, not a notification. */
     val inApp: SharedFlow<WaitingAlert> = cues.asSharedFlow()
+
+    private val told = MutableSharedFlow<NewsAlert>(extraBufferCapacity = 8)
+
+    /** News that came while the app is on screen, of a session that isn't open. Never a notification from here: the server's push is that. */
+    val news: SharedFlow<NewsAlert> = told.asSharedFlow()
 
     /** The session on screen, if any: no notification for it. */
     @kotlin.concurrent.Volatile
@@ -370,6 +410,7 @@ class WaitingNotifications(
                     is Signal.Fresh -> {
                         val snap = sig.snapshot
                         val (started, ended) = watcher.next(snap)
+                        val news = newsWatcher.next(snap)
                         ended.forEach(notifier::clear)
                         val shown = foreground.value
                         if (shown && sweep) {
@@ -379,7 +420,11 @@ class WaitingNotifications(
                         if (!notificationsOn()) return@collect
                         val fresh = started.filter { it.sessionId != viewing }
                         when {
-                            shown -> fresh.forEach { cues.tryEmit(it) }
+                            shown -> {
+                                fresh.forEach { cues.tryEmit(it) }
+                                // A question that comes with it has the banner; the row has both.
+                                news.filter { n -> n.sessionId != viewing && fresh.none { it.sessionId == n.sessionId } }.forEach { told.tryEmit(it) }
+                            }
                             !snap.ownerActive -> fresh.forEach(notifier::waiting)
                         }
                     }
@@ -396,5 +441,6 @@ class WaitingNotifications(
     /** After leaving the fleet. */
     fun reset() {
         watcher.reset()
+        newsWatcher.reset()
     }
 }

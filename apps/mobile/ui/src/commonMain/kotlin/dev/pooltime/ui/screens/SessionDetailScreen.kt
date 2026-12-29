@@ -164,7 +164,11 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import dev.pooltime.core.rewind.RewindAvailability
 import dev.pooltime.core.rewind.RewindSheet
+import dev.pooltime.core.repo.openNews
 import dev.pooltime.ui.components.BackPress
+import dev.pooltime.ui.components.LocalNewsReader
+import dev.pooltime.ui.components.NewsOnScreen
+import dev.pooltime.ui.components.NewsStrip
 import dev.pooltime.core.rewind.rewindAvailability
 import dev.pooltime.ui.screens.transcript.LocalPromptActions
 import dev.pooltime.ui.screens.transcript.PromptActions
@@ -238,6 +242,11 @@ fun SessionDetailScreen(
     }
     val uri = LocalUriHandler.current
     val s = ui.session
+    // What it told its owner that they have not read, unless the conversation on screen says it (null: not known yet).
+    val held = LocalNewsReader.current?.held?.collectAsStateWithLifecycle()?.value.orEmpty()
+    val news = s?.let { openNews(it, held) }
+    var newsInView by remember(news?.at) { mutableStateOf<Boolean?>(null) }
+    if (s != null && news != null) NewsOnScreen(s.sessionId, news.at, whole = newsInView == true)
     // Its machine is offline (or back, reconnecting): shown, nothing sent, live again by itself.
     val offline = ui.offline
     val offlineText = offline?.let { offlineMessage(it, nowMs()) }
@@ -587,6 +596,9 @@ fun SessionDetailScreen(
                 if (!typing && whole && s != null && ui.tunnels) {
                     PortsRow(s.ports, ui.anyPort, onOpen = { onOpenPort(s.machine, it) }, Modifier.padding(bottom = Spacing.xs))
                 }
+                // Its news waits for the conversation, which may have it in view.
+                val conversation = !questions && !transcript.unsupported && (transcript.loaded && transcript.items.isNotEmpty() || !transcript.loaded && transcript.loadError == null && offline == null)
+                if (!typing && s != null && news != null && newsInView != true && !(conversation && newsInView == null)) NewsStrip(s.sessionId, news, overPrompt = if (questions) boardDesk != null else promptOpen)
                 // A move runs for minutes: where it is, under the bar.
                 if (!typing) s?.moving?.let { MoveBanner(it) }
                 // A rewind runs for minutes: a line under the bar, and the session stays usable.
@@ -654,7 +666,7 @@ fun SessionDetailScreen(
             return@Scaffold
         }
         CompositionLocalProvider(LocalPromptActions provides promptActions, LocalKeptActions provides keptActions) {
-            TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize(), onRetryOlder = vm::retryOlder, onRetry = vm::retryTranscript)
+            TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize(), onRetryOlder = vm::retryOlder, onRetry = vm::retryTranscript, news = news, onNewsInView = { newsInView = it })
         }
     }
     }

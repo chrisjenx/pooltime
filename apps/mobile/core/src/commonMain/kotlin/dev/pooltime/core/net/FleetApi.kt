@@ -282,6 +282,10 @@ class FleetApi(
             put("since", since)
         }.toString())
 
+    /** The owner saw the session's news ([dev.pooltime.core.proto.SessionNews]), up to the one told at [at]. */
+    suspend fun seeNews(sessionId: String, at: Long): CommandOutcome =
+        command("/sessions/${seg(sessionId)}/news", buildJsonObject { put("seen", at) }.toString())
+
     suspend fun rename(sessionId: String, name: String): CommandOutcome {
         require(name.isNotBlank()) { "a session name cannot be empty" }
         return command("/sessions/${seg(sessionId)}/rename", buildJsonObject { put("name", name.trim()) }.toString())

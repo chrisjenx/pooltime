@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.79.0](https://github.com/chrisjenx/pooltime/compare/v1.78.0...v1.79.0) (2026-12-29)
+
+
+### Features
+
+* **fleet:** a project's assistant hears of its abandoned worktrees ([#523](https://github.com/chrisjenx/pooltime/issues/523)) ([bada7bb](https://github.com/chrisjenx/pooltime/commit/bada7bbb6cc1859d73281ff7794fc21d4aff95de))
+* **fleet:** sessions wait on GitHub's events instead of polling CI ([#528](https://github.com/chrisjenx/pooltime/issues/528)) ([713c9f9](https://github.com/chrisjenx/pooltime/commit/713c9f9bcba2e5216b476dcad2430791b2c5aaeb))
+
+
+### Bug Fixes
+
+* **fleet:** three tests no longer depend on how busy the machine is ([#531](https://github.com/chrisjenx/pooltime/issues/531)) ([347a6d0](https://github.com/chrisjenx/pooltime/commit/347a6d0037383f07ae431061051e301a3bf1c2d7))
+
+## [1.78.0](https://github.com/chrisjenx/pooltime/compare/v1.77.0...v1.78.0) (2026-12-28)
+
+
+### Features
+
+* **app:** a question on another session's board is asked there, once ([#478](https://github.com/chrisjenx/pooltime/issues/478)) ([a142cdd](https://github.com/chrisjenx/pooltime/commit/a142cdd094367102ea3c3cc231c5dc89c6909fbc))
+* **fleet:** finished worktrees go in every project, and those no session has go within hours ([#519](https://github.com/chrisjenx/pooltime/issues/519)) ([d78475c](https://github.com/chrisjenx/pooltime/commit/d78475c334c6c6a52b29f1a15456a18df4556d43))
+* **fleet:** pooltime agent set turns on the answers to permission prompts ([#508](https://github.com/chrisjenx/pooltime/issues/508)) ([e397850](https://github.com/chrisjenx/pooltime/commit/e397850e2b31c797f2f6d659c1c2749d3112c473))
+* **fleet:** the machines screen and the app say what takes a disk's space ([#515](https://github.com/chrisjenx/pooltime/issues/515)) ([98f9a52](https://github.com/chrisjenx/pooltime/commit/98f9a52b0177e082afc560627a72d596752bb3cf))
+* **fleet:** what a view needs before it shows Allow and Deny ([#501](https://github.com/chrisjenx/pooltime/issues/501)) ([02545b0](https://github.com/chrisjenx/pooltime/commit/02545b057bcaa362faccc7003e6bff9efe59259d))
+
+
+### Bug Fixes
+
+* **fleet:** a session's news always reaches the phone, also when you were at a view ([#521](https://github.com/chrisjenx/pooltime/issues/521)) ([1b5f986](https://github.com/chrisjenx/pooltime/commit/1b5f9865d0aabbb0aff5513c5123998b16c01c9c))
+
 ## [1.77.0](https://github.com/chrisjenx/pooltime/compare/v1.76.0...v1.77.0) (2026-12-28)
 
 

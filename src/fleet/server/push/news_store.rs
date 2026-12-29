@@ -121,11 +121,16 @@ impl NewsStore {
         Ok(())
     }
 
-    pub fn delete(&self, session_id: &str, at: u64) -> anyhow::Result<()> {
-        self.conn.execute(
-            "DELETE FROM push_news WHERE session_id = ?1 AND at = ?2",
-            params![session_id, at as i64],
-        )?;
+    /// Forget the messages of `session_id` told at `gone`.
+    pub fn delete(&self, session_id: &str, gone: &[u64]) -> anyhow::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for at in gone {
+            tx.execute(
+                "DELETE FROM push_news WHERE session_id = ?1 AND at = ?2",
+                params![session_id, *at as i64],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 }

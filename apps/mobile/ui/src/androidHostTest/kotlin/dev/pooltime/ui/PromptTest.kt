@@ -40,12 +40,14 @@ import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.ServerCapability
+import dev.pooltime.core.proto.SessionNews
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.ui.components.COMPOSER_FIELD
+import dev.pooltime.ui.components.NEWS_STRIP
 import dev.pooltime.ui.screens.board.FOR_YOU_TAB
 import dev.pooltime.ui.screens.board.PLACE
 import dev.pooltime.ui.screens.board.QUESTIONS_SHEET
@@ -101,6 +103,10 @@ class PromptTest {
     private var serverCaps = listOf(ServerCapability.PROMPT_ANSWERS)
     private var online = true
 
+    /** What `cards` last told its owner. */
+    private var news: SessionNews? = null
+    private var assistantsNews: SessionNews? = null
+
     /** Where session `cards` runs now, and where it was started. */
     private var runsIn = folder
     private var startedIn = folder
@@ -111,12 +117,12 @@ class PromptTest {
         val shop = FleetSession(
             machine = "mini-2", sessionId = "shop", jobId = "shop", name = "Shop assistant", cwd = folder, projectDir = folder,
             state = SessionState.Working, status = SessionStatus.Busy, createdAt = now - 3_600_000, order = 9,
-            board = BoardInfo("shop", 1, "1", "$folder/board.json", live = true),
+            board = BoardInfo("shop", 1, "1", "$folder/board.json", live = true), news = assistantsNews,
         )
-        val cards = shop.copy(sessionId = "cards", jobId = "cards", name = "Shop: cards", board = null, order = 5, cwd = runsIn, projectDir = startedIn).let {
+        val cards = shop.copy(sessionId = "cards", jobId = "cards", name = "Shop: cards", board = null, order = 5, cwd = runsIn, projectDir = startedIn, news = news).let {
             if (hooks.isEmpty()) it else it.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = hooks)
         }
-        val stock = shop.copy(sessionId = "stock", jobId = "stock", name = "Shop: stock", board = null, order = 1, state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = listOf("p9"))
+        val stock = shop.copy(sessionId = "stock", jobId = "stock", name = "Shop: stock", board = null, news = null, order = 1, state = SessionState.Blocked, status = SessionStatus.Waiting, waitingFor = "permission prompt", needs = "approve Bash", promptHooks = listOf("p9"))
         return Snapshot(
             machines = listOf(MachineInfo(name = "mini-2", online = online, capabilities = caps)),
             sessions = if (online) listOfNotNull(shop, cards, stock.takeIf { third }) else emptyList(),
@@ -694,6 +700,84 @@ class PromptTest {
         stands()
         until("no panel") { rule.onAllNodesWithTag(PROMPT_PANEL).fetchSemanticsNodes().isEmpty() }
     }
+
+    private val told = "The art is on your phone, in all three sizes"
+    private fun strip() = rule.onNodeWithTag(NEWS_STRIP).fetchSemanticsNode().boundsInRoot
+    private fun panel() = rule.onNodeWithTag(PROMPT_PANEL).fetchSemanticsNode().boundsInRoot
+
+    @Test
+    fun withNewsTooThePromptIsWhatWaits() {
+        news = SessionNews(told, (now - 120_000) * 1000)
+        koin = koinApplication { modules(server.modules(ThemeMode.Light)) }
+        rule.activityRule.scenario.onActivity { it.setContent { KoinIsolatedContext(koin) { PooltimeApp() } } }
+        shown("Shop assistant")
+        // On the list: the prompt keeps the row's line, the news goes under it.
+        val asks = rule.onNodeWithText("approve Bash", substring = true, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val tells = rule.onNodeWithText(told, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        assertTrue(asks.bottom <= tells.top)
+        rule.onNodeWithText("2 need input").assertIsDisplayed()
+        rule.onNodeWithText("1 news").assertIsDisplayed()
+        shot("with-news-list")
+        // In the session: once each, and the prompt can be answered.
+        DeepLinks.handle("pooltime://session/cards")
+        tagged(PROMPT_PANEL)
+        tagged(NEWS_STRIP)
+        ready()
+        assertEquals(1, rule.onAllNodesWithText(told).fetchSemanticsNodes().size)
+        assertEquals(1, rule.onAllNodesWithText(tests).fetchSemanticsNodes().size)
+        assertTrue(strip().bottom <= panel().top)
+        shot("with-news-session")
+        hold()
+        until("sent") { answers.size == 1 }
+        assertEquals(listOf(allowed("p1")), answers)
+    }
+
+    /** The assistant's own news stands over it; what the prompt asks can still be read. */
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
+    fun theAssistantsLongNewsLeavesThePromptItsRoom() {
+        assistantsNews = SessionNews(List(6) { told }.joinToString(" · "), (now - 120_000) * 1000)
+        show("shop")
+        tagged(NEWS_STRIP)
+        shown("Wants to run a command")
+        val text = rule.onNodeWithTag(PROMPT_TEXT).fetchSemanticsNode().boundsInRoot
+        assertTrue("$text", text.height >= 100 * 3)
+        repeat(8) { rule.onNodeWithTag(PROMPT_TEXT).performTouchInput { swipeUp(durationMillis = 1_000) } }
+        shot("with-the-assistants-news")
+        ready()
+    }
+
+    /** The prompt is what For you shows; what its session told is on that session's row and screen. */
+    @Test
+    fun onForYouThePromptShowsWithoutItsSessionsNews() {
+        news = SessionNews(told, (now - 120_000) * 1000)
+        show("shop")
+        shown("Wants to run a command")
+        ready()
+        rule.onNodeWithText(told).assertDoesNotExist()
+        rule.onNodeWithTag(NEWS_STRIP).assertDoesNotExist()
+        rule.onNodeWithText("2 for you").assertIsDisplayed()
+    }
+
+    private fun longWithLongNews() {
+        news = SessionNews(List(6) { told }.joinToString(" · "), (now - 120_000) * 1000)
+        standing = prompt("p1", long)
+        show()
+        tagged(PROMPT_PANEL)
+        tagged(NEWS_STRIP)
+        assertTrue("${strip()} over ${panel()}", strip().bottom <= panel().top)
+    }
+
+    @Test
+    fun longNewsLeavesALongPromptItsRoom() = longWithLongNews()
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
+    fun longNewsLeavesALongPromptItsRoomAtDoubleTextSize() = longWithLongNews()
+
+    @Test
+    @Config(qualifiers = "w840dp-h412dp-xxhdpi")
+    fun longNewsLeavesALongPromptItsRoomInALowWindow() = longWithLongNews()
 
     @Test
     fun anAssistantHasThemFirst() {
