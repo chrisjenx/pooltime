@@ -565,25 +565,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_process_without_any_open_file_is_no_reason_to_give_up() {
-        use std::io::BufRead;
-        use std::process::{Command, Stdio};
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().canonicalize().unwrap();
-        let mut child = Command::new("/usr/bin/perl")
-            .args([
-                "-e",
-                "$| = 1; print \"up\\n\"; use POSIX; POSIX::close($_) for 0..255; sleep 60",
-            ])
+        let close_all = "use POSIX; POSIX::close($_) for 0..255; sleep 60";
+        let mut child = std::process::Command::new("/usr/bin/perl")
+            .args(["-e", close_all])
             .current_dir(&dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stdin(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
-        out.read_line(&mut String::new()).unwrap();
-        // The pipe ends once it closed its files.
-        while out.read_line(&mut String::new()).unwrap() > 0 {}
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while !platform::has_none_open(child.id()) && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
