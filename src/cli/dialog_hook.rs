@@ -422,6 +422,7 @@ mod tests {
     use crate::fleet::agent::dialogs::socket;
     use serde_json::{json, Value};
     use std::os::unix::net::UnixListener;
+    use std::sync::atomic::Ordering;
 
     fn input() -> String {
         json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [
@@ -1301,9 +1302,15 @@ mod tests {
             move |l: &Limit| respond(input().as_bytes(), &at, l)
         };
         assert_eq!(watching(waits, true, LONG), Ok(None), "gone");
-        // Gone as the answer comes.
-        let answered = |_: &Limit| Some("yes".to_owned());
-        assert_eq!(watching(answered, true, LONG), Ok(None));
+        // Gone as the answer comes, and there was no look before.
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let goes = gone.clone();
+        let answered = move |_: &Limit| {
+            goes.store(true, Ordering::SeqCst);
+            Some("yes")
+        };
+        let left = || gone.load(Ordering::SeqCst);
+        assert_eq!(watched(answered, left, (LONG, LONG), Arc::default()), None);
         // The input never ends.
         let (stdin, _open) = UnixStream::pair().unwrap();
         for ask in [respond, text] {
