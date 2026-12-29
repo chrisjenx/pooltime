@@ -14,6 +14,8 @@ pub mod claims;
 pub mod events;
 pub mod folders;
 pub mod headroom;
+/// What ended builds left behind.
+pub mod leftovers;
 pub mod live;
 pub mod log;
 pub mod open_files;
@@ -629,18 +631,23 @@ fn remove_counting(dir: &Path) -> std::io::Result<u64> {
     for f in &files {
         std::fs::remove_file(f)?;
     }
-    // The folder it was in says when somebody last worked there: this isn't that.
-    let above = dir.parent();
-    let written = above.and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
-    for d in dirs.iter().rev() {
-        std::fs::remove_dir(d)?;
-    }
-    if let (Some(p), Some(t)) = (above, written) {
+    keeping_time(dir.parent(), || {
+        dirs.iter().rev().try_for_each(std::fs::remove_dir)
+    })?;
+    Ok(freed)
+}
+
+/// Delete something in `folder` with `f`: the time of a folder says when somebody last worked there,
+/// and that isn't now.
+fn keeping_time<T>(folder: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    let written = folder.and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    let done = f();
+    if let (Some(p), Some(t)) = (folder, written) {
         if let Err(e) = std::fs::File::open(p).and_then(|d| d.set_modified(t)) {
             tracing::debug!(path = %p.display(), "cleanup: its time can't be set back: {e}");
         }
     }
-    Ok(freed)
+    done
 }
 
 /// What a pass needs besides the repos and the policy.
@@ -960,6 +967,19 @@ pub fn run_pass_with(
             headroom::finish_left(home);
         }
         trim_caches(policy, home, dry, now, live, &mut report);
+        if let (Some(home), true) = (home, policy.builtin_caches) {
+            let cx = leftovers::Setup {
+                home,
+                temp: (extras.temp.as_ref())
+                    .filter(|t| dry || t.mode == CleanupMode::On)
+                    .map_or(&[], |t| &t.roots),
+                worktrees: &staying,
+                live,
+                now,
+                dry_run: dry,
+            };
+            leftovers::run(&cx, &mut report);
+        }
     }
     if let Some(root) = &extras.sessions_root {
         let cleaner = folders::SessionFolders {

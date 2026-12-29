@@ -9,13 +9,13 @@ const DAY: Duration = NEWEST_KEPT;
 const KIB: u64 = 1024;
 
 /// A machine where `cmds` run in `cwds` and have `open` open.
-struct Machine {
-    cwds: Vec<PathBuf>,
-    cmds: Vec<String>,
-    open: Option<OpenFiles>,
+pub struct Machine {
+    pub cwds: Vec<PathBuf>,
+    pub cmds: Vec<String>,
+    pub open: Option<OpenFiles>,
 }
 
-fn quiet() -> Machine {
+pub fn quiet() -> Machine {
     Machine {
         cwds: vec![],
         cmds: vec![],
@@ -43,7 +43,7 @@ impl Live for Machine {
     }
 }
 
-fn home() -> (tempfile::TempDir, PathBuf) {
+pub fn home() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     (tmp, home)
@@ -52,11 +52,15 @@ fn home() -> (tempfile::TempDir, PathBuf) {
 /// `path` (its folders made) with 64 KiB in it, last written `days` ago; so are the folders in
 /// `under` that lead to it.
 fn put(under: &Path, rel: &str, days: u64) -> PathBuf {
+    put_ago(under, rel, DAY * days as u32)
+}
+
+pub fn put_ago(under: &Path, rel: &str, ago: Duration) -> PathBuf {
     let path = under.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, vec![1u8; 64 * KIB as usize]).unwrap();
-    // A little more than the days, so the age is past them by the time it is read.
-    let at = SystemTime::now() - DAY * days as u32 - Duration::from_secs(60);
+    // A little more than that, so the age is past them by the time it is read.
+    let at = SystemTime::now() - ago - Duration::from_secs(60);
     let t = filetime::FileTime::from_system_time(at);
     let mut p = path.as_path();
     while p != under {
@@ -263,16 +267,8 @@ fn a_folder_left_set_aside_is_finished() {
 }
 
 #[test]
-fn logs_of_gone_daemons_xcode_builds_and_homebrew_downloads_go() {
+fn xcode_builds_and_homebrew_downloads_go() {
     let (_t, home) = home();
-    let mine = std::process::id();
-    let alive = put(
-        &home,
-        &format!(".gradle/daemon/9.9.2/daemon-{mine}.out.log"),
-        5,
-    );
-    let gone = put(&home, ".gradle/daemon/9.9.2/daemon-99999999.out.log", 5);
-    let registry = put(&home, ".gradle/daemon/9.9.2/registry.bin", 5);
     let derived = put(
         &home,
         "Library/Developer/Xcode/DerivedData/App-abc/Build/x",
@@ -287,10 +283,9 @@ fn logs_of_gone_daemons_xcode_builds_and_homebrew_downloads_go() {
         ..quiet()
     };
     pass(&home, &busy, ALL, false);
-    assert!(derived.exists() && bottle.exists() && !gone.exists());
+    assert!(derived.exists() && bottle.exists());
     pass(&home, &quiet(), ALL, false);
     assert!(!derived.exists() && !bottle.exists());
-    assert!(alive.exists() && registry.exists());
 }
 
 #[test]
