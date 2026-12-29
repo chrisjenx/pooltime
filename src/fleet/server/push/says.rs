@@ -35,7 +35,11 @@ pub fn ask(s: &FleetSession) -> Option<String> {
         // Without either word it may also be a sign-in, or some other choice.
         let asks = by_word || approve.is_some();
         let wants = wants.or_else(|| asks.then(|| "Needs your approval".into()))?;
-        return Some(counted(wants, listed));
+        return Some(match listed {
+            0 => wants,
+            1 => format!("{wants} +1 question"),
+            n => format!("{wants} +{n} questions"),
+        });
     }
     if at_line {
         return match &s.info.asked {
@@ -105,29 +109,51 @@ fn counted(said: String, more: u32) -> String {
     }
 }
 
+/// The sentences of `all`, which is [`line`] of `text`: a line end in that ends one too.
+fn parts<'a>(text: &str, all: &'a str) -> Vec<&'a str> {
+    let mut lines = Vec::new();
+    let mut rest = all;
+    // From the end, as far as the lines read by themselves as they do in the whole.
+    for l in text.lines().rev().filter_map(line) {
+        let Some(before) = rest.strip_suffix(l.as_str()) else {
+            break;
+        };
+        lines.push(&rest[before.len()..]);
+        rest = before.trim_end();
+    }
+    lines.push(rest);
+    let said = lines.into_iter().rev();
+    said.flat_map(|l| sentences(l).into_iter().map(|r| l[r].trim()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// `text`, and how many `more` there are. One too long for a folded notification starts with the
-/// sentence that asks, and goes on with what fits of what came before it.
+/// sentence that asks, or the several in a row, and goes on with what fits of the rest.
 fn question(text: &str, more: u32) -> Option<String> {
     let all = line(text)?;
-    let said: Vec<&str> = sentences(&all).into_iter().map(|r| all[r].trim()).collect();
-    let asks = said
-        .iter()
-        .rposition(|s| s.trim_end_matches(['"', ')', '*']).ends_with(['?', '？']));
-    let (Some(n), true) = (asks, said.len() > 1 && all.chars().count() > FOLDED) else {
+    let said = parts(text, &all);
+    let asks = |s: &&str| s.trim_end_matches(['"', ')', '*']).ends_with(['?', '？']);
+    let last = said.iter().rposition(|s| asks(s));
+    let (Some(last), true) = (last, all.chars().count() > FOLDED) else {
         return Some(counted(cut(&all), more));
     };
-    let ask = cut(said[n]);
+    let run = said[..last].iter().rev().take_while(|s| asks(s)).count();
+    let first = last - run;
+    let ask = cut(&said[first..=last].join(" "));
+    let room = MAX.saturating_sub(ask.chars().count() + 3);
     let mut around = String::new();
-    // After it, what it leaves open; before it, the nearest first.
-    for (at, s) in said.iter().enumerate().rev().filter(|(at, _)| *at != n) {
+    // What comes after it, then the nearest before it.
+    for (at, s) in said.iter().enumerate().rev() {
+        if (first..=last).contains(&at) {
+            continue;
+        }
         let longer = format!("{s} {around}").trim_end().to_owned();
-        if longer.chars().count() + ask.chars().count() + 3 > MAX {
-            if at > n {
-                continue;
-            }
+        if longer.chars().count() <= room {
+            around = longer;
+        } else if at < first {
             break;
         }
-        around = longer;
     }
     let ask = counted(ask, more);
     Some(match around.is_empty() {
@@ -417,6 +443,8 @@ mod tests {
             ..SessionBoard::default()
         });
         assert_eq!(ask(&s).unwrap(), "Which one? +2 more");
+        s.info.needs = Some("approve Bash: git push".into());
+        assert_eq!(ask(&s).unwrap(), "Wants to run git push +2 questions");
     }
 
     #[test]
@@ -457,6 +485,28 @@ mod tests {
             more: 1,
         });
         assert!(ask(&s).unwrap().starts_with("Do I stop it? +1 more · "));
+    }
+
+    #[test]
+    fn questions_in_a_row_stay_together_and_a_line_end_ends_one() {
+        for (needs, said) in [
+            (
+                "Should I merge this PR now? Or wait for the review to finish first?",
+                "Should I merge this PR now? Or wait for the review to finish first?",
+            ),
+            (
+                "It is slow. Do I stop the import that is at half? Or let it run on? Tell me.",
+                "Do I stop the import that is at half? Or let it run on? · It is slow. Tell me.",
+            ),
+            (
+                "The index is stale\n\n- rebuild it\n- keep it\nWhich one do you want?",
+                "Which one do you want? · The index is stale rebuild it keep it",
+            ),
+        ] {
+            assert_eq!(says(&format!("answer: {needs}")), said);
+        }
+        let long = format!("{}\n- a\n- b\nWhich one?", "lead up ".repeat(60));
+        assert!(says(&format!("answer: {long}")).starts_with("Which one? · "));
     }
 
     #[test]
