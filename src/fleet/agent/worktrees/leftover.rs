@@ -9,8 +9,9 @@ const TAG: &str = "CACHEDIR.TAG";
 const TAG_STARTS: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 /// Folders only a tool makes, under a name no one else uses. Not `build` or `target`: untracked and
-/// not ignored, one may be anybody's.
-const TOOL_DIRS: [&str; 4] = [".gradle", ".kotlin", "node_modules", "__pycache__"];
+/// not ignored, one may be anybody's. Nor `node_modules`: test data of JavaScript tools has some
+/// written by hand, which the project then tells git not to ignore.
+const TOOL_DIRS: [&str; 3] = [".gradle", ".kotlin", "__pycache__"];
 const TOOL_FILES: [&str; 2] = [".DS_Store", ".metadata_never_index"];
 
 /// A setup file is never larger.
@@ -90,7 +91,7 @@ pub(super) fn find(wt: &Path, main: &Path) -> anyhow::Result<Vec<PathBuf>> {
         .collect())
 }
 
-/// Delete them. Git, which removes the worktree next, refuses when anything else came up.
+/// Delete them. [`super::remove`] then has git look again, which refuses when anything else came up.
 pub(super) fn remove(all: &[PathBuf]) -> std::io::Result<()> {
     for path in all {
         // Links in it are removed, never followed.

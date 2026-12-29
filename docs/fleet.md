@@ -4894,7 +4894,7 @@ Whatever the tier, a worktree is removed only when all of these hold:
   million entries or 300 clones, keep the worktree. Other ignored files, such as build output, go with it. `git status` failing counts as changes, and so does git
   failing to say whether the branch was ever pushed. Some untracked files are no change, and go with the
   worktree: folders whose tool marks them as a cache with a [`CACHEDIR.TAG`](https://bford.info/cachedir/)
-  (SwiftPM's `.build`, cargo's `target`), `.gradle`, `.kotlin`, `node_modules` and `__pycache__`, unless they
+  (SwiftPM's `.build`, cargo's `target`), `.gradle`, `.kotlin` and `__pycache__`, unless they
   hold a repo or setup file as above; `.DS_Store` and `.metadata_never_index`; and such a copy of the main
   checkout's setup file. Anything else that only looks like scratch (screenshots, a script, a tool's notes)
   keeps it: whether that is worth something a person or an agent has to say;
@@ -4926,7 +4926,7 @@ amended or dropped by a reset, as the log goes with the branch).
 folder that holds only empty folders (a build tool made them again) goes after `unclaimed_hours`, or
 after `stale_days` when a session has it or that can't be told, when nothing uses it. So does one with nothing
 but files in `build`, `target`, `.build`, `.gradle`, `.kotlin`, `DerivedData`, `node_modules` or `__pycache__`
-folders, or an IDE's `.idea/*.xml` and `*.iml`, when the main checkout's own rules ignore every one of them and none is a
+folders, or an IDE's `.idea/*.xml` and `*.iml`, when git's ignore rules in the main checkout (your own for every repo too) cover every one of them and none is a
 `.env` or the like. One with any other file in it stays whole, and is reported as an abandoned worktree (below). One that
 is itself a git repository, or a worktree of another, is left alone, and so is a `.claude/worktrees` that is
 a link.

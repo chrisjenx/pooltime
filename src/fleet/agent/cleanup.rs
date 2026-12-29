@@ -392,7 +392,19 @@ fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
         .stdin(std::process::Stdio::null())
         .output()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let elsewhere = open_files::only_started_there(&text);
+    let cwds = cwds_in(&text, &open_files::only_started_there(&text));
+    if cwds.is_empty() {
+        bail!(
+            "lsof listed no working directories: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(cwds)
+}
+
+/// The working folders in `lsof -Fpcn` output, but for those of the processes `elsewhere`.
+#[cfg(not(target_os = "linux"))]
+fn cwds_in(text: &str, elsewhere: &std::collections::HashSet<u32>) -> Vec<PathBuf> {
     let mut cwds = Vec::new();
     let mut counts = true;
     for l in text.lines() {
@@ -402,13 +414,7 @@ fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
             cwds.push(PathBuf::from(cwd));
         }
     }
-    if cwds.is_empty() {
-        bail!(
-            "lsof listed no working directories: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(cwds)
+    cwds
 }
 
 /// One worktree as a cleanup pass judged it.
@@ -3818,7 +3824,6 @@ mod tests {
             }),
             ("named", |p| {
                 put(p, "app/.gradle/9.9/lock", "x");
-                put(p, "web/node_modules/pkg/.env", "of the package");
                 put(p, ".DS_Store", "x");
             }),
             ("settings-copy", |p| put(p, SETTINGS, "{\"main\":1}")),
@@ -3831,7 +3836,13 @@ mod tests {
                 put(p, "build/out.bin", "x");
             }),
         ];
-        let stay: [(&'static str, Do); 18] = [
+        let stay: [(&'static str, Do); 20] = [
+            ("node-modules-by-hand", |p| {
+                put(p, "fixtures/a/node_modules/dep/index.js", "mine")
+            }),
+            ("node-modules-env", |p| {
+                put(p, "fixtures/b/node_modules/dep/.env", "KEY=mine")
+            }),
             ("settings-edited", |p| put(p, SETTINGS, "{\"main\":2}")),
             ("env-edited", |p| put(p, "app/.env", "KEY=mine")),
             ("env-only-here", |p| put(p, "web/.env", "KEY=main")),
@@ -3884,7 +3895,8 @@ mod tests {
         let all: Vec<_> = go.iter().chain(&stay).collect();
         let names: Vec<&'static str> = all.iter().map(|c| c.0).collect();
         let f = unlisted(&names);
-        let ignored = ".claude/worktrees/\nbuild/\n.env\n";
+        let ignored =
+            ".claude/worktrees/\nbuild/\n.env\nnode_modules/\n!fixtures/**/node_modules/\n";
         std::fs::write(f.repo.join(".git/info/exclude"), ignored).unwrap();
         put(&f.repo, SETTINGS, "{\"main\":1}");
         put(&f.repo, "app/.env", "KEY=main");
@@ -5191,6 +5203,15 @@ mod tests {
         let last = f.last_look();
         let hits = last.transcripts.unwrap();
         assert_eq!(hits.len(), 2, "the last look does not");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_working_folder_that_says_nothing_is_not_listed() {
+        let text = "p12\ncadb\nfcwd\nn/w/a\np13\nczsh\nfcwd\nn/w/b\n";
+        let of = |elsewhere: &[u32]| cwds_in(text, &elsewhere.iter().copied().collect());
+        assert_eq!(of(&[12]), [PathBuf::from("/w/b")]);
+        assert_eq!(of(&[]).len(), 2);
     }
 
     #[test]

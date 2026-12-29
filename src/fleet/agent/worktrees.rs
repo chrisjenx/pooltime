@@ -597,12 +597,9 @@ fn local_files<'a>(wt: &'a Path, main: &'a Path, status: &'a str) -> impl Iterat
     ignored.filter(move |p| is_own_file(wt, main, &wt.join(p)))
 }
 
-/// `path` in `wt` holds something of this machine's own that is nowhere else. Not what an installed
-/// package brings along.
+/// `path` in `wt` holds something of this machine's own that is nowhere else.
 fn is_own_file(wt: &Path, main: &Path, path: &Path) -> bool {
-    let package = |rel: &Path| rel.iter().any(|c| c == "node_modules");
     is_local_file(&path.to_string_lossy())
-        && !path.strip_prefix(wt).is_ok_and(package)
         && !only_sdk_paths(path)
         && !leftover::copy_of_main(wt, main, path)
 }
@@ -770,6 +767,7 @@ fn ignored_dirs_hold_local(
 fn holds_local(wt: &Path, main: &Path, dir: &Path, budget: &mut Budget) -> Option<&'static str> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
+        let package = d.iter().any(|c| c == "node_modules");
         let Ok(rd) = std::fs::read_dir(&d) else {
             return Some(IGNORED_UNSEARCHABLE);
         };
@@ -799,7 +797,7 @@ fn holds_local(wt: &Path, main: &Path, dir: &Path, budget: &mut Budget) -> Optio
                 }
                 continue;
             }
-            if is_own_file(wt, main, &rel) {
+            if !package && is_own_file(wt, main, &rel) {
                 return Some(IGNORED_HOLDS);
             }
             if ft.is_dir() {
@@ -1152,7 +1150,7 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         done.unlocked = true;
     }
     leftover::remove(&leftovers).context("remove what tools left")?;
-    let out = git(&wt.repo_path, &["worktree", "remove", &path]).context("run git")?;
+    let out = git_remove(&wt.repo_path, &path).context("run git")?;
     if !out.status.success() {
         bail!(
             "git worktree remove {path}: {}",
@@ -1173,6 +1171,13 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         }
     }
     Ok(done)
+}
+
+/// `git worktree remove`, which looks for changes itself first. It does that as the user's
+/// settings say, and one of them would hide a file written since our own look.
+fn git_remove(repo: &Path, path: &str) -> std::io::Result<std::process::Output> {
+    let look = "status.showUntrackedFiles=normal";
+    git(repo, &["-c", look, "worktree", "remove", path])
 }
 
 #[cfg(test)]
@@ -1725,6 +1730,10 @@ pub(crate) mod tests {
         };
         assert_eq!(within(1), None);
         assert_eq!(within(0), Some(IGNORED_TOO_BIG));
+        let second = made("clean-too");
+        assert_eq!(within(1), Some(IGNORED_TOO_BIG));
+        assert_eq!(within(2), None);
+        std::fs::remove_dir_all(second).unwrap();
         type Change = (&'static str, fn(&Path));
         let changes: [Change; 10] = [
             ("untracked", |d| std::fs::write(d.join("new"), "n").unwrap()),
@@ -1877,6 +1886,44 @@ pub(crate) mod tests {
             ..of(By::Session, false)
         };
         assert_eq!(wait(&by_hand), Some(30 * 24));
+    }
+
+    #[test]
+    fn gits_own_last_look_sees_new_files_whatever_the_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q"]);
+        g(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        g(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        let wt = repo.join("wt");
+        let to = wt.to_str().unwrap();
+        g(&repo, &["worktree", "add", "-q", to]);
+        std::fs::write(wt.join("new.md"), "x").unwrap();
+        assert!(!git_remove(&repo, to).unwrap().status.success());
+        assert!(wt.join("new.md").exists());
+        std::fs::remove_file(wt.join("new.md")).unwrap();
+        assert!(git_remove(&repo, to).unwrap().status.success());
+    }
+
+    #[test]
+    fn untracked_folders_too_big_to_search_count_as_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        for i in 0..5 {
+            std::fs::create_dir_all(wt.join(format!("a/{i}"))).unwrap();
+            std::fs::write(wt.join(format!("a/{i}/.DS_Store")), "x").unwrap();
+        }
+        let changed = |entries| {
+            let mut budget = Budget {
+                entries,
+                ..Budget::default()
+            };
+            uncommitted(wt, wt, "?? a/\n", &mut budget)
+        };
+        // 5 folders and 5 files.
+        assert!(!changed(10));
+        assert!(changed(9));
     }
 
     #[test]
