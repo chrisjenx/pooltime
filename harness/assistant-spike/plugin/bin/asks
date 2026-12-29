@@ -20,7 +20,7 @@ asks pass R STAGE --by owner --said WORDS     they said yes already: their exact
 asks question TEXT --show FILE or --links URL,.. [--options "A|B|C"] [--pick 1] [--why TEXT] [--for R]
                         FILE: [{"session","path","caption","said"?}], from `sessions pictures NAME`: what they need to see to answer.
                         Nothing to see at all: --nothing-to-see WHY. A session only wants to know: --from NAME; needs it their own yes, it asks itself
-                        A choice of look it takes from you: --from NAME --says "where it wrote so, word for word"
+                        A choice of look it only asked in its chat: --from NAME --says "where it wrote that, word for word"
 asks show-with Q FILE [--links URL,..]        gives a question its pictures afterwards
    for both: --kind WORD   what sort of decision it is (look, wording, merge, where-to-run …), the same word each time: your picks are counted by it
    Something to run themselves: --command FILE (or the Q that had it) [--on "your laptop"]: shown whole, with a button that copies it.
@@ -230,11 +230,11 @@ def main():
                 raise Refused(f"There is no session {named['from']!r}.")
             kind, says = (named.get("kind") or "").lower(), squash(named.get("says", ""))
             if says and (len(says) < 15 or says not in squash(s.get("said") or "")):
-                raise Refused(f"{s['name']} didn't write that in its last message. `sessions peek` it, and quote where it says that you may pass the owner's words on.")
+                raise Refused(f"{s['name']} didn't write that in its last message. `sessions peek` it, and quote where it asks the owner that, or says that you may pass their words on.")
             if kind in OWN_YES and not s.get("prompt") and not (kind == "look" and says):
                 raise Refused(f"{s['name']} needs the owner's own yes for that, and can't take it from you: it would ask them the same again. Send it: \"Ask that with AskUserQuestion, "
                               "with your pictures in the text before it.\" It comes onto the list by itself."
-                              + (" Or it wrote that it takes the owner's choice from you: quote that with --says \"its words\"." if kind == "look" else ""))
+                              + (" Or it only asked it in its chat, and takes the choice from you: quote where it wrote that with --says \"its words\"." if kind == "look" else ""))
             who, needs = s["name"], s["needs"] or s["detail"] or ""
             key = needs_key(s["id"], needs)
         if not named.get("kind"):
