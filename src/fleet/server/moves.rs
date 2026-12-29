@@ -1656,7 +1656,9 @@ impl FleetState {
                     state.move_event(&move_id, ev);
                 }
                 Ok(_) => {}
-                Err(_) => state.registry().cancel(&cid),
+                Err(_) => {
+                    state.registry().cancel(&cid);
+                }
             }
         });
         Ok(())
