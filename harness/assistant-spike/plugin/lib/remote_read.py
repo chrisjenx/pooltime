@@ -363,6 +363,17 @@ def takes_answers(home, sid, running):
     return False
 
 
+def straight(dialogs, running):
+    """Whether pooltime can put an answer into the dialog without its hook: from 1.80.0, where one question is all that is open."""
+    if len(dialogs) != 1 or len(dialogs[0]["questions"]) != 1:
+        return False
+    for _, command in (running or {}).values():
+        agent = re.match(r"\S*/slots/(\d+)\.(\d+)\.\d+/pooltime agent run\b", command)
+        if agent and (int(agent[1]), int(agent[2])) >= (1, 80):
+            return True
+    return False
+
+
 def read(ask):
     home, out, known = os.path.expanduser(ask["profile"]), [], {}
     if not os.path.isdir(os.path.join(home, "projects")):
@@ -406,6 +417,8 @@ def read(ask):
                         q["named"] = named_in(q, files)
                 known["ps"] = known.get("ps") or processes()
                 found["takes"] = not found["there"] and takes_answers(home, sid, known["ps"])
+                if found["takes"] is False and not found["there"]:
+                    found["takes"] = straight(found["dialogs"], known["ps"])
             if ask.get("pictures"):
                 found["messages"], found["lying"] = pictures(path), lying(cwd)
             if not ask.get("name"):

@@ -346,6 +346,10 @@ class Collect(unittest.TestCase):
         self.assertFalse(remote_read.takes_answers(home, "s", {**hook, 60: (1, "sh")}))
         self.assertIsNone(remote_read.takes_answers(home, "s", None))
         self.assertIsNone(remote_read.takes_answers(home, "other", hook))
+        one, agent = [{"key": "t", "questions": [{"question": "Q?"}]}], lambda v: {**hook, 9: (1, f"/u/.pooltime/fleet/slots/{v}/pooltime agent run --control-fd 13")}  # noqa: E731
+        self.assertEqual([remote_read.straight(one, agent(v)) for v in ("1.79.0", "1.80.0", "1.100.2", "2.0.0")], [False, True, True, True])
+        for no, running in ((one, hook), (one, None), (one * 2, agent("1.80.0")), ([{"key": "t", "questions": [{}, {}]}], agent("1.80.0"))):
+            self.assertFalse(remote_read.straight(no, running))
         dialog = {"dialogs": [{"key": "t1", "questions": [{"question": "Q?", "options": [{"label": "A"}]}]}]}
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
         self.took(session(takes=False, **dialog))
