@@ -65,6 +65,11 @@ def next_news(store, most=2 * 3600, tick=5):
     print("Nothing to do. Run `sessions next` in the background again and write nothing.")
 
 
+def waits(s):
+    """Whether it stands at a dialog or a prompt: what still runs beside that doesn't go on without the owner."""
+    return s["tempo"] == "blocked" and bool(s["dialogs"] or s.get("prompt") or (s["needs"] or "").startswith("approve "))
+
+
 def find(store, name):
     for s in store.read("sessions.json", {"sessions": []})["sessions"]:
         if name in (s["name"], s["id"], s["job"]):
@@ -108,7 +113,7 @@ def main():
         next_news(store)
     elif args[:1] == ["list"]:
         for s in store.read("sessions.json", {"sessions": []})["sessions"]:
-            print(f"{s['name']} · {s['machine']} · {'works' if s['active'] else s['state']} · {one_line(s['needs'] or s['detail'], 100)}"
+            print(f"{s['name']} · {s['machine']} · {'waits for the owner' if waits(s) else 'works' if s['active'] else s['state']} · {one_line(s['needs'] or s['detail'], 100)}"
                   f"{' · #' + s['prs'][-1].split('/')[-1] if s['prs'] else ''}")
     elif args[:1] == ["pictures"] and len(args) in (2, 3):
         s, seen = peek(store, args[1], pictures=True)
@@ -130,7 +135,8 @@ def main():
     elif args[:1] == ["peek"] and len(args) == 2:
         s, seen = peek(store, args[1])
         g = seen["git"] or {}
-        print(f"{s['name']} · {seen['state']} · {one_line(seen['detail'])}\nbranch {g.get('branch')} · {len(g.get('changed') or [])} files changed · "
+        asks = [f"\nIt stands at a question to the owner: {q.get('question')} ({' · '.join(o.get('label', '') for o in q.get('options') or [])})" for d in seen["dialogs"] for q in d["questions"]]
+        print(f"{s['name']} · {'waits for the owner' if waits(seen) else seen['state']} · {one_line(seen['detail'])}{''.join(asks)}\nbranch {g.get('branch')} · {len(g.get('changed') or [])} files changed · "
               f"{len(g.get('unpushed') or [])} commits not pushed · last {g.get('last')}\npull requests: {' '.join(seen['prs']) or 'none'}\n\n{seen['said']}")
     elif args[:1] == ["safe-to-remove"] and len(args) == 2:
         s, seen = peek(store, args[1])

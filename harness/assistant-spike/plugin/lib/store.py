@@ -472,6 +472,10 @@ class Store:
                     self.write("questions.json", asked)
                     return q["id"], False
                 if q["open"] and (key and q.get("key") == key or squash(q["text"]) == squash(text)):
+                    if q.get("there") and key and q["key"] != key and q["key"].split(":")[0] == key.split(":")[0] and in_dialog({"who": who, "key": key}):
+                        q.update(key=key, there=bool((more or {}).get("there")), stuck=bool((more or {}).get("stuck")))  # its conversation has it now
+                        self.write("questions.json", asked)
+                        return q["id"], False
                     if key and q.get("key") == key and (more or {}).get("about_it", {}) and more["about_it"]["items"] and q.get("about_it") and (q["about_it"].get("from") or not q["about_it"]["items"]):
                         q.update(about_it=more["about_it"], page=None, tries=0)  # its pictures turned up after all
                         self.write("questions.json", asked)
@@ -596,7 +600,7 @@ class Store:
     def frees(self, q):
         """Whether a dialog that nothing reaches any more can be closed: a stop ends what runs in its session. Once only, or it could go on for ever."""
         s = next((s for s in self.read("sessions.json", {"sessions": []})["sessions"] if s["id"] == (q.get("key") or "").split(":")[0]), None)
-        return bool(s and self.settings().get("answers") and not s.get("running") and not s.get("prompt") and not q.get("tried"))
+        return bool(s and self.settings().get("answers") and not s.get("running") and not s.get("prompt") and not q.get("tried") and not q.get("there"))
 
     def hold(self, qid, answer):
         with self.lock():

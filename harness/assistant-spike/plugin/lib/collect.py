@@ -151,7 +151,7 @@ class Collector:
             for n, q in enumerate(d["questions"]):
                 key = f"{s['id']}:{d['key']}:{n}"
                 keys.add(key)
-                qid, new = self.store.ask(q.get("question", ""), [o.get("label", "") for o in q.get("options", [])], who=s["name"], key=key, more={**self.seen(s, q), "stuck": s.get("takes") is False})
+                qid, new = self.store.ask(q.get("question", ""), [o.get("label", "") for o in q.get("options", [])], who=s["name"], key=key, more={**self.seen(s, q), "stuck": s.get("takes") is False, "there": bool(s.get("there"))})
                 if new:
                     self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(q.get('question'))}{self.no_pictures(qid)}{self.said_before(s, qid)}", urgent=True, key=f"asks:{key}")
         if self.stands(state, s):  # its other questions stay as they are: it can't ask them while the prompt is open

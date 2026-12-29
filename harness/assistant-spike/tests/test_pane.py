@@ -43,6 +43,19 @@ class Pane(unittest.TestCase):
         self.assertIn("1-3 c", text(screen(self.s, 100)))
         self.assertEqual([r["press"]["copy"] for r in rows if "copy" in r.get("press", {})], [one])
 
+    def test_a_question_only_its_session_takes_offers_no_press_but_the_way_there(self):
+        self.s.write("settings.json", {"title": "shop", "answers": True, "doors": True})
+        self.s.write("sessions.json", {"sessions": [{"id": "c3", "name": "check", "running": ["local_agent"]}]})
+        self.s.ask("What may it cost?", ["A (Recommended)", "B"], who="check", key="c3:unwritten-1:0", more={"stuck": True, "there": True})
+        rows = screen(self.s, 80, opened=[])
+        said = text(rows)
+        for words in ("What may it cost?", "• A", "• B", "asked by check", "open it above and pick"):
+            self.assertIn(words, said)
+        self.assertNotIn("own words", said)
+        self.assertNotIn("1-", said)
+        self.assertEqual([r["press"] for r in rows if {"answer", "fill"} & set(r.get("press", {}))], [])
+        self.assertTrue(any(r.get("press", {}).get("link") == "pooltime://session/c3" for r in rows))
+
     def fill(self, stages):
         self.s.change("stages", lambda d: d.update(stages=stages) or [])
         mid, _ = self.s.hear("search finds nothing in dutch, refunds, bigger buttons, 日本語 text, faster photos")

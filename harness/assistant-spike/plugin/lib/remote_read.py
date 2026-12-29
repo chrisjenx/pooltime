@@ -1,5 +1,5 @@
 """Reads the sessions of one project on this machine. Runs there with `python3 -I -`; ASK is put before it. Only reads."""
-import base64, contextlib, glob, hashlib, html, json, os, re, subprocess, sys, urllib.parse
+import base64, calendar, contextlib, glob, hashlib, html, json, os, re, subprocess, sys, time, urllib.parse
 
 os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # a look must not take a lock a session needs
 
@@ -283,6 +283,23 @@ def tail_of(path):
     return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:] or (looked[-8:] if asked else []), answered[-8:], flag
 
 
+def unwritten(job, answered):
+    """The dialog a session stands at by its own state, where its conversation doesn't have it: Claude Code writes some only once they are answered.
+    Not in the first moments (the conversation may be a little behind), nor once it was answered."""
+    asked = (job.get("block") or {}).get("questions") if isinstance(job.get("block"), dict) else None
+    at = str(job.get("updatedAt") or "")
+    if job.get("tempo") != "blocked" or not str(job.get("needs") or "").startswith("answer: ") or not isinstance(asked, list) or not asked:
+        return []
+    asked = [q for q in asked if isinstance(q, dict) and q.get("question")]
+    try:
+        old = time.time() - calendar.timegm(time.strptime(at[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return []
+    if not asked or old < 90 or any(a["question"] == q["question"] and str(a["at"] or "") >= at for a in answered for q in asked):
+        return []
+    return [{"key": "unwritten-" + hashlib.sha256(json.dumps([at, [q["question"] for q in asked]]).encode()).hexdigest()[:10], "questions": asked}]
+
+
 def mark_at(f, offset):
     """The bytes before an offset: when they change, the file was rewritten."""
     f.seek(max(0, offset - 200))
@@ -372,20 +389,23 @@ def read(ask):
                  "state": job.get("state"), "tempo": job.get("tempo"), "needs": job.get("needs"), "detail": job.get("detail"),
                  "updated": job.get("updatedAt"), "cwd": cwd, "branch": job.get("worktreeBranch"), "running": kinds,
                  "prs": [c["href"] for c in job.get("children") or [] if c.get("kind") == "pr" and c.get("href")][-8:],
-                 "said": "", "dialogs": [], "shown": [], "answered": [], "flag": None, "owner": [], "look": None}
+                 "said": "", "dialogs": [], "shown": [], "answered": [], "flag": None, "owner": [], "look": None, "there": False}
         paths = glob.glob(os.path.join(home, "projects", "*", glob.escape(sid) + ".jsonl"))
         if paths:
             path = max(paths, key=os.path.getmtime)
             found["written"] = int(os.path.getmtime(path))
             found["said"], found["dialogs"], found["shown"], found["answered"], found["flag"] = tail_of(path)
             found["said"] = found["said"][-3000:]
+            if not found["dialogs"]:
+                found["dialogs"] = unwritten(job, found["answered"])
+                found["there"] = bool(found["dialogs"])
             if found["dialogs"]:
                 if all(x.get("looked") for x in found["shown"]):  # it linked none
                     files = lying(cwd)
                     for q in (q for d in found["dialogs"] for q in d["questions"] if isinstance(q, dict)):
                         q["named"] = named_in(q, files)
                 known["ps"] = known.get("ps") or processes()
-                found["takes"] = takes_answers(home, sid, known["ps"])
+                found["takes"] = not found["there"] and takes_answers(home, sid, known["ps"])
             if ask.get("pictures"):
                 found["messages"], found["lying"] = pictures(path), lying(cwd)
             if not ask.get("name"):

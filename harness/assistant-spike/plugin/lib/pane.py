@@ -194,7 +194,7 @@ class Pane:
             out.append(line(p(f"{'▾' if whole else '▸'} Sessions {len(sessions)}", dim=True), open="sessions"))
             out += [self.door(s["name"], "    " + ("● " if s["active"] else "○ ")) for s in sessions] if whole else []
         out += self.learning() if self.data["stages"] else []
-        out += [line(), line(p("  " + cut("↓ on an empty line: into this list · ↑ ↓ enter" + (f" 1-{min(9, len(self.asked[0]['options']) + 1)}" if self.asked else "") + (" c" if self.asked and self.asked[0].get("command") else "") + " · esc: back", self.columns - 2), dim=True))]
+        out += [line(), line(p("  " + cut("↓ on an empty line: into this list · ↑ ↓ enter" + (f" 1-{min(9, len(self.asked[0]['options']) + 1)}" if self.asked and not self.asked[0].get("there") else "") + (" c" if self.asked and self.asked[0].get("command") else "") + " · esc: back", self.columns - 2), dim=True))]
         return out
 
     def groups(self, still, used):
@@ -273,15 +273,19 @@ class Pane:
             out += [line(p("      " + r)) for r in shell(run["text"], c - 8)]
         for n, option in enumerate(q["options"], 1):
             pick = q.get("pick") == n
-            keyed = first and n < 10  # its key is drawn before it; a bare number typed answers the first one too
+            keyed = first and n < 10 and not q.get("there")  # its key is drawn before it; a bare number typed answers the first one too
             number = "" if keyed else f"    {n}: "
             option = self.plain(option)
             pieces = [p(number), p(cut(option, c - (width(number) or 7) - 13), GREEN if pick else None, bold=pick), p("  ✦ my pick" if pick else "", GREEN)]
             more = option.endswith("…")  # it asks for words of theirs after it: typed, not sent
+            if q.get("there"):  # no press takes it: they pick in the session
+                out.append(line(p("    • "), *pieces[1:]))
+                continue
             out.append(line(*pieces, **({"fill": f"{q['id']}: {option[:-1]}: "} if more else {"answer": f"{q['id']}: {n}"}), **({"key": str(n)} if keyed else {})))
         n = len(q["options"]) + 1  # the last choice, as in Claude Code's own questions
         keyed = first and n < 10
-        out.append(line(p("" if keyed else f"    {n}: "), p(cut("✎ In my own words" if q["options"] else "✎ Answer in my own words", c - 8)), fill=f"{q['id']}: ", **({"key": str(n)} if keyed else {})))
+        if not q.get("there"):
+            out.append(line(p("" if keyed else f"    {n}: "), p(cut("✎ In my own words" if q["options"] else "✎ Answer in my own words", c - 8)), fill=f"{q['id']}: ", **({"key": str(n)} if keyed else {})))
         if q.get("why"):
             out += [line(p("    " + r, dim=True)) for r in wrap(("✦ " if q.get("pick") or not q["options"] else "") + q["why"], c - 5, 3)]
         if who:
@@ -294,6 +298,8 @@ class Pane:
         """Why an answer given here doesn't get there at once."""
         if q.get("freed"):
             return "On its way: it gets there in a minute or two."
+        if q.get("there"):
+            return "It only takes your answer there: open it above and pick."
         if q.get("stuck") and self.store.settings().get("answers"):
             if self.store.frees(q):
                 return "Pick again to change it." if q.get("held") else "Your pick takes a minute or two to get there."

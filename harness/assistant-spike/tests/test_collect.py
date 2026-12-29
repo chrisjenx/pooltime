@@ -223,6 +223,26 @@ class Collect(unittest.TestCase):
         self.s.write("sessions.json", {"sessions": [{**self.s.read("sessions.json", {})["sessions"][0], "prompt": {"what": "Bash"}}]})
         self.assertEqual(ask("look").returncode, 0)  # at a permission prompt it can't ask
 
+    def test_a_dialog_its_conversation_does_not_have_comes_from_its_state(self):
+        at = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - ago))  # noqa: E731
+        job = {"tempo": "blocked", "needs": "answer: What may it cost? (A · B)", "updatedAt": at(600), "block": {"questions": [{"question": "What may it cost?", "options": [{"label": "A"}, {"label": "B"}]}]}}
+        found = remote_read.unwritten(job, [])
+        self.assertEqual([q["question"] for q in found[0]["questions"]], ["What may it cost?"])
+        said = [{"question": "What may it cost?", "at": at(10), "answer": "A"}]
+        for no, answered in (({**job, "tempo": "active"}, []), ({**job, "needs": "a look"}, []), ({**job, "updatedAt": at(20)}, []), ({**job, "block": None}, []), ({**job, "block": {"questions": "x"}}, []), (job, said)):
+            self.assertEqual(remote_read.unwritten(no, answered), [])
+        self.assertTrue(remote_read.unwritten(job, [{**said[0], "at": at(9000)}]))  # the same question, answered before this one
+        self.took(session(tempo="blocked", needs=job["needs"], running=["local_agent"], dialogs=found, takes=False, there=True))
+        q = self.s.asked()[0]
+        self.assertEqual((q["text"], q["options"], q["there"], self.s.frees(q)), ("What may it cost?", ["A", "B"], True, False))
+        listed = subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "sessions"), "list"], env={**os.environ, "ASKS_DIR": self.tmp.name}, capture_output=True, text=True).stdout
+        self.assertIn("waits for the owner", listed)
+        self.took(session(tempo="blocked", needs=job["needs"], dialogs=[{"key": "t9", "questions": found[0]["questions"]}], takes=True))  # its conversation has it after all
+        q = self.s.asked()[0]
+        self.assertEqual((q["id"], q["key"], q["there"], q["stuck"], q["open"]), ("Q1", "id-cart:t9:0", False, False, True))
+        self.took(session(tempo="active"))
+        self.assertEqual(self.s.asked(), [])
+
     def test_what_a_move_left_behind_is_not_the_session(self):
         names = lambda: [(s["name"], s["machine"]) for s in self.s.read("sessions.json", {"sessions": []})["sessions"]]  # noqa: E731
         t = int(time.time())
