@@ -479,6 +479,8 @@ mod tests {
             profile_label: None,
             what: None,
             asks: event == PushEvent::NeedsInput,
+            says: None,
+            failed: false,
         }
     }
 

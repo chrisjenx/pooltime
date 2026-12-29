@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::remind::Wait;
+use super::says;
 use crate::config::PushEvent;
 use crate::fleet::proto::{
     ActivityKind, FlagSource, FleetSession, NeedsYou, SessionInfo, SessionState, Snapshot,
@@ -23,6 +24,10 @@ pub struct Transition {
     pub what: Option<String>,
     /// It tells of a question, which the assistant may answer: not of a flag alone.
     pub asks: bool,
+    /// What it asks, or came to, in its own words ([`says`]).
+    pub says: Option<String>,
+    /// It finished because it failed.
+    pub failed: bool,
 }
 
 /// A session that has vanished (its machine went offline, say) is remembered this long, so it
@@ -586,10 +591,28 @@ fn transition(s: &FleetSession, event: PushEvent) -> Transition {
         profile_label: profile_label_of(s),
         what: None,
         asks: event == PushEvent::NeedsInput,
+        says: words(s, event),
+        failed: s.info.state == SessionState::Failed,
+    }
+}
+
+/// What session `s` says for itself in a push of `event`.
+fn words(s: &FleetSession, event: PushEvent) -> Option<String> {
+    match event {
+        PushEvent::Finished => says::result(s),
+        PushEvent::NeedsInput | PushEvent::Reminder | PushEvent::Held => says::ask(s),
     }
 }
 
 impl Transition {
+    /// Say what the session says by now: this may have been held for a while.
+    pub fn look(&mut self, snap: &Snapshot) {
+        let mut all = snap.sessions.iter();
+        if let Some(s) = all.find(|s| s.info.session_id == self.session_id) {
+            self.says = words(s, self.event);
+        }
+    }
+
     /// Whether it tells the owner that the session asks them something, whatever else it says.
     pub fn tells_of_question(&self) -> bool {
         let reminds = self.event == PushEvent::Reminder && self.what.is_none();

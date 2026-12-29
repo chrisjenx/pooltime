@@ -840,6 +840,13 @@ pub struct SessionInfo {
     /// knows. A hook may still wait beside one ([`SessionInfo::dialog_hook`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialogs: bool,
+    /// What that one dialog asks, in its own words: Claude Code's line in `needs` has the options
+    /// too, and one question only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
+    /// What a finished session came to, in the line Claude Code sums it up in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
     /// `blocked` only by Claude Code's reading of its text, while its own live board says what it
     /// asks: no wait, so go by its activity. Set by the server, for views.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -954,6 +961,8 @@ impl Default for SessionInfo {
             board: None,
             dialog: None,
             dialogs: false,
+            asked: None,
+            result: None,
             guessed: false,
             with: None,
             needs_you: None,
@@ -968,6 +977,26 @@ impl Default for SessionInfo {
     }
 }
 
+/// A question a session has for its owner, and how many more there are with it.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Asked {
+    /// The first, at most [`ASKED_MAX`] characters of it.
+    pub text: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+/// The most characters reported of a question, or of a result.
+pub const ASKED_MAX: usize = 1000;
+
+/// Without the question, which is never logged.
+impl std::fmt::Debug for Asked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (f.debug_struct("Asked").field("more", &self.more)).finish_non_exhaustive()
+    }
+}
+
 /// The board a session published ([`SessionInfo::board`]): what a list shows of it. The questions
 /// are in the file, which a view fetches as any file of that session.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -977,6 +1006,9 @@ pub struct SessionBoard {
     pub title: String,
     /// Its questions still open.
     pub waiting: u32,
+    /// The first of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asks: Option<String>,
     /// Another one whenever the file's content is (never for a new time alone).
     pub version: String,
     /// The file on the session's machine.

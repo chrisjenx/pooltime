@@ -1724,6 +1724,7 @@ The agent reports only this on the session, and leaves `board` out when there is
 "board": {
   "title": "shop",
   "waiting": 1,
+  "asks": "Build the card like this?",
   "version": "5f0c2a9be1d34c77",
   "path": "/path/to/profile/jobs/<id>/tmp/board.json",
   "live": true
@@ -1731,7 +1732,8 @@ The agent reports only this on the session, and leaves `board` out when there is
 ```
 
 `title` is one line of at most 120 characters without invisible or direction-changing ones (empty when
-nothing is left), `waiting` counts the open questions, and `version` is
+nothing is left), `waiting` counts the open questions, `asks` is the first of them (at most 1000 characters, for a
+[push](push.md#what-a-push-says)), and `version` is
 made from the content, so it changes exactly when that does, not when the file is only touched.
 `live` says that the file was written in the last 10 minutes (left out otherwise): whoever keeps a
 board touches it now and then, also when nothing changed. A changed board is reported as soon as a renamed session is (the agent watches the job folders;
@@ -2802,7 +2804,7 @@ sender_id = "123456789012"
 | `enabled` | `false` | send pushes |
 | `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
 | `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting), put a [flag](#sessions-that-need-you-while-they-work) up, or has news for you (`PushNotification`). `finished`: a working session ended done or failed. `held`: the same as `needs_input` (it was the removed [Assistant](#assistant-fleetassistant)'s) |
-| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title (at most 60 characters) and what happened as the body ("Needs your input"), with the session's profile label as subtitle and group when the fleet's sessions span more than one profile (apps that draw nothing themselves show "Work · fix-login needs your input"). A flag's words ("Needs you: Plug in your iPhone") and the message of a `PushNotification` are then shown too, so they can be on the lock screen. Never question or file text |
+| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title and what it needs, or came to, as the text: its question, what a permission prompt is for, a flag's or news' words, a finish's result ([what a push says](push.md#what-a-push-says)). These can then be on the lock screen; credentials are masked, and a command's arguments never show. With the session's profile label as subtitle and group when the fleet's sessions span more than one profile |
 | `min_interval` | `60s` | at most one push per device, session and event this often. A repeated question or finish within it is dropped; a flag or news waits until it has passed |
 | `idle_after` | `5m` | pushes wait while you are at a pooltime view (a key or mouse input less than this long ago) and go, what still matters, once you have been away this long. `"0s"`: never held ([push.md](push.md)) |
 | `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |
@@ -2855,7 +2857,7 @@ reminders.
 whenever they change (Settings > Notifications): Needs you, Finished and Reminders on or off, and
 the reminder interval (5, 10, 15, 30 or 60 minutes; other values move up to the next one, at most
 60). Each device gets only the categories it asked for. While a session still needs input, a
-device with Needs you and Reminders on gets a reminder ("fix-login still needs your input", or "A session still
+device with Needs you and Reminders on gets a reminder ("Still waiting: " and the question, or "A session still
 needs your input") at `interval`, `2 × interval` and `3 × interval` after the wait started, then
 no more; answering stops them, and a new wait starts over. A flag gets none while its session has other work; once
 it has none they start ("Still needs you: Plug in your iPhone", or "A session still needs you"), and work now and then
@@ -7215,8 +7217,8 @@ An agent sends the server, and the server passes to every view:
   command line); its worktrees (path, branch, size, state) and what cleanup
   removed; the state of shared Claude files;
 - for each session: name, folder, project, state, the row summary and the question it asks, what it
-  [needs you for](#sessions-that-need-you-while-they-work), the title and number of open questions of
-  its [board](#a-sessions-board) and that file's path, PR numbers, links and check status, colour, branch and times;
+  [needs you for](#sessions-that-need-you-while-they-work), the title, first open question and number of open
+  questions of its [board](#a-sessions-board) and that file's path, what a finished one came to in a line, PR numbers, links and check status, colour, branch and times;
 - the message of a session's `PushNotification` call, for its row and your phone; the server keeps it in `fleet.db`
   until something newer takes its place, and for up to a week until it has gone to the phone.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names

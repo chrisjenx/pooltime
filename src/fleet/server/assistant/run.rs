@@ -12665,7 +12665,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn held_push_carries_the_name_only_and_never_the_question_or_reason() {
+    async fn held_push_carries_the_name_and_question_and_never_the_reason() {
         let fcm = crate::fleet::server::push::fake::fake_fcm().await;
         let d = tempfile::tempdir().unwrap();
         let state = {
@@ -12685,9 +12685,9 @@ mod tests {
         run(&mut sup, &state).await;
         fcm.wait_for(1).await;
         let m = &fcm.messages()[0];
-        assert_eq!(m["notification"]["body"], "s-safe work needs you");
+        assert_eq!(m["notification"]["body"], "s-safe work: Which region?");
         let text = m.to_string();
-        for secret in ["region", "owner picked", "Region"] {
+        for secret in ["owner picked", "Region"] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
     }

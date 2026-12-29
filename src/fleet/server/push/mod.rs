@@ -8,6 +8,7 @@ pub mod gate;
 mod news_store;
 pub mod presence;
 pub mod remind;
+pub mod says;
 pub mod watch;
 
 #[cfg(test)]
@@ -343,22 +344,31 @@ fn cut_name(name: &str) -> String {
 }
 
 impl Notice {
-    /// The notice for `t`: generic wording unless `include_names`, never transcript text (the
-    /// session's name and what its flag says are the only text of a session it carries). With
-    /// names the title is the session's name and the body what happened, and, when the fleet's
+    /// The notice for `t`: generic wording unless `include_names`. With names the title is the
+    /// session's name and the body what it needs or came to, in its own words ([`says`]: one line,
+    /// credentials masked, no command's arguments), and, when the fleet's
     /// sessions span `profiles` ≥ 2 profiles, it carries the session's profile label (a
     /// subtitle, a group).
     pub fn of(t: &Transition, include_names: bool, profiles: usize) -> Notice {
         let (title, body, name, profile) = if include_names {
-            let body = match (t.event, &t.what) {
-                (PushEvent::NeedsInput | PushEvent::Held, Some(what)) => {
-                    format!("Needs you: {what}")
+            let what = t.what.as_deref().and_then(says::line);
+            let asks = t.says.as_deref().filter(|_| t.tells_of_question());
+            let body = match (t.event, what, asks) {
+                (PushEvent::Finished, ..) => {
+                    let ended = if t.failed { "Failed" } else { "Finished" };
+                    match &t.says {
+                        Some(result) => format!("{ended}: {result}"),
+                        None => ended.into(),
+                    }
                 }
-                (PushEvent::NeedsInput, None) => "Needs your input".into(),
-                (PushEvent::Finished, _) => "Finished".into(),
-                (PushEvent::Held, None) => "Needs you".into(),
-                (PushEvent::Reminder, Some(what)) => format!("Still needs you: {what}"),
-                (PushEvent::Reminder, None) => "Still needs your input".into(),
+                (PushEvent::Reminder, Some(what), _) => format!("Still needs you: {what}"),
+                (PushEvent::Reminder, None, Some(asks)) => format!("Still waiting: {asks}"),
+                (PushEvent::Reminder, None, None) => "Still needs your input".into(),
+                (_, Some(what), Some(asks)) => format!("Needs you: {what} · {asks}"),
+                (_, Some(what), None) => format!("Needs you: {what}"),
+                (_, None, Some(asks)) => asks.to_owned(),
+                (PushEvent::NeedsInput, None, None) => "Needs your input".into(),
+                (PushEvent::Held, None, None) => "Needs you".into(),
             };
             let name = cut_name(&t.name);
             let profile = t
@@ -400,7 +410,7 @@ impl Notice {
         Notice {
             title: name.clone().unwrap_or_else(|| "pooltime".into()),
             body: match include_names {
-                true => n.message.clone(),
+                true => says::line(&n.message).unwrap_or_default(),
                 false => "A session has news for you".into(),
             },
             event: NEWS.into(),
@@ -460,7 +470,20 @@ impl Notice {
             return (self.title.clone(), self.body.clone());
         };
         let mut what = self.body.clone();
-        let text = if self.event == NEWS {
+        // One of our own sentences goes on from the name, a session's own words don't.
+        const OURS: [&str; 7] = [
+            "Needs you",
+            "Still needs you",
+            "Still waiting: ",
+            "Finished: ",
+            "Failed: ",
+            "Wants to ",
+            "Wants you to ",
+        ];
+        let ours = self.event != NEWS
+            && (["Finished", "Failed"].contains(&what.as_str())
+                || OURS.iter().any(|o| what.starts_with(o)));
+        let text = if !ours {
             format!("{name}: {what}")
         } else {
             if let Some(first) = what.get(..1) {
@@ -1273,6 +1296,8 @@ pub fn spawn(state: &Arc<FleetState>) {
                         }
                         false
                     });
+                    // One the assistant let go of late may ask something else by now.
+                    transitions.iter_mut().for_each(|t| t.look(&snap));
                     // Older news must not take the place of a wait told of now.
                     for t in transitions
                         .iter()
@@ -1314,12 +1339,13 @@ pub fn spawn(state: &Arc<FleetState>) {
                         for n in &moves {
                             tally.add(send_move(&state.auth, n, limiter, dispatcher).await);
                         }
-                        let due = held.release(
+                        let mut due = held.release(
                             now,
                             |t| still_waits(t, &needs, &live, item_open),
                             |id| finished_now(&snap, id),
                             seen,
                         );
+                        due.iter_mut().for_each(|t| t.look(&snap));
                         let news = held.due_news(now, |id| {
                             // Offline, nobody knows.
                             let away = needs.away.contains(id);
@@ -1444,7 +1470,7 @@ pub fn spawn(state: &Arc<FleetState>) {
 /// called `name`. The caller sends it once per new item, for sessions at `safe` or above only.
 /// It goes out when `events` has `needs_input` (the generic push the assistant took over) or
 /// `held`; through the same limiter and sender as every push. Carries the session's name and
-/// profile label (as [`Notice::of`] says) and nothing the session said.
+/// profile label, and what the session asks (as [`Notice::of`] says).
 pub async fn held(state: &FleetState, session_id: &str, name: &str) {
     let cfg = &state.push.cfg;
     let Some(sender) = state.push.sender.as_ref() else {
@@ -1473,6 +1499,8 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
         profile_label,
         what: None,
         asks: false,
+        says: session.and_then(says::ask),
+        failed: false,
     };
     let mut sender = sender.lock().await;
     let Sender {
@@ -1742,6 +1770,7 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
     if let (true, false, Some(e)) = (rec.committed(), rec.target_done, rec.error.as_deref()) {
         // The error may name folders and branches: only with names on.
         let body = if include_names {
+            let e = says::line(e).unwrap_or_default();
             let mut short: String = e.chars().take(STUCK_ERROR_MAX).collect();
             if e.chars().count() > STUCK_ERROR_MAX {
                 short.pop();
@@ -2410,6 +2439,8 @@ mod tests {
             profile_label: None,
             what: None,
             asks: event == PushEvent::NeedsInput,
+            says: None,
+            failed: false,
         }
     }
 
@@ -3959,6 +3990,122 @@ mod tests {
     }
 
     #[test]
+    fn with_names_a_push_says_what_is_needed() {
+        use PushEvent::{Finished, Held, NeedsInput, Reminder};
+        const FLAG: Option<&str> = Some("Plug in your iPhone");
+        const ASK: Option<&str> = Some("Which one? +2 more");
+        const DONE: Option<&str> = Some("All tests pass.");
+        for (event, what, says, body, classic) in [
+            (
+                NeedsInput,
+                None,
+                ASK,
+                "Which one? +2 more",
+                "fix-login: Which one? +2 more",
+            ),
+            (
+                NeedsInput,
+                None,
+                Some("Wants to run git push"),
+                "Wants to run git push",
+                "fix-login wants to run git push",
+            ),
+            (
+                NeedsInput,
+                FLAG,
+                None,
+                "Needs you: Plug in your iPhone",
+                "fix-login needs you: Plug in your iPhone",
+            ),
+            (
+                NeedsInput,
+                FLAG,
+                ASK,
+                "Needs you: Plug in your iPhone · Which one? +2 more",
+                "fix-login needs you: Plug in your iPhone · Which one? +2 more",
+            ),
+            (
+                Held,
+                None,
+                ASK,
+                "Which one? +2 more",
+                "fix-login: Which one? +2 more",
+            ),
+            (
+                Reminder,
+                None,
+                ASK,
+                "Still waiting: Which one? +2 more",
+                "fix-login still waiting: Which one? +2 more",
+            ),
+            (
+                Reminder,
+                FLAG,
+                ASK,
+                "Still needs you: Plug in your iPhone",
+                "fix-login still needs you: Plug in your iPhone",
+            ),
+            (
+                Finished,
+                None,
+                DONE,
+                "Finished: All tests pass.",
+                "fix-login finished: All tests pass.",
+            ),
+        ] {
+            let t = Transition {
+                what: what.map(str::to_owned),
+                says: says.map(str::to_owned),
+                ..transition(event, "fix-login")
+            };
+            let n = Notice::of(&t, true, 1);
+            assert_eq!((n.title.as_str(), n.body.as_str()), ("fix-login", body));
+            assert_eq!(n.classic_body(), classic);
+            // Without names, none of it leaves the server.
+            let n = Notice::of(&t, false, 1);
+            for d in [legacy("t"), current("t"), iphone("t"), drawing("t")] {
+                let m = n.message(&d).to_string();
+                let told = ["fix-login", "iPhone", "Which", "git", "tests"];
+                assert!(!told.iter().any(|w| m.contains(w)), "{m}");
+            }
+        }
+        let flag_only = Transition {
+            what: FLAG.map(str::to_owned),
+            asks: false,
+            says: ASK.map(str::to_owned),
+            ..transition(NeedsInput, "fix-login")
+        };
+        assert_eq!(
+            Notice::of(&flag_only, true, 1).body,
+            "Needs you: Plug in your iPhone"
+        );
+        let failed = Transition {
+            failed: true,
+            says: Some("The build broke".into()),
+            ..transition(Finished, "fix-login")
+        };
+        assert_eq!(Notice::of(&failed, true, 1).body, "Failed: The build broke");
+    }
+
+    #[test]
+    fn a_flag_and_news_hide_credentials() {
+        let t = Transition {
+            what: Some("Check token=FAKE1234".into()),
+            asks: false,
+            ..transition(PushEvent::NeedsInput, "fix-login")
+        };
+        assert_eq!(Notice::of(&t, true, 1).body, "Needs you: Check token=•••");
+        let n = News {
+            session_id: "s1".into(),
+            name: "fix-login".into(),
+            profile_label: None,
+            message: "Made ghp_FAKEFAKEFAKE".into(),
+            at: 1,
+        };
+        assert_eq!(Notice::news(&n, true, 1).body, "Made ghp_•••");
+    }
+
+    #[test]
     fn generic_text_never_names_the_profile_in_any_format() {
         for event in [PushEvent::NeedsInput, PushEvent::Finished, PushEvent::Held] {
             let n = Notice::of(&labelled(event, "fix-login", "Work"), false, 3);
@@ -4617,7 +4764,7 @@ mod tests {
     /// How often the phone was told of a question.
     fn asked(fake: &fake::FakeFcm) -> usize {
         let all = bodies(fake);
-        all.iter().filter(|b| *b == "Needs your input").count()
+        all.iter().filter(|b| *b == "Which one?").count()
     }
 
     #[tokio::test]

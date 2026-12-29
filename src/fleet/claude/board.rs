@@ -17,7 +17,9 @@ use serde_json::Value;
 
 use super::jobfiles::job_path;
 use crate::fleet::agent::files::{version, Version};
-use crate::fleet::proto::{hides, start_of, Cover, SessionBoard, SessionInfo, BOARD_LIVE};
+use crate::fleet::proto::{
+    hides, start_of, Cover, SessionBoard, SessionInfo, ASKED_MAX, BOARD_LIVE,
+};
 
 /// The board's name in the `tmp` folder of a job.
 pub const FILE: &str = "board.json";
@@ -209,6 +211,8 @@ fn summary(board: &Value, bytes: &[u8], file: &Path) -> Option<SessionBoard> {
     Some(SessionBoard {
         title: title(board.get("title").and_then(Value::as_str).unwrap_or("")),
         waiting: u32::try_from(questions(board).filter(open).count()).unwrap_or(u32::MAX),
+        asks: (questions(board).find(open).and_then(|q| q["text"].as_str()))
+            .map(|t| t.chars().take(ASKED_MAX).collect()),
         version: content(bytes),
         path: file.to_str()?.to_owned(),
         live: false,
@@ -305,6 +309,7 @@ mod tests {
         );
         let b = seen(dir.path()).unwrap();
         assert_eq!((b.title.as_str(), b.waiting), ("shop", 3));
+        assert_eq!(b.asks.as_deref(), Some("a"), "the first open one");
         assert_eq!(b.path, tmp.join(FILE).to_str().unwrap());
         assert_eq!(b.version.len(), 16);
     }
