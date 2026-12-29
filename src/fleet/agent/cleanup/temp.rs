@@ -405,6 +405,18 @@ fn mounts(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     proc_fs::again(proc_fs::LIMIT, || mounts_in(Path::new("/proc"), root))
 }
 
+/// The mount points this process sees now, without asking the volumes.
+#[cfg(target_os = "linux")]
+pub(super) fn own_mounts() -> anyhow::Result<Vec<PathBuf>> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo")?;
+    Ok(mount_points(&text))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn own_mounts() -> anyhow::Result<Vec<PathBuf>> {
+    mounts(Path::new("/"))
+}
+
 /// One look at the mount points of all processes in `proc` (`/proc`).
 #[cfg(any(target_os = "linux", test))]
 fn mounts_in(proc: &Path, root: &Path) -> anyhow::Result<Vec<PathBuf>> {

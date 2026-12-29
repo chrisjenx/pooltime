@@ -271,12 +271,17 @@ pub fn keep_reasons(
         if in_use {
             why.push("in use".to_owned());
         }
+        // Also when who has it can't be told.
+        let limit = match wt.claimed {
+            true => limits.stale,
+            false => limits.unclaimed,
+        };
         match idle {
             None => why.push("idle time unknown".to_owned()),
-            Some(d) if d < limits.unclaimed => why.push(format!(
+            Some(d) if d < limit => why.push(format!(
                 "idle {} (< {})",
                 human_duration(d),
-                human_duration(limits.unclaimed)
+                human_duration(limit)
             )),
             Some(_) => {}
         }

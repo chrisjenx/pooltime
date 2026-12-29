@@ -23,6 +23,11 @@ pub enum Lost {
 /// repository of its own, or a worktree of another, isn't lost, nor one that holds a worktree
 /// (`feat/a`).
 pub(super) fn find(repo: &str, repo_path: &Path, entries: &[Entry]) -> Vec<Worktree> {
+    // Behind a link it is somebody's own folder, not Claude Code's.
+    let plain = |rel| std::fs::symlink_metadata(repo_path.join(rel)).is_ok_and(|m| m.is_dir());
+    if !plain(".claude") || !plain(".claude/worktrees") {
+        return Vec::new();
+    }
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let folder = real(&repo_path.join(".claude/worktrees"));
     let theirs = entries.iter().filter(|e| !e.prunable);

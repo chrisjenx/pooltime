@@ -244,8 +244,9 @@ fn about_worktrees(repo: &str, left: &[Left], now_ms: u64) -> String {
     {
         text.push_str(
             "Where it says that git no longer knows a folder, git commands run in it answer for the \
-             project's main checkout: read its files instead, and delete the folder only once nothing \
-             in it is worth keeping. For the others:\n",
+             project's main checkout (unless there is a repository inside it, so look for a `.git` \
+             first): read its files instead, and delete the folder only once nothing in it is worth \
+             keeping. For the others:\n",
         );
     }
     text.push_str(

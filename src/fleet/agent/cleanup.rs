@@ -4324,15 +4324,33 @@ mod tests {
         let pruned = f.wt["pruned"].clone();
         std::fs::remove_dir_all(f.repo.join(".git/worktrees/pruned")).unwrap();
         for d in [&skeleton, &busy, &open, &notes, &own, &of_another, &pruned] {
-            age_all(d, 2 * DAY);
+            age_all(d, 4 * DAY);
         }
+        // A session may have these: who has one can't be told in this pass.
+        let maybe_had = make("maybe-had/app");
+        age_all(&maybe_had, 2 * DAY);
         age_all(&new, DAY / 24);
+        // Somebody's own folder behind a link.
+        let mine = f.repo.parent().unwrap().join("mine");
+        std::fs::create_dir_all(mine.join("app/src")).unwrap();
+        age_all(&mine, 9 * DAY);
+        let by_link = f.repo.parent().unwrap().join("by-link");
+        sh_git(f.repo.parent().unwrap(), &["init", "-q", "by-link"]);
+        std::fs::create_dir(by_link.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&mine, by_link.join(".claude/worktrees")).unwrap();
+        assert_eq!(worktrees::discover("x", &by_link).unwrap(), []);
 
         let mut t = Tracker::default();
         t.set_claims(Some(claims::Claims::default()));
         t.set_worktrees(scan(&f.repos()));
         let now = SystemTime::now();
         let r = t.resources(&[], &CleanupConfig::default(), now);
+        let goes = |p: &Path| {
+            r.worktrees
+                .iter()
+                .any(|w| Path::new(&w.path) == p && w.removable)
+        };
+        assert!(goes(&maybe_had) && !goes(&new), "known that nobody has it");
         let mut told: Vec<&str> = (r.worktrees.iter())
             .filter(|w| w.abandoned == [worktrees::LOST])
             .map(|w| w.path.rsplit('/').next().unwrap())
@@ -4371,7 +4389,7 @@ mod tests {
         let removed: Vec<&str> = done.removed.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(removed, [skeleton.to_str().unwrap()], "{:?}", done.errors);
         assert!(!skeleton.exists());
-        for d in [&new, &busy, &open, &own, &of_another, &nested] {
+        for d in [&new, &maybe_had, &busy, &open, &own, &of_another, &nested] {
             assert!(d.is_dir(), "{}", d.display());
         }
         assert!(notes.join(".scratch/a.md").exists() && pruned.join(".git").exists());

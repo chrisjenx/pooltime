@@ -1,9 +1,10 @@
 //! The git checkouts of a machine whose worktrees the cleanup looks after beside the listed
 //! ones (`--repo`): those in the repo and clone folders, a few levels deep, and those a session
-//! works in or Claude Code was used in before, wherever they are. Only finds them; the rules for removing are the same for all.
+//! works in or Claude Code was used in before, wherever they are. Only finds them; the rules for
+//! removing are the same for all.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// How far below a repo folder a checkout is looked for (`~/git/<group>/<team>/<app>` is 3).
 const DEPTH: usize = 4;
@@ -17,7 +18,7 @@ pub fn find(roots: &[PathBuf], cwds: &[PathBuf]) -> Vec<(String, PathBuf)> {
     for root in roots {
         walk(root, &mut found);
     }
-    found.extend(cwds.iter().filter_map(|c| main_checkout(c)));
+    found.extend(cwds.iter().filter_map(|c| main_checkout(c, &|_| true)));
     let mut seen = BTreeSet::new();
     found
         .into_iter()
@@ -26,27 +27,48 @@ pub fn find(roots: &[PathBuf], cwds: &[PathBuf]) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// The folders Claude Code was ever used in, by the profiles in `home` and the `served` ones: a
-/// project far from the repo and clone folders is found by them once no session works there any
-/// more. Not in places where only looking may hang (another volume, which can be a dead network
-/// one) or ask the user for leave (macOS guards some folders of theirs).
+/// The main checkouts Claude Code was ever used in, by the profiles in `home` and the `served`
+/// ones: a project far from the repo and clone folders is found by them once no session works
+/// there any more. Left out is one that leads, itself or by a worktree of it, to where only
+/// looking may hang (another volume, which can be a dead network one) or ask the user for leave
+/// (macOS guards some folders of theirs), or through a link, which could lead there.
 pub fn used(home: &Path, served: &[PathBuf]) -> Vec<PathBuf> {
+    let mounts = super::temp::own_mounts();
+    let Ok(mounts) = mounts.inspect_err(|e| tracing::debug!("listing mount points: {e:#}")) else {
+        return Vec::new();
+    };
+    let look = |p: &Path| may_look(p, home, &mounts);
     let others = super::claims::unserved(home, served).unwrap_or_default();
-    let mut out: Vec<PathBuf> = (served.iter().chain(&others))
+    let folders: BTreeSet<PathBuf> = (served.iter().chain(&others))
         .filter_map(|dir| {
             let profile = crate::claude_code::Profile::from_dir(dir, home);
             crate::claude_code::read_top_key(&profile.claude_json, "projects")
         })
         .filter_map(|v| Some(v.as_object()?.keys().map(PathBuf::from).collect::<Vec<_>>()))
         .flatten()
-        .filter(|p| may_look(p, home))
         .collect();
-    out.sort();
-    out.dedup();
-    out
+    let mains: BTreeSet<PathBuf> = (folders.iter())
+        .filter_map(|c| main_checkout(c, &look))
+        .collect();
+    let near = |main: &PathBuf| worktrees_of(main).is_some_and(|w| w.iter().all(|p| look(p)));
+    mains.into_iter().filter(near).collect()
 }
 
-fn may_look(path: &Path, home: &Path) -> bool {
+/// Where the linked worktrees of the checkout at `main` are, by its own notes: `git worktree
+/// list` looks at each. `None` when that can't be read.
+fn worktrees_of(main: &Path) -> Option<Vec<PathBuf>> {
+    super::live::entries(&main.join(".git/worktrees"))?
+        .iter()
+        .map(|dir| {
+            let text = std::fs::read_to_string(dir.join("gitdir")).ok()?;
+            Some(dir.join(text.trim()))
+        })
+        .collect()
+}
+
+/// `path` lies on the volume of `home`, by the `mounts`, and not in a folder macOS guards, and no
+/// part of it is a link. Asks only about what is on that volume.
+fn may_look(path: &Path, home: &Path, mounts: &[PathBuf]) -> bool {
     const GUARDED: [&str; 7] = [
         "Desktop",
         "Documents",
@@ -56,17 +78,23 @@ fn may_look(path: &Path, home: &Path) -> bool {
         "Music",
         "Pictures",
     ];
-    const VOLUMES: [&str; 6] = [
-        "/Volumes",
-        "/Network",
-        "/net",
-        "/mnt",
-        "/media",
-        "/run/media",
-    ];
-    path.is_absolute()
+    // Where volumes are mounted once somebody looks.
+    const VOLUMES: [&str; 3] = ["/Volumes", "/Network", "/net"];
+    let volume = |p: &Path| {
+        let over = mounts.iter().filter(|m| p.starts_with(m));
+        over.max_by_key(|m| m.components().count())
+    };
+    let plain = path.is_absolute()
+        && !path.components().any(|c| c == Component::ParentDir)
         && !GUARDED.iter().any(|g| path.starts_with(home.join(g)))
         && !VOLUMES.iter().any(|v| path.starts_with(v))
+        && volume(path) == volume(home);
+    let mut parts: Vec<&Path> = path.ancestors().collect();
+    parts.reverse();
+    plain
+        && (parts.iter())
+            .map_while(|p| std::fs::symlink_metadata(p).ok())
+            .all(|m| !m.is_symlink())
 }
 
 /// Checkouts below `root`: links aren't followed, hidden folders and what lies inside a
@@ -105,12 +133,13 @@ fn walk(root: &Path, found: &mut Vec<PathBuf>) {
 }
 
 /// The main checkout that `cwd` (or, once that is gone, the nearest folder above it) is in: for
-/// one in a linked worktree, the checkout the worktree belongs to.
-fn main_checkout(cwd: &Path) -> Option<PathBuf> {
+/// one in a linked worktree, the checkout the worktree belongs to. Looks only where `look` allows.
+fn main_checkout(cwd: &Path, look: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     if !cwd.is_absolute() {
         return None;
     }
-    let top = cwd.ancestors().find(|d| d.join(".git").exists())?;
+    let there = |p: &Path| look(p) && p.exists();
+    let top = cwd.ancestors().find(|d| there(&d.join(".git")))?;
     let dot_git = top.join(".git");
     if dot_git.is_dir() {
         return Some(top.to_path_buf());
@@ -120,7 +149,7 @@ fn main_checkout(cwd: &Path) -> Option<PathBuf> {
     // `<main>/.git/worktrees/<name>`
     let common = gitdir.parent()?.parent()?;
     let linked = gitdir.parent()?.file_name()? == "worktrees" && common.file_name()? == ".git";
-    (linked && common.is_dir())
+    (linked && look(common) && common.is_dir())
         .then(|| common.parent().map(Path::to_path_buf))
         .flatten()
 }
@@ -174,27 +203,44 @@ mod tests {
             std::fs::write(path, serde_json::json!({ "projects": all }).to_string()).unwrap();
         };
         let far = home.join("far/away/app");
-        checkout(&far);
+        let other = home.join("other");
         let guarded = home.join("Documents/app");
-        put(
-            ".claude-work/.claude.json",
-            &[far.join("src/gone"), guarded, "rel".into()],
-        );
+        let (by_wt, linked) = (home.join("by-worktree"), home.join("linked"));
+        for c in [&far, &other, &guarded, &by_wt] {
+            checkout(c);
+        }
+        // Worktree `at` of the checkout `of`, as git notes it on both sides.
+        let worktree = |of: &Path, at: &Path| {
+            let gitdir = of.join(".git/worktrees/w");
+            std::fs::create_dir_all(&gitdir).unwrap();
+            std::fs::create_dir_all(at).unwrap();
+            let dot_git = at.join(".git");
+            std::fs::write(gitdir.join("gitdir"), format!("{}\n", dot_git.display())).unwrap();
+            std::fs::write(dot_git, format!("gitdir: {}\n", gitdir.display())).unwrap();
+        };
+        worktree(&far, &far.join(".claude/worktrees/w"));
+        worktree(&by_wt, &home.join("Documents/by-hand"));
+        worktree(&guarded, &home.join("of-guarded"));
+        std::os::unix::fs::symlink(&other, &linked).unwrap();
+        let all = [
+            far.join("src/gone"),
+            guarded.clone(),
+            home.join("of-guarded"),
+            by_wt,
+            linked,
+            "/Volumes/old/app".into(),
+            "relative".into(),
+        ];
+        put(".claude-work/.claude.json", &all);
         std::fs::create_dir(home.join(".claude")).unwrap();
-        put(
-            ".claude.json",
-            &["/Volumes/old/app".into(), home.join("mine")],
-        );
-        put(
-            "elsewhere/.claude.json",
-            &[home.join("mine"), home.join("other")],
-        );
+        put(".claude.json", &[home.join("no-checkout")]);
+        put("elsewhere/.claude.json", std::slice::from_ref(&other));
         let used = used(&home, &[home.join("elsewhere")]);
-        assert_eq!(
-            used,
-            [far.join("src/gone"), home.join("mine"), home.join("other")]
-        );
-        assert_eq!(find(&[], &used), [("app".to_owned(), far)]);
+        assert_eq!(used, [far, other]);
+        assert_eq!(find(&[], &used).len(), 2);
+        let mounts = ["/".into(), home.join("nas")];
+        assert!(!may_look(&home.join("nas/app"), &home, &mounts));
+        assert!(may_look(&home.join("nasty/app"), &home, &mounts));
     }
 
     #[test]
@@ -208,20 +254,21 @@ mod tests {
         std::fs::create_dir_all(wt.join("src")).unwrap();
         let gitdir = main.join(".git/worktrees/w");
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let any = |cwd: &Path| main_checkout(cwd, &|_| true);
         for cwd in [
             main.join("src/gone"),
             wt.join("src"),
             // Its worktree was removed: the checkout around it is still known.
             main.join(".claude/worktrees/removed/src"),
         ] {
-            assert_eq!(main_checkout(&cwd), Some(main.clone()), "{}", cwd.display());
+            assert_eq!(any(&cwd), Some(main.clone()), "{}", cwd.display());
         }
         // A submodule's `.git` file, and no checkout at all.
         let sub = root.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join(".git"), "gitdir: ../far/away/app/.git/modules/sub").unwrap();
-        assert_eq!(main_checkout(&sub), None);
-        assert_eq!(main_checkout(&root.join("none")), None);
-        assert_eq!(main_checkout(Path::new("relative")), None);
+        assert_eq!(any(&sub), None);
+        assert_eq!(any(&root.join("none")), None);
+        assert_eq!(any(Path::new("relative")), None);
     }
 }

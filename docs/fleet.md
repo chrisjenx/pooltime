@@ -4721,8 +4721,8 @@ The agent removes linked git worktrees, never a repo's main checkout, of every p
 - its `--repo` repos: all their worktrees, wherever they are;
 - any other checkout up to four folders below a `--repo-root` or the clone folder (`~/git`), or that
   a session of the machine works in, or that Claude Code was ever used in (the `projects` of the
-  `.claude.json` of the machine's profiles; not on another volume, nor in a folder macOS guards, such as
-  `~/Documents`): only those in a `.claude/worktrees/`, where Claude Code makes
+  `.claude.json` of the machine's profiles; not one that is, or has a worktree, on another volume, behind
+  a link or in a folder macOS guards, such as `~/Documents`): only those in a `.claude/worktrees/`, where Claude Code makes
   them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
   worktrees alone.
 
@@ -4810,9 +4810,10 @@ unmerged work, so that branch stays too, and so does one whose log names commits
 amended or dropped by a reset, as the log goes with the branch).
 
 **Folders git no longer knows.** What is left in a `.claude/worktrees/` once its worktree is gone: a
-folder that holds only empty folders (a build tool made them again) goes after `unclaimed_hours`, when
-nothing uses it. One with any file in it stays, and is reported as an abandoned worktree (below). One with
-a git repository of its own, or a worktree of another, is left alone.
+folder that holds only empty folders (a build tool made them again) goes after `unclaimed_hours`, or
+after `stale_days` when a session has it or that can't be told, when nothing uses it. One with any file in it stays, and is reported as an abandoned worktree (below). One that
+is itself a git repository, or a worktree of another, is left alone, and so is a `.claude/worktrees` that is
+a link.
 
 **When a session is done with it.** The agent also removes a session's worktree at once, without
 the idle wait, when its work is merged (the first two tiers): when the session's pull request has
