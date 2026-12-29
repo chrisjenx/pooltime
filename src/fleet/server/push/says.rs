@@ -134,7 +134,7 @@ fn question(text: &str, more: u32) -> Option<String> {
     let all = line(text)?;
     let said = parts(text, &all);
     let asks = |s: &&str| s.trim_end_matches(['"', ')', '*']).ends_with(['?', '？']);
-    let last = said.iter().rposition(|s| asks(s));
+    let last = said.iter().rposition(asks);
     let (Some(last), true) = (last, all.chars().count() > FOLDED) else {
         return Some(counted(cut(&all), more));
     };
