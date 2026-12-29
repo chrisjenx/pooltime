@@ -28,6 +28,7 @@ mod relink_terms;
 #[cfg(test)]
 mod testterm;
 pub mod ui;
+pub mod upgrade;
 mod wrapped;
 
 use std::io::{self, Stdout, Write};
@@ -52,6 +53,7 @@ use ratatui::Terminal;
 use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
 use self::model::RowId;
+use self::upgrade::{Newer, Tasks};
 use crate::config::{Care, Level, Paths};
 use crate::fleet::agent::AgentConfig;
 use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo};
@@ -72,6 +74,8 @@ enum Msg {
     CcVersion(String),
     /// A newer pooltime release is out.
     Release(String),
+    /// The installed pooltime changed: `Some` when it is newer than this one.
+    Newer(Option<Newer>),
     /// The pool line's latest value.
     Pool(pool::Pool),
     /// The fleet answered a reorder sent for this session ([`coalesce`]); `error` says why
@@ -228,11 +232,21 @@ impl Screen {
     /// The terminal is never dropped: [`Screen`] shows the cursor again, and a dropped one says
     /// on stderr that it could not, which panics when the window was closed.
     fn enter() -> anyhow::Result<(Screen, std::mem::ManuallyDrop<Term>)> {
+        upgrade::note_terminal();
         enable_raw_mode()?;
         let mut out = io::stdout();
-        execute!(out, EnterAlternateScreen)?;
+        let screen = Screen;
+        // Entering it again would clear what the version before left up.
+        let kept = upgrade::take_screen();
+        if !kept {
+            execute!(out, EnterAlternateScreen)?;
+        }
         let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
+        if kept {
+            // That version's, also when the terminal didn't answer this one, which asks for its own.
+            execute!(out, PopKeyboardEnhancementFlags)?;
+        }
         enhance_keys(true);
         execute!(
             out,
@@ -241,32 +255,50 @@ impl Screen {
             EnableFocusChange
         )?;
         let term = Terminal::new(CrosstermBackend::new(out))?;
-        Ok((Screen, std::mem::ManuallyDrop::new(term)))
+        Ok((screen, std::mem::ManuallyDrop::new(term)))
     }
+}
+
+/// Everything the view set on the terminal, but its screen and raw mode.
+fn reset_modes() {
+    enhance_keys(false);
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        DisableFocusChange
+    );
+}
+
+/// The terminal's lines as they were before the view.
+fn leave_raw_mode() -> io::Result<()> {
+    disable_raw_mode()?;
+    // The view may have started on a terminal that was raw already ([`upgrade`]).
+    upgrade::restore_terminal();
+    Ok(())
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        enhance_keys(false);
-        let _ = execute!(
-            io::stdout(),
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            DisableFocusChange
-        );
-        let _ = disable_raw_mode();
+        reset_modes();
+        let _ = leave_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
     }
 }
 
 /// Run the interactive view until the user quits. `paths` is this machine's pooltime home,
-/// whose daemon the header's pool line falls back to.
+/// whose daemon the header's pool line falls back to; `before` is what the view this one took the
+/// place of left ([`upgrade::take`]).
 pub async fn run(
     cfg: ViewConfig,
     fleet_dir: &Path,
     paths: &Paths,
     profile: Profile,
+    mut before: Option<upgrade::Handover>,
 ) -> anyhow::Result<()> {
+    if let Some(b) = before.as_mut().and_then(|h| h.presence.take()) {
+        presence::go_on(b);
+    }
     let client = Client::new(&cfg)?;
     let heartbeat = presence::spawn_heartbeat(client.clone());
     let (tx, rx) = channel::<Msg>();
@@ -336,10 +368,23 @@ pub async fn run(
         .and_then(|d| crate::fleet::claude::prs::project_at(&d));
     ending::watch()?;
     crash::watch(&paths.logs);
-    let handle = tokio::runtime::Handle::current();
+    let restart = Restart {
+        bin: {
+            let tx = tx.clone();
+            upgrade::watch(before.as_ref(), move |n| tx.send(Msg::Newer(n)).is_ok())
+        },
+        fleet_dir: fleet_dir.to_path_buf(),
+        took_over: before.is_some(),
+    };
+    if let Some(h) = before {
+        h.into_app(&mut app);
+    }
     let last = client.clone();
-    let res =
-        tokio::task::spawn_blocking(move || ui_loop(app, client, handle, tx, (rx, newest))).await;
+    let tasks = Tasks::from(tokio::runtime::Handle::current());
+    let res = tokio::task::spawn_blocking(move || {
+        ui_loop(app, client, tasks, tx, (rx, newest), &restart)
+    })
+    .await;
     relay::drop_spares();
     let (end, res) = crash::explain(&paths.logs, res)?;
     // The screen is as it was before the view: what the server did not confirm is said here.
@@ -476,14 +521,24 @@ fn is_input(ev: &Event) -> bool {
 fn ui_loop(
     mut app: App,
     client: Client,
-    rt: tokio::runtime::Handle,
+    rt: Tasks,
     tx: Sender<Msg>,
     rx: Inbox,
+    restart: &Restart,
 ) -> (End, anyhow::Result<()>) {
     let mut places = coalesce::Coalescer::default();
     // The owner's answers and dismissed flags on their way: the end waits for them.
     let mut answers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    let res = ui_turns(&mut app, &client, &rt, &tx, &rx, &mut places, &mut answers);
+    let res = ui_turns(
+        &mut app,
+        &client,
+        &rt,
+        &tx,
+        &rx,
+        &mut places,
+        &mut answers,
+        restart,
+    );
     let now = Instant::now();
     // Reorders still waiting for the keys to stop go now, as do answers and dismissals still
     // held, and all get a moment to land.
@@ -516,14 +571,60 @@ fn ui_loop(
     (end, res)
 }
 
+/// What starting the view again on a newer version takes ([`upgrade`]).
+struct Restart {
+    /// The path upgrades replace.
+    bin: Option<std::path::PathBuf>,
+    fleet_dir: std::path::PathBuf,
+    /// This view was itself started that way.
+    took_over: bool,
+}
+
+impl Restart {
+    /// Start the installed version in this one's place if it is newer and can take over. Returns
+    /// when there is nothing to start, or when it did not: then `app` says so.
+    fn go(&self, app: &mut App) -> anyhow::Result<bool> {
+        let (Some(bin), Some(Newer::Ready { version, print })) = (&self.bin, &app.newer) else {
+            return Ok(false);
+        };
+        if !upgrade::terminal_known() {
+            // The new version could not put the terminal back when it is quit.
+            app.newer = Some(Newer::Reopen {
+                version: version.clone(),
+            });
+            return Ok(false);
+        }
+        // Changed since: the watch asks the new file, and says so.
+        if ending::ended() || event::poll(Duration::ZERO)? || !upgrade::unchanged(bin, print) {
+            return Ok(false);
+        }
+        let mut state = ViewState::load(&self.fleet_dir);
+        state.place = app.place.clone();
+        state.save(&self.fleet_dir);
+        relay::drop_spares();
+        // The terminal stays raw, and goes on to mark pastes and Shift+Enter: what is typed until the
+        // new version reads it is kept for that as it was meant.
+        tell_held(false);
+        execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?;
+        let version = version.clone();
+        let e = upgrade::start(bin, &self.fleet_dir, &version, app.kept());
+        relay::debug_log(&format!("could not start {version}: {e}"));
+        execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)?;
+        app.newer = Some(Newer::Reopen { version });
+        Ok(true)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ui_turns(
     app: &mut App,
     client: &Client,
-    rt: &tokio::runtime::Handle,
+    rt: &Tasks,
     tx: &Sender<Msg>,
     rx: &Inbox,
     places: &mut coalesce::Coalescer,
     answers: &mut Vec<tokio::task::JoinHandle<()>>,
+    restart: &Restart,
 ) -> anyhow::Result<()> {
     let (_screen, mut term) = Screen::enter()?;
     let start = Instant::now();
@@ -532,13 +633,31 @@ fn ui_turns(
     let mut dismissing: Vec<(i64, tokio::sync::oneshot::Receiver<()>)> = Vec::new();
     // Whether a session was open since the last turn, which took the spare for its machine.
     let mut spent = false;
+    // Until when the frame of the version before stays up for the list to come.
+    let mut kept = restart.took_over.then(|| start + upgrade::FRAME_KEPT);
+    let mut last_input = start;
     loop {
         let now = Instant::now();
         app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
         let mut hit = ui::Hit::default();
-        let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
-        paint_links(&hit.links)?;
-        app.reading.drawn(&hit.news, Instant::now());
+        let size = if kept.is_some_and(|until| !app.connected && now < until) {
+            ratatui::layout::Rect::from((ratatui::layout::Position::ORIGIN, term.size()?))
+        } else {
+            let first = kept.take().is_some();
+            if first {
+                // The new frame takes the old one's place at once.
+                io::stdout().write_all(relay::SYNC_BEGIN)?;
+                execute!(io::stdout(), Clear(ClearType::All))?;
+            }
+            let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            paint_links(&hit.links)?;
+            app.reading.drawn(&hit.news, Instant::now());
+            if first {
+                io::stdout().write_all(relay::SYNC_END)?;
+                io::stdout().flush()?;
+            }
+            size
+        };
         app.page = hit.list_rows().saturating_sub(1).max(1);
         app.set_machines_overflow(hit.machines_overflow);
         app.width = size.width;
@@ -563,12 +682,20 @@ fn ui_turns(
             let ev = event::read()?;
             if is_input(&ev) {
                 presence::touch();
+                last_input = now;
             }
             action = act_on(app, ev, &mut hit, size, &mut moved, now);
         }
         let now = Instant::now();
+        // Before `drain`, which then takes in all that they had to say.
+        let idle = rt.idle();
         if drain(app, places, rx, now) | std::mem::take(&mut spent) {
             warm_machines(app);
+        }
+        app.unreadable = client.unreadable();
+        let still = action == Action::None && now.duration_since(last_input) >= upgrade::STILL;
+        if still && idle && places.is_idle() && app.settled(now) {
+            spent = restart.go(app)?;
         }
         if let Some((session_id, query)) = app.files_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
@@ -968,6 +1095,7 @@ fn ui_turns(
         if let Some(s) = attach {
             attach_session(&mut term, app, &s)?;
             spent = true;
+            last_input = Instant::now();
         }
     }
 }
@@ -1074,7 +1202,7 @@ fn unread(id: i64, text: String, e: &anyhow::Error) -> Msg {
 /// Send one of the owner's answers (or more words for an answered session), ask what became of
 /// one, or dismiss a flag; what comes of it is a message. `None` for any other action.
 fn send_answer(
-    rt: &tokio::runtime::Handle,
+    rt: &Tasks,
     client: &Client,
     tx: &Sender<Msg>,
     (a, images): (Action, assistant::Images),
@@ -1219,7 +1347,7 @@ fn answer_arrived(item: &serde_json::Value, text: &str) -> Option<bool> {
 
 /// Send one reorder; its answer comes back as [`Msg::Placed`].
 fn send_place(
-    rt: &tokio::runtime::Handle,
+    rt: &Tasks,
     client: &Client,
     tx: &Sender<Msg>,
     send: coalesce::Send,
@@ -1352,7 +1480,7 @@ fn refusal(e: &anyhow::Error) -> String {
 /// Send one session change; a refusal puts the session back as the fleet has it. Success is
 /// silent (the list already shows it) unless `done` says what to report.
 fn spawn_change(
-    rt: &tokio::runtime::Handle,
+    rt: &Tasks,
     tx: &Sender<Msg>,
     s: FleetSession,
     what: &'static str,
@@ -1471,12 +1599,8 @@ fn answer_failed(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg {
 
 /// Run an assistant action; its answer is `ok` (shown) or an error that says what could not be
 /// done and why, in the server's words.
-fn spawn_assistant<F, Fut>(
-    rt: &tokio::runtime::Handle,
-    tx: &Sender<Msg>,
-    what: &'static str,
-    call: F,
-) where
+fn spawn_assistant<F, Fut>(rt: &Tasks, tx: &Sender<Msg>, what: &'static str, call: F)
+where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = anyhow::Result<String>> + Send + 'static,
 {
@@ -1558,6 +1682,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             }
             Msg::Unlisted => app.connected = false,
             Msg::CcVersion(v) => app.local_cc = Some(v),
+            Msg::Newer(n) => app.newer = n,
             Msg::Pool(p) => app.pool = Some(p),
             Msg::Release(v) => app.set_status(
                 format!("pooltime {v} is out: run `pooltime update`"),
@@ -1914,7 +2039,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     enhance_keys(false);
     execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?;
     presence::set_focus(None);
-    disable_raw_mode()?;
+    leave_raw_mode()?;
     // The list, then the opening screen, stays up until the session has drawn; the relay
     // shows it in one synchronized frame.
     let started = Instant::now();
