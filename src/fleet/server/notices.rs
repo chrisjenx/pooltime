@@ -1,6 +1,6 @@
 //! What the server tells sessions of its own accord, as pooltime and never as the owner: a
 //! project's assistant hears of the worktrees nobody works in any more
-//! ([`crate::fleet::proto::WorktreeInfo::abandoned`]), and a session that did nothing for a week
+//! ([`crate::fleet::proto::WorktreeInfo::abandoned`]), and a session that did nothing for 3 days
 //! is asked to save its work and remove itself. What was told is kept, so that a restart
 //! of the server doesn't say it again.
 
@@ -27,7 +27,7 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 /// How long what was told is kept once its worktree is gone.
 const KEEP: Duration = Duration::from_secs(90 * 24 * 3600);
 /// How long a session did nothing before it is asked to go.
-const IDLE: Duration = Duration::from_secs(7 * 24 * 3600);
+const IDLE: Duration = Duration::from_secs(3 * 24 * 3600);
 /// How long the session's machine may take: other messages may go first, or it has to wake it.
 const WAIT: Duration = Duration::from_secs(90);
 /// Worktrees named in one notice.
@@ -319,7 +319,7 @@ fn about_idle(s: &SessionInfo, idle_ms: u64) -> String {
          nowhere else, something only they can finish), ask them with AskUserQuestion and wait. If \
          you have a schedule (see `CronList`), or something else speaks for keeping you, say what in a \
          sentence and stay. If your user has written to you since, ignore this. You are asked once, \
-         and again only after you worked and then did nothing for another week.",
+         and again only after you worked and then did nothing for another 3 days.",
         crate::util::human_duration(Duration::from_millis(idle_ms)),
         plain(&s.cwd),
     )

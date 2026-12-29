@@ -456,13 +456,13 @@ fn a_name_from_a_report_can_not_end_the_message() {
 
 const DAYS: u64 = 24 * HOUR;
 
-/// Done 8 days ago, asleep in a worktree of its own.
+/// Done 4 days ago, asleep in a worktree of its own.
 fn left(id: &str) -> SessionInfo {
     SessionInfo {
         job_id: format!("job-{id}"),
         cwd: format!("/r/app/.claude/worktrees/{id}"),
         status: None,
-        finished_at: Some(NOW - 8 * DAYS),
+        finished_at: Some(NOW - 4 * DAYS),
         scheduled: Some(false),
         ..session(id, "a", "acme/app")
     }
@@ -475,7 +475,7 @@ async fn ask(st: &Arc<FleetState>, now: u64, answer: Option<CommandResult>) -> V
 }
 
 #[tokio::test]
-async fn a_session_that_did_nothing_for_a_week_is_asked_to_go_once() {
+async fn a_session_that_did_nothing_for_3_days_is_asked_to_go_once() {
     let d = tempfile::tempdir().unwrap();
     let st = state(d.path());
     report(&st, vec![left("s1")], vec![]);
@@ -483,7 +483,8 @@ async fn a_session_that_did_nothing_for_a_week_is_asked_to_go_once() {
     assert_eq!((told[0].0.as_str(), wakes.as_slice()), ("s1", &[true][..]));
     for part in [
         "[pooltime] This automatic notice is from pooltime, not from your user",
-        "did nothing for 8d",
+        "did nothing for 4d",
+        "then did nothing for another 3 days",
         "/r/app/.claude/worktrees/s1`",
         "fleet_remove",
         "AskUserQuestion",
@@ -492,8 +493,8 @@ async fn a_session_that_did_nothing_for_a_week_is_asked_to_go_once() {
     }
     // It did nothing since, or only answered that; for months, over restarts of the server.
     for (now, finished) in [
-        (NOW + 2 * DAYS, NOW - 8 * DAYS),
-        (NOW + 9 * DAYS, NOW + HOUR),
+        (NOW + 2 * DAYS, NOW - 4 * DAYS),
+        (NOW + 5 * DAYS, NOW + HOUR),
         (NOW + 95 * DAYS, NOW + HOUR),
         (NOW + 180 * DAYS, NOW + HOUR),
     ] {
@@ -504,14 +505,14 @@ async fn a_session_that_did_nothing_for_a_week_is_asked_to_go_once() {
         report(&st, vec![s], vec![]);
         assert!(ask(&st, now, ok()).await.is_empty(), "{now}");
     }
-    // It worked again later, and then did nothing for a week.
+    // It worked again later, and then did nothing for 3 days.
     let s = SessionInfo {
         finished_at: Some(NOW + 181 * DAYS),
         ..left("s1")
     };
     report(&st, vec![s], vec![]);
-    assert!(ask(&st, NOW + 187 * DAYS, ok()).await.is_empty());
-    assert_eq!(ask(&st, NOW + 189 * DAYS, ok()).await, ["s1"]);
+    assert!(ask(&st, NOW + 183 * DAYS, ok()).await.is_empty());
+    assert_eq!(ask(&st, NOW + 185 * DAYS, ok()).await, ["s1"]);
 }
 
 #[tokio::test]
@@ -519,7 +520,7 @@ async fn one_that_could_not_be_asked_is_asked_again_a_day_later_and_holds_up_no_
     let d = tempfile::tempdir().unwrap();
     let st = state(d.path());
     let first = SessionInfo {
-        finished_at: Some(NOW - 9 * DAYS),
+        finished_at: Some(NOW - 5 * DAYS),
         ..left("s1")
     };
     report(&st, vec![left("s2"), first], vec![]);
@@ -541,7 +542,7 @@ async fn the_next_one_on_a_machine_waits_until_the_last_is_through_a_day_at_most
     let told = Told::open(st.settings.fleet_db.as_deref(), NOW).unwrap();
     let teller = Teller::new(told, Duration::from_millis(200));
     let first = |status| SessionInfo {
-        finished_at: Some(NOW - 9 * DAYS),
+        finished_at: Some(NOW - 5 * DAYS),
         status,
         ..left("s1")
     };
@@ -620,12 +621,12 @@ fn whoever_has_a_reason_to_stay_is_not_asked() {
     let doing = |kind, wake: Option<&str>| {
         Some(Activity {
             kind,
-            since: Some(NOW - 8 * DAYS),
+            since: Some(NOW - 4 * DAYS),
             wake: wake.map(str::to_owned),
             ..Default::default()
         })
     };
-    let old = Some(NOW - 8 * DAYS);
+    let old = Some(NOW - 4 * DAYS);
     assert_eq!(since(left("s")), old);
     // Claude Code never called it done; it runs or not.
     for status in [None, Some(SessionStatus::Idle)] {
@@ -650,9 +651,9 @@ fn whoever_has_a_reason_to_stay_is_not_asked() {
     };
     for (why, s) in [
         (
-            "6 days",
+            "2 days",
             SessionInfo {
-                finished_at: Some(NOW - 6 * DAYS),
+                finished_at: Some(NOW - 2 * DAYS),
                 ..l()
             },
         ),
