@@ -460,8 +460,8 @@ impl Pending {
 pub struct App {
     pub snap: Snapshot,
     pub connected: bool,
-    /// Since when there is no list from the fleet that this version can read.
-    pub(super) away: Option<Instant>,
+    /// The fleet server's latest list is one that this version can't read.
+    pub(super) unreadable: bool,
     /// The cursor: a session or a group header.
     pub selected: Option<RowId>,
     pub input: Input,
@@ -601,7 +601,7 @@ impl App {
         App {
             snap: Snapshot::default(),
             connected: false,
-            away: Some(Instant::now()),
+            unreadable: false,
             selected: None,
             input: Input::default(),
             finding: false,
@@ -687,8 +687,9 @@ impl App {
             || self.linked.is_some()
             || !self.starting.is_empty()
             || within(self.left.as_ref().map(|(_, at)| *at), now, LEFT_INTO_MOVE);
-        // A server upgraded too may send lists that only the new version reads.
-        let listed = self.connected || !within(self.away, now, super::upgrade::AWAY);
+        // Without a connection the sessions stay listed, which they would not after a restart. A
+        // server upgraded too may send lists that only the new version reads.
+        let listed = self.connected || self.unreadable;
         let in_browser = self.links.as_ref().is_some_and(|l| l.in_use(now));
         listed
             && !in_browser

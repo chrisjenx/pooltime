@@ -196,11 +196,11 @@ jobs:
           out=$("target/${TARGET}/release/pooltime" --version)
           echo "$out"
           [ "$out" = "pooltime ${VERSION}" ]
-          # 3: it doesn't know it is a release, and no open view would move to it. (There is no
-          # fleet here, so it fails otherwise.)
+          # 3: it doesn't know it is a release, and no open view would move to it. (Anything else is
+          # fine: there is no fleet here, and an older tag doesn't know the question.)
           code=0
           POOLTIME_HOME=$(mktemp -d) "target/${TARGET}/release/pooltime" view --start-check || code=$?
-          [ "$code" = 1 ]
+          [ "$code" != 3 ]
 
       - name: Package
         shell: bash

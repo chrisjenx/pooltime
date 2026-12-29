@@ -26,8 +26,25 @@ fn executable(at: &Path, text: &str) {
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// A fleet server whose lists only a later version can read.
+async fn of_a_later_kind() -> String {
+    let events = || async {
+        use futures_util::StreamExt;
+        let first = "event: snapshot\ndata: {\"machines\": \"elsewhere\"}\n\n";
+        let first = futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) });
+        axum::body::Body::from_stream(first.chain(futures_util::stream::pending()))
+    };
+    let app = axum::Router::new().route("/fleet/v1/events", axum::routing::get(events));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
 impl Installed {
-    async fn start() -> Installed {
+    /// With `text` on screen, of a server that sends a list, or (`unreadable`) one from which the
+    /// view can't make anything.
+    async fn at(unreadable: bool, text: &str) -> Installed {
         let home = tempfile::tempdir().unwrap();
         // Not in cargo's `target`, whose builds nothing upgrades.
         let bin = home.path().canonicalize().unwrap().join("bin/pooltime");
@@ -63,9 +80,12 @@ impl Installed {
             ..Default::default()
         };
         let (lists, _) = broadcast::channel(8);
-        let server = fleet(list, lists.clone()).await;
+        let server = match unreadable {
+            true => of_a_later_kind().await,
+            false => fleet(list, lists.clone()).await,
+        };
         let mut v = View::start_by(std::process::Command::new(&bin), home, &server);
-        v.shows("the three").await;
+        v.shows(text).await;
         Installed {
             v,
             bin,
@@ -73,7 +93,11 @@ impl Installed {
         }
     }
 
-    fn at(&self, name: &str) -> PathBuf {
+    async fn start() -> Installed {
+        Installed::at(false, "the three").await
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
         self.v.home.path().join(name)
     }
 
@@ -81,7 +105,7 @@ impl Installed {
     /// the keys wait for a second.
     fn upgrade(&self, check: &str) {
         let new = self.bin.with_file_name("new");
-        let (asked, started) = (self.at("asked"), self.at("started"));
+        let (asked, started) = (self.file("asked"), self.file("started"));
         executable(
             &new,
             &format!(
@@ -98,7 +122,7 @@ impl Installed {
     }
 
     async fn asked(&mut self) {
-        let at = self.at("asked");
+        let at = self.file("asked");
         for _ in 0..1_500 {
             self.v.read();
             if at.exists() {
@@ -111,7 +135,7 @@ impl Installed {
 
     /// What it was started with, a line each time.
     fn started(&self) -> String {
-        std::fs::read_to_string(self.at("started")).unwrap_or_default()
+        std::fs::read_to_string(self.file("started")).unwrap_or_default()
     }
 
     /// Longer than the view waits before it starts itself again.
@@ -136,7 +160,7 @@ impl Installed {
         assert_eq!(unsafe { libc::tcgetattr(fd, &mut t) }, 0);
         let cooked = libc::ICANON | libc::ECHO | libc::ISIG;
         assert_eq!(t.c_lflag & cooked, cooked, "no longer raw");
-        let left: Vec<_> = std::fs::read_dir(self.at("fleet"))
+        let left: Vec<_> = std::fs::read_dir(self.file("fleet"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| n.starts_with("view-restart"))
@@ -211,13 +235,23 @@ async fn keys_pressed_meanwhile_reach_the_new_version() {
         i.v.read();
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // ctrl+c, which would end a program on a terminal that isn't raw, then ctrl+f, and text.
-    i.v.keys(b"\x03\x06two");
+    // ctrl+c, which would end a program on a terminal that isn't raw, then a paste of two lines,
+    // which would send the first if it weren't marked as one.
+    i.v.keys(b"\x03\x1b[200~line one\nline two\x1b[201~");
     i.v.shows(LINE).await;
-    i.v.shows("esc to clear").await;
-    i.v.shows("the two").await;
+    i.v.shows("line two").await;
+    i.v.shows("enter to create").await;
     let text = i.v.screen.screen().contents();
-    assert!(!text.contains("the one"), "{text}");
+    assert!(text.contains("❯ line one"), "{text}");
+    i.quits().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_that_cannot_read_the_servers_list_moves_too() {
+    let mut i = Installed::at(true, "connecting to the fleet server").await;
+    i.upgrade("true");
+    i.v.shows(LINE).await;
+    assert_eq!(i.started(), "view\n");
     i.quits().await;
 }
 

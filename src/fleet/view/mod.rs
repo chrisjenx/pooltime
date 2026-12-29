@@ -236,11 +236,16 @@ impl Screen {
         let mut out = io::stdout();
         let screen = Screen;
         // Entering it again would clear what the version before left up.
-        if !upgrade::take_screen() {
+        let kept = upgrade::take_screen();
+        if !kept {
             execute!(out, EnterAlternateScreen)?;
         }
         let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
+        if kept && enhanced {
+            // That version's; this one asks for its own.
+            execute!(out, PopKeyboardEnhancementFlags)?;
+        }
         enhance_keys(true);
         execute!(
             out,
@@ -574,6 +579,13 @@ impl Restart {
         let (Some(bin), Some(Newer::Ready { version, print })) = (&self.bin, &app.newer) else {
             return Ok(false);
         };
+        if !upgrade::terminal_known() {
+            // The new version could not put the terminal back when it is quit.
+            app.newer = Some(Newer::Reopen {
+                version: version.clone(),
+            });
+            return Ok(false);
+        }
         // Changed since: the watch asks the new file, and says so.
         if ending::ended() || event::poll(Duration::ZERO)? || !upgrade::unchanged(bin, print) {
             return Ok(false);
@@ -582,18 +594,14 @@ impl Restart {
         state.place = app.place.clone();
         state.save(&self.fleet_dir);
         relay::drop_spares();
-        // It stays raw: keys pressed until the new version reads them are kept for it as they are.
-        reset_modes();
+        // The terminal stays raw, and goes on to mark pastes and Shift+Enter: what is typed until the
+        // new version reads it is kept for that as it was meant.
+        tell_held(false);
+        execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?;
         let version = version.clone();
         let e = upgrade::start(bin, &self.fleet_dir, &version, app.kept());
         relay::debug_log(&format!("could not start {version}: {e}"));
-        enhance_keys(true);
-        execute!(
-            io::stdout(),
-            EnableBracketedPaste,
-            EnableMouseCapture,
-            EnableFocusChange
-        )?;
+        execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)?;
         app.newer = Some(Newer::Reopen { version });
         Ok(true)
     }
@@ -675,6 +683,7 @@ fn ui_turns(
         if drain(app, places, rx, now) | std::mem::take(&mut spent) {
             warm_machines(app);
         }
+        app.unreadable = client.unreadable();
         let still = action == Action::None && now.duration_since(last_input) >= upgrade::STILL;
         if still && idle && places.is_idle() && app.settled(now) {
             spent = restart.go(app)?;
@@ -1650,17 +1659,13 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
         match m {
             Msg::Listed(mut arrived) => {
                 app.connected = true;
-                app.away = None;
                 app.sessions_passed(std::mem::take(&mut arrived.passed), now);
                 if let Some(s) = newest.take(&arrived) {
                     app.set_snapshot(s);
                     listed = true;
                 }
             }
-            Msg::Unlisted => {
-                app.connected = false;
-                app.away.get_or_insert(now);
-            }
+            Msg::Unlisted => app.connected = false,
             Msg::CcVersion(v) => app.local_cc = Some(v),
             Msg::Newer(n) => app.newer = n,
             Msg::Pool(p) => app.pool = Some(p),

@@ -30,8 +30,6 @@ const TRIES: u8 = 3;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// Without a key for this long the owner isn't in the middle of something.
 pub(super) const STILL: Duration = Duration::from_secs(2);
-/// How long the view waits for a list it can read before it goes on without one.
-pub(super) const AWAY: Duration = Duration::from_secs(30);
 /// How long the frame of the version before stays up while the list comes.
 pub(super) const FRAME_KEPT: Duration = Duration::from_secs(3);
 /// What was handed over longer ago than this was for another process.
@@ -312,6 +310,10 @@ pub(super) fn note_terminal() {
     }
 }
 
+pub(super) fn terminal_known() -> bool {
+    TERMINAL.get().is_some()
+}
+
 /// Put it back.
 pub(super) fn restore_terminal() {
     if let Some(t) = TERMINAL.get() {
@@ -356,6 +358,8 @@ impl Drop for GiveBack {
             restore_terminal();
             let _ = crossterm::execute!(
                 std::io::stdout(),
+                crossterm::event::DisableBracketedPaste,
+                crossterm::event::PopKeyboardEnhancementFlags,
                 crossterm::terminal::LeaveAlternateScreen,
                 crossterm::cursor::Show
             );

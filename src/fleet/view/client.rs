@@ -1,6 +1,8 @@
 //! A view's connection to the fleet server: `view.toml`, requests, and the live event stream.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -247,6 +249,8 @@ pub struct Client {
     http: reqwest::Client,
     server: String,
     token: String,
+    /// See [`Client::unreadable`]; one for all clones.
+    unreadable: Arc<AtomicBool>,
 }
 
 /// A file, or part of one, from a machine ([`Client::file_part`]).
@@ -273,6 +277,7 @@ impl Client {
             http: tls::client_for(cfg.trust, &cfg.cert)?,
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
+            unreadable: Default::default(),
         })
     }
 
@@ -1278,6 +1283,11 @@ impl Client {
         .await
     }
 
+    /// Whether the server's latest list was one that this version can't read.
+    pub(super) fn unreadable(&self) -> bool {
+        self.unreadable.load(Ordering::Relaxed)
+    }
+
     /// Follow `/events` forever, calling `on_event(Some(snapshot))` for each snapshot and
     /// `on_event(None)` whenever the stream is down; reconnects with backoff.
     pub async fn follow(&self, mut on_event: impl FnMut(Option<Snapshot>)) {
@@ -1338,7 +1348,9 @@ impl Client {
             };
             for ev in events {
                 if ev.event.as_deref() == Some("snapshot") {
-                    if let Ok(snap) = serde_json::from_str(&ev.data) {
+                    let snap = serde_json::from_str(&ev.data);
+                    self.unreadable.store(snap.is_err(), Ordering::Relaxed);
+                    if let Ok(snap) = snap {
                         *wait = Duration::from_secs(1);
                         listed = true;
                         on_event(Some(snap));
@@ -1480,6 +1492,7 @@ pub(super) mod tests {
             http: reqwest::Client::new(),
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
+            unreadable: Default::default(),
         };
         (client, seen)
     }
@@ -1539,6 +1552,7 @@ pub(super) mod tests {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             server,
             token,
+            unreadable: Default::default(),
         }
     }
 
@@ -1571,6 +1585,7 @@ pub(super) mod tests {
             http: reqwest::Client::new(),
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
+            unreadable: Default::default(),
         };
         (client, seen)
     }
