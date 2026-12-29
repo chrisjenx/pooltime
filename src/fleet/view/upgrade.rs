@@ -8,6 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -29,6 +30,8 @@ const TRIES: u8 = 3;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// Without a key for this long the owner isn't in the middle of something.
 pub(super) const STILL: Duration = Duration::from_secs(2);
+/// How long the view waits for a list it can read before it goes on without one.
+pub(super) const AWAY: Duration = Duration::from_secs(30);
 /// How long the frame of the version before stays up while the list comes.
 pub(super) const FRAME_KEPT: Duration = Duration::from_secs(3);
 /// What was handed over longer ago than this was for another process.
@@ -157,15 +160,36 @@ fn ask(at: &Path) -> Answer {
     }
     match crate::release::probe_version(at) {
         None => Answer::Nothing,
-        Some(version) => Answer::Is {
-            starts: version > own_version() && starts(at),
+        Some(version) if version <= own_version() => Answer::Is {
             version,
+            starts: false,
+        },
+        Some(version) => match start_code(at) {
+            Some(NO_RELEASE) => Answer::NotInstalled,
+            code => Answer::Is {
+                version,
+                starts: code == Some(0),
+            },
         },
     }
 }
 
-/// Whether `bin` takes this view's arguments and settings.
-fn starts(bin: &Path) -> bool {
+/// What `--start-check` exits with when it is no release: a build put in an installed one's place
+/// is no upgrade.
+const NO_RELEASE: i32 = 3;
+
+/// The answer to `--start-check`, once this version has read its arguments; `load` reads its
+/// settings.
+pub fn start_check(load: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<i32> {
+    // Set by the release workflow, whose smoke test sees to it that it is.
+    if option_env!("POOLTIME_RELEASE_BUILD").is_none() {
+        return Ok(NO_RELEASE);
+    }
+    load().map(|()| 0)
+}
+
+/// The exit code of `bin` asked whether it takes this view's arguments and settings.
+fn start_code(bin: &Path) -> Option<i32> {
     let child = Command::new(bin)
         .args(own_args())
         .arg("--start-check")
@@ -177,7 +201,9 @@ fn starts(bin: &Path) -> bool {
         .and_then(|mut c| {
             crate::util::wait_with_deadline(&mut c, CHECK_TIMEOUT, Duration::from_millis(20))
         })
-        .is_ok_and(|s| s.is_some_and(|s| s.success()))
+        .ok()
+        .flatten()?
+        .code()
 }
 
 /// Tell `newer` what is installed, for as long as it takes that; `before` is what this view was
@@ -266,6 +292,51 @@ pub struct Handover {
     pub(super) kept: Kept,
     #[serde(deserialize_with = "readable")]
     pub(super) presence: Option<presence::Before>,
+    /// How the terminal was before the first view ([`TERMINAL`]), in hex.
+    terminal: String,
+}
+
+/// How the terminal was before the view, which is not what it is when the version before leaves it
+/// raw.
+static TERMINAL: OnceLock<libc::termios> = OnceLock::new();
+
+/// Note how the terminal is, unless the version before said how it was. Before raw mode.
+pub(super) fn note_terminal() {
+    // SAFETY: a zeroed termios is a valid one, and this fills it.
+    let now = unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        (libc::tcgetattr(0, &mut t) == 0).then_some(t)
+    };
+    if let Some(t) = now {
+        let _ = TERMINAL.set(t);
+    }
+}
+
+/// Put it back.
+pub(super) fn restore_terminal() {
+    if let Some(t) = TERMINAL.get() {
+        // SAFETY: a termios read from this terminal.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
+    }
+}
+
+fn termios_hex(t: &libc::termios) -> String {
+    // SAFETY: a termios is plain integers, and one read by `tcgetattr` into zeroes has every byte
+    // set.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::from_ref(t).cast::<u8>(),
+            size_of::<libc::termios>(),
+        )
+    };
+    hex::encode(bytes)
+}
+
+fn termios_from(text: &str) -> Option<libc::termios> {
+    let bytes = hex::decode(text).ok()?;
+    // SAFETY: as many bytes as it has, and any are a valid one.
+    (bytes.len() == size_of::<libc::termios>())
+        .then(|| unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) })
 }
 
 /// Whether the terminal still shows the screen of the version before.
@@ -282,6 +353,7 @@ pub struct GiveBack;
 impl Drop for GiveBack {
     fn drop(&mut self) {
         if take_screen() {
+            restore_terminal();
             let _ = crossterm::execute!(
                 std::io::stdout(),
                 crossterm::terminal::LeaveAlternateScreen,
@@ -301,6 +373,9 @@ fn file(dir: &Path, pid: u32) -> PathBuf {
 /// What the version before left for this process, if it started this one in its place.
 pub fn take(dir: &Path) -> Option<Handover> {
     let h = take_from(dir, std::process::id(), now_ms())?;
+    if let Some(t) = termios_from(&h.terminal) {
+        let _ = TERMINAL.set(t);
+    }
     SCREEN_KEPT.store(true, Ordering::Relaxed);
     Some(h)
 }
@@ -360,6 +435,7 @@ pub(super) fn start(bin: &Path, dir: &Path, to: &str, kept: Kept) -> std::io::Er
         to: to.to_owned(),
         kept,
         presence: Some(presence::before()),
+        terminal: TERMINAL.get().map(termios_hex).unwrap_or_default(),
     };
     let at = file(dir, std::process::id());
     let written = serde_json::to_vec(&h)
@@ -548,6 +624,7 @@ mod tests {
                 cleared: true,
             },
             presence: None,
+            terminal: String::new(),
         }
     }
 
@@ -565,6 +642,17 @@ mod tests {
         write();
         assert_eq!(take_from(dir.path(), 7, 1_000 + FRESH_MS), None);
         assert!(!file(dir.path(), 7).exists());
+    }
+
+    #[test]
+    fn a_terminals_settings_are_handed_over_whole() {
+        // SAFETY: a zeroed termios is a valid one.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        t.c_lflag = libc::ECHO | libc::ICANON;
+        t.c_cc[libc::VINTR] = 3;
+        let back = termios_from(&termios_hex(&t)).unwrap();
+        assert_eq!((back.c_lflag, back.c_cc), (t.c_lflag, t.c_cc));
+        assert!(termios_from("00").is_none() && termios_from("").is_none());
     }
 
     #[test]

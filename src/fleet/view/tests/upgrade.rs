@@ -1,7 +1,7 @@
 //! When the view may start itself again on a newer version, and what it then goes on from.
 
 use super::super::model::ViewMode;
-use super::super::upgrade::Newer;
+use super::super::upgrade::{Newer, AWAY};
 use super::*;
 
 fn key(a: &mut App, code: KeyCode, m: KeyModifiers, at: Instant) {
@@ -49,6 +49,12 @@ fn nothing_typed_open_said_or_on_its_way_is_lost_to_a_restart() {
         act(&mut a);
         assert_eq!(a.settled(now), may, "{what}");
     }
+    // Without a list for long, a newer version may be what reads the server's.
+    let mut a = app();
+    a.connected = false;
+    a.away = Some(now);
+    assert!(!a.settled(now + AWAY - Duration::from_secs(1)));
+    assert!(a.settled(now + AWAY));
     // The machines screen isn't the list.
     let mut a = app();
     ctrl(&mut a, 's');
@@ -103,17 +109,17 @@ fn the_view_goes_on_where_it_was() {
 #[test]
 fn a_version_that_cannot_take_over_is_said_in_one_line_that_fits() {
     let mut a = app();
-    let was = screen(&a, 80, 24);
+    let was = screen(&a, 60, 24);
     a.newer = Some(Newer::Reopen {
         version: "1.177.10".into(),
     });
-    let now = screen(&a, 80, 24);
+    let now = screen(&a, 60, 24);
     // A line of its own under the counts, and the list below it as it was.
     let (now, was): (Vec<&str>, Vec<&str>) = (now.lines().collect(), was.lines().collect());
     assert_eq!(now[..3], was[..3]);
     assert_eq!(
         now[3].trim(),
-        "pooltime v1.177.10 is installed: quit and open the view again"
+        "pooltime v1.177.10 is installed: reopen the view"
     );
     assert_eq!(now[4..12], was[3..11]);
 }

@@ -181,6 +181,8 @@ jobs:
           # C dependencies (bundled SQLite, aws-lc) compile against musl on the Linux targets.
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
+          # An open view moves only to a build that says it is a release (src/fleet/view/upgrade.rs).
+          POOLTIME_RELEASE_BUILD: "1"
         # Only the pooltime binary: the workspace default-members include the parity harness.
         run: cargo build --release --locked -p pooltime --bin pooltime --target "$TARGET"
 
@@ -194,6 +196,11 @@ jobs:
           out=$("target/${TARGET}/release/pooltime" --version)
           echo "$out"
           [ "$out" = "pooltime ${VERSION}" ]
+          # 3: it doesn't know it is a release, and no open view would move to it. (There is no
+          # fleet here, so it fails otherwise.)
+          code=0
+          POOLTIME_HOME=$(mktemp -d) "target/${TARGET}/release/pooltime" view --start-check || code=$?
+          [ "$code" = 1 ]
 
       - name: Package
         shell: bash

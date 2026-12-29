@@ -231,6 +231,7 @@ impl Screen {
     /// The terminal is never dropped: [`Screen`] shows the cursor again, and a dropped one says
     /// on stderr that it could not, which panics when the window was closed.
     fn enter() -> anyhow::Result<(Screen, std::mem::ManuallyDrop<Term>)> {
+        upgrade::note_terminal();
         enable_raw_mode()?;
         let mut out = io::stdout();
         let screen = Screen;
@@ -252,7 +253,7 @@ impl Screen {
     }
 }
 
-/// Everything the view set on the terminal, but its screen.
+/// Everything the view set on the terminal, but its screen and raw mode.
 fn reset_modes() {
     enhance_keys(false);
     let _ = execute!(
@@ -261,12 +262,20 @@ fn reset_modes() {
         DisableMouseCapture,
         DisableFocusChange
     );
-    let _ = disable_raw_mode();
+}
+
+/// The terminal's lines as they were before the view.
+fn leave_raw_mode() -> io::Result<()> {
+    disable_raw_mode()?;
+    // The view may have started on a terminal that was raw already ([`upgrade`]).
+    upgrade::restore_terminal();
+    Ok(())
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
         reset_modes();
+        let _ = leave_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
     }
 }
@@ -573,11 +582,11 @@ impl Restart {
         state.place = app.place.clone();
         state.save(&self.fleet_dir);
         relay::drop_spares();
+        // It stays raw: keys pressed until the new version reads them are kept for it as they are.
         reset_modes();
         let version = version.clone();
         let e = upgrade::start(bin, &self.fleet_dir, &version, app.kept());
         relay::debug_log(&format!("could not start {version}: {e}"));
-        enable_raw_mode()?;
         enhance_keys(true);
         execute!(
             io::stdout(),
@@ -1641,13 +1650,17 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
         match m {
             Msg::Listed(mut arrived) => {
                 app.connected = true;
+                app.away = None;
                 app.sessions_passed(std::mem::take(&mut arrived.passed), now);
                 if let Some(s) = newest.take(&arrived) {
                     app.set_snapshot(s);
                     listed = true;
                 }
             }
-            Msg::Unlisted => app.connected = false,
+            Msg::Unlisted => {
+                app.connected = false;
+                app.away.get_or_insert(now);
+            }
             Msg::CcVersion(v) => app.local_cc = Some(v),
             Msg::Newer(n) => app.newer = n,
             Msg::Pool(p) => app.pool = Some(p),
@@ -2006,7 +2019,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     enhance_keys(false);
     execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?;
     presence::set_focus(None);
-    disable_raw_mode()?;
+    leave_raw_mode()?;
     // The list, then the opening screen, stays up until the session has drawn; the relay
     // shows it in one synchronized frame.
     let started = Instant::now();

@@ -275,13 +275,13 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         println!("next: pooltime view");
         return Ok(0);
     }
-    let interactive = args.cmd.is_none() && !args.json && !args.start_check;
+    if args.start_check {
+        return view::upgrade::start_check(|| Client::new(&ViewConfig::load(&dir)?).map(drop));
+    }
+    let interactive = args.cmd.is_none() && !args.json;
     let before = interactive.then(|| view::upgrade::take(&dir)).flatten();
     let _screen = view::upgrade::GiveBack;
     let cfg = ViewConfig::load(&dir)?;
-    if args.start_check {
-        return Client::new(&cfg).map(|_| 0);
-    }
     if let Some(ViewCmd::AttachPty {
         machine,
         session,

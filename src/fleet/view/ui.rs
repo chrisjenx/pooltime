@@ -46,7 +46,7 @@ fn reopen_line(app: &App) -> Option<Line<'static>> {
     let Some(super::upgrade::Newer::Reopen { version }) = &app.newer else {
         return None;
     };
-    let said = format!("pooltime v{version} is installed: quit and open the view again");
+    let said = format!("pooltime v{version} is installed: reopen the view");
     Some(Line::styled(format!("{:LOGO_WIDTH$}{said}", ""), grey()))
 }
 

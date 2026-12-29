@@ -123,7 +123,7 @@ impl View {
     }
 
     pub(crate) async fn shows(&mut self, needle: &str) {
-        for _ in 0..750 {
+        for _ in 0..3_000 {
             self.read();
             if self.screen.screen().contents().contains(needle) {
                 return;

@@ -77,7 +77,8 @@ impl Installed {
         self.v.home.path().join(name)
     }
 
-    /// Install 99.0.0, which does `check` when asked whether it can start.
+    /// Install 99.0.0, which does `check` when asked whether it can start. Once started, it lets
+    /// the keys wait for a second.
     fn upgrade(&self, check: &str) {
         let new = self.bin.with_file_name("new");
         let (asked, started) = (self.at("asked"), self.at("started"));
@@ -87,7 +88,7 @@ impl Installed {
                 "#!/bin/sh\ncase \"$*\" in\n\
                  --version) echo 'pooltime 99.0.0'; exit ;;\n\
                  *--start-check) echo \"$*\" >> '{}'; {check}; exit ;;\nesac\n\
-                 echo \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                 echo \"$*\" >> '{}'\nsleep 1\nexec '{}' \"$@\"\n",
                 asked.display(),
                 started.display(),
                 env!("CARGO_BIN_EXE_pooltime"),
@@ -128,6 +129,13 @@ impl Installed {
         self.v.read();
         assert!(!self.v.screen.screen().alternate_screen());
         assert!(!self.v.screen.screen().hide_cursor());
+        use std::os::fd::AsRawFd;
+        let fd = self.v.terminal.as_ref().unwrap().as_raw_fd();
+        // SAFETY: a zeroed termios is a valid one, and this fills it from a terminal of ours.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(fd, &mut t) }, 0);
+        let cooked = libc::ICANON | libc::ECHO | libc::ISIG;
+        assert_eq!(t.c_lflag & cooked, cooked, "no longer raw");
         let left: Vec<_> = std::fs::read_dir(self.at("fleet"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -167,6 +175,8 @@ async fn the_view_starts_the_new_version_once_nothing_is_typed() {
     // Taken away with ctrl+u, which ctrl+y undoes.
     i.v.keys(b"\x15");
     i.v.shows(LINE).await;
+    // The list may come a moment after the line.
+    i.v.shows("the three").await;
     assert_eq!(on(&i), Some(row));
     i.v.keys(b"\x19");
     i.v.shows("half a task").await;
@@ -189,6 +199,38 @@ async fn an_open_session_stays_open_and_the_list_after_it_is_the_new_versions() 
     i.v.keys(b"\x1d");
     i.v.shows(LINE).await;
     assert_eq!(i.started(), "view\n");
+    i.quits().await;
+}
+
+/// Keys pressed while neither version reads them are for the new one, as they were pressed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_pressed_meanwhile_reach_the_new_version() {
+    let mut i = Installed::start().await;
+    i.upgrade("true");
+    while i.started().is_empty() {
+        i.v.read();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // ctrl+c, which would end a program on a terminal that isn't raw, then ctrl+f, and text.
+    i.v.keys(b"\x03\x06two");
+    i.v.shows(LINE).await;
+    i.v.shows("esc to clear").await;
+    i.v.shows("the two").await;
+    let text = i.v.screen.screen().contents();
+    assert!(!text.contains("the one"), "{text}");
+    i.quits().await;
+}
+
+/// A build of the owner's own in the installed one's place, whatever its version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_that_is_no_release_is_no_upgrade() {
+    let mut i = Installed::start().await;
+    i.upgrade("exit 3");
+    i.asked().await;
+    i.a_while().await;
+    assert_eq!(i.started(), "");
+    let text = i.v.screen.screen().contents();
+    assert!(!text.contains(LINE), "{text}");
     i.quits().await;
 }
 
