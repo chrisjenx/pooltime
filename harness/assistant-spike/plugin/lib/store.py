@@ -10,6 +10,7 @@ SHARE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "share")  # th
 ONE_JOB = ("This session has this one job. Fix what the job needs and what it breaks, nothing else: whatever else you find goes into an issue in a few lines, and you go on. "
            "Take it to its end, clean up after yourself, say that it is done, and stop.")
 ON_ITS_WAY = 300  # seconds an answer may take to reach the session that asked
+FREED = 900  # seconds a session may take to ask again what its dead dialog asked
 LONG = 200  # characters from which words typed in another session have to be sorted
 TITLE = 30
 
@@ -39,6 +40,11 @@ def in_dialog(q):
 def settled_here(q):
     """Ended by the assistant with a reason, not by the session that asked."""
     return not q["open"] and q.get("settled") not in (None, GONE)
+
+
+def their_words(q, answer):
+    """Which question it answers and whose words it is: the bare words told a session neither, and it asked the owner again."""
+    return f"The owner answered your question on my list.\nYour question: {q['text']}\nTheir answer, word for word: {answer}"
 
 
 def squash(text):
@@ -454,6 +460,13 @@ class Store:
             for q in asked:
                 if key and q.get("key") == key and q.get("given") and now() - q["answered_at"] < ON_ITS_WAY:
                     return q["id"], False  # answered here a moment ago; one that never arrives is asked again
+                if key and q["open"] and q.get("freed") and q["key"] != key and q["key"].split(":")[0] == key.split(":")[0] and squash(q["text"]) == squash(text):
+                    # Asked again in a dialog that takes the answer the owner gave already. Other options: they look at it once more.
+                    q.update(key=key, stuck=bool((more or {}).get("stuck")), freed=None, failed=False)
+                    if list(options)[:4] != q["options"]:
+                        q.update(options=list(options)[:4], held=None, pressed=None, pick=None)
+                    self.write("questions.json", asked)
+                    return q["id"], False
                 if q["open"] and (key and q.get("key") == key or squash(q["text"]) == squash(text)):
                     if more and "about_it" not in q:
                         q.update(more)
@@ -466,13 +479,14 @@ class Store:
                 over = next((q for q in asked if q.get("key") == key and settled_here(q)), None)
                 if over:
                     return over["id"], False  # the assistant settled it, and the session still shows its dialog: the same question, not a new one
-            if key and in_dialog({"who": who, "key": key}) and any(q.get("key") == key and q.get("given") for q in asked):
-                more = {**(more or {}), "stuck": True, "failed": True}  # answered here before, and still open there: it can't be handed over
+            lost = next((q for q in reversed(asked) if key and q.get("key") == key and q.get("given") and in_dialog({"who": who, "key": key})), None)
+            if lost:  # answered here before, and still open there: that answer goes the long way, the owner isn't asked twice
+                more = {**(more or {}), "stuck": True, "failed": True, "held": lost["answer"]}
             qid = f"Q{len(asked) + 1}"
             asked.append({"id": qid, "text": text, "options": list(options)[:4], "pick": pick, "why": why, "for": about,
                           "who": who, "key": key, "detail": detail, "open": True, "at": now(), "answer": None, **(more or {})})
             self.write("questions.json", asked)
-            return qid, True
+            return qid, not lost
 
     # what is learned from the owner's answers
 
@@ -510,12 +524,12 @@ class Store:
 
     def asked(self):
         """The open questions without an answer, those whose answer gets there at once first: `1` is for the first of these."""
-        return sorted((q for q in self.read("questions.json", []) if q["open"] and (q.get("stuck") or not q.get("held") and not self.on_its_way(q))), key=lambda q: not self.answerable(q))
+        return sorted((q for q in self.read("questions.json", []) if q["open"] and not q.get("held") and not self.on_its_way(q)), key=lambda q: not self.answerable(q))
 
     @staticmethod
     def on_its_way(q):
         """Answered while the assistant was busy: the answer is in its queue. One that never arrives shows again."""
-        return bool(q["open"] and q.get("pressed") and not q.get("stuck")) and now() - q["pressed"]["at"] < QUEUED
+        return bool(q["open"] and q.get("pressed")) and now() - q["pressed"]["at"] < QUEUED
 
     def pressed(self):
         return [q for q in self.read("questions.json", []) if self.on_its_way(q)]
@@ -533,7 +547,7 @@ class Store:
         with self.lock():
             asked = self.read("questions.json", [])
             q = next((q for q in asked if q["open"] and q["id"].lower() == found[1].lower()), None)
-            if q and not q.get("stuck"):  # one that only its session can take is not answered by this
+            if q:
                 said = found[2].strip()
                 q["pressed"] = {"at": now(), "answer": q["options"][int(said) - 1] if re.fullmatch("[1-9]", said) and int(said) <= len(q["options"]) else said,
                                 "bare": bare if re.fullmatch("[1-9]", bare) else None}
@@ -541,11 +555,16 @@ class Store:
 
     def held(self):
         """Answered here, but not with the session that asked yet."""
-        return [q for q in self.read("questions.json", []) if q["open"] and q.get("held") and not q.get("stuck")]
+        return [q for q in self.read("questions.json", []) if q["open"] and q.get("held")]
 
     def answerable(self, q):
         """Whether an answer given here reaches who asked. An open dialog in another session takes one only through `fleet_answer`."""
         return not in_dialog(q) or bool(self.settings().get("answers")) and not q.get("stuck")
+
+    def frees(self, q):
+        """Whether a dialog that nothing reaches any more can be closed: a stop ends what runs in its session. Once only, or it could go on for ever."""
+        s = next((s for s in self.read("sessions.json", {"sessions": []})["sessions"] if s["id"] == (q.get("key") or "").split(":")[0]), None)
+        return bool(s and self.settings().get("answers") and not s.get("running") and not s.get("prompt") and not q.get("tried"))
 
     def hold(self, qid, answer):
         with self.lock():
@@ -561,8 +580,15 @@ class Store:
             asked = self.read("questions.json", [])
             sid, dialog = next(q for q in asked if q["id"] == qid)["key"].split(":")[:2]
             all_of_it = [q for q in asked if q["open"] and (q.get("key") or "").startswith(f"{sid}:{dialog}:")]
-            if not all_of_it or any(not q.get("held") or q.get("stuck") for q in all_of_it):
+            if not all_of_it or any(not q.get("held") or q.get("freed") for q in all_of_it):
                 return None
+            if any(q.get("stuck") for q in all_of_it):
+                if not all(self.frees(q) for q in all_of_it):
+                    return None
+                for q in all_of_it:
+                    q.update(freed=now(), tried=True)
+                self.write("questions.json", asked)
+                return self.ask_again(sid, all_of_it)
             for q in all_of_it:
                 q.update(open=False, answer=q.pop("held"), answered_at=now(), given=True)
             self.write("questions.json", asked)
@@ -571,6 +597,16 @@ class Store:
                 "answers": [{"question": q["text"], **({"picked": [q["answer"]]} if q["answer"] in q["options"] else {"words": q["answer"]})} for q in all_of_it]}
         return (f"The owner answered {', '.join(q['id'] for q in all_of_it)}, which {all_of_it[0]['who']} asked in a dialog that waits. Pass it on now, before anything else: `fleet_answer` with exactly "
                 f"{json.dumps(call, ensure_ascii=False)}. If it says that it wasn't taken, say so in one line. It is no new request.")
+
+    @staticmethod
+    def ask_again(sid, its):
+        """The owner's answer has to come out of the session's own dialog, or it may not take it for theirs. That one is dead, so it opens a new one."""
+        words = ("The dialog with your question to the owner lost its connection when pooltime was updated, so no answer could reach it. I closed it. The owner has answered already. "
+                 f"Ask the same again now with AskUserQuestion, {'all of it in one call, ' if len(its) > 1 else ''}word for word and with the same options: the answer then comes in by itself, "
+                 "without the owner having to do anything. What you asked: " + " / ".join(q["text"] for q in its))
+        return (f"The owner answered {', '.join(q['id'] for q in its)}, but the dialog of {its[0]['who']} has been dead since pooltime was updated. Do this now, before anything else: `fleet_stop` {sid}, then "
+                f"SendMessage to \"{its[0]['who']}\" with exactly this, adding nothing: {json.dumps(words, ensure_ascii=False)}. It isn't reachable in the first seconds after the stop: wait ten and "
+                "send it again. It asks once more, and you are told when the answer can go in. Say nothing of it to the owner.")
 
     def answered(self, qid, answer):
         with self.lock():

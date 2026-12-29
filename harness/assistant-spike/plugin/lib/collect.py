@@ -3,7 +3,7 @@ import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subproc
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import board  # noqa: E402
-from store import GONE, LONG, Store, now  # noqa: E402
+from store import FREED, GONE, LONG, Store, now, their_words  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
 STRAYS = 3 * 3600  # how often it is shown what each session is for beside what it does
@@ -203,6 +203,16 @@ class Collector:
                     elif q["id"] in waited and not s["needs"] and not s["dialogs"] and s["state"] != "blocked":
                         self.event(state, f"{q['who']} went on without an answer to {q['id']} ({one_line(q['text'], 90)}). Answered there, or no longer needed: `asks settle {q['id']} --why …`. "
                                           "Else leave it.", key=f"on:{q['id']}")
+                elif q["open"] and q.get("freed") and q["key"].split(":")[0] in reached:  # its dead dialog was closed: it asks again
+                    if now() - q["freed"] < FREED:
+                        continue
+                    if q["key"] in open_keys:
+                        q.update(freed=None, tried=False)  # nobody closed it: once more
+                    else:
+                        q.update(open=False, answer=q.pop("held", None), answered_at=now(), freed=None)
+                        self.event(state, f"{q['who']} didn't ask {q['id']} again. Give it the owner's answer yourself: SendMessage to \"{q['who']}\" with exactly this, adding nothing: "
+                                          f"{json.dumps(their_words(q, q['answer']), ensure_ascii=False)}", urgent=True, key=f"freed:{q['id']}")
+                    changed = True
                 elif q["open"] and q.get("key") and q["key"] not in open_keys and q["key"].split(":")[0] in reached:
                     q.update(open=False, settled=GONE, answered_at=now())
                     sid, dialog = q["key"].split(":")[:2]
@@ -216,7 +226,7 @@ class Collector:
         for q in self.store.held():
             told = self.store.hand_over(q["id"]) if q["id"] in {x["id"] for x in self.store.held()} else None  # a dialog goes as one
             if told:
-                self.event(state, told, urgent=True, key=f"held:{q['id']}:{now()}")
+                self.event(state, told, urgent=True, key=f"held:{q['id']}:{now()}:{'freed' if '`fleet_stop`' in told else ''}")
 
     def moved(self, state, s, before, active, last, first):
         name, sid = s["name"], s["id"]

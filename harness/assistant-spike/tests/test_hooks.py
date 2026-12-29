@@ -330,17 +330,48 @@ class Hooks(unittest.TestCase):
         self.assertEqual([(q["id"], q["answer"]) for q in self.s.read("questions.json", [])], [("Q1", "Graph (Recommended)"), ("Q2", None), ("Q3", "Homelab, short")])
         self.assertEqual(json.loads(json.dumps(self.s.asked()))[0]["id"], "Q2")
 
-    def test_an_answer_that_cant_be_passed_on_is_said_so(self):
+    def test_an_answer_to_a_dead_dialog_has_the_session_ask_again(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True, "removes_all": True})
+        there = {"name": "check", "id": "c3", "machine": ".", "active": True, "tempo": "blocked", "dialogs": ["toolu_1"], "running": ["local_bash"]}
+        self.s.write("sessions.json", {"sessions": [there]})
+        for n, words in enumerate(("Which colour?", "Which size?")):
+            self.s.ask(words, ["A", "B"], who="check", key=f"c3:toolu_1:{n}", more={"stuck": True})
+        stop = lambda: guard.verdict("mcp__x__fleet_stop", {"session": "c3"}, self.s, self.s.dir)  # noqa: E731
+        self.assertIn("kept in the list", hear.hear("Q1: 1", self.s))
+        self.assertIn("kept in the list", hear.hear("Q2: a warm red", self.s))  # something runs there, which a stop would end
+        self.assertTrue(stop())
+        self.assertIsNone(self.s.hand_over("Q1"))
+        self.s.write("sessions.json", {"sessions": [{**there, "running": []}]})
+        self.assertTrue(stop())  # not before it is told to
+        told = self.s.hand_over("Q1")
+        for words in ("`fleet_stop` c3", 'SendMessage to "check"', "Which colour? / Which size?", "all of it in one call"):
+            self.assertIn(words, told)
+        self.assertNotIn("a warm red", told)
+        self.assertIsNone(stop())
+        self.assertIsNone(self.s.hand_over("Q1"))  # said once
+        for n, words in enumerate(("Which colour?", "Which size?")):
+            self.assertEqual(self.s.ask(words, ["A", "B"], who="check", key=f"c3:toolu_2:{n}", more={"stuck": False}), (f"Q{n + 1}", False))
+        told = self.s.hand_over("Q1")
+        call = {"session": "c3", "dialog": "toolu_2", "answers": [{"question": "Which colour?", "picked": ["A"]}, {"question": "Which size?", "words": "a warm red"}]}
+        self.assertIn(json.dumps(call), told)
+        self.assertIsNone(guard.verdict("mcp__x__fleet_answer", call, self.s, self.s.dir))
+
+    def test_a_dialog_that_dies_twice_is_not_closed_twice(self):
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
-        self.s.ask("Which colour?", ["Red", "Blue"], who="check", key="c3:toolu_1:0", more={"stuck": True})
-        for words in ("1", "Q1: 1", "Q1: a warm red"):
-            self.s.press(words)
-            told = hear.hear(words, self.s)
-            self.assertIn("Nothing has reached it", told)
-            self.assertIn("answer there", told)
-        self.assertIn("kept as M", told)
-        self.assertIn("a warm red", [m["text"].partition(": ")[2] for m in self.s.messages()])
-        self.assertEqual((self.s.held(), [q["open"] for q in self.s.read("questions.json", [])]), ([], [True]))
+        self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": ".", "running": []}]})
+        self.s.ask("Which colour?", ["A", "B"], who="check", key="c3:t1:0", more={"stuck": True})
+        self.assertIn("fleet_stop", hear.hear("Q1: 1", self.s))
+        self.s.ask("Which colour?", ["A", "B"], who="check", key="c3:t2:0", more={"stuck": True})
+        self.assertIsNone(self.s.hand_over("Q1"))
+        self.assertEqual([q["id"] for q in self.s.held()], ["Q1"])
+
+    def test_a_dialog_asked_again_with_other_options_is_the_owners_again(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": ".", "running": []}]})
+        self.s.ask("Which colour?", ["A", "B"], who="check", key="c3:t1:0", more={"stuck": True})
+        hear.hear("Q1: 1", self.s)
+        self.s.ask("Which colour?", ["B", "A and more"], who="check", key="c3:t2:0", more={"stuck": False})
+        self.assertEqual((self.s.held(), [(q["id"], q["options"][0]) for q in self.s.asked()]), ([], [("Q1", "B")]))
 
     def test_a_dialog_of_two_questions_goes_as_one(self):
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
@@ -391,7 +422,7 @@ class Hooks(unittest.TestCase):
         asked = self.s.read("questions.json", [])
         asked[0]["answered_at"] -= 900
         self.s.write("questions.json", asked)
-        self.assertEqual(self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c3:toolu_1:0"), ("Q3", True))
+        self.assertEqual(self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c3:toolu_1:0"), ("Q3", False))
 
     def test_number_answers_the_top_question(self):
         self.s.ask("From a worker?", ["x"], who="cart", key="k")

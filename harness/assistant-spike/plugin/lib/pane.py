@@ -155,8 +155,9 @@ class Pane:
                 said = cut(self.plain(q["pressed"]["answer"]), (self.columns - 7) // 2)
                 out.append(line(p("  ✓ ", GREEN), p(cut(" ".join(q["text"].split()).partition("?")[0] + "?", self.columns - 7 - width(said)), dim=True), p("  " + said)))
         if self.held:
-            out += [line(), line(p(cut(f"{len(self.held)} answered, kept until " + ("the rest of that question box is answered too" if self.settings.get("answers") else
-                                       f"pooltime can hand {'them' if len(self.held) > 1 else 'it'} over"), self.columns), GREEN))]
+            late = self.settings.get("answers") and any(q.get("stuck") or q.get("freed") for q in self.held)
+            until = "the rest of that question box is answered too" if self.settings.get("answers") else f"pooltime can hand {'them' if len(self.held) > 1 else 'it'} over"
+            out += [line(), line(p(cut(f"{len(self.held)} answered, {'not there yet' if late else 'kept until ' + until}", self.columns), GREEN))]
             for q in self.held:
                 out += self.answer_held(q)
         if still and self.grouped:
@@ -193,7 +194,7 @@ class Pane:
             out.append(line(p(f"{'▾' if whole else '▸'} Sessions {len(sessions)}", dim=True), open="sessions"))
             out += [self.door(s["name"], "    " + ("● " if s["active"] else "○ ")) for s in sessions] if whole else []
         out += self.learning() if self.data["stages"] else []
-        out += [line(), line(p("  " + cut("↓ on an empty line: into this list · ↑ ↓ enter" + (f" 1-{min(9, len(self.asked[0]['options']) + 1)}" if self.asked and not self.asked[0].get("stuck") else "") + (" c" if self.asked and self.asked[0].get("command") else "") + " · esc: back", self.columns - 2), dim=True))]
+        out += [line(), line(p("  " + cut("↓ on an empty line: into this list · ↑ ↓ enter" + (f" 1-{min(9, len(self.asked[0]['options']) + 1)}" if self.asked else "") + (" c" if self.asked and self.asked[0].get("command") else "") + " · esc: back", self.columns - 2), dim=True))]
         return out
 
     def groups(self, still, used):
@@ -253,11 +254,11 @@ class Pane:
         ask, rest = (text[:text.index("?") + 1], text[text.index("?") + 1:].strip()) if "?" in text else (text, "")
         there = f"in {cut(who, 20)} " if who and self.wide and not whole else ""
         rows = wrap(ask, c - 9 - width(there), 6 if whole else 1 if self.wide else 2)
-        out = [line(*between([p("  ✓ ", GREEN) if q.get("held") and not q.get("stuck") else p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **({} if first else {"open": f"held:{q['id']}" if q.get("held") and not q.get("stuck") else q["id"]}))]  # the first is always open
+        out = [line(*between([p("  ✓ ", GREEN) if q.get("held") else p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **({} if first else {"open": f"held:{q['id']}" if q.get("held") else q["id"]}))]  # the first is always open
         out += [line(p("    " + r, bold=whole)) for r in rows[1:]]
         if not whole:
             return out
-        if q.get("held") and not q.get("stuck"):  # what they said, before what it was about
+        if q.get("held"):  # what they said, before what it was about
             out += [line(p("    " + r, GREEN)) for r in wrap(f"You: {self.plain(q['held'])}", c - 5, 8)]
         out += [line(p("    " + r, dim=True)) for r in wrap(rest, c - 5, 8)]  # what a yes means often stands last
         if q.get("page"):
@@ -270,13 +271,6 @@ class Pane:
             for n, words in enumerate(wrap(f"⧉ Copy {again}, and run it in Terminal on {on}{said}:", c - 8)):
                 out.append(line(p("" if first and not n else "    "), p(words), **({"copy": run["text"], "of": q["id"], **({"key": "c"} if first else {})} if not n else {})))
             out += [line(p("      " + r)) for r in shell(run["text"], c - 8)]
-        if q.get("stuck"):  # nothing to press here: it would get nowhere
-            for n, option in enumerate(q["options"], 1):
-                out.append(line(p("    " + cut(f"{n}. {self.plain(option)}", c - 17), dim=True), p("  ✦ my pick" if q.get("pick") == n else "", GREEN)))
-            if q.get("why"):
-                out += [line(p("    " + r, dim=True)) for r in wrap("✦ " + q["why"], c - 5, 3)]
-            out.append(self.door(who, "    ", "answer it in "))
-            return out + [line(p("    " + r, dim=True)) for r in wrap("It runs since before pooltime could take answers here.", c - 5, 3)] + [line()]
         for n, option in enumerate(q["options"], 1):
             pick = q.get("pick") == n
             keyed = first and n < 10  # its key is drawn before it; a bare number typed answers the first one too
@@ -293,9 +287,19 @@ class Pane:
         if who:
             out.append(self.door(who, "    ", "asked by "))
             if not self.store.answerable(q):
-                out += [line(p("    " + r, dim=True)) for r in wrap("Pick again to change it." if q.get("held") else
-                                                                    "Your pick is kept here until pooltime can hand it over. Quicker: answer it there.", c - 5, 3)]
+                out += [line(p("    " + r, dim=True)) for r in wrap(self.late(q), c - 5, 3)]
         return out + [line()]
+
+    def late(self, q):
+        """Why an answer given here doesn't get there at once."""
+        if q.get("freed"):
+            return "On its way: it gets there in a minute or two."
+        if q.get("stuck") and self.store.settings().get("answers"):
+            if self.store.frees(q):
+                return "Pick again to change it." if q.get("held") else "Your pick takes a minute or two to get there."
+            why = "It can't take your pick from here now." if q.get("tried") else "Something still runs there: your pick goes in when that is done."
+            return f"{why} Quicker: answer it there."
+        return "Pick again to change it." if q.get("held") else "Your pick is kept here until pooltime can hand it over. Quicker: answer it there."
 
     @staticmethod
     def plain(option):
@@ -308,7 +312,8 @@ class Pane:
         ask = " ".join(q["text"].split()).partition("?")
         half = (self.columns - 7) // 2
         said = cut(self.plain(q["held"]), max(half, self.columns - 7 - width(ask[0] + ask[1])))
-        return [line(p("  ✓ ", GREEN), p(cut(ask[0] + ask[1], self.columns - 7 - width(said)), dim=True), p("  " + said), open=f"held:{q['id']}")]
+        why = wrap(self.late(q), self.columns - 5, 3) if q.get("freed") or q.get("stuck") and not self.store.frees(q) else []
+        return [line(p("  ✓ ", GREEN), p(cut(ask[0] + ask[1], self.columns - 7 - width(said)), dim=True), p("  " + said), open=f"held:{q['id']}"), *(line(p("    " + r, dim=True)) for r in why)]
 
     def door(self, name, lead="", before=""):
         """A session's name that opens it (`pooltime view` follows the link)."""

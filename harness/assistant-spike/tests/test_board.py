@@ -61,7 +61,7 @@ class Board(unittest.TestCase):
         self.s.write("sessions.json", {"sessions": [{"id": "one", "flag": {**flag, "fresh": False}}]})
         self.assertEqual(board.board(self.s)["covers"], [{"session": "one", "needs": "May I push?"}])
 
-    def test_what_could_not_be_handed_over_is_the_owners_there(self):
+    def test_what_did_not_arrive_goes_the_long_way(self):
         q, _ = self.s.ask("Colour?", ["Red"], who="Shop: cards", key="one:toolu_1:0")
         self.s.hold(q, "Red")
         self.assertIn("fleet_answer", self.s.hand_over(q))
@@ -71,10 +71,10 @@ class Board(unittest.TestCase):
         self.s.write("questions.json", asked)
         self.assertEqual(self.file()["covers"], [])
         again, new = self.s.ask("Colour?", ["Red"], who="Shop: cards", key="one:toolu_1:0")
-        self.assertTrue(new)
-        self.assertEqual((self.file()["covers"], self.file()["questions"]), ([], []))
-        self.s.hold(again, "Red")
-        self.assertIsNone(self.s.hand_over(again))  # not tried over and over
+        self.assertEqual((new, [q["held"] for q in self.s.held()]), (False, ["Red"]))  # they said it once: not asked twice
+        self.assertEqual(self.file()["covers"], [{"session": "one", "dialog": "toolu_1"}])
+        self.assertIn("fleet_stop", self.s.hand_over(again))  # the long way
+        self.assertIsNone(self.s.hand_over(again))  # not over and over
 
     def test_it_is_only_touched_while_nothing_changes(self):
         self.s.ask("Which one?", ["A"])

@@ -153,9 +153,9 @@ def stopping(given, store):
     asked = [q for q in store.read("questions.json", []) if (q.get("key") or "").startswith(f"{session['id']}:")]
     for dialog in dialogs:
         its = [q for q in asked if q["key"].startswith(f"{session['id']}:{dialog}:")]
-        if not its or not all(settled_here(q) for q in its):
+        if not its or not all(settled_here(q) or q["open"] and q.get("freed") for q in its):
             return "Its dialog holds a question to the owner that isn't settled. Only when every one of them is outdated: `asks settle Q --why …`, then stop it."
-    if any(q["open"] for q in asked):
+    if any(q["open"] and not q.get("freed") for q in asked):
         return "The owner still has a question from it on the list."
 
 

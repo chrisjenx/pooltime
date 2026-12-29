@@ -307,6 +307,32 @@ class Collect(unittest.TestCase):
         self.took(session(takes=True, **dialog))
         self.assertTrue(self.s.answerable(self.s.asked()[0]))
 
+    def test_a_closed_dead_dialog_is_asked_again_or_told(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        dialog = lambda key: {"dialogs": [{"key": key, "questions": [{"question": "Q?", "options": [{"label": "A"}, {"label": "B"}]}]}]}  # noqa: E731
+        self.took(session(takes=False, tempo="blocked", running=["local_bash"], **dialog("t1")))
+        self.s.hold("Q1", "B")
+        self.took(session(takes=False, tempo="blocked", running=["local_bash"], **dialog("t1")))
+        self.assertFalse([e for e in self.events() if "fleet_stop" in e])
+        for _ in range(2):  # what ran there is done
+            self.took(session(takes=False, tempo="blocked", **dialog("t1")))
+        self.assertEqual(len([e for e in self.events() if "fleet_stop" in e]), 1)
+        self.took(session(tempo="active"))  # awake, not asking yet
+        self.assertEqual([q["id"] for q in self.s.held()], ["Q1"])
+        self.took(session(takes=True, tempo="blocked", **dialog("t2")))
+        self.assertIn('"dialog": "t2", "answers": [{"question": "Q?", "picked": ["B"]}]', self.events()[-1])
+        self.assertEqual(len(self.s.read("questions.json", [])), 1)
+
+    def test_a_session_that_does_not_ask_again_is_told(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.took(session(takes=False, tempo="blocked", dialogs=[{"key": "t1", "questions": [{"question": "Q?", "options": [{"label": "A"}]}]}]))
+        self.s.hold("Q1", "A")
+        self.s.hand_over("Q1")
+        with mock.patch.object(collect, "FREED", 0):
+            self.took(session(tempo="active"))
+        self.assertIn("Their answer, word for word: A", self.events()[-1])
+        self.assertEqual([(q["open"], q["answer"]) for q in self.s.read("questions.json", [])], [(False, "A")])
+
     def test_a_question_taken_over_outlives_other_words(self):
         waits = dict(state="blocked", tempo="blocked")
         self.took(session(**waits, needs="Which tag?"))

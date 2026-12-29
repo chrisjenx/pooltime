@@ -4,7 +4,7 @@ import json, os, re, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 from remote_read import from_pooltime  # noqa: E402
-from store import in_dialog, squash  # noqa: E402
+from store import in_dialog, squash, their_words  # noqa: E402
 TAGGED = re.compile(r"^\s*(<(assistant-start|cross-session-message|agent-message|task-notification|system-reminder|local-command|command-)|\[SYSTEM NOTIFICATION|"
                     r"\[Cross-session|This session is being continued)")
 APPROVAL = set("approve approved approving yes yep ok okay i i've it this that the setup page again now please all both looks good to me".split())
@@ -54,9 +54,6 @@ def about_rules(word, store):
 
 def hold(store, q, answer):
     """For an open dialog: kept until it can be handed over, with the answers to the dialog's other questions."""
-    if q.get("stuck"):
-        return (f"The owner answered {q['id']} here ({answer}), but {q['who']} can take an answer only in its own window: it runs since before pooltime could pass one on. Nothing has reached it. "
-                f"Tell them in one line, now: open {q['who']} from the list and answer there. Don't pass the answer on in any other way, don't ask anyone else to, and don't say it is answered.")
     store.hold(q["id"], answer)
     return store.hand_over(q["id"]) or (
         f"The owner answered {q['id']}, which {q['who']} asked ({q['text']}): {answer}. It is kept in the list. That session is at an open dialog, which takes no message: "
@@ -64,8 +61,7 @@ def hold(store, q, answer):
 
 
 def pass_on(q, answer):
-    """Which question it answers and whose words it is: the bare words told a session neither, and it asked the owner again."""
-    words = f"The owner answered your question on my list.\nYour question: {q['text']}\nTheir answer, word for word: {answer}"
+    words = their_words(q, answer)
     return "" if q["who"] == "assistant" else (f"{q['who']} asked it and waits. Pass it on now, before anything else: SendMessage to \"{q['who']}\" with exactly this, adding nothing: {json.dumps(words, ensure_ascii=False)}. "
                                                "If it doesn't get there, say so in one line.")
 
