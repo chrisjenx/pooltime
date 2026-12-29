@@ -582,7 +582,9 @@ shows the same profile's sessions as the view would (below).
 
 An open view starts itself again when pooltime is upgraded under it (by a release; not a
 build of your own): in the same terminal, with the same cursor, folds and find, and only while you are at the
-list with nothing typed, open or being sent, and no file of a session read in the browser for 10 minutes. A session you have open stays open; the view follows once you leave
+list with nothing typed, open or being sent, and no file of a session read in the browser for 10 minutes. The box of a
+[permission prompt](#allow-and-deny-from-a-view) holds it back while you are in it, or an answer isn't confirmed; after
+the change you read the prompt anew. A session you have open stays open; the view follows once you leave
 it. When the new version can't take over, the header says that it is installed: reopen the view.
 
 A view follows the fleet over `GET /fleet/v1/events`: Server-Sent Events, each a `snapshot` with the
@@ -876,11 +878,71 @@ answers = true
 `pooltime agent doctor` says where it stands. It is off until you turn it on, and the agent has to run with it on:
 turned on in the file, it counts once the agent restarts, but at once if the agent was started with it on (and
 turned off since). Turned off again, it counts at once, without a restart: the hook looks here first, and
-once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. So far
-this is the agent's and the server's part: `pooltime view` doesn't have the two buttons yet, and only names
-the session as one that needs input, as always. The phone app [has them](mobile.md#allow-and-deny).
+once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. The
+phone app [has them](mobile.md#allow-and-deny), too.
 
-As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
+**In `pooltime view`.** Rest the cursor on a session that stands at such a prompt, and a box over the new-session line
+shows who asks and the call:
+
+```
+╭───────────────────────────────────────────────╮
+│ Cards wants to run a command           1 of 3 │
+│ same as you allowed 4m ago                    │
+│                                               │
+│ git push                                      │
+│ It says: Push the branch                      │
+│                                               │
+│   Allow once                                  │
+│   Deny                                        │
+╰───────────────────────────────────────────────╯
+  tab to answer · enter opens the session
+```
+
+It takes at most a third of the window, and no key but `Tab`: the list, the new-session line, `Enter` and `→` work as ever.
+It goes when the cursor or the prompt does. `Tab`, with nothing typed, steps in:
+
+- If all of the call was on the screen for half a second, Allow is picked, and `Enter` allows it. So a short call is
+  `Tab`, `Enter`.
+- If not, the box grows and you read on, from the first line that wasn't there yet.
+
+`Space`, or a click on Allow or Deny, steps in with nothing picked. In the box:
+
+| Key | |
+|---|---|
+| `↓` or `Tab`, `↑` | read on or back a line, and past the last line go through the choices; `↑` at the top goes to Deny |
+| `Space`, `PgDn`, `PgUp` | a page; on Deny a space is a part of your words |
+| typing, on Deny | a few words for the session, sent with the Deny (`Shift+Enter` for a new line); while there are any, there is no Allow |
+| `Enter` | do what is picked: the line under the box says what that is |
+| `→` | open the session |
+| `Esc` | back to the list, with nothing sent |
+
+There is no undo, so nothing is quick by accident:
+
+- Only `Tab` picks an Allow by itself, and only after that half second, which starts again with every other prompt and
+  after a session was open. No letter or number answers. In the box a click on a choice is that choice and `Enter`.
+  `Enter` twice doesn't answer the next prompt as well.
+- A letter, a paste, or any other key that does nothing there takes a picked Allow away. So `no, not that` and
+  `Enter` sends nothing. From then on `↓` goes to Deny at once, where you can type it, and `Tab` picks nothing: Allow is
+  one `↑` up from Deny. A paste that comes as keys, from a terminal that doesn't mark it, allows nothing either.
+- An `Enter` that comes too soon, or in one go with another key, sends nothing and says `not sent: enter again`.
+- Allow can't be picked before the last line was on the screen. A window too small for that has no choices.
+- A call that can't be shown whole has no Allow. There are its first lines, how many it has (`lines 1-8 of 60`, with a
+  `+` where it was cut), the names of the fields that come after, the way to the session, and Deny.
+- The folder is said (`in ~/shop`) unless it is the usual one: the session's worktree, or the folder it was started in
+  when it isn't known to have a worktree. A call that seems to delete always says it. `~` is the home folder of the session's own user, no other's.
+- Lines that seem to delete something for good are red and counted, and Allow names them (`Allow once, with the 2
+  deletes`). It is a help for the eye: a line that isn't marked may still delete. Letters that may only look like others
+  are marked in amber (after the first 200 it says `and more, not marked`), and so are blanks at the end of a line.
+  Characters that don't show, or have no width, are spelled out, as in `<U+200B>`.
+- When a prompt is answered somewhere else while you are in its box, the box says `It was answered already.` in place of
+  the call. The next one comes with `Enter`, never by itself.
+
+What came of your answer is one line over the next prompt, and no more than is known: `✓ Cards allowed, it runs` only
+when the session went on with it, and `– Cards: sent, not confirmed, look there` when that isn't sure. Where
+the machine or the fleet server is too old for this, or the setting is off, no box shows by itself, the peek box is what
+it always was, and `Enter` opens the session.
+
+**For other views.** As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
 prompt. (An older pooltime's is let go at once: it couldn't say whether it used an answer.) A session has
 `prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
 ask. That a view gets when it asks. Do so, and show Allow and Deny, only with `prompt_answers_2` in both the
@@ -906,8 +968,9 @@ What isn't there is left out: `agent`, `gap`, `hints`, `odd`, `odd_more`, `odd_n
 - Claude Code's reason for asking isn't there: it tells the hook none.
 - `allowable: false` means that this is not all of it, and `gap` says why: `hidden` (something looks like a credential
   and is masked), `unseen` (it has characters that don't show, or not as what they are, or a
-  name in it has a line end, a tab, or a blank at its edge) or `cut` (over 32 KB). Then it
-  can only be denied, or answered in the session.
+  name in it has a line end, a tab, or a blank at its edge) or `cut` (over 32 KB), which
+  counts before the other two. Then it can only be denied, or answered in the session. Of one that is cut, `lines` and
+  `deletes` are only about the part that is there: say `At least`.
 - `hints`, left out when there are none, names what is easily overlooked in a call that is all there: `blank_run` (three
   blank lines or 40 columns of blanks in a row, so the rest may be out of sight) and `odd_characters` (one that isn't
   ASCII in a word, path or option with ones that are). Say so beside the prompt, also for one you don't know.
@@ -926,6 +989,7 @@ What isn't there is left out: `agent`, `gap`, `hints`, `odd`, `odd_more`, `odd_n
   it has none.
 - `asked_before` says that the session asked for the very same call (tool, input and folder) in the last 10 minutes:
   how many `times` before this one, and when it was last allowed from a view (`allowed_at`, left out if it wasn't).
+  With more than one of them a no may have come after that, so say `same as you allowed 4m ago` only for one.
   The agent keeps only a checksum of the call for it, in memory, and starts over when it restarts.
 - A call that not everybody reads the same, with a key twice in an object, say, isn't offered here at all.
 
@@ -959,6 +1023,9 @@ call is done, or that it worked.
 | `409`, `code: "offline"` | the session's machine can't be reached; nothing was sent |
 | `404` | no machine has that session; with `code: "offline"` it is on one that is away |
 | `504`, `code: "unsure"` | it was sent, and nothing showed that the session took it: look there first |
+
+`unsure` is also what a good Allow gets when the session stands at a second prompt while the allowed call still runs after
+10 s: nothing tells that apart from an Allow that wasn't taken.
 
 No answer to the `POST` at all, because the connection broke, is as `unsure`: the session may have taken it. Don't send it
 again, ask what stands there now. Sent twice, the second one is `answered_first` or `moved_on` though the first was yours.
@@ -1290,6 +1357,8 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
 
 ### Quick reply, pins, order, removal
 
+- **Allow and Deny:** on a session at a permission prompt a box shows what it asks, and `Tab` answers it, if its
+  machine has [that turned on](#allow-and-deny-from-a-view).
 - **Reply:** `Space` opens the peek box. Type and press `Enter` to send the text to the session,
   the way Claude Code's peek box does. With nothing typed, `Enter` or `→` opens the session.
   The reply completes as that session's own prompt would: `/` as its first word lists the slash

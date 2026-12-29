@@ -1,5 +1,6 @@
 //! The fleet view: a terminal copy of Claude Code's agent view over every machine's sessions.
 
+pub mod allow;
 pub mod app;
 pub mod assistant;
 pub mod attach_pty;
@@ -177,6 +178,17 @@ enum Msg {
     },
     /// The server's word on whether the owner now drives a session.
     AssistantDriving { session_id: String, on: bool },
+    /// What a session's permission prompts ask, for the one with this id, or why that couldn't be read.
+    PromptRead {
+        id: String,
+        got: Result<Vec<crate::fleet::proto::PermissionPrompt>, String>,
+    },
+    /// What came of the owner's answer to a prompt of the session `name`.
+    PromptAnswered {
+        answer: allow::Answer,
+        name: String,
+        outcome: allow::Outcome,
+    },
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -615,6 +627,11 @@ impl Restart {
     }
 }
 
+/// Whether the view can start itself again now, `quiet` after the owner's last key.
+fn may_restart(app: &App, quiet: Duration, now: Instant) -> bool {
+    quiet >= upgrade::STILL && app.settled(now)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ui_turns(
     app: &mut App,
@@ -693,8 +710,8 @@ fn ui_turns(
             warm_machines(app);
         }
         app.unreadable = client.unreadable();
-        let still = action == Action::None && now.duration_since(last_input) >= upgrade::STILL;
-        if still && idle && places.is_idle() && app.settled(now) {
+        let quiet = now.duration_since(last_input);
+        if action == Action::None && idle && places.is_idle() && may_restart(app, quiet, now) {
             spent = restart.go(app)?;
         }
         if let Some((session_id, query)) = app.files_wanted(now) {
@@ -709,6 +726,14 @@ fn ui_turns(
                     query,
                     files,
                 });
+            });
+        }
+
+        if let Some((session_id, id)) = app.ask_wanted(now) {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let got = c.prompts(&session_id).await.map_err(|e| refusal(&e));
+                let _ = tx.send(Msg::PromptRead { id, got });
             });
         }
 
@@ -900,6 +925,18 @@ fn ui_turns(
             // Shown at once; sent once the keys stop ([`coalesce`]).
             Action::Reorder(changes) => places.reorder(changes, now),
             Action::MovePin(s, to) => places.move_pin(s, to, now),
+            Action::Prompt(answer, name) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                // Waited for when the view is quit.
+                answers.push(rt.spawn(async move {
+                    let outcome = c.answer_prompt(&answer).await;
+                    let _ = tx.send(Msg::PromptAnswered {
+                        answer,
+                        name,
+                        outcome,
+                    });
+                }));
+            }
             Action::Reply(s, text, images) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
@@ -1093,11 +1130,18 @@ fn ui_turns(
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
-            attach_session(&mut term, app, &s)?;
+            away(app, |app| attach_session(&mut term, app, &s))?;
             spent = true;
             last_input = Instant::now();
         }
     }
+}
+
+/// `other` has the screen meanwhile, however it ends: nobody looked at the list and what is beside it.
+fn away<T>(app: &mut App, other: impl FnOnce(&mut App) -> T) -> T {
+    let end = other(app);
+    app.ask_unseen();
+    end
 }
 
 /// What `ev` does on the page last drawn as `hit` in `size`; `moved`: whether an event since may
@@ -1779,6 +1823,12 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                 };
                 app.set_status(text, false, now);
             }
+            Msg::PromptRead { id, got } => app.ask_read(&id, got, now),
+            Msg::PromptAnswered {
+                answer,
+                name,
+                outcome,
+            } => app.ask_answered(&answer, &name, outcome, now),
             Msg::Started {
                 client_ref,
                 text,

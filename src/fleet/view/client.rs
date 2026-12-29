@@ -792,6 +792,65 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
+    /// What the session's permission prompts ask that can be answered from here.
+    pub async fn prompts(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<crate::fleet::proto::PermissionPrompt>> {
+        #[derive(Deserialize)]
+        struct Prompts {
+            prompts: Vec<crate::fleet::proto::PermissionPrompt>,
+        }
+        let resp = self
+            .request(
+                reqwest::Method::GET,
+                &format!("/sessions/{session_id}/prompt"),
+            )
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Ok(Self::decode::<Prompts>(resp).await?.prompts)
+    }
+
+    /// Allow or deny a permission prompt, and what came of it. Without a word from the server about
+    /// that, nobody can say.
+    pub async fn answer_prompt(&self, a: &super::allow::Answer) -> super::allow::Outcome {
+        use super::allow::Outcome;
+        let mut body = json!({
+            "id": a.id,
+            "digest": a.digest,
+            "decision": if a.allow { "allow" } else { "deny" },
+        });
+        if let Some(w) = &a.words {
+            body["words"] = json!(w);
+        }
+        let path = format!("/sessions/{}/prompt", a.session);
+        let sent = self.write::<Value>(reqwest::Method::POST, &path, Some(body));
+        let Err(e) = sent.await else {
+            return Outcome::Taken;
+        };
+        let Some(r) = crate::fleet::retry::refused(&e) else {
+            let never = |e: &reqwest::Error| e.is_connect() || e.is_builder();
+            let never = (e.chain()).any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(never));
+            return match never {
+                true => Outcome::NotSent("the fleet server can't be reached.".into()),
+                false => Outcome::Unsure,
+            };
+        };
+        match (r.code.as_deref(), r.status.as_u16()) {
+            (Some("answered_first"), _) => Outcome::Late,
+            (Some("moved_on"), _) => Outcome::Gone,
+            (Some("no_hook"), _) => Outcome::NoHook,
+            (Some("moving"), _) => Outcome::Moving,
+            (Some("unsupported"), _) => Outcome::Unsupported,
+            (Some("not_whole"), _) => Outcome::NotWhole,
+            (Some("offline"), _) => Outcome::Offline,
+            (_, 400 | 401 | 403 | 404 | 429) => Outcome::NotSent(format!("{}.", r.message)),
+            _ => Outcome::Unsure,
+        }
+    }
+
     // ---- the assistant (`/fleet/v1/assistant/…`; Role::View). Each answer is the route's own
     // JSON, so `pooltime view assistant --json` can pass it through. ----
 
@@ -1529,6 +1588,78 @@ pub(super) mod tests {
         let (_, r) = c.reply("s1", "hello", &[]).await.unwrap();
         assert!(r.ok);
         assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    /// What came of an answer to a prompt is only what the server said. Where it said nothing of it,
+    /// nobody knows, and only one that never left is known not to have been sent.
+    #[tokio::test]
+    async fn an_answer_to_a_prompt_is_said_to_be_what_the_server_says() {
+        use super::super::allow::{Answer, Outcome};
+        let answer = Answer {
+            session: "s1".into(),
+            id: "p1".into(),
+            digest: "d1".into(),
+            allow: false,
+            words: Some("no".into()),
+        };
+        let not = |why: &str| Outcome::NotSent(format!("{why}."));
+        for (status, code, want) in [
+            (200, None, Outcome::Taken),
+            (409, Some("answered_first"), Outcome::Late),
+            (409, Some("moved_on"), Outcome::Gone),
+            (409, Some("no_hook"), Outcome::NoHook),
+            (409, Some("moving"), Outcome::Moving),
+            (409, Some("unsupported"), Outcome::Unsupported),
+            (409, Some("not_whole"), Outcome::NotWhole),
+            (409, Some("offline"), Outcome::Offline),
+            (404, Some("offline"), Outcome::Offline),
+            (504, Some("unsure"), Outcome::Unsure),
+            (404, None, not("why")),
+            (403, None, not("why")),
+            (409, Some("a new one"), Outcome::Unsure),
+            (500, None, Outcome::Unsure),
+            (502, None, Outcome::Unsure),
+        ] {
+            let heard = Arc::new(std::sync::Mutex::new(Value::Null));
+            let at = heard.clone();
+            let app = axum::Router::new().fallback(move |body: axum::Json<Value>| {
+                *at.lock().unwrap() = body.0;
+                let mut said = json!({"ok": status == 200, "error": "why"});
+                if let Some(c) = code {
+                    said["code"] = json!(c);
+                }
+                async move {
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        axum::Json(said),
+                    )
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let c = at_port(port);
+            assert_eq!(c.answer_prompt(&answer).await, want, "{status} {code:?}");
+            let sent = json!({"id": "p1", "digest": "d1", "decision": "deny", "words": "no"});
+            assert_eq!(*heard.lock().unwrap(), sent);
+        }
+        // It hangs up without a word: the session may have it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hangs_up = tokio::spawn(async move {
+            let (mut c, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncReadExt::read(&mut c, &mut [0; 64]).await;
+        });
+        let c = at_port(port);
+        assert_eq!(c.answer_prompt(&answer).await, Outcome::Unsure);
+        hangs_up.await.unwrap();
+        // Nobody is there.
+        let none = matches!(c.answer_prompt(&answer).await, Outcome::NotSent(_));
+        assert!(none, "nothing left this machine");
+    }
+
+    fn at_port(port: u16) -> Client {
+        at(format!("http://127.0.0.1:{port}"), "t".into())
     }
 
     #[tokio::test(start_paused = true)]

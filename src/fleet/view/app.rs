@@ -126,6 +126,8 @@ pub enum Action {
     Reorder(Vec<(FleetSession, u64)>),
     /// Move a pinned session to this place among the pins.
     MovePin(FleetSession, u32),
+    /// Allow or deny a permission prompt of the session so named.
+    Prompt(super::allow::Answer, String),
     /// The text and the pasted images it refers to.
     Reply(FleetSession, String, Vec<(u32, PathBuf)>),
     /// Ctrl+V: read an image from the clipboard into what is being typed ([`App::add_image`]).
@@ -261,6 +263,8 @@ pub enum Pointer {
     Link(String),
     /// A row of the Assistant mode: a project, or a decision, section or session of its page.
     Assistant(assistant::Sel),
+    /// A choice under a permission prompt.
+    Ask(super::allow::Choice),
     Nothing,
 }
 
@@ -468,6 +472,19 @@ pub struct App {
     pub finding: bool,
     pub filter_text: Input,
     pub peek: bool,
+    /// The permission prompt in the peek box's place ([`super::allow`]).
+    pub ask: Option<super::allow::Ask>,
+    /// The prompts that wait, in the order they came up here, and those of them that are over.
+    pub(super) ask_known: Vec<String>,
+    /// The folders each session was seen to work in ([`super::allow::place`]).
+    pub(super) ask_places: HashMap<String, HashSet<String>>,
+    pub(super) ask_done: HashSet<String>,
+    /// How many answers went out to a prompt, of those that nobody knows the fate of.
+    pub(super) ask_out: HashMap<String, usize>,
+    /// The prompts an answer is on its way to.
+    pub(super) ask_flying: HashSet<String>,
+    /// Since when what a prompt asks is being fetched.
+    pub(super) ask_fetch: Option<Instant>,
     /// The reply typed in the peek box.
     pub reply: Input,
     /// The list row under the mouse pointer.
@@ -589,6 +606,8 @@ pub struct App {
 struct Linked {
     id: String,
     trail: Vec<String>,
+    /// By a click, not on the way back.
+    clicked: bool,
 }
 
 /// The cursor's session as of the snapshot before the latest ([`App::same_job`]).
@@ -611,6 +630,13 @@ impl App {
             finding: false,
             filter_text: Input::default(),
             peek: false,
+            ask: None,
+            ask_known: Vec::new(),
+            ask_places: HashMap::new(),
+            ask_done: HashSet::new(),
+            ask_out: HashMap::new(),
+            ask_flying: HashSet::new(),
+            ask_fetch: None,
             reply: Input::default(),
             hover: None,
             input_images: Vec::new(),
@@ -700,6 +726,7 @@ impl App {
         let told = self.unreadable || self.news.all_told();
         let in_browser = self.links.as_ref().is_some_and(|l| l.in_use(now));
         listed
+            && self.ask_told()
             && told
             && !in_browser
             && on_list
@@ -723,6 +750,7 @@ impl App {
             ),
             images: (self.input_images.clone(), self.reply_images.clone()),
             cleared: self.cleared,
+            places: self.ask_places.clone(),
         }
     }
 
@@ -740,6 +768,7 @@ impl App {
         self.reply = Input::after(k.cut.1);
         (self.input_images, self.reply_images) = k.images;
         self.cleared = k.cleared;
+        self.ask_places = k.places;
     }
 
     /// The machine this view runs on: the name in this machine's own agent config. A reported
@@ -1004,6 +1033,8 @@ impl App {
         self.apply_pending(Instant::now());
         self.select_pending(Instant::now());
         self.fix_selection();
+        self.ask_saw_places();
+        self.ask_sync();
     }
 
     /// The owner pressed a key at the list: the news that was up whole for long enough is seen.
@@ -1104,7 +1135,7 @@ impl App {
                 }
             }
         }
-        self.peek &= self.selected_session().is_some();
+        self.peek &= self.ask_in() || self.selected_session().is_some();
         let renamed = self.renaming.as_ref().map(|(id, _)| id.as_str());
         if renamed != self.selected.as_ref().and_then(RowId::session_id) {
             self.renaming = None;
@@ -1151,6 +1182,14 @@ impl App {
         if let Some(i) = items.iter().position(|(x, _)| x == id) {
             self.set_cursor(&items, i);
         }
+    }
+
+    /// Put the cursor on `s`. Whether the list shows it.
+    fn select_shown(&mut self, s: &FleetSession) -> bool {
+        let id = RowId::Session(s.info.session_id.clone());
+        self.select(&id);
+        let list = !matches!(self.mode, ViewMode::Assistant | ViewMode::Machines);
+        list && self.selected.as_ref() == Some(&id)
     }
 
     pub fn set_status(&mut self, text: impl Into<String>, error: bool, now: Instant) {
@@ -1476,9 +1515,14 @@ impl App {
             End::Open(id) => {
                 trail.push(s.info.session_id.clone());
                 let id = id.clone();
-                Some(Linked { id, trail })
+                let clicked = true;
+                Some(Linked { id, trail, clicked })
             }
-            End::Returned | End::Detached => trail.pop().map(|id| Linked { id, trail }),
+            End::Returned | End::Detached => trail.pop().map(|id| Linked {
+                id,
+                trail,
+                clicked: false,
+            }),
             End::Exited(_) | End::Ended(_) => None,
         };
     }
@@ -1492,7 +1536,12 @@ impl App {
     /// Open the session [`App::follow`] set, if there is one: only one listed here, in the
     /// profiles shown.
     pub fn open_linked(&mut self, now: Instant) -> Action {
-        let Some(Linked { id, mut trail }) = self.linked.take() else {
+        let Some(Linked {
+            id,
+            mut trail,
+            clicked,
+        }) = self.linked.take()
+        else {
             return Action::None;
         };
         let why = match self.linkable(&id) {
@@ -1515,6 +1564,15 @@ impl App {
                 let waits =
                     s.offline_since.is_some() || s.info.moving.as_ref().is_some_and(move_under_way);
                 self.trail = if waits { Vec::new() } else { trail };
+                // At a prompt that can be answered from here, the box is what it is opened for.
+                if clicked && self.answerable(&s) && self.select_shown(&s) {
+                    self.trail.clear();
+                    self.reply.clear();
+                    self.peek = true;
+                    self.ask = None;
+                    self.ask_sync();
+                    return Action::None;
+                }
                 return Action::Attach(s);
             }
             None => "that session is not in the list: it is gone, or not in this fleet",
@@ -1721,6 +1779,9 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
+        if self.renaming.is_none() && self.ask_paste(text, now) {
+            return Action::None;
+        }
         // In the Assistant mode it goes where the owner writes.
         let in_assistant = self.mode == ViewMode::Assistant;
         if in_assistant && self.renaming.is_none() {
@@ -1769,6 +1830,10 @@ impl App {
             self.set_status("an image can only go in a prompt or a reply", true, now);
             return;
         }
+        if self.ask_in() {
+            self.set_status("only words can go with a Deny", true, now);
+            return;
+        }
         let (input, images) = if self.peek {
             (&mut self.reply, &mut self.reply_images)
         } else {
@@ -1785,6 +1850,10 @@ impl App {
     }
 
     fn editing(&mut self) -> &mut Input {
+        let list = self.renaming.is_none() && self.mode != ViewMode::Assistant;
+        if list && matches!(self.ask_words(), Some(Some(_))) {
+            return self.ask_words().flatten().expect("just there");
+        }
         if let Some((_, name)) = &mut self.renaming {
             name
         } else if self.mode == ViewMode::Assistant {
@@ -1902,6 +1971,7 @@ impl App {
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
         let action = self.mouse(kind, at, now);
+        self.ask_sync();
         if kind != MouseEventKind::Moved {
             self.assistant_letters();
         }
@@ -1930,6 +2000,9 @@ impl App {
                 } else {
                     -1
                 };
+                if self.ask_wheel(delta) {
+                    return Action::None;
+                }
                 if self.mode == ViewMode::Assistant {
                     self.assistant_step(delta);
                 } else if self.mode == ViewMode::Machines {
@@ -1941,6 +2014,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => match at {
                 Pointer::Link(url) => Action::OpenUrl(url),
+                Pointer::Ask(choice) => self.ask_choose(choice, now),
                 Pointer::Assistant(sel) => {
                     if self.mode == ViewMode::Assistant && self.renaming.is_none() {
                         self.assistant_click(sel, now);
@@ -1969,7 +2043,10 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         #[cfg(test)]
         self.draw_before(key, now);
+        self.ask_before(key, now);
         let action = self.key(key, now);
+        self.ask_after(key);
+        self.ask_sync();
         self.assistant_letters();
         self.opened_other(&action);
         #[cfg(test)]
@@ -2044,6 +2121,12 @@ impl App {
     }
 
     fn key_in_view(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
+        if self.ask_in() {
+            return match self.ask_key(key, now) {
+                Some(a) => a,
+                None => self.list_key(key, now, second_esc),
+            };
+        }
         if self.peek {
             if let Some(a) = self.suggestion_key(key, now) {
                 return a;
@@ -2489,6 +2572,10 @@ impl App {
             return self.machines_key(key, now, second_esc);
         }
         match key.code {
+            KeyCode::Tab if self.ask.is_some() && self.input.is_empty() && !self.finding => {
+                self.ask_step_in(true, now);
+                Action::None
+            }
             KeyCode::Char('o') if ctrl => {
                 self.open_place_pick(now);
                 Action::None
@@ -2572,8 +2659,14 @@ impl App {
             KeyCode::Enter => self.dispatch(alt, now),
             KeyCode::Esc => self.escape(second_esc, now),
             KeyCode::Char(' ') if self.input.is_empty() && !self.finding => {
+                // The box beside the list, if any, is the cursor's.
+                self.ask_sync();
                 self.peek = self.selected_session().is_some();
                 self.help = false;
+                // A reply that was begun goes on.
+                if !self.reply.is_empty() {
+                    self.ask = None;
+                }
                 Action::None
             }
             KeyCode::Char('?') if self.input.is_empty() && !self.finding => {
@@ -2668,7 +2761,7 @@ impl App {
         Action::None
     }
 
-    fn attach_selected(&mut self, now: Instant) -> Action {
+    pub(super) fn attach_selected(&mut self, now: Instant) -> Action {
         let sel = self.selected.as_ref().and_then(RowId::session_id);
         if let Some(st) = self
             .starting
@@ -3907,7 +4000,7 @@ fn image_file(text: &str) -> Option<PathBuf> {
 
 /// Keys that add a line to what is being typed, as in Claude Code: Shift+Enter (in terminals
 /// that report it) and Ctrl+J. A `\\` before Enter does too ([`Input::continue_line`]).
-fn is_newline(key: KeyEvent) -> bool {
+pub(super) fn is_newline(key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Enter => key.modifiers.contains(KeyModifiers::SHIFT),
         KeyCode::Char('j') => key.modifiers.contains(KeyModifiers::CONTROL),

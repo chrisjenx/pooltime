@@ -527,3 +527,9 @@ and may change in a release.
 16. A session that enters a worktree of another folder has its transcript moved there, to
     `projects/<that folder>/<session>.jsonl`, within 0.1 s of the Yes and before the call's result, which comes 0.1 s later.
     The old file is gone. After a No it stays where it was.
+17. With two prompts open at once (two calls of a read-only MCP tool in one message) a hook's Allow of the first can't
+    be told from none until that call has its result: the second prompt is shown at once, `sessions/<pid>.json` doesn't
+    change at all (`waiting`, the same times), and the calls' own rows may come at any time, also when only the second
+    was answered and the first still stands. A No at the terminal, in the same moment too, ends both: `idle` within
+    0.1 s, both rows refused 0.1 s later. `Bash` and `Write` in one message ask one after the other, the
+    second when the first is done, so an Allow of the first shows as `busy`.

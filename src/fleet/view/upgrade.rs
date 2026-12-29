@@ -3,6 +3,7 @@
 //! new version in its own place: same process, same terminal, same cursor, folds and filter
 //! ([`Kept`]). When the new version can't take over, the header says to open the view again.
 
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -264,6 +265,10 @@ pub(super) struct Kept {
     /// The footer says that.
     #[serde(deserialize_with = "readable")]
     pub cleared: bool,
+    /// The folders each session was seen to work in ([`App::ask_places`]). Nothing else goes over of a
+    /// permission prompt: it is read anew, and what was sent isn't sent again.
+    #[serde(deserialize_with = "readable")]
+    pub places: HashMap<String, HashSet<String>>,
 }
 
 fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
@@ -626,6 +631,7 @@ mod tests {
                 cut: ("half a task".into(), String::new()),
                 images: (vec![(1, "/tmp/a.png".into())], Vec::new()),
                 cleared: true,
+                places: HashMap::from([("s-1".into(), HashSet::from(["/x".into()]))]),
             },
             presence: None,
             terminal: String::new(),

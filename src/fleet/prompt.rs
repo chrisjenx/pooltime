@@ -18,7 +18,7 @@ use super::proto::{
 /// The most a prompt may say for a view to be shown it, in bytes.
 pub const MAX_SHOWN: usize = 32 * 1024;
 /// The most fields shown.
-const MAX_FIELDS: usize = 64;
+pub const MAX_FIELDS: usize = 64;
 /// The most odd characters named of a field.
 const MAX_ODD: usize = 200;
 /// The most characters of what a session needs.
@@ -143,7 +143,10 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
         }
         let (text, why) = whole(text, left);
         left = left.saturating_sub(text.len());
-        gap = gap
+        // One that is cut counts most: what a view says of the rest is only of what is there.
+        let cut = why.filter(|w| *w == PromptGap::Cut);
+        gap = cut
+            .or(gap)
             .or(why)
             .or((name && !one_line(&text)).then_some(PromptGap::Unseen));
         (text, count)
@@ -203,7 +206,7 @@ pub fn shown(hook: &Value, id: &str, now: u64) -> Option<PermissionPrompt> {
         });
     }
     if fields.len() > MAX_FIELDS {
-        gap = gap.or(Some(PromptGap::Cut));
+        gap = Some(PromptGap::Cut);
     }
     Some(PermissionPrompt {
         id: id.to_owned(),
@@ -259,7 +262,7 @@ fn whole(text: &str, room: usize) -> (String, Option<PromptGap>) {
 
 /// Whether a character shows as itself. Not one that shows as nothing, turns the text around, looks
 /// like a plain space or line end and is none, or means something only here or in a later Unicode.
-fn seen(c: char) -> bool {
+pub fn seen(c: char) -> bool {
     use GeneralCategory as Is;
     match c {
         '\n' | '\t' | ' ' => return true,
@@ -362,6 +365,13 @@ fn odd(text: &str, json: bool) -> Vec<OddChar> {
     all.sort_by_key(|o| o.at);
     all.dedup_by_key(|o| o.at);
     all
+}
+
+/// Whether all characters in `name` that [`odd`] would name are spelled out where it is drawn, and
+/// there are some: those look like no other.
+pub fn only_spelled(name: &str) -> bool {
+    let spelled = |c: char| !seen(c) || joins(c);
+    name.contains(spelled) && odd(name, false).iter().all(|o| spelled(o.char))
 }
 
 /// The lines of a shell's `command`, by their number from 1, that seem to delete something for good.

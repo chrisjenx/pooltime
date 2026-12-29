@@ -59,7 +59,9 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(head, area);
 }
 const INPUT_MAX_LINES: usize = 6;
-const PLACEHOLDER: &str = "describe a task for a new session";
+/// The rows a box beside the list leaves it.
+const BESIDE_LIST: u16 = 5;
+pub(super) const PLACEHOLDER: &str = "describe a task for a new session";
 const ARMED: &str = "ctrl+x again to remove";
 const DISMISS: &str = "opt+d to dismiss";
 const TAKE_BACK: &str = "opt+d to take it back";
@@ -313,6 +315,11 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     } else {
         name_style(s, st.selected, unseen)
     };
+    let asks = cols.narrow && super::allow::at_a_prompt(&s.info);
+    let (machine, summary_w) = match asks && cols.machine > 0 {
+        true => (0, cols.summary + cols.machine + 2),
+        false => (cols.machine, cols.summary),
+    };
     // What the text starts with that the cut leaves whole.
     let mut note = String::new();
     // What the row says of its own, which keeps its first line; without that the news is its text.
@@ -331,7 +338,7 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
             MoveTone::Quiet => grey(),
         };
         (text, style)
-    } else if let Some(flag) = flag_text(app, s, cols.summary) {
+    } else if let Some(flag) = flag_text(app, s, summary_w) {
         flag
     } else if let Some((note, amber)) = app.assistant_note(s, now_ms) {
         (
@@ -355,7 +362,7 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         let summary = super::model::row_summary(s, app.mode);
         (format!("{lead}{summary}"), grey())
     };
-    let room = cols.summary;
+    let room = summary_w;
     let as_today = || {
         let text = super::model::truncate_after(&note, &text, room);
         vec![Span::styled(pad(&text, room), text_style)]
@@ -402,9 +409,9 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         Span::raw(" ".repeat(cols.name.saturating_sub(name.chars().count()) + 2)),
     ];
     spans.extend(said);
-    if cols.machine > 0 {
+    if machine > 0 {
         spans.push(Span::styled(
-            format!("  {:>w$}", machine_cell(app, s), w = cols.machine),
+            format!("  {:>w$}", machine_cell(app, s), w = machine),
             Style::new().fg(DARK_GREY),
         ));
     }
@@ -461,7 +468,12 @@ struct Cols {
     pr: usize,
     /// The assistant's level, right-aligned past the age; 0 unless some listed session has one.
     level: usize,
+    /// There is little room: a session at a permission prompt shows more of what it asks, not where.
+    narrow: bool,
 }
+
+/// Under this many columns.
+const NARROW: usize = 80;
 
 fn columns(app: &App, entries: &[Entry], width: usize, now_ms: u64) -> Cols {
     let sessions: Vec<&FleetSession> = entries
@@ -517,6 +529,7 @@ fn columns(app: &App, entries: &[Entry], width: usize, now_ms: u64) -> Cols {
         machine,
         pr,
         level,
+        narrow: width < NARROW,
     }
 }
 
@@ -810,6 +823,9 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         Some(_) => TAKE_BACK,
         None => DISMISS,
     });
+    if let Some(ask) = app.ask.as_ref().filter(|_| app.ask_in()) {
+        return ask.footer(app.ask_has_next(), width.saturating_sub(2), now);
+    }
     if app.peek {
         let keys = if app.reply.is_empty() {
             "enter to open · space to close"
@@ -850,6 +866,14 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         } else {
             format!("{fold} · ? for shortcuts")
         };
+    }
+    if app.ask.is_some() {
+        let more = if width >= 80 {
+            " · ? for shortcuts"
+        } else {
+            ""
+        };
+        return format!("tab to answer · enter opens the session{more}");
     }
     if let Some(f) = flag {
         let rest = match width {
@@ -1187,6 +1211,11 @@ fn peek_body(
     }
     if let Some(c) = &s.info.cleaned {
         lines.push(Line::styled(truncate(c, width), grey()));
+    }
+    if super::allow::only_there(&s.info) {
+        let text = "Its permission prompt can only be answered in the session.";
+        let said = super::assistant::wrap(text, width);
+        lines.extend(said.into_iter().map(|l| Line::styled(l, grey())));
     }
     if let Some(c) = super::model::claude_line(&s.info) {
         lines.push(Line::styled(truncate(&c, width), grey()));
@@ -1546,28 +1575,39 @@ fn words_from(app: &App, line: &str, col: usize) -> usize {
     col.saturating_sub(same).max(indent)
 }
 
+/// The rows a box beside the list and the input may have: a third of the window, and less where that
+/// leaves the list too few.
+fn beside_room(area: Rect, head: u16, help: u16, input: usize) -> u16 {
+    let input = input.min(INPUT_MAX_LINES) as u16 + 2;
+    let used = head + help.max(1) + input + BESIDE_LIST;
+    (area.height / 3).min(area.height.saturating_sub(used))
+}
+
 /// The peek box's tallest height in `area` (see [`layout`]).
 fn peek_room(area: Rect, head: u16, help: u16) -> u16 {
     let foot = help.max(1);
     area.height.saturating_sub(head + foot + 3).max(5)
 }
 
-/// `head` is the header's height, `peek` the peek box's wanted height (when it shows), `input` the
-/// bottom input's line count, `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
+/// `head` is the header's height, `peek` the peek box's wanted height (when it shows) and whether it is
+/// beside the input; `input` the bottom input's line count, `suggestions` how many completions there
+/// are; `help` the help table's rows (0: hidden).
 /// An `input` of no lines takes its rules with it (most of the Assistant mode has none).
 fn layout(
     area: Rect,
     head: u16,
     help: u16,
-    peek: Option<u16>,
+    peek: Option<(u16, bool)>,
     input: usize,
     suggestions: usize,
 ) -> Areas {
     let foot = help.max(1);
+    let typed = (input.min(INPUT_MAX_LINES) as u16, input.min(1) as u16);
     // The peek box takes the input's place, as in Claude Code.
-    let (peek, input, rules) = match peek {
-        Some(wanted) => (wanted.min(peek_room(area, head, help)), 0, 0),
-        None => (0, input.min(INPUT_MAX_LINES) as u16, input.min(1) as u16),
+    let (peek, (input, rules)) = match peek {
+        Some((wanted, false)) => (wanted.min(peek_room(area, head, help)), (0, 0)),
+        Some((wanted, true)) => (wanted.min(beside_room(area, head, help, input)), typed),
+        None => (0, typed),
     };
     let [head, list, peek, rule1, input, rule2, foot] = Layout::vertical([
         Constraint::Length(head),
@@ -1774,6 +1814,7 @@ struct Model {
     /// None on the machines screen.
     list: Option<List>,
     peek: Option<Peek>,
+    ask: Option<super::allow::Drawn>,
     input: (Vec<Line<'static>>, (usize, usize)),
 }
 
@@ -1814,6 +1855,8 @@ pub struct Hit {
     ids: Vec<Option<RowId>>,
     /// What each line of the Assistant's screen is, and how wide the screen is.
     assistant: (Vec<Option<super::assistant::Sel>>, u16),
+    /// The choices under a permission prompt, line by line, and where those are.
+    ask: (Rect, Vec<Option<super::allow::Choice>>),
     pub links: Vec<Link>,
     /// The unseen news on screen.
     pub news: Vec<news::Up>,
@@ -1827,6 +1870,11 @@ impl Hit {
         let on = |l: &&Link| y == l.y && x >= l.x && x < l.x + l.text.chars().count() as u16;
         if let Some(l) = self.links.iter().find(on) {
             return Pointer::Link(l.url.clone());
+        }
+        let (at_ask, choices) = &self.ask;
+        if at_ask.contains((x, y).into()) {
+            let on = choices.get((y - at_ask.y) as usize).copied().flatten();
+            return on.map_or(Pointer::Nothing, Pointer::Ask);
         }
         if y < self.list.y || y >= self.list.bottom() {
             return Pointer::Nothing;
@@ -1850,8 +1898,11 @@ impl Hit {
 fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let _still = super::assistant::once::still();
     let width = area.width as usize;
-    let peeking = app.selected_session().filter(|_| app.peek);
     let inner_w = peek_inner(area.width);
+    let foot = foot_rows(app, area.width as usize);
+    let peeking = app
+        .selected_session()
+        .filter(|_| app.peek && app.ask.is_none());
     let peek_parts = peeking.map(|s| {
         let body = peek_body(s, app.dismissed(s).is_some(), inner_w as usize);
         (body, reply_lines(app, inner_w))
@@ -1873,8 +1924,20 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                 detail: c.detail.clone(),
             })
             .collect(),
+        None if app.ask_in() => Vec::new(),
         None => app.suggestions(),
     };
+    let head = head_height(app, area.height);
+    let ask = app.ask.as_ref().and_then(|a| {
+        let room = match app.peek {
+            true => peek_room(area, head, foot),
+            // Not over what the owner is choosing from.
+            false if app.renaming.is_some() || app.help || !suggestions.is_empty() => return None,
+            false => beside_room(area, head, foot, input.0.len()),
+        };
+        let room = room.saturating_sub(2) as usize;
+        a.draw(app.peek, inner_w as usize, room, now, now_ms)
+    });
     // The reply's completions go in the peek box, under the reply line.
     let (reply_suggestions, suggestions) = if peek_parts.is_some() {
         (suggestions, Vec::new())
@@ -1893,14 +1956,15 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
         .as_ref()
-        .map(|((body, _), reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
+        .map(|((body, _), reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3)
+        .or(ask.as_ref().map(|a| a.lines.len() as u16 + 2));
     // What the Assistant mode's words can be completed with goes over the rows beside them.
     let over = app.mode == ViewMode::Assistant && choices.is_none();
     let areas = layout(
         area,
-        head_height(app, area.height),
+        head,
         foot_rows(app, area.width as usize),
-        wanted,
+        wanted.map(|w| (w, !app.peek)),
         input.0.len(),
         if over { 0 } else { suggestions.len() },
     );
@@ -1908,6 +1972,9 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         list: areas.list,
         ..Hit::default()
     };
+    if let Some(a) = &ask {
+        hit.ask = (peek_block().inner(areas.peek), a.choices.clone());
+    }
     if app.mode == ViewMode::Machines {
         hit.machines_overflow =
             super::machines::overflow(app, width, areas.list.height as usize, now_ms);
@@ -2069,6 +2136,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         picked,
         list,
         peek,
+        ask,
         input,
     };
     (model, hit)
@@ -2212,44 +2280,59 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         }
     }
 
-    match m.peek {
-        Some(p) => {
-            frame.render_widget(peek_block(), a.peek);
-            frame.render_widget(Paragraph::new(p.body), p.text);
-            let (lines, (line, col)) = p.reply;
-            frame.render_widget(Paragraph::new(lines), p.reply_area);
-            if !p.suggestions.is_empty() && p.window > 0 {
-                frame.render_widget(
-                    Paragraph::new(suggestion_lines(
-                        &p.suggestions,
-                        app.sugg_index,
-                        p.window,
-                        p.suggestions_area.width as usize,
-                    )),
-                    p.suggestions_area,
-                );
+    if let Some(ask) = &app.ask {
+        match m.ask {
+            Some(d) => {
+                let block = peek_block().border_style(Style::new().fg(AMBER));
+                let inner = block.inner(a.peek);
+                frame.render_widget(block, a.peek);
+                ask.drew(&d, inner.height as usize, now);
+                typed_at(frame, d.cursor, inner);
+                frame.render_widget(Paragraph::new(d.lines), inner);
             }
-            let x = p.reply_area.x + col as u16;
-            frame.set_cursor_position((
-                x.min(p.reply_area.right().saturating_sub(1)),
-                p.reply_area.y + line as u16,
-            ));
+            None => ask.unseen(),
         }
-        None => {
-            frame.render_widget(Paragraph::new(rule(area.width)), a.rule1);
-            let (lines, (cl, cc)) = m.input;
-            let skip = (cl + 1).saturating_sub(a.input.height as usize);
-            frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
-            let typed = app.mode != ViewMode::Assistant || app.assistant.on_line();
-            if !renaming_shown && typed && a.input.height > 0 {
-                let cursor_x = a.input.x + cc as u16;
-                let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
+    }
+    if !app.ask_in() {
+        match m.peek {
+            Some(p) => {
+                frame.render_widget(peek_block(), a.peek);
+                frame.render_widget(Paragraph::new(p.body), p.text);
+                let (lines, (line, col)) = p.reply;
+                frame.render_widget(Paragraph::new(lines), p.reply_area);
+                if !p.suggestions.is_empty() && p.window > 0 {
+                    frame.render_widget(
+                        Paragraph::new(suggestion_lines(
+                            &p.suggestions,
+                            app.sugg_index,
+                            p.window,
+                            p.suggestions_area.width as usize,
+                        )),
+                        p.suggestions_area,
+                    );
+                }
+                let x = p.reply_area.x + col as u16;
                 frame.set_cursor_position((
-                    cursor_x.min(a.input.right().saturating_sub(1)),
-                    cursor_y,
+                    x.min(p.reply_area.right().saturating_sub(1)),
+                    p.reply_area.y + line as u16,
                 ));
             }
-            frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
+            None => {
+                frame.render_widget(Paragraph::new(rule(area.width)), a.rule1);
+                let (lines, (cl, cc)) = m.input;
+                let skip = (cl + 1).saturating_sub(a.input.height as usize);
+                frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
+                let typed = app.mode != ViewMode::Assistant || app.assistant.on_line();
+                if !renaming_shown && typed && a.input.height > 0 {
+                    let cursor_x = a.input.x + cc as u16;
+                    let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
+                    frame.set_cursor_position((
+                        cursor_x.min(a.input.right().saturating_sub(1)),
+                        cursor_y,
+                    ));
+                }
+                frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
+            }
         }
     }
     if m.over && !m.suggestions.is_empty() {

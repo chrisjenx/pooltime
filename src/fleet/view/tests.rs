@@ -14,6 +14,7 @@ use crate::fleet::proto::{
     FleetSession, MachineInfo, PrInfo, Repo, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
 
+mod allow;
 mod flags;
 mod news;
 mod upgrade;
