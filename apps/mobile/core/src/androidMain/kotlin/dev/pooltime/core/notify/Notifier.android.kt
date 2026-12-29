@@ -96,6 +96,8 @@ class AndroidNotifier(private val context: Context) : Notifier {
             // Unfolded it shows all of it: what to do comes last.
             .setStyle(android.app.Notification.BigTextStyle().bigText(body))
             .apply { profile?.let(::setSubText) }
+            // Android takes a file's name for an address: "Open link" under "Wants to edit README.md".
+            .apply { if (Build.VERSION.SDK_INT >= 29) setAllowSystemGeneratedContextualActions(false) }
             .setCategory(if (category == NotifyCategory.System) android.app.Notification.CATEGORY_STATUS else android.app.Notification.CATEGORY_MESSAGE)
             .setContentIntent(pending)
             .setVisibility(visibility)
@@ -125,6 +127,8 @@ class AndroidNotifier(private val context: Context) : Notifier {
             .setSmallIcon(smallIcon)
             .setContentTitle(summaryText(children.map { it.notification.channelId }))
             .setGroup(group)
+            // A stack folds under it: private, it would hide pushes that a locked phone may show.
+            .setVisibility(children.minOf { it.notification.visibility })
             .setGroupSummary(true)
             .setGroupAlertBehavior(android.app.Notification.GROUP_ALERT_CHILDREN)
             .setOnlyAlertOnce(true)

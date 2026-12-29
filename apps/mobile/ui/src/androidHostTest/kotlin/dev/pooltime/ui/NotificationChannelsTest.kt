@@ -166,6 +166,17 @@ class NotificationChannelsTest {
     }
 
     @Test
+    fun a_stack_of_pushes_shows_on_a_locked_phone_unless_one_in_it_hides() {
+        val n = AndroidNotifier(app)
+        fun summary() = manager.activeNotifications.single { it.tag == AndroidNotifier.SUMMARY_TAG }.notification
+        n.remote(push("s1", "needs_input", "fix-login"))
+        n.remote(push("s2", "needs_input", "docs"))
+        assertEquals(android.app.Notification.VISIBILITY_PUBLIC, summary().visibility)
+        n.waiting(WaitingAlert("s3", "infra", "Deploy?"))
+        assertEquals(android.app.Notification.VISIBILITY_PRIVATE, summary().visibility)
+    }
+
+    @Test
     fun an_agents_news_shows_its_text_under_needs_you_and_opens_its_session() {
         val n = AndroidNotifier(app)
         n.remote(push("s1", "news", "device tests", "body" to "All 40 tests passed"))
