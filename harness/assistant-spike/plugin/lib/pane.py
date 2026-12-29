@@ -166,7 +166,7 @@ class Pane:
                 out.append(line(p("  ✓ ", GREEN), p(cut(" ".join(q["text"].split()).partition("?")[0] + "?", self.columns - 7 - width(said)), dim=True), p("  " + said)))
         if self.held:
             late = self.settings.get("answers") and any(q.get("stuck") or q.get("freed") for q in self.held)
-            until = "the rest of that question box is answered too" if self.settings.get("answers") else f"pooltime can hand {'them' if len(self.held) > 1 else 'it'} over"
+            until = "the rest of what that session asks is answered too" if self.settings.get("answers") else f"pooltime can hand {'them' if len(self.held) > 1 else 'it'} over"
             out += [line(), line(p(cut(f"{len(self.held)} answered, {'not there yet' if late else 'kept until ' + until}", self.columns), GREEN))]
             for q in self.held:
                 out += self.answer_held(q)

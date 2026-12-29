@@ -685,6 +685,9 @@ class Store:
             all_of_it = [q for q in asked if q["open"] and (q.get("key") or "").startswith(f"{sid}:{dialog}:")]
             if not all_of_it or any(not q.get("held") or q.get("freed") for q in all_of_it):
                 return None
+            there = next((s.get("dialogs") or [] for s in self.read("sessions.json", {"sessions": []})["sessions"] if s["id"] == sid), [])
+            if dialog in there[:-1]:
+                return None  # it asked twice at once: pooltime takes an answer only for the dialog that opened last, so this one's turn comes after that
             if any(q.get("stuck") for q in all_of_it):
                 if not all(self.frees(q) for q in all_of_it):
                     return None
@@ -700,6 +703,20 @@ class Store:
                 "answers": [{"question": q["text"], **({"picked": [q["answer"]]} if q["answer"] in q["options"] else {"words": q["answer"]})} for q in all_of_it]}
         return (f"The owner answered {', '.join(q['id'] for q in all_of_it)}, which {all_of_it[0]['who']} asked in a dialog that waits. Pass it on now, before anything else: `fleet_answer` with exactly "
                 f"{json.dumps(call, ensure_ascii=False)}. If it says that it wasn't taken, say so in one line. It is no new request.")
+
+    def not_taken(self, sid, dialog):
+        """pooltime refused a handed answer, though its dialog may still be open: kept again, to go in at its turn. Three times at most: then the
+        question comes back to the owner like any whose answer never arrived."""
+        with self.lock():
+            asked, back = self.read("questions.json", []), []
+            for q in asked:
+                key = (q.get("key") or "").split(":")
+                if not q["open"] and q.get("given") and q.get("refused", 0) < 3 and len(key) > 1 and (key[0], dialog_id(key[1])) == (sid, dialog):
+                    q.update(open=True, held=q["answer"], answer=None, answered_at=None, given=None, refused=q.get("refused", 0) + 1)
+                    back.append(q["id"])
+            if back:
+                self.write("questions.json", asked)
+        return back
 
     def reopen(self, qid):
         """An answer the owner didn't mean, before it got anywhere: the question is theirs again, as it was."""

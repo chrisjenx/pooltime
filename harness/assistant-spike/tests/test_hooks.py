@@ -356,6 +356,34 @@ class Hooks(unittest.TestCase):
         self.assertIn(json.dumps(call), told)
         self.assertIsNone(guard.verdict("mcp__x__fleet_answer", call, self.s, self.s.dir))
 
+    def test_two_dialogs_at_once_get_their_answers_one_after_the_other(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        there = {"name": "check", "id": "c3", "machine": ".", "running": [], "dialogs": ["t1", "t2"]}
+        self.s.write("sessions.json", {"sessions": [there]})
+        for n in (1, 2):
+            self.s.ask(f"Which {n}?", ["A", "B"], who="check", key=f"c3:t{n}:0")
+        self.assertIn("send it nothing", hear.hear("Q1: 1", self.s))  # only the one that opened last takes an answer
+        self.assertIsNone(self.s.hand_over("Q1"))
+        self.assertIn('"dialog": "t2"', hear.hear("Q2: 2", self.s))
+        self.assertIsNone(self.s.hand_over("Q1"))
+        self.s.write("sessions.json", {"sessions": [{**there, "dialogs": ["t1"]}]})
+        self.assertIn('"dialog": "t1"', self.s.hand_over("Q1"))
+
+    def test_an_answer_that_was_refused_is_kept_and_goes_in_later(self):
+        import refused
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": ".", "running": [], "dialogs": ["unwritten-1"]}]})
+        self.s.ask("Which?", ["A", "B"], who="check", key="c3:unwritten-1:0")
+        hear.hear("Q1: 2", self.s)
+        failed = {"tool_input": {"session": "c3", "dialog": "unwritten:1"}, "error": 'another dialog is open in "check" now than the one this answer is for'}
+        self.assertIsNone(refused.refused({**failed, "error": "that doesn't fit the dialog"}, self.s))
+        for _ in range(3):
+            self.assertIn("Q1", refused.refused(failed, self.s))
+            self.assertEqual([(q["id"], q["held"]) for q in self.s.held()], [("Q1", "B")])
+            self.assertIn('"picked": ["B"]', self.s.hand_over("Q1"))
+        self.assertIsNone(refused.refused(failed, self.s))  # not for ever
+        self.assertEqual(self.s.held(), [])
+
     def test_an_answer_they_did_not_mean_is_theirs_again(self):
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
         there = {"name": "check", "id": "c3", "machine": ".", "running": [], "dialogs": ["t1"]}
