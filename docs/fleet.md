@@ -5061,8 +5061,9 @@ A pass saves for five minutes at most, which an update waits for too; the next o
 **Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without
 deleting anything; `off = [...]` and `report_only = [...]` do the same per cleaner (`worktrees`,
 `build-output`, `caches`, `session-folders`, `temp-folders`, `processes`, `conversations`). Every removal and failure is written to
-`~/.pooltime/fleet/cleanup-log.json` (the last 2,000 entries and 30 days), with one summary per pass
-that counts what each cleaner kept, by reason, and what one in report mode would have removed.
+`~/.pooltime/fleet/cleanup-log.json` (30 days, and at most the last 1,000 entries of each
+cleaner; what went from a cache in one pass is one entry, and the agent's own log says more), with one
+summary per pass that counts what each cleaner kept, by reason, and what one in report mode would have removed.
 
 **Processes** (`processes`, on by default): once a minute the agent stops what sessions left
 running, on every machine it runs on.

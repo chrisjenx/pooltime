@@ -428,6 +428,32 @@ pub struct CacheReport {
     pub stopped: Option<String>,
 }
 
+impl CacheReport {
+    /// All that went as one, and how many entries that was; the agent's own log names each. One
+    /// entry goes by its own path, without a number. `None` when nothing went.
+    fn as_one(&self) -> Option<(Cleanup, Option<u32>)> {
+        let last = self.removals.last()?;
+        if self.removals.len() == 1 {
+            return Some((last.clone(), None));
+        }
+        let one = Cleanup {
+            at: last.at,
+            path: self.path.to_string_lossy().into_owned(),
+            bytes: self.removals.iter().map(|r| r.bytes).sum(),
+            reason: last.reason.clone(),
+        };
+        Some((one, u32::try_from(self.removals.len()).ok()))
+    }
+
+    /// What the pass decided: as one what went, and each entry that only would go.
+    fn decided(&self, removed: &std::collections::HashSet<&str>) -> Vec<(Cleanup, Option<u32>)> {
+        match self.as_one() {
+            Some(one) if removed.contains(one.0.path.as_str()) => vec![one],
+            _ => self.removals.iter().map(|r| (r.clone(), None)).collect(),
+        }
+    }
+}
+
 /// What one pass found and did.
 #[derive(Debug, Default)]
 pub struct PassReport {
@@ -1048,18 +1074,17 @@ pub fn run_pass_with(
         };
         headroom::run(policy, disk, &cx, &mut report);
     }
-    // Build output and cache entries, as their own decisions.
+    // Build output and caches, as their own decisions.
     let removed: std::collections::HashSet<&str> =
         report.removed.iter().map(|c| c.path.as_str()).collect();
     let mut more = Vec::new();
-    for (cleaner, c) in report.builds.iter().map(|c| ("build-output", c)).chain(
-        report
-            .caches
-            .iter()
-            .flat_map(|r| r.removals.iter())
-            .chain(&report.old_caches)
-            .map(|c| ("caches", c)),
-    ) {
+    let builds = report.builds.iter().cloned();
+    let trimmed = report.caches.iter().flat_map(|c| c.decided(&removed));
+    let old = report.old_caches.iter().cloned();
+    for (cleaner, c, count) in (builds.map(|c| ("build-output", c, None)))
+        .chain(trimmed.map(|(c, n)| ("caches", c, n)))
+        .chain(old.map(|c| ("caches", c, None)))
+    {
         let action = if removed.contains(c.path.as_str()) {
             log::Action::Removed
         } else {
@@ -1068,11 +1093,11 @@ pub fn run_pass_with(
         more.push(log::Decision {
             at: c.at,
             cleaner: cleaner.into(),
-            target: c.path.clone(),
+            target: c.path,
             bytes: Some(c.bytes),
-            count: None,
+            count,
             action,
-            why: vec![c.reason.clone()],
+            why: vec![c.reason],
         });
     }
     report.decisions.extend(more);
@@ -1195,7 +1220,7 @@ fn trim_caches(
                     for r in &c.removals {
                         tracing::info!(path = %r.path, bytes = r.bytes, reason = %r.reason, "removed cache entry");
                     }
-                    report.removed.extend(c.removals.iter().cloned());
+                    report.removed.extend(c.as_one().map(|(one, _)| one));
                 }
                 report.caches.push(c);
             }
@@ -2205,10 +2230,11 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
             human_bytes(c.bytes, false),
             human_bytes(c.max_bytes, false)
         ));
+        let went = c.as_one().map(|(one, _)| one.path).unwrap_or_default();
         for r in &c.removals {
             lines.push(format!(
                 "{}  {}  [{}]: {}",
-                verb_of(&r.path),
+                verb_of(&went),
                 r.path,
                 human_bytes(r.bytes, false),
                 r.reason
@@ -3210,6 +3236,72 @@ mod tests {
         let pass = pass_with(&idle);
         assert!(pass.skipped.is_empty());
         assert!(!cache.join("old.crate").exists() && cache.join("new.crate").exists());
+    }
+
+    #[test]
+    fn a_trimmed_cache_is_one_line_in_the_log_with_all_that_went() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..7 {
+            file(&dir.join(format!("e{i}")), MIB, 1000 - i);
+        }
+        let policy = CleanupConfig {
+            caches: vec![cache(&dir, 1.5)],
+            builtin_caches: false,
+            ..CleanupConfig::default()
+        };
+        let state = tmp.path().join("log.json");
+        let pass = |dry_run| {
+            run_pass(
+                &BTreeMap::new(),
+                &policy,
+                Some(&[]),
+                &HashMap::new(),
+                dry_run,
+                SystemTime::now(),
+                None,
+                &nobody(),
+            )
+        };
+        let said = |r: &PassReport, dry_run, verb: &str| {
+            let lines = describe(r, dry_run);
+            let of = lines.iter().filter(|l| l.contains("/cache/e"));
+            assert_eq!(of.clone().count(), 6, "{lines:?}");
+            assert!(of.clone().all(|l| l.starts_with(verb)), "{lines:?}");
+        };
+        // A dry run names each.
+        let dry = pass(true);
+        assert_eq!(dry.decisions.len(), 6);
+        assert!((dry.decisions.iter())
+            .all(|d| d.action == log::Action::WouldRemove && d.count.is_none()));
+        assert!(dry.removed.is_empty() && dir.join("e0").exists());
+        said(&dry, true, "would remove");
+        let done = pass(false);
+        assert_eq!(done.decisions.len(), 1, "{:?}", done.decisions);
+        let d = &done.decisions[0];
+        assert_eq!(d.target, dir.to_string_lossy());
+        assert_eq!((d.action, d.count), (log::Action::Removed, Some(6)));
+        assert!(d.bytes.unwrap() >= 6 * MIB as u64);
+        assert_eq!(done.removed.len(), 1);
+        said(&done, false, "removed");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        write_log(&state, &done, None);
+        let log = log::Log::load(&state);
+        assert_eq!(log.decisions.len(), 1);
+        assert_eq!(log.passes[0].cleaners["caches"].removed, 6);
+        assert!(log::describe(&log)[0].contains("(6 entries)"));
+        // Under its cap by now: nothing to say.
+        assert!(pass(false).decisions.is_empty());
+        // One, the older, by its own name.
+        file(&dir.join("late"), MIB, 5);
+        let one = pass(false);
+        assert_eq!(one.decisions.len(), 1);
+        assert!(one.decisions[0].target.ends_with("/cache/e6"));
+        assert_eq!(one.decisions[0].count, None);
+        assert!(describe(&one, false)
+            .iter()
+            .any(|l| l.starts_with("removed") && l.contains("/e6")));
     }
 
     #[test]
