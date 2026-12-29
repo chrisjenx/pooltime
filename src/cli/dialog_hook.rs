@@ -18,7 +18,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -44,17 +44,37 @@ const AWAY: Duration = Duration::from_secs(60 * 60);
 const PAUSE: Duration = Duration::from_secs(1);
 
 /// When the hook ends if nothing more was heard. `None` once the owner may take their time.
-#[derive(Default)]
-struct Limit(Mutex<Option<Instant>>);
+struct Limit {
+    at: Mutex<Option<Instant>>,
+    /// The time it goes by.
+    now: Box<dyn Fn() -> Instant + Send + Sync>,
+}
+
+impl Default for Limit {
+    fn default() -> Limit {
+        Limit {
+            at: Mutex::default(),
+            now: Box::new(Instant::now),
+        }
+    }
+}
 
 impl Limit {
-    fn set(&self, to: Option<Instant>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = to;
+    fn at(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// It ends `after` now.
+    fn set(&self, after: Duration) {
+        *self.at() = Some((self.now)() + after);
+    }
+
+    fn lift(&self) {
+        *self.at() = None;
     }
 
     fn over(&self) -> bool {
-        let at = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        at.is_some_and(|at| Instant::now() >= at)
+        self.at().is_some_and(|at| (self.now)() >= at)
     }
 }
 
@@ -86,7 +106,7 @@ pub fn run(home: &Path, prompts: bool) -> i32 {
             false => respond(input, &fleet, limit).map(|text| Out { text, tell: None }),
         }
     };
-    if let Some(out) = watched(ask, left, LOOK, REACH).and_then(Out::told) {
+    if let Some(out) = watched(ask, left, (LOOK, REACH), Arc::default()).and_then(Out::told) {
         let mut to = std::io::stdout().lock();
         let _ = to.write_all(out.as_bytes()).and_then(|()| to.flush());
     }
@@ -118,21 +138,23 @@ fn unread(out: impl AsFd) -> bool {
 /// What `ask` comes back with. `None` once what called this is gone (`left`), or when the limit is
 /// over: `reach` from now, unless `ask` sets another. It is on a thread of its own, which ends with
 /// this process: reading the input, a file or the socket can each block for good.
+///
+/// What called this may have gone since the last look, so there is one more before the answer is
+/// used: the agent would be told that it reaches somebody.
 fn watched<T: Send + 'static>(
     ask: impl FnOnce(&Limit) -> Option<T> + Send + 'static,
     left: impl Fn() -> bool,
-    look: Duration,
-    reach: Duration,
+    (look, reach): (Duration, Duration),
+    limit: Arc<Limit>,
 ) -> Option<T> {
-    let limit = Arc::new(Limit::default());
-    limit.set(Some(Instant::now() + reach));
+    limit.set(reach);
     let (say, said) = mpsc::channel();
     let at = limit.clone();
     let asking = std::thread::Builder::new().spawn(move || say.send(ask(&at)));
     asking.ok()?;
     loop {
         match said.recv_timeout(look) {
-            Ok(out) => return out,
+            Ok(out) => return out.filter(|_| !left()),
             Err(RecvTimeoutError::Disconnected) => return None,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -208,7 +230,7 @@ fn answer(
     let input = hook.get("tool_input")?;
     let mut own = Own::of(hook);
     let mut silent = None;
-    let wait = || limit.set(Some(Instant::now() + away));
+    let wait = || limit.set(away);
     wait();
     loop {
         if let Some(path) = own_socket(fleet_dir) {
@@ -308,7 +330,7 @@ impl Own {
         if hand_over(&mut conn, &hello).is_none() {
             return End::Cut { told };
         }
-        limit.set(None);
+        limit.lift();
         self.asked = true;
         let mut said = BufReader::new(conn.take(MAX_LINE));
         loop {
@@ -342,8 +364,18 @@ impl Own {
 /// both when it stops and when it lets the prompt come up, for somebody who just opened the session,
 /// and the prompt must not stay hidden then.
 fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<Out> {
-    let (text, hook) = read(input)?;
     let on = || AgentConfig::load(fleet_dir).is_ok_and(|c| c.prompts.answers);
+    allowed_while(on, input, fleet_dir, limit)
+}
+
+/// [`allowed`], where `on` looks whether it is turned on.
+fn allowed_while(
+    on: impl Fn() -> bool,
+    input: impl Read,
+    fleet_dir: &Path,
+    limit: &Limit,
+) -> Option<Out> {
+    let (text, hook) = read(input)?;
     prompt::call(&hook)?;
     if !prompt::plain(&text) || !on() || !for_agent(&hook, fleet_dir, project()) {
         return None;
@@ -374,7 +406,7 @@ fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<Out> {
                 tell: Some(agent),
             });
         }
-        limit.set(Some(Instant::now() + SILENT));
+        limit.set(SILENT);
     }
 }
 
@@ -721,7 +753,7 @@ mod tests {
         });
         let runs = |yes: bool| {
             let end = Instant::now() + LONG / 2;
-            while limit.0.lock().unwrap().is_some() != yes {
+            while limit.at().is_some() != yes {
                 assert!(Instant::now() < end, "it runs: {}", !yes);
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -736,7 +768,7 @@ mod tests {
         drop(c);
         runs(true);
         // Over by now, as if all of it had passed.
-        limit.set(Some(Instant::now()));
+        limit.set(Duration::ZERO);
         assert_eq!(hook.join().unwrap(), None);
     }
 
@@ -1008,70 +1040,84 @@ mod tests {
     /// The system takes the connection and the input for it, and the prompt may be hidden.
     #[test]
     fn an_agent_that_hangs_holds_no_prompt_up() {
-        let own = prompt::digest(&bash()).unwrap();
-        let ends = |d: &Path, reach: Duration| {
+        let asks = |d: &Path| {
             let d = d.to_owned();
-            let ask = move |l: &Limit| text(bash().to_string().as_bytes(), &d, l);
-            watching(ask, false, reach)
+            move |l: &Limit| text(bash().to_string().as_bytes(), &d, l)
         };
         // It never takes the connection.
         let (d, _l) = fleet(ON);
-        assert_eq!(ends(d.path(), SHORT), Ok(None));
+        assert_eq!(watching(asks(d.path()), false, SHORT), Ok(None));
         // It takes it, and hangs before its first word, or after some: those count from then on.
-        for (beats, reach) in [(0, SHORT), (3, LONG)] {
+        for beats in [0, 3] {
             let (d, l) = fleet(ON);
-            let (done, wait) = mpsc::channel::<()>();
+            let clock = Clock::new();
+            let time = clock.clone();
             let agent = std::thread::spawn(move || {
-                let (mut c, _) = l.accept().unwrap();
+                let mut c = takes(&l);
                 for _ in 0..beats {
-                    c.write_all(b"\n").unwrap();
+                    time.beat(&mut c);
+                    time.pass(SILENT / 4);
                 }
-                let _ = wait.recv();
+                time.pass(if beats == 0 { LONG } else { SILENT });
+                c
             });
-            assert_eq!(ends(d.path(), reach), Ok(None), "after {beats}");
-            drop(done);
-            agent.join().unwrap();
+            let out = clock.watching(asks(d.path()), LONG);
+            assert_eq!(out, Ok(None), "after {beats}");
+            drop(agent.join().unwrap());
         }
         // One that is only slow has the time it needs.
         let (d, l) = fleet(ON);
-        std::thread::spawn(move || {
-            let (mut c, _) = l.accept().unwrap();
+        let clock = Clock::new();
+        let time = clock.clone();
+        let agent = std::thread::spawn(move || {
+            let mut c = takes(&l);
             for _ in 0..8 {
-                std::thread::sleep(SILENT / 4);
-                c.write_all(b"\n").unwrap();
+                time.beat(&mut c);
+                time.pass(SILENT * 3 / 4);
             }
+            let own = prompt::digest(&bash()).unwrap();
             c.write_all(verdict(true, &own).as_bytes()).unwrap();
             hear(c);
         });
-        let out = ends(d.path(), SILENT).unwrap();
+        let out = clock.watching(asks(d.path()), SILENT).unwrap();
         assert!(out.expect("its answer").contains("allow"));
+        agent.join().unwrap();
     }
 
     /// A look at the settings that never ends is no reason to wait either.
     #[test]
     fn settings_that_cant_be_read_any_more_hold_no_prompt_up() {
         let (d, l) = fleet(ON);
-        let toml = AgentConfig::path(d.path());
+        let clock = Clock::new();
+        let time = clock.clone();
+        let (stuck, is_stuck) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
         let agent = std::thread::spawn(move || {
-            let (mut c, _) = l.accept().unwrap();
-            // To open it waits for somebody who writes.
-            std::fs::remove_file(&toml).unwrap();
-            let path = std::ffi::CString::new(toml.to_str().unwrap()).unwrap();
-            // SAFETY: a valid path that ends in a zero.
-            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            let mut c = takes(&l);
             // The agent is well.
-            while c.write_all(b"\n").is_ok() {
-                std::thread::sleep(SILENT / 8);
-                if !toml.exists() {
-                    return;
-                }
-            }
+            c.write_all(b"\n").unwrap();
+            is_stuck.recv().unwrap();
+            time.pass(SILENT);
+            c
         });
+        // They can be read before the agent is asked, and not any more once it said something.
+        let looks = std::cell::Cell::new(0);
+        let on = move || {
+            looks.set(looks.get() + 1);
+            if looks.get() > 1 {
+                stuck.send(()).unwrap();
+                let _ = released.recv();
+            }
+            true
+        };
         let at = d.path().to_owned();
-        let ask = move |l: &Limit| text(bash().to_string().as_bytes(), &at, l);
-        assert_eq!(watching(ask, false, SILENT), Ok(None));
-        std::fs::remove_file(AgentConfig::path(d.path())).unwrap();
-        agent.join().unwrap();
+        let ask = move |l: &Limit| {
+            let input = bash().to_string();
+            allowed_while(on, input.as_bytes(), &at, l).and_then(Out::told)
+        };
+        assert_eq!(clock.watching(ask, SILENT), Ok(None));
+        drop(release);
+        drop(agent.join().unwrap());
     }
 
     #[test]
@@ -1112,13 +1158,81 @@ mod tests {
         left: bool,
         reach: Duration,
     ) -> Result<Option<String>, &'static str> {
+        watching_by(Arc::default(), ask, left, reach)
+    }
+
+    /// [`watching`], going by the time of `limit`.
+    fn watching_by(
+        limit: Arc<Limit>,
+        ask: impl FnOnce(&Limit) -> Option<String> + Send + 'static,
+        left: bool,
+        reach: Duration,
+    ) -> Result<Option<String>, &'static str> {
         let (say, said) = mpsc::channel();
         std::thread::spawn(move || {
             let look = Duration::from_millis(10);
-            say.send(watched(ask, || left, look, reach))
+            say.send(watched(ask, || left, (look, reach), limit))
         });
-        said.recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "still there")
+        said.recv_timeout(LONG / 2).map_err(|_| "still there")
+    }
+
+    /// The time a hook goes by, which stands still but for [`Clock::pass`]: how long the machine
+    /// takes for anything makes no difference then.
+    #[derive(Clone)]
+    struct Clock {
+        now: Arc<Mutex<Instant>>,
+        limit: Arc<Limit>,
+    }
+
+    impl Clock {
+        fn new() -> Clock {
+            let now = Arc::new(Mutex::new(Instant::now()));
+            let its = now.clone();
+            let limit = Limit {
+                at: Mutex::default(),
+                now: Box::new(move || *its.lock().unwrap()),
+            };
+            Clock {
+                now,
+                limit: Arc::new(limit),
+            }
+        }
+
+        fn pass(&self, time: Duration) {
+            *self.now.lock().unwrap() += time;
+        }
+
+        /// The agent says over `c` that it is there, and the hook has heard it.
+        fn beat(&self, c: &mut UnixStream) {
+            c.write_all(b"\n").unwrap();
+            let next = *self.now.lock().unwrap() + SILENT;
+            until("the beat counts", || *self.limit.at() == Some(next));
+        }
+
+        fn watching(
+            &self,
+            ask: impl FnOnce(&Limit) -> Option<String> + Send + 'static,
+            reach: Duration,
+        ) -> Result<Option<String>, &'static str> {
+            watching_by(self.limit.clone(), ask, false, reach)
+        }
+    }
+
+    fn until(what: &str, mut is: impl FnMut() -> bool) {
+        let end = Instant::now() + LONG / 2;
+        while !is() {
+            assert!(Instant::now() < end, "never: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The next hook's connection, with what it says first read.
+    fn takes(l: &UnixListener) -> UnixStream {
+        let (c, _) = l.accept().unwrap();
+        BufReader::new(c.try_clone().unwrap())
+            .read_line(&mut String::new())
+            .unwrap();
+        c
     }
 
     /// [`allowed`], once it said that it prints it.
@@ -1168,11 +1282,11 @@ mod tests {
         }
     }
 
-    /// What the hook beside a permission prompt prints for `input`, soon.
+    /// What the hook beside a permission prompt prints for `input`, however long that takes.
     fn ends(input: &str, fleet: &Path) -> Result<Option<String>, &'static str> {
         let (input, fleet) = (input.to_owned(), fleet.to_owned());
         let ask = move |l: &Limit| text(input.as_bytes(), &fleet, l);
-        watching(ask, false, LONG)
+        Clock::new().watching(ask, LONG)
     }
 
     const LONG: Duration = Duration::from_secs(60);
@@ -1187,6 +1301,9 @@ mod tests {
             move |l: &Limit| respond(input().as_bytes(), &at, l)
         };
         assert_eq!(watching(waits, true, LONG), Ok(None), "gone");
+        // Gone as the answer comes.
+        let answered = |_: &Limit| Some("yes".to_owned());
+        assert_eq!(watching(answered, true, LONG), Ok(None));
         // The input never ends.
         let (stdin, _open) = UnixStream::pair().unwrap();
         for ask in [respond, text] {
@@ -1201,19 +1318,18 @@ mod tests {
     /// Once the agent has the input the owner may take their time: a dialog can be used meanwhile.
     #[test]
     fn there_is_no_limit_beside_a_dialog_once_the_agent_has_it() {
-        const REACHED: Duration = Duration::from_secs(1);
         let (d, l) = fleet("");
+        let clock = Clock::new();
+        let time = clock.clone();
         std::thread::spawn(move || {
-            let (mut c, _) = l.accept().unwrap();
-            let mut line = String::new();
-            let mut from = BufReader::new(c.try_clone().unwrap());
-            from.read_line(&mut line).unwrap();
-            std::thread::sleep(REACHED * 2);
+            let mut c = takes(&l);
+            until("no limit", || time.limit.at().is_none());
+            time.pass(AWAY * 2);
             let _ = c.write_all(b"{\"answers\":{\"Which color?\":\"Red\"}}\n");
         });
         let at = d.path().to_owned();
         let ask = move |l: &Limit| respond(input().as_bytes(), &at, l);
-        let out = watching(ask, false, REACHED).expect("it ends");
+        let out = clock.watching(ask, REACH).expect("it ends");
         assert!(out.expect("the answer it waited for").contains("Red"));
     }
 }
