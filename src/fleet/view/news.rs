@@ -44,7 +44,8 @@ pub fn unseen(s: &SessionInfo) -> bool {
 struct Mark {
     /// Up to when.
     seen: u64,
-    /// Up to when it had its turn on a session's bottom row, cut: it doesn't come up there again.
+    /// Up to when it was before them cut, on a session's bottom row or in the list: it doesn't come
+    /// up on a bottom row again.
     passed: u64,
     /// When the server is to be told.
     due: Option<Instant>,
@@ -325,8 +326,8 @@ pub fn pressed(data: &[u8]) -> bool {
         _ if p[0] == 0x1b && reply_kind(p).is_some() => false,
         Some(b"I" | b"O") => false,
         Some(rest) if rest.starts_with(b"<") => false,
-        // A status report, such as of a change to light or dark colours.
-        Some(rest) if rest.starts_with(b"?") && rest.ends_with(b"n") => false,
+        // Only replies and reports start so, also one that is cut short.
+        Some(rest) if rest.starts_with(b"?") || rest.starts_with(b">") => false,
         Some(rest) => !rest.windows(2).any(|w| w == b":3"),
         None => true,
     })
@@ -578,6 +579,7 @@ mod tests {
             "\x1b[12;40R",
             "\x1b[97;1:3u",
             "\x1b[?997;1n",
+            "\x1b[?62;4",
             "\x1b]11;rgb:0000/0000/0000\x1b\\",
         ] {
             assert!(!pressed(no.as_bytes()), "{no:?}");

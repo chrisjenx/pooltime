@@ -755,8 +755,8 @@ has all of it. While a session is open, the news of another shows on its bottom 
 own without one; one at a time.
 
 It counts as seen when you open its session, or when all of it was on screen, in the window you use, and you press a
-key there 5 seconds or more after it came up. Another session's text that is cut (`…`) never counts: it leaves the
-bottom row after such a key, and stays bright in the list. Once seen it is grey, on one line, in every view and the app, and no phone gets
+key there 5 seconds or more after it came up. Another session's text that is cut (`…`) never counts: after such a
+key, there or in the list, it is off the bottom row, and it stays bright in the list. Once seen it is grey, on one line, in every view and the app, and no phone gets
 it. It makes way for something newer: a question, a flag, other news, the session's result, or your next prompt.
 
 A session shows one flag at a time: its agent's first, then a waiting shell's. An agent can raise a
