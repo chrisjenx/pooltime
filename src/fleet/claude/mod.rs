@@ -185,10 +185,16 @@ impl ClaudeCli {
 
 /// The process group of a run that has not ended: killed when dropped. What left it (a background
 /// session's service has a session of its own) goes on.
-struct Group(Option<u32>);
+pub(crate) struct Group(pub(crate) Option<u32>);
 
 impl Drop for Group {
     fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+impl Group {
+    pub(crate) fn kill(&self) {
         let id = self.0.and_then(|p| libc::pid_t::try_from(p).ok());
         if let Some(id) = id.filter(|id| *id > 1) {
             // SAFETY: only sends a signal, to the group made for this run. Its number is not used

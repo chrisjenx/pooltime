@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::Context;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -1512,6 +1512,38 @@ impl AssistantStore {
         self.resolve_where(&conn, id, r, at, " AND resolution IS NULL")
     }
 
+    /// The owner answered item `id` (of the stall `fp`) with `text` at `at`: resolve it so when it is
+    /// open, or when the sweep closed it first, having seen the session move on with that answer.
+    /// `queued`: the answer waits there until the session starts. Returns whether it was resolved
+    /// now, and only then is `e` logged.
+    pub fn answered(
+        &self,
+        (id, fp): (i64, &str),
+        text: &str,
+        queued: bool,
+        at: u64,
+        e: &ActivityEntry,
+    ) -> anyhow::Result<bool> {
+        let mut conn = self.conn();
+        // From the start for writing: one that reads first doesn't wait for another writer.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let swept = enc(&Resolution::ResolvedWithoutYou)?;
+        let and = format!(" AND (resolution IS NULL OR resolution = '{swept}')");
+        let Some(line) = Self::set_resolution(&tx, id, Resolution::Answered, at, &and)? else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE assistant_items SET queued = ?2, \
+             owner_text = CASE WHEN text_stored = 1 THEN ?3 ELSE owner_text END WHERE id = ?1",
+            params![id, queued, text],
+        )?;
+        Self::see(&tx, fp, at)?;
+        Self::insert_entry(&tx, e)?;
+        tx.commit()?;
+        self.append_decision(at, &line);
+        Ok(true)
+    }
+
     /// Open item `id` again when the owner dismissed it, and nothing took its place: no other
     /// stall item of its session is open (a sent reply stays unresolved for good and doesn't
     /// count), and no item is newer (so a session never has two rows). An item resolved any
@@ -1562,8 +1594,23 @@ impl AssistantStore {
         at: u64,
         and: &str,
     ) -> anyhow::Result<bool> {
+        let line = Self::set_resolution(conn, id, r, at, and)?;
+        if let Some(line) = &line {
+            self.append_decision(at, line);
+        }
+        Ok(line.is_some())
+    }
+
+    /// Resolve item `id` where `and` holds: the line for the decision log, if that changed it.
+    fn set_resolution(
+        conn: &Connection,
+        id: i64,
+        r: Resolution,
+        at: u64,
+        and: &str,
+    ) -> anyhow::Result<Option<String>> {
         let Some(item) = get_item(conn, id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let changed = conn.execute(
             &format!(
@@ -1574,19 +1621,15 @@ impl AssistantStore {
             params![id, enc(&r)?, at as i64],
         )?;
         if changed == 0 {
-            return Ok(false);
+            return Ok(None);
         }
-        self.append_decision(
-            at,
-            &format!(
-                "resolve {id} profile={} session={} project={} resolution={}",
-                token(&item.profile),
-                token(&item.session_id),
-                token(&item.project),
-                enc(&r)?,
-            ),
-        );
-        Ok(true)
+        Ok(Some(format!(
+            "resolve {id} profile={} session={} project={} resolution={}",
+            token(&item.profile),
+            token(&item.session_id),
+            token(&item.project),
+            enc(&r)?,
+        )))
     }
 
     /// A look again at open item `id` at a raised `level` left it to the owner: it stands at
@@ -2593,7 +2636,11 @@ impl AssistantStore {
     }
 
     pub fn mark_seen(&self, fp: &str, at: u64) -> anyhow::Result<()> {
-        self.conn().execute(
+        Self::see(&self.conn(), fp, at)
+    }
+
+    fn see(conn: &Connection, fp: &str, at: u64) -> anyhow::Result<()> {
+        conn.execute(
             "INSERT OR REPLACE INTO assistant_seen (fingerprint, at) VALUES (?1, ?2)",
             params![fp, at as i64],
         )?;
@@ -3358,6 +3405,54 @@ pub(crate) mod tests {
         }
         assert!(open_ids().is_empty());
         assert!(s.open_items_for_session("s1").unwrap().is_empty());
+    }
+
+    /// Nobody sees an item that is answered and doesn't say yet that the answer waits, nor does a
+    /// stop in between leave one.
+    #[test]
+    fn an_answer_is_stored_as_a_whole_or_not_at_all() {
+        let (s, d) = store();
+        let id = s.insert_item(&held("s1", "fp")).unwrap();
+        let answered = || s.answered((id, "fp"), "use B", true, 5, &entry(5, Some("s1")));
+        let broken = "CREATE TRIGGER broken BEFORE UPDATE OF queued ON assistant_items \
+                      BEGIN SELECT RAISE(ABORT, 'broken'); END";
+        s.conn().execute_batch(broken).unwrap();
+        answered().unwrap_err();
+        let item = s.item(id).unwrap().unwrap();
+        assert_eq!((item.resolution, item.owner_text), (None, None));
+        assert!(!decisions(&d).contains("resolution=answered"));
+        s.conn().execute_batch("DROP TRIGGER broken").unwrap();
+        assert!(answered().unwrap());
+        let item = s.item(id).unwrap().unwrap();
+        assert_eq!(item.resolution, Some(Resolution::Answered));
+        assert_eq!(item.owner_text.as_deref(), Some("use B"));
+        assert!(item.queued);
+        assert!(!answered().unwrap(), "once");
+        assert_eq!(decisions(&d).matches("resolution=answered").count(), 1);
+        // The sweep saw the session move on with the answer, and closed it first.
+        let id = s.insert_item(&held("s2", "fp2")).unwrap();
+        s.resolve(id, Resolution::ResolvedWithoutYou, 6).unwrap();
+        let e = entry(7, Some("s2"));
+        assert!(s.answered((id, "fp2"), "use B", false, 7, &e).unwrap());
+        let item = s.item(id).unwrap().unwrap();
+        assert_eq!(item.resolution, Some(Resolution::Answered));
+        assert!(!item.queued);
+    }
+
+    /// The session has the answer by then: another part of the server that writes is waited for.
+    #[test]
+    fn an_answer_waits_for_another_writer() {
+        let (s, d) = store();
+        let id = s.insert_item(&held("s1", "fp")).unwrap();
+        let other = Connection::open(d.path().join("fleet.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let writes = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let e = entry(5, Some("s1"));
+        assert!(s.answered((id, "fp"), "use B", true, 5, &e).unwrap());
+        writes.join().unwrap();
     }
 
     #[test]
