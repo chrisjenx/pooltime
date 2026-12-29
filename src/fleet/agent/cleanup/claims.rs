@@ -30,8 +30,22 @@ const SUBAGENT_FOR: Duration = Duration::from_secs(2 * 86_400);
 pub struct Claims {
     /// By what the session itself did.
     pub own: Names,
-    /// By what its subagents did.
+    /// By what subagents did that are quiet by now.
     pub helpers: Names,
+    /// The sessions that are done and quiet ([`live::over`]).
+    pub over: BTreeSet<String>,
+}
+
+/// Who has a worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    /// A session that may go on, or that can't be told.
+    Session,
+    /// Only sessions that are done and quiet.
+    Done,
+    /// Only subagents, which are quiet by now.
+    Subagent,
+    Nobody,
 }
 
 pub type Names = BTreeMap<String, BTreeSet<String>>;
@@ -52,20 +66,17 @@ impl Claims {
         by(&self.own) || by(&self.helpers)
     }
 
-    /// No session itself has the worktree at `path`, only subagents of one.
-    pub fn only_helpers(&self, path: &Path) -> bool {
-        name_of(path).is_some_and(|n| !self.own.contains_key(&n) && self.helpers.contains_key(&n))
-    }
-
-    /// Without what the sessions `over` had.
-    pub fn without(mut self, over: &BTreeSet<String>) -> Self {
-        for names in [&mut self.own, &mut self.helpers] {
-            names.retain(|_, ids| {
-                ids.retain(|id| !over.contains(id));
-                !ids.is_empty()
-            });
+    /// Who has the worktree at `path`, by the strongest claim.
+    pub fn by(&self, path: &Path) -> By {
+        let Some(n) = name_of(path) else {
+            return By::Session;
+        };
+        match (self.own.get(&n), self.helpers.get(&n)) {
+            (Some(ids), _) if !ids.is_subset(&self.over) => By::Session,
+            (Some(_), _) => By::Done,
+            (None, Some(_)) => By::Subagent,
+            (None, None) => By::Nobody,
         }
-        self
     }
 
     fn add(names: &mut Names, session: &str, more: BTreeSet<String>) {
@@ -156,10 +167,11 @@ fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
 fn without_notices(text: &str) -> String {
     const TASK: &str = "<task-notification>";
     const TASK_END: &str = "</task-notification>";
-    let text = match text.rfind(TASK_END) {
-        Some(end) if text.trim_start().starts_with(TASK) => &text[end + TASK_END.len()..],
-        _ => text,
-    };
+    let mut text = text;
+    // Several can come at once. One that quotes the end tag leaves its rest, which keeps more.
+    while let (true, Some(end)) = (text.trim_start().starts_with(TASK), text.find(TASK_END)) {
+        text = &text[end + TASK_END.len()..];
+    }
     const START: &str = ">\n[pooltime] This automatic notice is from pooltime";
     const END: &str = "</cross-session-message>";
     let mut out = String::new();
@@ -257,7 +269,8 @@ pub fn find(
                     None => continue,
                 },
             };
-            let by = match t.subagent {
+            // One at work now counts like its session.
+            let by = match t.subagent && ago > live::ACTIVITY_WINDOW {
                 true => &mut claims.helpers,
                 false => &mut claims.own,
             };
@@ -360,10 +373,21 @@ mod tests {
         assert!(look().has(&wt("helper")));
         assert!(!look().has_besides(&wt("helper"), Some("s1")));
         assert!(look().has_besides(&wt("helper"), Some("s2")));
-        assert!(look().only_helpers(&wt("helper")) && !look().only_helpers(&wt("one")));
-        let over = |id: &str| look().without(&[id.to_owned()].into());
-        assert!(!over("s1").has(&wt("helper")) && !over("s1").has(&wt("one")));
-        assert!(over("s2").has(&wt("helper")) && over("s2").has(&wt("one")));
+        let by = |over: &str, name: &str| {
+            let mut c = look();
+            c.over.insert(over.to_owned());
+            c.by(&wt(name))
+        };
+        assert_eq!(by("s2", "helper"), By::Session, "it works there now");
+        let helper = p.join("projects/-r-app/s1/subagents/deep/agent-1.jsonl");
+        let hours = SystemTime::now() - Duration::from_secs(4 * 3600);
+        filetime::set_file_mtime(&helper, hours.into()).unwrap();
+        assert_eq!(by("s2", "helper"), By::Subagent);
+        assert_eq!((by("s2", "one"), by("s1", "one")), (By::Session, By::Done));
+        assert_eq!(
+            (by("s2", "left"), by("s2", "with space")),
+            (By::Nobody, By::Session)
+        );
         // For two days after it last worked.
         let helper = p.join("projects/-r-app/s1/subagents/deep/agent-1.jsonl");
         let long_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
@@ -379,9 +403,9 @@ mod tests {
         // Not one of Claude's, or a name that can't be told from the text around it.
         assert!(c.has(Path::new("/r/app-2")) && c.has(&wt("with space")));
         // The news that a subagent or command ended names it, not the session.
-        let news = "<task-notification>\n<result>see </task-notification></result>\n<worktree>\
-                    /r/app/.claude/worktrees/ended</worktree>\n</task-notification>\n\
-                    then .claude/worktrees/next";
+        let one = "<task-notification>\n<worktree>/r/app/.claude/worktrees/ended</worktree>\n\
+                   </task-notification>\n";
+        let news = format!("{one}{one}then .claude/worktrees/next");
         let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
         for row in [
             serde_json::json!({"type": "user", "message": {"content": news}}),

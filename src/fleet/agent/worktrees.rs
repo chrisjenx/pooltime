@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context};
 
+use super::cleanup::claims::By;
 use crate::fleet::git::{git, git_out};
 use crate::util::human_duration;
 
@@ -67,8 +68,8 @@ pub struct Worktree {
     /// Some session on this machine has it, or nobody could tell ([`super::cleanup::claims`],
     /// filled in by a cleanup pass).
     pub claimed: bool,
-    /// Only a subagent worked in it, not the session itself.
-    pub helper_only: bool,
+    /// Who has it, when it is [`Self::claimed`].
+    pub by: By,
     /// In a project outside the agent's list, and not in a `.claude/worktrees/`: someone may
     /// have made it by hand for good, so it is never removed.
     pub by_hand: bool,
@@ -79,6 +80,11 @@ impl Worktree {
     /// deleted with nothing unpushed. A fresh worktree with no commits is not merged here.
     pub fn work_landed(&self) -> bool {
         (self.merged && self.own_commits) || (self.upstream_gone && !self.unpushed)
+    }
+
+    /// [`Self::work_landed`], also by a pull request that was squashed.
+    pub fn work_done(&self) -> bool {
+        self.work_landed() || self.merged_pr.is_some()
     }
 
     /// When anything in it last changed, deep edits too.
@@ -141,6 +147,8 @@ pub struct Limits {
     pub on_remote: Duration,
     pub local: Duration,
     pub subagent: Duration,
+    /// At most this for one in Claude's worktree folder.
+    pub stale: Duration,
     /// One in Claude's worktree folder that no session has ([`Worktree::claimed`]).
     pub unclaimed: Duration,
 }
@@ -159,16 +167,21 @@ impl Limits {
     /// A subagent's does, as its session may yet take the work over, unless that landed.
     fn for_worktree(self, wt: &Worktree, tier: Tier) -> Duration {
         let limit = self.of(tier);
-        let landed = matches!(tier, Tier::Merged | Tier::UpstreamGone);
-        let left = match landed {
-            true => !wt.claimed || wt.helper_only,
-            false => !wt.claimed && !subagent_unpushed(wt),
-        };
-        if left && made_by_claude(&wt.path) {
-            limit.min(self.unclaimed)
-        } else {
-            limit
+        if !made_by_claude(&wt.path) {
+            return limit;
         }
+        let by = match wt.claimed {
+            true => wt.by,
+            false => By::Nobody,
+        };
+        let landed = matches!(tier, Tier::Merged | Tier::UpstreamGone);
+        let left = match by {
+            By::Session => false,
+            By::Done => wt.work_done(),
+            By::Subagent => landed,
+            By::Nobody => landed || !subagent_unpushed(wt),
+        };
+        limit.min(if left { self.unclaimed } else { self.stale })
     }
 
     /// Every tier at `d` (tests, and event passes with no idle wait).
@@ -178,6 +191,7 @@ impl Limits {
             on_remote: d,
             local: d,
             subagent: d,
+            stale: d,
             unclaimed: d,
         }
     }
@@ -472,7 +486,7 @@ fn inspect(
         hidden_work: hidden_work(wt),
         by_hand: false,
         claimed: true,
-        helper_only: false,
+        by: By::Session,
         has_git: std::fs::symlink_metadata(wt.join(".git")).is_ok(),
         has_upstream,
         head: e.head.clone(),
@@ -520,7 +534,9 @@ fn local_files<'a>(wt: &'a Path, status: &'a str) -> impl Iterator<Item = &'a st
 }
 
 /// Keep reasons for work `git status` doesn't show.
-pub const LEFT_BY_MOVE: &str = "locked: its session moved away and something here didn't go along";
+pub const LEFT_BY_MOVE: &str =
+    "locked, as its session moved away and something here didn't go along \
+     (`git worktree unlock` before you remove it)";
 pub const LOCAL_FILES: &str = "ignored files of this machine's own (.env or the like)";
 pub const HALFWAY: &str = "in the middle of a rebase, merge or bisect";
 pub const OVERLOOKED: &str = "git overlooks changes to some of its files";
@@ -654,14 +670,13 @@ fn ignored_dirs_hold_local(wt: &Path, status: &str, budget: usize) -> Option<&'s
     None
 }
 
-/// How many repos in its git-ignored folders are looked into before the worktree is kept.
-const IGNORED_REPOS: usize = 50;
+/// What looking into a repo in a git-ignored folder takes off the budget: git runs a few times.
+const REPO_COST: usize = 20_000;
 
 /// A `.git` or machine-local file in `dir` or below it (see [`ignored_dirs_hold_local`]), but for
 /// clones with nothing of their own ([`only_a_clone`]) and what installed packages bring along.
 fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
     let mut stack = vec![dir.to_path_buf()];
-    let mut repos = 0;
     while let Some(d) = stack.pop() {
         let package = d.iter().any(|c| c == "node_modules");
         let Ok(rd) = std::fs::read_dir(&d) else {
@@ -684,10 +699,13 @@ fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
             };
             let rel = e.path();
             if name == ".git" {
-                repos += 1;
-                if repos > IGNORED_REPOS || !ft.is_dir() || !only_a_clone(&d) {
+                if !ft.is_dir() || !only_a_clone(&d) {
                     return Some(IGNORED_HOLDS);
                 }
+                if *budget < REPO_COST {
+                    return Some(IGNORED_TOO_BIG);
+                }
+                *budget -= REPO_COST;
                 continue;
             }
             if !package && is_local_file(&rel.to_string_lossy()) && !only_sdk_paths(&rel) {
@@ -702,26 +720,64 @@ fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
 }
 
 /// The repo at `dir` has nothing that its remotes don't: no change or untracked file, no commit
-/// (in its history either), stash or worktree of its own. False when any of it can't be told.
+/// (in any ref or its history), stash or worktree of its own. Its remotes are on other machines
+/// (one on this disk may go with the worktree), but for the checkouts Swift's package manager
+/// makes from its own copies. False when any of it can't be told.
 fn only_a_clone(dir: &Path) -> bool {
     let none = |args: &[&str]| git_out(dir, args).is_some_and(|s| s.trim().is_empty());
     let git = dir.join(".git");
     // Without a `HEAD` git would answer for the worktree around it.
-    git.join("HEAD").is_file()
-        && std::fs::symlink_metadata(git.join("worktrees")).is_err()
-        && std::fs::symlink_metadata(git.join("modules")).is_err()
-        && hidden_work(dir).is_none()
-        && none(&["status", "--porcelain", "--untracked-files=all"])
-        && none(&["for-each-ref", "refs/stash"])
-        && none(&[
-            "rev-list",
-            "--max-count=1",
+    if !git.join("HEAD").is_file() {
+        return false;
+    }
+    let package = swift_package(dir);
+    // A package's checkout is at a tag, which no branch may have.
+    let refs: &[&str] = match package {
+        true => &[
             "HEAD",
             "--branches",
             "--reflog",
             "--not",
             "--remotes",
-        ])
+            "--tags",
+        ],
+        false => &["HEAD", "--all", "--reflog", "--not", "--remotes"],
+    };
+    let commits = [&["rev-list", "--max-count=1"], refs].concat();
+    (package || remotes_elsewhere(dir))
+        && std::fs::symlink_metadata(git.join("worktrees")).is_err()
+        && std::fs::symlink_metadata(git.join("modules")).is_err()
+        && hidden_work(dir).is_none()
+        && none(&["status", "--porcelain", "--untracked-files=all"])
+        && none(&["for-each-ref", "refs/stash"])
+        && none(&commits)
+}
+
+/// `dir` is where Swift's package manager checks a package out: `checkouts/<package>` in
+/// `.build`, Xcode's `SourcePackages` or Kotlin's `swiftPMCheckouts`.
+fn swift_package(dir: &Path) -> bool {
+    let above = dir.parent();
+    above.is_some_and(|p| p.file_name().is_some_and(|n| n == "checkouts"))
+        && above.into_iter().flat_map(Path::iter).any(|c| {
+            [".build", "SourcePackages", "swiftPMCheckouts"]
+                .iter()
+                .any(|n| c == *n)
+        })
+}
+
+/// The repo at `dir` has remotes, all by `https://` or `ssh` (`git@host:repo`).
+fn remotes_elsewhere(dir: &Path) -> bool {
+    // As git uses them, with `insteadOf`: `<name>\t<url> (fetch)`
+    let Some(remotes) = git_out(dir, &["remote", "-v"]) else {
+        return false;
+    };
+    let away = |line: &str| {
+        let url = line.split('\t').nth(1).unwrap_or_default();
+        let host = url.split(':').next().unwrap_or_default();
+        ["https://", "ssh://"].iter().any(|s| url.starts_with(s))
+            || (host.contains('@') && !host.contains('/') && url.contains(':'))
+    };
+    !remotes.trim().is_empty() && remotes.lines().all(away)
 }
 
 /// A `local.properties` that only says where this machine has its SDKs, as Android's tools write
@@ -733,7 +789,9 @@ fn only_sdk_paths(path: &Path) -> bool {
             let mut lines = text.lines().map(str::trim);
             lines.all(|l| {
                 let key = l.split('=').next().unwrap_or_default().trim();
-                l.is_empty() || l.starts_with('#') || matches!(key, "sdk.dir" | "ndk.dir")
+                l.is_empty()
+                    || (l.starts_with('#') && !l.contains('='))
+                    || matches!(key, "sdk.dir" | "ndk.dir")
             })
         })
 }
@@ -865,7 +923,7 @@ pub fn recheck(wt: &Worktree) -> Option<Worktree> {
         .map(|w| Worktree {
             by_hand: wt.by_hand,
             claimed: wt.claimed,
-            helper_only: wt.helper_only,
+            by: wt.by,
             ..w
         })
 }
@@ -1141,7 +1199,7 @@ pub(crate) mod tests {
             hidden_work: None,
             by_hand: false,
             claimed: true,
-            helper_only: false,
+            by: By::Session,
         }
     }
 
@@ -1153,6 +1211,7 @@ pub(crate) mod tests {
             on_remote: 30 * DAY,
             local: 30 * DAY,
             subagent: 2 * DAY,
+            stale: 3 * DAY,
             unclaimed: DAY / 8,
         }
     }
@@ -1509,11 +1568,13 @@ pub(crate) mod tests {
         // With anything else in it, or one that can't be read, it is.
         put("local.properties", "sdk.dir=/sdk\napi.key=abc\n");
         assert!(kept("!! local.properties\n") && kept("!! gone/local.properties\n"));
+        put("local.properties", "sdk.dir=/sdk\n#api.key=abc\n");
+        assert!(kept("!! local.properties\n"));
         put("x/src/.env", "KEY=abc");
         assert!(kept("!! x/\n"));
         std::fs::remove_file(wt.join("x/src/.env")).unwrap();
 
-        // A clone goes as long as its remote has all there is in it.
+        // A clone goes as long as its remote, on another machine, has all there is in it.
         let origin = wt.join("origin");
         std::fs::create_dir(&origin).unwrap();
         g(&origin, &["init", "-q"]);
@@ -1532,12 +1593,14 @@ pub(crate) mod tests {
                     dir.to_str().unwrap(),
                 ],
             );
+            let url = "git@example.test:o/r.git";
+            g(&dir, &["remote", "set-url", "origin", url]);
             dir
         };
         made("clean");
         assert!(!kept("!! x/\n"));
         type Change = (&'static str, fn(&Path));
-        let changes: [Change; 7] = [
+        let changes: [Change; 10] = [
             ("untracked", |d| std::fs::write(d.join("new"), "n").unwrap()),
             ("changed", |d| std::fs::write(d.join("a"), "b").unwrap()),
             ("local-file", |d| {
@@ -1555,6 +1618,21 @@ pub(crate) mod tests {
                 std::fs::write(d.join("a"), "b").unwrap();
                 g(d, &["stash", "-q"]);
             }),
+            ("tag", |d| {
+                g(d, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+                g(d, &["tag", "mine"]);
+                g(d, &["reset", "-q", "--hard", "HEAD~1"]);
+                g(d, &["reflog", "expire", "--expire=now", "--all"]);
+            }),
+            ("kept-ref", |d| {
+                g(d, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+                g(d, &["update-ref", "refs/pooltime/kept/x", "HEAD"]);
+                g(d, &["reset", "-q", "--hard", "HEAD~1"]);
+                g(d, &["reflog", "expire", "--expire=now", "--all"]);
+            }),
+            ("remote-on-this-disk", |d| {
+                g(d, &["remote", "set-url", "origin", "../../../origin"]);
+            }),
             ("no-remote", |d| {
                 g(d, &["remote", "remove", "origin"]);
             }),
@@ -1565,6 +1643,19 @@ pub(crate) mod tests {
             assert!(kept("!! x/\n"), "{name}");
             std::fs::remove_dir_all(&d).unwrap();
         }
+        // Swift's package manager clones from its own copy on this disk, at a tag.
+        g(&origin, &["checkout", "-q", "--detach"]);
+        g(&origin, &["commit", "-q", "--allow-empty", "-m", "release"]);
+        g(&origin, &["tag", "1.0"]);
+        let package = wt.join("x/.build/checkouts/pkg");
+        std::fs::create_dir_all(package.parent().unwrap()).unwrap();
+        let to = package.to_str().unwrap();
+        g(&wt, &["clone", "-q", origin.to_str().unwrap(), to]);
+        g(&package, &["checkout", "-q", "1.0"]);
+        assert!(!kept("!! x/\n"));
+        std::fs::write(package.join("a"), "edited").unwrap();
+        assert!(kept("!! x/\n"));
+        g(&package, &["checkout", "-q", "a"]);
         std::fs::create_dir_all(wt.join("x/broken/.git")).unwrap();
         assert!(kept("!! x/\n"));
     }
@@ -1595,7 +1686,7 @@ pub(crate) mod tests {
         let landed = Worktree {
             path: "/r/app/.claude/worktrees/agent-a834c138fe4670ddf".into(),
             has_upstream: Some(false),
-            helper_only: true,
+            by: By::Subagent,
             ..safe()
         };
         let hours = |h: u32| Some(DAY / 24 * h);
@@ -1603,7 +1694,7 @@ pub(crate) mod tests {
         assert!(keep_reasons(&landed, false, hours(4), &limits()).is_empty());
         // The session itself works with it, or its work hasn't landed.
         let had = Worktree {
-            helper_only: false,
+            by: By::Session,
             ..landed.clone()
         };
         assert!(!keep_reasons(&had, false, hours(4), &limits()).is_empty());
@@ -1615,6 +1706,37 @@ pub(crate) mod tests {
         };
         assert!(!keep_reasons(&not_landed, false, hours(47), &limits()).is_empty());
         assert!(keep_reasons(&not_landed, false, hours(49), &limits()).is_empty());
+    }
+
+    #[test]
+    fn work_with_a_session_sitting_waits_days_and_what_a_done_one_landed_hours() {
+        let of = |by: By, landed: bool| Worktree {
+            path: "/r/app/.claude/worktrees/w".into(),
+            by,
+            in_default: landed,
+            merged: landed,
+            ..safe()
+        };
+        let wait = |wt: &Worktree| {
+            let goes = |h: &u32| keep_reasons(wt, false, Some(DAY / 24 * *h), &limits()).is_empty();
+            (0..24 * 40).find(goes)
+        };
+        assert_eq!(wait(&of(By::Session, false)), Some(72));
+        assert_eq!(wait(&of(By::Done, false)), Some(72));
+        assert_eq!(wait(&of(By::Session, true)), Some(24));
+        assert_eq!(wait(&of(By::Done, true)), Some(3));
+        // Nothing was done in it: that isn't work that landed.
+        let unused = Worktree {
+            own_commits: false,
+            ..of(By::Done, true)
+        };
+        assert_eq!(wait(&unused), Some(24));
+        // Made by hand somewhere else.
+        let by_hand = Worktree {
+            path: "/r/app-2".into(),
+            ..of(By::Session, false)
+        };
+        assert_eq!(wait(&by_hand), Some(30 * 24));
     }
 
     #[test]

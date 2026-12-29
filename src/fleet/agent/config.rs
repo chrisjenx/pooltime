@@ -192,6 +192,9 @@ pub struct CleanupConfig {
     /// A worktree with commits only on its local branch goes after this many idle days (a
     /// backup ref under `refs/pooltime/kept/` keeps the commits).
     pub local_days: u64,
+    /// But one in a `.claude/worktrees/` goes after this many idle days, however its work is
+    /// kept, also while a session has it.
+    pub stale_days: u64,
     /// A subagent's worktree (`agent-<17 hex>`), never pushed, goes after this many idle days
     /// (with a backup ref).
     pub subagent_days: u64,
@@ -245,8 +248,9 @@ impl Default for CleanupConfig {
             mode: CleanupMode::On,
             off: Vec::new(),
             report_only: Vec::new(),
-            on_remote_days: 3,
-            local_days: 3,
+            on_remote_days: 30,
+            local_days: 30,
+            stale_days: 3,
             subagent_days: 2,
             unclaimed_hours: 3,
             merged_settle_minutes: 30,
@@ -287,6 +291,7 @@ impl CleanupConfig {
             merged: std::time::Duration::from_secs(self.worktree_idle_hours.saturating_mul(3600)),
             on_remote: days(self.on_remote_days),
             local: days(self.local_days),
+            stale: days(self.stale_days),
             subagent: days(self.subagent_days),
             unclaimed: std::time::Duration::from_secs(self.unclaimed_hours.saturating_mul(3600)),
         }
