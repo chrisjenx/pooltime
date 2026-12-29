@@ -126,9 +126,9 @@ pub enum Action {
     Reorder(Vec<(FleetSession, u64)>),
     /// Move a pinned session to this place among the pins.
     MovePin(FleetSession, u32),
-    /// The text and the pasted images it refers to.
     /// Allow or deny a permission prompt of the session so named.
     Prompt(super::allow::Answer, String),
+    /// The text and the pasted images it refers to.
     Reply(FleetSession, String, Vec<(u32, PathBuf)>),
     /// Ctrl+V: read an image from the clipboard into what is being typed ([`App::add_image`]).
     PasteImage,
@@ -1665,7 +1665,7 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
-        if self.renaming.is_none() && self.ask_paste(text) {
+        if self.renaming.is_none() && self.ask_paste(text, now) {
             return Action::None;
         }
         // In the Assistant mode it goes where the owner writes.
@@ -1929,7 +1929,9 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         #[cfg(test)]
         self.draw_before(key, now);
+        self.ask_before(key, now);
         let action = self.key(key, now);
+        self.ask_after(key);
         self.ask_sync();
         self.assistant_letters();
         self.opened_other(&action);

@@ -18,7 +18,7 @@ use super::proto::{
 /// The most a prompt may say for a view to be shown it, in bytes.
 pub const MAX_SHOWN: usize = 32 * 1024;
 /// The most fields shown.
-const MAX_FIELDS: usize = 64;
+pub const MAX_FIELDS: usize = 64;
 /// The most odd characters named of a field.
 const MAX_ODD: usize = 200;
 /// The most characters of what a session needs.

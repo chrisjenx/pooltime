@@ -7,7 +7,9 @@ use super::super::allow::{Answer, Choice, Outcome};
 use super::super::app::{Action, Pointer};
 use super::*;
 use crate::fleet::prompt;
-use crate::fleet::proto::{capability, server_capability, AskedBefore, PermissionPrompt};
+use crate::fleet::proto::{
+    capability, server_capability, AskedBefore, PermissionPrompt, PromptGap,
+};
 
 /// A fleet with a prompt in each of three sessions: `p-cards`, `p-checkout` and `p-search`.
 struct Rig {
@@ -82,12 +84,31 @@ impl Rig {
 
     /// The server's answer to what the view asks for next: another of the session's prompts, too.
     fn answers_with(&mut self, hook: &Value) {
+        self.answers(|id| Rig::prompt(id, hook));
+    }
+
+    fn answers(&mut self, prompt: impl Fn(&str) -> PermissionPrompt) {
         let (_, id) = self.app.ask_wanted(self.now).expect("it asks");
-        let all = vec![
-            Rig::prompt("p-other", &bash("other")),
-            Rig::prompt(&id, hook),
-        ];
+        let all = vec![Rig::prompt("p-other", &bash("other")), prompt(&id)];
         self.app.ask_read(&id, Ok(all), self.now);
+    }
+
+    /// Keys as a terminal sends `text`, `apart` from each other and with a frame after each, or all at
+    /// once with none.
+    fn types(&mut self, text: &str, apart: Option<u64>) -> Vec<Action> {
+        let mut out = Vec::new();
+        for c in text.chars() {
+            out.push(self.press(match c {
+                '\t' => KeyCode::Tab,
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            }));
+            if let Some(ms) = apart {
+                self.screen();
+                self.now += Duration::from_millis(ms);
+            }
+        }
+        out
     }
 
     fn buffer(&self) -> ratatui::buffer::Buffer {
@@ -181,7 +202,7 @@ fn a_short_command_looks_like_this() {
     let (_, id) = r.app.ask_wanted(r.now).unwrap();
     let mut p = Rig::prompt(&id, &hook);
     p.asked_before = Some(AskedBefore {
-        times: 2,
+        times: 1,
         allowed_at: Some(NOW - 240_000),
     });
     r.app.ask_read(&id, Ok(vec![p]), r.now);
@@ -217,7 +238,8 @@ It says: Run the card tests
         let mut p = Rig::prompt(&id, &hook);
         p.asked_before = Some(AskedBefore {
             times,
-            allowed_at: None,
+            // A no may have come since, when it was asked for more than once.
+            allowed_at: (times > 1).then_some(NOW - 240_000),
         });
         r.app.ask_read(&id, Ok(vec![p]), r.now);
     };
@@ -249,11 +271,12 @@ fn nothing_is_picked_at_the_start_and_nothing_but_a_choice_and_enter_answers() {
         assert_eq!(r.key(k), Action::None, "{k:?}");
         let said = r.app.status_now(r.now).map(|s| s.text.clone());
         let letter = matches!(k, KeyCode::Char(c) if c != ' ');
-        let hint = letter.then_some("no letter answers: ↓ then enter");
+        let hint = letter.then_some("no letter answers: ↓ to Deny, then type why");
         assert_eq!(said.as_deref(), hint, "{k:?}");
         assert_eq!(r.picked(), None, "{k:?}");
         assert!(r.app.peek && r.has("Allow once"), "{k:?}");
     }
+    r.rest();
     r.key(KeyCode::Down);
     let a = r.sent(KeyCode::Enter);
     let want = Answer {
@@ -575,6 +598,18 @@ fn a_session_that_leaves_its_usual_folder_says_where_it_is() {
     assert_eq!(says(SHOP, &[&sub, SHOP], None), "");
 }
 
+/// What is usual is a guess, so what deletes always says where.
+#[test]
+fn what_deletes_always_says_its_folder() {
+    let said = |command: &str| {
+        let r = Rig::asks(&bash(command), (100, 40));
+        r.boxed()[1].clone()
+    };
+    assert_eq!(said("make clean"), "");
+    assert_eq!(said("rm -rf dist"), "in ~/shop · this deletes");
+    assert_eq!(said("cd x\nrm -rf dist"), "in ~/shop · 1 line deletes: 2");
+}
+
 #[test]
 fn only_its_own_home_is_shortened() {
     let mut hook = bash("rm -rf build");
@@ -601,6 +636,42 @@ fn only_its_own_home_is_shortened() {
         hook
     });
     assert!(r.has("in /home/me/other"), "{}", r.screen());
+}
+
+/// An agent of 1.78.0 gives `hidden` as the reason for a call that is cut, too.
+#[test]
+fn a_call_that_was_cut_is_known_by_its_size_too() {
+    let old = |hook: &Value| {
+        let mut r = Rig::of(snap(), (49, 40));
+        r.key(KeyCode::Char(' '));
+        r.answers(|id| {
+            let mut p = Rig::prompt(id, hook);
+            assert!(!p.allowable);
+            p.gap = Some(PromptGap::Hidden);
+            p
+        });
+        r.rest();
+        r
+    };
+    let start = "export API_KEY=FAKE123456\nrm -rf dist\n";
+    let r = old(&bash(&format!("{start}{}", "x = 1\n".repeat(8000))));
+    let rows = r.boxed().join("\n");
+    let of = rows.split("lines 1-8 of ").nth(1).expect(&rows);
+    assert!(of.split('\n').next().unwrap().ends_with('+'), "{rows}");
+    assert!(rows.contains("At least 1 line deletes: 2"), "{rows}");
+    let rows = rows.replace('\n', " ");
+    assert!(rows.contains("Too long to show or check whole here, and something like a password"));
+    // By its many fields.
+    let mut input = json!({"a": "API_KEY=FAKE123456"});
+    for n in 0..80 {
+        input[format!("field_{n}")] = json!(n);
+    }
+    let r = old(&call("mcp__shop__set", input));
+    assert!(r.has("Too long to show or check whole"), "{}", r.screen());
+    // One that is all there.
+    let r = old(&bash(&format!("{start}{}", "x = 1\n".repeat(58))));
+    assert!(r.has("lines 1-8 of 61") && !r.has("61+") && r.has("1 line deletes: 2"));
+    assert!(!r.has("At least") && !r.has("Too long"));
 }
 
 #[test]
@@ -1086,7 +1157,10 @@ It was answered already.";
 fn what_came_of_an_answer_is_said_over_the_next_prompt() {
     let answer = |r: &mut Rig, deny: bool, words: &str| {
         r.key(if deny { KeyCode::Up } else { KeyCode::Down });
-        r.app.paste(words, r.now);
+        if deny {
+            r.app.paste(words, r.now);
+            r.screen();
+        }
         r.sent(KeyCode::Enter)
     };
     for (deny, words, said) in [
@@ -1600,6 +1674,125 @@ fn tab_then_enter_allows_only_what_was_there_for_half_a_second() {
     assert!(r.app.ask_in() && r.picked().is_none());
     let a = r.app.handle_mouse(click, allow, r.now);
     assert!(matches!(a, Action::Prompt(..)));
+}
+
+/// The owner stepped in and writes what they think of it: that must not end in a yes.
+#[test]
+fn words_after_tab_allow_nothing() {
+    let hook = bash("rm -rf dist");
+    let stepped = || {
+        let mut r = beside(&hook, (49, 40));
+        r.rest();
+        r.key(KeyCode::Tab);
+        assert_eq!(r.picked().as_deref(), Some("Allow once, with the delete"));
+        r.now += Duration::from_millis(600);
+        r
+    };
+    let nothing = |r: &mut Rig, what: &str| {
+        for wait in [0, 100, 600] {
+            r.now += Duration::from_millis(wait);
+            assert_eq!(r.key(KeyCode::Enter), Action::None, "{what}");
+            assert_eq!(r.picked(), None, "{what}");
+        }
+        assert!(r.footer().contains("↓"), "{what}: {}", r.footer());
+        // Picked again, it can be allowed.
+        r.key(KeyCode::Tab);
+        assert!(r.sent(KeyCode::Enter).allow, "{what}");
+    };
+    for words in ["n", "y", "no, use the branch", "1", " "] {
+        let mut r = stepped();
+        for a in r.types(words, Some(60)) {
+            assert_eq!(a, Action::None);
+        }
+        if words != " " {
+            let hint = "no letter answers: ↓ to Deny, then type why";
+            assert_eq!(r.footer(), hint, "{words}");
+            r.app.status = None;
+        }
+        nothing(&mut r, words);
+    }
+    for text in ["no, use the branch", "no\n", "\t\n", ""] {
+        let mut r = stepped();
+        assert_eq!(r.app.paste(text, r.now), Action::None);
+        assert_eq!(r.footer(), "not pasted: ↓ to Deny, then paste");
+        assert!(r.app.input.text.is_empty());
+        r.app.status = None;
+        nothing(&mut r, text);
+    }
+    // Other keys that do nothing there.
+    let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for key in [
+        plain(KeyCode::Backspace),
+        plain(KeyCode::Left),
+        plain(KeyCode::F(5)),
+        plain(KeyCode::PageDown),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+    ] {
+        let mut r = stepped();
+        assert_eq!(r.app.handle_key(key, r.now), Action::None, "{key:?}");
+        r.screen();
+        r.app.status = None;
+        assert_eq!(r.picked(), None, "{key:?}");
+        assert_eq!(r.key(KeyCode::Enter), Action::None, "{key:?}");
+    }
+}
+
+/// A paste comes as keys where the terminal doesn't mark it.
+#[test]
+fn a_paste_that_comes_as_keys_allows_nothing() {
+    let hook = bash("rm -rf dist");
+    for text in [
+        "\tno, use the branch\n",
+        "\tn\n",
+        "\tno\t\n",
+        "\tno\t\n\t\n",
+        "\t\n",
+        "\tone\n\ttwo\n\t\n",
+        "\t\tno\t\n",
+    ] {
+        // All at once, and in pieces with a frame after each key: then two keys alone are Tab, Enter.
+        for apart in [None, Some(1), Some(20)] {
+            for inside in [false, true] {
+                if apart.is_some() && text == "\t\n" {
+                    continue;
+                }
+                let mut r = beside(&hook, (49, 40));
+                r.rest();
+                if inside {
+                    r.key(KeyCode::Tab);
+                    r.now += Duration::from_millis(600);
+                }
+                for a in r.types(text, apart) {
+                    let yes = matches!(&a, Action::Prompt(a, _) if a.allow);
+                    assert!(!yes, "{text:?} {apart:?} {inside}");
+                    assert!(apart.is_some() || a == Action::None, "{text:?}");
+                }
+            }
+        }
+    }
+}
+
+/// What stood there before a session was open isn't in sight for long when it is back.
+#[test]
+fn after_a_session_was_open_the_half_second_starts_again() {
+    let hook = bash("rm -rf dist");
+    for opens in [KeyCode::Enter, KeyCode::Right] {
+        for ends in [Ok(()), Err(())] {
+            let mut r = beside(&hook, (100, 40));
+            r.rest();
+            assert!(matches!(r.press(opens), Action::Attach(_)));
+            assert_eq!(super::super::away(&mut r.app, |_| ends), ends);
+            r.now += Duration::from_secs(60);
+            r.screen();
+            r.now += Duration::from_millis(50);
+            r.key(KeyCode::Tab);
+            assert_eq!(r.picked(), None);
+            assert_eq!(r.key(KeyCode::Enter), Action::None);
+        }
+    }
 }
 
 #[test]

@@ -989,10 +989,17 @@ fn ui_turns(
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
-            attach_session(&mut term, app, &s)?;
+            away(app, |app| attach_session(&mut term, app, &s))?;
             spent = true;
         }
     }
+}
+
+/// `other` has the screen meanwhile, however it ends: nobody looked at the list and what is beside it.
+fn away<T>(app: &mut App, other: impl FnOnce(&mut App) -> T) -> T {
+    let end = other(app);
+    app.ask_unseen();
+    end
 }
 
 /// What `ev` does on the page last drawn as `hit` in `size`; `moved`: whether an event since may

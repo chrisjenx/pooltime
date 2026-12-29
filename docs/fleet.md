@@ -876,7 +876,7 @@ It goes when the cursor or the prompt does. `Tab`, with nothing typed, steps in:
   `Tab`, `Enter`.
 - If not, the box grows and you read on, from the first line that wasn't there yet.
 
-`Space`, or a click on the box, steps in with nothing picked. In the box:
+`Space`, or a click on Allow or Deny, steps in with nothing picked. In the box:
 
 | Key | |
 |---|---|
@@ -889,14 +889,17 @@ It goes when the cursor or the prompt does. `Tab`, with nothing typed, steps in:
 
 There is no undo, so nothing is quick by accident:
 
-- Only `Tab` picks an Allow by itself, and only after that half second, which starts again with every other prompt. No
-  letter or number answers. In the box a click on a choice is that choice and `Enter`. `Enter` twice doesn't answer the
+- Only `Tab` picks an Allow by itself, and only after that half second, which starts again with every other prompt and
+  after a session was open. No letter or number answers. In the box a click on a choice is that choice and `Enter`. `Enter` twice doesn't answer the
   next prompt as well.
+- A letter, a paste, or any other key that does nothing there takes a picked Allow away, and `Enter` allows nothing
+  right after. So `no, not that` and `Enter` sends nothing: go `↓` to Deny and type it there. A paste that comes as
+  keys, from a terminal that doesn't mark it, allows nothing either.
 - Allow can't be picked before the last line was on the screen. A window too small for that has no choices.
 - A call that can't be shown whole has no Allow. There are its first lines, how many it has (`lines 1-8 of 60`, with a
   `+` where it was cut), the names of the fields that come after, the way to the session, and Deny.
 - The folder is said (`in ~/shop`) unless it is the usual one: the session's worktree, or the folder it was started in
-  when it isn't known to have a worktree. `~` is the home folder of the session's own user, no other's.
+  when it isn't known to have a worktree. A call that seems to delete always says it. `~` is the home folder of the session's own user, no other's.
 - Lines that seem to delete something for good are red and counted, and Allow names them (`Allow once, with the 2
   deletes`). It is a help for the eye: a line that isn't marked may still delete. Letters that may only look like others
   are marked in amber (after the first 200 it says `and more, not marked`), and so are blanks at the end of a line.
@@ -956,6 +959,7 @@ What isn't there is left out: `agent`, `gap`, `hints`, `odd`, `odd_more`, `odd_n
   it has none.
 - `asked_before` says that the session asked for the very same call (tool, input and folder) in the last 10 minutes:
   how many `times` before this one, and when it was last allowed from a view (`allowed_at`, left out if it wasn't).
+  With more than one of them a no may have come after that, so say `same as you allowed 4m ago` only for one.
   The agent keeps only a checksum of the call for it, in memory, and starts over when it restarts.
 - A call that not everybody reads the same, with a key twice in an object, say, isn't offered here at all.
 

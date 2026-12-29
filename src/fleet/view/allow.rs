@@ -6,7 +6,8 @@
 //!
 //! There is no undo, so nothing here is quick by accident: only Tab picks an Allow by itself, and only
 //! where all of the call was on the screen for a while. Otherwise nothing is picked at first, and Enter
-//! alone does nothing. No letter answers. Allow can be picked only once all of the call was drawn. In
+//! alone does nothing. No letter answers, and one takes a picked Allow away: words that were meant for
+//! the session must not end in a yes ([`App::ask_stray`]). Allow can be picked only once all of the call was drawn. In
 //! the box what is on the screen never makes way for another prompt but after the owner's own answer
 //! or Enter. An answer goes to the very prompt that was drawn. What came of it is said in one line, and
 //! never more than is known.
@@ -23,7 +24,7 @@ use super::app::{Action, App};
 use super::input::Input;
 use super::model::{plain, RowId, ViewMode};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
-use crate::fleet::prompt::{joins, only_spelled, seen, MAX_WORDS};
+use crate::fleet::prompt::{joins, only_spelled, seen, MAX_FIELDS, MAX_WORDS};
 use crate::fleet::proto::{
     capability, server_capability, FleetSession, PermissionPrompt, PromptField, PromptGap,
     PromptType, SessionInfo, SessionState, SessionStatus, HINT_BLANK_RUN, HINT_ODD,
@@ -51,6 +52,13 @@ const FIRST: usize = 8;
 const WORDS: usize = 4;
 /// The fewest columns: an Allow has to say what it holds.
 const NARROW: usize = 34;
+/// From this size on, in bytes, a call may have been cut: that happens at 32 KB, names and all.
+const CUT_FROM: usize = 30_000;
+/// What stands for a password that is hidden.
+const MASK: &str = "•••";
+/// To someone who typed right away, a no most likely.
+const HOW_TO_DENY: &str = "no letter answers: ↓ to Deny, then type why";
+const HOW_TO_PASTE: &str = "not pasted: ↓ to Deny, then paste";
 /// What a session at a permission prompt waits for, as Claude Code says it.
 const AT_A_PROMPT: &str = "permission prompt";
 
@@ -172,6 +180,10 @@ struct Call {
     pick: Cell<Option<Choice>>,
     words: Input,
     sent: Option<(Choice, Instant)>,
+    /// When a key or paste came last that does nothing here ([`App::ask_stray`]).
+    stray: Option<Instant>,
+    /// A key came since the last frame.
+    keyed: Cell<bool>,
     /// The first unit in sight ([`Row::from`]).
     top: usize,
     drawn: Drew,
@@ -345,6 +357,14 @@ struct Part {
     name: Option<String>,
 }
 
+/// Whether only a part of the call may be here. Of one with something hidden in it an agent of 1.78
+/// gives only that as the reason; its size tells then.
+fn cut(p: &PermissionPrompt) -> bool {
+    let size: usize = p.input.iter().map(|f| f.text.len()).sum();
+    !p.allowable
+        && (p.gap == Some(PromptGap::Cut) || size > CUT_FROM || p.input.len() >= MAX_FIELDS)
+}
+
 fn body(p: &PermissionPrompt) -> Body {
     const MAIN: [&str; 7] = [
         "command",
@@ -390,7 +410,7 @@ fn body(p: &PermissionPrompt) -> Body {
         });
         all.append(&mut its);
     }
-    if p.gap == Some(PromptGap::Cut) {
+    if cut(p) {
         // No Allow comes of it, so the start will do.
         all.truncate(FIRST * 2);
         all.push(Para::own("…"));
@@ -542,6 +562,8 @@ impl Call {
             pick: Cell::default(),
             words: Input::default(),
             sent: None,
+            stray: None,
+            keyed: Cell::default(),
             top: 0,
             drawn: Drew::default(),
         }
@@ -686,7 +708,22 @@ impl Call {
     }
 
     fn cut(&self) -> bool {
-        self.prompt.gap == Some(PromptGap::Cut)
+        cut(&self.prompt)
+    }
+
+    /// A key or paste that does nothing here: no Allow stays picked, and none goes out for a moment.
+    fn stray(&mut self, now: Instant) {
+        self.stray = Some(now);
+        if self.pick.get() == Some(Choice::Allow) {
+            self.pick.set(None);
+        }
+    }
+
+    /// Whether `Enter` does what is picked. Not when it came in one go with other keys, as in a paste
+    /// that the terminal doesn't tell apart from typing, nor an Allow right after a stray key.
+    fn enters(&self, now: Instant) -> bool {
+        let stray = (self.stray).is_some_and(|at| now.saturating_duration_since(at) < SETTLE);
+        !self.keyed.get() && !(stray && self.pick.get() == Some(Choice::Allow))
     }
 
     /// What is out of sight of a call of which only the start is shown, up to the paragraph `para`: how
@@ -725,8 +762,17 @@ impl Call {
     }
 
     fn why_not(&self) -> Option<&'static str> {
-        (!self.prompt.allowable).then_some(match self.prompt.gap {
-            Some(PromptGap::Cut) => {
+        let p = &self.prompt;
+        let masked = p.gap == Some(PromptGap::Hidden)
+            || [&p.tool, &p.cwd].iter().any(|t| t.contains(MASK))
+            || p.agent.as_ref().is_some_and(|a| a.contains(MASK))
+            || (p.input.iter()).any(|f| f.name.contains(MASK) || f.text.contains(MASK));
+        (!p.allowable).then_some(match p.gap {
+            _ if self.cut() && masked => {
+                "Too long to show or check whole here, and something like a password may be hidden, \
+                 so it can't be allowed from here."
+            }
+            _ if self.cut() => {
                 "Too long to show or check whole here, so it can't be allowed from here."
             }
             Some(PromptGap::Hidden) => {
@@ -736,7 +782,7 @@ impl Call {
             Some(PromptGap::Unseen) => {
                 "It has characters that don't show, so it can't be allowed from here."
             }
-            Some(PromptGap::Other) | None => {
+            Some(PromptGap::Cut | PromptGap::Other) | None => {
                 "Not all of it can be shown here, so it can't be allowed from here."
             }
         })
@@ -822,7 +868,8 @@ impl Ask {
             add(format!("asked by its subagent {}", shown(a)), style);
         }
         if let Some(b) = p.asked_before {
-            let text = match b.allowed_at {
+            // Asked more often than once before, a no may have come after that yes.
+            let text = match b.allowed_at.filter(|_| b.times == 1) {
                 Some(at) => {
                     let ago = human_duration(Duration::from_millis(now_ms.saturating_sub(at)));
                     format!("same as you allowed {ago} ago")
@@ -831,7 +878,8 @@ impl Ask {
             };
             add(text, grey());
         }
-        if self.usual.as_ref() != Some(&p.cwd) || odd("cwd") {
+        // What deletes does it somewhere, and what is usual is a guess.
+        if self.usual.as_ref() != Some(&p.cwd) || odd("cwd") || call.deletes() > 0 {
             let style = if odd("cwd") { marked() } else { grey() };
             add(format!("in {}", self.folder(&shown(&p.cwd))), style);
         }
@@ -1243,6 +1291,7 @@ impl Ask {
             return;
         };
         at.size.set(size);
+        call.keyed.set(false);
         at.since.set(at.since.get().or(Some(now)));
         // What the session says comes last there, so what was read before it still counts.
         at.all_in_body.set(says);
@@ -1725,6 +1774,47 @@ impl App {
         self.ask_next().is_some()
     }
 
+    /// Something else was on the screen, a session say: what stands in the box has to be there for a
+    /// while again.
+    pub(super) fn ask_unseen(&self) {
+        if let Some(ask) = &self.ask {
+            ask.unseen();
+        }
+    }
+
+    /// Before any key: whether it can be one for the box. Another may be a part of words that were
+    /// meant for the session, so an Allow doesn't stay picked and `Enter` after them allows nothing.
+    pub(super) fn ask_before(&mut self, key: KeyEvent, now: Instant) {
+        let meant = match key.code {
+            KeyCode::Enter => key.modifiers.is_empty(),
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Right | KeyCode::Esc => true,
+            // Those are, where there is more to see ([`Self::ask_key`]).
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Char(' ') => true,
+            _ => false,
+        };
+        if !meant {
+            self.ask_stray(now);
+        }
+    }
+
+    /// A key or paste that does nothing in the box, or not what was meant.
+    fn ask_stray(&mut self, now: Instant) {
+        if self.ask_in() {
+            if let Some(call) = self.ask.as_mut().and_then(Ask::call_mut) {
+                call.stray(now);
+            }
+        }
+    }
+
+    /// After any key but `Enter`: the next frame shows first what it did.
+    pub(super) fn ask_after(&mut self, key: KeyEvent) {
+        if key.code != KeyCode::Enter && self.ask_in() {
+            if let Some(call) = self.ask.as_ref().and_then(Ask::call) {
+                call.keyed.set(true);
+            }
+        }
+    }
+
     /// Keys while a prompt is in the box; `None` hands the key to the list.
     pub(super) fn ask_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1760,9 +1850,19 @@ impl App {
             KeyCode::Up if call.pick.get().is_none() && call.scroll(-1) => {}
             KeyCode::Down | KeyCode::Tab => call.step(true),
             KeyCode::Up => call.step(false),
-            KeyCode::PageDown => drop(call.scroll(call.page())),
-            KeyCode::PageUp => drop(call.scroll(-call.page())),
-            KeyCode::Char(' ') if !deny => drop(call.scroll(call.page())),
+            KeyCode::PageDown | KeyCode::PageUp => {
+                let down = key.code == KeyCode::PageDown;
+                let by = call.page() * if down { 1 } else { -1 };
+                // No text is made of those, so an Allow that is picked now can go out at once.
+                if !call.scroll(by) && call.pick.get() == Some(Choice::Allow) {
+                    call.pick.set(None);
+                }
+            }
+            KeyCode::Char(' ') if !deny => {
+                if call.pick.get().is_some() || !call.scroll(call.page()) {
+                    call.stray(now);
+                }
+            }
             _ if deny && super::app::is_newline(key) => {
                 if call.words.text.chars().count() < MAX_WORDS {
                     call.words.insert('\n');
@@ -1770,7 +1870,7 @@ impl App {
             }
             KeyCode::Enter if deny && call.words.continue_line() => {}
             KeyCode::Enter => {
-                let pick = call.pick.get();
+                let pick = call.pick.get().filter(|_| call.enters(now));
                 return Some(pick.map_or(Action::None, |c| self.ask_choose(c, now)));
             }
             KeyCode::Char(c) if deny && !ctrl && !alt => {
@@ -1780,7 +1880,7 @@ impl App {
             }
             _ if deny => drop(self.edit_key(key)),
             KeyCode::Char(c) if !ctrl && !alt && c != ' ' => {
-                self.set_status("no letter answers: ↓ then enter", false, now);
+                self.set_status(HOW_TO_DENY, false, now);
             }
             _ => {}
         }
@@ -1867,10 +1967,17 @@ impl App {
     }
 
     /// Put pasted `text` in the words for a Deny. Whether the box took or dropped it.
-    pub(super) fn ask_paste(&mut self, text: &str) -> bool {
+    pub(super) fn ask_paste(&mut self, text: &str, now: Instant) -> bool {
+        self.ask_stray(now);
+        let open = self.ask.as_ref().and_then(Ask::call);
+        let open = open.is_some_and(|c| c.sent.is_none());
         let Some(words) = self.ask_words() else {
             return false;
         };
+        if words.is_none() && open {
+            self.set_status(HOW_TO_PASTE, false, now);
+            return true;
+        }
         if let Some(words) = words {
             let room = MAX_WORDS.saturating_sub(words.text.chars().count());
             let text = text.replace("\r\n", "\n");
