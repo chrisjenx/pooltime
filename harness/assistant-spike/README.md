@@ -2,7 +2,12 @@
 
 Throwaway. See `docs/superpowers/plans/2026-12-27-assistant-sessions-experiment.md`. This branch is never merged.
 
-- `assistant start FOLDER --title shop --machines other-mini,laptop --backup other-mini` starts one; `replace`, `stop`, `status`.
+- `assistant start FOLDER --title shop --backup other-mini` starts one; `replace`, `stop`, `status`.
+- The machines come from the fleet (`lib/fleet.py`, with `pooltime ssh config`, before each look, once a minute). Nothing to
+  do when one joins, is renamed (this one too) or leaves: a machine is known by its host key, and dropped once the fleet hasn't listed it for a day.
+  `machines.json` has them, `settings.json` only their names. `--machines a,b` keeps to those: for a test.
+- The safety copy follows a rename, and goes to another machine after 5 hours without one. `copy.json` and `assistant status` say where it lies;
+  `backup_on` in `settings.json` is only where it began. Without this machine: look for `~/pooltime-sessions/assistants-copy` on the others.
 - They start again by themselves. launchd runs `assistant keep` once a minute (`dev.pooltime.assistants-keep`; `start` puts it there, `stop` of the
   last one takes it away, `keep on` and `keep off` do it by hand). A session that is gone, stopped or removed is started again with its
   conversation. So end one with `assistant stop`, or it comes back. A newer `agents/assistant.md`, `hooks.json` or `plugin.json` gets there by

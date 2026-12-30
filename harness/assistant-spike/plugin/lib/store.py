@@ -160,6 +160,11 @@ class Store:
     def settings(self):
         return self.read("settings.json", {})
 
+    def set(self, **what):
+        """Changes these settings and no others: more than one process writes them."""
+        with self.lock():
+            self.write("settings.json", {**self.settings(), **what})
+
     def list(self):
         return self.read("list.json", {"stages": [], "requests": [], "setup": None})
 

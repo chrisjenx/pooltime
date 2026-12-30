@@ -2,11 +2,12 @@
 import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import board  # noqa: E402
+import board, fleet  # noqa: E402
 from store import FREED, GONE, LONG, Store, now, speaks_of_pictures, their_words  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
 STEERED = 3600  # how long one started for the owner to steer may wait for their first word
+COPY, MOVE = 6 * 3600, 5 * 3600  # without a fresh safety copy for so long: the owner is told; before that it goes to another machine
 KEPT = 1200  # seconds a restart of the other assistant may take before the owner hears of it
 STRAYS = 3 * 3600  # how often it is shown what each session is for beside what it does
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -383,33 +384,79 @@ class Collector:
         return None
 
     def look(self):
-        seen = self.store.read("collect.json", {"seen": {}, "looks": 0})
+        seen = self.store.read("collect.json", {"seen": {}, "said": {}, "missed": {}, "looks": 0})
+        if not self.s.get("only"):
+            fleet.follow(self.store, seen, lambda old, new: self.same(seen, old, new), lambda text, key: self.event(seen, text, key=key))
+            self.s = self.store.settings()
         ask = {"profile": self.s["profile"], "project": self.s["project"], "since": self.s["since"], "tags": True,
                "looks": {sid: s["look"] for sid, s in seen["seen"].items() if s.get("look")}}
         machines = self.s["machines"]
         with concurrent.futures.ThreadPoolExecutor(len(machines)) as pool:
             return dict(zip(machines, pool.map(lambda m: run_on(m, ask), machines)))
 
+    def same(self, state, old, new):
+        """Whether a machine whose host key was never seen goes by another name now: most of its sessions are there, or the safety copy is."""
+        had = {sid for sid, seen in state["seen"].items() if seen["machine"] == old and not seen["gone"]}
+        if had:
+            got = run_on(new, {"profile": self.s["profile"], "project": self.s["project"], "since": "9", "looks": {}})
+            if len(had & {s["id"] for s in (got or {}).get("sessions", [])}) * 2 > len(had):
+                return True
+        if not self.s.get("backup") or lies(self.store)["on"] != old:
+            return False
+        try:
+            return subprocess.run(["pooltime", "ssh", new, "--", f"test -f {self.s['backup']}/settings.json"], stdin=subprocess.DEVNULL, capture_output=True, timeout=20).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+
+def lies(store):
+    """Where the safety copy is: `on` which machine, `at` when it got there last, `failing` since when it doesn't, `before` where older ones may still lie."""
+    return {"on": store.settings().get("backup_on"), **store.read("copy.json", {})}
+
 
 def back_up(store):
-    where = store.settings().get("backup")
-    if where:
-        source = subprocess.Popen(["tar", "-C", store.dir, "-cf", "-", "."], stdout=subprocess.PIPE)
-        target = f"mkdir -p {where} && tar -C {where} -xf -"
-        try:
-            to = subprocess.Popen(["pooltime", "ssh", store.settings()["backup_on"], "--", target], stdin=source.stdout, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.PIPE, text=True)
-            source.stdout.close()  # or tar never learns that nobody reads
+    """Sends the safety copy where the last one went, or to another machine when that one takes none for long. What to tell of that."""
+    def note(**what):
+        with store.lock():  # its machine may have been renamed meanwhile
+            store.write("copy.json", {**lies(store), **what})
+    if not store.settings().get("backup"):
+        return None
+    had = lies(store)
+    try:
+        send_copy(store, had["on"])
+    except (OSError, subprocess.TimeoutExpired):
+        since = had.get("failing") or now()
+        note(failing=since)
+        for other in fleet.others(store, had["on"]) if now() - since >= MOVE else []:
             try:
-                _, said = to.communicate(timeout=60)
-            finally:
-                to.kill()
-            source.wait(10)
+                send_copy(store, other)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            note(on=other, at=now(), failing=None, before=[m for m in dict.fromkeys([*had.get("before", []), had["on"]]) if m != other])
+            return f"The safety copy of the list goes to {other} now, into {store.settings()['backup']}: {had['on']} took none since {time.strftime('%d %b %H:%M', time.localtime(since))}. Nothing to do."
+        raise
+    note(at=now(), failing=None)
+    return None
+
+
+def send_copy(store, machine):
+    where = store.settings()["backup"]
+    source = subprocess.Popen(["tar", "-C", store.dir, "-cf", "-", "."], stdout=subprocess.PIPE)
+    target = f"mkdir -p {where} && tar -C {where} -xf -"
+    try:
+        to = subprocess.Popen(["pooltime", "ssh", machine, "--", target], stdin=source.stdout, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True)
+        source.stdout.close()  # or tar never learns that nobody reads
+        try:
+            _, said = to.communicate(timeout=60)
         finally:
-            source.kill()
-            source.wait()
-        if to.returncode or source.returncode:
-            raise OSError(f"the copy to {store.settings()['backup_on']} failed: {said.strip()[-120:]}")
+            to.kill()
+        source.wait(10)
+    finally:
+        source.kill()
+        source.wait()
+    if to.returncode or source.returncode:
+        raise OSError(f"the copy to {machine} failed: {said.strip()[-120:]}")
 
 
 def make_pages(store, told):
@@ -472,8 +519,10 @@ def main(folder):
                 else:
                     copied = time.time()
                     state["said"].pop("copy", None)
-            if store.settings().get("backup") and time.time() - copied > 6 * 3600:
-                c.event(state, f"The list has no fresh copy on {store.settings()['backup_on']}. Tell the owner.", key="copy")
+                    if got:
+                        c.event(state, got)
+            if store.settings().get("backup") and time.time() - copied > COPY:
+                c.event(state, f"The list has no fresh copy on {lies(store)['on']}. Tell the owner.", key="copy")
             store.write("collect.json", state)
         except Exception as why:  # noqa: BLE001 - one bad look must not end it
             store.add_line("collect.log", {"at": now(), "error": f"{type(why).__name__}: {why}"})

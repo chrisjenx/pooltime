@@ -83,7 +83,7 @@ class Collect(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             subprocess.run([tool, "next"], env=env, capture_output=True, timeout=1.5)
         # another outage: a collector is started first
-        self.s.write("settings.json", {**self.s.settings(), "machines": ["."], "profile": self.tmp.name, "since": ""})
+        self.s.write("settings.json", {**self.s.settings(), "machines": ["."], "only": True, "profile": self.tmp.name, "since": ""})
         os.makedirs(self.s.path("projects"))
         self.s.write("beat.json", {"at": beat + 1})
         waits = subprocess.Popen([tool, "next"], env=env, stdout=subprocess.PIPE)
@@ -753,7 +753,7 @@ class Collect(unittest.TestCase):
             f.write("".join(json.dumps(r) + "\n" for r in rows))
         with open(f"{home}/jobs/j1/state.json", "w") as f:
             json.dump({"sessionId": "s1", "name": "cart", "cwd": repo, "state": "blocked", "tempo": "idle", "needs": "Which way?"}, f)
-        self.s.write("settings.json", {"assistant": "x", "project": "o/shop", "machines": ["."], "profile": home, "since": "", "repo": repo, "on": True})
+        self.s.write("settings.json", {"assistant": "x", "project": "o/shop", "machines": ["."], "only": True, "profile": home, "since": "", "repo": repo, "on": True})
         c = collect.Collector(self.s)
         c.took(c.look())
         collect.make_pages(self.s, collect.queue.Queue())
