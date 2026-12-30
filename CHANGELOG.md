@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.85.1](https://github.com/chrisjenx/pooltime/compare/v1.85.0...v1.85.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cli:** pooltime keys works on a machine that has only an admin view ([#638](https://github.com/chrisjenx/pooltime/issues/638)) ([49299ae](https://github.com/chrisjenx/pooltime/commit/49299ae701b6736461b2394d4807aecbbec67481))
+
 ## [1.85.0](https://github.com/chrisjenx/pooltime/compare/v1.84.0...v1.85.0) (2026-12-30)
 
 
