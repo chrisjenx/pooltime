@@ -248,6 +248,7 @@ it is read by every session, in every project.
 | Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
 | Notices of the fleet server (abandoned worktrees, idle sessions) | `about_worktrees`, `about_idle`, `src/fleet/server/notices.rs` |
 | Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) |
+| After a restart of the machine | `text`, `src/fleet/agent/resume/note.rs` |
 
 Installed copies of the fleet rule and the guard rules are upgraded only from texts pooltime
 knows: a test pins each current text and fails when it changes, saying where the old one goes

@@ -542,6 +542,9 @@ any_claude_version = false        # true: try on Claude Code versions outside th
 enabled = true                    # false: respawn sessions only when asked
 idle_minutes = 10                 # how long a session must have done nothing
 
+[resume]                          # see "After a reboot or a power cut"
+enabled = true                    # false: after a restart sessions stay asleep until a message
+
 [uploads]                         # see "Uploads from the phone app"
 enabled = true                    # false: take no uploads (the app offers no File for this machine)
 
@@ -753,6 +756,61 @@ rows show how long ago the session last wrote to its transcript, and placement d
 them as load. Agents that report no activity (older ones) are grouped by state as before.
 `s:idle` and `s:scheduled` in the find box filter on the new groups; `s:working` matches only
 the Working group. The phone app groups and counts sessions the same way.
+
+### After a reboot or a power cut
+
+When a machine comes back after a reboot, a power cut or a crash, its sessions go on by themselves with
+what they were doing. A planned shutdown is the same to them. This is on by default; `pooltime agent set
+--auto-resume off` (`[resume] enabled = false`) leaves them asleep on that machine until a message wakes
+them.
+
+| What the session was at | What happens |
+|---|---|
+| in the middle of a turn, or something it had started in the background still ran | started with its conversation and one message (below), and goes on |
+| at a question dialog, a plan or a permission prompt, or it had asked something in its text | started and told that nobody answered; it asks the same again |
+| a wake-up or schedule to come | started without a message: that arms them again |
+| a wake-up or schedule that fell due while the machine was down | told to do it now, once, however often it was missed |
+| finished or idle | left asleep, as it was |
+| stopped or removed, moved away, or its folder is gone | left |
+| an assistant with a [board](#a-sessions-board) of its own | left to what keeps it up, so that it isn't started twice |
+
+The message says when the machine went down and came back, and that every process the session had is
+gone (background commands, watchers, dev servers, emulators, subagents), with the commands pooltime
+knows of. It asks the session to look at how things stand first, and to check whether a command that was
+cut off took effect before it repeats one: a push, a merge, a deploy, a migration.
+
+**How it knows.** The agent writes down what each session with a process is at, with every change and
+every 20 seconds (`running.json` in its folder), so nothing depends on a clean shutdown. When it starts
+and finds the processes gone, it reads each session's job file and the end of its conversation, decides,
+and keeps that in `resumes.json`: a second power cut in the middle goes on from there. An agent that only
+restarts itself (an update) finds the processes there and does nothing.
+
+**One after the other.** They start once the fleet server answers, 5 seconds apart: turns first, then
+questions, then schedules.
+
+**Never twice.** A message goes the way of a reply. A session that somebody's message started
+meanwhile gets it into the process it has, and one that Claude Code brought back by itself is left alone. When
+the agent ends while it sends, the conversation tells the next one whether the message arrived.
+
+**Giving up.** A session that goes down again within 15 minutes of its start, with the machine or alone, is
+started 3 times in all, and then left.
+
+`pooltime agent doctor` on the machine says what came of the last restart (how many went on, how many were
+left and why, which were given up), and `logs/fleet-agent.log` has a line for each session.
+
+A one-shot kept in the project's `.claude/scheduled_tasks.json` (`durable`) that was missed is Claude
+Code's own to raise: it asks you whether to run it.
+
+**What a Mac needs** to come back with nobody there; the doctor warns of what is missing on a `remote`
+machine:
+
+- *Power:* `sudo pmset -a autorestart 1`, or a desktop Mac stays off after a power cut. Off by default.
+- *FileVault off*, or somebody has to unlock the disk after every restart
+  ([Headless machines](#headless-machines)).
+- *Automatic login* (System Settings, Users & Groups), or the agent installed with `--headless`: the
+  usual service starts only once somebody is logged in.
+
+On Linux the agent's unit needs lingering (`loginctl enable-linger`), which `--headless` turns on.
 
 ### Sessions that need you while they work
 

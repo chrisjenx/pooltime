@@ -508,6 +508,16 @@ pub async fn run_launched(
     let link = Arc::new(Link::new(&cfg)?.with_shells(updates.shells().clone()));
     let home = crate::config::home_dir().unwrap_or_default();
     let profiles = Arc::new(ProfileSet::new(&cfg, &cli, &home)?);
+    // Before anything starts Claude Code's service, which clears what its files say of the sessions
+    // that ran before the machine went down.
+    let resumer = {
+        let (dir, name, on) = (state_dir(&cfg), cfg.machine.clone(), cfg.resume.enabled);
+        let (profiles, timing) = (profiles.clone(), super::resume::Timing::default());
+        tokio::task::spawn_blocking(move || {
+            super::resume::Resumer::start(&dir, &name, on, &profiles, timing)
+        })
+        .await?
+    };
     // Refuse to mix profiles up: each must list from its own folder.
     profiles.verify().await?;
     // The agent's fleet dir is `<pooltime home>/fleet`.
@@ -631,7 +641,8 @@ pub async fn run_launched(
     tokio::select! {
         _ = shutdown => {}
         _ = super::rename::taken_over(&cfg, &updates, &state) => ended = Ended::Renamed,
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone())) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone()), &resumer) => {}
+        () = resumer.drive(&profiles) => {}
         _ = relay_task => {}
         () = count_prompts(&link, counted) => {}
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
@@ -1091,7 +1102,7 @@ fn usage_repos(cfg: &AgentConfig) -> Vec<(String, PathBuf)> {
 #[allow(clippy::too_many_arguments)]
 async fn report_loop(
     cfg: &AgentConfig,
-    profiles: &ProfileSet,
+    profiles: &Arc<ProfileSet>,
     endpoints: &[String],
     link: &Link,
     resend: &Notify,
@@ -1102,6 +1113,7 @@ async fn report_loop(
     moves: &super::moves::Moves,
     peers: Option<&Arc<super::peers::PeerManager>>,
     relay_switch: Option<Arc<std::sync::Mutex<super::inference::Switch>>>,
+    resumer: &Arc<super::resume::Resumer>,
 ) {
     let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
@@ -1177,6 +1189,11 @@ async fn report_loop(
         match (!none).then_some(listing.sessions) {
             Some(mut sessions) => {
                 updates.listed(&sessions);
+                {
+                    let (r, p) = (resumer.clone(), profiles.clone());
+                    let (all, failed) = (sessions.clone(), listing.failed.clone());
+                    let _ = tokio::task::spawn_blocking(move || r.look(&p, &all, &failed)).await;
+                }
                 // Model changes asked for mid-turn, for the sessions whose turn has ended.
                 for p in profiles.all() {
                     let default = profiles.default().id.as_str();
@@ -1327,6 +1344,7 @@ async fn report_loop(
                                 tracing::info!("server reachable again");
                             }
                             failing = false;
+                            resumer.reached();
                             backoff.reset();
                             last = Some(Sent::new(report, Instant::now()));
                         }

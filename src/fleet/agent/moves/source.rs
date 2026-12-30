@@ -751,7 +751,7 @@ fn answer_after(transcript: &Path, mark: u64, since: Option<SystemTime>) -> Opti
 }
 
 /// The session's live session-only crons per its transcript at `transcript`.
-fn session_crons_in(transcript: &Path) -> Vec<LiveCron> {
+pub(in crate::fleet::agent) fn session_crons_in(transcript: &Path) -> Vec<LiveCron> {
     let mut t = CronTracker::default();
     if let Ok(f) = std::fs::File::open(transcript) {
         for line in std::io::BufReader::new(f)
@@ -765,7 +765,7 @@ fn session_crons_in(transcript: &Path) -> Vec<LiveCron> {
 }
 
 /// A durable cron's entry as a [`LiveCron`] (for the lists the resume note gives).
-fn as_live(t: &crons::DurableTask) -> LiveCron {
+pub(in crate::fleet::agent) fn as_live(t: &crons::DurableTask) -> LiveCron {
     let field = |k: &str| {
         t.rest
             .get(k)
