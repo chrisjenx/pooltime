@@ -60,7 +60,6 @@ join)
 set)
     if [ "${1:-}" = --help ]; then
         [ -f "$F/role" ] && echo "      --role <ROLE>  --capacity <N>"
-        [ -f "$F/fleet-login" ] && echo "      --fleet-login <on|off|auto>"
         echo "      --repo <NAME=PATH>  --profile <DIR>"
         exit 0
     fi
@@ -70,14 +69,6 @@ set)
     fi
     grep -v '^# set' "$cfg" > "$cfg.new"
     printf '# set %s\n' "$*" >> "$cfg.new"
-    mv "$cfg.new" "$cfg"
-    case "$*" in
-    *"--fleet-login on"*) v=true ;;
-    *"--fleet-login off"*) v=false ;;
-    *) exit 0 ;;
-    esac
-    grep -v -e '^\[secrets\]' -e '^fleet_login' "$cfg" > "$cfg.new"
-    printf '[secrets]\nfleet_login = %s\n' "$v" >> "$cfg.new"
     mv "$cfg.new" "$cfg"
     ;;
 share)
@@ -1440,7 +1431,7 @@ fn a_mac_gets_the_fleets_secrets_only_when_the_user_says_so() {
     let new = |os: &'static str| {
         let sb = Sandbox::new(os);
         sb.with_brew();
-        for f in ["share", "role", "fleet-login"] {
+        for f in ["share", "role"] {
             sb.flag(f);
         }
         sb
@@ -1471,6 +1462,11 @@ fn a_mac_gets_the_fleets_secrets_only_when_the_user_says_so() {
             let (_, out) = sb.run_env(&opts, &yes);
             assert!(!out.contains("use the fleet's secrets?"), "{out}");
             assert_eq!(login(&sb), Some(on), "{role} {answer:?}");
+            assert_eq!(sb.log().contains("bitwarden-cli"), on, "{role} {answer:?}");
+            // Nor when a light one becomes a heavy one.
+            let (_, out) = sb.run_env(&self::opts(), &yes);
+            assert_eq!(login(&sb), Some(on), "{out}");
+            assert_eq!(sb.calls(delivery), usize::from(on), "{role} {answer:?}");
         }
         // Nobody to ask: off, until a run on a terminal asks.
         let sb = new("Darwin");
@@ -1489,6 +1485,68 @@ fn a_mac_gets_the_fleets_secrets_only_when_the_user_says_so() {
         let (_, out) = sb.run_env(&opts, &[("POOLTIME_SETUP_SECRETS", "1")]);
         assert_eq!(login(&sb), Some(true), "{out}");
     }
+    // A later step stops the script: the answer is saved already.
+    for (answer, on) in [("y", true), ("n", false)] {
+        let sb = new("Darwin");
+        sb.answer(answer);
+        sb.flag("clone-fails");
+        let (status, out) = sb.run_env(&opts(), &yes);
+        assert_eq!((status, login(&sb)), (1, Some(on)), "{out}");
+    }
+    // Turned on by hand after a run that couldn't ask: left on.
+    let sb = new("Darwin");
+    sb.without_tty();
+    sb.run(&opts());
+    let cfg = sb.home.join(".pooltime/fleet/agent.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("fleet_login = false", "fleet_login = true"),
+    )
+    .unwrap();
+    let (_, out) = sb.run(&opts());
+    assert_eq!(login(&sb), Some(true), "{out}");
+    // Set up before setup asked, with no mark: a heavy one keeps what it has, a light one, which
+    // has nothing, is asked.
+    for (role, tty, want) in [
+        ("heavy", true, None),
+        ("heavy", false, None),
+        ("light", true, Some(true)),
+        ("light", false, Some(false)),
+    ] {
+        let sb = new("Darwin");
+        let opts = SetupOptions {
+            role: Some(role.into()),
+            ..opts()
+        };
+        if !tty {
+            sb.without_tty();
+        }
+        let cfg = sb.home.join(".pooltime/fleet/agent.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let role_line = if role == "light" {
+            "role = \"light\"\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            &cfg,
+            format!("token = \"t\"\nmachine = \"{NAME}\"\n{role_line}"),
+        )
+        .unwrap();
+        let (_, out) = sb.run(&opts);
+        assert_eq!(login(&sb), want, "{role} {tty}: {out}");
+    }
+    // Left off beforehand on a light one: recorded, so not asked later.
+    let sb = new("Darwin");
+    let light = SetupOptions {
+        role: Some("light".into()),
+        ..opts()
+    };
+    let (_, out) = sb.run_env(&light, &[("POOLTIME_SETUP_NO_SECRETS", "1")]);
+    assert_eq!(login(&sb), Some(false), "{out}");
+    let (_, out) = sb.run(&light);
+    assert!(!out.contains("use the fleet's secrets?"), "{out}");
     // Linux has no pooltime secrets: nothing to ask.
     let sb = new("Linux");
     let (_, out) = sb.run(&opts());

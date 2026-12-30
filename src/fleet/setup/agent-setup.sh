@@ -84,13 +84,25 @@ approve() {
 
 # Whether this Mac gets the fleet's secrets: its Bitwarden login (pooltime secrets), and what the
 # server delivers. The user decides, once: `login` is on, off, or `unasked` with no terminal (off
-# for now, and the next run asks); '' when it was decided before, or on Linux. Needs $cfg.
+# for now, and the next run asks); '' when it was decided before, or on Linux. A machine that
+# joined before setup asked isn't asked and keeps what it has, but a light one, which has nothing,
+# is asked. Needs $cfg.
 ask_secrets() {
     login=''
     ask_mark="$(dirname "$cfg")/setup-login.ask"
     [ "$os" = Darwin ] && ! secrets_off || return 0
-    if [ -f "$cfg" ] && [ ! -e "$ask_mark" ]; then
-        if grep -q '^fleet_login' "$cfg" || [ -e "$(dirname "$cfg")/setup-secrets.done" ]; then return 0; fi
+    if [ -f "$cfg" ]; then
+        # Also when it was turned on by hand after a run that couldn't ask.
+        if grep -q '^fleet_login = true' "$cfg"; then
+            rm -f "$ask_mark"
+            return 0
+        fi
+        if [ ! -e "$ask_mark" ]; then
+            if grep -q '^fleet_login' "$cfg" || [ -e "$(dirname "$cfg")/setup-secrets.done" ] ||
+                ! grep -q '^role = "light"' "$cfg"; then
+                return 0
+            fi
+        fi
     fi
     note "the fleet's secrets: with its Bitwarden login, sessions on this Mac can use the keys kept there (pooltime secrets)"
     if [ "${POOLTIME_SETUP_SECRETS:-}" = 1 ]; then
@@ -108,6 +120,43 @@ ask_secrets() {
     else
         login=unasked
     fi
+}
+
+# Write `fleet_login = $1` under [secrets] in agent.toml. Not with `agent set`: an older pooltime
+# has no --fleet-login. Through a variable: no second copy of the token on disk.
+write_login() {
+    if grep -q '^fleet_login' "$cfg"; then
+        toml=$(sed "s/^fleet_login.*/fleet_login = $1/" "$cfg")
+        printf '%s\n' "$toml" >"$cfg"
+    elif grep -q '^\[secrets\]' "$cfg"; then
+        toml=$(awk -v v="$1" '{ print } /^\[secrets\]/ { print "fleet_login = " v }' "$cfg")
+        printf '%s\n' "$toml" >"$cfg"
+    else
+        printf '\n[secrets]\nfleet_login = %s\n' "$1" >>"$cfg"
+    fi
+}
+
+# Save what ask_secrets heard, as soon as the machine has joined: a later step may stop the
+# script, and on a machine that isn't light an unset key takes the login.
+save_login() {
+    case "$login" in
+    on)
+        write_login true
+        rm -f "$ask_mark"
+        ok "this Mac may use the fleet's secrets: its agent fetches the Bitwarden login once the fleet server has one"
+        ;;
+    off)
+        write_login false
+        rm -f "$ask_mark"
+        left "this Mac doesn't use the fleet's secrets, as you answered: to change that, $pt agent set --fleet-login on, and brew install bitwarden-cli"
+        ;;
+    unasked)
+        : >"$ask_mark"
+        write_login false
+        left "the fleet's secrets are off here, since there was no terminal to ask you on: run this again on one, or $pt agent set --fleet-login on, and brew install bitwarden-cli"
+        ;;
+    *) if [ "$JOINED" = 1 ] && [ "$os" = Darwin ] && secrets_off; then write_login false; fi ;;
+    esac
 }
 
 # A checksum of agent.toml without its token: changes when its settings do.
@@ -197,7 +246,7 @@ config_sync() {
         *) left "config sync isn't on: this pooltime's agent share has no --server yet; once it updates: $pt agent share --server --join" ;;
         esac
     fi
-    if [ "$login" = unasked ] || { [ -z "$P_SECRETS" ] && [ -z "$P_OFF" ]; }; then
+    if [ "$login" = unasked ] || { [ -z "$P_SECRETS" ] && [ -z "$P_OFF" ] && ! secrets_off; }; then
         :
     elif [ -e "$marks/setup-secrets.done" ]; then
         if share_cfg | grep -q '^secrets_profile = "..*"'; then
@@ -207,7 +256,7 @@ config_sync() {
         fi
     elif secrets_off; then
         note "secrets delivery left off (as asked); setup won't turn it on on a later run"
-        left "secrets delivery is off: to get the fleet server's secrets, $pt agent share --secrets-profile ${P_SECRETS:-<profile id>}"
+        [ -z "$P_SECRETS$P_OFF" ] || left "secrets delivery is off: to get the fleet server's secrets, $pt agent share --secrets-profile ${P_SECRETS:-<profile id>}"
         # Nor the fleet server's Bitwarden login (pooltime secrets): the machine keeps its own.
         if [ -f "$cfg" ] && ! grep -q '^\[secrets\]' "$cfg"; then
             printf '\n[secrets]\nfleet_login = false\n' >>"$cfg" &&
@@ -348,7 +397,14 @@ main() {
         case "$login" in
         on) want_bw=1 ;;
         # Decided before.
-        '') if [ "$os" = Darwin ] && [ "$P_ROLE" != light ] && ! secrets_off; then want_bw=1; fi ;;
+        '')
+            if grep -qs '^fleet_login = true' "$cfg"; then
+                want_bw=1
+            elif [ "$os" = Darwin ] && [ "$P_ROLE" != light ] && ! secrets_off &&
+                ! grep -qs '^fleet_login = false' "$cfg"; then
+                want_bw=1
+            fi
+            ;;
         esac
     fi
     if brew_ok; then
@@ -399,6 +455,7 @@ main() {
     fi
     P_CODE=''
     P_CANCEL_URL=''
+    save_login
 
     step "[4/6] Configure"
     mkdir -p "$profile_dir" "$HOME/git"
@@ -446,13 +503,6 @@ main() {
         *) left "capacity $P_CAPACITY isn't set: this pooltime's agent set has no --capacity yet; once it updates: $pt agent set --capacity $P_CAPACITY" ;;
         esac
     fi
-    if [ -n "$login" ]; then
-        if [ "$login" = on ]; then want_login=on; else want_login=off; fi
-        case "$sethelp" in
-        *--fleet-login*) set -- "$@" --fleet-login "$want_login" ;;
-        *) left "the fleet's Bitwarden login isn't set to $want_login: this pooltime's agent set has no --fleet-login yet; once it updates: $pt agent set --fleet-login $want_login" ;;
-        esac
-    fi
     "$pt" agent set "$@" </dev/null >/dev/null || blocker "saving the agent settings failed (above): $pt agent set $*"
     ok "settings saved: profile $P_PROFILE, ssh $ssh_target, repos:${repo_names:- none}"
     if [ -n "$P_SSH" ]; then
@@ -474,20 +524,6 @@ main() {
             done
         fi
     fi
-    case "$login" in
-    on)
-        rm -f "$ask_mark"
-        ok "this Mac may use the fleet's secrets: its Bitwarden login comes with the agent's first minute, once the fleet server has one"
-        ;;
-    off)
-        rm -f "$ask_mark"
-        left "this Mac doesn't use the fleet's secrets, as you answered: to change that, $pt agent set --fleet-login on, and brew install bitwarden-cli"
-        ;;
-    unasked)
-        : >"$ask_mark" 2>/dev/null || true
-        left "the fleet's secrets are off here, since there was no terminal to ask you on: run this again on one, or $pt agent set --fleet-login on, and brew install bitwarden-cli"
-        ;;
-    esac
     changed=0
     if [ "$before" != "$(settings_sum "$cfg")" ]; then changed=1; fi
     # After `changed`: a running agent picks share settings up without a restart.

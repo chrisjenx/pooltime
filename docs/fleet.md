@@ -289,8 +289,9 @@ nothing.
 
 `pooltime secrets setup` is optional on a fleet Mac: once the fleet server has the Bitwarden
 login for [deploy keys](secrets.md) (`pooltime server secrets-login set`, or
-`pooltime secrets share` from a machine that has it), every macOS machine's agent but a `light`
-one's saves it within a minute, and the setup script installs `bw`. See
+`pooltime secrets share` from a machine that has it), the agent of
+every Mac that may use the fleet's secrets saves it within a minute. Setup asks you that, and
+installs `bw` on a yes. See
 [Deploying from any machine](#deploying-from-any-machine-pooltime-secrets).
 
 | Flag | Meaning |
@@ -7006,7 +7007,7 @@ yours (as for the pool's entry).
 A session on a mini can run a deployment itself, with keys from a Bitwarden collection that a
 read-only "fleet" account can see, even with the laptop off:
 `pooltime secrets run Deploy -- ./deploy.sh`. Give the fleet server the fleet account's login
-once, and every Mac it serves takes it, with no setup step there:
+once, and every Mac you allowed it when setting it up takes it:
 
 ```sh
 pooltime server secrets-login set              # on the fleet server (hidden prompts, or --stdin)
@@ -7014,7 +7015,7 @@ pooltime server secret allow-adopt mini-1      # or let mini-1 send the login it
 pooltime secrets share                         # ...on mini-1
 ```
 
-Each minute the agent of every macOS machine but a `light` one fetches it
+Each minute the agent of every Mac that [takes it](secrets.md) fetches it
 (`GET /fleet/v1/secrets/login`, machine tokens only, and only a machine whose last report says
 it takes the login; others get `403`) and saves it in
 `~/.pooltime/secrets/creds` as `pooltime secrets setup` would; the server's login wins over one

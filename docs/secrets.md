@@ -29,10 +29,10 @@ pooltime secrets run Deploy -- ./deploy.sh
 
 ## On fleet machines: from the fleet server
 
-Give the fleet server the fleet account's login once; it hands it to every machine it serves,
-and each machine's agent saves it within a minute. A new machine needs no setup step:
-`pooltime fleet onboard` installs `bw` (`brew install bitwarden-cli`), and the agent saves the
-login.
+Give the fleet server the fleet account's login once; it hands it to every Mac that takes it, and
+the agent there saves it within a minute. Setting a Mac up (`pooltime server add-machine`,
+`pooltime fleet onboard`) asks whether it may use the fleet's secrets; on a yes it installs `bw`
+(`brew install bitwarden-cli`), and nothing else is needed there.
 
 ```sh
 # On the fleet server: hidden prompts (or --stdin: three lines, as for setup below).
@@ -80,11 +80,11 @@ one you sign in on, and take it back when it no longer needs it
 
 - **Which machines take it.** Setting up a Mac asks you whether it may use the fleet's secrets, and
   writes the answer as `fleet_login` (below); with no terminal to ask on it stays off. A Mac whose
-  key is unset, set up before pooltime asked or by hand, takes it unless it is a `light` one
-  (`pooltime secrets` is macOS only), and but one set up with secrets left off (`pooltime fleet onboard --no-secrets`, or
-  `POOLTIME_SETUP_NO_SECRETS=1`): the setup script then writes `fleet_login = false`, and a
-  machine whose setup recorded that opt-out (`~/.pooltime/fleet/setup-secrets.done` with no
-  `secrets_profile`) counts as off when the key is unset. Under `[secrets]` in
+  key is unset (set up before pooltime asked, or joined by hand) takes it, unless it is a `light`
+  one or its setup recorded that secrets were left off (`~/.pooltime/fleet/setup-secrets.done`
+  with no `secrets_profile`). `pooltime fleet onboard --no-secrets`, or
+  `POOLTIME_SETUP_NO_SECRETS=1`, answers no without asking. `pooltime secrets` is macOS only, and
+  so is the login. Under `[secrets]` in
   `~/.pooltime/fleet/agent.toml`, `fleet_login = false` keeps whatever login the machine has
   (typed here, or the server's saved before) and never changes or removes it, and
   `fleet_login = true` takes the server's on a light machine too: `pooltime agent set
