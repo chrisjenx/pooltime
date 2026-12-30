@@ -305,7 +305,10 @@ export const register: Register = on => {
       }
       if (what.close) return
       if (id === 'asked' || id === 'fewer') await $.process.run([`${$.plugin.root}/bin/asks`, 'fewer'])
-      if (id === 'fewer') return load($)
+      if (id === 'fewer') {
+        await load($)
+        return focused ? move($, 'asked') : undefined // the row that stands there now
+      }
       await update($, shown, was => ({
         ...was,
         opened: was.opened.includes(id) ? was.opened.filter(o => o !== id) : [...was.opened, id],

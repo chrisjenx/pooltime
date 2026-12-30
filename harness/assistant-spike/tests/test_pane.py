@@ -353,6 +353,28 @@ class Pane(unittest.TestCase):
         for _ in range(2):
             screen(self.s, 78)
             self.assertIsNone(self.s.current())
+            self.s.looks_anew()
+        self.s.write("place.json", {"order": ["Q1"], "at": "", "also": []})
+        self.s.looks_anew()  # before anything is drawn
+        screen(self.s, 78)
+        self.assertIsNone(self.s.current())
+
+    def test_an_answer_that_never_arrived_is_no_answer_of_theirs(self):
+        self.s.ask("Which 1?", ["A"])
+        self.s.press("1")
+        asked = self.s.read("questions.json", [])
+        asked[0]["pressed"]["at"] = now() - 2000
+        self.s.write("questions.json", asked)
+        self.s.looks_anew()
+        self.assertEqual(self.s.current()["id"], "Q1")  # it is back
+        self.s.shut("Q1")
+        self.s.ask("Which 2?", ["A"])
+        screen(self.s, 78)
+        asked = self.s.read("questions.json", [])
+        asked[0].update(open=False, answer="A", answered_at=now())
+        self.s.write("questions.json", asked)
+        screen(self.s, 78)
+        self.assertIsNone(self.s.current())
 
     def far(self, opened=()):
         """The questions that stand in the list, and whether it can be folded or unfolded."""

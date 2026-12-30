@@ -619,7 +619,7 @@ class Store:
         had = place.get("closed", was if at == "" else [])  # a list from before these were kept: all of it is closed
         closed = [i for i in had if i in ids]
         if at == "" and not closed:  # what they closed is over. By their own answer: the next one opens. Elsewhere: only one that is new.
-            theirs = any(q["id"] in had and (q.get("pressed") or q.get("held") or q.get("given")) for q in self.read("questions.json", []))
+            theirs = any(q["id"] in had and (q.get("pressed") and now() - q["pressed"]["at"] < QUEUED or q.get("held") or q.get("given")) for q in self.read("questions.json", []))
             at = None if theirs else next((i for i in ids if i not in was), "")
         if at != "" and at not in order + ids:
             behind = was[was.index(at) + 1:] if at in was else []
@@ -681,7 +681,7 @@ class Store:
         """The owner comes to the session: what ended while they were away needs no line, and one they haven't closed may open."""
         with self.lock():
             place, ids = self.read("place.json", {}), [q["id"] for q in self.asked()]
-            closed = [i for i in place.get("closed", []) if i in ids]
+            closed = [i for i in place.get("closed", place.get("order", []) if place.get("at") == "" else []) if i in ids]
             self.write("place.json", {"order": [i for i in place.get("order", []) if i in ids], "at": place.get("at") if place.get("at") in ids else None,
                                       "also": [i for i in place.get("also", []) if i in ids], "closed": closed})
 
