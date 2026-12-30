@@ -202,7 +202,7 @@ waiting session asks, one line), `detail`, `cwd`, `project` (`owner/repo` for a 
 `prs`, `created_at`, … New fields may appear.
 
 A **peek** is `{session_id, machine, question, said, said_at, said_ats, asks, last_text, tools, images, last_user_at,
-answered_at, asked_in_dialog, folder, owner_said, typed_before,
+answered_at, asked_in_dialog, folder, owner_said,
 asked_at, attached, suggested_reply, transcript, shown}`: `question` is the open question prompt (`questions`, each
 with `question`, `header`, `multi_select` and `options` of `{label, description, preview}`, and `at`, when it was opened; Claude Code marks
 its recommendation with "(Recommended)" in the label), `said` what the session wrote since your
@@ -212,8 +212,7 @@ local image files it mentioned, `last_user_at` when you last typed into it (Unix
 that asked all its text did by then (Unix ms; absent when you did not), `asked_in_dialog` the times
 (Unix ms) of its messages that led straight into a dialog that is open or was answered in full, and read as its question, `folder` the folder it was in when it asked (paths in its question are from there; absent from an older agent), `attached`
 whether a terminal or view has it open, `owner_said` what you last said to it, typed or in a dialog
-(`{text, at}`, the start of it), `typed_before` the messages typed before that (empty unless the fleet
-server asked for them), `asked_at` when the removed Assistant last asked the session for something, and
+(`{text, at}`, the start of it), `asked_at` when the removed Assistant last asked the session for something, and
 `shown` what it linked to or made that you could open (empty unless asked for). `transcript: false` means only the session's `needs` is
 known. Text is redacted (token-shaped strings are masked).
 

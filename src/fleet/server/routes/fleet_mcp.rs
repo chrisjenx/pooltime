@@ -29,7 +29,6 @@ use serde_json::{json, Value};
 
 use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
 use crate::claude_code::pins::newest_of_family;
-use crate::fleet::ask::Refusal;
 use crate::fleet::claude::tune::words;
 use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::proto::{
@@ -1159,7 +1158,7 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
                  answer was not used."
             )),
         ),
-        Err(e) if e.code() == Some(Refusal::MovedOn.as_str()) => (
+        Err(e) if e.code() == Some(super::answers::NOT_OPEN) => (
             "moved_on",
             refuse(format!(
                 "{shown} moved on: the dialog this answer is for is not open there any more"

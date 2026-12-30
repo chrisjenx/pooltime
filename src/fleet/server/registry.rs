@@ -1328,7 +1328,6 @@ impl Registry {
             machines: self.machine_infos(now),
             sessions: self.sessions(now),
             server_capabilities: self.server_capabilities.clone(),
-            assistant: None,
             offline_sessions: self.offline_sessions(now),
             owner_active: false,
             ssh_sessions: self.ssh_sessions.values().cloned().collect(),

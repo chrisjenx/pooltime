@@ -1163,9 +1163,8 @@ impl FleetState {
         wait: Duration,
         wakes: bool,
     ) -> Result<CommandResult, CallError> {
-        // Reads (transcript pages, the 20 s transcript lease renewals, files and file lists) and the
-        // assistant's judge and compare runs, and peer traffic change nothing a view shows, so
-        // they do not wake every `/events` stream.
+        // Reads (transcript pages, the 20 s transcript lease renewals, files and file lists) and
+        // peer traffic change nothing a view shows, so they do not wake every `/events` stream.
         let reads = matches!(
             command,
             Command::Transcript { .. }
@@ -1175,9 +1174,6 @@ impl FleetState {
                 | Command::RewindPoints { .. }
                 | Command::Prompts { .. }
                 | Command::Rewind { dry_run: true, .. }
-                | Command::Judge { .. }
-                | Command::Compare { .. }
-                | Command::Summarise { .. }
                 | Command::Peers { .. }
                 | Command::PeerDeliver { .. }
         );
@@ -2270,35 +2266,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_wakes_views_except_for_reads_and_judge_runs() {
-        use crate::fleet::proto::{capability, StallKind};
+    async fn call_wakes_views_except_for_reads() {
+        use crate::fleet::proto::capability;
         let d = tempfile::tempdir().unwrap();
         let state = state_in(d.path());
-        machine(&state, &[capability::PEEK, capability::JUDGE]);
+        machine(&state, &[capability::PEEK, capability::LIST_FILES]);
         let changed = state.changed.subscribe();
-        let judge = Command::Judge {
-            session_id: "s1".into(),
-            stall: StallKind::Question,
-            rules: String::new(),
-            care: crate::config::Care::Normal,
-            model: None,
-            timeout_secs: None,
-            examples: Vec::new(),
-            earlier: None,
-            named: false,
-            marks: Vec::new(),
+        let read = Command::ListFiles {
+            dir: "~".into(),
+            query: String::new(),
         };
         let (r, _) = tokio::join!(
-            state.call("m1", judge, Duration::from_secs(5)),
+            state.call("m1", read, Duration::from_secs(5)),
             answer_next(&state)
         );
         assert!(r.unwrap().ok);
-        assert!(!changed.has_changed().unwrap(), "a judge run wakes no view");
+        assert!(!changed.has_changed().unwrap(), "a read wakes no view");
         let peek = Command::Peek {
             session_id: "s1".into(),
             tools: None,
             shown: false,
-            salt: None,
         };
         let (r, _) = tokio::join!(
             state.call("m1", peek, Duration::from_secs(5)),
@@ -2355,7 +2342,6 @@ mod tests {
             session_id: "s1".into(),
             tools: None,
             shown: false,
-            salt: None,
         };
         let (r, _) = tokio::join!(
             state.call_quietly("m1", peek, Duration::from_secs(5)),
@@ -2374,7 +2360,6 @@ mod tests {
             session_id: "s1".into(),
             tools: None,
             shown: false,
-            salt: None,
         };
         let r = state.call("m1", peek(), Duration::from_millis(20)).await;
         assert_eq!(r, Err(CallError::Timeout));
@@ -2449,7 +2434,6 @@ mod tests {
         );
         let state = state.unwrap();
         let snap = state.snapshot();
-        assert!(snap.assistant.is_none());
         let caps = snap.server_capabilities;
         assert!(!caps.iter().any(|c| c.contains("assistant")), "{caps:?}");
 

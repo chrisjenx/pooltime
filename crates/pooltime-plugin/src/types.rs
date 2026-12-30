@@ -330,11 +330,6 @@ pub struct Peek {
     /// pooltime wrote.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_said: Option<OwnerWords>,
-    /// The messages typed there before the last one, newest first, by their time and lines alone:
-    /// which of them pooltime delivered, the server can tell. A few, and none from an older agent or
-    /// where nobody asked for the lines.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub typed_before: Vec<OwnerWords>,
     /// When its messages were written that went straight into a dialog, with nothing between, which
     /// is open or had every question answered, and whose question reads as that dialog's own; and of
     /// those whose question a later dialog had answered while an older one waits on (Unix
@@ -396,11 +391,6 @@ pub struct OwnerWords {
     pub text: String,
     /// When (Unix milliseconds).
     pub at: u64,
-    /// Each line of all of it that says something, as a short hash under the salt the server asked
-    /// with: whether it is a message that was sent there is told by these. Empty where nobody asked
-    /// for them, so a view never has any.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub lines: Vec<String>,
 }
 
 /// A message in which a session asks its owner something.
@@ -866,13 +856,7 @@ mod tests {
             owner_said: Some(OwnerWords {
                 text: "go on".into(),
                 at: 1,
-                lines: vec!["0a1b2c3d4e5f6071".into()],
             }),
-            typed_before: vec![OwnerWords {
-                text: String::new(),
-                at: 0,
-                lines: vec!["1a1b2c3d4e5f6071".into()],
-            }],
             asked_in_dialog: Vec::new(),
             folder: Some("~/shop".into()),
             asked_at: None,

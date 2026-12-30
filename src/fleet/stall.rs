@@ -8,7 +8,6 @@ use pooltime_plugin::{OpenQuestion, Peek};
 
 use super::closing::{closing_ask, closing_span, is_reminder, span_in};
 pub use crate::fleet::dialog::is_line as is_dialog;
-use crate::fleet::proto::StallKind;
 
 // Cue lists are stored already normalised (see `words`): lowercase, single spaces between whole
 // words, and a `:` written as its own word (`remaining :`). A test checks that each one is.
@@ -161,102 +160,14 @@ fn owner_asks(text: &str) -> Vec<&str> {
     found
 }
 
-/// The questions a session put to the owner and went on from: those of its newest message that
-/// asks one, however long ago that was, until the owner writes. (An older agent sends only the
-/// latest messages.)
-pub fn buried_questions(peek: &Peek) -> Vec<String> {
-    let asked = buried(peek).map(|a| a.text.to_owned());
-    asked.map_or(Vec::new(), |m| owner_questions(&[m]))
-}
-
-/// A message in which the session asks the owner something, and when it was written.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Asked<'a> {
-    pub text: &'a str,
-    pub at: Option<u64>,
-}
-
-/// The message a stall of `kind` is about and when it was written: for a question it went on from
-/// the one that asks it, else the session's last (what it wrote before an open dialog, too).
-pub fn asking_message(peek: &Peek, kind: StallKind) -> Option<(&str, Option<u64>)> {
-    match kind {
-        StallKind::BuriedAsk => buried(peek).map(|a| (a.text, a.at)),
-        _ => Some((unanswered(peek).last()?.as_str(), peek.said_at)),
-    }
-}
-
 /// The question in one message: the last one put to the owner, else what it closes on.
 pub fn question_of(message: &str) -> Option<String> {
     let asked = owner_asks(message).pop().map(str::to_owned);
     asked.or_else(|| closing_ask(message))
 }
 
-/// Whether what was written `at` came before the owner's answer to a dialog that asked it.
-fn is_answered(peek: &Peek, at: Option<u64>) -> bool {
-    matches!((at, peek.answered_at), (Some(at), Some(answer)) if at <= answer)
-}
-
-/// Whether the message written `at` is one whose question a dialog put right after it
-/// ([`reads_as`]).
-fn is_dialogs(peek: &Peek, at: Option<u64>) -> bool {
-    at.is_some_and(|at| peek.asked_in_dialog.contains(&at))
-}
-
-/// What the session said since the owner answered what it had asked by then, in a dialog.
-fn unanswered(peek: &Peek) -> &[String] {
-    let last = (peek.said_ats.iter()).rposition(|at| is_answered(peek, *at));
-    let from = last.map_or(0, |i| i + 1).min(peek.said.len());
-    &peek.said[from..]
-}
-
 fn asks(message: &str) -> bool {
     question_of(message).is_some() && !is_reminder(message)
-}
-
-/// The messages since the owner last wrote that ask them something, oldest first, but for those
-/// that only say again that an earlier one waits.
-pub fn questions(peek: &Peek) -> Vec<Asked<'_>> {
-    let timed = timed(peek);
-    let from = peek.said.len() - unanswered(peek).len();
-    let of = |i: usize| {
-        let text = peek.said[i].as_str();
-        let known = if timed { peek.said_ats[i] } else { None };
-        let kept = peek.asks.as_ref().filter(|m| m.text == text);
-        let last = (i + 1 == peek.said.len()).then_some(peek.said_at).flatten();
-        Asked {
-            text,
-            at: known.or(last).or(kept.and_then(|m| m.at)),
-        }
-    };
-    let said = (from..peek.said.len())
-        .filter(|&i| asks(&peek.said[i]) && !(timed && is_dialogs(peek, peek.said_ats[i])))
-        .map(of);
-    // From before all that is read of it.
-    let before =
-        (peek.asks.as_ref()).filter(|m| !peek.said.contains(&m.text) && !is_answered(peek, m.at));
-    let before = before.filter(|m| !is_dialogs(peek, m.at));
-    let before = before.map(|m| Asked {
-        text: &m.text,
-        at: m.at,
-    });
-    let all: Vec<Asked> = before.into_iter().chain(said).collect();
-    if !all.is_empty() {
-        return all;
-    }
-    // A reminder of nothing that is known stands for what it speaks of, however often it is said.
-    let waits = unanswered(peek).iter().rposition(|m| is_reminder(m));
-    waits.map(|i| of(from + i)).into_iter().collect()
-}
-
-/// Whether the session's agent says when each message was written.
-pub fn timed(peek: &Peek) -> bool {
-    peek.said_ats.len() == peek.said.len() && !peek.said.is_empty()
-}
-
-/// The newest message whose question is one that waits while the session works on.
-fn buried(peek: &Peek) -> Option<Asked<'_>> {
-    let asks = |a: &Asked| !owner_asks(a.text).is_empty();
-    questions(peek).into_iter().rfind(asks)
 }
 
 /// Which of the messages `said` ask the owner something, and whether a dialog with these questions
@@ -543,16 +454,6 @@ pub(super) fn starts_with_cue(text: &str, cues: &[&str]) -> bool {
 mod tests {
     use super::*;
 
-    fn peek(said: &[&str]) -> Peek {
-        Peek {
-            session_id: "s1".into(),
-            said: said.iter().map(|s| s.to_string()).collect(),
-            last_text: said.last().map(|s| s.to_string()),
-            transcript: true,
-            ..Peek::default()
-        }
-    }
-
     /// Told apart by the tool: only `AskUserQuestion` opens a dialog, whatever its options say.
     #[test]
     fn a_dialog_is_no_permission_prompt() {
@@ -667,7 +568,6 @@ mod tests {
             "What does your handler return? Looking at it now.",
         ] {
             assert!(owner_questions(&[text.into()]).is_empty(), "{text}");
-            assert!(buried_questions(&peek(&[text])).is_empty(), "{text}");
         }
     }
 
@@ -713,23 +613,6 @@ mod tests {
             ]
         );
         assert!(owner_questions(&[]).is_empty());
-    }
-
-    /// A reminder is no question of its own: what it speaks of still stands.
-    #[test]
-    fn a_question_stands_while_the_session_only_says_that_it_waits() {
-        let asks = "PR #12 is up. Can I merge it for you?";
-        let mut p = peek(&[asks, "Still waiting for your go-ahead."]);
-        p.said_ats = vec![Some(1), Some(2)];
-        assert_eq!(
-            asking_message(&p, StallKind::BuriedAsk),
-            Some((asks, Some(1)))
-        );
-        assert_eq!(buried_questions(&p), ["Can I merge it for you?"]);
-        // Answered in a dialog since.
-        p.answered_at = Some(2);
-        assert_eq!(asking_message(&p, StallKind::BuriedAsk), None);
-        assert_eq!(asking_message(&p, StallKind::Question), None);
     }
 
     #[test]

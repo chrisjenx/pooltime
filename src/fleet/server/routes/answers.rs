@@ -7,7 +7,6 @@ use pooltime_plugin::{Peek, Question};
 use axum::http::StatusCode;
 
 use super::{ApiError, Shared};
-use crate::fleet::ask::Refusal;
 use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::looks;
 use crate::fleet::proto::{
@@ -16,6 +15,9 @@ use crate::fleet::proto::{
 };
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::CallError;
+
+/// The code of a refused answer whose dialog is no longer the one open there.
+pub(super) const NOT_OPEN: &str = "moved_on";
 
 /// The code of a refused answer whose dialog had one already.
 pub(super) const FIRST: &str = "answered_first";
@@ -87,7 +89,7 @@ pub(super) fn unsure(r: &CommandResult) -> bool {
 /// A reply for a dialog that is not open (any more). Nothing was sent.
 pub(super) fn dialog_over() -> ApiError {
     let said = "the session has moved on: that question is not the one open there";
-    ApiError::new(StatusCode::CONFLICT, said).coded(Refusal::MovedOn.as_str())
+    ApiError::new(StatusCode::CONFLICT, said).coded(NOT_OPEN)
 }
 
 /// What answers are for, and the reply that says the same.
@@ -132,7 +134,7 @@ pub(super) fn not_looked_for(e: &ApiError) -> bool {
 
 /// Whether the dialog that an answer was for is over: it had another one, or this one before.
 pub(super) fn is_over(e: &ApiError) -> bool {
-    e.code() == Some(Refusal::MovedOn.as_str()) || e.code() == Some(FIRST)
+    e.code() == Some(NOT_OPEN) || e.code() == Some(FIRST)
 }
 
 /// Send the owner's `answers` to the open `dialog`, each to its own question, through the hook that
@@ -214,7 +216,6 @@ pub(super) async fn peek_session(state: &Shared, session_id: &str) -> Option<(Fl
         session_id: session_id.to_string(),
         tools: None,
         shown: true,
-        salt: None,
     };
     match state
         .call_quietly(&s.machine, command, state.settings.command_wait)

@@ -28,9 +28,9 @@ final-status-level = "slow"
 filter = 'test(docs_commands_run_and_name_real_subcommands)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "5s" }
 
-# These have a tight limit on their time, so nothing runs beside them.
+# This has a tight limit on its time, so nothing runs beside it.
 [[profile.ci.overrides]]
-filter = 'test(=fleet::claude::passage::tests::odd_texts_are_read_in_time) or test(=attach::e2e::keystroke_echo_is_fast)'
+filter = 'test(=attach::e2e::keystroke_echo_is_fast)'
 threads-required = 'num-test-threads'
 
 # Replaces the pool's database under it, which can crash the pool under load (#522).

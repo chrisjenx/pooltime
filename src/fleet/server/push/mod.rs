@@ -2115,7 +2115,6 @@ mod tests {
             update_problem: None,
             machines: vec![],
             server_capabilities: vec![],
-            assistant: None,
             sessions: profiles
                 .iter()
                 .enumerate()
@@ -2477,7 +2476,6 @@ mod tests {
             update_problem: None,
             machines: vec![],
             server_capabilities: vec![],
-            assistant: None,
             sessions: infos
                 .into_iter()
                 .map(|info| FleetSession {

@@ -307,7 +307,7 @@ fn many_worktrees_are_cut_short() {
     assert!(text.contains("13 worktrees of acme/app hold something"));
     assert_eq!(text.matches("/r/app/").count(), MAX_NAMED);
     assert!(text.contains("- and 3 more, "));
-    assert!(crate::fleet::ask::is_note(&text));
+    assert!(crate::fleet::ask::is_pooltimes(&text));
 }
 
 #[test]

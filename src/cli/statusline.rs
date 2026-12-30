@@ -488,8 +488,8 @@ mod tests {
         assert!(gone(), "grandchild still running");
     }
 
-    /// Paths under a temp home with a fresh pool cache and, optionally, an assistant cache.
-    fn home_with(assistant: Option<&crate::fleet::proto::MachineAssistant>) -> tempfile::TempDir {
+    /// Paths under a temp home with a fresh pool cache and, optionally, the file the removed Assistant left.
+    fn home_with(old_assistant: bool) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
         let now = OffsetDateTime::now_utc();
@@ -506,36 +506,25 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        if assistant.is_some() {
+        if old_assistant {
             std::fs::create_dir_all(paths.fleet_dir()).unwrap();
-            crate::fleet::agent::status_cache::write(&paths.fleet_dir(), assistant, now).unwrap();
+            let left = json!({
+                "written_at": now.unix_timestamp(),
+                "needs_you": {"default": 1},
+                "paused": false,
+                "sessions": {"s1": {"level": "shadow", "care": "strict"}},
+            });
+            let file = paths.fleet_dir().join("assistant-status.json");
+            std::fs::write(file, left.to_string()).unwrap();
         }
         dir
     }
 
-    fn one_needs_you() -> crate::fleet::proto::MachineAssistant {
-        use crate::config::{Care, Level};
-        use crate::fleet::proto::{MachineAssistant, SessionSetting};
-        MachineAssistant {
-            needs_you: [("default".to_string(), 1)].into(),
-            paused: false,
-            sessions: [(
-                "s1".to_string(),
-                SessionSetting {
-                    level: Level::Shadow,
-                    care: Care::Strict,
-                },
-            )]
-            .into(),
-        }
-    }
-
-    /// A file the removed Assistant left (or an older server still has written) adds nothing.
+    /// A file the removed Assistant left (or an older agent still writes) adds nothing.
     #[test]
     fn what_the_old_assistant_left_is_not_shown() {
-        let dir = home_with(Some(&one_needs_you()));
+        let dir = home_with(true);
         let paths = Paths::under(dir.path());
-        assert!(crate::fleet::agent::status_cache::path(&paths.fleet_dir()).exists());
         let stdin = br#"{"session_id":"s1","model":"x"}"#;
         let out = wrap_with(
             stdin,
@@ -554,7 +543,7 @@ mod tests {
     /// (what once made a healthy pool read `pool down`) changes nothing.
     #[test]
     fn the_pool_is_the_one_the_profiles_settings_name() {
-        let dir = home_with(None);
+        let dir = home_with(false);
         let paths = Paths::under(dir.path());
         let profile = dir.path().join(".claude-personal");
         std::fs::create_dir_all(&profile).unwrap();
@@ -649,7 +638,7 @@ mod tests {
     /// fresh pool cache, and a repo whose tracked settings run its own status line script, which
     /// reads `$CLAUDE_PROJECT_DIR` and the stdin.
     fn project_place(pooled: bool) -> (tempfile::TempDir, Paths, Place) {
-        let dir = home_with(None);
+        let dir = home_with(false);
         let paths = Paths::under(dir.path());
         let home = dir.path().to_path_buf();
         let config_dir = home.join(".claude-personal");

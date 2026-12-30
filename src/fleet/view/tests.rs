@@ -10,7 +10,6 @@ use ratatui::Terminal;
 use super::app::App;
 use super::model::RowId;
 use super::ui::render;
-use crate::config::Level;
 use crate::fleet::proto::{
     FleetSession, MachineInfo, PrInfo, Repo, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
@@ -810,7 +809,6 @@ fn profiled_fleet() -> Snapshot {
         update_problem: None,
         machines: vec![laptop, machine("mini-1", "mini-1.local", true)],
         server_capabilities: vec![],
-        assistant: None,
         sessions: vec![
             in_profile(
                 sess(
@@ -1271,7 +1269,6 @@ fn the_pool_line_shows_for_pooled_or_unknown_profiles() {
 /// shows without it, and `ctrl+n` changes nothing.
 #[test]
 fn an_older_servers_assistant_is_not_shown() {
-    use crate::fleet::proto::AssistantBrief;
     let ctrl = |a: &mut App, c| {
         a.handle_key(
             KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
@@ -1280,16 +1277,12 @@ fn an_older_servers_assistant_is_not_shown() {
     };
     for (w, h) in [(120, 30), (49, 30)] {
         let (mut plain, mut a) = (app(), app());
-        let mut snap = a.snap.clone();
-        snap.server_capabilities = vec!["assistant".into(), "assistant_dialog".into()];
-        snap.assistant = Some(AssistantBrief {
-            version: 4,
-            needs_you: 5,
-            judging: vec!["laptop-api refactor".into()],
-            paused: true,
-            levels: [("laptop-api refactor".into(), Level::Autopilot)].into(),
-        });
-        a.set_snapshot(snap);
+        // As it comes from such a server.
+        let mut snap = serde_json::to_value(&a.snap).unwrap();
+        snap["server_capabilities"] = serde_json::json!(["assistant", "assistant_dialog"]);
+        snap["assistant"] = serde_json::json!({"version": 4, "needs_you": 5, "paused": true,
+            "judging": ["laptop-api refactor"], "levels": {"laptop-api refactor": "autopilot"}});
+        a.set_snapshot(serde_json::from_value(snap).unwrap());
         assert_eq!(rendered(&a, w, h), rendered(&plain, w, h));
         for _ in 0..3 {
             ctrl(&mut a, 'n');

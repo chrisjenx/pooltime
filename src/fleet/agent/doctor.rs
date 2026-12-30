@@ -261,10 +261,10 @@ async fn check_shell_waits(
     let Ok(set) = super::profiles::ProfileSet::new(cfg, base, home) else {
         return Vec::new();
     };
-    let work = super::judge::work_dir(&super::runner::state_dir(cfg));
+    let work = super::model_run::work_dir(&super::runner::state_dir(cfg));
     let mut out = Vec::new();
     for p in set.all().iter().filter(|p| p.dir.is_dir()) {
-        if let Err(e) = super::judge::ready(&p.cli, &work).await {
+        if let Err(e) = super::model_run::ready(&p.cli, &work).await {
             out.push(Check::warn(format!(
                 "can't tell in profile {} whether a waiting shell needs you: {e:#}",
                 p.id

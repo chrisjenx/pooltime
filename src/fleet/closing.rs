@@ -1,5 +1,5 @@
 //! What a finished session's last message asks the owner. Any form counts (a question with a
-//! sentence after it, "reply yes", "pick one"), and the judge decides whether it needs them. What
+//! sentence after it, "reply yes", "pick one"), and its reader decides whether it needs them. What
 //! is quoted, shown as code, answered on the spot or only a courtesy does not.
 
 use std::ops::Range;

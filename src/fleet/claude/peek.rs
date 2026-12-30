@@ -31,8 +31,6 @@ pub(crate) const MAX_SAID: usize = 20;
 pub(crate) const MAX_TEXT: usize = 20_000;
 /// The most kept of what the owner said, in bytes.
 const MAX_OWNER: usize = 400;
-/// How many of the messages typed before the last one are told of.
-const MAX_BEFORE: usize = 5;
 /// The most of an option's preview that is kept.
 const MAX_PREVIEW: usize = 2_000;
 const MAX_IMAGES: usize = 8;
@@ -40,20 +38,12 @@ const MAX_IMAGES: usize = 8;
 impl ClaudeCli {
     /// Peek at the session `session_id` on this machine, with up to `tools` recent tool calls.
     pub async fn peek(&self, session_id: &str, tools: usize) -> Result<Peek> {
-        self.peek_with(session_id, tools, false, None).await
+        self.peek_with(session_id, tools, false).await
     }
 
     /// [`Self::peek`], with what the session showed lately ([`super::shown`]; nobody looked yet
     /// whether it opens) when `shown`.
-    /// `salt`: also the lines of what the owner said last, hashed with it.
-    pub async fn peek_with(
-        &self,
-        session_id: &str,
-        tools: usize,
-        shown: bool,
-        salt: Option<&str>,
-    ) -> Result<Peek> {
-        let salt = salt.map(str::to_owned);
+    pub async fn peek_with(&self, session_id: &str, tools: usize, shown: bool) -> Result<Peek> {
         let dir = self.resolved_config_dir();
         let sid = session_id.to_owned();
         let found = tokio::task::spawn_blocking(move || job_for_session(&dir, &sid)).await?;
@@ -78,19 +68,6 @@ impl ClaudeCli {
                     let mut p = parse_live(&text, tools, |uuid| {
                         live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
                     });
-                    // Unsalted they stay here.
-                    match &salt {
-                        Some(salt) => p.typed_before.iter_mut().for_each(|w| {
-                            w.lines = crate::fleet::grounds::salted(&w.lines, salt);
-                        }),
-                        None => p.typed_before.clear(),
-                    }
-                    if let Some(said) = &mut p.owner_said {
-                        said.lines = match &salt {
-                            Some(salt) => crate::fleet::grounds::salted(&said.lines, salt),
-                            None => Vec::new(),
-                        };
-                    }
                     if shown {
                         p.shown = super::shown::read(path, |uuid| {
                             live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
@@ -791,11 +768,9 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         // The pictures of an answer from here are no words of it: it is known by what was sent.
         let words = super::transcript::split_reply_images(text);
         let text = words.as_ref().map_or(text, |(words, _)| words);
-        let lines = crate::fleet::grounds::line_keys(text);
         let text = cut(&redact(text.trim()), MAX_OWNER);
-        Some(OwnerWords { text, at, lines })
+        Some(OwnerWords { text, at })
     };
-    let mut typed: Vec<OwnerWords> = Vec::new();
     // How many of `said` came before that answer.
     let mut settled = 0;
     // The message just written, with nothing after it yet, and those that led into a dialog
@@ -818,12 +793,8 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         if kind == Some("user")
             && row.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
         {
-            // The assistant asking for something is not the owner typing.
+            // The removed Assistant asking for something is not the owner typing.
             if let Some(words) = owner(first_text(&row), &row) {
-                typed.push(OwnerWords {
-                    text: String::new(),
-                    ..words.clone()
-                });
                 owner_said = Some(words);
             }
             let last = if is_ask(first_text(&row)) {
@@ -902,7 +873,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                         let mut given = d.answered(&row, c);
                         let words = answer_words(&row);
                         if words.iter().any(|w| is_ask(w)) {
-                            // The assistant asking for something, through the dialog: no answer.
+                            // The removed Assistant asking for something, through the dialog: no answer.
                             asked_at = asked_at.max(written_at(&row));
                             given.clear();
                         } else if !given.is_empty() {
@@ -1000,7 +971,6 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         asked_at,
         answered_at,
         owner_said,
-        typed_before: typed.into_iter().rev().skip(1).take(MAX_BEFORE).collect(),
         asked_in_dialog,
         folder,
         ..Peek::default()
@@ -1087,6 +1057,7 @@ pub fn attach_targets(ps: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::ask::LEAD;
     use serde_json::json;
 
     #[test]
@@ -1225,7 +1196,7 @@ mod tests {
 
     #[test]
     fn the_assistant_asking_is_not_the_owner_typing() {
-        let ask = crate::fleet::ask::message(&crate::fleet::ask::Missing::ALL).unwrap();
+        let ask = format!("{LEAD} Your question has not been answered.");
         let mut plain: Value = serde_json::from_str(&human(&ask, "2026-12-01T11:00:00Z")).unwrap();
         plain["message"]["content"] = json!(ask);
         for asked in [human(&ask, "2026-12-01T11:00:00Z"), line(plain)] {
@@ -1551,28 +1522,6 @@ mod tests {
         assert!(!p.attached);
     }
 
-    /// The owner's lines leave the machine only hashed with the salt that was sent for them.
-    #[tokio::test]
-    async fn the_owners_lines_stay_here_without_a_salt() {
-        let d = tempfile::tempdir().unwrap();
-        let transcript = d.path().join("t.jsonl");
-        std::fs::write(&transcript, human("Use region B", "2026-12-01T10:00:00Z")).unwrap();
-        let job = d.path().join("jobs/ab12");
-        std::fs::create_dir_all(&job).unwrap();
-        let state = json!({"sessionId": "s-1", "linkScanPath": transcript});
-        std::fs::write(job.join("state.json"), state.to_string()).unwrap();
-        let mut cli = ClaudeCli::new(vec!["false".into()]);
-        cli.config_dir = Some(d.path().to_path_buf());
-        let plain = crate::fleet::grounds::line_keys("Use region B");
-        for salt in [None, Some("x")] {
-            let p = cli.peek_with("s-1", 12, false, salt).await.unwrap();
-            let said = p.owner_said.unwrap();
-            assert_eq!(said.text, "Use region B");
-            let want = salt.map(|s| crate::fleet::grounds::salted(&plain, s));
-            assert_eq!(said.lines, want.unwrap_or_default());
-        }
-    }
-
     /// What the owner said last, typed or in a dialog; what pooltime wrote is none of it, and its
     /// own asking through a dialog answers nothing.
     #[test]
@@ -1596,7 +1545,7 @@ mod tests {
         let said = p.owner_said.unwrap();
         assert_eq!(said.text, "Yes, token=•••");
         assert_eq!(Some(said.at), p.answered_at);
-        let asks = crate::fleet::ask::message(&[crate::fleet::ask::Missing::Steps]).unwrap();
+        let asks = format!("{LEAD} Your question has not been answered.");
         let p = of(&[typed("go"), ask, ends(&asks)]);
         assert_eq!(p.owner_said.unwrap().text, "go");
         // The pictures of an answer from here are no words of it, and a path they typed is.
@@ -1605,8 +1554,7 @@ mod tests {
             ("/tmp/ab-1.jpg", "Like this. [Image: source: /tmp/ab-1.jpg]"),
         ] {
             let said = of(&[typed(&format!("Like this. [Image: source: {path}]"))]);
-            let said = said.owner_said.unwrap();
-            assert_eq!(said.lines, crate::fleet::grounds::line_keys(words));
+            assert_eq!(said.owner_said.unwrap().text, words);
         }
         assert_eq!((p.answered_at, p.question), (None, None));
         assert!(p.asked_at.is_some());

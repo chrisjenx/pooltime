@@ -704,7 +704,6 @@ async fn report(
         update: Some(state.fleet_update_for(&machine)),
         inference_relay,
         inference_relay_urls,
-        ..ReportAnswer::default()
     };
     Ok(Json(answer).into_response())
 }
@@ -1558,7 +1557,6 @@ async fn session_action(
                 session_id: session_id.clone(),
                 tools: req.tools.map(|t| t.min(50)),
                 shown: false,
-                salt: None,
             }
         }
         "model" => {
