@@ -739,13 +739,13 @@ mod tests {
         };
         let named = |questions: &[Question], name: &str| {
             let mut name = name.to_owned();
-            own_names("/Users/someone/shop", questions, [&mut name]);
+            own_names("/Users/me/shop", questions, [&mut name]);
             name
         };
         // Shortened, or without the home folder's name.
         let long = format!("Which color? {}", "é".repeat(20_000));
         let cut = format!("{}…", &long[..long.floor_char_boundary(MAX_SHOWN)]);
-        let path = "Keep /Users/someone/shop/a.txt?";
+        let path = "Keep /Users/me/shop/a.txt?";
         let all = [ask(long.clone()), ask(path.into())];
         assert_eq!(named(&all, &cut), long);
         assert_eq!(named(&all, "Keep ~/shop/a.txt?"), path);
