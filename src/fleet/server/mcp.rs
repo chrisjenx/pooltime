@@ -247,6 +247,15 @@ impl McpStore {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Machine `old` is `new` now: what it handed over, and may.
+    pub fn rename_machine(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        super::rename::rename_rows(&tx, old, new)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn put_pending(&self, state: &str, p: &Pending, now_ms: u64) -> anyhow::Result<()> {
         let conn = self.conn();
         conn.execute(
@@ -1079,6 +1088,11 @@ fn usable(g: &Grant, refused: Option<&str>, now: u64) -> bool {
 }
 
 impl Broker {
+    /// [`McpStore::rename_machine`].
+    pub fn rename_machine(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        self.store.rename_machine(old, new)
+    }
+
     pub fn open(fleet_dir: &Path) -> anyhow::Result<Broker> {
         let b = Broker {
             store: McpStore::open(fleet_dir)?,

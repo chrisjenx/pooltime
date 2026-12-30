@@ -215,8 +215,10 @@ space that keeps it out of shell history where the shell ignores such lines. The
 sets the machine's own `user@hostname`, and `add-machine` warns). On a machine that
 isn't `--role light` the script also turns [config sync through the fleet server](#through-the-fleet-server)
 on as a joining machine and has the server's [secrets](#secrets-for-mcp-servers) put into the
-profile it set up; `--no-share` and `--no-secrets` leave either off (`--no-secrets` also writes
-`fleet_login = false`, so the machine keeps its own [Bitwarden login](secrets.md)), and `add-machine` says which
+profile it set up. On a Mac, a light one too, it first asks whether the machine may use the fleet's
+secrets, which also brings the fleet's [Bitwarden login](secrets.md); a no leaves both off.
+`--no-share` and `--no-secrets` leave either off without asking (`--no-secrets` also writes
+`fleet_login = false`), and `add-machine` says which
 the script will do. Each is decided once per machine: running the script again never turns on
 what was left off then or turned off since (`agent share --off`). Only an unused,
 unexpired machine code opens that URL; fetching does not use it up, and anything else gets a bare 404.
@@ -283,12 +285,13 @@ other hard links is refused. The folder it is in is resolved once, when the file
 the agent goes by that folder from then on, so a link on the way that is repointed later changes
 nothing.
 
-`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts, except `--own-worktrees` and `--prompt-answers` (see [Entering a worktree without asking](#entering-a-worktree-without-asking) and [Allow and Deny from a view](#allow-and-deny-from-a-view)).
+`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts, except `--fleet-login` (within a minute), `--own-worktrees` and `--prompt-answers` (see [Entering a worktree without asking](#entering-a-worktree-without-asking) and [Allow and Deny from a view](#allow-and-deny-from-a-view)).
 
 `pooltime secrets setup` is optional on a fleet Mac: once the fleet server has the Bitwarden
 login for [deploy keys](secrets.md) (`pooltime server secrets-login set`, or
-`pooltime secrets share` from a machine that has it), every macOS machine's agent but a `light`
-one's saves it within a minute, and the setup script installs `bw`. See
+`pooltime secrets share` from a machine that has it), the agent of
+every Mac that may use the fleet's secrets saves it within a minute. Setup asks you that, and
+installs `bw` on a yes. See
 [Deploying from any machine](#deploying-from-any-machine-pooltime-secrets).
 
 | Flag | Meaning |
@@ -303,6 +306,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
 | `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
+| `--fleet-login on\|off\|auto` | take the fleet server's Bitwarden login, which `pooltime secrets` needs (`on`), or keep whatever login is here (`off`). `auto` (the default): every Mac but a `light` one and one set up without secrets. See [Deploy keys](secrets.md) |
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
 | `--project-color PROJECT=COLOR` | the colour new sessions in a repo (its folder, or its remote like `github.com/acme/app`) or in any other folder get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by project](#default-colours-by-project) |
@@ -573,6 +577,33 @@ port = 3466                       # the relay's port on 127.0.0.1
 path = "~/Library/Caches/some-tool"
 max_gb = 20
 ```
+
+#### Renaming a machine
+
+From an admin view, while the machine goes on working:
+
+```sh
+pooltime fleet rename-machine mini-1 studio-1
+```
+
+- **What stays:** its sessions with their conversations, pins, order, tags, flags and schedules, its
+  token and pool key, and the settings in its `agent.toml`, the [secrets](#secrets-for-mcp-servers) meant for it and what it may adopt,
+  and the [cleanup times the server sets for it](#cleanup-times-from-the-fleet-server)
+  (if it has none, any already set for the new name count).
+- **What happens:** the server uses the new name at once. The agent reads it in the answer to its next
+  report, writes it into `agent.toml` and restarts when no command, move or SSH connection would be
+  cut off (6 hours later at the latest). Until then it goes by the old name, which the server still
+  takes, and so does an agent too old to know of renaming, or one that is offline now.
+- **Refused** while a session moves to or from it, and for a name another machine has.
+- **By hand:** the command names the machines whose [`[shell] allow_from`](#ssh-to-any-fleet-machine)
+  has the old name; change it there. `pooltime ssh` and `NAME.pooltime` take only the new name from then
+  on, also in scripts and `~/.ssh/config` entries of your own; the host key stays. A session open in a
+  view may have to be opened again. The phone app asks again whether the machine's HTML pages may run
+  scripts.
+- The machine's own hostname is not pooltime's: it neither reads nor changes it.
+- **With the [Ansible role](fleet-rollout.md)**, rename first. Change the inventory once `pooltime agent
+  doctor` on the machine says `agent.toml: machine` with the new name, and don't run the playbook on it in
+  between: with a name `agent.toml` doesn't have it joins the machine anew.
 
 ### 3. A view
 
@@ -4843,12 +4874,13 @@ A machine with little memory (a 16 GB Mac, say) can carry many sessions that wat
 run on a schedule, but no builds. Give it the role `light`, on the machine:
 
 ```sh
-pooltime agent set --role light --location remote --capacity 16
-pooltime agent mcp use on      # the fleet's MCP sign-ins: a light machine leaves them out by default
+pooltime agent set --role light --location remote --capacity 16 --fleet-login on
+pooltime agent mcp use on
 ```
 
-and restart its agent. For the fleet's [Bitwarden login](secrets.md), which a light machine doesn't
-take by default either, set `fleet_login = true` under `[secrets]` in its `agent.toml`.
+and restart its agent. `--fleet-login on` brings the fleet's [Bitwarden login](secrets.md), which
+`pooltime secrets` needs (with `brew install bitwarden-cli`), and `mcp use on` the fleet's MCP
+sign-ins. Setup does the first when you answered yes to its question about the fleet's secrets.
 
 - **Set the capacity yourself.** Each automated session and assistant counts 1 there, and only while it works or waits for
   input. The
@@ -7046,7 +7078,7 @@ yours (as for the pool's entry).
 A session on a mini can run a deployment itself, with keys from a Bitwarden collection that a
 read-only "fleet" account can see, even with the laptop off:
 `pooltime secrets run Deploy -- ./deploy.sh`. Give the fleet server the fleet account's login
-once, and every Mac it serves takes it, with no setup step there:
+once, and every Mac you allowed it when setting it up takes it:
 
 ```sh
 pooltime server secrets-login set              # on the fleet server (hidden prompts, or --stdin)
@@ -7054,7 +7086,7 @@ pooltime server secret allow-adopt mini-1      # or let mini-1 send the login it
 pooltime secrets share                         # ...on mini-1
 ```
 
-Each minute the agent of every macOS machine but a `light` one fetches it
+Each minute the agent of every Mac that [takes it](secrets.md) fetches it
 (`GET /fleet/v1/secrets/login`, machine tokens only, and only a machine whose last report says
 it takes the login; others get `403`) and saves it in
 `~/.pooltime/secrets/creds` as `pooltime secrets setup` would; the server's login wins over one
@@ -7440,7 +7472,7 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
 - **Join codes and tokens.** A join code is single-use and expires after 10 minutes. Joining
   exchanges it for a bearer token. The server stores codes and tokens only as SHA-256 hashes in
   `fleet.db` and compares them in constant time. Agents and views keep their token in `agent.toml`
-  or `view.toml`, mode 0600. `pooltime server revoke NAME` takes a token away on the next request.
+  or `view.toml`, mode 0600. [Renaming a machine](#renaming-a-machine) keeps its token. `pooltime server revoke NAME` takes a token away on the next request.
 - **Roles.**
   - `machine` (an agent): report its sessions, take commands.
   - `view`: list sessions and machines, follow live updates, start, stop, remove, pin, rename,

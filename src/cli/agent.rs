@@ -100,7 +100,8 @@ pub enum AgentCmd {
         adopt_memory: Option<Vec<String>>,
     },
     /// Change this machine's agent settings (applied the next time the agent starts, but
-    /// `--own-worktrees` and `--prompt-answers off` count from the next prompt on).
+    /// `--own-worktrees` and `--prompt-answers off` count from the next prompt on, and
+    /// `--fleet-login` within a minute).
     Set {
         /// Command that runs Claude Code here, as one quoted string split on whitespace, e.g.
         /// `--claude "env CLAUDE_CONFIG_DIR=/x claude"`.
@@ -187,6 +188,13 @@ pub enum AgentCmd {
         /// "Allow and Deny from a view" in docs/fleet.md.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         prompt_answers: Option<bool>,
+        /// Take the fleet server's Bitwarden login, which `pooltime secrets` needs here (`on`; it
+        /// replaces one typed here),
+        /// or keep the one this machine has (`off`). `auto` (the default) takes it on every Mac
+        /// but a `--role light` one and one set up without secrets. macOS only; counts within a
+        /// minute, with no restart. See docs/secrets.md.
+        #[arg(long, value_name = "on|off|auto", value_parser = parse_fleet_login)]
+        fleet_login: Option<FleetLogin>,
     },
     /// MCP servers the fleet server signs in to once for every machine (`pooltime server mcp`):
     /// sign one in again from here, list them, or choose whether this machine uses them
@@ -663,6 +671,32 @@ fn parse_role(s: &str) -> Result<crate::fleet::proto::MachineRole, String> {
         "heavy" => Ok(MachineRole::Heavy),
         "light" => Ok(MachineRole::Light),
         _ => Err("expected heavy or light".into()),
+    }
+}
+
+/// `--fleet-login`: `[secrets] fleet_login`, unset for `auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FleetLogin(Option<bool>);
+
+fn parse_fleet_login(s: &str) -> Result<FleetLogin, String> {
+    match s {
+        "on" => Ok(FleetLogin(Some(true))),
+        "off" => Ok(FleetLogin(Some(false))),
+        "auto" => Ok(FleetLogin(None)),
+        _ => Err("expected on, off or auto".into()),
+    }
+}
+
+/// What `agent set --fleet-login` says it did (`cfg` as saved).
+fn describe_fleet_login(cfg: &AgentConfig, os: &str, fleet_dir: &std::path::Path) -> &'static str {
+    if os != "macos" {
+        "the fleet's Bitwarden login doesn't come here: pooltime secrets works on macOS only"
+    } else if cfg.takes_secrets_login(os, fleet_dir) {
+        "the fleet's Bitwarden login comes here: within a minute, no restart needed, once the \
+         fleet server has one"
+    } else {
+        "the fleet's Bitwarden login doesn't come here (a copy already saved stays, no longer \
+         updated)"
     }
 }
 
@@ -2362,7 +2396,15 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let cfg = AgentConfig::load(&dir)?;
             let _instance = agent::instance::acquire(&dir)?;
             let cli = cfg.claude_cli();
-            agent::run(cfg, cli, shutdown_signal()).await?;
+            if agent::run(cfg, cli, shutdown_signal()).await? == agent::Ended::Renamed {
+                use std::os::unix::process::CommandExt;
+                crate::fleet::attach::host::hang_up_children();
+                // Run by hand, nobody would start it again.
+                let e = std::process::Command::new(crate::fsutil::current_bin()?)
+                    .args(std::env::args_os().skip(1))
+                    .exec();
+                return Err(e).context("starting the agent again");
+            }
             Ok(0)
         }
         AgentCmd::Set {
@@ -2384,6 +2426,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             peers,
             own_worktrees,
             prompt_answers,
+            fleet_login,
         } => {
             // From the read to the write: another `agent set` at once would otherwise write from what it
             // read before this one's change, and undo it.
@@ -2408,6 +2451,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             if let Some(on) = peers {
                 cfg.peers.enabled = on;
+            }
+            if let Some(FleetLogin(on)) = fleet_login {
+                cfg.secrets.fleet_login = on;
             }
             let new_repos: Vec<String> = repos.iter().map(|(n, _)| n.clone()).collect();
             let placing = role.is_some() || location.is_some() || capacity.is_some();
@@ -2509,6 +2555,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             if placing {
                 println!("{}", describe_placement(&cfg));
+            }
+            if fleet_login.is_some() {
+                println!("{}", describe_fleet_login(&cfg, std::env::consts::OS, &dir));
             }
             if let Some(on) = auto_respawn {
                 println!(
@@ -2966,7 +3015,9 @@ async fn run_launched(
             }
         }
     };
+    // Whatever it ended for, the launcher starts it again unless it is stopping itself.
     agent::run_launched(cfg, cli, Some(launched), ends).await?;
+    crate::fleet::attach::host::hang_up_children();
     Ok(0)
 }
 
@@ -2996,14 +3047,14 @@ fn secrets_off_login_note(
     }
     if cfg.takes_secrets_login(os, fleet_dir) {
         return (cfg.secrets.fleet_login != Some(true)).then_some(
-            "The fleet's Bitwarden login still comes here: to stop it too, set fleet_login = \
-             false under [secrets] in ~/.pooltime/fleet/agent.toml.",
+            "The fleet's Bitwarden login still comes here: to stop it too, run \
+             pooltime agent set --fleet-login off.",
         );
     }
     (cfg.secrets.fleet_login.is_none()).then_some(
         "This also stops the fleet's Bitwarden login coming here (a copy already saved stays, \
-         no longer updated). To keep taking it, set fleet_login = true under [secrets] in \
-         ~/.pooltime/fleet/agent.toml.",
+         no longer updated). To keep taking it, run pooltime agent set \
+         --fleet-login on.",
     )
 }
 
@@ -3078,7 +3129,7 @@ mod tests {
         .unwrap();
         let note = secrets_off_login_note(&c, "macos", d.path()).unwrap();
         assert!(
-            note.contains("also stops") && note.contains("fleet_login = true"),
+            note.contains("also stops") && note.contains("--fleet-login on"),
             "{note}"
         );
         c.secrets.fleet_login = Some(true);
@@ -3090,11 +3141,35 @@ mod tests {
         c.secrets.fleet_login = None;
         let note = secrets_off_login_note(&c, "macos", bare.path()).unwrap();
         assert!(
-            note.contains("still comes") && note.contains("fleet_login = false"),
+            note.contains("still comes") && note.contains("--fleet-login off"),
             "{note}"
         );
         // Never on Linux.
         assert_eq!(secrets_off_login_note(&c, "linux", d.path()), None);
+    }
+
+    #[test]
+    fn fleet_login_says_whether_the_login_comes_here() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.role = crate::fleet::proto::MachineRole::Light;
+        for (word, os, comes) in [
+            ("on", "macos", true),
+            ("on", "linux", false),
+            ("off", "macos", false),
+            ("auto", "macos", false),
+        ] {
+            c.secrets.fleet_login = parse_fleet_login(word).unwrap().0;
+            let said = describe_fleet_login(&c, os, d.path());
+            assert_eq!(
+                said.contains("login comes here"),
+                comes,
+                "{word} {os}: {said}"
+            );
+        }
+        c.role = crate::fleet::proto::MachineRole::Heavy;
+        assert!(describe_fleet_login(&c, "macos", d.path()).contains("login comes here"));
+        assert!(parse_fleet_login("true").is_err());
     }
 
     #[test]

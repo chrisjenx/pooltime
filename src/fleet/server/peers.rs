@@ -175,6 +175,13 @@ impl Recent {
         }
     }
 
+    pub fn rename_machine(&mut self, old: &str, new: &str) {
+        self.seen = std::mem::take(&mut self.seen)
+            .into_iter()
+            .map(|((m, p, s), at)| ((if m == old { new.to_owned() } else { m }, p, s), at))
+            .collect();
+    }
+
     /// Whether `machine` listed `session` in `profile` within [`RECENT_FOR`] of `now`.
     pub fn seen(&self, machine: &str, profile: &str, session: &str, now: Instant) -> bool {
         if session.is_empty() {

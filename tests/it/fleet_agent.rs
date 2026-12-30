@@ -1012,6 +1012,34 @@ async fn set_project_color_saves_colors_and_refuses_an_unknown_one() {
 }
 
 #[test]
+fn set_fleet_login_saves_it_and_auto_unsets_it() {
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    std::fs::create_dir_all(&fleet).unwrap();
+    let text =
+        "server = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"mini\"\ncert = \"/c\"\n";
+    std::fs::write(AgentConfig::path(&fleet), text).unwrap();
+    let set = |args: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.stdin(std::process::Stdio::null())
+            .env("POOLTIME_HOME", home.path())
+            .args(["agent", "set"])
+            .args(args);
+        procs::output(&mut c).status.success()
+    };
+    let now = || AgentConfig::load(&fleet).unwrap().secrets.fleet_login;
+    assert!(set(&["--role", "light", "--fleet-login", "on"]));
+    assert_eq!(now(), Some(true));
+    assert!(set(&["--capacity", "16"]));
+    assert_eq!(now(), Some(true), "left as it is by another change");
+    assert!(set(&["--fleet-login", "off"]));
+    assert_eq!(now(), Some(false));
+    assert!(set(&["--fleet-login", "auto"]));
+    assert_eq!(now(), None);
+    assert!(!set(&["--fleet-login", "yes"]));
+}
+
+#[test]
 fn set_prompts_edits_only_those_keys_and_says_when_they_count() {
     let home = tempfile::tempdir().unwrap();
     let fleet = home.path().join("fleet");

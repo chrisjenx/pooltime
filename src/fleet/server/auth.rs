@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::push::PushPrefs;
+use super::rename::RenameError;
 
 use crate::util::{now_secs, random_hex};
 
@@ -309,6 +310,19 @@ fn find_hash(candidates: &[String], needle: &str) -> Option<usize> {
     found
 }
 
+/// Whether `name` may join with `role`.
+fn check_name(role: Role, name: &str) -> anyhow::Result<()> {
+    if !valid_name(name) {
+        bail!("name must be 1-64 characters of letters, digits, `-`, `_` or `.`");
+    }
+    // `NAME.pooltime` is how `pooltime ssh` reaches machine NAME: a machine of that name
+    // would read as another's alias.
+    if role == Role::Machine && crate::fleet::ssh::alias_like(name) {
+        bail!("a machine name can't end in .pooltime (pooltime ssh uses NAME.pooltime)");
+    }
+    Ok(())
+}
+
 impl FleetAuth {
     pub fn open(path: &Path) -> anyhow::Result<FleetAuth> {
         if let Some(dir) = path.parent() {
@@ -374,6 +388,13 @@ impl FleetAuth {
             "CREATE TABLE IF NOT EXISTS join_hosts (
                  host TEXT PRIMARY KEY,
                  last_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS machine_renames (
+                 old TEXT NOT NULL,
+                 new TEXT NOT NULL,
+                 at INTEGER NOT NULL,
+                 done INTEGER NOT NULL,
+                 PRIMARY KEY (old, new)
              );",
         )?;
         Ok(FleetAuth {
@@ -408,14 +429,7 @@ impl FleetAuth {
         trust: CodeTrust<'_>,
         setup: Option<&str>,
     ) -> anyhow::Result<String> {
-        if !valid_name(name) {
-            bail!("name must be 1-64 characters of letters, digits, `-`, `_` or `.`");
-        }
-        // `NAME.pooltime` is how `pooltime ssh` reaches machine NAME: a machine of that name
-        // would read as another's alias.
-        if role == Role::Machine && crate::fleet::ssh::alias_like(name) {
-            bail!("a machine name can't end in .pooltime (pooltime ssh uses NAME.pooltime)");
-        }
+        check_name(role, name)?;
         let code = random_hex(16);
         let trust_col = match trust {
             CodeTrust::Pinned(fp) => fp.to_string(),
@@ -708,6 +722,90 @@ impl FleetAuth {
             params![name, role],
         )?;
         Ok(roles)
+    }
+
+    /// Call machine `old` `new`: its token and pool key stay and mean the new name from now on,
+    /// and so does all `fleet.db` holds of it.
+    pub fn rename_machine(&self, old: &str, new: &str) -> Result<(), RenameError> {
+        check_name(Role::Machine, new).map_err(|e| RenameError::Bad(e.to_string()))?;
+        if old == new {
+            return Err(RenameError::Bad(format!("it is called {new} already")));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let joined = |name: &str| {
+            tx.prepare(
+                "SELECT 1 FROM tokens WHERE name = ?1 AND role = 'machine' AND revoked_at IS NULL",
+            )?
+            .exists([name])
+        };
+        if !joined(old)? {
+            return Err(RenameError::Unknown(old.into()));
+        }
+        if joined(new)? {
+            return Err(RenameError::Taken(new.into()));
+        }
+        for sql in [
+            "UPDATE tokens SET name = ?2
+             WHERE name = ?1 AND role = 'machine' AND revoked_at IS NULL",
+            "UPDATE proxy_keys SET name = ?2 WHERE name = ?1 AND revoked_at IS NULL",
+            "UPDATE OR REPLACE machine_renames SET new = ?2 WHERE new = ?1",
+        ] {
+            tx.execute(sql, params![old, new])?;
+        }
+        // Used now, it would make a second machine of the old name.
+        tx.execute(
+            "DELETE FROM join_codes WHERE name = ?1 AND role = 'machine' AND used_at IS NULL",
+            [old],
+        )?;
+        super::rename::rename_rows(&tx, old, new)?;
+        tx.execute("DELETE FROM machine_renames WHERE old = new", [])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO machine_renames (old, new, at, done) VALUES (?1, ?2, ?3, 0)",
+            params![old, new, now_secs()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether the machine now called `name` was once `former`.
+    pub fn was_named(&self, name: &str, former: &str) -> bool {
+        self.conn()
+            .prepare("SELECT 1 FROM machine_renames WHERE old = ?1 AND new = ?2")
+            .and_then(|mut st| st.exists([former, name]))
+            .unwrap_or(false)
+    }
+
+    /// Former names of live machines that no machine has joined under since. What a process keeps
+    /// open since before the rename still goes by them.
+    pub fn former_names(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT r.old FROM machine_renames r
+             WHERE EXISTS (SELECT 1 FROM tokens t WHERE t.name = r.new AND t.role = 'machine'
+                           AND t.revoked_at IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM tokens t WHERE t.name = r.old AND t.role = 'machine'
+                               AND (t.created_at >= r.at OR t.revoked_at >= r.at))",
+        )?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Renames not everything followed yet, oldest first.
+    pub fn unfinished_renames(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut st =
+            conn.prepare("SELECT old, new FROM machine_renames WHERE done = 0 ORDER BY at")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn rename_finished(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE machine_renames SET done = 1 WHERE old = ?1 AND new = ?2",
+            [old, new],
+        )?;
+        Ok(())
     }
 
     /// Make `name`'s active view token an admin token, so the view it belongs to may also manage

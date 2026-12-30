@@ -19,6 +19,7 @@ pub mod push;
 pub mod registry;
 pub mod remote_update;
 pub mod removals;
+pub mod rename;
 pub mod rollout;
 pub mod routes;
 pub mod ssh;
@@ -621,7 +622,7 @@ impl FleetState {
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
         registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
         registry.advertise(crate::fleet::proto::server_capability::PROMPT_ANSWERS);
-        Arc::new(FleetState {
+        let state = Arc::new(FleetState {
             rollout: Mutex::new(rollout),
             started: Instant::now(),
             remote_update,
@@ -655,7 +656,9 @@ impl FleetState {
             #[cfg(test)]
             peer_clock: Mutex::new(None),
             fleet_starts: Mutex::default(),
-        })
+        });
+        state.finish_renames();
+        state
     }
 
     /// The time the peer-send limiter reads: `now`, but in a test that holds the clock, that one.
@@ -783,10 +786,21 @@ impl FleetState {
     /// The cleanup times `config.toml` sets for `machine`, as it is now; `None` when that can't be
     /// told.
     pub fn cleanup_times(&self, machine: &str) -> Option<crate::fleet::proto::CleanupTimes> {
+        // Before the file: a rename that ends in between has moved them there.
+        let renames = self.auth.unfinished_renames().ok()?;
         self.refresh_weights();
         let f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
-        let one = f.machines()?.get(machine);
-        Some(one.map(|m| m.cleanup.valid()).unwrap_or_default())
+        let all = f.machines()?;
+        // They still stand under the name it had.
+        let under_old = |(old, new): &(String, String)| new == machine && all.contains_key(old);
+        if renames.iter().any(under_old) {
+            return None;
+        }
+        Some(
+            all.get(machine)
+                .map(|m| m.cleanup.valid())
+                .unwrap_or_default(),
+        )
     }
 
     /// Start sending push notifications for session changes, when `[fleet.push]` is on and its
@@ -852,16 +866,19 @@ impl FleetState {
     /// Drop machines whose machine token was revoked (`pooltime server revoke` writes the
     /// database from another process) from the snapshot. Returns whether any went.
     pub fn forget_revoked(self: &Arc<Self>) -> bool {
-        let live = match self.auth.active_names(Role::Machine) {
-            Ok(live) => live,
-            Err(e) => {
-                tracing::warn!("listing live machine tokens failed: {e:#}");
-                return false;
+        // An old copy kept on a machine that left: nothing there to remove any more.
+        self.forget_kept_on_gone();
+        let gone = {
+            let mut registry = self.registry();
+            // Read with the registry held: a rename changes both at once.
+            match self.auth.active_names(Role::Machine) {
+                Ok(live) => registry.retain_machines(|name| live.contains(name)),
+                Err(e) => {
+                    tracing::warn!("listing live machine tokens failed: {e:#}");
+                    return false;
+                }
             }
         };
-        // An old copy kept on a machine that left: nothing there to remove any more.
-        self.forget_kept_on_gone(&live);
-        let gone = self.registry().retain_machines(|name| live.contains(name));
         if gone {
             self.bump();
         }

@@ -131,6 +131,8 @@ pub struct Shared {
     shells: Shells,
     /// The launcher that started this agent, when one did.
     launched: Option<Arc<Launched>>,
+    /// What the server last called this machine ([`super::rename`]).
+    name: tokio::sync::watch::Sender<String>,
 }
 
 type DowngradeHook = Box<dyn Fn() + Send + Sync>;
@@ -189,6 +191,18 @@ impl Shared {
         }
     }
 
+    /// A report's answer called this machine `name`.
+    pub fn name_heard(&self, name: String) {
+        self.name.send_replace(name);
+    }
+
+    /// What the server calls this machine, once that isn't `known`.
+    pub async fn called(&self, known: &str) -> String {
+        let mut rx = self.name.subscribe();
+        let name = rx.wait_for(|n| !n.is_empty() && n != known).await;
+        name.map(|n| n.clone()).unwrap_or_default()
+    }
+
     /// What the inference relay counts its requests in.
     pub fn relayed(&self) -> &InFlight {
         &self.relayed
@@ -232,16 +246,17 @@ impl Shared {
         held
     }
 
-    /// When a restart may go ahead, by the rules of an update ([`hold`]; `since`: when it first had
-    /// to wait): new relayed requests are held until the answer is dropped. Else why it waits.
+    /// When a restart may go ahead, by the rules of an update ([`hold`]; `turns`: session turns
+    /// count, `since`: when it first had to wait): new relayed requests are held until the answer is dropped. Else why it waits.
     pub(crate) async fn quiet(
         &self,
+        turns: bool,
         since: &mut Option<Instant>,
     ) -> Result<impl Drop + '_, String> {
         if self.fleet().is_none() {
             return Err("the server hasn't answered yet".into());
         }
-        if let Some(why) = hold(self.busy(false), since) {
+        if let Some(why) = hold(self.busy_with(turns, true), since) {
             return Err(why);
         }
         // As in an update: a turn that starts during this wait is held in the relay.
@@ -1999,15 +2014,18 @@ mod tests {
     async fn a_restart_waits_for_turns_but_not_for_ever() {
         let shared = Shared::default();
         let mut since = None;
-        assert!(shared.quiet(&mut since).await.is_err(), "no answer yet");
+        assert!(
+            shared.quiet(true, &mut since).await.is_err(),
+            "no answer yet"
+        );
         shared.heard(None);
         shared.listed(&[busy_session()]);
-        let why = shared.quiet(&mut since).await.err().unwrap();
+        let why = shared.quiet(true, &mut since).await.err().unwrap();
         assert!(why.contains("1 session turn"), "{why}");
         since = Instant::now().checked_sub(MAX_DEFER);
-        assert!(shared.quiet(&mut since).await.is_ok());
+        assert!(shared.quiet(true, &mut since).await.is_ok());
         shared.listed(&[]);
-        assert!(shared.quiet(&mut None).await.is_ok());
+        assert!(shared.quiet(true, &mut None).await.is_ok());
     }
 
     #[tokio::test]

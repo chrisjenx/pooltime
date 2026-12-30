@@ -712,12 +712,13 @@ impl AgentConfig {
     /// This machine takes the fleet server's Bitwarden login (`os`: `std::env::consts::OS`;
     /// `pooltime secrets` is macOS only; `fleet_dir`: where agent.toml is). Unset: every Mac but
     /// a light one, and but one whose setup left secrets off (`--no-secrets`: its marker there
-    /// with no `secrets_profile`).
+    /// with no `secrets_profile`), or couldn't ask yet.
     pub fn takes_secrets_login(&self, os: &str, fleet_dir: &std::path::Path) -> bool {
         os == "macos"
             && self.secrets.fleet_login.unwrap_or_else(|| {
                 let opted_out = self.share.secrets_profile.is_empty()
-                    && fleet_dir.join(SETUP_SECRETS_MARK).exists();
+                    && fleet_dir.join(SETUP_SECRETS_MARK).exists()
+                    || fleet_dir.join(SETUP_ASK_MARK).exists();
                 self.role != crate::fleet::proto::MachineRole::Light && !opted_out
             })
     }
@@ -725,6 +726,9 @@ impl AgentConfig {
 
 /// What the setup script leaves beside agent.toml once it decided about secrets for the machine.
 pub const SETUP_SECRETS_MARK: &str = "setup-secrets.done";
+
+/// What it leaves there while the owner still has to be asked about them (no terminal).
+pub const SETUP_ASK_MARK: &str = "setup-login.ask";
 
 /// `[uploads]`: files a view uploads into a session's folder (`docs/fleet.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1600,6 +1604,10 @@ mod tests {
         c.secrets.fleet_login = None;
         std::fs::remove_file(fd.join(SETUP_SECRETS_MARK)).unwrap();
         assert!(!c.takes_secrets_login("linux", fd));
+        // Setup had nobody to ask.
+        std::fs::write(fd.join(SETUP_ASK_MARK), "").unwrap();
+        assert!(!c.takes_secrets_login("macos", fd));
+        std::fs::remove_file(fd.join(SETUP_ASK_MARK)).unwrap();
         c.role = MachineRole::Light;
         assert!(!c.takes_secrets_login("macos", fd));
         c.secrets.fleet_login = Some(true);

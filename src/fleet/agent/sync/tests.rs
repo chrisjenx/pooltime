@@ -2794,12 +2794,17 @@ fn edit_settings(f: &Fx, i: usize, change: impl FnOnce(&mut Value)) {
     );
 }
 
-/// Take the guard's newest rule out, as before the update that brought it (or by its owner).
+/// Take the guard's newest rule out, as its owner does.
 fn drop_newest_rule(f: &Fx, i: usize) {
+    drop_rule(f, i, "soft_deny", "pooltime agent set --fleet-login");
+}
+
+/// Take the rule out of `list` whose text has `part`.
+fn drop_rule(f: &Fx, i: usize, list: &str, part: &str) {
     edit_settings(f, i, |v| {
-        let l = v["autoMode"]["allow"].as_array_mut().unwrap();
+        let l = v["autoMode"][list].as_array_mut().unwrap();
         let n = l.len();
-        l.retain(|r| !r.as_str().unwrap().starts_with("Piping a key's value"));
+        l.retain(|r| !r.as_str().unwrap().contains(part));
         assert!(l.len() < n);
     });
 }
@@ -2814,11 +2819,12 @@ fn guard_pass(f: &Fx, i: usize, locals: Option<&[String]>) {
     guard::refresh_file(&settings_at(f, i), &fleet, &guard::tests::BY).unwrap();
 }
 
-/// Two machines in step, with all the guard but its newest rule, as an older pooltime left it.
+/// Two machines in step, with all the guard but its two newest rules (one names the laptop), as an older pooltime left it.
 fn guarded_pair(f: &Fx) -> (Engine, Engine) {
     write(&settings_at(f, 0), "{}");
     crate::secrets::guard::install(&settings_at(f, 0)).unwrap();
     drop_newest_rule(f, 0);
+    drop_rule(f, 0, "allow", "Piping a key's value");
     edit_settings(f, 0, |v| {
         v.as_object_mut()
             .unwrap()
@@ -2827,7 +2833,7 @@ fn guarded_pair(f: &Fx) -> (Engine, Engine) {
     let (mut a, mut b) = (engine(f, 0, true), engine(f, 1, false));
     pass(f, &mut a);
     pass(f, &mut b);
-    assert_eq!(guard_have(f, 1), crate::secrets::guard::TOTAL - 1);
+    assert_eq!(guard_have(f, 1), crate::secrets::guard::TOTAL - 2);
     (a, b)
 }
 

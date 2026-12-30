@@ -280,7 +280,7 @@ pub async fn watch(updates: Arc<Shared>, auto_update: bool, pooltime_home: PathB
             crate::release::try_lock(bin.parent().unwrap_or(Path::new("/")), &fleet)
         });
         if let Ok(Some(_lock)) = lock {
-            match updates.quiet(&mut since).await {
+            match updates.quiet(true, &mut since).await {
                 Ok(_held) => {
                     tracing::info!("moving the agent's service onto the launcher: it restarts");
                     let (j, p) = (job.clone(), paths.clone());

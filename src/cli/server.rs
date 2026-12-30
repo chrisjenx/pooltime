@@ -390,9 +390,9 @@ pub struct SetupArgs {
     /// Claude settings, memory and MCP servers through this server as a joining machine.
     #[arg(long)]
     pub no_share: bool,
-    /// Leave secrets delivery off. By default every machine but a `light` one gets this
-    /// server's secrets (`pooltime server secret`) in the profile it serves, and its Bitwarden
-    /// login (`pooltime server secrets-login`); off, agent.toml gets `fleet_login = false`.
+    /// Leave the fleet's secrets off, without asking. By default setup on a Mac asks whether it
+    /// may use them: this server's Bitwarden login (`pooltime server secrets-login`) and, but on
+    /// a `light` one, its secrets (`pooltime server secret`) in the profile the machine serves.
     #[arg(long)]
     pub no_secrets: bool,
 }
@@ -1482,7 +1482,7 @@ fn add(
             crate::fleet::setup::one_liner(&url, &secret, spki, name)
         );
         eprintln!("the link is the join secret until the machine joins: paste it with the leading space, which keeps it out of shell history (bash with HISTCONTROL=ignorespace, zsh with HIST_IGNORE_SPACE)");
-        eprintln!("before `| sh` you can add POOLTIME_SETUP_YES=1 (approve the sudo step), POOLTIME_SETUP_NO_SERVICE=1 (skip the service), POOLTIME_SETUP_NO_BREW=1 (no Homebrew: pooltime goes into ~/.local/bin), POOLTIME_SETUP_NO_SHARE=1 (no config sync) or POOLTIME_SETUP_NO_SECRETS=1 (no secrets)");
+        eprintln!("before `| sh` you can add POOLTIME_SETUP_YES=1 (approve the sudo step), POOLTIME_SETUP_NO_SERVICE=1 (skip the service), POOLTIME_SETUP_NO_BREW=1 (no Homebrew: pooltime goes into ~/.local/bin), POOLTIME_SETUP_NO_SHARE=1 (no config sync), POOLTIME_SETUP_NO_SECRETS=1 (no secrets) or POOLTIME_SETUP_SECRETS=1 (the fleet's secrets, without asking)");
         eprintln!("or from an admin view: {}", onboard_hint(name, setup));
     }
     Ok(())
