@@ -125,8 +125,8 @@ class Pane(unittest.TestCase):
     def test_a_sessions_question_takes_an_answer_here(self):
         self.s.ask("Which card?", ["Compact", "Graph"], 2, "less to read", who="board", key="b:needs:x")
         self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c:toolu_1:0")
-        presses = lambda: [x["press"].get("answer") for x in screen(self.s, 80) if x.get("press")]  # noqa: E731
-        self.assertEqual(presses()[:2], ["Q1: 1", "Q1: 2"])  # the open question itself is no stop
+        presses = lambda: [x["press"].get("answer") for x in screen(self.s, 80) if x.get("press") and not x["press"].get("mouse")]  # noqa: E731
+        self.assertEqual(presses()[:2], ["Q1: 1", "Q1: 2"])  # the open question's first line is for the mouse only
         self.s.turn_to("Q2")
         self.assertTrue({"Q1: 1", "Q2: 1"} <= set(presses()))  # the first stays open, and an open dialog's options can be picked too
         self.assertIn("kept here until", text(screen(self.s, 80)))
@@ -259,7 +259,71 @@ class Pane(unittest.TestCase):
         self.s.ask("New?", ["A"])
         self.assertIsNone(self.s.current())  # they closed all: nothing opens by itself
         self.s.looks_anew()
+        self.assertEqual(self.s.current()["id"], "Q2")  # the new one, never the one they closed
+
+    def test_every_open_question_says_how_it_closes_and_closes_by_its_first_line(self):
+        self.s.write("settings.json", {"title": "shop", "answers": True, "doors": True})
+        for n in (1, 2, 3):
+            self.s.ask(f"Which {n}?", ["A", "B"] if n < 3 else [])
+        self.s.ask("There?", ["A"], who="cart", key="c3:toolu_1:0", more={"there": True})
+        self.s.ask("Kept?", ["A", "B"], who="cart", key="c4:toolu_1:0")
+        self.s.hold("Q5", "B")
+        for qid in ("Q2", "Q3", "Q4"):
+            self.s.turn_to(qid)
+        for columns in (24, 78):
+            seen = screen(self.s, columns, ["held:Q5"])
+            self.assertEqual([r["shut"] for r in seen if "shut" in r], ["Q1", "Q2", "Q3", "Q4", "held:Q5"])
+            for r in seen:
+                if "shut" in r:
+                    self.assertIn(r["shut"], (r["press"].get("turn"), r["press"].get("open")))
+            rows = [r for r in seen if "close" in r.get("press", {})]
+            self.assertEqual([r["press"]["close"] for r in rows], ["Q1", "Q2", "Q3", "Q4", "held:Q5"])
+            self.assertTrue(all("Close" in text([r]) for r in rows))
+            self.assertIn("esc: close", " ".join(text(seen).split()) if columns > 60 else "esc: close")
+            self.assertTrue(all(width("".join(x["t"] for x in r["p"])) <= columns for r in seen), text(seen))
+
+    def test_a_closed_question_stays_closed_and_unanswered(self):
+        for n in (1, 2, 3):
+            self.s.ask(f"Which {n}?", ["A", "B"])
+        was = self.s.read("questions.json", [])
+        self.s.shut("Q1")
+        self.s.shut("Q1")  # said twice it doesn't open again
+        for _ in range(3):
+            seen = screen(self.s, 78)
+        self.assertEqual([r for r in seen if "shut" in r or "answer" in r.get("press", {})], [])
+        self.assertIn("esc: back", text(seen))
+        self.assertIn("3 questions waiting", text(seen))
+        self.assertEqual(self.s.read("questions.json", []), was)
+        self.assertIsNone(self.s.current())
+        self.s.press("1")  # a number typed now answers nothing
+        self.assertEqual(self.s.pressed(), [])
+        self.s.turn_to("Q2")
+        self.s.press("1")  # nor does it come back when they have answered another
+        self.assertEqual(self.s.current()["id"], "Q3")
+        self.s.shut("Q3")
+        self.s.looks_anew()  # or when they come back to the session
+        self.assertIsNone(self.s.current())
+        self.s.ask("New?", ["A"])
+        self.s.looks_anew()
+        self.assertEqual(self.s.current()["id"], "Q4")
+        self.s.turn_to("Q1")  # they can open it again themselves
         self.assertEqual(self.s.current()["id"], "Q1")
+
+    def test_closing_one_leaves_the_others_open_and_one_that_ended_goes(self):
+        for n in (1, 2, 3):
+            self.s.ask(f"Which {n}?", ["A", "B"])
+        self.s.turn_to("Q2")
+        self.s.shut("Q3")  # it isn't open
+        self.assertEqual((self.s.current()["id"], self.s.placed()["also"]), ("Q2", ["Q1"]))
+        self.s.shut("Q2")
+        self.assertEqual((self.s.current()["id"], self.s.placed()["also"]), ("Q1", []))
+        asked = self.s.read("questions.json", [])
+        asked[0].update(open=False, settled="x", answered_at=now())
+        self.s.write("questions.json", asked)
+        self.assertEqual([r["shut"] for r in screen(self.s, 78) if "shut" in r], ["Q1"])
+        self.s.shut("Q1")
+        self.assertNotIn("Which 1?", text(screen(self.s, 78)))
+        self.assertEqual(self.s.current()["id"], "Q3")
 
     def test_a_question_stands_there_as_it_was_written(self):
         said = ("Almost there: one wrong setting. \"Denver\" arrives as \"Dnv\".\n\nOpen the rule and set these three fields:\n1. Method: Remove\n"

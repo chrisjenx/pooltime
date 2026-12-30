@@ -338,6 +338,8 @@ def main():
         store.press(plain[0])
     elif command == "turn":
         store.turn_to(plain[0])
+    elif command == "shut":
+        store.shut(plain[0])
     elif command == "anew":
         store.looks_anew()
     elif command == "copied":

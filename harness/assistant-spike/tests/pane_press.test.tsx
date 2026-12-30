@@ -1,8 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 
+import { toShut } from '../hooks/register' // run it in a copy of the plugin, in `hooks/`
+
 const PANE = {
   plugin: 'crew', component: 'Pane', requestId: 'list', surface: 'terminal',
-  props: { title: 'List', isFocused: true, bodyColumns: 78, placement: 'dock', scroll: { offset: 0, bodyRows: 0 }, view: {} },
+  props: { title: 'List', isFocused: true, bodyColumns: 78, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
 } as const
 const LINES = [
   { p: [{ t: '' }, { t: 'Open it' }, { t: '  ✦ my pick' }], press: { answer: 'Q1: 1', key: '1' } },
@@ -71,4 +73,69 @@ test('a question that has just come up is not answered by a press meant for the 
   expect(sent).toEqual(['Q1: 1', 'Q2: 1'])
 })
 
-// Going in with the down key and moving with the arrows can't be raised here: tried in a real session.
+// A list that behaves as `asks` does: two questions, Q1 open by itself.
+const listed = async ($: any, on: any) => {
+  const open = new Set(['Q1'])
+  const ran: string[] = [], sent: string[] = []
+  const rows = () =>
+    ['Q1', 'Q2'].flatMap(q => [
+      { p: [{ t: open.has(q) ? '▾ ' : '▸ ' }, { t: `Which ${q}?` }], press: { turn: q }, ...(open.has(q) ? { top: q, shut: q } : {}) },
+      ...(open.has(q) ? [{ p: [{ t: 'Yes' }], press: { answer: `${q}: 1` } }, { p: [{ t: '▴ Close' }], press: { close: q } }] : []),
+    ])
+  on('env.get', () => ({ value: '/x' }))
+  on('process.run', (_: any, e: any) => {
+    const [, what, id] = e.argv
+    if (what !== 'pane') ran.push(`${what} ${id}`)
+    if (what === 'shut' || (what === 'turn' && open.has(id))) open.delete(id)
+    else if (what === 'turn') open.add(id)
+    return { value: { exitCode: 0, stdout: JSON.stringify(rows()), stderr: '' } }
+  })
+  on('clock.every', () => ({ value: {} }))
+  on('clock.after', () => ({ value: {} }))
+  on('command.register', () => ({ value: { command: 'pane' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.focus', () => ({}))
+  on('ui.scroll', () => ({}))
+  on('prompt.read', () => ({ value: { text: '' } }))
+  on('prompt.submit', (_: any, e: any) => (sent.push(e.text), { text: e.text }))
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  return { open, ran, sent, ui: await $.ui.mount(PANE) }
+}
+
+test('a press on its first line or on Close closes it unanswered, a double click only opens', async ($, on) => {
+  const { open, ran, sent, ui } = await listed($, on)
+  await ui.press({ key: 'Q1' })
+  expect([...open]).toEqual([])
+  expect(await ui.find({ type: 'Text', text: /Close/ })).toBe(undefined)
+  await wait(400)
+  await ui.press({ key: 'Q1' })
+  await ui.press({ key: 'Q1' })
+  expect([...open]).toEqual(['Q1'])
+  await wait(400)
+  await ui.press({ key: 'close:Q1' })
+  expect([...open]).toEqual([])
+  expect(ran).toEqual(['shut Q1', 'turn Q1', 'shut Q1'])
+  expect(sent).toEqual([])
+})
+
+const row = (press: any, shut?: string) => ({ p: [{ t: 'x' }], press, ...(shut ? { shut } : {}) })
+const TWO = [row({ turn: 'Q1' }, 'Q1'), row({ answer: 'Q1: 1' }), row({ turn: 'Q12', mouse: 1 }, 'Q12'), row({ answer: 'Q12: 1', key: '1' }), row({ turn: 'Q3' })]
+
+test('esc closes the open question they are at, else the one with the keys, and is let through when none is open', async () => {
+  expect(toShut(TWO, 'Q1: 1')).toBe('Q1')
+  expect(toShut(TWO, 'Q12: 1')).toBe('Q12')
+  for (const at of ['', 'Q3', 'R1', 'sessions']) expect(toShut(TWO, at)).toBe('Q12')
+  expect(toShut([row({ turn: 'Q3' }), row({ open: 'held:Q4' }, 'held:Q4'), row({ answer: 'Q4: 1' })], 'Q4: 1')).toBe('held:Q4')
+  expect(toShut([row({ turn: 'Q3' })], 'Q3')).toBe(undefined)
+})
+
+test('at the prompt esc closes it from an empty line and from words for it, and stays what it is over a draft', async () => {
+  const at = (text: string) => toShut(TWO, '', text)
+  expect(at('')).toBe('Q12')
+  expect(at('Q1: maybe green')).toBe('Q1')
+  expect(at('Q3: not open')).toBe(undefined)
+  expect(at('and one more thing')).toBe(undefined)
+})
+
+// Going in with the down key, moving with the arrows and esc itself can't be raised here: tried in a real session.

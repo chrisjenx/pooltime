@@ -23,15 +23,33 @@ let changed = 0 // when what can be pressed was last another
 let ring = '' // the choice they are at
 let room = 0 // the rows the pane has now
 let entered = 0 // when Enter was last pressed
+let folded = 0 // when a press last opened or closed something
+let asked = 0 // how often the list was asked for
+let drawn = 0 // which of those is the one shown
 
-const keyOf = (x: Press) => (x.turn ?? x.open ?? x.copy ?? x.answer ?? x.fill ?? x.submit)!
+const keyOf = (x: Press) => (x.turn ?? x.open ?? (x.close && `close:${x.close}`) ?? x.copy ?? x.answer ?? x.fill ?? x.submit)!
 
 const reach = (lines: Line[]) => {
-  const presses = lines.flatMap(l => (l.press && !l.press.link ? [l.press] : []))
+  const presses = lines.flatMap(l => (l.press && !l.press.link && !l.press.mouse ? [l.press] : []))
   const keyed = presses.filter(x => x.key)
   // the ring starts on the first answer of the question that is open
   const first = keyed.find(x => x.answer) ?? keyed[0] ?? presses.find(x => x.here) ?? presses.find(x => x.submit) ?? presses[0]
-  return { stops: presses.map(keyOf), first: first && keyOf(first), last: keyed.length ? keyOf(keyed[keyed.length - 1]!) : undefined }
+  const end = lines.findIndex(l => l.press && l.press === keyed[keyed.length - 1])
+  const last = keyed.length ? lines.slice(end).find(l => l.press?.close)?.press ?? keyed[keyed.length - 1] : undefined // how to close it is in view too
+  return { stops: presses.map(keyOf), first: first && keyOf(first), last: last && keyOf(last) }
+}
+
+// Esc closes the open question they are at, else the one that has the keys, else the last one open. At the prompt too: one that opened by itself
+// never had the keys, nor has one they clicked. There a draft for the chat keeps esc what it is; their own words for a question belong to that
+// question. While a turn runs it closes first and stops the turn at the next press: a turn stopped by mistake is lost, a question closed is not.
+const open = (lines: Line[]) => lines.flatMap(l => (l.shut ? [l.shut] : []))
+const about = (key = '') => /^(?:held:|whole:|close:)*(Q\d+)(?=$|:)/.exec(key)?.[1]
+const OWN = /^(Q\d+): ?/
+export const toShut = (lines: Line[], at: string, draft = '') => {
+  const all = open(lines)
+  const of = (q?: string) => q && all.find(x => about(x) === q)
+  if (draft) return of(OWN.exec(draft)?.[1]) || undefined
+  return of(about(at)) || of(about(reach(lines).first)) || all[all.length - 1]
 }
 
 const see = ($: EngineInterface, to: 'start' | 'end' | { key: string }, block?: 'start') => $.ui.scroll({ to, in: PANE, block }).catch(() => {})
@@ -69,6 +87,16 @@ const stay = async ($: EngineInterface, was: string[], stops: string[]) => {
   await move($, stops.includes(ring) ? ring : stops.includes(over) ? over : stops[Math.min(stops.length - 1, Math.max(0, was.indexOf(ring)))]!)
 }
 
+// Closed, it is a line of the list again, unanswered, and the ring stands on it.
+const shut = async ($: EngineInterface, id: string) => {
+  if (id.startsWith('held:')) await update($, shown, was => ({ ...was, opened: was.opened.filter(o => o !== id) }))
+  else await $.process.run([`${$.plugin.root}/bin/asks`, 'shut', id])
+  await load($)
+  if (!reach((await read($, shown)).lines).stops.includes(id)) return // one that ended is gone
+  if (focused) await move($, id)
+  await see($, { key: id })
+}
+
 const means = (answer: string): 'nothing' | 'mark' | 'answer' => {
   const now = Date.now()
   if (now - sent < TWICE) return 'nothing' // the next question has moved up under the pointer
@@ -83,6 +111,7 @@ const means = (answer: string): 'nothing' | 'mark' | 'answer' => {
 }
 
 const load = async ($: EngineInterface) => {
+  const nth = ++asked
   try {
     const { columns, rows, opened } = await read($, shown)
     const ran = await $.process.run([`${$.plugin.root}/bin/asks`, 'pane', `${columns}x${rows}`, ...opened])
@@ -91,6 +120,8 @@ const load = async ($: EngineInterface) => {
     const next = reach(lines).stops
     let stops: string[] = []
     // a slower redraw from before the last click must not undo it
+    if (nth < drawn) return
+    drawn = nth
     await update($, shown, was => {
       stops = reach(was.lines).stops
       if (JSON.stringify(was.opened) !== JSON.stringify(opened)) return was
@@ -206,6 +237,27 @@ export const register: Register = on => {
     return {}
   })
 
+  // Esc closes the open question; with none open it goes back to the chat, as the engine has it.
+  on('ui.key', { component: 'Pane', requestId: PANE, key: 'escape' }, async ($, e, next) => {
+    const id = mine && !e.ctrl && !e.shift && !e.meta && toShut((await read($, shown)).lines, ring)
+    if (!id) return next(e)
+    used = Date.now()
+    void shut($, id) // not waited for: a key has 50 ms
+    return {}
+  })
+
+  on('ui.key', { component: 'Prompt', key: 'escape' }, async ($, e, next) => {
+    if (!mine || e.ctrl || e.shift || e.meta) return next(e)
+    const { lines } = await read($, shown)
+    if (!open(lines).length) return next(e)
+    const [{ text }, panes] = await Promise.all([$.prompt.read(), $.ui.panes()])
+    const id = toShut(lines, '', text)
+    if (!id || !panes.some(x => x.id === PANE && x.isShown)) return next(e)
+    if (!text.replace(OWN, '').trim() && text) void $.prompt.fill({ text: '' }) // words of theirs stay
+    void shut($, id)
+    return {}
+  })
+
   on('session.attach', async ($, e, next) => {
     used = 0
     there = Date.now()
@@ -239,9 +291,29 @@ export const register: Register = on => {
     const rows = Math.floor(e.props.scroll.bodyRows)
     room = rows
     // a long draft or a dialog under it makes it lower and higher again: what they read must not fold or unfold by that, only when they come in or open one
-    if (columns !== now.columns || !now.rows || (!used && rows > now.rows)) void update($, shown, was => ({ ...was, columns, rows })).then(() => load($))
+    if (columns !== now.columns || !now.rows || (!used && rows > now.rows)) $.clock.after(0, () => void update($, shown, was => ({ ...was, columns, rows })).then(() => load($)))
 
     const { first } = reach(now.lines)
+    const fold = async (what: Press) => {
+      used = Date.now()
+      const id = (what.close ?? what.turn ?? what.open)!
+      if (open((await read($, shown)).lines).includes(id)) return shut($, id)
+      if (what.turn) {
+        await $.process.run([`${$.plugin.root}/bin/asks`, 'turn', id])
+        await load($)
+        return toStart($)
+      }
+      if (what.close) return
+      await update($, shown, was => ({
+        ...was,
+        opened: was.opened.includes(id) ? was.opened.filter(o => o !== id) : [...was.opened, id],
+      }))
+      await load($)
+      if (id.startsWith('whole:')) {
+        const top = topOf((await read($, shown)).lines.find(l => l.top === id.slice(6)))
+        if (top) await see($, { key: top }, 'start') // all of a long question: read from its first row
+      }
+    }
     const press = async (what: Press, surface?: RenderSurface) => {
       const byEnter = Date.now() - entered < 200
       entered = 0
@@ -251,23 +323,10 @@ export const register: Register = on => {
         $.ui.toast(isCopied ? "Copied. Nothing new to paste? Select the command's lines." : "Can't copy from here: select the command's lines.")
         if (isCopied && what.of) await $.process.run([`${$.plugin.root}/bin/asks`, 'copied', what.of])
         await load($)
-      } else if (what.turn) {
-        used = Date.now()
-        await $.process.run([`${$.plugin.root}/bin/asks`, 'turn', what.turn])
-        await load($)
-        await toStart($)
-      } else if (what.open) {
-        used = Date.now()
-        const id = what.open
-        await update($, shown, was => ({
-          ...was,
-          opened: was.opened.includes(id) ? was.opened.filter(o => o !== id) : [...was.opened, id],
-        }))
-        await load($)
-        if (id.startsWith('whole:')) {
-          const top = topOf((await read($, shown)).lines.find(l => l.top === id.slice(6)))
-          if (top) await see($, { key: top }, 'start') // all of a long question: read from its first row
-        }
+      } else if (what.close || what.turn || what.open) {
+        if (Date.now() - folded < TWICE) return // a double click is one
+        folded = Date.now()
+        await fold(what)
       } else if (what.fill) {
         const draft = (await $.prompt.read()).text // what the person had typed stays, after it
         await $.prompt.fill({ text: what.fill + draft.replace(/^Q\d+: /, '') })

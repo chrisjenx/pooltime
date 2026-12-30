@@ -201,7 +201,8 @@ class Pane:
             out.append(line(p(f"{'▾' if whole else '▸'} Sessions {len(sessions)}", dim=True), open="sessions"))
             out += [self.door(s["name"], "    " + ("● " if s["active"] else "○ ")) for s in sessions] if whole else []
         out += self.learning() if self.data["stages"] else []
-        out += [line(), line(p("  " + cut("↓ on an empty line: into this list · ↑ ↓ enter" + (f" 1-{min(9, len(self.at['options']) + 1)}" if self.at and not self.at.get("there") else "") + (" c" if self.at and self.at.get("command") else "") + " · esc: back", self.columns - 2), dim=True))]
+        shut = any("shut" in x for x in out)
+        out += [line(), line(p("  " + cut("↓ on an empty line: into this list · ↑ ↓ enter" + (f" 1-{min(9, len(self.at['options']) + 1)}" if self.at and not self.at.get("there") else "") + (" c" if self.at and self.at.get("command") else "") + (" · esc: close the question" if shut else " · esc: back"), self.columns - 2), dim=True))]
         return out
 
     def groups(self, still, used):
@@ -258,8 +259,9 @@ class Pane:
         """A question that ended without them keeps its rows for a while, so that nothing slides under their finger."""
         q = next(q for q in self.store.read("questions.json", []) if q["id"] == qid)
         was = self.question(q, whole)
-        said = was[0]["p"][1:-3 if q["who"] != "assistant" and self.wide and not whole else -2]  # between its mark and the gap, the session and the age
+        said = was[0]["p"][2:-3 if q["who"] != "assistant" and self.wide and not whole else -2]  # between its mark and the gap, the session and the age
         out = [line(p("  – ", dim=True), p("".join(x["t"] for x in said), dim=True), turn=qid, **({"here": 1} if qid == self.place["at"] else {}))]
+        out[0].update({"shut": qid} if whole else {})
         if not whole:
             return out + [line(p("".join(x["t"] for x in r["p"]), dim=True)) for r in was[1:]]
         why = f"answered in its session: {self.plain(q['answer'])}" if q.get("answer") else "no longer needed"
@@ -267,7 +269,7 @@ class Pane:
         return out + [line(p(" "))] * (len(was) - len(out) - 1) + [line()]
 
     def question(self, q, whole):
-        """`?` and one line for each; the one they are at, and those they opened, with all it takes to answer."""
+        """`?` and one line for each; the one they are at, and those they opened, with all it takes to answer. The first line opens it and closes it."""
         who, first, c = q["who"] if q["who"] != "assistant" else "", bool(self.at) and q["id"] == self.at["id"], self.columns
         there = f"in {cut(who, 20)} " if who and self.wide and not whole else ""
         if whole:
@@ -275,10 +277,12 @@ class Pane:
         else:
             body = [[(r, False)] for r in wrap(" ".join(q["text"].split()).partition("?")[0] + "?" * ("?" in q["text"]), c - 9 - width(there), 1 if self.wide else 2)]
         top, *more = body or [[]]
-        out = [line(*between([p("  ✓ ", GREEN) if q.get("held") else p("  ? ", AMBER, bold=True), *(p(t, bold=b) for t, b in top)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **(({"turn": q["id"], "here": 1} if q.get("there") else {}) if first else {"open": f"held:{q['id']}"} if q.get("held") else {"turn": q["id"]}))]  # the one they are at is no stop, but where none of its choices is one
+        # for the arrows the first line of the one they are at is no stop, but where none of its choices is one
+        press = {"open": f"held:{q['id']}"} if q.get("held") else {"turn": q["id"], **({} if not first else {"here": 1} if q.get("there") else {"mouse": 1})}
+        out = [line(*between([p("▾ " if whole else "▸ ", dim=True), p("✓ ", GREEN) if q.get("held") else p("? ", AMBER, bold=True), *(p(t, bold=b) for t, b in top)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **press)]
         if not whole:
             return out + [line(p("    " + r[0][0])) for r in more]
-        out[0]["top"] = q["id"]  # where reading starts
+        out[0].update(top=q["id"], shut=press.get("open") or q["id"])  # where reading starts, and what esc closes
         for row in more:
             out.append(row if isinstance(row, dict) else line(p("    "), *(p(t, bold=b) for t, b in row)) if row else line())
         out.append(line())
@@ -294,7 +298,8 @@ class Pane:
         if q.get("there"):  # said before the choices: as plain text they look like buttons that don't work
             out += [line(p("    " + r, AMBER)) for r in wrap("You can't pick this one here. Open its session and pick there:", c - 5, 3)]
             out.append(self.door(who or q["who"], "    ", "open "))
-        out += [*choices, line()]
+        words = ("Close, answer later" if c >= 40 and not q.get("held") else "Close") + (" · esc" if first or not self.at else "")
+        out += [*choices, line(p("    ▴  " + words, dim=True), close=out[0]["shut"]), line()]
         if q.get("why"):
             out += [line(p("    " + r, dim=True)) for r in wrap(("✦ " if q.get("pick") or not q["options"] else "") + q["why"], c - 5, 3)]
         if q.get("page"):
@@ -320,7 +325,7 @@ class Pane:
         ask = [] if "".join(bold.split()) == "".join(ask.split()) else laid(ask, self.columns - 9, (0, len(ask)))  # it stands in the part that shows
         hidden = sum(bool(r) for r in body) - len(short) - len(ask)
         # what comes in later, as the reason for a pick, stands under the choices and is not counted: it must not fold what they are reading
-        if len(body) + 1 + len(self.choices(q, True)) <= (self.rows or 45) or hidden < 4:
+        if len(body) + 2 + len(self.choices(q, True)) <= (self.rows or 45) or hidden < 4:
             return body
         if f"whole:{q['id']}" in self.opened:
             return [*short, line(p("    ▾ Show less", dim=True), open=f"whole:{q['id']}"), *body[len(short):]]
@@ -374,7 +379,7 @@ class Pane:
         half = (self.columns - 7) // 2
         said = cut(self.plain(q["held"]), max(half, self.columns - 7 - width(ask[0] + ask[1])))
         why = wrap(self.late(q), self.columns - 5, 3) if q.get("freed") or q.get("stuck") and not self.store.frees(q) else []
-        return [line(p("  ✓ ", GREEN), p(cut(ask[0] + ask[1], self.columns - 7 - width(said)), dim=True), p("  " + said), open=f"held:{q['id']}"), *(line(p("    " + r, dim=True)) for r in why)]
+        return [line(p("▸ ", dim=True), p("✓ ", GREEN), p(cut(ask[0] + ask[1], self.columns - 7 - width(said)), dim=True), p("  " + said), open=f"held:{q['id']}"), *(line(p("    " + r, dim=True)) for r in why)]
 
     def door(self, name, lead="", before=""):
         """A session's name that opens it (`pooltime view` follows the link)."""

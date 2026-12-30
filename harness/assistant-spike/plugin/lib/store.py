@@ -609,17 +609,19 @@ class Store:
 
     def placed(self):
         """Where the owner is in the list: `at` stands open and has the keys, `also` is open beside it. This changes only by what they do. A question they
-        answered makes room for one that is open, else for the next; one that ended without them keeps its place for a while. "" is: they closed it."""
+        answered makes room for one that is open, else for the next; one that ended without them keeps its place for a while. "" is: they closed it.
+        `closed` are the ones they closed: none of those opens again by itself."""
         place, ids = self.read("place.json", {}), [q["id"] for q in self.asked()]
         ended = {q["id"] for q in self.read("questions.json", []) if not q["open"] and not q.get("given") and now() - (q.get("answered_at") or 0) <= GONE_FOR}
         was, at = place.get("order", []), place.get("at")
         order = [i for i in was if i in ids or i in ended]
         also = [i for i in place.get("also", []) if i in order and i != at]
+        closed = [i for i in place.get("closed", []) if i in ids]
         if at != "" and at not in order:
             behind = was[was.index(at) + 1:] if at in was else []
             still = [i for i in also if i in ids]
-            at = next((i for i in behind if i in still), still[-1] if still else next((i for i in behind + ids if i in ids), None))
-        return {"order": order + [i for i in ids if i not in order], "at": at, "also": [i for i in also if i != at]}
+            at = next((i for i in behind if i in still), still[-1] if still else next((i for i in behind + ids if i in ids and i not in closed), "" if closed else None))
+        return {"order": order + [i for i in ids if i not in order], "at": at, "also": [i for i in also if i != at], "closed": closed}
 
     def current(self):
         """The question that stands open for the owner: a bare `1` is for this one. None where that one is over and they opened no other yet."""
@@ -634,32 +636,43 @@ class Store:
         return place
 
     def turn_to(self, qid):
-        """The owner opens a question: the keys are for it now, and what was open stays so. One that is open closes, and the line of an ended one goes."""
+        """The owner opens a question: the keys are for it now, and what was open stays so. One that is open closes."""
         with self.lock():
-            place, ids = self.placed(), [q["id"] for q in self.asked()]
+            place = self.placed()
             if qid not in place["order"]:
                 return
+            opens = qid not in (place["at"], *place["also"]) and qid in [q["id"] for q in self.asked()]
+            if opens:
+                place.update(also=[*place["also"], *([place["at"]] if place["at"] else [])], at=qid, closed=[i for i in place["closed"] if i != qid])
+                self.write("place.json", place)
+        if not opens:
+            self.shut(qid)
+
+    def shut(self, qid):
+        """The owner closes a question: nothing is answered, and it stays closed until they open it. The line of one that ended goes."""
+        with self.lock():
+            place, ids = self.placed(), [q["id"] for q in self.asked()]
             if qid not in ids:
-                place["order"].remove(qid)
+                place["order"] = [i for i in place["order"] if i != qid]
                 place["also"] = [i for i in place["also"] if i != qid]
                 self.write("place.json", place)
                 place = self.placed()
-            elif qid in place["also"]:
-                place["also"].remove(qid)
-            elif qid == place["at"]:
-                still = [i for i in place["also"] if i in ids]
-                place["at"] = still[-1] if still else ""
-                place["also"] = [i for i in place["also"] if i != place["at"]]
-            else:
-                place.update(also=[*place["also"], *([place["at"]] if place["at"] else [])], at=qid)
+            elif qid in (place["at"], *place["also"]):
+                place["also"] = [i for i in place["also"] if i != qid]
+                place["closed"].append(qid)
+                if qid == place["at"]:
+                    still = [i for i in place["also"] if i in ids]
+                    place["at"] = still[-1] if still else ""
+                    place["also"] = [i for i in place["also"] if i != place["at"]]
             self.write("place.json", place)
 
     def looks_anew(self):
-        """The owner comes to the session: what ended while they were away needs no line."""
+        """The owner comes to the session: what ended while they were away needs no line, and one they haven't closed may open."""
         with self.lock():
             place, ids = self.read("place.json", {}), [q["id"] for q in self.asked()]
+            closed = [i for i in place.get("closed", []) if i in ids]
             self.write("place.json", {"order": [i for i in place.get("order", []) if i in ids], "at": place.get("at") if place.get("at") in ids else None,
-                                      "also": [i for i in place.get("also", []) if i in ids]})
+                                      "also": [i for i in place.get("also", []) if i in ids], "closed": closed})
 
     @staticmethod
     def on_its_way(q):
