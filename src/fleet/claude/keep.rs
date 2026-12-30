@@ -1,9 +1,9 @@
 //! Keeps the process of a session that waits at a question dialog or a permission prompt.
 //!
 //! Claude Code ends the process of a session that did nothing for an hour, and with it the dialog, its
-//! hook and every way to answer it. It means to leave one that waits for its user, but doesn't where
-//! the session had finished a turn before (2.1.358, `docs/spikes.md`). A pinned session it leaves. So
-//! one that has waited for [`AFTER`] is pinned here, and unpinned once it waits no more.
+//! hook and every way to answer it. It means to leave one that waits for its user, and mostly does, but
+//! not always (2.1.358, `docs/spikes.md`; when is not known). A pinned session it leaves. So one that has
+//! waited for [`AFTER`] is pinned here, and unpinned once it waits no more.
 //!
 //! Such a pin is pooltime's own: the file [`MARK`] in the job's folder says so, and nothing that is
 //! reported shows it. Whoever pins the session meanwhile makes it theirs ([`theirs`]).

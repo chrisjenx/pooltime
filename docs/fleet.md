@@ -1848,6 +1848,17 @@ asks in the same words by then.
 - The hook beside a [permission prompt](#allow-and-deny-from-a-view) comes back too, within narrower bounds
   ([below](#allow-and-deny-from-a-view), "When the agent restarts").
 
+**When its process ends.** Claude Code ends the process of a session that did nothing for an hour. It means to leave
+one that waits for you, but now and then ends that too (`docs/spikes.md`), and with it the dialog and its hook.
+
+- So the agent pins a session that has waited at a dialog or a permission prompt for 20 minutes, which keeps its process, and
+  unpins it when it waits no more. `claude agents` on the machine shows that pin; views don't, and a pin of yours
+  stays. The file `pooltime-kept` in the job's folder marks it. Unpin it there, and it isn't pinned again for that wait.
+- A dialog can still lose its process (a restart of the machine, a crash). The session then has `dialog_ended: true`
+  beside its `dialog`: nothing takes an answer into that one any more. The fleet server tells the session to ask again,
+  5 to 10 minutes later: once for each dialog and at most once a day, never one you stopped or one that failed. It says that
+  you haven't answered.
+
 The plugin also has a `PreToolUse` hook for the tool that does nothing. Claude Code (2.1.358)
 writes an open dialog to the transcript only where such a hook matches; otherwise it does so once
 the dialog is answered.
@@ -7041,7 +7052,7 @@ The caller hears one of these:
 | What it hears | When |
 |---|---|
 | the session took the answer | it is in the dialog; says how many questions were skipped |
-| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or nothing can hand it to the dialog (above), which the reason says. Where part of the question is hidden (`•••`) or nothing can hand it over, open the session and answer there; for a dialog of several questions right after an update, try again in a minute first |
+| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or nothing can hand it to the dialog (above, or its [process ended](#each-question-of-a-dialog-its-own-answer)), which the reason says. Where part of the question is hidden (`•••`) or nothing can hand it over, open the session and answer there; for a dialog of several questions right after an update, try again in a minute first |
 | it was answered already | you or another view were first; this answer was not used |
 | not sure | nothing confirmed it: look at the session before sending it again |
 

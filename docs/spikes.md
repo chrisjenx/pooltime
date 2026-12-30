@@ -533,3 +533,21 @@ and may change in a release.
     was answered and the first still stands. A No at the terminal, in the same moment too, ends both: `idle` within
     0.1 s, both rows refused 0.1 s later. `Bash` and `Write` in one message ask one after the other, the
     second when the first is done, so an Allow of the first shows as `busy`.
+
+## When Claude Code ends a waiting session's process: 2.1.358 (2026-12-29)
+
+Recorded for #605: an answer to a question dialog was refused an hour after it opened. From the background service's
+log (`<config>/daemon.log`) and the transcripts of one busy machine, and a sandbox `CLAUDE_CONFIG_DIR` with background
+sessions of a small model. These are Claude Code internals and may change in a release.
+
+1. The service ends the process of a session that did nothing for 60 minutes: `bg retire <job>: settled, idle 61m` for a
+   finished one, `idle-prompt` for one that asked something in its text. The session wakes up with its next message.
+2. Its documentation says that one at a permission prompt or a dialog is left alone. In the sandbox that held: a dialog
+   and a permission prompt, in a new session and in one that had finished a turn before, were all there after 67 minutes.
+3. **It doesn't always hold.** Of the dialogs on that machine that were open for over an hour, two of more than
+   twenty were ended after 60 and 61 minutes, as `idle-prompt`. What those two had in common isn't known.
+4. The dialog doesn't come back. The transcript still has the call as open, the job's file still says `needs`, and
+   `claude agents --json --all` lists the job with no `pid` and no `status`; the service answers a reply with `ENOJOB`. The
+   next message starts the session with that call as `[Tool call interrupted: the session ended before …]`.
+5. A pinned session (`jobs/pins.json`, read while the service runs) is left alone: of two finished ones, the one with
+   the pin was there after 67 minutes, the other was ended after 61.
