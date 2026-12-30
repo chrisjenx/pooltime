@@ -46,6 +46,8 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -55,6 +57,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -112,6 +116,10 @@ const val PROMPT_TAKEN = "prompt-taken"
 /** An open prompt's panel needs at least this much, or little of the call shows over its choices. */
 internal val PROMPT_LEAST = 220.dp
 
+/** So much of what a prompt asks shows at least, whatever stands over it: on For you, and in the session over its choices. Where the window allows it, more for large text. */
+internal val CALL_LEAST = 72.dp
+private val PANEL_CALL_LEAST = 56.dp
+
 /** What the bars at the top leave of the window for a panel at its bottom. */
 internal val LocalBarRoom = compositionLocalOf { Dp.Infinity }
 
@@ -149,9 +157,12 @@ class PromptDesk(
     fun outcome(x: PromptItem): String? = outcomeOf(x, session.machine, session.takeIf { !ui.offline })
 }
 
-/** In its session, in the composer's place: the whole of the prompt over its choices, folding to one line ([fold]). */
+/**
+ * In its session, in the composer's place: the whole of the prompt over its choices, folding to one
+ * line ([fold]). [onNeeds]: the height it needs to show some of the call over all of its choices.
+ */
 @Composable
-fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: MutableState<Boolean>) {
+fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: MutableState<Boolean>, onNeeds: (Dp) -> Unit = {}) {
     val x = desk.ui.first
     if (x == null) return AskPanel(Modifier.testTag(PROMPT_PANEL)) { NoPrompt(desk) }
     val tool = straight(plainly(x.prompt.tool))
@@ -164,9 +175,14 @@ fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: Mutable
         }
         key(x.id, x.digest) {
             val accent = LocalStatusColors.current.needsInput
+            val density = LocalDensity.current
+            var head by remember { mutableIntStateOf(0) }
+            var choices by remember { mutableIntStateOf(0) }
+            val needs = with(density) { (head + choices).toDp() + PANEL_CALL_LEAST * fontScale }
+            SideEffect { if (head > 0 && choices > 0) onNeeds(maxOf(needs, PROMPT_LEAST)) }
             // Never more than this much of the screen: past it the text scrolls, the choices stay.
-            Column(Modifier.heightIn(max = windowShare(0.72f, max = Dp.Infinity, min = PROMPT_LEAST))) {
-                Row(Modifier.saysPrompt().fillMaxWidth().heightIn(min = 44.dp).padding(start = Spacing.edge, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.heightIn(max = windowShare(0.72f, max = Dp.Infinity, min = maxOf(needs, PROMPT_LEAST)))) {
+                Row(Modifier.onSizeChanged { head = it.height }.saysPrompt().fillMaxWidth().heightIn(min = 44.dp).padding(start = Spacing.edge, end = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         buildAnnotatedString {
                             withStyle(SpanStyle(color = accent, fontWeight = FontWeight.SemiBold)) { append("Claude Code asks") }
@@ -181,7 +197,7 @@ fun PromptPanel(desk: PromptDesk, focus: ComposerFocus, now: Long, fold: Mutable
                     IconButton(onClick = { fold.value = true }) { Icon(Icons.Default.KeyboardArrowDown, "Hide", tint = accent) }
                 }
                 PromptText(x.prompt, title = false, desk.where(x), now, { parts, all -> desk.saw(x, parts, all) }, Modifier.weight(1f, fill = false).padding(horizontal = 14.dp))
-                PromptAnswers(desk, x, focus)
+                Box(Modifier.onSizeChanged { choices = it.height }) { PromptAnswers(desk, x, focus) }
             }
         }
     }

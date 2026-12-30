@@ -21,6 +21,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -291,6 +292,9 @@ fun SessionDetailScreen(
     val promptFocus = rememberComposerFocus()
     // One that comes while they type in the composer doesn't take it away.
     val promptFold = rememberSaveable(standing.first?.id) { mutableStateOf(focus.focused) }
+    // What its panel needs of the window: the bars over it share the rest.
+    var promptNeeds by remember { mutableStateOf(PROMPT_LEAST) }
+    var takenHeight by remember { mutableIntStateOf(0) }
     val promptOpen = standing.first?.let { it.step != PromptStep.Over } == true && !promptFold.value
     val forYou = rememberForYou(board, boardVm, focus, dialog = standing.first?.id ?: transcript.question?.id ?: transcript.plan?.id)
     val hasBoard = board.info != null
@@ -414,8 +418,8 @@ fun SessionDetailScreen(
                 prompt = {
                     // The answer just taken stands over whatever comes next.
                     Column(Modifier.heightIn(max = LocalBarRoom.current)) {
-                        TakenBar(s, standing, named = false)
-                        if (desk != null) PromptPanel(desk, promptFocus, rememberNow(false), promptFold)
+                        Box(Modifier.onSizeChanged { takenHeight = it.height }) { TakenBar(s, standing, named = false) }
+                        if (desk != null) PromptPanel(desk, promptFocus, rememberNow(false), promptFold) { promptNeeds = it }
                     }
                 },
                 noCard = {
@@ -510,13 +514,57 @@ fun SessionDetailScreen(
     val whole = !questions || forYou.wide
     // A prompt is open under these bars, and needs the room.
     val overPrompt = promptOpen || (questions && boardDesk != null)
+    // On For you they are over what it asks and give way there; over the panel of the session's own they scroll.
+    val givesWay = questions && !forYou.wide && boardDesk?.ui?.first?.let { it.step != PromptStep.Over } == true && s != null && board.loaded && !dialog && !forYou.calm
+    val overPanel = promptOpen && withComposer && (part == SessionPart.Whole || (questions && !forYou.wide && dialog))
     val density = LocalDensity.current
     // How far down the bars at the top go, and where what is at the bottom begins (in the window).
     var top by remember { mutableIntStateOf(0) }
+    var title by remember { mutableIntStateOf(0) }
     var end by remember { mutableFloatStateOf(0f) }
     var under by remember { mutableFloatStateOf(0f) }
     val nav = WindowInsets.navigationBars.getBottom(density)
     val room = (windowShare(1f, max = Dp.Infinity) - with(density) { (top + nav).toDp() }).coerceAtLeast(PROMPT_LEAST)
+    val barsMost = if (overPanel) (windowShare(1f, max = Dp.Infinity) - with(density) { (title + nav + takenHeight).toDp() } - promptNeeds).coerceAtLeast(0.dp) else Dp.Infinity
+    // Under the title: what there is to know, and the tabs.
+    val bars: @Composable () -> Unit = {
+        // What it needs you to do: also while it works, or its machine is away.
+        if (!typing && !ui.gone) s?.needsYou?.let { f ->
+            NeedsYouBar(f, overCard = transcript.question != null || transcript.plan != null || overPrompt, onDismiss = {
+                haptics.tap()
+                vm.dismissFlag()
+            })
+        }
+        // Offline says so itself; the transcript is not followed meanwhile.
+        if (offlineText != null) {
+            OfflineBanner(offlineText, Modifier.testTag(OFFLINE_BANNER))
+        } else if (questions) {
+            FleetLinkBanner()
+        } else if (!typing) {
+            LinkBanner(if (transcript.unsupported) ui.link else transcript.link) { if (!transcript.unsupported) vm.retryTranscript() }
+        }
+        // The ports its processes listen on, opened in the in-app browser through the fleet.
+        if (!typing && whole && s != null && ui.tunnels) {
+            PortsRow(s.ports, ui.anyPort, onOpen = { onOpenPort(s.machine, it) }, Modifier.padding(bottom = Spacing.xs))
+        }
+        // Its news waits for the conversation, which may have it in view.
+        val conversation = !questions && !transcript.unsupported && (transcript.loaded && transcript.items.isNotEmpty() || !transcript.loaded && transcript.loadError == null && offline == null)
+        if (!typing && s != null && news != null && newsInView != true && !(conversation && newsInView == null)) NewsStrip(s.sessionId, news, overPrompt = overPrompt, clear = end - under)
+        // A move runs for minutes: where it is, under the bar.
+        if (!typing) s?.moving?.let { MoveBanner(it) }
+        // A rewind runs for minutes: a line under the bar, and the session stays usable.
+        if (whole) rewind.running?.let { RewindProgress(it) }
+            ?: rewind.done?.let { d ->
+                RewindDoneBanner(d, onCopy = { ref ->
+                    clipboard.setText(AnnotatedString(ref))
+                    scope.launch { snackbar.showSnackbar("Copied the safety ref") }
+                }, onUsePrompt = vm.rewind::useRewoundPrompt, onDismiss = vm.rewind::dismissDone)
+            }
+        if (hasBoard && !typing) {
+            BoardTabs(board, forYou.tab, { if (it == BoardTab.Chat) forYou.showChat() else forYou.showQuestions() })
+            if (questions) BoardAgeLine(board, boardVm::reload)
+        }
+    }
     Scaffold(
         modifier = Modifier.onGloballyPositioned { end = it.boundsInWindow().bottom },
         topBar = {
@@ -532,6 +580,7 @@ fun SessionDetailScreen(
                     return@bar
                 }
                 TopAppBar(
+                    modifier = Modifier.onSizeChanged { title = it.height },
                     title = {
                         // The session's colour beside its name, as the list's bar shows it.
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -614,42 +663,7 @@ fun SessionDetailScreen(
                     expandedHeight = barHeight(lines = if (typing || s == null) 1 else 2, compact = typing),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
-                // What it needs you to do: also while it works, or its machine is away.
-                if (!typing && !ui.gone) s?.needsYou?.let { f ->
-                    NeedsYouBar(f, overCard = transcript.question != null || transcript.plan != null || overPrompt, onDismiss = {
-                        haptics.tap()
-                        vm.dismissFlag()
-                    })
-                }
-                // Offline says so itself; the transcript is not followed meanwhile.
-                if (offlineText != null) {
-                    OfflineBanner(offlineText, Modifier.testTag(OFFLINE_BANNER))
-                } else if (questions) {
-                    FleetLinkBanner()
-                } else if (!typing) {
-                    LinkBanner(if (transcript.unsupported) ui.link else transcript.link) { if (!transcript.unsupported) vm.retryTranscript() }
-                }
-                // The ports its processes listen on, opened in the in-app browser through the fleet.
-                if (!typing && whole && s != null && ui.tunnels) {
-                    PortsRow(s.ports, ui.anyPort, onOpen = { onOpenPort(s.machine, it) }, Modifier.padding(bottom = Spacing.xs))
-                }
-                // Its news waits for the conversation, which may have it in view.
-                val conversation = !questions && !transcript.unsupported && (transcript.loaded && transcript.items.isNotEmpty() || !transcript.loaded && transcript.loadError == null && offline == null)
-                if (!typing && s != null && news != null && newsInView != true && !(conversation && newsInView == null)) NewsStrip(s.sessionId, news, overPrompt = overPrompt, clear = end - under)
-                // A move runs for minutes: where it is, under the bar.
-                if (!typing) s?.moving?.let { MoveBanner(it) }
-                // A rewind runs for minutes: a line under the bar, and the session stays usable.
-                if (whole) rewind.running?.let { RewindProgress(it) }
-                    ?: rewind.done?.let { d ->
-                        RewindDoneBanner(d, onCopy = { ref ->
-                            clipboard.setText(AnnotatedString(ref))
-                            scope.launch { snackbar.showSnackbar("Copied the safety ref") }
-                        }, onUsePrompt = vm.rewind::useRewoundPrompt, onDismiss = vm.rewind::dismissDone)
-                    }
-                if (hasBoard && !typing) {
-                    BoardTabs(board, forYou.tab, { if (it == BoardTab.Chat) forYou.showChat() else forYou.showQuestions() })
-                    if (questions) BoardAgeLine(board, boardVm::reload)
-                }
+                if (overPanel) Column(Modifier.heightIn(max = barsMost).verticalScroll(rememberScrollState())) { bars() } else if (!givesWay) bars()
             }
         },
         // Side by side, one for both panes ([BoardPanes]).
@@ -664,7 +678,7 @@ fun SessionDetailScreen(
         SideEffect { under = covered }
         if (questions && s != null) {
             if (forYou.wide) QuestionsPane(board, boardVm, forYou, Modifier.padding(pad))
-            else QuestionScreen(board, boardVm, forYou, questionLinks, openPath, onOpenSession, boardDesk, typing, dialog, Modifier.padding(pad))
+            else QuestionScreen(board, boardVm, forYou, questionLinks, openPath, onOpenSession, boardDesk, typing, dialog, Modifier.padding(pad)) { if (givesWay) bars() }
             return@Scaffold
         }
         if (s == null) {

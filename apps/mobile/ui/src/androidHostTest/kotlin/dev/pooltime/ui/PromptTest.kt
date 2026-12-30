@@ -1,5 +1,12 @@
 package dev.pooltime.ui
 
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.SemanticsMatcher
+import dev.pooltime.ui.screens.prompt.CALL_LEAST
+import androidx.compose.ui.test.performScrollTo
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.ViewCompat
+import androidx.core.graphics.Insets
 import androidx.activity.compose.setContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toPixelMap
@@ -1031,12 +1038,12 @@ class PromptTest {
         until("seen") { server.sent.any { "/sessions/cards/news" in it } }
     }
 
-    /** So low that nothing helps: what the panel covers was not seen. */
+    /** So low that nothing helps: what has no room over the panel was not seen. */
     @Test
     @Config(qualifiers = "w840dp-h330dp-xxhdpi")
     fun newsUnderThePanelIsNotSeen() {
         flagNewsAndPrompt()
-        assertTrue("$strips", strips.first.bottom > strips.second.top)
+        assertTrue("$strips", strips.first.bottom <= strips.second.top && strips.first.height < 38 * 3)
         // What would be sent goes a moment later.
         settle()
         rule.waitForIdle()
@@ -1142,5 +1149,209 @@ class PromptTest {
         rule.onNodeWithText("Open the session").performClick()
         shown("The art is in for all three sizes.")
         rule.onNodeWithTag(PROMPT_PANEL).assertExists()
+    }
+
+    // The command has its room, whatever stands over it
+
+    private val asked = "Plug in the phone and look at the art in all three sizes, then say which one you like best"
+    private val news6 get() = SessionNews(List(6) { told }.joinToString(" · "), (now - 120_000) * 1000)
+    private fun dp(tag: String) = rule.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot.height / rule.density.density
+    private fun away(tag: String) = rule.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot.height == 0f
+
+    /** What the system's own bars take of a phone's window. */
+    private fun systemBars() {
+        rule.runOnUiThread {
+            val px = (24 * rule.density.density).toInt()
+            val insets = WindowInsetsCompat.Builder().setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, px, 0, 0)).setInsets(WindowInsetsCompat.Type.navigationBars(), Insets.of(0, 0, 0, px)).build()
+            ViewCompat.dispatchApplyWindowInsets(rule.activity.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0), insets)
+        }
+        rule.waitForIdle()
+    }
+
+    /** On For you under the assistant's flag, its long news, or both: the call can be read, and only then allowed. */
+    private fun roomOnForYou(flagged: Boolean, told: Boolean, bars: Boolean = false) {
+        if (flagged) assistantsFlag = NeedsYou(asked, since = now - 60_000)
+        if (told) assistantsNews = news6
+        standing = prompt("p1", (1..12).joinToString("\n") { "echo step $it" })
+        show("shop")
+        tagged(PROMPT_TEXT)
+        if (bars) systemBars()
+        denyReady()
+        assertTrue("${dp(PROMPT_TEXT)} dp", dp(PROMPT_TEXT) >= CALL_LEAST.value - 1)
+        assertTrue(rule.onNodeWithTag(PROMPT_TEXT).fetchSemanticsNode().boundsInRoot.bottom <= rule.onNodeWithTag(PROMPT_ANSWERS).fetchSemanticsNode().boundsInRoot.top)
+        if (!bars) rule.onNodeWithText("Shop: cards").assertIsDisplayed()
+        offers("Read to the end to allow")
+        allowButton.assertIsNotEnabled()
+        read()
+        hold()
+        until("sent") { answers.size == 1 }
+        assertEquals(listOf(allowed("p1")), answers)
+    }
+
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi", fontScale = 1.0f)
+    fun roomOnForYouUnderAFlagInLandscape() = roomOnForYou(flagged = true, told = false)
+
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi", fontScale = 1.0f)
+    fun roomOnForYouUnderAFlagAndNewsInLandscape() = roomOnForYou(flagged = true, told = true)
+
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi", fontScale = 1.5f)
+    fun roomOnForYouUnderAFlagAndNewsInLandscapeAtOneAndAHalf() = roomOnForYou(flagged = true, told = true)
+
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi", fontScale = 1.5f)
+    fun roomOnForYouUnderNewsInLandscapeAtOneAndAHalf() = roomOnForYou(flagged = false, told = true)
+
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi", fontScale = 2.0f)
+    fun roomOnForYouUnderAFlagAndNewsInLandscapeAtDoubleTextSize() = roomOnForYou(flagged = true, told = true)
+
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi", fontScale = 2.0f)
+    fun roomOnForYouUnderNewsInLandscapeAtDoubleTextSize() = roomOnForYou(flagged = false, told = true)
+
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi", fontScale = 2.0f)
+    fun roomOnForYouBetweenTheSystemsBarsInLandscapeAtDoubleTextSize() = roomOnForYou(flagged = true, told = true, bars = true)
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
+    fun roomOnForYouUnderAFlagAtDoubleTextSize() = roomOnForYou(flagged = true, told = false)
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
+    fun roomOnForYouUnderAFlagAndNewsAtDoubleTextSize() = roomOnForYou(flagged = true, told = true)
+
+    /** What gave way is a pull away, and what isn't on screen whole was not seen. */
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun aPullBringsTheBarsBack() {
+        assistantsFlag = NeedsYou(asked, since = now - 60_000)
+        assistantsNews = SessionNews(told, (now - 120_000) * 1000)
+        AppForeground.set(true)
+        show("shop")
+        tagged(PROMPT_TEXT)
+        assertTrue(away(NEEDS_YOU_BAR) && away(NEWS_STRIP))
+        fun touchLater() {
+            clock += 6_000
+            rule.onNodeWithText("1 of 2").performTouchInput { down(center); cancel() }
+            settle()
+            rule.waitForIdle()
+        }
+        // Opened, it counts as seen; the screen keeps it until it was there long enough to read.
+        val reader = koin.koin.get<NewsReader>()
+        until("held") { "shop" in reader.held.value }
+        touchLater()
+        assertTrue("shop" in reader.held.value)
+        rule.onNodeWithTag(PROMPT_TEXT).performTouchInput { down(center); repeat(40) { moveBy(Offset(0f, 10f)) }; up() }
+        rule.waitForIdle()
+        assertEquals("all of it", 56f, dp(NEEDS_YOU_BAR), 1f)
+        touchLater()
+        until("read") { "shop" !in reader.held.value }
+        rule.onNodeWithText("Dismiss").performClick()
+        shown("Dismissed: $asked")
+    }
+
+    /** Back to its start in one flick the call keeps its room; pulled over it, the bars go before it moves. */
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun aFlickBackToTheStartLeavesTheCallItsRoom() {
+        assistantsFlag = NeedsYou(asked, since = now - 60_000)
+        assistantsNews = SessionNews(told, (now - 120_000) * 1000)
+        standing = prompt("p1", (1..30).joinToString("\n") { "echo step $it" })
+        show("shop")
+        tagged(PROMPT_TEXT)
+        val text = rule.onNodeWithTag(PROMPT_TEXT)
+        fun top() = text.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        text.performTouchInput { swipeUp(durationMillis = 600) }
+        rule.waitForIdle()
+        assertTrue(top() > 0f)
+        text.performTouchInput { swipeDown(startY = top, endY = bottom, durationMillis = 60) }
+        rule.waitForIdle()
+        assertEquals(0f, top())
+        assertEquals("after the flick", CALL_LEAST.value, dp(PROMPT_TEXT), 1f)
+        text.performTouchInput { down(center); repeat(40) { moveBy(Offset(0f, 10f)) }; up() }
+        rule.waitForIdle()
+        assertFalse(away(NEEDS_YOU_BAR))
+        // From the bottom edge, where the call was.
+        val place = rule.onNodeWithTag(PROMPT_ANSWERS).fetchSemanticsNode().boundsInRoot
+        rule.onRoot().performTouchInput { down(Offset(center.x, place.top - 45)); repeat(45) { moveBy(Offset(0f, -10f)) }; repeat(10) { advanceEventTime(50); move() }; up() }
+        rule.waitForIdle()
+        assertEquals(CALL_LEAST.value, dp(PROMPT_TEXT), 1f)
+        assertTrue("the start is still there: ${top()}", top() < 45f)
+    }
+
+    /** A screen reader scrolls to what slid away. */
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun whatSlidAwayIsAScrollAwayForAScreenReader() {
+        assistantsFlag = NeedsYou(asked, since = now - 60_000)
+        show("shop")
+        tagged(PROMPT_TEXT)
+        assertTrue(away(NEEDS_YOU_BAR))
+        val over = rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollBy) and hasAnyDescendant(hasTestTag(NEEDS_YOU_BAR)) and hasAnyDescendant(hasTestTag(PROMPT_TEXT)))
+        over.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -1_000f) }
+        rule.waitForIdle()
+        assertFalse(away(NEEDS_YOU_BAR))
+        rule.onNodeWithText("Dismiss").assertIsDisplayed()
+    }
+
+    /** What became of the first answer stands over the next prompt, and takes nothing from its command. */
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun theNextCommandHasRoomUnderTheAnswerJustTaken() {
+        flag = NeedsYou(asked, since = now - 60_000)
+        news = news6
+        show()
+        stands("p1" to standing, "p2" to prompt("p2", long))
+        shown("1 of 2")
+        read()
+        hold()
+        until("sent") { answers.size == 1 }
+        stands("p2" to prompt("p2", long))
+        tagged(PROMPT_TAKEN)
+        shown("echo step 1")
+        assertTrue("${dp(PROMPT_TEXT)} dp", dp(PROMPT_TEXT) >= 50)
+    }
+
+    /** The assistant's own prompt: its panel takes what it needs, the bars over it scroll in the rest. */
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
+    fun anAssistantsOwnPromptHasRoomUnderAFlagAndNewsAtDoubleTextSize() {
+        hooks = emptyList()
+        shopHooks = listOf("p1")
+        assistantsFlag = NeedsYou(asked, since = now - 60_000)
+        assistantsNews = news6
+        server.prompts["shop"] = prompt("p1", (1..12).joinToString("\n") { "echo step $it" })
+        show("shop")
+        tagged(PROMPT_PANEL)
+        tagged(PROMPT_TEXT)
+        denyReady()
+        assertTrue("${dp(PROMPT_TEXT)} dp", dp(PROMPT_TEXT) >= 100)
+        assertTrue("${flagBar()} over ${panel()}", flagBar().bottom <= panel().top)
+        offers("Read to the end to allow")
+        allowButton.assertIsNotEnabled()
+        read()
+        rule.onNodeWithTag(FOR_YOU_TAB).performScrollTo().assertIsDisplayed()
+    }
+
+    /** Nothing goes under the panel: the news is below the flag, a scroll away. */
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun newsUnderAFlagInALowWindowIsAScrollAway() {
+        flagNewsAndPrompt()
+        assertTrue("$strips", strips.first.bottom <= strips.second.top)
+        settle()
+        rule.waitForIdle()
+        assertTrue(server.sent.toString(), server.sent.none { "/news" in it })
+        // To its end, where the age is.
+        rule.onNodeWithTag(NEWS_STRIP).performScrollTo()
+        rule.waitForIdle()
+        assertTrue("${strip()} over ${panel()}", strip().bottom <= panel().top)
+        clock += 6_000
+        rule.onNodeWithTag(PROMPT_TEXT).performTouchInput { down(center); up() }
+        until("seen") { server.sent.any { "/sessions/cards/news" in it } }
     }
 }

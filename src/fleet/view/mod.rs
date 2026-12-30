@@ -26,6 +26,7 @@ pub mod relay;
 pub mod relink;
 #[cfg(test)]
 mod relink_terms;
+mod replies;
 #[cfg(test)]
 mod testterm;
 pub mod ui;
@@ -1182,15 +1183,12 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                     Vec::new()
                 };
                 if let Some(text) = error {
-                    for id in std::iter::once(&session_id).chain(&dropped) {
-                        app.change_failed(id);
-                    }
-                    app.set_status(text, true, now);
+                    let all = std::iter::once(&session_id).chain(&dropped);
+                    app.change_refused(all, text, now);
                 }
             }
             Msg::Failed { session_id, text } => {
-                app.change_failed(&session_id);
-                app.set_status(text, true, now);
+                app.change_refused([&session_id], text, now);
             }
             Msg::Dismissed {
                 session_id,
@@ -1464,6 +1462,8 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     };
     relay::debug_log(&format!("spare ready: {}", spare.is_some()));
     app.select(&RowId::session(&s.info.session_id));
+    // It may open by itself, while a reply to another is typed.
+    app.reply_left(Instant::now());
     // Say what is happening; the terminal keeps this frame up until the session has drawn.
     app.opening = Some((s.info.name.clone(), s.machine.clone()));
     term.draw(|f| {

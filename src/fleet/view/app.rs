@@ -324,6 +324,45 @@ impl Awaited {
     }
 }
 
+/// Add the image at `path` to what is typed in `input`, whose images are `images`.
+fn put_image(input: &mut Input, images: &mut Vec<(u32, PathBuf)>, path: PathBuf) {
+    if input.is_empty() {
+        images.clear();
+    }
+    let id = images.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
+    images.push((id, path));
+    for c in format!("[Image #{id}] ").chars() {
+        input.insert(c);
+    }
+}
+
+/// The edit that `key` is, but for a character typed.
+pub(super) fn edit_op(key: KeyEvent) -> Option<fn(&mut Input)> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let word = ctrl || alt;
+    Some(match key.code {
+        KeyCode::Char('w') if ctrl => Input::delete_word_back,
+        KeyCode::Char('u') if ctrl => Input::delete_to_start,
+        KeyCode::Char('k') if ctrl => Input::delete_to_end,
+        KeyCode::Char('y') if ctrl => Input::yank,
+        KeyCode::Char('a') if ctrl => Input::home,
+        KeyCode::Char('e') if ctrl => Input::end,
+        KeyCode::Char('b') if alt => Input::word_left,
+        KeyCode::Char('f') if alt => Input::word_right,
+        KeyCode::Left if word => Input::word_left,
+        KeyCode::Right if word => Input::word_right,
+        KeyCode::Left => Input::left,
+        KeyCode::Right => Input::right,
+        KeyCode::Home => Input::home,
+        KeyCode::End => Input::end,
+        KeyCode::Backspace if word => Input::delete_word_back,
+        KeyCode::Backspace => Input::backspace,
+        KeyCode::Delete => Input::delete,
+        _ => return None,
+    })
+}
+
 /// Whether `at` was less than `window` before `now`.
 pub(super) fn within(at: Option<Instant>, now: Instant, window: Duration) -> bool {
     at.is_some_and(|at| now.duration_since(at) < window)
@@ -418,13 +457,14 @@ pub struct App {
     pub(super) ask_left: HashMap<String, super::allow::Ask>,
     /// Since when what a prompt asks is being fetched.
     pub(super) ask_fetch: Option<Instant>,
-    /// The reply typed in the peek box.
+    /// The reply typed in the peek box, of the session under the cursor ([`super::replies`]).
     pub reply: Input,
+    pub(super) replies: super::replies::Replies,
     /// The list row under the mouse pointer.
     pub hover: Option<RowId>,
     /// Images pasted into the new-session prompt and into the reply, by id.
     input_images: Vec<(u32, PathBuf)>,
-    reply_images: Vec<(u32, PathBuf)>,
+    pub(super) reply_images: Vec<(u32, PathBuf)>,
     /// The session being renamed, and the name so far. Snapshots never touch it: what is typed
     /// stays, even when the session renames itself meanwhile.
     pub renaming: Option<(String, Input)>,
@@ -559,6 +599,7 @@ impl App {
             ask_left: HashMap::new(),
             ask_fetch: None,
             reply: Input::default(),
+            replies: Default::default(),
             hover: None,
             input_images: Vec::new(),
             reply_images: Vec::new(),
@@ -617,10 +658,8 @@ impl App {
     /// itself again without them losing anything ([`super::upgrade`]).
     pub(super) fn settled(&self, now: Instant) -> bool {
         let on_list = matches!(self.mode, ViewMode::State | ViewMode::Folder);
-        let typing = !self.input.is_empty()
-            || !self.reply.is_empty()
-            || self.finding
-            || self.renaming.is_some();
+        // A reply that was begun goes over ([`Self::kept`]) once its box is closed.
+        let typing = !self.input.is_empty() || self.finding || self.renaming.is_some();
         let open = self.peek || self.help || self.move_pick.is_some() || self.place_pick.is_some();
         let asked = !self.armed(now).is_empty()
             || self.esc_armed(now)
@@ -664,6 +703,7 @@ impl App {
             images: (self.input_images.clone(), self.reply_images.clone()),
             cleared: self.cleared,
             places: self.ask_places.clone(),
+            replies: self.replies_kept(),
         }
     }
 
@@ -682,6 +722,7 @@ impl App {
         (self.input_images, self.reply_images) = k.images;
         self.cleared = k.cleared;
         self.ask_places = k.places;
+        self.replies_restore(k.replies);
     }
 
     /// The machine this view runs on: the name in this machine's own agent config. A reported
@@ -927,6 +968,7 @@ impl App {
                 profile: s.info.profile.clone(),
                 job_id: s.info.job_id.clone(),
             });
+        self.reply_ids(&snap);
         self.snap = snap;
         // Sessions of offline machines are listed with the rest, under Offline: their rows keep
         // `offline_since`, which every action checks.
@@ -948,6 +990,7 @@ impl App {
         self.apply_pending(Instant::now());
         self.select_pending(Instant::now());
         self.fix_selection();
+        self.reply_left(Instant::now());
         self.ask_saw_places();
         self.ask_sync();
     }
@@ -1178,6 +1221,7 @@ impl App {
             self.snap.sessions.push(st.row.clone());
         }
         for (placeholder, open, s) in found {
+            self.reply_id(&placeholder, s.info.session_id.clone());
             let on_it = self.selected.as_ref().and_then(RowId::session_id) == Some(&placeholder);
             let awaited = Awaited {
                 machine: s.machine.clone(),
@@ -1202,6 +1246,7 @@ impl App {
         self.keep_starting(now);
         self.select_pending(now);
         self.fix_selection();
+        self.reply_left(now);
     }
 
     /// The fleet could not start `client_ref`: its row goes, and what was typed comes back to
@@ -1289,6 +1334,7 @@ impl App {
             row: None,
         });
         self.select_pending(now);
+        self.reply_left(now);
     }
 
     fn select_pending(&mut self, now: Instant) {
@@ -1460,7 +1506,6 @@ impl App {
                 // At a prompt that can be answered from here, the box is what it is opened for.
                 if clicked && self.answerable(&s) && self.select_shown(&s) {
                     self.trail.clear();
-                    self.reply.clear();
                     self.peek = true;
                     self.ask_leave();
                     self.ask_sync();
@@ -1672,6 +1717,14 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
+        self.reply_left(now);
+        if self.reply_of_rest(now).is_some() {
+            match image_file(text) {
+                Some(path) => self.add_image(path, now),
+                None => self.reply_rest_paste(text, now),
+            }
+            return Action::None;
+        }
         if self.renaming.is_none() && self.ask_paste(text, now) {
             return Action::None;
         }
@@ -1682,24 +1735,15 @@ impl App {
             }
         }
         let single_line = self.renaming.is_some() || self.finding;
-        let input = self.editing();
-        // Pasted terminal output can carry tabs and escapes that don't draw: tabs become spaces,
-        // other control characters are dropped.
-        for c in text.chars().filter(|c| *c != '\r') {
-            let c = match c {
-                '\t' => ' ',
-                '\n' if single_line => ' ',
-                '\n' => '\n',
-                c if c.is_control() => continue,
-                c => c,
-            };
-            input.insert(c);
-        }
+        self.editing().paste(text, single_line);
         Action::None
     }
 
     /// Add the image at `path` to the prompt or reply being typed as `[Image #n]`.
     pub fn add_image(&mut self, path: PathBuf, now: Instant) {
+        if let Some((input, images)) = self.reply_of_rest(now) {
+            return put_image(input, images, path);
+        }
         if self.renaming.is_some() || self.finding {
             self.set_status("an image can only go in a prompt or a reply", true, now);
             return;
@@ -1713,14 +1757,7 @@ impl App {
         } else {
             (&mut self.input, &mut self.input_images)
         };
-        if input.is_empty() {
-            images.clear();
-        }
-        let id = images.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
-        images.push((id, path));
-        for c in format!("[Image #{id}] ").chars() {
-            input.insert(c);
-        }
+        put_image(input, images, path);
     }
 
     fn editing(&mut self) -> &mut Input {
@@ -1758,6 +1795,7 @@ impl App {
             .insert(s.info.session_id.clone(), (want, now));
         self.apply_pending(now);
         self.fix_selection();
+        self.reply_left(now);
         Action::Pin(s, want)
     }
 
@@ -1778,6 +1816,7 @@ impl App {
         self.pending.automated.insert(id, (tag, now));
         self.apply_pending(now);
         self.fix_selection();
+        self.reply_left(now);
         Action::Automated(s, want)
     }
 
@@ -1825,6 +1864,24 @@ impl App {
         }
         self.flag_refused(session_id);
         self.fix_selection();
+        self.reply_left(Instant::now());
+    }
+
+    /// The fleet refused a change of these sessions, and why.
+    pub(super) fn change_refused<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a String>,
+        why: String,
+        now: Instant,
+    ) {
+        let before = self.reply_rest_on();
+        ids.into_iter().for_each(|id| self.change_failed(id));
+        // That may have moved the cursor off a reply being typed.
+        let text = match self.reply_rest_on() && !before {
+            true => format!("{why} · the reply you began is kept with its session"),
+            false => why,
+        };
+        self.set_status(text, true, now);
     }
 
     fn toggle_collapse(&mut self) -> Action {
@@ -1840,6 +1897,9 @@ impl App {
     /// The mouse: hovering marks a row, the wheel moves the cursor, a click on a row opens it (or
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
+        if kind != MouseEventKind::Moved {
+            self.reply_rest_over();
+        }
         let action = self.mouse(kind, at, now);
         self.ask_sync();
         self.opened_other(&action);
@@ -1894,6 +1954,7 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        self.reply_left(now);
         self.ask_before(key, now);
         let action = self.key(key, now);
         self.ask_after(key);
@@ -1903,7 +1964,7 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        if self.swallowing(&key, now) {
+        if self.swallowing(&key, now) || self.reply_rest(key, now) {
             return Action::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -2013,6 +2074,16 @@ impl App {
             }
             KeyCode::Enter => {
                 let s = self.selected_session()?.clone();
+                // Words could count as the answer. Its box takes the reply's place, where it has one.
+                if super::allow::at_a_prompt(&s.info) {
+                    self.replies.up = None;
+                    let name = &s.info.name;
+                    let why = format!(
+                        "not sent: {name} waits at a permission prompt · your reply is kept"
+                    );
+                    self.set_status(why, true, now);
+                    return Some(Action::None);
+                }
                 let text = self.reply.text.trim().to_owned();
                 let images = referenced(&text, std::mem::take(&mut self.reply_images));
                 // The box stays on the session, as in Claude Code, to follow what it does next.
@@ -2070,34 +2141,14 @@ impl App {
 
     /// Readline-style editing of the active field; `None` when `key` is not an edit.
     pub(super) fn edit_key(&mut self, key: KeyEvent) -> Option<Action> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let word = ctrl || alt;
-        let op: fn(&mut Input) = match key.code {
-            KeyCode::Char('w') if ctrl => Input::delete_word_back,
-            KeyCode::Char('u') if ctrl => Input::delete_to_start,
-            KeyCode::Char('k') if ctrl => Input::delete_to_end,
-            KeyCode::Char('y') if ctrl => Input::yank,
-            KeyCode::Char('a') if ctrl => Input::home,
-            KeyCode::Char('e') if ctrl => Input::end,
-            KeyCode::Char('b') if alt => Input::word_left,
-            KeyCode::Char('f') if alt => Input::word_right,
-            KeyCode::Left if word => Input::word_left,
-            KeyCode::Right if word => Input::word_right,
-            KeyCode::Left => Input::left,
-            KeyCode::Right => Input::right,
-            KeyCode::Home => Input::home,
-            KeyCode::End => Input::end,
-            KeyCode::Backspace if word => Input::delete_word_back,
-            KeyCode::Backspace => Input::backspace,
-            KeyCode::Delete => Input::delete,
-            KeyCode::Char(c) if !ctrl && !alt => {
-                self.editing().insert(c);
-                return Some(self.edited());
-            }
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match (key.code, edit_op(key)) {
+            (_, Some(op)) => op(self.editing()),
+            (KeyCode::Char(c), None) if plain => self.editing().insert(c),
             _ => return None,
-        };
-        op(self.editing());
+        }
         Some(self.edited())
     }
 
@@ -2427,10 +2478,6 @@ impl App {
                 self.ask_sync();
                 self.peek = self.selected_session().is_some();
                 self.help = false;
-                // A reply that was begun goes on.
-                if !self.reply.is_empty() {
-                    self.ask = None;
-                }
                 Action::None
             }
             KeyCode::Char('?') if self.input.is_empty() && !self.finding => {
@@ -2544,7 +2591,9 @@ impl App {
             }
             Some(s) => {
                 self.peek = false;
-                self.reply.clear();
+                if self.reply.text.trim().is_empty() {
+                    self.reply.clear();
+                }
                 Action::Attach(s)
             }
             None if self.selected_head().is_some() => Action::None,
@@ -2895,12 +2944,8 @@ impl App {
     fn close_place_pick(&mut self) {
         if let Some(pick) = self.place_pick.take() {
             let selected = self.selected_session().map(|s| &s.info.session_id);
+            // Not on another session than the one it was open on.
             self.peek = pick.peek.is_some() && pick.peek.as_ref() == selected;
-            if pick.peek.is_some() && !self.peek {
-                // Written to another session than the one selected now.
-                self.reply.clear();
-                self.reply_images.clear();
-            }
         }
     }
 
