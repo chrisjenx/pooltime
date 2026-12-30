@@ -841,8 +841,8 @@ async fn fleet_tag(state: &FleetState, caller: &str, profile: &str, args: &Value
     };
     let before = if was { "tagged" } else { "not tagged" };
     let note = if ignored {
-        " `automated: false` was ignored: a call with `waiting_on` never untags. Leave \
-         `automated` out of such a call."
+        " `automated: false` was ignored: a call with `waiting_on` never untags. To untag, \
+         call again without `waiting_on`; otherwise leave `automated` out."
     } else {
         ""
     };
