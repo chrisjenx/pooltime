@@ -44,6 +44,30 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     @Volatile
     var refusal: String? = null
 
+    /** What the machine says of a command it took. */
+    @Volatile
+    var note: String? = null
+
+    @Volatile
+    var refusalStatus = HttpStatusCode.InternalServerError
+
+    /** The files on its machines, by path. */
+    val files = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+
+    /** The files asked for: `machine path session`. */
+    val filesRead = CopyOnWriteArrayList<String>()
+
+    /** What sessions stand still at, by session id: the `prompts` of the server's answer. */
+    val prompts = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** What an answer to a prompt gets: its status and body; null breaks the connection. */
+    @Volatile
+    var promptReply: Pair<HttpStatusCode, String>? = HttpStatusCode.OK to """{"ok":true}"""
+
+    /** Answers to prompts wait here until it is done. */
+    @Volatile
+    var promptGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
     /** As with an old agent: no session has a transcript. */
     @Volatile
     var noTranscripts = false
@@ -62,7 +86,17 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
         flush()
     }
 
+    /** The connection to it is gone, until it is back. */
+    @Volatile
+    private var down = false
+
+    fun cut() {
+        down = true
+        streams.forEach { it.cancel(IllegalStateException("gone")) }
+    }
+
     private val engine = MockEngine { req ->
+        if (down) error("no way there")
         val path = req.url.encodedPath
         val json = headersOf(HttpHeaders.ContentType, "application/json")
         val stream = headersOf(HttpHeaders.ContentType, "text/event-stream")
@@ -73,10 +107,20 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
                 respond(ByteChannel().also { it.event("history", FleetJson.encodeToString(TranscriptPage.serializer(), page)) }, HttpStatusCode.OK, stream)
             }
             path.endsWith("/sessions") -> respond(snapshot.json(), HttpStatusCode.OK, json)
+            "/files/" in path -> files[req.url.parameters["path"].also { filesRead += "${path.substringAfter("/files/")} $it ${req.url.parameters["session"]}" }]?.let { respond(it, HttpStatusCode.OK) }
+                ?: respond("""{"error":"no such file"}""", HttpStatusCode.NotFound, json)
+            path.endsWith("/prompt") && req.method == HttpMethod.Get ->
+                respond("""{"prompts":[${prompts[path.split('/').let { it[it.size - 2] }].orEmpty()}]}""", HttpStatusCode.OK, json)
+            path.endsWith("/prompt") -> {
+                sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
+                promptGate?.await()
+                val (status, text) = promptReply ?: error("the connection broke")
+                respond(text, status, json)
+            }
             req.method == HttpMethod.Post && "/sessions/" in path -> {
                 sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
-                refusal?.let { respond("""{"error":"$it"}""", HttpStatusCode.InternalServerError, json) }
-                    ?: respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, json)
+                refusal?.let { respond("""{"error":"$it"}""", refusalStatus, json) }
+                    ?: respond("""{"machine":"mini-1","result":{"ok":true${note?.let { ""","error":"$it"""" }.orEmpty()}}}""", HttpStatusCode.OK, json)
             }
             else -> respond("""{"error":"not here"}""", HttpStatusCode.NotFound, json)
         }

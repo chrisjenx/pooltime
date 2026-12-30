@@ -2,6 +2,10 @@ package dev.pooltime.core.net
 
 import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.okhttp.OkHttp
+import okhttp3.Interceptor
+import okhttp3.RequestBody
+import okhttp3.Response
+import okio.BufferedSink
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -31,6 +35,26 @@ class PinnedTrustManager(private val pin: String) : X509TrustManager {
 internal fun sha256Hex(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
+/**
+ * Never sends the body of a request again by itself: OkHttp would when a connection breaks after
+ * the server read it, and a message would be delivered twice. It still tries another address or
+ * connection as long as nothing was sent.
+ */
+private object PostOnce : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val req = chain.request()
+        val body = req.body ?: return chain.proceed(req)
+        val once = object : RequestBody() {
+            override fun contentType() = body.contentType()
+            override fun contentLength() = body.contentLength()
+            override fun isDuplex() = body.isDuplex()
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+        }
+        return chain.proceed(req.newBuilder().method(req.method, once).build())
+    }
+}
+
 actual fun pinnedHttpEngine(fingerprint: String): HttpClientEngine = OkHttp.create {
     config {
         val tm = PinnedTrustManager(fingerprint.lowercase())
@@ -42,6 +66,7 @@ actual fun pinnedHttpEngine(fingerprint: String): HttpClientEngine = OkHttp.crea
         // Per-request timeouts come from Ktor's HttpTimeout; the live stream must not hit a default.
         readTimeout(0, TimeUnit.MILLISECONDS)
         retryOnConnectionFailure(true)
+        addInterceptor(PostOnce)
     }
 }
 
@@ -50,6 +75,7 @@ actual fun systemTrustHttpEngine(): HttpClientEngine = OkHttp.create {
         // OkHttp's defaults: the system trust store and host name verification.
         readTimeout(0, TimeUnit.MILLISECONDS)
         retryOnConnectionFailure(true)
+        addInterceptor(PostOnce)
     }
 }
 
@@ -66,4 +92,12 @@ actual fun platformNetworkError(e: Throwable): ApiError? {
     }
     if (chain.any { it is SSLException }) return ApiError.Unreachable(e)
     return null
+}
+
+private fun failedToConnect(e: Throwable) = e is ConnectException || e is UnknownHostException || e is NoRouteToHostException
+
+/** Not when an earlier try, which OkHttp adds as suppressed, failed in another way: that one may have got through. */
+actual fun platformNeverConnected(e: Throwable): Boolean {
+    val chain = e.causes().toList()
+    return chain.any(::failedToConnect) && chain.flatMap { it.suppressed.toList() }.all { s -> s.causes().any(::failedToConnect) }
 }

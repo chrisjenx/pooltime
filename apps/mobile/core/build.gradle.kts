@@ -19,7 +19,8 @@ kotlin {
         }
         minSdk = libs.versions.minSdk.get().toInt()
         compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
-        withHostTest {}
+        // android.util.Log does nothing there, rather than throw.
+        withHostTest { isReturnDefaultValues = true }
     }
     iosArm64()
     iosSimulatorArm64()

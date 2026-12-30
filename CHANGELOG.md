@@ -1,5 +1,212 @@
 # Changelog
 
+## [1.85.0](https://github.com/chrisjenx/pooltime/compare/v1.84.0...v1.85.0) (2026-12-30)
+
+
+### Features
+
+* client keys, so CI and scripts outside the fleet can use the pool ([#627](https://github.com/chrisjenx/pooltime/issues/627)) ([3951d5d](https://github.com/chrisjenx/pooltime/commit/3951d5df6a47da9ca8484aecf7304de6a54b77bb))
+* **fleet:** the machines screen and the app show which sessions resumed after a restart ([#623](https://github.com/chrisjenx/pooltime/issues/623)) ([f70d20e](https://github.com/chrisjenx/pooltime/commit/f70d20e5db9ab74c878fd7105848890cd05d9e6a))
+
+## [1.84.0](https://github.com/chrisjenx/pooltime/compare/v1.83.0...v1.84.0) (2026-12-30)
+
+
+### Features
+
+* **fleet:** sessions go on by themselves after a reboot or a power cut ([#618](https://github.com/chrisjenx/pooltime/issues/618)) ([101ecc1](https://github.com/chrisjenx/pooltime/commit/101ecc1d98696ee3edd314fbee34de9e5c80df0e))
+
+
+### Bug Fixes
+
+* **fleet:** an open question or permission prompt can still be answered after an hour, and after an update ([#610](https://github.com/chrisjenx/pooltime/issues/610)) ([fd3d1e3](https://github.com/chrisjenx/pooltime/commit/fd3d1e3e494d11060ff04bc4e1bb4356df82d1e4))
+* **view:** a reply that was not delivered is back in its box, and none goes to a permission prompt ([#615](https://github.com/chrisjenx/pooltime/issues/615)) ([c5a4af6](https://github.com/chrisjenx/pooltime/commit/c5a4af67808cb2aeb77d5a78cb6ab4fd0ec2ca89))
+
+## [1.83.0](https://github.com/chrisjenx/pooltime/compare/v1.82.0...v1.83.0) (2026-12-30)
+
+
+### Features
+
+* **fleet:** pooltime fleet rename-machine gives a machine another name and keeps its sessions ([#583](https://github.com/chrisjenx/pooltime/issues/583)) ([9b71628](https://github.com/chrisjenx/pooltime/commit/9b71628c42b0f63f92ff19af79c0f502a5e0b373))
+* **fleet:** setting up a Mac asks whether it may use the fleet's secrets, and pooltime agent set --fleet-login changes it later ([#593](https://github.com/chrisjenx/pooltime/issues/593)) ([792847a](https://github.com/chrisjenx/pooltime/commit/792847af6189035c783ffa6281b41e3a9779a91b))
+
+
+### Bug Fixes
+
+* **app:** a command that asks for permission always has room to be read ([#597](https://github.com/chrisjenx/pooltime/issues/597)) ([a2546d0](https://github.com/chrisjenx/pooltime/commit/a2546d0f44852e848af07e789f9b550833d8092b))
+* **app:** links in a question open, and only the sentence that asks is bold ([#603](https://github.com/chrisjenx/pooltime/issues/603)) ([b7c8c2f](https://github.com/chrisjenx/pooltime/commit/b7c8c2fac1b40285e035134c6baf733f8a1c7a70))
+* **fleet:** a file of a session on another machine opens instead of "no file" ([#607](https://github.com/chrisjenx/pooltime/issues/607)) ([f143742](https://github.com/chrisjenx/pooltime/commit/f143742ddd02148f9dba4dd6038b872d27ded276))
+* **fleet:** small leftovers of Allow and Deny in the agent and the view ([#596](https://github.com/chrisjenx/pooltime/issues/596)) ([4add872](https://github.com/chrisjenx/pooltime/commit/4add872ad20807cd825a0be544adf3feb39ba2ab))
+* **view:** a reply stays with the session it was begun for, and never goes to one at a permission prompt ([#600](https://github.com/chrisjenx/pooltime/issues/600)) ([d4fcefa](https://github.com/chrisjenx/pooltime/commit/d4fcefa4e0d0bae037b5b2c8f16ddc6b4a97a063))
+
+## [1.82.0](https://github.com/chrisjenx/pooltime/compare/v1.81.1...v1.82.0) (2026-12-30)
+
+
+### Features
+
+* **fleet:** automated sessions and assistants start on a light machine, builds stay off it ([#582](https://github.com/chrisjenx/pooltime/issues/582)) ([1f42a2a](https://github.com/chrisjenx/pooltime/commit/1f42a2aef846ecbdc1d8d0bb8c52f2c8a74b0c10))
+* **fleet:** build output nothing wrote to for some hours goes, merged or not (build_output_hours) ([#584](https://github.com/chrisjenx/pooltime/issues/584)) ([b0c4d47](https://github.com/chrisjenx/pooltime/commit/b0c4d47317bde93da44e7a78db19c776e94b0f71))
+* **fleet:** cleanup times for one machine, set on the fleet server (pooltime server cleanup) ([#591](https://github.com/chrisjenx/pooltime/issues/591)) ([9cae352](https://github.com/chrisjenx/pooltime/commit/9cae3524c75ac4f27d0f2e97c634a869feadd19b))
+* **fleet:** pooltime fleet prompts counts which permission prompts come up in each project ([#577](https://github.com/chrisjenx/pooltime/issues/577)) ([13f6e05](https://github.com/chrisjenx/pooltime/commit/13f6e050da721717a7f9f2c567a2ac535998e64e))
+
+
+### Bug Fixes
+
+* **fleet:** a fleet_tag call with waiting_on never untags ([#590](https://github.com/chrisjenx/pooltime/issues/590)) ([d151e3b](https://github.com/chrisjenx/pooltime/commit/d151e3b51cdad7b96020026fabae0c663f931acd))
+* **fleet:** a move's cleanup no longer fails on the lock of the stopped session ([#579](https://github.com/chrisjenx/pooltime/issues/579)) ([2917a95](https://github.com/chrisjenx/pooltime/commit/2917a9536e19e61368498efd4a320b31f3e2b7ab))
+* **fleet:** a removed session no longer comes back as a row that can't be opened or removed ([#586](https://github.com/chrisjenx/pooltime/issues/586)) ([ab07e09](https://github.com/chrisjenx/pooltime/commit/ab07e0955575476ce752487e762a44f119c44552))
+
+## [1.81.1](https://github.com/chrisjenx/pooltime/compare/v1.81.0...v1.81.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **fleet:** cache entries no longer push worktree removals out of the cleanup log ([#570](https://github.com/chrisjenx/pooltime/issues/570)) ([b85b6ea](https://github.com/chrisjenx/pooltime/commit/b85b6eae06a4901e1f290348bfc0928672031b4c))
+* **fleet:** finished worktrees no longer stay for what tools left in them ([#571](https://github.com/chrisjenx/pooltime/issues/571)) ([f39f76e](https://github.com/chrisjenx/pooltime/commit/f39f76efd7720d70cdc920bb2546814e2a26da8f))
+
+## [1.81.0](https://github.com/chrisjenx/pooltime/compare/v1.80.0...v1.81.0) (2026-12-29)
+
+
+### Features
+
+* **fleet:** cleanup removes old conversations of sessions that are gone and keeps their text ([#555](https://github.com/chrisjenx/pooltime/issues/555)) ([62f1689](https://github.com/chrisjenx/pooltime/commit/62f16895feedcf89135132d1da23b7997874d2f2))
+
+
+### Bug Fixes
+
+* **fleet:** a clone out of time leaves nothing behind, and an answer that waits says so at once ([#562](https://github.com/chrisjenx/pooltime/issues/562)) ([6caef9b](https://github.com/chrisjenx/pooltime/commit/6caef9b3807c94175ae93d9e45d3d52c59db6b85))
+* **fleet:** a question that isn't in its session's transcript is shown and can be answered ([#565](https://github.com/chrisjenx/pooltime/issues/565)) ([87dc183](https://github.com/chrisjenx/pooltime/commit/87dc183c4909521162780c09d80ff28f4f938165))
+* **fleet:** the permission-prompt hook uses no answer that nobody reads, and its tests no longer hang ([#561](https://github.com/chrisjenx/pooltime/issues/561)) ([c30fa63](https://github.com/chrisjenx/pooltime/commit/c30fa63323a7ca128406dbafb42a0d211538b1c4))
+
+## [1.80.0](https://github.com/chrisjenx/pooltime/compare/v1.79.0...v1.80.0) (2026-12-29)
+
+
+### Features
+
+* a session's line says the last thing it told you, bright until you saw it ([#532](https://github.com/chrisjenx/pooltime/issues/532)) ([b85a19a](https://github.com/chrisjenx/pooltime/commit/b85a19a1c29c160b07d0ccc0988acbf386deaf31))
+* **app:** allow or deny a session's permission prompt ([#504](https://github.com/chrisjenx/pooltime/issues/504)) ([7ed685d](https://github.com/chrisjenx/pooltime/commit/7ed685d718d701ce604f6916a98c88156adabbc2))
+* **fleet:** a push says what the session needs, not only its name ([#547](https://github.com/chrisjenx/pooltime/issues/547)) ([a794ce4](https://github.com/chrisjenx/pooltime/commit/a794ce4a9944d29eca031b8fd26429d42fed88b6))
+* **fleet:** a session is asked to go after 3 idle days instead of 7 ([#552](https://github.com/chrisjenx/pooltime/issues/552)) ([714b25f](https://github.com/chrisjenx/pooltime/commit/714b25fa0c64b444513cb08030f338d6eaac34bc))
+* **fleet:** a session that did nothing for a week is asked to save its work and go ([#525](https://github.com/chrisjenx/pooltime/issues/525)) ([99e7843](https://github.com/chrisjenx/pooltime/commit/99e7843ca702dcbf779c5e36181b2d4af8a998dd))
+* **fleet:** Allow and Deny a permission prompt in pooltime view ([#503](https://github.com/chrisjenx/pooltime/issues/503)) ([b030199](https://github.com/chrisjenx/pooltime/commit/b030199e86831c11d38cd96bdc981722c86fdf15))
+* **fleet:** cleanup finds folders git no longer knows and projects anywhere on the machine ([#548](https://github.com/chrisjenx/pooltime/issues/548)) ([18b770c](https://github.com/chrisjenx/pooltime/commit/18b770c010b95fad5ef078637e01749072b1f600))
+* **fleet:** cleanup takes old Kotlin/Native toolchains and downloads ([#549](https://github.com/chrisjenx/pooltime/issues/549)) ([33a43be](https://github.com/chrisjenx/pooltime/commit/33a43becf1eda66ee296b1c94313f9f6abbafcfa))
+* **fleet:** cleanup takes the logs, scratch files and memory dumps that builds leave ([#539](https://github.com/chrisjenx/pooltime/issues/539)) ([1b24032](https://github.com/chrisjenx/pooltime/commit/1b2403227332f8c714f468773ac0fe4f393b5055))
+
+
+### Bug Fixes
+
+* **fleet:** a command that saves agent.toml no longer undoes another's change ([#527](https://github.com/chrisjenx/pooltime/issues/527)) ([d123af3](https://github.com/chrisjenx/pooltime/commit/d123af30a29ffa8ef16750053c33d7da745812e0))
+* **fleet:** an Allow or Deny that the session took is no longer reported as not used ([#545](https://github.com/chrisjenx/pooltime/issues/545)) ([a819097](https://github.com/chrisjenx/pooltime/commit/a819097926ad2c5db063e4ef1f7da7546b2a80e7))
+* **fleet:** an open question can still be answered after an update ([#537](https://github.com/chrisjenx/pooltime/issues/537)) ([281c7e5](https://github.com/chrisjenx/pooltime/commit/281c7e50ab0abaf2abca918c5500e716d43670db))
+* **fleet:** dead worktrees no longer stay for weeks ([#538](https://github.com/chrisjenx/pooltime/issues/538)) ([a1a7585](https://github.com/chrisjenx/pooltime/commit/a1a7585c1b088e3372c42c873181991f951335aa))
+* **fleet:** temp folder cleanup no longer stops while Xcode debugs ([#546](https://github.com/chrisjenx/pooltime/issues/546)) ([3fa6602](https://github.com/chrisjenx/pooltime/commit/3fa6602166629fa8294a62101c84cd643a6c37f1))
+* **view:** an open view moves to the new version after an upgrade ([#529](https://github.com/chrisjenx/pooltime/issues/529)) ([ffc1559](https://github.com/chrisjenx/pooltime/commit/ffc1559355622f01752e1510b816d8aafc5e5401))
+
+## [1.79.0](https://github.com/chrisjenx/pooltime/compare/v1.78.0...v1.79.0) (2026-12-29)
+
+
+### Features
+
+* **fleet:** a project's assistant hears of its abandoned worktrees ([#523](https://github.com/chrisjenx/pooltime/issues/523)) ([bada7bb](https://github.com/chrisjenx/pooltime/commit/bada7bbb6cc1859d73281ff7794fc21d4aff95de))
+* **fleet:** sessions wait on GitHub's events instead of polling CI ([#528](https://github.com/chrisjenx/pooltime/issues/528)) ([713c9f9](https://github.com/chrisjenx/pooltime/commit/713c9f9bcba2e5216b476dcad2430791b2c5aaeb))
+
+
+### Bug Fixes
+
+* **fleet:** three tests no longer depend on how busy the machine is ([#531](https://github.com/chrisjenx/pooltime/issues/531)) ([347a6d0](https://github.com/chrisjenx/pooltime/commit/347a6d0037383f07ae431061051e301a3bf1c2d7))
+
+## [1.78.0](https://github.com/chrisjenx/pooltime/compare/v1.77.0...v1.78.0) (2026-12-28)
+
+
+### Features
+
+* **app:** a question on another session's board is asked there, once ([#478](https://github.com/chrisjenx/pooltime/issues/478)) ([a142cdd](https://github.com/chrisjenx/pooltime/commit/a142cdd094367102ea3c3cc231c5dc89c6909fbc))
+* **fleet:** finished worktrees go in every project, and those no session has go within hours ([#519](https://github.com/chrisjenx/pooltime/issues/519)) ([d78475c](https://github.com/chrisjenx/pooltime/commit/d78475c334c6c6a52b29f1a15456a18df4556d43))
+* **fleet:** pooltime agent set turns on the answers to permission prompts ([#508](https://github.com/chrisjenx/pooltime/issues/508)) ([e397850](https://github.com/chrisjenx/pooltime/commit/e397850e2b31c797f2f6d659c1c2749d3112c473))
+* **fleet:** the machines screen and the app say what takes a disk's space ([#515](https://github.com/chrisjenx/pooltime/issues/515)) ([98f9a52](https://github.com/chrisjenx/pooltime/commit/98f9a52b0177e082afc560627a72d596752bb3cf))
+* **fleet:** what a view needs before it shows Allow and Deny ([#501](https://github.com/chrisjenx/pooltime/issues/501)) ([02545b0](https://github.com/chrisjenx/pooltime/commit/02545b057bcaa362faccc7003e6bff9efe59259d))
+
+
+### Bug Fixes
+
+* **fleet:** a session's news always reaches the phone, also when you were at a view ([#521](https://github.com/chrisjenx/pooltime/issues/521)) ([1b5f986](https://github.com/chrisjenx/pooltime/commit/1b5f9865d0aabbb0aff5513c5123998b16c01c9c))
+
+## [1.77.0](https://github.com/chrisjenx/pooltime/compare/v1.76.0...v1.77.0) (2026-12-28)
+
+
+### Features
+
+* **app:** answer an assistant's questions one by one ([#464](https://github.com/chrisjenx/pooltime/issues/464)) ([afe2d22](https://github.com/chrisjenx/pooltime/commit/afe2d225621e6027872738e248aa09c0786fd498))
+* **fleet:** a question an assistant has on its list doesn't show a second time ([#473](https://github.com/chrisjenx/pooltime/issues/473)) ([21f47ea](https://github.com/chrisjenx/pooltime/commit/21f47ea8bbe9ef2c1de5f6fe85ea4c0836a2c66c))
+* **fleet:** a running session's model and effort can be changed ([#475](https://github.com/chrisjenx/pooltime/issues/475)) ([6987891](https://github.com/chrisjenx/pooltime/commit/6987891a193b482c3974183aa2b62230f2451c9b))
+* **fleet:** old builds and caches go until half of the disk is free ([#485](https://github.com/chrisjenx/pooltime/issues/485)) ([d4e730c](https://github.com/chrisjenx/pooltime/commit/d4e730cb47ddb5cb6df691d5d24bdb4edb82c92b))
+* **fleet:** the agent and server can pass on an Allow or Deny for a permission prompt (off by default, no view has the buttons yet) ([b68b1b3](https://github.com/chrisjenx/pooltime/commit/b68b1b348ce111ca8482430147069b61b50c48ed))
+* **fleet:** the old Assistant and its ctrl+n screen are gone ([#483](https://github.com/chrisjenx/pooltime/issues/483)) ([58d5952](https://github.com/chrisjenx/pooltime/commit/58d595224e0f55343b3c94e549f5872e78995c80))
+
+
+### Bug Fixes
+
+* **deps:** security updates for serde_json, url, age and Guava ([#498](https://github.com/chrisjenx/pooltime/issues/498)) ([8974ea5](https://github.com/chrisjenx/pooltime/commit/8974ea5ed8e684a936d87b0b6454c3d976aca606))
+* **fleet:** a process that is just ending no longer stops the cleanup of temporary folders ([#490](https://github.com/chrisjenx/pooltime/issues/490)) ([cc2ea8d](https://github.com/chrisjenx/pooltime/commit/cc2ea8de0464d752e6141930fb736269eae7b9b3))
+
+
+### Performance
+
+* **fleet:** the fleet's lists reach views compressed ([#484](https://github.com/chrisjenx/pooltime/issues/484)) ([3597e95](https://github.com/chrisjenx/pooltime/commit/3597e9594046c240f0707eb5a7fdef523dfbed8b))
+
+## [1.76.0](https://github.com/chrisjenx/pooltime/compare/v1.75.0...v1.76.0) (2026-12-28)
+
+
+### Features
+
+* **fleet:** a session can publish a board of questions ([#457](https://github.com/chrisjenx/pooltime/issues/457)) ([e5e7a1f](https://github.com/chrisjenx/pooltime/commit/e5e7a1f043ca53847c977cbaffd96dcfb2f5378e))
+* **fleet:** entering a worktree of the same project needs no yes (setting) ([#472](https://github.com/chrisjenx/pooltime/issues/472)) ([c020cb4](https://github.com/chrisjenx/pooltime/commit/c020cb46767322c87b714e71e8f4bbf49f5916b5))
+
+
+### Bug Fixes
+
+* **app:** a message stays until its session has it, and says why when it can't ([#458](https://github.com/chrisjenx/pooltime/issues/458)) ([9fc1633](https://github.com/chrisjenx/pooltime/commit/9fc16335f05d2e489c1b28052b55657814aa78c6))
+* **fleet:** a reply reaches the session's open question, and is never delivered twice ([#459](https://github.com/chrisjenx/pooltime/issues/459)) ([360643e](https://github.com/chrisjenx/pooltime/commit/360643ecf60be12702e5888c1986ed3c448028f5))
+* **view:** only the newest fleet list is kept while a session is open ([#479](https://github.com/chrisjenx/pooltime/issues/479)) ([e0749d9](https://github.com/chrisjenx/pooltime/commit/e0749d945b76d0bd45dafb4e5820a11b06102288))
+
+## [1.75.0](https://github.com/chrisjenx/pooltime/compare/v1.74.0...v1.75.0) (2026-12-28)
+
+
+### Features
+
+* **fleet:** fleet_start takes an effort ([#470](https://github.com/chrisjenx/pooltime/issues/470)) ([3c8e07a](https://github.com/chrisjenx/pooltime/commit/3c8e07a95bd9307d8896f87fda0387ae01be8d8e))
+
+
+### Bug Fixes
+
+* **fleet:** fleet_start no longer stops at eight running sessions ([#471](https://github.com/chrisjenx/pooltime/issues/471)) ([b42948d](https://github.com/chrisjenx/pooltime/commit/b42948d353c79fb0c42ad1c97d2e37774a9f102c))
+* **fleet:** shells left waiting for a file that can't come are stopped ([#469](https://github.com/chrisjenx/pooltime/issues/469)) ([b409367](https://github.com/chrisjenx/pooltime/commit/b409367bbc9c71611ac651bf0ff605da85aa5021))
+* **view:** a machine with pinned sessions going offline no longer crashes the view ([#455](https://github.com/chrisjenx/pooltime/issues/455)) ([21284be](https://github.com/chrisjenx/pooltime/commit/21284be336ab7ddb5b8b0cff5ff097e407002e98))
+* **view:** closing the terminal in the middle of a read no longer hangs the view ([#467](https://github.com/chrisjenx/pooltime/issues/467)) ([a56828f](https://github.com/chrisjenx/pooltime/commit/a56828f9ee08f26bf9b55a5ccb2bfe2bf84d456f))
+
+## [1.74.0](https://github.com/chrisjenx/pooltime/compare/v1.73.0...v1.74.0) (2026-12-27)
+
+
+### Features
+
+* **assistant:** ticket ids open at the tracker you set, and a rule a session asks for waits for your yes ([#448](https://github.com/chrisjenx/pooltime/issues/448)) ([3d6691a](https://github.com/chrisjenx/pooltime/commit/3d6691ad96e4b0f882f9c537381447efa8611468))
+* **fleet:** answer another session's question ([#445](https://github.com/chrisjenx/pooltime/issues/445)) ([923aa7b](https://github.com/chrisjenx/pooltime/commit/923aa7bfc0cb5e952cef1244f116dcc2edd0c4f6))
+
+## [1.73.0](https://github.com/chrisjenx/pooltime/compare/v1.72.0...v1.73.0) (2026-12-27)
+
+
+### Features
+
+* **view:** a link to a session opens it ([#437](https://github.com/chrisjenx/pooltime/issues/437)) ([dcf6982](https://github.com/chrisjenx/pooltime/commit/dcf698242a09b535186c3e580fcbb2f415f15738))
+
+
+### Bug Fixes
+
+* **accounts:** login signs in to the fleet server's pool when that is the one in use ([#439](https://github.com/chrisjenx/pooltime/issues/439)) ([d8da062](https://github.com/chrisjenx/pooltime/commit/d8da062976b6798560a2ba27d9888e7d5f494d2e))
+* **assistant:** questions close and stay when they should, and an answer reaches only the question it was for ([#438](https://github.com/chrisjenx/pooltime/issues/438)) ([589fbe7](https://github.com/chrisjenx/pooltime/commit/589fbe7216867d05dcfdeef081a2445f90466bab))
+* **connect:** a profile moved off a remote pool always loses its record ([#447](https://github.com/chrisjenx/pooltime/issues/447)) ([6942624](https://github.com/chrisjenx/pooltime/commit/69426244dac34ff9f909c51f89902bcffd96d205))
+* flaky and slow tests, a lost page for refused tunnels, and moves that gave up on a cut connection ([#440](https://github.com/chrisjenx/pooltime/issues/440)) ([aa908a5](https://github.com/chrisjenx/pooltime/commit/aa908a53921f6b85a5e49bfc147a1085d593e85c))
+
 ## [1.72.0](https://github.com/chrisjenx/pooltime/compare/v1.71.0...v1.72.0) (2026-12-26)
 
 

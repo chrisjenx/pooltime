@@ -1878,6 +1878,11 @@ esac
 
     #[test]
     fn a_process_killed_after_its_unlock_still_locks_again() {
+        if !crate::test_support::alone(
+            "secrets::add::tests::a_process_killed_after_its_unlock_still_locks_again",
+        ) {
+            return;
+        }
         let (t, mut owner) = stub();
         owner.session = Secret::new("UNLOCKED-SESSION-FAKE");
         owner.given = false;
@@ -1987,6 +1992,9 @@ esac
     /// A step still running after the wait is killed, and the vault locked all the same.
     #[test]
     fn a_step_that_never_ends_is_killed_after_the_wait_then_the_vault_locked() {
+        if !crate::test_support::alone("secrets::add::tests::a_step_that_never_ends_is_killed_after_the_wait_then_the_vault_locked") {
+            return;
+        }
         for sh in shells() {
             let (t, mut owner) = stub();
             std::fs::write(t.path().join("slow-step"), "60").unwrap();
@@ -2026,6 +2034,11 @@ esac
     /// The watchdog waits for a running step to end before it locks, in every shell.
     #[test]
     fn the_watchdog_waits_for_a_running_step_in_every_shell() {
+        if !crate::test_support::alone(
+            "secrets::add::tests::the_watchdog_waits_for_a_running_step_in_every_shell",
+        ) {
+            return;
+        }
         for sh in shells() {
             let (t, mut owner) = stub();
             std::fs::write(t.path().join("slow-step"), "1").unwrap();
@@ -2053,6 +2066,9 @@ esac
 
     #[test]
     fn a_failed_lock_is_tried_once_more() {
+        if !crate::test_support::alone("secrets::add::tests::a_failed_lock_is_tried_once_more") {
+            return;
+        }
         let (t, owner) = stub();
         std::fs::write(t.path().join("lock-fails-once"), "").unwrap();
         let (r, out, _) = run_with_owner(&t, &owner, None, false);

@@ -137,7 +137,7 @@ until you grant it again (`pooltime plugin install DIR` once more).
 | `sessions:control` | `sessions.stop`, `sessions.remove` |
 | `sessions:manage` | `sessions.pin`, `sessions.rename` |
 | `sessions:start` | `sessions.start`: start a new session |
-| `files:read` | `files.read`: a file from a machine (only repos and temp folders, as its agent allows) |
+| `files:read` | `files.read`: a file from a machine (only from repos, temp folders, sessions' job folders and the work trees running sessions work in, as its agent allows) |
 | `pool:read` | `pool.status`: accounts, usage, health |
 | `presence:read` | `host.presence`: seconds since the last keyboard or mouse input on the daemon's machine; `host.push`: whether the owner's phone gets the fleet's push notifications |
 
@@ -202,7 +202,8 @@ waiting session asks, one line), `detail`, `cwd`, `project` (`owner/repo` for a 
 `prs`, `created_at`, … New fields may appear.
 
 A **peek** is `{session_id, machine, question, said, said_at, said_ats, asks, last_text, tools, images, last_user_at,
-answered_at, asked_in_dialog, folder, attached, suggested_reply, transcript}`: `question` is the open question prompt (`questions`, each
+answered_at, asked_in_dialog, folder, owner_said,
+asked_at, attached, suggested_reply, transcript, shown}`: `question` is the open question prompt (`questions`, each
 with `question`, `header`, `multi_select` and `options` of `{label, description, preview}`, and `at`, when it was opened; Claude Code marks
 its recommendation with "(Recommended)" in the label), `said` what the session wrote since your
 last message, `said_at` when it wrote the last of that and `said_ats` when each (Unix ms), `asks` its newest message since then
@@ -210,7 +211,9 @@ that asks you something (`{text, at}`; absent when none does), `tools` its last 
 local image files it mentioned, `last_user_at` when you last typed into it (Unix ms), `answered_at` when you last answered a dialog there
 that asked all its text did by then (Unix ms; absent when you did not), `asked_in_dialog` the times
 (Unix ms) of its messages that led straight into a dialog that is open or was answered in full, and read as its question, `folder` the folder it was in when it asked (paths in its question are from there; absent from an older agent), `attached`
-whether a terminal or view has it open. `transcript: false` means only the session's `needs` is
+whether a terminal or view has it open, `owner_said` what you last said to it, typed or in a dialog
+(`{text, at}`, the start of it), `asked_at` when the removed Assistant last asked the session for something, and
+`shown` what it linked to or made that you could open (empty unless asked for). `transcript: false` means only the session's `needs` is
 known. Text is redacted (token-shaped strings are masked).
 
 #### Events

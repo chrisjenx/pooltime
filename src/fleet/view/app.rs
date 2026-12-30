@@ -6,21 +6,21 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 
-use super::assistant::{self, Scope};
 use super::input::Input;
 use super::model::{
     command_suggestions, entries, file_suggestions, mention_suggestions, move_landed, move_phase,
-    move_under_way, pick_repo, place_suggestions, session_repo, step_words, word_at, Entry, Filter,
-    GroupKey, Head, MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
+    move_under_way, pick_repo, session_repo, step_words, word_at, Entry, Filter, GroupKey, Head,
+    MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
 };
-use crate::config::{Care, Level};
+use super::relay::End;
 use crate::fleet::proto::{
     capability, placement_rule, server_capability, Automated, FleetSession, MachineLocation,
     Placement, SessionInfo, SessionState, Snapshot, StartOn,
 };
 use crate::fleet::server::placement::{
-    choose, default_target, parse_target, Candidate, PlacementError, Request, Target, Weights,
+    choose, default_target, parse_target, Candidate, PlacementError, Request, Target, Weights, Work,
 };
+use crate::fleet::server::registry::named;
 use crate::util::now_ms;
 
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
@@ -46,6 +46,8 @@ const DISPLACED_FOR: Duration = Duration::from_secs(60);
 /// after this long or this many keys.
 const REPLY_MAX_AGE: Duration = Duration::from_secs(1);
 const REPLY_MAX_KEYS: usize = 256;
+/// How many sessions leaving goes back through, after as many clicks on links to sessions.
+const TRAIL_MAX: usize = 10;
 /// The id prefix of the rows new sessions show under until the fleet lists them; each row adds
 /// its dispatch's `client_ref`.
 pub const STARTING_ID: &str = "\u{2}starting";
@@ -116,79 +118,18 @@ pub enum Action {
     Rename(FleetSession, String),
     /// Tag the session automated (`true`) or untag it.
     Automated(FleetSession, bool),
-    /// The owner dismisses the flag the session shows ([`SessionInfo::needs_you`]).
-    DismissFlag(FleetSession),
     /// New `stateOrder` stamps, one per session.
     Reorder(Vec<(FleetSession, u64)>),
     /// Move a pinned session to this place among the pins.
     MovePin(FleetSession, u32),
+    /// Allow or deny a permission prompt of the session so named.
+    Prompt(super::allow::Answer, String),
     /// The text and the pasted images it refers to.
     Reply(FleetSession, String, Vec<(u32, PathBuf)>),
     /// Ctrl+V: read an image from the clipboard into what is being typed ([`App::add_image`]).
     PasteImage,
     /// A clicked PR number: open it in the browser.
     OpenUrl(String),
-    /// Assistant mode: more words for a session whose item `id` is answered: a plain reply.
-    AssistantSay {
-        id: i64,
-        session_id: String,
-        text: String,
-    },
-    /// Ask the server whether it has `text` as the answer to item `id`: nobody confirmed it.
-    AssistantSettle {
-        id: i64,
-        text: String,
-    },
-    /// Assistant mode: the owner's own answer to an item; `force` sends it although the server
-    /// found the session had moved on (only after the owner confirmed).
-    AssistantAnswer {
-        id: i64,
-        text: String,
-        force: bool,
-    },
-    /// The same, an answer for each question of its dialog; `text`: all of them in words.
-    AssistantAnswers {
-        id: i64,
-        answers: Vec<crate::fleet::dialog::DialogAnswer>,
-        text: String,
-        force: bool,
-    },
-    /// The owner opened something a decision has to look at, or (`job`) saw a job's steps.
-    AssistantSaw {
-        id: i64,
-        job: bool,
-    },
-    /// Fetch what there is to look at for an item, and open it.
-    AssistantLook(Box<super::assistant::looks::LookOpen>),
-    /// Have the session of an item asked for what its question lacks, before it is answered.
-    AssistantAsk(i64),
-    /// Set (not clear) a level or a care of a project or session.
-    AssistantSetting {
-        scope: Scope,
-        level: Option<Level>,
-        care: Option<Care>,
-    },
-    AssistantPause(bool),
-    /// Take a session over (`on`) or hand it back.
-    AssistantDriving {
-        session_id: String,
-        on: bool,
-    },
-    AssistantDismiss(i64),
-    /// Open a dismissed item again (`u` right after `x`).
-    AssistantBringBack(i64),
-    /// Keep a sent reply, or call a would-reply right.
-    AssistantConfirm(i64),
-    /// Dismiss a project's level suggestion.
-    AssistantDismissSuggestion {
-        profile: String,
-        project: String,
-    },
-    AssistantUndo(i64),
-    AssistantWrong {
-        id: i64,
-        text: Option<String>,
-    },
     /// Move a session to `to`: a machine, `@remote` or `@local` (ctrl+g).
     Move {
         session: FleetSession,
@@ -255,8 +196,8 @@ pub enum Pointer {
     Row(RowId),
     /// A PR number, with its link.
     Link(String),
-    /// A row of the Assistant mode: a project, or a decision, section or session of its page.
-    Assistant(assistant::Sel),
+    /// A choice under a permission prompt.
+    Ask(super::allow::Choice),
     Nothing,
 }
 
@@ -264,7 +205,7 @@ pub enum Pointer {
 pub struct Status {
     pub text: String,
     pub error: bool,
-    at: Instant,
+    pub(super) at: Instant,
 }
 
 /// [`App::wait_to_open`]'s and [`App::wait_for_move`]'s wait.
@@ -302,8 +243,6 @@ struct Starting {
     listed_before: HashSet<String>,
     /// What was typed, put back in the input when the start fails.
     draft: Draft,
-    /// The project whose line on its Assistant page started it: its words go back there.
-    line: Option<(String, String)>,
 }
 
 /// A prompt as typed: its text and the pasted images its `[Image #id]` tags refer to.
@@ -385,6 +324,45 @@ impl Awaited {
     }
 }
 
+/// Add the image at `path` to what is typed in `input`, whose images are `images`.
+fn put_image(input: &mut Input, images: &mut Vec<(u32, PathBuf)>, path: PathBuf) {
+    if input.is_empty() {
+        images.clear();
+    }
+    let id = images.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
+    images.push((id, path));
+    for c in format!("[Image #{id}] ").chars() {
+        input.insert(c);
+    }
+}
+
+/// The edit that `key` is, but for a character typed.
+pub(super) fn edit_op(key: KeyEvent) -> Option<fn(&mut Input)> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let word = ctrl || alt;
+    Some(match key.code {
+        KeyCode::Char('w') if ctrl => Input::delete_word_back,
+        KeyCode::Char('u') if ctrl => Input::delete_to_start,
+        KeyCode::Char('k') if ctrl => Input::delete_to_end,
+        KeyCode::Char('y') if ctrl => Input::yank,
+        KeyCode::Char('a') if ctrl => Input::home,
+        KeyCode::Char('e') if ctrl => Input::end,
+        KeyCode::Char('b') if alt => Input::word_left,
+        KeyCode::Char('f') if alt => Input::word_right,
+        KeyCode::Left if word => Input::word_left,
+        KeyCode::Right if word => Input::word_right,
+        KeyCode::Left => Input::left,
+        KeyCode::Right => Input::right,
+        KeyCode::Home => Input::home,
+        KeyCode::End => Input::end,
+        KeyCode::Backspace if word => Input::delete_word_back,
+        KeyCode::Backspace => Input::backspace,
+        KeyCode::Delete => Input::delete,
+        _ => return None,
+    })
+}
+
 /// Whether `at` was less than `window` before `now`.
 pub(super) fn within(at: Option<Instant>, now: Instant, window: Duration) -> bool {
     at.is_some_and(|at| now.duration_since(at) < window)
@@ -434,22 +412,59 @@ pub(super) struct Pending {
     pub(super) removed: HashMap<String, Instant>,
 }
 
+impl Pending {
+    /// Nothing is shown that the fleet may not have yet.
+    fn settled(&self, now: Instant) -> bool {
+        fn old<T>(all: &HashMap<String, (T, Instant)>, now: Instant) -> bool {
+            all.values().all(|(_, at)| !within(Some(*at), now, GRACE))
+        }
+        let over = |all: &HashMap<String, Instant>, grace| {
+            all.values().all(|at| !within(Some(*at), now, grace))
+        };
+        old(&self.pins, now)
+            && old(&self.automated, now)
+            && old(&self.names, now)
+            && old(&self.orders, now)
+            && old(&self.pin_orders, now)
+            && over(&self.stopped, GRACE)
+            && over(&self.removed, REMOVE_GRACE)
+    }
+}
+
 pub struct App {
     pub snap: Snapshot,
     pub connected: bool,
+    /// The fleet server's latest list is one that this version can't read.
+    pub(super) unreadable: bool,
     /// The cursor: a session or a group header.
     pub selected: Option<RowId>,
     pub input: Input,
     pub finding: bool,
     pub filter_text: Input,
     pub peek: bool,
-    /// The reply typed in the peek box.
+    /// The permission prompt in the peek box's place ([`super::allow`]).
+    pub ask: Option<super::allow::Ask>,
+    /// The prompts that wait, in the order they came up here, and those of them that are over.
+    pub(super) ask_known: Vec<String>,
+    /// The folders each session was seen to work in ([`super::allow::place`]).
+    pub(super) ask_places: HashMap<String, HashSet<String>>,
+    pub(super) ask_done: HashSet<String>,
+    /// How many answers went out to a prompt, of those that nobody knows the fate of.
+    pub(super) ask_out: HashMap<String, usize>,
+    /// The prompts an answer is on its way to.
+    pub(super) ask_flying: HashSet<String>,
+    /// The boxes that were left with one on its way, by their prompt.
+    pub(super) ask_left: HashMap<String, super::allow::Ask>,
+    /// Since when what a prompt asks is being fetched.
+    pub(super) ask_fetch: Option<Instant>,
+    /// The reply typed in the peek box, of the session under the cursor ([`super::replies`]).
     pub reply: Input,
+    pub(super) replies: super::replies::Replies,
     /// The list row under the mouse pointer.
     pub hover: Option<RowId>,
     /// Images pasted into the new-session prompt and into the reply, by id.
     input_images: Vec<(u32, PathBuf)>,
-    reply_images: Vec<(u32, PathBuf)>,
+    pub(super) reply_images: Vec<(u32, PathBuf)>,
     /// The session being renamed, and the name so far. Snapshots never touch it: what is typed
     /// stays, even when the session renames itself meanwhile.
     pub renaming: Option<(String, Input)>,
@@ -460,10 +475,10 @@ pub struct App {
     rename_from: String,
     pub help: bool,
     pub mode: ViewMode,
-    /// The list mode ctrl+n left for the Assistant, which ctrl+n (or ctrl+s) goes back to.
-    before_assistant: ViewMode,
-    /// The assistant's data and the Assistant mode's state; idle while the server has it off.
-    pub assistant: assistant::State,
+    /// What sessions told their owner, and what of it was seen here.
+    pub news: super::news::Board,
+    /// The news the list has on screen.
+    pub reading: super::news::Reading,
     pub collapsed: HashSet<GroupKey>,
     pub status: Option<Status>,
     pub tick: u64,
@@ -474,12 +489,8 @@ pub struct App {
     pub machines_overflow: usize,
     /// The terminal's width, which the prompt and reply wrap at; the event loop sets it.
     pub width: u16,
-    /// In tests a frame of this size is drawn before a key that may send, as the event loop does.
-    #[cfg(test)]
-    pub draws: Option<(u16, u16)>,
-    /// Items as their own route has them, where a list has less; the card's fetch gets them at once.
-    #[cfg(test)]
-    pub server: Option<std::collections::HashMap<i64, super::assistant::AItem>>,
+    /// The installed pooltime, once it is newer than this one.
+    pub(super) newer: Option<super::upgrade::Newer>,
     /// The header's pool line, once the pool answered.
     pub pool: Option<super::pool::Pool>,
     /// Claude Code's version on this machine, until the snapshot reports one.
@@ -530,6 +541,11 @@ pub struct App {
     /// again, unless Esc, opening something else, or [`WAIT_OPEN_FOR`] stops the wait. Its
     /// status shows meanwhile.
     waiting_open: Option<WaitOpen>,
+    /// The session to open next: a clicked link's, or the one gone back to.
+    linked: Option<Linked>,
+    /// The sessions that links were clicked in on the way to the one being opened, oldest first:
+    /// leaving it goes back to the last. Set only by [`App::open_linked`].
+    pub(super) trail: Vec<String>,
     /// The session an attach just ended on, and when: a move first seen soon after closed it.
     left: Option<(String, Instant)>,
     /// New sessions shown (and selectable) before the fleet lists them.
@@ -543,6 +559,15 @@ pub struct App {
     pending_select: Option<Awaited>,
     swallow: Option<Swallow>,
     files: FileLookups,
+}
+
+/// See [`App::linked`].
+#[derive(Debug, PartialEq)]
+struct Linked {
+    id: String,
+    trail: Vec<String>,
+    /// By a click, not on the way back.
+    clicked: bool,
 }
 
 /// The cursor's session as of the snapshot before the latest ([`App::same_job`]).
@@ -559,12 +584,22 @@ impl App {
         App {
             snap: Snapshot::default(),
             connected: false,
+            unreadable: false,
             selected: None,
             input: Input::default(),
             finding: false,
             filter_text: Input::default(),
             peek: false,
+            ask: None,
+            ask_known: Vec::new(),
+            ask_places: HashMap::new(),
+            ask_done: HashSet::new(),
+            ask_out: HashMap::new(),
+            ask_flying: HashSet::new(),
+            ask_left: HashMap::new(),
+            ask_fetch: None,
             reply: Input::default(),
+            replies: Default::default(),
             hover: None,
             input_images: Vec::new(),
             reply_images: Vec::new(),
@@ -574,8 +609,8 @@ impl App {
             rename_from: String::new(),
             help: false,
             mode: ViewMode::default(),
-            before_assistant: ViewMode::default(),
-            assistant: assistant::State::default(),
+            news: Default::default(),
+            reading: Default::default(),
             collapsed: HashSet::from([GroupKey::State(super::model::Group::Automated)]),
             status: None,
             tick: 0,
@@ -583,10 +618,7 @@ impl App {
             machines_scroll: 0,
             machines_overflow: 0,
             width: 80,
-            #[cfg(test)]
-            draws: Some((120, 60)),
-            #[cfg(test)]
-            server: Some(Default::default()),
+            newer: None,
             pool: None,
             local_cc: None,
             cleared: false,
@@ -609,6 +641,8 @@ impl App {
             quit_armed: None,
             pending_attach: None,
             waiting_open: None,
+            linked: None,
+            trail: Vec::new(),
             left: None,
             starting: Vec::new(),
             taken_by_name: HashMap::new(),
@@ -618,6 +652,78 @@ impl App {
             swallow: None,
             files: FileLookups::default(),
         }
+    }
+
+    /// The owner is at the list with nothing typed, open, said or waited for: the view can start
+    /// itself again without them losing anything ([`super::upgrade`]).
+    pub(super) fn settled(&self, now: Instant) -> bool {
+        let on_list = matches!(self.mode, ViewMode::State | ViewMode::Folder);
+        // A reply that was begun goes over ([`Self::kept`]) once its box is closed.
+        let typing = !self.input.is_empty() || self.finding || self.renaming.is_some();
+        let open = self.peek || self.help || self.move_pick.is_some() || self.place_pick.is_some();
+        let asked = !self.armed(now).is_empty()
+            || self.esc_armed(now)
+            || within(self.quit_armed, now, CONFIRM_WINDOW)
+            || self.status_now(now).is_some();
+        let opening = self.pending_attach.is_some()
+            || self.pending_select.is_some()
+            || self.waiting_open.is_some()
+            || self.linked.is_some()
+            || !self.starting.is_empty()
+            || self.reply_going()
+            || within(self.left.as_ref().map(|(_, at)| *at), now, LEFT_INTO_MOVE);
+        // Without a connection the sessions stay listed, which they would not after a restart. A
+        // server upgraded too may send lists that only the new version reads.
+        let listed = self.connected || self.unreadable;
+        // What was seen is told to the server first, unless that may be too new to take it.
+        let told = self.unreadable || self.news.all_told();
+        let in_browser = self.links.as_ref().is_some_and(|l| l.in_use(now));
+        listed
+            && self.ask_told()
+            && told
+            && !in_browser
+            && on_list
+            && !(typing || open || asked || opening)
+            && self.pending.settled(now)
+            && self.flags_settled(now)
+    }
+
+    /// What [`Self::restore`] takes.
+    pub(super) fn kept(&self) -> super::upgrade::Kept {
+        super::upgrade::Kept {
+            selected: self.selected.clone(),
+            index: self.sel_index,
+            mode: self.mode,
+            folded: self.collapsed.iter().cloned().collect(),
+            find: self.filter_text.text.clone(),
+            profile: Some(self.profile.clone()),
+            cut: (
+                self.input.killed().to_owned(),
+                self.reply.killed().to_owned(),
+            ),
+            images: (self.input_images.clone(), self.reply_images.clone()),
+            cleared: self.cleared,
+            places: self.ask_places.clone(),
+            replies: self.replies_kept(),
+        }
+    }
+
+    /// Go on from where the view that this one took the place of was.
+    pub(super) fn restore(&mut self, k: super::upgrade::Kept) {
+        self.selected = k.selected;
+        self.sel_index = k.index;
+        self.mode = k.mode;
+        self.collapsed = k.folded.into_iter().collect();
+        self.filter_text.set(&k.find);
+        if let Some(p) = k.profile {
+            self.profile = p;
+        }
+        self.input = Input::after(k.cut.0);
+        self.reply = Input::after(k.cut.1);
+        (self.input_images, self.reply_images) = k.images;
+        self.cleared = k.cleared;
+        self.ask_places = k.places;
+        self.replies_restore(k.replies);
     }
 
     /// The machine this view runs on: the name in this machine's own agent config. A reported
@@ -756,10 +862,14 @@ impl App {
     }
 
     /// The profile a new session on `machine` (`None`: placed by the server) starts in: the
-    /// filter's (on a project's Assistant page that page's), only when the server forwards it and the machine (or, placed by the server,
+    /// filter's, only when the server forwards it and the machine (or, placed by the server,
     /// some online machine) takes a profile. `None` is the machine's default.
     fn dispatch_profile(&self, machine: Option<&str>) -> Option<String> {
-        let id = self.new_profile().filter(|_| self.server_profiles())?;
+        let id = self
+            .profile
+            .id()
+            .filter(|_| self.server_profiles())?
+            .to_owned();
         let takes = |m: &&crate::fleet::proto::MachineInfo| {
             m.capabilities.iter().any(|c| c == capability::PROFILES)
         };
@@ -834,6 +944,20 @@ impl App {
         })
     }
 
+    /// Lists came, of which the view may get only the newest: `gone` left a machine (machine, session
+    /// id), so their links have their grace from now, as those of every machine listed until now.
+    pub(super) fn sessions_passed(&self, gone: &[super::newest::Left], now: Instant) {
+        let Some(links) = &self.links else {
+            return;
+        };
+        for m in &self.snap.machines {
+            links.left(&m.name, "", now);
+        }
+        for (machine, id) in gone {
+            links.left(machine, id, now);
+        }
+    }
+
     pub fn set_snapshot(&mut self, snap: Snapshot) {
         // The cursor's job, from the snapshot it was picked in.
         self.selected_job = self
@@ -845,12 +969,13 @@ impl App {
                 profile: s.info.profile.clone(),
                 job_id: s.info.job_id.clone(),
             });
+        self.reply_ids(&snap);
         self.snap = snap;
         // Sessions of offline machines are listed with the rest, under Offline: their rows keep
         // `offline_since`, which every action checks.
         let offline = std::mem::take(&mut self.snap.offline_sessions);
         self.snap.sessions.extend(offline);
-        self.notes_seen();
+        self.news.mark(&mut self.snap.sessions);
         if let Some(links) = &self.links {
             links.keep(
                 self.snap
@@ -861,26 +986,25 @@ impl App {
                 Instant::now(),
             );
         }
-        if self.mode == ViewMode::Assistant && !self.assistant_on() {
-            // The server turned the assistant off: the mode goes with it.
-            self.mode = ViewMode::State;
-            self.drop_notice();
-            let back = self.assistant.returned_count();
-            self.assistant.reset();
-            self.assistant.leave();
-            if self.assistant.returned_count() > back {
-                self.set_status(
-                    "the assistant went off on the fleet server: your held answers were not sent",
-                    true,
-                    Instant::now(),
-                );
-            }
-        }
         self.keep_starting(Instant::now());
         self.flags_seen(Instant::now());
         self.apply_pending(Instant::now());
         self.select_pending(Instant::now());
         self.fix_selection();
+        self.reply_left(Instant::now());
+        self.ask_saw_places();
+        self.ask_sync();
+    }
+
+    /// The owner pressed a key at the list: the news that was up whole for long enough is seen.
+    pub fn news_key(&mut self, now: Instant) {
+        for up in self.reading.key(now) {
+            match up.whole {
+                true => self.news.see(&up.id, up.at, now),
+                false => self.news.pass(&up.id, up.at),
+            }
+        }
+        self.news.mark(&mut self.snap.sessions);
     }
 
     /// Keep unconfirmed changes on screen until a snapshot agrees or the grace runs out.
@@ -912,10 +1036,6 @@ impl App {
     /// Keep the cursor on its row; if the row is gone, take the one now at its old position
     /// (the previous one when it was last). With no cursor yet, start on the first session.
     pub(super) fn fix_selection(&mut self) {
-        if self.mode == ViewMode::Assistant {
-            self.assistant_fix();
-            return;
-        }
         if self.mode == ViewMode::Machines {
             // No session rows: keep the cursor for coming back.
             return;
@@ -970,7 +1090,7 @@ impl App {
                 }
             }
         }
-        self.peek &= self.selected_session().is_some();
+        self.peek &= self.ask_in() || self.selected_session().is_some();
         let renamed = self.renaming.as_ref().map(|(id, _)| id.as_str());
         if renamed != self.selected.as_ref().and_then(RowId::session_id) {
             self.renaming = None;
@@ -1019,9 +1139,14 @@ impl App {
         }
     }
 
+    /// Put the cursor on `s`. Whether the list shows it.
+    fn select_shown(&mut self, s: &FleetSession) -> bool {
+        let id = RowId::Session(s.info.session_id.clone());
+        self.select(&id);
+        self.mode != ViewMode::Machines && self.selected.as_ref() == Some(&id)
+    }
+
     pub fn set_status(&mut self, text: impl Into<String>, error: bool, now: Instant) {
-        // Newer than what the last Assistant setting did: that line steps aside.
-        self.assistant.said_yields();
         self.status = Some(Status {
             text: text.into(),
             error,
@@ -1029,19 +1154,12 @@ impl App {
         });
     }
 
-    /// A notice that is no error is about the moment it was said in: it goes at the next key in
-    /// the Assistant mode, or a click there, and with the mode. A quit that waits for its second
-    /// ctrl+c goes with it: nothing would say so any more.
-    pub(super) fn drop_notice(&mut self) {
-        self.status.take_if(|s| !s.error);
-        self.quit_armed = None;
-    }
-
     pub fn status_now(&self, now: Instant) -> Option<&Status> {
         self.status
             .as_ref()
             .filter(|s| within(Some(s.at), now, STATUS_SHOWN))
             .or(self.waiting_open.as_ref().map(|w| &w.status))
+            .or_else(|| self.reply_back())
     }
 
     /// Sessions a first ctrl+x armed for removal.
@@ -1105,6 +1223,7 @@ impl App {
             self.snap.sessions.push(st.row.clone());
         }
         for (placeholder, open, s) in found {
+            self.reply_id(&placeholder, s.info.session_id.clone());
             let on_it = self.selected.as_ref().and_then(RowId::session_id) == Some(&placeholder);
             let awaited = Awaited {
                 machine: s.machine.clone(),
@@ -1129,6 +1248,7 @@ impl App {
         self.keep_starting(now);
         self.select_pending(now);
         self.fix_selection();
+        self.reply_left(now);
     }
 
     /// The fleet could not start `client_ref`: its row goes, and what was typed comes back to
@@ -1140,10 +1260,7 @@ impl App {
             .position(|s| s.client_ref == client_ref)
         {
             let (text, images) = std::mem::take(&mut self.starting[i].draft);
-            match self.starting[i].line.take() {
-                Some(key) => self.line_back(key, text, images),
-                None => self.restore_draft(text, images),
-            }
+            self.restore_draft(text, images);
         }
         self.started(client_ref, None, now);
     }
@@ -1157,7 +1274,7 @@ impl App {
             self.input.set(&text);
             return;
         }
-        let (text, images) = super::assistant::images_after(text, images, &self.input_images);
+        let (text, images) = super::images::after(text, images, &self.input_images);
         let typed = std::mem::take(&mut self.input.text);
         self.input.set(&format!("{text}\n{typed}"));
         self.input_images.extend(images);
@@ -1177,7 +1294,6 @@ impl App {
             self.refresh_starting(now);
             return;
         };
-        let line = at.and_then(|i| self.starting[i].line.take());
         let mut open = new.attach;
         if let Some(st) = at.map(|i| &mut self.starting[i]) {
             st.job = Some((new.machine.clone(), new.job_id.clone()));
@@ -1191,9 +1307,6 @@ impl App {
         // Listed already (its report beat the answer): the placeholder goes now, and the cursor
         // on it moves to the session. Otherwise that happens when a snapshot lists it.
         self.refresh_starting(now);
-        if let Some(key) = line {
-            self.line_started(&key, &new.machine);
-        }
         if open {
             self.pending_attach = Some(Awaited {
                 machine: new.machine,
@@ -1223,6 +1336,7 @@ impl App {
             row: None,
         });
         self.select_pending(now);
+        self.reply_left(now);
     }
 
     fn select_pending(&mut self, now: Instant) {
@@ -1313,6 +1427,98 @@ impl App {
     pub fn attach_ended(&mut self, s: &FleetSession, now: Instant) {
         self.left = Some((s.info.session_id.clone(), now));
         self.left_into_move(now);
+    }
+
+    /// The session a link names `id`, by the fleet's own rule ([`named`]); not one just removed
+    /// here.
+    fn linkable(&self, id: &str) -> Option<&FleetSession> {
+        named(&self.snap.sessions, &[], id)
+            .filter(|s| !self.pending.removed.contains_key(&s.info.session_id))
+    }
+
+    /// The ids a link names `s` by.
+    pub fn link_ids(&self, s: &FleetSession) -> Vec<String> {
+        let id = &s.info.session_id;
+        let mut ids = s.info.other_ids.clone();
+        ids.retain(|o| {
+            self.linkable(o)
+                .is_some_and(|other| other.info.session_id == *id)
+        });
+        ids.push(id.clone());
+        ids
+    }
+
+    /// `s`, opened over `trail`, was left by `end`: a clicked link opens its session next, and
+    /// leaving goes back to where the link was clicked. One that ended by itself goes to the
+    /// list, which says why.
+    pub fn follow(&mut self, s: &FleetSession, end: &End, mut trail: Vec<String>) {
+        self.linked = match end {
+            End::Open(id) => {
+                trail.push(s.info.session_id.clone());
+                let id = id.clone();
+                let clicked = true;
+                Some(Linked { id, trail, clicked })
+            }
+            End::Returned | End::Detached => trail.pop().map(|id| Linked {
+                id,
+                trail,
+                clicked: false,
+            }),
+            End::Exited(_) | End::Ended(_) => None,
+        };
+    }
+
+    /// Whether [`App::open_linked`] has a session to open: until then what is typed is dropped,
+    /// as it was meant for the session just left.
+    pub fn has_linked(&self) -> bool {
+        self.linked.is_some()
+    }
+
+    /// Open the session [`App::follow`] set, if there is one: only one listed here, in the
+    /// profiles shown.
+    pub fn open_linked(&mut self, now: Instant) -> Action {
+        let Some(Linked {
+            id,
+            mut trail,
+            clicked,
+        }) = self.linked.take()
+        else {
+            return Action::None;
+        };
+        let why = match self.linkable(&id) {
+            Some(s) if !self.profile.matches(&s.info) => {
+                "that session is in a profile not shown here (p changes it)"
+            }
+            Some(s) => {
+                let s = s.clone();
+                // Clicked in this same session (it was not known by that id then): nothing to
+                // go back to.
+                let last = trail.last().and_then(|t| self.linkable(t));
+                if last.is_some_and(|t| t.info.session_id == s.info.session_id) {
+                    trail.pop();
+                }
+                let over = trail.len().saturating_sub(TRAIL_MAX);
+                trail.drain(..over);
+                self.waiting_open = None;
+                self.left = None;
+                // One that has to be waited for is waited for in the list, and leads back there.
+                let waits =
+                    s.offline_since.is_some() || s.info.moving.as_ref().is_some_and(move_under_way);
+                self.trail = if waits { Vec::new() } else { trail };
+                // At a prompt that can be answered from here, the box is what it is opened for.
+                if clicked && self.answerable(&s) && self.select_shown(&s) {
+                    self.trail.clear();
+                    self.peek = true;
+                    self.ask_leave();
+                    self.ask_sync();
+                    return Action::None;
+                }
+                return Action::Attach(s);
+            }
+            None => "that session is not in the list: it is gone, or not in this fleet",
+        };
+        self.set_status(why, true, now);
+        Action::None
     }
 
     fn left_into_move(&mut self, now: Instant) {
@@ -1513,52 +1719,39 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
-        // In the Assistant mode it goes where the owner writes.
-        let in_assistant = self.mode == ViewMode::Assistant;
-        if in_assistant && self.renaming.is_none() {
-            if let Some(path) = image_file(text) {
-                self.assistant_image(path, now);
-                return Action::None;
+        self.reply_left(now);
+        if self.reply_of_rest(now).is_some() {
+            match image_file(text) {
+                Some(path) => self.add_image(path, now),
+                None => self.reply_rest_paste(text, now),
             }
-            // A paste on a card or a decision that is being read starts the writing.
-            if !self.starts_writing(now) {
-                return Action::None;
-            }
+            return Action::None;
         }
-        if self.renaming.is_none() && !self.finding && !in_assistant {
+        if self.renaming.is_none() && self.ask_paste(text, now) {
+            return Action::None;
+        }
+        if self.renaming.is_none() && !self.finding {
             if let Some(path) = image_file(text) {
                 self.add_image(path, now);
                 return Action::None;
             }
         }
         let single_line = self.renaming.is_some() || self.finding;
-        let input = self.editing();
-        // Pasted terminal output can carry tabs and escapes that don't draw: tabs become spaces,
-        // other control characters are dropped.
-        for c in text.chars().filter(|c| *c != '\r') {
-            let c = match c {
-                '\t' => ' ',
-                '\n' if single_line => ' ',
-                '\n' => '\n',
-                c if c.is_control() => continue,
-                c => c,
-            };
-            input.insert(c);
-        }
-        if in_assistant {
-            self.say_edited();
-        }
+        self.editing().paste(text, single_line);
         Action::None
     }
 
     /// Add the image at `path` to the prompt or reply being typed as `[Image #n]`.
     pub fn add_image(&mut self, path: PathBuf, now: Instant) {
-        if self.mode == ViewMode::Assistant && self.renaming.is_none() {
-            self.assistant_image(path, now);
-            return;
+        if let Some((input, images)) = self.reply_of_rest(now) {
+            return put_image(input, images, path);
         }
         if self.renaming.is_some() || self.finding {
             self.set_status("an image can only go in a prompt or a reply", true, now);
+            return;
+        }
+        if self.ask_in() {
+            self.set_status("only words can go with a Deny", true, now);
             return;
         }
         let (input, images) = if self.peek {
@@ -1566,22 +1759,15 @@ impl App {
         } else {
             (&mut self.input, &mut self.input_images)
         };
-        if input.is_empty() {
-            images.clear();
-        }
-        let id = images.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
-        images.push((id, path));
-        for c in format!("[Image #{id}] ").chars() {
-            input.insert(c);
-        }
+        put_image(input, images, path);
     }
 
     fn editing(&mut self) -> &mut Input {
+        if self.renaming.is_none() && matches!(self.ask_words(), Some(Some(_))) {
+            return self.ask_words().flatten().expect("just there");
+        }
         if let Some((_, name)) = &mut self.renaming {
             name
-        } else if self.mode == ViewMode::Assistant {
-            // What is typed in the Assistant mode has its own place: the prompt's draft stays.
-            self.assistant.typing_mut()
         } else if self.peek {
             &mut self.reply
         } else if self.finding {
@@ -1611,6 +1797,7 @@ impl App {
             .insert(s.info.session_id.clone(), (want, now));
         self.apply_pending(now);
         self.fix_selection();
+        self.reply_left(now);
         Action::Pin(s, want)
     }
 
@@ -1631,6 +1818,7 @@ impl App {
         self.pending.automated.insert(id, (tag, now));
         self.apply_pending(now);
         self.fix_selection();
+        self.reply_left(now);
         Action::Automated(s, want)
     }
 
@@ -1678,6 +1866,24 @@ impl App {
         }
         self.flag_refused(session_id);
         self.fix_selection();
+        self.reply_left(Instant::now());
+    }
+
+    /// The fleet refused a change of these sessions, and why.
+    pub(super) fn change_refused<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a String>,
+        why: String,
+        now: Instant,
+    ) {
+        let before = self.reply_rest_on();
+        ids.into_iter().for_each(|id| self.change_failed(id));
+        // That may have moved the cursor off a reply being typed.
+        let text = match self.reply_rest_on() && !before {
+            true => format!("{why} · the reply you began is kept with its session"),
+            false => why,
+        };
+        self.set_status(text, true, now);
     }
 
     fn toggle_collapse(&mut self) -> Action {
@@ -1693,27 +1899,22 @@ impl App {
     /// The mouse: hovering marks a row, the wheel moves the cursor, a click on a row opens it (or
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
-        let action = self.mouse(kind, at, now);
         if kind != MouseEventKind::Moved {
-            self.assistant_letters();
+            self.reply_rest_over();
         }
+        let action = self.mouse(kind, at, now);
+        self.ask_sync();
         self.opened_other(&action);
         action
     }
 
     fn mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
-        if self.mode == ViewMode::Assistant && matches!(kind, MouseEventKind::Down(_)) {
-            self.drop_notice();
-        }
         match kind {
             MouseEventKind::Moved => {
-                self.assistant.hover = None;
-                self.hover = None;
-                match at {
-                    Pointer::Row(id) => self.hover = Some(id),
-                    Pointer::Assistant(sel) => self.assistant.hover = Some(sel),
-                    _ => {}
-                }
+                self.hover = match at {
+                    Pointer::Row(id) => Some(id),
+                    _ => None,
+                };
                 Action::None
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
@@ -1722,9 +1923,10 @@ impl App {
                 } else {
                     -1
                 };
-                if self.mode == ViewMode::Assistant {
-                    self.assistant_step(delta);
-                } else if self.mode == ViewMode::Machines {
+                if self.ask_wheel(delta) {
+                    return Action::None;
+                }
+                if self.mode == ViewMode::Machines {
                     self.scroll_machines(delta);
                 } else {
                     self.step(delta);
@@ -1733,12 +1935,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => match at {
                 Pointer::Link(url) => Action::OpenUrl(url),
-                Pointer::Assistant(sel) => {
-                    if self.mode == ViewMode::Assistant && self.renaming.is_none() {
-                        self.assistant_click(sel, now);
-                    }
-                    Action::None
-                }
+                Pointer::Ask(choice) => self.ask_choose(choice, now),
                 // One click acts: the row under the pointer is already shaded, so a click that
                 // only selected felt lost (the owner had to double-click).
                 Pointer::Row(id) if self.renaming.is_none() => {
@@ -1759,41 +1956,21 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        #[cfg(test)]
-        self.draw_before(key, now);
+        self.reply_left(now);
+        self.ask_before(key, now);
         let action = self.key(key, now);
-        self.assistant_letters();
+        self.reply_done();
+        self.ask_after(key);
+        self.ask_sync();
         self.opened_other(&action);
-        #[cfg(test)]
-        self.served();
         action
     }
 
-    #[cfg(test)]
-    fn draw_before(&self, key: KeyEvent, now: Instant) {
-        let sends = matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'));
-        let on = sends && self.mode == ViewMode::Assistant;
-        if let Some((w, h)) = self.draws.filter(|_| on) {
-            let screen = ratatui::backend::TestBackend::new(w, h);
-            let mut term = ratatui::Terminal::new(screen).unwrap();
-            let at = self.wall_ms();
-            term.draw(|f| drop(super::ui::render(f, self, now, at)))
-                .unwrap();
-        }
-    }
-
     fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        if self.swallowing(&key, now) {
+        if self.swallowing(&key, now) || self.reply_rest(key, now) {
             return Action::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if self.mode == ViewMode::Assistant {
-            let armed = self.quit_armed;
-            self.drop_notice();
-            if ctrl && key.code == KeyCode::Char('c') {
-                self.quit_armed = armed;
-            }
-        }
         match key.code {
             // An open picker closes first; what is typed stays.
             KeyCode::Char('c') if ctrl && self.place_pick.is_some() => {
@@ -1821,10 +1998,6 @@ impl App {
             self.place_pick_key(key, now);
             return Action::None;
         }
-        if ctrl && key.code == KeyCode::Char('n') {
-            self.toggle_assistant(now);
-            return Action::None;
-        }
         let peeking = self.peek;
         let action = self.key_in_view(key, now, second_esc);
         if self.peek != peeking {
@@ -1836,8 +2009,14 @@ impl App {
     }
 
     fn key_in_view(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
+        if self.ask_in() {
+            return match self.ask_key(key, now) {
+                Some(a) => a,
+                None => self.list_key(key, now, second_esc),
+            };
+        }
         if self.peek {
-            if let Some(a) = self.suggestion_key(key, now) {
+            if let Some(a) = self.suggestion_key(key) {
                 return a;
             }
             if let Some(a) = self.peek_key(key, now) {
@@ -1898,6 +2077,16 @@ impl App {
             }
             KeyCode::Enter => {
                 let s = self.selected_session()?.clone();
+                // Words could count as the answer. Its box takes the reply's place, where it has one.
+                if super::allow::at_a_prompt(&s.info) {
+                    self.replies.up = None;
+                    let name = &s.info.name;
+                    let why = format!(
+                        "not sent: {name} waits at a permission prompt · your reply is kept"
+                    );
+                    self.set_status(why, true, now);
+                    return Some(Action::None);
+                }
                 let text = self.reply.text.trim().to_owned();
                 let images = referenced(&text, std::mem::take(&mut self.reply_images));
                 // The box stays on the session, as in Claude Code, to follow what it does next.
@@ -1938,10 +2127,7 @@ impl App {
         if !key.modifiers.is_empty() || self.finding || self.renaming.is_some() {
             return false;
         }
-        let (input, room) = if self.mode == ViewMode::Assistant {
-            let room = self.typing_room();
-            (self.assistant.typing_mut(), room)
-        } else if self.peek {
+        let (input, room) = if self.peek {
             (
                 &mut self.reply,
                 super::ui::input_room(super::ui::peek_inner(self.width)),
@@ -1958,34 +2144,14 @@ impl App {
 
     /// Readline-style editing of the active field; `None` when `key` is not an edit.
     pub(super) fn edit_key(&mut self, key: KeyEvent) -> Option<Action> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let word = ctrl || alt;
-        let op: fn(&mut Input) = match key.code {
-            KeyCode::Char('w') if ctrl => Input::delete_word_back,
-            KeyCode::Char('u') if ctrl => Input::delete_to_start,
-            KeyCode::Char('k') if ctrl => Input::delete_to_end,
-            KeyCode::Char('y') if ctrl => Input::yank,
-            KeyCode::Char('a') if ctrl => Input::home,
-            KeyCode::Char('e') if ctrl => Input::end,
-            KeyCode::Char('b') if alt => Input::word_left,
-            KeyCode::Char('f') if alt => Input::word_right,
-            KeyCode::Left if word => Input::word_left,
-            KeyCode::Right if word => Input::word_right,
-            KeyCode::Left => Input::left,
-            KeyCode::Right => Input::right,
-            KeyCode::Home => Input::home,
-            KeyCode::End => Input::end,
-            KeyCode::Backspace if word => Input::delete_word_back,
-            KeyCode::Backspace => Input::backspace,
-            KeyCode::Delete => Input::delete,
-            KeyCode::Char(c) if !ctrl && !alt => {
-                self.editing().insert(c);
-                return Some(self.edited());
-            }
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match (key.code, edit_op(key)) {
+            (_, Some(op)) => op(self.editing()),
+            (KeyCode::Char(c), None) if plain => self.editing().insert(c),
             _ => return None,
-        };
-        op(self.editing());
+        }
         Some(self.edited())
     }
 
@@ -2007,71 +2173,39 @@ impl App {
         if self.replying().is_some() {
             return self.reply_suggestions();
         }
-        let on_line = self.assistant.on_line();
-        if self.mode == ViewMode::Assistant && (!on_line || self.assistant.confirming()) {
-            return Vec::new();
-        }
-        let input = self.prompt();
+        let input = &self.input;
         let (start, word) = word_at(&input.text, input.cursor);
         if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
             return Vec::new();
         }
         if let Some(prefix) = word.strip_prefix('@') {
-            if on_line {
-                // The project is the page's: only where it runs can be named.
-                return place_suggestions(&self.snap, prefix);
-            }
             return mention_suggestions(&self.snap, prefix);
         }
         match word.strip_prefix('/') {
             // The prompt's first word: at the start, or after only `@machine`/`@repo` targets
             // (`@app /resume`), which are taken out of the prompt when the session starts.
-            Some(prefix) if self.only_targets_before(start) => self.line_commands(prefix),
-            // On a project's line a task's first word that is a command's name offers that one.
-            None if on_line && !word.is_empty() && self.only_targets_before(start) => {
-                let ends = (input.text.chars().nth(input.cursor)).is_none_or(char::is_whitespace);
-                let named = format!("/{word}");
-                let mut all = if ends {
-                    self.line_commands(&word)
-                } else {
-                    Vec::new()
-                };
-                all.retain(|c| c.text == named);
-                all
-            }
+            Some(prefix) if self.only_targets_before(start) => self.prompt_commands(prefix),
             _ => Vec::new(),
         }
     }
 
     /// The commands a new session has where it will run, those matching `prefix`.
-    fn line_commands(&self, prefix: &str) -> Vec<Suggestion> {
+    fn prompt_commands(&self, prefix: &str) -> Vec<Suggestion> {
         let repo = self.target().map(|(r, _)| r);
         let machine = self.placement();
         command_suggestions(
             &self.snap,
             machine.as_deref(),
             repo.as_deref(),
-            self.new_profile().as_deref(),
+            self.profile.id(),
             prefix,
         )
     }
 
-    /// What is typed to a session, and that session: in the peek box, or in the Assistant mode
-    /// under what it asked.
+    /// What is typed to a session in the peek box, and that session.
     fn replying(&self) -> Option<(&Input, &FleetSession)> {
-        if self.mode == ViewMode::Assistant {
-            let (words, id) = self.assistant.saying()?;
-            let s = self.snap.sessions.iter();
-            return Some((words, s.into_iter().find(|s| s.info.session_id == id)?));
-        }
         let s = self.selected_session().filter(|_| self.peek)?;
         Some((&self.reply, s))
-    }
-
-    /// Completions start afresh: something else is typed now.
-    pub(super) fn fresh_completions(&mut self) {
-        self.sugg_dismissed = None;
-        self.sugg_index = 0;
     }
 
     /// The reply's completions ([`Self::suggestions`]).
@@ -2124,19 +2258,6 @@ impl App {
             m.name == s.machine && m.capabilities.iter().any(|c| c == capability::LIST_FILES)
         });
         lists.then(|| (s.info.session_id.clone(), query.to_owned()))
-    }
-
-    /// What is typed to a session ([`Self::replying`]).
-    pub(super) fn typed_to_session(&self) -> Option<&Input> {
-        self.replying().map(|(words, _)| words)
-    }
-
-    /// Whether `@` lists files in what is typed to a session.
-    pub(super) fn lists_files(&self) -> bool {
-        self.replying().is_some_and(|(_, s)| {
-            let mut of = self.snap.machines.iter().filter(|m| m.name == s.machine);
-            of.any(|m| m.capabilities.iter().any(|c| c == capability::LIST_FILES))
-        })
     }
 
     /// The files answered for `query` in session `id`; until that answer is in, those of the
@@ -2199,16 +2320,13 @@ impl App {
     /// Whether the text before byte `start` of the input is empty or only `@machine`/`@repo`
     /// targets, so a word at `start` is the first word of the prompt the session gets.
     fn only_targets_before(&self, start: usize) -> bool {
-        let before = self.prompt().text.get(..start).unwrap_or_default();
-        let req = match self.line_key() {
-            Some((_, project)) => NewSession::in_project(before, &self.snap, &project),
-            None => NewSession::parse(before, &Targets::of(&self.snap)),
-        };
+        let before = self.input.text.get(..start).unwrap_or_default();
+        let req = NewSession::parse(before, &Targets::of(&self.snap));
         req.prompt.is_empty()
     }
 
     /// Keys while completions are shown: ↑/↓ pick, Tab/Enter take, Esc dismisses.
-    fn suggestion_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
+    fn suggestion_key(&mut self, key: KeyEvent) -> Option<Action> {
         let list = self.suggestions();
         if list.is_empty()
             || key
@@ -2218,9 +2336,7 @@ impl App {
             return None;
         }
         let n = list.len();
-        let input = if self.mode == ViewMode::Assistant {
-            self.assistant.typing_mut()
-        } else if self.peek {
+        let input = if self.peek {
             &mut self.reply
         } else {
             &mut self.input
@@ -2241,10 +2357,6 @@ impl App {
                 input.set(&format!("{before}{} {after}", pick.text));
                 input.cursor = before.chars().count() + pick.text.chars().count() + 1;
                 self.sugg_index = 0;
-                if self.mode == ViewMode::Assistant {
-                    self.say_edited();
-                    self.took_completion(now);
-                }
             }
             KeyCode::Esc => {
                 self.sugg_dismissed = Some(word_at(&input.text, input.cursor).1);
@@ -2259,15 +2371,12 @@ impl App {
     }
 
     fn list_key(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
-        if let Some(a) = self.suggestion_key(key, now) {
+        if let Some(a) = self.suggestion_key(key) {
             return a;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        if self.mode == ViewMode::Assistant {
-            return self.assistant_key(key, now);
-        }
         let has_text = !self.editing().is_empty();
         if !self.finding {
             if let Some(a) = self.newline_or_paste(key) {
@@ -2281,6 +2390,10 @@ impl App {
             return self.machines_key(key, now, second_esc);
         }
         match key.code {
+            KeyCode::Tab if self.ask.is_some() && self.input.is_empty() && !self.finding => {
+                self.ask_step_in(true, now);
+                Action::None
+            }
             KeyCode::Char('o') if ctrl => {
                 self.open_place_pick(now);
                 Action::None
@@ -2364,6 +2477,8 @@ impl App {
             KeyCode::Enter => self.dispatch(alt, now),
             KeyCode::Esc => self.escape(second_esc, now),
             KeyCode::Char(' ') if self.input.is_empty() && !self.finding => {
+                // The box beside the list, if any, is the cursor's.
+                self.ask_sync();
                 self.peek = self.selected_session().is_some();
                 self.help = false;
                 Action::None
@@ -2410,16 +2525,9 @@ impl App {
         true
     }
 
-    /// ctrl+c, as in Claude Code: clears typed text, else asks for a second press to quit. In
-    /// the Assistant mode the text is the reply being typed there (the list's draft is hidden and
-    /// left alone): ctrl+c clears it, or ends the reply or the question in hand.
+    /// ctrl+c, as in Claude Code: clears typed text, else asks for a second press to quit.
     fn interrupt(&mut self, now: Instant) -> Action {
-        if self.mode == ViewMode::Assistant {
-            if self.assistant_interrupt(now) {
-                self.quit_armed = None;
-                return Action::None;
-            }
-        } else if !self.input.is_empty() {
+        if !self.input.is_empty() {
             self.input.clear();
             self.cleared = true;
             self.quit_armed = None;
@@ -2460,7 +2568,7 @@ impl App {
         Action::None
     }
 
-    fn attach_selected(&mut self, now: Instant) -> Action {
+    pub(super) fn attach_selected(&mut self, now: Instant) -> Action {
         let sel = self.selected.as_ref().and_then(RowId::session_id);
         if let Some(st) = self
             .starting
@@ -2486,7 +2594,9 @@ impl App {
             }
             Some(s) => {
                 self.peek = false;
-                self.reply.clear();
+                if self.reply.text.trim().is_empty() {
+                    self.reply.clear();
+                }
                 Action::Attach(s)
             }
             None if self.selected_head().is_some() => Action::None,
@@ -2540,7 +2650,9 @@ impl App {
             return Action::None;
         };
         self.armed = Some((vec![s.info.session_id.clone()], now));
-        if s.info.status.is_none() {
+        // Nothing to stop where nobody can be reached.
+        let away = s.offline_since.is_some() && self.can_remove_away();
+        if s.info.status.is_none() || away {
             return Action::None;
         }
         self.pending.stopped.insert(s.info.session_id.clone(), now);
@@ -2645,43 +2757,14 @@ impl App {
         Action::MovePin(s, b)
     }
 
-    /// Ctrl+S: by state → by folder → machines → (the assistant, when the server has it) → by
-    /// state.
-    /// ctrl+s: the next list mode. The Assistant has its own key (ctrl+n), so it is not in the
-    /// cycle; ctrl+s there goes back to the list mode it was opened from.
+    /// ctrl+s: the next list mode, by state → by folder → machines → by state.
     pub(super) fn switch_view(&mut self) {
-        let mode = match self.mode {
+        self.mode = match self.mode {
             ViewMode::State => ViewMode::Folder,
             ViewMode::Folder => ViewMode::Machines,
             ViewMode::Machines => ViewMode::State,
-            ViewMode::Assistant => self.before_assistant,
         };
-        self.enter_mode(mode);
-    }
-
-    /// ctrl+n: the Assistant from any list mode, and back to that mode again.
-    pub(super) fn toggle_assistant(&mut self, now: Instant) {
-        if self.mode == ViewMode::Assistant {
-            self.enter_mode(self.before_assistant);
-        } else if self.assistant_on() {
-            self.before_assistant = self.mode;
-            self.enter_mode(ViewMode::Assistant);
-        } else {
-            self.set_status("the assistant is off on the fleet server", false, now);
-        }
-    }
-
-    fn enter_mode(&mut self, mode: ViewMode) {
-        self.mode = mode;
         self.machines_scroll = 0;
-        if self.mode == ViewMode::Assistant {
-            // Its keys are commands: a find left open would take the typing.
-            self.finding = false;
-            self.filter_text.clear();
-            self.assistant_enter();
-        } else {
-            self.assistant.leave();
-        }
         self.peek = false;
         self.renaming = None;
         self.fix_selection();
@@ -2864,12 +2947,8 @@ impl App {
     fn close_place_pick(&mut self) {
         if let Some(pick) = self.place_pick.take() {
             let selected = self.selected_session().map(|s| &s.info.session_id);
+            // Not on another session than the one it was open on.
             self.peek = pick.peek.is_some() && pick.peek.as_ref() == selected;
-            if pick.peek.is_some() && !self.peek {
-                // Written to another session than the one selected now.
-                self.reply.clear();
-                self.reply_images.clear();
-            }
         }
     }
 
@@ -2915,8 +2994,7 @@ impl App {
         Action::None
     }
 
-    /// Start what is typed as a new session: the box's words, or on a project's Assistant page
-    /// those of its line, in that project and profile.
+    /// Start what is typed as a new session.
     pub(super) fn dispatch(&mut self, attach: bool, now: Instant) -> Action {
         let req = self.new_session();
         if req.prompt.is_empty() {
@@ -2924,14 +3002,6 @@ impl App {
             return Action::None;
         }
         let destination = self.destination();
-        let line = self.line_key();
-        if line.is_some() {
-            let named = destination.sent.as_deref().filter(|m| !m.starts_with('@'));
-            if let Some(why) = self.profile_refused(named) {
-                self.set_status(why, true, now);
-                return Action::None;
-            }
-        }
         match pick_repo(&req, &self.snap, self.here.as_ref()) {
             Ok((repo, _)) if self.lacks_repo(req.machine.as_deref(), &repo).is_some() => {
                 let why = self.lacks_repo(req.machine.as_deref(), &repo);
@@ -2939,21 +3009,10 @@ impl App {
                 Action::None
             }
             Ok((repo, subdir)) => {
-                let (draft, pasted) = match &line {
-                    Some(key) => {
-                        let images = self.assistant.line_images(key);
-                        ((self.assistant.line_take(key), images.clone()), images)
-                    }
-                    None => {
-                        let text = self.input.text.clone();
-                        self.input.clear();
-                        let images = std::mem::take(&mut self.input_images);
-                        ((text, images.clone()), images)
-                    }
-                };
-                if line.is_some() {
-                    self.line_sent(now);
-                }
+                let text = self.input.text.clone();
+                self.input.clear();
+                let pasted = std::mem::take(&mut self.input_images);
+                let draft = (text, pasted.clone());
                 self.set_status("starting…", false, now);
                 let sent = destination.sent;
                 let machine = sent.clone().filter(|m| !m.starts_with('@'));
@@ -2967,9 +3026,6 @@ impl App {
                     profile: profile.clone(),
                 };
                 self.show_starting(row, &client_ref, draft, now);
-                if let Some(st) = self.starting.last_mut() {
-                    st.line = line;
-                }
                 let images = referenced(&req.prompt, pasted);
                 Action::Dispatch {
                     repo,
@@ -3033,57 +3089,13 @@ impl App {
             open: false,
             listed_before,
             draft,
-            line: None,
         });
         self.selected = Some(RowId::session(&id));
         self.fix_selection();
     }
 
     fn new_session(&self) -> NewSession {
-        match self.line_key() {
-            Some((_, project)) => NewSession::in_project(&self.prompt().text, &self.snap, &project),
-            None => NewSession::parse(&self.input.text, &Targets::of(&self.snap)),
-        }
-    }
-
-    /// What a new session's task is typed in: the box, or on a project's page its line.
-    fn prompt(&self) -> &Input {
-        static NONE: Input = Input::EMPTY;
-        match self.line_key() {
-            Some(_) => self.line_text().unwrap_or(&NONE),
-            None => &self.input,
-        }
-    }
-
-    /// The profile a new session is for: the filter's, or on a project's page that page's.
-    fn new_profile(&self) -> Option<String> {
-        match self.line_key() {
-            Some((profile, _)) => Some(profile).filter(|p| !p.is_empty()),
-            None => self.profile.id().map(str::to_owned),
-        }
-    }
-
-    /// Why a session of the page's profile can't start (on `machine`, when one is named): it
-    /// never starts in another one instead.
-    fn profile_refused(&self, machine: Option<&str>) -> Option<String> {
-        let profile = self.new_profile()?;
-        let label = self.profile_label(&profile);
-        if self.dispatch_profile(machine).is_none() {
-            let who = match machine {
-                _ if !self.server_profiles() => "the fleet server",
-                Some(m) => m,
-                None => "no online machine",
-            };
-            let can = if who.starts_with("no ") {
-                "can"
-            } else {
-                "can't"
-            };
-            return Some(format!(
-                "{who} {can} start a session in profile {label}: update pooltime there"
-            ));
-        }
-        self.not_served(machine?, &profile)
+        NewSession::parse(&self.input.text, &Targets::of(&self.snap))
     }
 
     /// Why `machine` can't start a session in `profile`, when it says which it serves.
@@ -3284,6 +3296,8 @@ impl App {
                 repo,
                 requested,
                 weights: &Weights::new(),
+                work: Work::ByProject,
+                is_light: &|s| s.automated.is_some(),
                 round_robin: 0,
             },
         )
@@ -3405,6 +3419,14 @@ impl App {
             .any(|c| c == server_capability::HOME_FOLDER)
     }
 
+    /// The fleet server removes sessions that can't be reached: an older one refuses.
+    pub fn can_remove_away(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::REMOVE_AWAY)
+    }
+
     /// The fleet server moves sessions: an older one doesn't, and ctrl+g is hidden.
     pub fn can_move(&self) -> bool {
         self.snap
@@ -3493,7 +3515,7 @@ impl App {
     fn move_choices(&self, s: &FleetSession) -> Vec<MoveChoice> {
         use crate::fleet::proto::{effective_location, MachineLocation};
         use crate::fleet::server::placement::{
-            self as placement, choose, Candidate, Request, Target, Weights,
+            self as placement, choose, Candidate, Request, Target, Weights, Work,
         };
         let reports = self.machine_reports();
         // The repo as the server keys it for the move (its GitHub project, else its name).
@@ -3521,6 +3543,10 @@ impl App {
             .collect();
         // The view doesn't know the server's project weights: every project counts as medium.
         let weights = Weights::new();
+        let work = match s.info.automated {
+            Some(_) => Work::Light,
+            None => Work::ByProject,
+        };
         let place = |requested| {
             repo.as_deref().map(|repo| {
                 choose(
@@ -3529,6 +3555,8 @@ impl App {
                         repo,
                         requested,
                         weights: &weights,
+                        work,
+                        is_light: &|s| s.automated.is_some(),
                         round_robin: 0,
                     },
                 )
@@ -3704,7 +3732,7 @@ fn image_file(text: &str) -> Option<PathBuf> {
 
 /// Keys that add a line to what is being typed, as in Claude Code: Shift+Enter (in terminals
 /// that report it) and Ctrl+J. A `\\` before Enter does too ([`Input::continue_line`]).
-fn is_newline(key: KeyEvent) -> bool {
+pub(super) fn is_newline(key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Enter => key.modifiers.contains(KeyModifiers::SHIFT),
         KeyCode::Char('j') => key.modifiers.contains(KeyModifiers::CONTROL),
@@ -3754,6 +3782,7 @@ mod tests {
         MachineInfo {
             update: None,
             ssh_open: None,
+            restart: None,
             name: name.into(),
             host: host.into(),
             user: String::new(),
@@ -3848,6 +3877,49 @@ mod tests {
             .unwrap();
         let note = super::super::model::offline_note(row, &a.snap, None, 61_000).unwrap();
         assert!(note.contains("reconnecting"), "{note}");
+    }
+
+    /// Offline lists pinned sessions with the rest. Their order must hold for any mix of them:
+    /// `sort_by` panics on one that contradicts itself, which ended the view (#452).
+    #[test]
+    fn a_machine_with_pinned_sessions_going_offline_keeps_the_view_up() {
+        let mut a = app();
+        let mut snap = a.snap.clone();
+        snap.machines[1].online = false;
+        for seed in 0..200u64 {
+            // A small generator: the same mixes every run.
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            snap.offline_sessions = (0..60)
+                .map(|i| {
+                    let mut s = sess(&format!("off-{i}"), "w", SessionState::Done, next(50));
+                    s.machine = "b".into();
+                    s.offline_since = Some(1_000);
+                    s.info.pinned = next(3) == 0;
+                    s.info.pin_order = s.info.pinned.then(|| next(60) as u32);
+                    s.info.order = (next(5) > 0).then(|| next(1_000));
+                    s
+                })
+                .collect();
+            a.set_snapshot(snap.clone());
+            let pinned: Vec<bool> = a
+                .entries()
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Session(i) => Some(&a.snap.sessions[*i]),
+                    Entry::Header(_) => None,
+                })
+                .filter(|s| s.offline_since.is_some())
+                .map(|s| s.info.pinned)
+                .collect();
+            assert_eq!(pinned.len(), 60);
+            assert!(pinned.is_sorted_by(|x, y| x >= y), "pinned ones first");
+        }
     }
 
     /// The view runs on `b`, so `b` is on: only its agent can be away.
@@ -3961,6 +4033,94 @@ mod tests {
         );
         a.set_snapshot(back_online(snap));
         assert!(a.take_pending_attach(past).is_none());
+    }
+
+    fn listed(a: &App, id: &str) -> FleetSession {
+        let mut all = a.snap.sessions.iter();
+        all.find(|s| s.info.session_id == id).unwrap().clone()
+    }
+
+    /// Session `from`, just opened, is left by `end`: the session opened next.
+    fn leave(a: &mut App, from: &str, end: End) -> Option<String> {
+        let (s, trail) = (listed(a, from), std::mem::take(&mut a.trail));
+        a.follow(&s, &end, trail);
+        match a.open_linked(Instant::now()) {
+            Action::Attach(s) => Some(s.info.session_id),
+            Action::None => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_linked_session_opens_and_leaving_goes_back_a_click_at_a_time() {
+        let mut a = app();
+        let to = |id: &str| End::Open(id.into());
+        let some = |id: &str| Some(id.to_owned());
+        assert_eq!(leave(&mut a, "1", End::Returned), None, "to the list");
+        assert_eq!(leave(&mut a, "1", to("2")), some("2"));
+        assert_eq!(leave(&mut a, "2", to("3")), some("3"));
+        assert_eq!(leave(&mut a, "3", to("3")), some("3"), "a link to itself");
+        assert_eq!(leave(&mut a, "3", End::Returned), some("2"));
+        assert_eq!(leave(&mut a, "2", End::Detached), some("1"));
+        assert_eq!(leave(&mut a, "1", End::Returned), None);
+        // One that ended by itself goes to the list, and so does what is opened there.
+        assert_eq!(leave(&mut a, "1", to("2")), some("2"));
+        assert_eq!(leave(&mut a, "2", End::Ended("gone".into())), None);
+        assert_eq!(leave(&mut a, "3", End::Returned), None);
+        // Back and forth for long: only so many are gone back through.
+        for _ in 0..TRAIL_MAX {
+            leave(&mut a, "1", to("2"));
+            leave(&mut a, "2", to("1"));
+        }
+        assert_eq!(a.trail.len(), TRAIL_MAX);
+    }
+
+    #[test]
+    fn a_link_may_name_a_session_by_another_of_its_ids() {
+        let mut a = app();
+        let to = |id: &str| End::Open(id.into());
+        let mut others = |i: usize, ids: &[&str]| {
+            a.snap.sessions[i].info.other_ids = ids.iter().map(|s| s.to_string()).collect();
+        };
+        // Session 1 went by 3 once too, which is another's own id now; `both` names two.
+        others(0, &["1-old", "3", "both"]);
+        others(1, &["2-old", "both"]);
+        assert_eq!(leave(&mut a, "1", to("2-old")).as_deref(), Some("2"));
+        assert_eq!(leave(&mut a, "2", End::Returned).as_deref(), Some("1"));
+        assert_eq!(leave(&mut a, "1", to("3")).as_deref(), Some("3"));
+        assert_eq!(leave(&mut a, "1", to("both")), None, "never a guess");
+        // To itself by its other id: nothing to go back to.
+        a.trail.clear();
+        assert_eq!(leave(&mut a, "1", to("1-old")).as_deref(), Some("1"));
+        assert!(a.trail.is_empty());
+        assert_eq!(a.link_ids(&listed(&a, "1")), ["1-old", "1"]);
+    }
+
+    #[test]
+    fn a_link_opens_only_a_session_the_view_shows() {
+        let (mut a, _) = with_offline(false);
+        let said = |a: &App| a.status_now(Instant::now()).unwrap().text.clone();
+        assert_eq!(leave(&mut a, "1", End::Open("nope".into())), None);
+        assert!(said(&a).contains("not in the list"), "{}", said(&a));
+        assert!(!a.has_linked() && a.trail.is_empty());
+        // Just removed here, though the fleet still lists it.
+        a.pending.removed.insert("3".into(), Instant::now());
+        assert_eq!(leave(&mut a, "1", End::Open("3".into())), None);
+        assert!(said(&a).contains("not in the list"), "{}", said(&a));
+        // In a profile that is not shown.
+        let i = a
+            .snap
+            .sessions
+            .iter()
+            .position(|s| s.info.session_id == "2");
+        a.snap.sessions[i.unwrap()].info.profile = Some("claude-work".into());
+        a.profile = ProfileFilter::Only("default".into());
+        assert_eq!(leave(&mut a, "1", End::Open("2".into())), None);
+        assert!(said(&a).contains("profile"), "{}", said(&a));
+        // On an offline machine: as from the list, which waits for it and is gone back to.
+        let id = leave(&mut a, "1", End::Open("9".into()));
+        assert_eq!(id.as_deref(), Some("9"));
+        assert!(a.trail.is_empty());
     }
 
     fn type_text(a: &mut App, text: &str, now: Instant) {

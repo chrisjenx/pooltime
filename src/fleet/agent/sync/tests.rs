@@ -2632,6 +2632,51 @@ fn default_session_colours_reach_every_machine_under_its_own_home() {
 }
 
 #[test]
+fn colours_wait_for_a_command_that_holds_the_lock_on_agent_toml() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fx();
+    let at = |i: usize, rel: &str| f.homes[i].join(rel).display().to_string();
+    let lap = agent_toml(&f, 0, &[(at(0, "git/app"), "green")]);
+    // The mini has a colour of its own and never agreed on colours before: what it pushes would win.
+    let mini = agent_toml(&f, 1, &[(at(1, "git/web"), "cyan")]);
+    // A file that is too open: the write makes it private (it holds the machine's token).
+    std::fs::set_permissions(&mini, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (mut a, mut b) = (engine(&f, 0, false), engine(&f, 1, false));
+    pass(&f, &mut a);
+    // A command is changing agent.toml, for longer than the tries a file gets: the agent doesn't wait, writes
+    // nothing, and doesn't give up either (a machine that gave up would push its own list, and win).
+    let fleet = mini.parent().unwrap();
+    let held = super::super::config::AgentConfig::lock(fleet)
+        .unwrap()
+        .unwrap();
+    let before = std::fs::read(&mini).unwrap();
+    for _ in 0..4 {
+        pass(&f, &mut b);
+    }
+    assert_eq!(std::fs::read(&mini).unwrap(), before);
+    assert_eq!(colors_of(&mini).len(), 1);
+    // Let go: the next passes do it, on both machines.
+    drop(held);
+    for _ in 0..2 {
+        pass(&f, &mut b);
+        pass(&f, &mut a);
+    }
+    for (i, file) in [(0, &lap), (1, &mini)] {
+        let c = colors_of(file);
+        assert_eq!(
+            c.get(&at(i, "git/app")).map(String::as_str),
+            Some("green"),
+            "{i}: the fleet's colours are not lost"
+        );
+        assert_eq!(c.len(), 2, "{i}: {c:?}");
+    }
+    assert_eq!(
+        std::fs::metadata(&mini).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
 fn a_machine_with_no_colours_takes_the_fleets() {
     let f = fx();
     let lap = agent_toml(
@@ -2749,12 +2794,17 @@ fn edit_settings(f: &Fx, i: usize, change: impl FnOnce(&mut Value)) {
     );
 }
 
-/// Take the guard's newest rule out, as before the update that brought it (or by its owner).
+/// Take the guard's newest rule out, as its owner does.
 fn drop_newest_rule(f: &Fx, i: usize) {
+    drop_rule(f, i, "soft_deny", "pooltime agent set --fleet-login");
+}
+
+/// Take the rule out of `list` whose text has `part`.
+fn drop_rule(f: &Fx, i: usize, list: &str, part: &str) {
     edit_settings(f, i, |v| {
-        let l = v["autoMode"]["allow"].as_array_mut().unwrap();
+        let l = v["autoMode"][list].as_array_mut().unwrap();
         let n = l.len();
-        l.retain(|r| !r.as_str().unwrap().starts_with("Piping a key's value"));
+        l.retain(|r| !r.as_str().unwrap().contains(part));
         assert!(l.len() < n);
     });
 }
@@ -2769,11 +2819,12 @@ fn guard_pass(f: &Fx, i: usize, locals: Option<&[String]>) {
     guard::refresh_file(&settings_at(f, i), &fleet, &guard::tests::BY).unwrap();
 }
 
-/// Two machines in step, with all the guard but its newest rule, as an older pooltime left it.
+/// Two machines in step, with all the guard but its two newest rules (one names the laptop), as an older pooltime left it.
 fn guarded_pair(f: &Fx) -> (Engine, Engine) {
     write(&settings_at(f, 0), "{}");
     crate::secrets::guard::install(&settings_at(f, 0)).unwrap();
     drop_newest_rule(f, 0);
+    drop_rule(f, 0, "allow", "Piping a key's value");
     edit_settings(f, 0, |v| {
         v.as_object_mut()
             .unwrap()
@@ -2782,7 +2833,7 @@ fn guarded_pair(f: &Fx) -> (Engine, Engine) {
     let (mut a, mut b) = (engine(f, 0, true), engine(f, 1, false));
     pass(f, &mut a);
     pass(f, &mut b);
-    assert_eq!(guard_have(f, 1), crate::secrets::guard::TOTAL - 1);
+    assert_eq!(guard_have(f, 1), crate::secrets::guard::TOTAL - 2);
     (a, b)
 }
 

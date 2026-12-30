@@ -65,14 +65,14 @@ class QuestionDraftTest {
     fun picksComeBackAfterSwitchingSessions() = runTest {
         val f = fleet()
         val picks = Picks().toggle(store, 0, "Files").typeOther(platforms, 1, "Desktop,\twith a tab\nand a line")
-        val first = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts)
+        val first = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler))
         first.saveQuestion("toolu_1", picks, page = 1)
         advanceUntilIdle()
         // The user opens another session (the first screen and its ViewModel go)…
-        val other = SessionDetailViewModel("s2", f.repo, f.conn, f.drafts)
+        val other = SessionDetailViewModel("s2", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler))
         assertNull(other.questionDraft("toolu_1"), "another session's picks are its own")
         // …and back: a new ViewModel for the same session finds the picks and the question shown.
-        val again = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts)
+        val again = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler))
         assertEquals(QuestionDraft("toolu_1", picks, page = 1), again.questionDraft("toolu_1"))
         // A different question in the same session starts empty.
         assertNull(again.questionDraft("toolu_2"))
@@ -82,28 +82,28 @@ class QuestionDraftTest {
     fun picksSurviveTheProcessGoing() = runTest {
         val f = fleet()
         val picks = Picks().toggle(store, 0, "SQLite")
-        SessionDetailViewModel("s1", f.repo, f.conn, f.drafts).saveQuestion("toolu_1", picks, page = 0)
+        SessionDetailViewModel("s1", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler)).saveQuestion("toolu_1", picks, page = 0)
         // Not waiting for the debounce: the ViewModel going flushes it.
         f.drafts.flush()
         assertEquals(picks, f.drafts.questionDraft("s1")?.picks)
     }
 
     @Test
-    fun sendingTheAnswerForgetsThePicks() = runTest {
+    fun thePicksStayWhileTheirAnswerIsOnItsWay() = runTest {
         val f = fleet()
-        val vm = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts)
+        val vm = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler))
         vm.saveQuestion("toolu_1", Picks().toggle(store, 0, "Files"), page = 0)
         advanceUntilIdle()
         vm.answer("Files")
         advanceUntilIdle()
-        assertNull(vm.questionDraft("toolu_1"))
-        assertNull(f.drafts.questionDraft("s1"))
+        // They go once the question is no longer open: until then the answer can be taken back.
+        assertEquals(Picks().toggle(store, 0, "Files"), vm.questionDraft("toolu_1")?.picks)
     }
 
     @Test
     fun nothingPickedKeepsNothing() = runTest {
         val f = fleet()
-        val vm = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts)
+        val vm = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler))
         vm.saveQuestion("toolu_1", Picks().toggle(store, 0, "Files"), page = 0)
         vm.saveQuestion("toolu_1", Picks(), page = 0)
         advanceUntilIdle()

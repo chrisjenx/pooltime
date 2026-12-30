@@ -751,7 +751,7 @@ fn answer_after(transcript: &Path, mark: u64, since: Option<SystemTime>) -> Opti
 }
 
 /// The session's live session-only crons per its transcript at `transcript`.
-fn session_crons_in(transcript: &Path) -> Vec<LiveCron> {
+pub(in crate::fleet::agent) fn session_crons_in(transcript: &Path) -> Vec<LiveCron> {
     let mut t = CronTracker::default();
     if let Ok(f) = std::fs::File::open(transcript) {
         for line in std::io::BufReader::new(f)
@@ -765,7 +765,7 @@ fn session_crons_in(transcript: &Path) -> Vec<LiveCron> {
 }
 
 /// A durable cron's entry as a [`LiveCron`] (for the lists the resume note gives).
-fn as_live(t: &crons::DurableTask) -> LiveCron {
+pub(in crate::fleet::agent) fn as_live(t: &crons::DurableTask) -> LiveCron {
     let field = |k: &str| {
         t.rest
             .get(k)
@@ -1119,7 +1119,8 @@ fn make_pack(
         .unwrap_or_else(|| "moved session".into());
     let (pinned, order) = match rec.job_id.as_deref() {
         Some(j) => (
-            crate::fleet::claude::pins::read(cfg).iter().any(|p| p == j),
+            // Not one of pooltime's own, which is only for the process here.
+            (crate::fleet::claude::keep::pinned_by_user(cfg).iter()).any(|p| p == j),
             crate::fleet::claude::state::read_order(cfg, j),
         ),
         None => (false, None),
@@ -1154,9 +1155,14 @@ fn make_pack(
         move_id: rec.id.clone(),
         session_id: sid.to_owned(),
         name,
-        // As it was started (`opus[1m]` keeps its context size); else its last answer's.
+        // As it was started (`opus[1m]` keeps its context size); else its last answer's, unless
+        // that was on what `fleet_tune` set.
         model: flags
             .model
+            .or_else(|| {
+                let job = rec.job_id.as_deref()?;
+                crate::fleet::claude::tune::own_model(cfg, job)
+            })
             .or_else(|| conversation::last_model(&transcript)),
         effort: flags.effort,
         from_machine: machine.to_owned(),
@@ -1192,6 +1198,7 @@ fn make_pack(
             git: Some(git_way),
             conversation_id: Some(ids.now.clone()),
             other_ids: ids.others(),
+            tune: (rec.job_id.as_deref()).and_then(|j| crate::fleet::claude::tune::carry(cfg, j)),
             deps: None,
         },
     };
@@ -1550,7 +1557,8 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         }
         tracing::info!(move_id = %id, try_n = tried, "a moved session's cleanup is tried again: {why}");
         rec.detail = Some(super::server_note(&format!(
-            "cleaning up here failed (try {tried} of {tries}; trying again in {} s): {why}",
+            "cleaning up on {} failed (try {tried} of {tries}; trying again in {} s): {why}",
+            ctx.machine,
             wait.as_secs()
         )));
         if let Err(e) = ctx.save(&mut rec) {
@@ -1593,10 +1601,7 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             None
         }
         Ok(Cleaned::Kept(why)) => Some(why),
-        Err(e) => Some(format!(
-            "cleaning up failed {tries} time{} ({e:#})",
-            if tries == 1 { "" } else { "s" }
-        )),
+        Err(e) => Some(gave_up(&e, tries)),
     };
     rec.step = MoveStep::Done;
     rec.error = None;
@@ -1630,7 +1635,8 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             (None, None) => "remove what is left by hand".into(),
         };
         rec.detail = Some(super::server_note(&format!(
-            "the session's old copy here is kept: {why}; {how}"
+            "old copy kept on {}: {why}; {how}",
+            ctx.machine
         )));
         rec.kept = job.is_some();
         rec.kept_job = job.map(|(_, p)| p);
@@ -1649,6 +1655,19 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
+}
+
+/// Why a cleanup gave up after `tries`: what went wrong first (a row cuts the end off), then
+/// what it was doing.
+fn gave_up(e: &anyhow::Error, tries: u32) -> String {
+    let mut doing: Vec<String> = e.chain().map(ToString::to_string).collect();
+    let cause = doing.pop().unwrap_or_default();
+    let times = match tries {
+        1 => "tried once".to_owned(),
+        n => format!("tried {n} times"),
+    };
+    doing.push(times);
+    format!("{cause} ({})", doing.join(", "))
 }
 
 /// Why the session's worktree stays here when its job goes: removing it would lose something.
@@ -1773,7 +1792,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     }
     if !kept_ref(rec) {
         return Ok(Cleaned::Kept(
-            "the moved work could not be kept in a ref here (its folder is gone)".into(),
+            "the moved work could not be kept in a ref (its folder is gone)".into(),
         ));
     }
     // Looked at before anything here changes it. `None`: the folder is gone (nothing in it to
@@ -1841,8 +1860,9 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 if let Removable::Changed(why) = removable_worktree(&top, &code, &unsent) {
                     return Ok(Some(Stays::Changed(why)));
                 }
-                // The lock of an earlier move away, had the return not let go of it.
-                git::unlock_left(&top)?;
+                // The lock Claude Code left for the stopped session, or that of an earlier move
+                // away, had the return not let go of it.
+                git::unlock_to_remove(&top)?;
                 let t = top.to_string_lossy().into_owned();
                 super::git_out(&main, &["worktree", "remove", "--force", &t])?;
                 Ok(None)

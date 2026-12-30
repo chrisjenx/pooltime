@@ -2,11 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::fleet::proto::valid_github_project;
 use crate::fleet::proto::{
     ActivityKind, CommandInfo, FleetSession, MachineInfo, MachineLocation, MoveStep, Moving,
-    PrInfo, SessionInfo, SessionState, SessionStatus, Snapshot, UpdateProblem,
+    PrInfo, SessionInfo, SessionState, Snapshot, UpdateProblem, With,
 };
+pub use crate::fleet::server::covers::asks;
 use crate::fleet::server::push::watch::flag_blocks;
 
 /// What a respawn's answer says.
@@ -46,7 +49,7 @@ const NAME_WORDS: usize = 5;
 pub const SCROLL_PAD: usize = 2;
 const SPINNER: [char; 6] = ['✻', '✽', '✶', '✳', '✢', '·'];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Group {
     Pinned,
     NeedsInput,
@@ -231,11 +234,57 @@ pub fn activity_of(info: &SessionInfo) -> Option<ActivityKind> {
         .filter(|k| *k != ActivityKind::Unknown)
 }
 
-/// Waiting for an answer: blocked, or working with Claude Code's status `waiting` (the rule the
-/// server's "needs input" push follows).
+/// Waiting for an answer from its owner: the rule the server's "needs input" push follows. One
+/// whose question another session has on its board isn't ([`SessionInfo::with`]).
 pub fn needs_input(info: &SessionInfo) -> bool {
-    info.state == SessionState::Blocked
-        || (info.state == SessionState::Working && info.status == Some(SessionStatus::Waiting))
+    asks(info) && info.with.is_none()
+}
+
+/// How many questions for its owner are on the session's own board, while that is live: they stand
+/// in the list there, once.
+pub fn board_asks(info: &SessionInfo) -> u32 {
+    let board = info.board.as_ref().filter(|b| b.live);
+    board.map_or(0, |b| b.waiting)
+}
+
+/// What a row says of a session with questions on its board.
+fn board_words(n: u32) -> String {
+    match n {
+        1 => "1 question".to_owned(),
+        n => format!("{n} questions"),
+    }
+}
+
+/// What a row says of a session whose wait another one has: an arrow to it once it is on its list.
+fn with_words(with: &With) -> String {
+    let name = plain(&with.name);
+    match with.pending {
+        true => format!("{name} first"),
+        false => format!("→ {name}"),
+    }
+}
+
+/// What a row starts with, where that is about a board: the session's own, or the one that has its
+/// wait.
+pub fn board_note(info: &SessionInfo) -> Option<String> {
+    let questions = board_asks(info);
+    let own = (questions > 0).then(|| board_words(questions));
+    let note: Vec<String> = own
+        .into_iter()
+        .chain(info.with.as_ref().map(with_words))
+        .collect();
+    (!note.is_empty()).then(|| note.join(" · "))
+}
+
+/// `text` cut to `width`. Where that would leave nothing of what follows `note`, which it starts
+/// with, it ends there: `→ shop lead`, not `→ shop lead · …`.
+pub fn truncate_after(note: &str, text: &str, width: usize) -> String {
+    let (n, all) = (note.chars().count(), text.chars().count());
+    let bare = n + " · …".chars().count();
+    match n > 0 && all > width && (n..=bare).contains(&width) {
+        true => note.to_owned(),
+        false => truncate(text, width),
+    }
 }
 
 /// Waiting for its owner: for an answer, or with a flag up ([`SessionInfo::needs_you`]), which it
@@ -247,7 +296,7 @@ pub fn needs_owner(info: &SessionInfo) -> bool {
 /// It has a flag up and goes on with other work meanwhile, by the server's rule for reminders. One
 /// at a question doesn't.
 pub fn still_working(info: &SessionInfo) -> bool {
-    info.needs_you.is_some() && !needs_input(info) && !flag_blocks(info)
+    info.needs_you.is_some() && !asks(info) && !flag_blocks(info)
 }
 
 /// `text` on one line without control characters: a session's own words never reach the terminal
@@ -282,7 +331,7 @@ pub fn done_but_working(info: &SessionInfo) -> bool {
 
 /// The group a session's flag, state and activity put it in, pins aside.
 pub fn state_group(info: &SessionInfo) -> Group {
-    if needs_owner(info) {
+    if needs_owner(info) || board_asks(info) > 0 {
         return Group::NeedsInput;
     }
     work_group(info)
@@ -293,9 +342,18 @@ pub fn work_group(info: &SessionInfo) -> Group {
     if needs_input(info) {
         return Group::NeedsInput;
     }
+    if asks(info) {
+        // Another session has its question: nothing runs until that is answered.
+        return Group::Idle;
+    }
     let activity = activity_of(info);
     match info.state {
-        SessionState::Blocked => Group::NeedsInput,
+        // Only by a guess, or it would ask.
+        SessionState::Blocked => match activity {
+            None | Some(ActivityKind::Idle) => Group::Idle,
+            Some(ActivityKind::Scheduled) => Group::Scheduled,
+            Some(_) => Group::Working,
+        },
         SessionState::Done if done_but_working(info) => Group::Working,
         SessionState::Done if activity == Some(ActivityKind::Scheduled) => Group::Scheduled,
         SessionState::Done | SessionState::Failed | SessionState::Stopped => Group::Completed,
@@ -328,19 +386,17 @@ pub fn activity_label(info: &SessionInfo) -> Option<String> {
 }
 
 /// How the list is grouped (ctrl+s switches): by state, or by the folder a session runs in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
     #[default]
     State,
     Folder,
     /// The machines themselves: load, disk, worktrees, cleanups.
     Machines,
-    /// What the assistant holds for the owner, and its levels (only when the server runs it).
-    Assistant,
 }
 
 /// A group header's stable identity: what folding remembers and the cursor rests on.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GroupKey {
     /// A state group; the pinned group in every view.
     State(Group),
@@ -363,7 +419,7 @@ impl std::fmt::Display for GroupKey {
 }
 
 /// A row of the list the cursor, the mouse and folding can point at.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RowId {
     /// A group header.
     Header(GroupKey),
@@ -428,6 +484,8 @@ pub struct Counts {
     pub scheduled: usize,
     /// Listed under Automated, and in none of the others.
     pub automated: usize,
+    /// Those with news the owner has not seen, whatever else they count as.
+    pub news: usize,
 }
 
 pub fn counts(snap: &Snapshot) -> Counts {
@@ -437,6 +495,8 @@ pub fn counts(snap: &Snapshot) -> Counts {
 /// [`counts`] of the sessions `profile` shows.
 pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
     let mut c = Counts::default();
+    let mine = snap.sessions.iter().filter(|s| profile.matches(&s.info));
+    c.news = mine.filter(|s| super::news::unseen(&s.info)).count();
     for s in snap
         .sessions
         .iter()
@@ -460,7 +520,7 @@ pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
 }
 
 /// Which Claude Code profile's sessions the view shows.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProfileFilter {
     #[default]
     All,
@@ -628,6 +688,7 @@ impl Filter {
             || summary(s).to_lowercase().contains(&self.text)
             || (s.info.needs_you.as_ref())
                 .is_some_and(|f| plain(&f.what).to_lowercase().contains(&self.text))
+            || super::news::of(&s.info).is_some_and(|(t, ..)| t.to_lowercase().contains(&self.text))
     }
 }
 
@@ -645,13 +706,44 @@ fn state_word(state: SessionState) -> &'static str {
 /// The row's text: the question a waiting session asks, else what it is doing, led by why it
 /// is not simply working when it is not (`waiting on 2 subagents · Running the tests`).
 pub fn summary(s: &FleetSession) -> String {
-    let text = if needs_input(&s.info) {
+    summary_after(s, activity_label(&s.info))
+}
+
+/// [`summary`] on a row in `mode`: under the Idle header it doesn't say "idle" too.
+pub fn row_summary(s: &FleetSession, mode: ViewMode) -> String {
+    let said = mode == ViewMode::State && row_group(s) == Group::Idle;
+    let label = activity_label(&s.info);
+    summary_after(s, label.filter(|_| !said || !is_idle(&s.info)))
+}
+
+fn is_idle(info: &SessionInfo) -> bool {
+    activity_of(info) == Some(ActivityKind::Idle)
+}
+
+/// What a row says before its session's news: in the folder view its state, and what it waits on,
+/// each followed by ` · `.
+pub fn news_lead(s: &FleetSession, mode: ViewMode) -> String {
+    let state = (mode == ViewMode::Folder).then(|| state_label(&s.info).to_owned());
+    let label = activity_label(&s.info).filter(|_| !is_idle(&s.info));
+    let lead = state.into_iter().chain(label);
+    lead.map(|t| format!("{t} · ")).collect()
+}
+
+/// [`summary`] with the session's activity as `label` says it.
+fn summary_after(s: &FleetSession, label: Option<String>) -> String {
+    let text = if asks(&s.info) {
         s.info.needs.as_deref().or(s.info.detail.as_deref())
     } else {
         s.info.detail.as_deref()
     };
+    let text = text.unwrap_or("");
+    // Not the owner's to answer here.
+    let elsewhere = asks(&s.info) && s.info.with.is_some();
     let text = text
-        .unwrap_or("")
+        .trim_start()
+        .strip_prefix(crate::fleet::dialog::LINE)
+        .filter(|_| elsewhere)
+        .unwrap_or(text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -661,7 +753,8 @@ pub fn summary(s: &FleetSession) -> String {
         (None, Some(why)) => Some(format!("not removed: {why}")),
         (None, None) => None,
     });
-    [held, activity_label(&s.info), Some(text)]
+    let note = board_note(&s.info);
+    [note, held, label, Some(text)]
         .into_iter()
         .flatten()
         .filter(|t| !t.is_empty())
@@ -792,15 +885,21 @@ fn common_title(snap: &Snapshot, idx: &[usize]) -> String {
         .unwrap_or_default()
 }
 
-/// Order inside a group: pinned ones follow the pin list; the rest follow Claude Code's
-/// `stateOrder` stamp, highest first with unstamped (new) sessions on top, then newest created.
+/// Order inside a group: pinned ones first (Offline lists both kinds), by the pin list; the rest
+/// follow Claude Code's `stateOrder` stamp, highest first with unstamped (new) sessions on top,
+/// then newest created.
 pub(super) fn list_order(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
     let by_created = || {
         created(b)
             .cmp(&created(a))
             .then_with(|| a.name.cmp(&b.name))
     };
-    if a.pinned && b.pinned {
+    // Each kind has an order of its own, so the two are never compared by either: `sort_by`
+    // panics on an order that contradicts itself.
+    if a.pinned != b.pinned {
+        return b.pinned.cmp(&a.pinned);
+    }
+    if a.pinned {
         let pin = |i: &SessionInfo| i.pin_order.unwrap_or(u32::MAX);
         return pin(a).cmp(&pin(b)).then_with(by_created);
     }
@@ -857,7 +956,7 @@ pub fn entries(
         }
     }
     match mode {
-        ViewMode::State | ViewMode::Machines | ViewMode::Assistant => sections
+        ViewMode::State | ViewMode::Machines => sections
             .sort_by_key(|(key, ..)| GROUP_ORDER.iter().position(|g| GroupKey::State(*g) == *key)),
         ViewMode::Folder => {
             // Pinned first, then folders by path, then automated ones.
@@ -984,8 +1083,8 @@ pub fn state_label(info: &SessionInfo) -> &'static str {
         _ => {}
     }
     match info.state {
-        SessionState::Blocked => "Needs input",
-        SessionState::Working => "Working",
+        // Blocked only by a guess here: it works.
+        SessionState::Blocked | SessionState::Working => "Working",
         SessionState::Done => "Done",
         SessionState::Failed => "Failed",
         SessionState::Stopped => "Stopped",
@@ -1010,8 +1109,13 @@ pub fn process_alive(info: &SessionInfo) -> bool {
 pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match state_group(info) {
         Group::Scheduled => return '↻',
-        Group::Idle if process_alive(info) => return '◦',
+        // One that Claude Code calls blocked too, whatever became of its process.
+        Group::Idle if process_alive(info) || info.state == SessionState::Blocked => return '◦',
         Group::NeedsInput if still_working(info) => return spinner(tick),
+        // Only for the questions on its board: it goes on meanwhile.
+        Group::NeedsInput if !needs_owner(info) && work_group(info) == Group::Working => {
+            return spinner(tick)
+        }
         Group::NeedsInput => return '✻',
         _ => {}
     }
@@ -1021,6 +1125,7 @@ pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match info.state {
         SessionState::Working | SessionState::Unknown => spinner(tick),
         SessionState::Done if done_but_working(info) => spinner(tick),
+        SessionState::Blocked if work_group(info) == Group::Working => spinner(tick),
         _ => '✻',
     }
 }
@@ -1105,12 +1210,15 @@ pub fn badge_rgb(name: &str) -> Option<(u8, u8, u8)> {
 
 /// First row of the list window: the selected line sits mid-screen once the list outgrows the
 /// screen, and the end of the list scrolls up `SCROLL_PAD` lines clear of the input.
-pub fn scroll_offset(selected: usize, total: usize, height: usize) -> usize {
+/// Of `total` lines in `height`; the selected row is on those from `selected` to `last`, and all
+/// of it is in view.
+pub fn scroll_offset(selected: usize, last: usize, total: usize, height: usize) -> usize {
     if total <= height {
         return 0;
     }
     let max = total + SCROLL_PAD - height;
-    selected.saturating_sub(height / 2).min(max)
+    let at = selected.saturating_sub(height / 2).min(max);
+    at.max((last + 1).saturating_sub(height)).min(selected)
 }
 
 pub fn truncate(s: &str, width: usize) -> String {
@@ -1129,6 +1237,39 @@ pub fn truncate(s: &str, width: usize) -> String {
 pub fn pad(s: &str, width: usize) -> String {
     let n = s.chars().count();
     format!("{s}{}", " ".repeat(width.saturating_sub(n)))
+}
+
+/// `text` broken into lines of at most `width` characters at spaces (a longer word is cut);
+/// each line break of `text` starts a new line.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let mut rest: Vec<char> = word.chars().collect();
+            while rest.len() > width {
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                out.push(rest.drain(..width).collect());
+            }
+            let word: String = rest.into_iter().collect();
+            let used = line.chars().count();
+            if used == 0 {
+                line = word;
+            } else if used + 1 + word.chars().count() <= width {
+                line.push(' ');
+                line.push_str(&word);
+            } else {
+                out.push(std::mem::replace(&mut line, word));
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// A new-session request typed into the bottom input.
@@ -1247,40 +1388,6 @@ impl Targets {
 }
 
 impl NewSession {
-    /// A session in `project` whatever `text` names: only `@machine` (or `@remote` / `@local`)
-    /// is taken out of it, and the rest stays as typed, lines and all.
-    pub fn in_project(text: &str, snap: &Snapshot, project: &str) -> NewSession {
-        let t = Targets::of(snap);
-        let named = text
-            .split_whitespace()
-            .find_map(|w| Some((w, t.place(w.strip_prefix('@')?)?)));
-        let (mut prompt, mut machine, mut location) = (text.to_owned(), None, None);
-        if let Some((w, place)) = named {
-            // `w` is a part of `text`.
-            let at = w.as_ptr() as usize - text.as_ptr() as usize;
-            let (before, after) = (&text[..at], &text[at + w.len()..]);
-            // With the space before it, or the one after where it starts a line.
-            prompt = match before.strip_suffix([' ', '\t']) {
-                Some(b) if !b.is_empty() && !b.ends_with('\n') => {
-                    format!("{}{after}", b.trim_end_matches([' ', '\t']))
-                }
-                _ => format!("{before}{}", after.trim_start_matches([' ', '\t'])),
-            };
-            match place {
-                Place::Machine(m) => machine = Some(m),
-                Place::At(l) => location = Some(l),
-            }
-        }
-        NewSession {
-            machine,
-            location,
-            repo: Some(project.to_owned()),
-            subdir: None,
-            folder: false,
-            prompt: prompt.trim().to_owned(),
-        }
-    }
-
     /// Pull `@machine` (or `@remote` / `@local`), `@repo` and `@home` (`@~`) tokens out of
     /// `text`; other `@words` stay in the prompt. A machine named `remote` or `local` is meant
     /// by that word only while no machine is tagged with the location; a machine or repo named
@@ -1490,16 +1597,6 @@ pub fn word_at(text: &str, cursor: usize) -> (usize, String) {
         start -= 1;
     }
     (start, chars[start..end].iter().collect())
-}
-
-/// [`mention_suggestions`] of where to run only: locations and machines.
-pub fn place_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
-    let mut places = snap.clone();
-    for m in &mut places.machines {
-        m.repos.clear();
-        (m.capabilities).retain(|c| c != crate::fleet::proto::capability::HOME_FOLDER);
-    }
-    mention_suggestions(&places, prefix)
 }
 
 /// `@` completions: `@remote` / `@local` (while the online machines are at both, so there is a
@@ -2243,6 +2340,7 @@ mod tests {
         assert_eq!(
             counts(&s),
             Counts {
+                news: 0,
                 blocked: 2,
                 working: 4,
                 idle: 1,
@@ -2410,12 +2508,12 @@ mod tests {
 
     #[test]
     fn the_list_window_centres_the_selection_and_pads_the_end() {
-        assert_eq!(scroll_offset(5, 10, 20), 0);
-        assert_eq!(scroll_offset(0, 100, 20), 0);
-        assert_eq!(scroll_offset(9, 100, 20), 0);
-        assert_eq!(scroll_offset(50, 100, 20), 40);
+        assert_eq!(scroll_offset(5, 5, 10, 20), 0);
+        assert_eq!(scroll_offset(0, 0, 100, 20), 0);
+        assert_eq!(scroll_offset(9, 9, 100, 20), 0);
+        assert_eq!(scroll_offset(50, 50, 100, 20), 40);
         // The last line stays SCROLL_PAD rows above the bottom of the window.
-        let off = scroll_offset(99, 100, 20);
+        let off = scroll_offset(99, 99, 100, 20);
         assert_eq!(off, 100 + SCROLL_PAD - 20);
         assert_eq!(20 - (99 - off) - 1, SCROLL_PAD);
     }
@@ -2620,6 +2718,7 @@ mod tests {
         let machine = |name: &str, online: bool, repos: &[&str]| MachineInfo {
             update: None,
             ssh_open: None,
+            restart: None,
             name: name.into(),
             host: String::new(),
             user: String::new(),

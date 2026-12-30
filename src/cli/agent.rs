@@ -28,7 +28,12 @@ pub enum AgentCmd {
     /// What Claude Code runs beside a question dialog (the pooltime plugin's hook), so that a view
     /// can answer it question by question. Not for you to run.
     #[command(hide = true)]
-    DialogHook,
+    DialogHook {
+        /// Beside a permission prompt, for Allow or Deny from a view. (A pooltime from before that
+        /// refuses it, and so holds no prompt up.)
+        #[arg(long)]
+        prompts: bool,
+    },
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run {
         /// The launcher's socket (set by the launcher).
@@ -94,7 +99,9 @@ pub enum AgentCmd {
         #[arg(long, num_args = 2, allow_hyphen_values = true, value_names = ["SLUG_OR_DIR", "REPO"], conflicts_with_all = ["dir", "server", "seed", "join", "off", "confirm_deletes", "secrets_profile"])]
         adopt_memory: Option<Vec<String>>,
     },
-    /// Change this machine's agent settings (applied the next time the agent starts).
+    /// Change this machine's agent settings (applied the next time the agent starts, but
+    /// `--own-worktrees` and `--prompt-answers off` count from the next prompt on, and
+    /// `--fleet-login` within a minute).
     Set {
         /// Command that runs Claude Code here, as one quoted string split on whitespace, e.g.
         /// `--claude "env CLAUDE_CONFIG_DIR=/x claude"`.
@@ -138,9 +145,9 @@ pub enum AgentCmd {
         /// `""` clears it.
         #[arg(long = "project-color", value_name = "PROJECT=COLOR")]
         project_colors: Vec<String>,
-        /// What this machine is for: `heavy` (the default: a desktop or mini) or `light` (a
-        /// laptop: heavy projects go elsewhere while a heavy machine has room, light ones
-        /// prefer it).
+        /// What this machine is for: `heavy` (the default: a desktop or mini) or `light` (too
+        /// little memory for builds: sessions that build go elsewhere, automated ones and
+        /// assistants go there while it has room; give it a `--capacity` of its own).
         #[arg(long, value_name = "ROLE", value_parser = parse_role)]
         role: Option<crate::fleet::proto::MachineRole>,
         /// Where this machine sits: `local` (the one you work at: a laptop) or `remote` (one
@@ -164,11 +171,34 @@ pub enum AgentCmd {
         /// or not (`off`: only when asked, with `pooltime fleet respawn`).
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         auto_respawn: Option<bool>,
+        /// Let sessions go on with what they were doing after this machine was restarted or lost
+        /// its power (`on`, the default), or leave them asleep (`off`).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        auto_resume: Option<bool>,
         /// List the sessions on the other machines as local peers here, so `SendMessage`
         /// reaches them (`on`, the default; macOS only), or not (`off`). See `[peers]` in
         /// docs/fleet.md.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         peers: Option<bool>,
+        /// Answer yes by itself when a session or its subagent enters a worktree of its own
+        /// project: `off`, `all` (every project on this machine) or GitHub projects,
+        /// `OWNER/REPO[,OWNER/REPO...]` (replaces the list). Counts from the next prompt on,
+        /// with no restart. See "Entering a worktree without asking" in docs/fleet.md.
+        #[arg(long, value_name = "off|all|OWNER/REPO[,...]", value_parser = parse_own_worktrees)]
+        own_worktrees: Option<crate::fleet::agent::config::OwnWorktrees>,
+        /// Let a view allow or deny a permission prompt (`on`) or not (`off`, the default). Off
+        /// counts from the next prompt on, and lets one that waits go within 3 s. On counts at
+        /// once if the agent was started with it on, otherwise after the agent restarts. See
+        /// "Allow and Deny from a view" in docs/fleet.md.
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        prompt_answers: Option<bool>,
+        /// Take the fleet server's Bitwarden login, which `pooltime secrets` needs here (`on`; it
+        /// replaces one typed here),
+        /// or keep the one this machine has (`off`). `auto` (the default) takes it on every Mac
+        /// but a `--role light` one and one set up without secrets. macOS only; counts within a
+        /// minute, with no restart. See docs/secrets.md.
+        #[arg(long, value_name = "on|off|auto", value_parser = parse_fleet_login)]
+        fleet_login: Option<FleetLogin>,
     },
     /// MCP servers the fleet server signs in to once for every machine (`pooltime server mcp`):
     /// sign one in again from here, list them, or choose whether this machine uses them
@@ -498,6 +528,52 @@ fn describe_project_colors(cfg: &AgentConfig) -> String {
     format!("default session colours: {}", pairs.join(", "))
 }
 
+/// After `claude` ran with the lock let go: what was checked is what is saved only if `agent.toml` is as it was
+/// when `before` was read. Not counting `colors`, which the running agent writes by itself: the file's go into
+/// `cfg`, so that saving doesn't bring back the old ones.
+fn ensure_unchanged_since(
+    dir: &std::path::Path,
+    before: &AgentConfig,
+    cfg: &mut AgentConfig,
+) -> anyhow::Result<()> {
+    let mut now = AgentConfig::load(dir)?;
+    let colors = std::mem::take(&mut now.colors);
+    let mut was = before.clone();
+    was.colors.clear();
+    anyhow::ensure!(
+        now == was,
+        "agent.toml changed while the profiles were checked; nothing was changed: run it again"
+    );
+    cfg.colors = colors;
+    Ok(())
+}
+
+/// What `agent join` saves after asking which profiles to serve: the list, onto the file as it is now (not as it
+/// was when the questions began: `agent set` may have changed other things meanwhile).
+fn save_join_profiles(dir: &std::path::Path, serving: Vec<String>) -> anyhow::Result<AgentConfig> {
+    AgentConfig::update(dir, |c| {
+        c.claude_profiles = serving;
+        Ok(())
+    })
+}
+
+/// What `agent join` saves after asking whether to share Claude files: `share.*`, onto the file as it is now.
+fn save_join_share(
+    dir: &std::path::Path,
+    share: PathBuf,
+    seed: bool,
+) -> anyhow::Result<AgentConfig> {
+    AgentConfig::update(dir, |c| {
+        if share.as_os_str() == SHARE_VIA_SERVER {
+            c.share.server = true;
+        } else {
+            c.share.dir = share;
+        }
+        c.share.seed = seed;
+        Ok(())
+    })
+}
+
 /// Run each profile's `claude` once to check it lists from its own folder
 /// ([`agent::profiles::ProfileSet::verify`]); the agent makes the same check when it starts.
 async fn verify_profiles(cfg: &AgentConfig) -> anyhow::Result<()> {
@@ -545,12 +621,86 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
     }
 }
 
+/// `--own-worktrees`: `off`, `all` or a list of GitHub projects (`OWNER/REPO`, comma-separated).
+fn parse_own_worktrees(s: &str) -> Result<crate::fleet::agent::config::OwnWorktrees, String> {
+    use crate::fleet::agent::config::OwnWorktrees;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" => return Ok(OwnWorktrees::All(false)),
+        "all" => return Ok(OwnWorktrees::All(true)),
+        _ => {}
+    }
+    let mut projects: Vec<String> = Vec::new();
+    for p in s.split(',').map(str::trim) {
+        if !crate::fleet::proto::valid_github_project(p) {
+            return Err(if p.is_empty() {
+                "name `off`, `all` or GitHub projects as OWNER/REPO, separated by commas".into()
+            } else {
+                format!(
+                    "`{p}` is no GitHub project: write OWNER/REPO (a name that starts with a dot \
+                     can't be listed), or `off` or `all`"
+                )
+            });
+        }
+        if !projects.iter().any(|q| q.eq_ignore_ascii_case(p)) {
+            projects.push(p.to_owned());
+        }
+    }
+    Ok(OwnWorktrees::Of(projects))
+}
+
+/// What `agent set --own-worktrees` says it did.
+fn describe_own_worktrees(on: &crate::fleet::agent::config::OwnWorktrees) -> String {
+    use crate::fleet::agent::config::OwnWorktrees;
+    let counts = "counts from the next prompt on, no restart needed";
+    match on {
+        OwnWorktrees::All(false) => {
+            format!("own worktrees off: Claude Code's question to enter one reaches you again ({counts})")
+        }
+        OwnWorktrees::All(true) => format!(
+            "own worktrees on in every project on this machine ({counts})\n\
+             warning: a worktree holding somebody else's pull request is the project's own, too: a session \
+             enters it without asking you and loads its CLAUDE.md, settings and hooks"
+        ),
+        OwnWorktrees::Of(projects) => format!(
+            "own worktrees on in {} ({counts})",
+            projects.join(", ")
+        ),
+        OwnWorktrees::Unknown(_) => String::new(),
+    }
+}
+
 fn parse_role(s: &str) -> Result<crate::fleet::proto::MachineRole, String> {
     use crate::fleet::proto::MachineRole;
     match s {
         "heavy" => Ok(MachineRole::Heavy),
         "light" => Ok(MachineRole::Light),
         _ => Err("expected heavy or light".into()),
+    }
+}
+
+/// `--fleet-login`: `[secrets] fleet_login`, unset for `auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FleetLogin(Option<bool>);
+
+fn parse_fleet_login(s: &str) -> Result<FleetLogin, String> {
+    match s {
+        "on" => Ok(FleetLogin(Some(true))),
+        "off" => Ok(FleetLogin(Some(false))),
+        "auto" => Ok(FleetLogin(None)),
+        _ => Err("expected on, off or auto".into()),
+    }
+}
+
+/// What `agent set --fleet-login` says it did (`cfg` as saved).
+fn describe_fleet_login(cfg: &AgentConfig, os: &str, fleet_dir: &std::path::Path) -> &'static str {
+    if os != "macos" {
+        "the fleet's Bitwarden login doesn't come here: pooltime secrets works on macOS only"
+    } else if cfg.takes_secrets_login(os, fleet_dir) {
+        "the fleet's Bitwarden login comes here: within a minute, no restart needed, once the \
+         fleet server has one"
+    } else {
+        "the fleet's Bitwarden login doesn't come here (a copy already saved stays, no longer \
+         updated)"
     }
 }
 
@@ -855,13 +1005,17 @@ async fn notify_hook(dir: &std::path::Path) -> Option<String> {
         serde_json::from_slice::<NotifyAnswer>(&answer.ok()?).ok()
     };
     let answer = tokio::time::timeout(NOTIFY_WAIT, told).await.ok()??;
-    if answer.delivered == NewsOutcome::Off {
-        return None;
-    }
+    let phone = match answer.delivered {
+        NewsOutcome::Off => return None,
+        NewsOutcome::Shown => "",
+        NewsOutcome::Sent | NewsOutcome::Held => {
+            ", and it goes to their phone when they are not at one"
+        }
+    };
     let out = serde_json::json!({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
-        "additionalContext": "pooltime delivers this to the user's phone (when they are away \
-            from it, at once); ignore \"Mobile push not sent\".",
+        "additionalContext": format!("pooltime shows this to the user in its views until they \
+            have seen it{phone}. Ignore \"not sent\"."),
     }});
     Some(out.to_string())
 }
@@ -1053,8 +1207,10 @@ async fn agent_credentials(dir: &std::path::Path, cmd: AgentCredentialsCmd) -> a
             auto,
         } => {
             if let Some(a) = &auto {
-                cfg.credentials.adopt = a == "on";
-                cfg.save(dir)?;
+                cfg = AgentConfig::update(dir, |c| {
+                    c.credentials.adopt = a == "on";
+                    Ok(())
+                })?;
                 println!(
                     "{}",
                     if cfg.credentials.adopt {
@@ -1843,8 +1999,10 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 return Ok(if ok { 0 } else { 1 });
             }
             if let Some(a) = &auto {
-                cfg.mcp_broker.adopt = a == "on";
-                cfg.save(dir)?;
+                cfg = AgentConfig::update(dir, |c| {
+                    c.mcp_broker.adopt = a == "on";
+                    Ok(())
+                })?;
                 if !cfg.mcp_broker.adopt {
                     for l in restore_held(dir, &cfg, false).await?.0 {
                         println!("{l}");
@@ -1956,13 +2114,15 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                     return Ok(1);
                 }
             }
-            if let Some(m) = mode {
-                cfg.mcp_broker.mode = m;
-            }
-            if let Some(s) = skip {
-                cfg.mcp_broker.skip = s.into_iter().filter(|n| !n.is_empty()).collect();
-            }
-            cfg.save(dir)?;
+            cfg = AgentConfig::update(dir, |c| {
+                if let Some(m) = mode {
+                    c.mcp_broker.mode = m;
+                }
+                if let Some(s) = skip {
+                    c.mcp_broker.skip = s.into_iter().filter(|n| !n.is_empty()).collect();
+                }
+                Ok(())
+            })?;
             if let Ok(id) = default_profile_id(&cfg) {
                 agent::mcp::clear_released(dir, &id)?;
             }
@@ -2026,7 +2186,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
         std::process::exit(0);
     }
     match cmd {
-        AgentCmd::DialogHook => Ok(crate::cli::dialog_hook::run(&paths.home)),
+        AgentCmd::DialogHook { prompts } => Ok(crate::cli::dialog_hook::run(&paths.home, prompts)),
         AgentCmd::Join {
             code,
             code_file,
@@ -2047,7 +2207,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     println!("{note}");
                 }
                 verify_profiles(&cfg).await?;
-                cfg.save(&dir)?;
+                cfg = save_join_profiles(&dir, cfg.claude_profiles.clone())?;
                 println!("serving profiles {}", cfg.claude_profiles.join(", "));
             }
             if let Some((url, key)) = inference {
@@ -2063,15 +2223,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 );
             }
             if let Some((share, seed)) = ask_share()? {
-                if share.as_os_str() == SHARE_VIA_SERVER {
-                    cfg.share.server = true;
+                let via_server = share.as_os_str() == SHARE_VIA_SERVER;
+                let shown = share.display().to_string();
+                cfg = save_join_share(&dir, share, seed)?;
+                if via_server {
                     println!("syncing Claude files through the fleet server");
                 } else {
-                    println!("sharing Claude files via {}", share.display());
-                    cfg.share.dir = share;
+                    println!("sharing Claude files via {shown}");
                 }
-                cfg.share.seed = seed;
-                cfg.save(&dir)?;
                 seed_rules_dir(&cfg);
             }
             println!("{}", join_next_step(&cfg));
@@ -2117,8 +2276,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 if !id.is_empty() && !crate::fleet::sync::valid_profile(&id) {
                     bail!("{id} is not a profile id (the settings folder's name without the dot, e.g. claude-personal)");
                 }
-                cfg.share.secrets_profile = id.clone();
-                cfg.save(&dir)?;
+                cfg = AgentConfig::update(&dir, |c| {
+                    c.share.secrets_profile = id.clone();
+                    Ok(())
+                })?;
                 if id.is_empty() {
                     println!("secrets off; the agent takes the values it wrote out again");
                     if let Some(note) = secrets_off_login_note(&cfg, std::env::consts::OS, &dir) {
@@ -2132,10 +2293,13 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 return Ok(0);
             }
             if off {
-                let before = cfg.share.clone();
-                cfg.share.dir = PathBuf::new();
-                cfg.share.server = false;
-                cfg.save(&dir)?;
+                let mut before = cfg.share.clone();
+                cfg = AgentConfig::update(&dir, |c| {
+                    before = c.share.clone();
+                    c.share.dir = PathBuf::new();
+                    c.share.server = false;
+                    Ok(())
+                })?;
                 println!("sharing off");
                 if restore && before.enabled() {
                     // Let a running agent see the change before its links are undone.
@@ -2173,10 +2337,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 bail!("say --seed (this machine's files are the starting point) or --join");
             }
             if server {
-                cfg.share.dir = PathBuf::new();
-                cfg.share.server = true;
-                cfg.share.seed = seed;
-                cfg.save(&dir)?;
+                cfg = AgentConfig::update(&dir, |c| {
+                    c.share.dir = PathBuf::new();
+                    c.share.server = true;
+                    c.share.seed = seed;
+                    Ok(())
+                })?;
                 seed_rules_dir(&cfg);
                 println!(
                     "syncing Claude files through the fleet server as {} (a running agent picks this up within seconds)",
@@ -2192,10 +2358,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             if !share.is_dir() {
                 bail!("{} is not a mounted folder", share.display());
             }
-            cfg.share.dir = share;
-            cfg.share.server = false;
-            cfg.share.seed = seed;
-            cfg.save(&dir)?;
+            cfg = AgentConfig::update(&dir, |c| {
+                c.share.dir = share;
+                c.share.server = false;
+                c.share.seed = seed;
+                Ok(())
+            })?;
             println!(
                 "sharing Claude files via {} as {} (a running agent picks this up within seconds)",
                 cfg.share.dir.display(),
@@ -2232,7 +2400,15 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let cfg = AgentConfig::load(&dir)?;
             let _instance = agent::instance::acquire(&dir)?;
             let cli = cfg.claude_cli();
-            agent::run(cfg, cli, shutdown_signal()).await?;
+            if agent::run(cfg, cli, shutdown_signal()).await? == agent::Ended::Renamed {
+                use std::os::unix::process::CommandExt;
+                crate::fleet::attach::host::hang_up_children();
+                // Run by hand, nobody would start it again.
+                let e = std::process::Command::new(crate::fsutil::current_bin()?)
+                    .args(std::env::args_os().skip(1))
+                    .exec();
+                return Err(e).context("starting the agent again");
+            }
             Ok(0)
         }
         AgentCmd::Set {
@@ -2251,17 +2427,41 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             trust,
             auto_update,
             auto_respawn,
+            auto_resume,
             peers,
+            own_worktrees,
+            prompt_answers,
+            fleet_login,
         } => {
+            // From the read to the write: another `agent set` at once would otherwise write from what it
+            // read before this one's change, and undo it.
+            let mut lock = AgentConfig::lock(&dir)?;
             let mut cfg = AgentConfig::load(&dir)?;
+            let before = cfg.clone();
+            let prompts = agent::config::PromptsChange {
+                own_worktrees,
+                answers: prompt_answers,
+            };
+            if let Some(on) = &prompts.own_worktrees {
+                cfg.prompts.own_worktrees = on.clone();
+            }
+            if let Some(on) = prompts.answers {
+                cfg.prompts.answers = on;
+            }
             if let Some(on) = auto_update {
                 cfg.auto_update = on;
             }
             if let Some(on) = auto_respawn {
                 cfg.respawn.enabled = on;
             }
+            if let Some(on) = auto_resume {
+                cfg.resume.enabled = on;
+            }
             if let Some(on) = peers {
                 cfg.peers.enabled = on;
+            }
+            if let Some(FleetLogin(on)) = fleet_login {
+                cfg.secrets.fleet_login = on;
             }
             let new_repos: Vec<String> = repos.iter().map(|(n, _)| n.clone()).collect();
             let placing = role.is_some() || location.is_some() || capacity.is_some();
@@ -2314,7 +2514,11 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 for note in set_profiles(&mut cfg, profiles, &home)? {
                     println!("{note}");
                 }
+                // Running `claude` takes seconds: not with the lock held, or every other command waits.
+                drop(lock.take());
                 verify_profiles(&cfg).await?;
+                lock = AgentConfig::lock(&dir)?;
+                ensure_unchanged_since(&dir, &before, &mut cfg)?;
             }
             let coloring = !project_colors.is_empty();
             if coloring {
@@ -2325,8 +2529,32 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 let home = crate::config::home_dir().context("HOME is not set")?;
                 set_share_hidden(&mut cfg, share_hidden, &home)?;
             }
-            cfg.save(&dir)?;
+            // Nothing but `[prompts]` differs: the file is edited as written, with its comments (`save`
+            // writes it anew). Compared, not listed by flag: a setting added later is never dropped.
+            let only_prompts = !prompts.is_empty() && {
+                let mut rest = cfg.clone();
+                rest.prompts = before.prompts.clone();
+                rest == before
+            };
+            if only_prompts {
+                AgentConfig::save_prompts(&dir, &prompts)?;
+            } else {
+                cfg.save(&dir)?;
+            }
+            drop(lock);
             println!("saved {}", AgentConfig::path(&dir).display());
+            if let Some(on) = &prompts.own_worktrees {
+                println!("{}", describe_own_worktrees(on));
+            }
+            match prompts.answers {
+                Some(true) => println!(
+                    "prompt answers on: a view can allow or deny a permission prompt (at once if the agent was started with it on, otherwise after the agent restarts)"
+                ),
+                Some(false) => println!(
+                    "prompt answers off: a prompt is the session's again from the next one on, and one that waits goes within 3 s; no restart needed"
+                ),
+                None => {}
+            }
             if sharing {
                 println!("{}", describe_share_hidden(&cfg));
             }
@@ -2336,6 +2564,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             if placing {
                 println!("{}", describe_placement(&cfg));
             }
+            if fleet_login.is_some() {
+                println!("{}", describe_fleet_login(&cfg, std::env::consts::OS, &dir));
+            }
             if let Some(on) = auto_respawn {
                 println!(
                     "{}",
@@ -2343,6 +2574,16 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                         "auto-respawn on: idle sessions move to a newly installed Claude Code by themselves (restart the agent to apply)"
                     } else {
                         "auto-respawn off: respawn sessions yourself with `pooltime fleet respawn` (restart the agent to apply)"
+                    }
+                );
+            }
+            if let Some(on) = auto_resume {
+                println!(
+                    "{}",
+                    if on {
+                        "auto-resume on: sessions go on by themselves after a restart or a power cut (restart the agent to apply)"
+                    } else {
+                        "auto-resume off: after a restart sessions stay asleep until a message wakes them (restart the agent to apply)"
                     }
                 );
             }
@@ -2538,11 +2779,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     profiles.all().iter().map(|p| p.dir.clone()).collect(),
                     &agent::runner::state_dir(&cfg),
                 ),
+                roots: cfg.project_roots(),
+                state_dir: Some(agent::runner::state_dir(&cfg)),
                 log: Some(log_path),
             };
+            let times = agent::cleanup::times::load(&agent::runner::state_dir(&cfg));
             let pass = agent::cleanup::run_once(
                 cfg.repos.clone(),
-                cfg.cleanup.clone(),
+                agent::cleanup::times::apply(&cfg.cleanup, &times),
                 &clis,
                 Default::default(),
                 dry_run,
@@ -2554,6 +2798,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "dry_run": dry_run,
+                        "times_from_server": times,
                         "decisions": pass.decisions,
                         "errors": pass.errors,
                     }))?
@@ -2562,6 +2807,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             for line in agent::cleanup::describe(&pass, dry_run) {
                 println!("{line}");
+            }
+            if !times.is_empty() {
+                println!("(times set by the fleet server: {times})");
             }
             if !cfg.cleanup.enabled {
                 println!("(automatic cleanup is off: [cleanup] enabled = false in agent.toml)");
@@ -2574,6 +2822,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             print,
             yes,
         }) => {
+            let lock = AgentConfig::lock(&dir)?;
             let mut cfg = AgentConfig::load(&dir)?;
             // A service does not inherit this shell's Claude Code profile: keep it in agent.toml.
             if cfg.claude_config_dir.is_none() {
@@ -2592,6 +2841,8 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 cfg.save(&dir)?;
                 println!("location remote (saved to agent.toml; `agent set --location local` changes it)");
             }
+            // Not while sudo waits for a password below: `agent set` would wait with it.
+            drop(lock);
             let job = service::Job::named(service::Role::Agent, name);
             let opts = service::Options {
                 headless,
@@ -2782,7 +3033,9 @@ async fn run_launched(
             }
         }
     };
+    // Whatever it ended for, the launcher starts it again unless it is stopping itself.
     agent::run_launched(cfg, cli, Some(launched), ends).await?;
+    crate::fleet::attach::host::hang_up_children();
     Ok(0)
 }
 
@@ -2812,14 +3065,14 @@ fn secrets_off_login_note(
     }
     if cfg.takes_secrets_login(os, fleet_dir) {
         return (cfg.secrets.fleet_login != Some(true)).then_some(
-            "The fleet's Bitwarden login still comes here: to stop it too, set fleet_login = \
-             false under [secrets] in ~/.pooltime/fleet/agent.toml.",
+            "The fleet's Bitwarden login still comes here: to stop it too, run \
+             pooltime agent set --fleet-login off.",
         );
     }
     (cfg.secrets.fleet_login.is_none()).then_some(
         "This also stops the fleet's Bitwarden login coming here (a copy already saved stays, \
-         no longer updated). To keep taking it, set fleet_login = true under [secrets] in \
-         ~/.pooltime/fleet/agent.toml.",
+         no longer updated). To keep taking it, run pooltime agent set \
+         --fleet-login on.",
     )
 }
 
@@ -2894,7 +3147,7 @@ mod tests {
         .unwrap();
         let note = secrets_off_login_note(&c, "macos", d.path()).unwrap();
         assert!(
-            note.contains("also stops") && note.contains("fleet_login = true"),
+            note.contains("also stops") && note.contains("--fleet-login on"),
             "{note}"
         );
         c.secrets.fleet_login = Some(true);
@@ -2906,11 +3159,35 @@ mod tests {
         c.secrets.fleet_login = None;
         let note = secrets_off_login_note(&c, "macos", bare.path()).unwrap();
         assert!(
-            note.contains("still comes") && note.contains("fleet_login = false"),
+            note.contains("still comes") && note.contains("--fleet-login off"),
             "{note}"
         );
         // Never on Linux.
         assert_eq!(secrets_off_login_note(&c, "linux", d.path()), None);
+    }
+
+    #[test]
+    fn fleet_login_says_whether_the_login_comes_here() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.role = crate::fleet::proto::MachineRole::Light;
+        for (word, os, comes) in [
+            ("on", "macos", true),
+            ("on", "linux", false),
+            ("off", "macos", false),
+            ("auto", "macos", false),
+        ] {
+            c.secrets.fleet_login = parse_fleet_login(word).unwrap().0;
+            let said = describe_fleet_login(&c, os, d.path());
+            assert_eq!(
+                said.contains("login comes here"),
+                comes,
+                "{word} {os}: {said}"
+            );
+        }
+        c.role = crate::fleet::proto::MachineRole::Heavy;
+        assert!(describe_fleet_login(&c, "macos", d.path()).contains("login comes here"));
+        assert!(parse_fleet_login("true").is_err());
     }
 
     #[test]
@@ -2930,6 +3207,106 @@ mod tests {
         c.location = Some(MachineLocation::Local);
         assert!(!apply_headless_location(&mut c, true));
         assert_eq!(c.location, Some(MachineLocation::Local));
+    }
+
+    #[test]
+    fn a_profile_check_saves_only_onto_a_file_that_is_as_it_was() {
+        use crate::fleet::agent::config::OwnWorktrees;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.prompts.own_worktrees = OwnWorktrees::All(true);
+        c.save(dir.path()).unwrap();
+        let before = AgentConfig::load(dir.path()).unwrap();
+        let mut cfg = before.clone();
+        cfg.claude_profiles = vec!["/x/.claude-a".into()];
+        // Nothing changed: fine.
+        ensure_unchanged_since(dir.path(), &before, &mut cfg).unwrap();
+        // The running agent wrote colours meanwhile: no reason to run it again, and they are kept.
+        AgentConfig::update(dir.path(), |c| {
+            c.colors.insert("/x/app".into(), "green".into());
+            Ok(())
+        })
+        .unwrap();
+        ensure_unchanged_since(dir.path(), &before, &mut cfg).unwrap();
+        assert_eq!(cfg.colors.get("/x/app").map(String::as_str), Some("green"));
+        assert_eq!(cfg.claude_profiles, ["/x/.claude-a"]);
+        // Anything else changed: it says so, and changes nothing.
+        AgentConfig::update(dir.path(), |c| {
+            c.prompts.own_worktrees = OwnWorktrees::All(false);
+            Ok(())
+        })
+        .unwrap();
+        let on_disk = std::fs::read(AgentConfig::path(dir.path())).unwrap();
+        let err = ensure_unchanged_since(dir.path(), &before, &mut cfg).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed while the profiles were checked"),
+            "{err:#}"
+        );
+        assert_eq!(
+            std::fs::read(AgentConfig::path(dir.path())).unwrap(),
+            on_disk
+        );
+    }
+
+    #[test]
+    fn what_join_saves_after_its_questions_goes_onto_the_file_as_it_is_now() {
+        use crate::fleet::agent::config::OwnWorktrees;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.prompts.own_worktrees = OwnWorktrees::All(true);
+        c.save(dir.path()).unwrap();
+        // What `join` held while it asked.
+        let held = AgentConfig::load(dir.path()).unwrap();
+        assert!(!held.prompts.own_worktrees.is_off());
+        // `agent set --own-worktrees off` ran meanwhile.
+        AgentConfig::update(dir.path(), |c| {
+            c.prompts.own_worktrees = OwnWorktrees::All(false);
+            Ok(())
+        })
+        .unwrap();
+        let saved = save_join_profiles(dir.path(), vec!["/x/.claude-a".into()]).unwrap();
+        assert_eq!(saved.claude_profiles, ["/x/.claude-a"]);
+        assert!(saved.prompts.own_worktrees.is_off());
+        let saved = save_join_share(dir.path(), PathBuf::from(SHARE_VIA_SERVER), true).unwrap();
+        assert!(saved.share.server && saved.share.seed && saved.share.dir.as_os_str().is_empty());
+        let saved = save_join_share(dir.path(), PathBuf::from("/mnt/share"), false).unwrap();
+        assert_eq!(saved.share.dir, PathBuf::from("/mnt/share"));
+        let now = AgentConfig::load(dir.path()).unwrap();
+        assert!(now == saved);
+        assert!(now.prompts.own_worktrees.is_off());
+        assert_eq!(now.claude_profiles, ["/x/.claude-a"]);
+    }
+
+    #[test]
+    fn own_worktrees_flag_values() {
+        use crate::fleet::agent::config::OwnWorktrees as O;
+        assert_eq!(parse_own_worktrees("off"), Ok(O::All(false)));
+        assert_eq!(parse_own_worktrees("all"), Ok(O::All(true)));
+        assert_eq!(parse_own_worktrees("ALL"), Ok(O::All(true)));
+        assert_eq!(
+            parse_own_worktrees("acme/shop"),
+            Ok(O::Of(vec!["acme/shop".into()]))
+        );
+        assert_eq!(
+            parse_own_worktrees("acme/shop, acme/api,ACME/Shop"),
+            Ok(O::Of(vec!["acme/shop".into(), "acme/api".into()]))
+        );
+        for bad in [
+            "app",
+            "acme/.github",
+            "acme/shop,app",
+            "",
+            "acme/shop,",
+            "on",
+            "a/b/c",
+        ] {
+            let err = parse_own_worktrees(bad).unwrap_err();
+            assert!(!err.is_empty(), "{bad}");
+        }
+        let err = parse_own_worktrees("acme/shop,app").unwrap_err();
+        assert!(err.contains("`app` is no GitHub project"), "{err}");
+        assert!(describe_own_worktrees(&O::All(true)).contains("somebody else's pull request"));
+        assert!(!describe_own_worktrees(&O::Of(vec!["a/b".into()])).contains("warning"));
     }
 
     #[test]

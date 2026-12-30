@@ -112,7 +112,24 @@
         }
       ],
       "role": "heavy",
-      "capacity": 6
+      "capacity": 6,
+      "restart": {
+        "at": 1796048576760,
+        "rebooted": true,
+        "down_ms": 420000,
+        "resumed": 3,
+        "to_come": 0,
+        "others": 8,
+        "failed": [
+          {
+            "session_id": "a1b20009-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+            "name": "old spike",
+            "was": "at a question",
+            "why": "its folder is gone",
+            "next": "remove it"
+          }
+        ]
+      }
     },
     {
       "name": "mini-2",
@@ -297,6 +314,11 @@
         "effort": "low",
         "model_flag": "opus",
         "effort_fixed_by": "CLAUDE_CODE_EFFORT_LEVEL"
+      },
+      "news": {
+        "text": "Dark mode is on your phone",
+        "at": 1796073416760000,
+        "seen": true
       }
     },
     {
@@ -545,6 +567,11 @@
       "activity": {
         "kind": "background",
         "label": "waiting on 2 subagents"
+      },
+      "news": {
+        "text": "The first half is reviewed · Two findings so far",
+        "at": 1796073656760000,
+        "seen": false
       }
     },
     {

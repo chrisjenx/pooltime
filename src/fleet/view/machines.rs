@@ -10,7 +10,9 @@ use super::app::App;
 use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
 use crate::fleet::agent::usage::{DISPOSABLE, SIMULATOR};
-use crate::fleet::proto::{MachineInfo, UpdateProblem, UsageGroup};
+use crate::fleet::proto::{
+    Cleanup, DiskUse, MachineInfo, NotResumed, RestartResult, UpdateProblem, UsageGroup,
+};
 use crate::util::human_bytes;
 
 const INDENT: &str = "    ";
@@ -281,17 +283,53 @@ fn health(m: &MachineInfo, s: &Strain) -> Vec<(String, bool)> {
     if m.load.mem_pressure == Some(true) {
         out.push(("memory pressure".to_owned(), true));
     }
-    let r = &m.resources;
-    if let (Some(free), Some(total)) = (r.disk_free_bytes, r.disk_total_bytes) {
-        let pct = free as f64 * 100.0 / total.max(1) as f64;
-        let low = pct < 10.0;
-        let mut text = format!("disk {} free", human_bytes(free, true));
-        if low {
-            text.push_str(&format!(" ({pct:.0}%)"));
+    if let Some((free, share)) = disk_free(m) {
+        let mut text = format!("disk {} free", short_bytes(free));
+        if share < DISK_LOW {
+            text.push_str(&format!(" ({}%)", percent(share)));
         }
-        out.push((text, low));
+        out.push((text, share < DISK_LOW));
     }
     out
+}
+
+/// Below this share free, a disk needs a look.
+const DISK_LOW: f64 = 0.10;
+/// Below this share free, the screen says what takes the space.
+const DISK_HALF: f64 = 0.50;
+
+/// The machine's free disk space, in bytes and as a share of the disk.
+fn disk_free(m: &MachineInfo) -> Option<(u64, f64)> {
+    let (free, total) = (m.resources.disk_free_bytes?, m.resources.disk_total_bytes?);
+    Some((free, free as f64 / total.max(1) as f64))
+}
+
+/// In whole percent. Just under a limit never reads as the limit.
+fn percent(share: f64) -> u64 {
+    let near = (share * 100.0).round() as u64;
+    [DISK_LOW, DISK_HALF]
+        .into_iter()
+        .map(|limit| (limit, (limit * 100.0) as u64))
+        .find(|(limit, pct)| share < *limit && near >= *pct)
+        .map_or(near, |(_, pct)| pct - 1)
+}
+
+/// `29 GB`, `3.1 GB`, `5 GB`: a decimal only where it says something (the app's `diskSize`).
+pub(super) fn short_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    let tenths = (v * 10.0).round() as u64;
+    let text = if tenths >= 100 || tenths.is_multiple_of(10) {
+        format!("{}", v.round())
+    } else {
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
+    format!("{text} {}", UNITS[unit])
 }
 
 fn amber_if(on: bool) -> Style {
@@ -538,7 +576,7 @@ const REASON_LINES: usize = 2;
 fn failed_lines(p: &UpdateProblem, local: bool, width: usize, out: &mut Vec<Line<'static>>) {
     let room = width.saturating_sub(INDENT.len());
     if let Some(why) = &p.reason {
-        let mut lines = super::assistant::wrap(why, room);
+        let mut lines = super::model::wrap(why, room);
         if lines.len() > REASON_LINES {
             lines.truncate(REASON_LINES);
             let last = lines.last_mut().expect("some");
@@ -562,6 +600,146 @@ fn failed_lines(p: &UpdateProblem, local: bool, width: usize, out: &mut Vec<Line
         _ => next,
     };
     out.push(Line::styled(format!("{INDENT}{next}"), grey()));
+}
+
+/// Sessions that did not resume that get rows of their own.
+const NOT_RESUMED_ROWS: usize = 5;
+
+/// A machine's last restart in a line: what it says, what of it needs a look, and what goes first when
+/// there is no room.
+fn restart_words(r: &RestartResult, now_ms: u64) -> (String, Option<String>, Option<String>) {
+    let ago = age(now_ms, Some(r.at));
+    let mut text = match (r.rebooted, r.down_ms) {
+        (true, Some(ms)) => {
+            let down = crate::util::human_duration(std::time::Duration::from_millis(ms));
+            format!("restarted {ago} ago, down {down}")
+        }
+        (true, None) => format!("restarted {ago} ago"),
+        (false, _) => format!("sessions were cut off {ago} ago"),
+    };
+    let failed = r.failed.len() as u32;
+    let all = r.resumed + r.to_come + failed;
+    match all {
+        0 => text.push_str(" · no session to resume"),
+        1 => text.push_str(&format!(" · {} of 1 session resumed", r.resumed)),
+        n => text.push_str(&format!(" · {} of {n} sessions resumed", r.resumed)),
+    }
+    if r.to_come > 0 {
+        text.push_str(&format!(", {} to come", r.to_come));
+    }
+    let others = match (r.others, all) {
+        (0, _) => None,
+        (n, 0) => Some(format!("{n} idle or done")),
+        (1, _) => Some("1 other idle or done".to_owned()),
+        (n, _) => Some(format!("{n} others idle or done")),
+    };
+    (
+        text,
+        (failed > 0).then(|| format!("{failed} did not")),
+        others,
+    )
+}
+
+/// What the machine's last restart came to; each session that did not resume, why, and what to do.
+fn restart_lines(m: &MachineInfo, now_ms: u64, width: usize, out: &mut Vec<Line<'static>>) {
+    let Some(r) = &m.restart else {
+        return;
+    };
+    let head = |r: &RestartResult| {
+        let (text, look, others) = restart_words(r, now_ms);
+        let mut line = Line::styled(format!("{INDENT}{text}"), grey());
+        if let Some(l) = look {
+            line.push_span(Span::raw(" · "));
+            line.push_span(Span::styled(l, Style::new().fg(AMBER)));
+        }
+        (line, others)
+    };
+    let (mut line, others) = head(r);
+    if line.width() > width {
+        // For how long it was down says the least.
+        let short = RestartResult {
+            down_ms: None,
+            ..r.clone()
+        };
+        line = head(&short).0;
+    }
+    if let Some(o) = others.map(|o| format!(" · {o}")) {
+        if line.width() + o.chars().count() <= width {
+            line.push_span(Span::raw(o));
+        }
+    }
+    out.push(line);
+    // A line that says "1 more" takes the room of that one.
+    let shown = match r.failed.len() {
+        n if n <= NOT_RESUMED_ROWS + 1 => n,
+        _ => NOT_RESUMED_ROWS,
+    };
+    for s in &r.failed[..shown] {
+        not_resumed(s, width, out);
+    }
+    if r.failed.len() > shown {
+        let more = r.failed.len() - shown;
+        let text = format!(
+            "{INDENT}+ {more} more · pooltime agent doctor on {} lists them",
+            m.name
+        );
+        out.push(Line::styled(text, grey()));
+    }
+}
+
+/// In one line if it fits, else the name has one to itself.
+fn not_resumed(s: &NotResumed, width: usize, out: &mut Vec<Line<'static>>) {
+    let name = Span::styled(format!("{INDENT}{}", s.name), Style::new().fg(AMBER));
+    let why = format!("was {} · {}", s.was, s.why);
+    let next = s.next.as_ref().map(|n| format!(" · {n}"));
+    let next = Span::styled(next.unwrap_or_default(), grey());
+    let one = Line::from(vec![
+        name.clone(),
+        Span::raw(format!(" · {why}")),
+        next.clone(),
+    ]);
+    if one.width() <= width {
+        out.push(one);
+        return;
+    }
+    out.push(Line::from(name));
+    let two = Line::from(vec![Span::raw(format!("{INDENT}  {why}")), next.clone()]);
+    if two.width() <= width {
+        out.push(two);
+        return;
+    }
+    // What to do is never cut.
+    out.push(Line::raw(format!("{INDENT}  {why}")));
+    let next = next.content.trim_start_matches(" · ").to_owned();
+    if !next.is_empty() {
+        out.push(Line::styled(format!("{INDENT}  {next}"), grey()));
+    }
+}
+
+/// What the list says above its rows about sessions of `m` that did not resume, in `width` columns. One
+/// alone is named where it can be found in the list, and something can be done about it there.
+pub(super) fn restart_banner(app: &App, m: &MachineInfo, width: usize) -> Option<String> {
+    let r = m.restart.as_ref().filter(|_| m.online)?;
+    let listed = |id: &str| {
+        let mut all = app.snap.sessions.iter();
+        all.any(|s| s.info.session_id == id && app.profile.matches(&s.info))
+    };
+    if let [one] = r.failed.as_slice() {
+        if let Some(next) = one.next.as_ref().filter(|_| listed(&one.session_id)) {
+            let line = |name: &str| format!("{}: {name} did not resume · {next}", m.name);
+            let room = width.saturating_sub(line("").chars().count());
+            return Some(line(&truncate(&one.name, room)));
+        }
+    }
+    let n = match r.failed.len() {
+        0 => return None,
+        1 => "1 session".to_owned(),
+        n => format!("{n} sessions"),
+    };
+    Some(format!(
+        "{}: {n} did not resume · ctrl+s to see the machines",
+        m.name
+    ))
 }
 
 fn one_machine(
@@ -619,6 +797,10 @@ fn one_machine(
         }
         spans.push(Span::styled(text, amber_if(look)));
     }
+    // The disk is the health line's last part.
+    if let Some((_, share)) = disk_free(m).filter(|(_, s)| (DISK_LOW..DISK_HALF).contains(s)) {
+        spans.push(Span::raw(format!(" ({}%)", percent(share))));
+    }
     // Only an update that needs a look: behind, waiting, failed or blocked.
     if let Some(p) = failed {
         spans.push(Span::styled(format!(" · {}", failed_words(p)), amber));
@@ -656,6 +838,7 @@ fn one_machine(
     if let Some(p) = failed {
         failed_lines(p, local, width, out);
     }
+    restart_lines(m, now_ms, width, out);
     out.extend(usage_lines(app, m, &s, width));
     let count = |g: Group| {
         app.snap
@@ -680,9 +863,10 @@ fn one_machine(
     }
     out.push(Line::styled(line, grey()));
     housekeeping(app, m, now_ms, out);
+    disk_lines(m, now_ms, width, out);
 }
 
-/// Worktrees, open shells, shared files, deploy keys and the last cleanup.
+/// Worktrees, open shells, shared files and deploy keys.
 fn housekeeping(app: &App, m: &MachineInfo, now_ms: u64, out: &mut Vec<Line<'static>>) {
     let r = &m.resources;
     if !r.worktrees.is_empty() {
@@ -734,18 +918,91 @@ fn housekeeping(app: &App, m: &MachineInfo, now_ms: u64, out: &mut Vec<Line<'sta
             if warn { Style::new().fg(AMBER) } else { grey() },
         ));
     }
-    if let Some(c) = r.cleaned.first() {
-        let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_owned();
-        out.push(Line::styled(
-            format!(
-                "{INDENT}cleaned {name} {} ago ({}, {})",
-                age(now_ms, Some(c.at)),
-                human_bytes(c.bytes, true),
-                c.reason
-            ),
-            Style::new().fg(DARK_GREY),
-        ));
+}
+
+/// What takes a disk's space when less than half of it is free, and what the cleanup removed.
+fn disk_lines(m: &MachineInfo, now_ms: u64, width: usize, out: &mut Vec<Line<'static>>) {
+    let r = &m.resources;
+    if let Some((_, share)) = disk_free(m).filter(|(_, s)| *s < DISK_HALF) {
+        for (label, trimmed) in [("pooltime clears  ", true), ("pooltime keeps   ", false)] {
+            let mut uses: Vec<&DiskUse> = r
+                .disk_use
+                .iter()
+                .filter(|u| u.trimmed == trimmed && u.bytes > 0)
+                .collect();
+            if uses.is_empty() {
+                continue;
+            }
+            uses.sort_by_key(|u| std::cmp::Reverse(u.bytes));
+            let room = width.saturating_sub(INDENT.len() + label.len());
+            out.push(Line::from(vec![
+                Span::styled(format!("{INDENT}{label}"), dark()),
+                Span::styled(
+                    disk_uses(&uses, room),
+                    // Only the owner can free what pooltime keeps.
+                    amber_if(!trimmed && share < DISK_LOW),
+                ),
+            ]));
+        }
     }
+    if let Some(text) = cleaned_text(&r.cleaned, now_ms, width.saturating_sub(INDENT.len())) {
+        out.push(Line::styled(format!("{INDENT}{text}"), dark()));
+    }
+}
+
+/// `Gradle 129 GB · Worktrees 126 GB · + 2 smaller 9 GB`: as many names as fit, at least one.
+fn disk_uses(uses: &[&DiskUse], room: usize) -> String {
+    let text = |shown: usize| {
+        let mut parts: Vec<String> = uses[..shown]
+            .iter()
+            .map(|u| format!("{} {}", u.name, short_bytes(u.bytes)))
+            .collect();
+        let rest = &uses[shown..];
+        if !rest.is_empty() {
+            let bytes = rest.iter().map(|u| u.bytes).sum();
+            parts.push(format!("+ {} smaller {}", rest.len(), short_bytes(bytes)));
+        }
+        parts.join(" · ")
+    };
+    (1..=uses.len())
+        .rev()
+        .map(text)
+        .find(|t| t.chars().count() <= room)
+        .unwrap_or_else(|| text(1))
+}
+
+/// The most a machine reports of its cleanups ([`Resources::cleaned`]).
+const CLEANED_KEPT: usize = 20;
+
+/// The day's total when there was more than one cleanup, then the last one; its reason only when
+/// it fits. `cleaned` is most recent first.
+fn cleaned_text(cleaned: &[Cleanup], now_ms: u64, room: usize) -> Option<String> {
+    let last = cleaned.first()?;
+    let day: Vec<_> = cleaned
+        .iter()
+        .filter(|c| now_ms.saturating_sub(c.at) < 24 * 3_600_000)
+        .collect();
+    let mut text = "cleaned ".to_owned();
+    if day.len() > 1 {
+        let total = short_bytes(day.iter().map(|c| c.bytes).sum());
+        // Older ones of the day are no longer reported.
+        let over = if day.len() >= CLEANED_KEPT {
+            "over "
+        } else {
+            ""
+        };
+        text.push_str(&format!("{over}{total} in 24h · "));
+    }
+    let name = last.path.rsplit('/').next().unwrap_or(&last.path);
+    let ago = age(now_ms, Some(last.at));
+    let bytes = short_bytes(last.bytes);
+    text.push_str(&format!("{name} {ago} ago ({bytes}"));
+    let full = format!("{text}, {})", last.reason);
+    Some(if full.chars().count() <= room {
+        full
+    } else {
+        text + ")"
+    })
 }
 
 /// A machine's Bitwarden login for `pooltime secrets`, in words, and whether it needs a look.

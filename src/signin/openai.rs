@@ -912,9 +912,12 @@ mod tests {
     #[tokio::test]
     async fn new_signin_supersedes_the_pending_one_and_frees_its_port() {
         let mut fx = fx(baseline(ACCT), ACCT).await;
+        // This test's own port: one from the system's range could go to another test in the
+        // moment it is free.
+        let a_port = crate::test_ports::reserve();
+        fx.flow.cfg.callback_ports = vec![a_port];
         let a = fx.flow.start(&fx.id, None, SignInMode::Callback).unwrap();
         let a_redirect = param(&a.authorize_url, "redirect_uri");
-        let a_port = reqwest::Url::parse(&a_redirect).unwrap().port().unwrap();
 
         // B prefers A's port: it must get it once A is superseded.
         fx.flow.cfg.callback_ports = vec![a_port, 0];

@@ -26,12 +26,14 @@ use crate::fleet::proto::{
 };
 use crate::server::auth::{bearer_of, FleetClient};
 
-mod assistant;
+mod answers;
+mod elsewhere;
 mod fleet_mcp;
 pub(crate) mod inference;
 mod mcp;
 mod moves;
 mod peers;
+mod prompt;
 mod sync;
 mod transcript;
 mod uploads;
@@ -124,6 +126,7 @@ pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/fleet/v1/join", post(join))
         .route("/fleet/v1/machines/join-code", post(machine_join_code))
+        .route("/fleet/v1/machines/{machine}/rename", post(machine_rename))
         .route("/fleet/v1/report", post(report))
         .route("/fleet/v1/whoami", get(whoami))
         .route("/fleet/v1/update", get(update_status).post(update_now))
@@ -150,6 +153,13 @@ pub fn router(state: Shared) -> Router {
             post(uploads::create),
         )
         .route("/fleet/v1/sessions/{session_id}/move", post(moves::request))
+        .route(
+            "/fleet/v1/sessions/{session_id}/prompt",
+            get(prompt::list).post(prompt::answer),
+        )
+        .route("/fleet/v1/prompts", get(prompt::listed))
+        .route("/fleet/v1/prompts/counted", post(prompt::counted))
+        .route("/fleet/v1/prompts/counts", get(prompt::counts))
         .route("/fleet/v1/moves/{move_id}", get(moves::get))
         .route("/fleet/v1/moves/{move_id}/abort", post(moves::abort))
         .route(
@@ -208,7 +218,8 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/notify", post(notify))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
-        .merge(assistant::routes())
+        .route("/fleet/v1/assistant", any(old_assistant))
+        .route("/fleet/v1/assistant/{*rest}", any(old_assistant))
         .merge(sync::routes())
         .merge(mcp::routes())
         .merge(peers::routes())
@@ -226,6 +237,15 @@ pub fn router(state: Shared) -> Router {
             axum::routing::delete(cancel_setup),
         )
         .with_state(state)
+}
+
+/// The removed Assistant's routes, which an older view or app may still call: refused as they were
+/// while it was off.
+async fn old_assistant(State(state): State<Shared>, headers: HeaderMap) -> ApiError {
+    match authorize(&state, &headers, Role::View) {
+        Ok(_) => ApiError::new(StatusCode::NOT_FOUND, "the assistant is off"),
+        Err(e) => e,
+    }
 }
 
 async fn version_gate(req: Request, next: Next) -> Response {
@@ -385,6 +405,38 @@ fn code_target<'a>(
         return Err(bad("url must be https://".into()));
     }
     Ok((url, CodeTrust::Pinned(t.fingerprint.as_str())))
+}
+
+#[derive(Deserialize)]
+struct MachineRenameRequest {
+    to: String,
+}
+
+/// `POST /fleet/v1/machines/{machine}/rename` (admin): call the machine something else
+/// ([`super::rename`]). Answers what is left to do by hand.
+async fn machine_rename(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(machine): Path<String>,
+    Json(req): Json<MachineRenameRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use super::rename::RenameError;
+    let p = admin_view(&state, &headers)?;
+    let (s, old, new) = (state.clone(), machine.clone(), req.to.clone());
+    let left = tokio::task::spawn_blocking(move || s.rename_machine(&old, &new))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| {
+            let status = match e {
+                RenameError::Unknown(_) => StatusCode::NOT_FOUND,
+                RenameError::Bad(_) => StatusCode::BAD_REQUEST,
+                RenameError::Taken(_) | RenameError::Moving(_) => StatusCode::CONFLICT,
+                RenameError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            ApiError::new(status, e.to_string())
+        })?;
+    tracing::info!(admin = %p.name, machine = %machine, to = %req.to, "fleet audit: machine renamed");
+    Ok(Json(json!({ "machine": req.to, "left": left })))
 }
 
 /// `POST /fleet/v1/machines/join-code` (admin): a single-use machine join code, as
@@ -613,16 +665,16 @@ async fn whoami(
     })))
 }
 
-/// Record a machine's report. The answer is a [`ReportAnswer`]: the fleet's version target, and
-/// with the assistant on the level and care of this machine's own sessions only (an older agent
-/// ignores what it doesn't know).
+/// Record a machine's report. The answer is a [`ReportAnswer`]: the fleet's version target
+/// and what else this machine is to know (an older agent ignores what it doesn't).
 async fn report(
     State(state): State<Shared>,
     headers: HeaderMap,
     Json(report): Json<MachineReport>,
 ) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
-    if report.machine != p.name {
+    // One just renamed reports under its old name until its agent has read the new one below.
+    if report.machine != p.name && !state.auth.was_named(&p.name, &report.machine) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             format!(
@@ -638,25 +690,22 @@ async fn report(
     if let Err(e) = state.settle_pins() {
         tracing::warn!("a new pin's place: {e:#}");
     }
+    state.keep_news();
     state.bump();
     // Every report, even one listing none: a kept old copy no longer listed is gone.
     state.feed_moves(&p.name, moves);
+    state.settle_removals(&machine, Instant::now());
     state.sample_weights(&p.name);
     let automated = state.registry().automated_on(&p.name);
-    // The report is recorded either way: an assistant answer that can't be made is left out.
-    let mut answer = match &state.assistant {
-        Some(a) => match assistant::report_answer(&state, a, p.name).await {
-            Ok(answer) => answer,
-            Err(_) => {
-                tracing::warn!("assistant: report answer could not be made; sent none");
-                ReportAnswer::default()
-            }
-        },
-        None => ReportAnswer::default(),
+    let (inference_relay, inference_relay_urls) = state.inference_relay();
+    let answer = ReportAnswer {
+        automated,
+        cleanup: state.cleanup_times(&machine),
+        machine: Some(machine.clone()),
+        update: Some(state.fleet_update_for(&machine)),
+        inference_relay,
+        inference_relay_urls,
     };
-    answer.automated = automated;
-    answer.update = Some(state.fleet_update_for(&machine));
-    (answer.inference_relay, answer.inference_relay_urls) = state.inference_relay();
     Ok(Json(answer).into_response())
 }
 
@@ -721,6 +770,12 @@ pub const FILE_PATH_HEADER: &str = "x-pooltime-path";
 /// On the answer to a request for part of a file (`offset`), the whole file's size in bytes;
 /// absent when the agent sent the whole file (older agents do).
 pub const FILE_SIZE_HEADER: &str = "x-pooltime-size";
+/// On a file's answer, the machine it came from when that is not the one asked
+/// ([`elsewhere`]): percent-encoded.
+pub const FILE_MACHINE_HEADER: &str = "x-pooltime-machine";
+/// With [`FILE_MACHINE_HEADER`], the session there that the file was read for: what a page names
+/// is asked for with this one.
+pub const FILE_SESSION_HEADER: &str = "x-pooltime-session";
 
 #[derive(Deserialize)]
 struct FileQuery {
@@ -736,7 +791,8 @@ struct FileQuery {
 }
 
 /// `GET /fleet/v1/files/{machine}?path=[&session=][&offset=&len=]`: a file on that machine, or
-/// part of it (see `Command::ReadFile`).
+/// part of it (see `Command::ReadFile`). When there is no such file there, it comes from the
+/// machine where a session's folder holds that path ([`elsewhere`]).
 async fn file(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -744,14 +800,26 @@ async fn file(
     Query(q): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    let since = Instant::now();
+    let span = (q.offset, q.offset.and(q.len));
     let command = Command::ReadFile {
-        path: q.path,
+        path: q.path.clone(),
         session_id: q.session.filter(|s| !s.is_empty()),
-        offset: q.offset,
-        len: q.offset.and(q.len),
+        offset: span.0,
+        len: span.1,
     };
-    let Json(out) = run_command(&state, machine, command).await?;
-    let result = out.result;
+    let Json(out) = run_command(&state, machine.clone(), command).await?;
+    let mut result = out.result;
+    let mut from = None;
+    if !result.ok && result.error.as_deref().is_some_and(elsewhere::is_missing) {
+        match elsewhere::read(&state, &machine, &q.path, span, since).await {
+            Ok(found) => {
+                result = found.result;
+                from = Some((found.machine, found.session));
+            }
+            Err(e) => result.error = Some(e),
+        }
+    }
     if !result.ok {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -773,6 +841,16 @@ async fn file(
             resp.headers_mut().insert(FILE_PATH_HEADER, v);
         }
     }
+    if let Some((machine, session)) = from {
+        for (name, said) in [
+            (FILE_MACHINE_HEADER, machine),
+            (FILE_SESSION_HEADER, session),
+        ] {
+            if let Ok(v) = HeaderValue::from_str(&crate::cli::client::seg(&said)) {
+                resp.headers_mut().insert(name, v);
+            }
+        }
+    }
     Ok(resp)
 }
 
@@ -784,8 +862,27 @@ async fn sessions(
     Ok(Json(state.snapshot()))
 }
 
-async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Response, ApiError> {
+#[derive(Deserialize)]
+struct EventsQuery {
+    /// `zstd`: the stream comes compressed, so a list costs little more than what changed since
+    /// the one before. Asked for here, not only by `Accept-Encoding`: phones and proxies set that
+    /// on their own, and an app that didn't ask gets the plain stream it always got.
+    #[serde(default)]
+    encoding: Option<String>,
+}
+
+async fn events(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    // Any other encoding is one this server doesn't know: plain, as from an older server.
+    let mut zstd = match q.encoding.as_deref() {
+        Some("zstd") => crate::compress::StreamEncoder::new().ok(),
+        _ => None,
+    };
+    let compressed = zstd.is_some();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(8);
     let mut changed = state.changed.subscribe();
     tokio::spawn(async move {
@@ -803,6 +900,17 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
                 None
             };
             if let Some(frame) = frame {
+                let frame = match &mut zstd {
+                    None => frame,
+                    Some(z) => match z.push(&frame) {
+                        Ok(f) => f,
+                        // Half a message can't be taken back: the client connects again.
+                        Err(e) => {
+                            tracing::warn!("compressing an event stream: {e}");
+                            return;
+                        }
+                    },
+                };
                 if tx.send(Ok(frame)).await.is_err() {
                     return;
                 }
@@ -829,6 +937,10 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Result<Respo
     );
     resp.headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-cache"));
+    if compressed {
+        resp.headers_mut()
+            .insert("content-encoding", HeaderValue::from_static("zstd"));
+    }
     Ok(resp)
 }
 
@@ -899,6 +1011,10 @@ pub(crate) struct StartRequest {
     /// `claude --bg --effort`; only machines listing [`capability::SESSION_MODEL`] take it.
     #[serde(default)]
     pub(crate) effort: Option<String>,
+    /// What it will do (`light` or `build`); absent: `light` for an automated one, else as its
+    /// project's weight says.
+    #[serde(default)]
+    pub(crate) work: Option<super::placement::Work>,
 }
 
 /// Who asks for a new session, which decides where it may go.
@@ -985,6 +1101,10 @@ pub(crate) async fn start_session(
         super::placement::Target::Auto => state.registry().default_target(),
         named => named,
     };
+    let work = req.work.unwrap_or(match origin {
+        StartOrigin::Fleet { automated: true } => super::placement::Work::Light,
+        _ => super::placement::Work::ByProject,
+    });
     let named = matches!(target, super::placement::Target::Machine(_));
     let repo = if req.folder {
         super::placement::FOLDER
@@ -1021,14 +1141,13 @@ pub(crate) async fn start_session(
         }
         .into());
     }
-    state.delivering("", &req.prompt).await;
     loop {
         // Place and queue under one lock, so the next dispatch counts this one.
         let (placed, id, rx, cloning) = {
             let mut reg = state.registry();
             let now = Instant::now();
             let usable = |r: &MachineReport| allowed(r) && (failed.is_none() || has_repo(r));
-            let placed = match reg.place_among(repo, target, &needs, now, &usable) {
+            let placed = match reg.place_among(repo, target, work, &needs, now, &usable) {
                 Ok(p) => p,
                 Err(e) => return failed.ok_or_else(|| e.into()),
             };
@@ -1168,6 +1287,33 @@ struct ReplyRequest {
     text: String,
     #[serde(default)]
     images: Vec<PastedImage>,
+    /// The view's own id for it, the same each time it is sent.
+    #[serde(default)]
+    send_id: Option<String>,
+    /// It was sent before, first this long ago.
+    #[serde(default)]
+    tried_ms_ago: Option<u64>,
+    /// The open dialog it is for, and no other.
+    #[serde(default)]
+    dialog: Option<String>,
+    /// An answer to each of that dialog's questions. `text` says the same, for a machine where
+    /// they can't go in one by one.
+    #[serde(default)]
+    answers: Vec<crate::fleet::dialog::DialogAnswer>,
+}
+
+/// `id` as a reply's own id, or a 400.
+fn send_id(id: Option<String>) -> Result<Option<String>, ApiError> {
+    let fits = |id: &String| {
+        (1..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    match id {
+        Some(id) if !fits(&id) => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "send_id must be 1 to 64 letters, digits or dashes",
+        )),
+        id => Ok(id),
+    }
 }
 
 /// `body` as `T`, or a 400 naming the expected shape.
@@ -1256,6 +1402,33 @@ fn dismiss_flag(
     })
 }
 
+/// `POST /fleet/v1/sessions/{id}/news`: the owner saw the session's news, up to the one told at
+/// `seen`. The server's own, as for a flag; fine when that was seen already.
+async fn see_news(
+    state: &Shared,
+    session_id: &str,
+    body: &[u8],
+) -> Result<CommandOutcome, ApiError> {
+    let req: crate::fleet::proto::NewsSeen = json_body(body, r#"{"seen": 1766966400000000}"#)?;
+    let row = state.registry().listed(session_id, Instant::now());
+    let row =
+        row.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no machine has that session"))?;
+    // To its end also when the caller hangs up: shown as seen, it must not go to a phone.
+    let (state, id) = (state.clone(), row.info.session_id);
+    let seen = tokio::spawn(async move { state.see_news(&id, req.seen).await });
+    if let Err(e) = seen.await {
+        tracing::warn!("news that was seen may still go to a phone: {e}");
+    }
+    Ok(CommandOutcome {
+        machine: row.machine,
+        result: crate::fleet::proto::CommandResult {
+            ok: true,
+            ..Default::default()
+        },
+        placement: None,
+    })
+}
+
 /// Move a pinned session in the fleet's order, and in its own machine's pin list to match (what
 /// `claude agents` there shows; the fleet's order holds even when that fails).
 async fn move_pin(
@@ -1309,13 +1482,45 @@ async fn move_pin(
     })
 }
 
+/// The answer to the removal of a session that can't be reached: the server does it later.
+fn remove_later(
+    session_id: &str,
+    done: anyhow::Result<(String, String)>,
+) -> Result<CommandOutcome, ApiError> {
+    let (machine, note) = done.map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the removal couldn't be saved: {e:#}"),
+        )
+    })?;
+    Ok(CommandOutcome {
+        machine,
+        result: CommandResult {
+            ok: true,
+            session_id: Some(session_id.to_owned()),
+            note: Some(note),
+            ..CommandResult::default()
+        },
+        placement: None,
+    })
+}
+
 async fn session_action(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path((session_id, action)): Path<(String, String)>,
-    body: Bytes,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    let body = body.map_err(|e| {
+        let large = action == "reply" && e.status() == StatusCode::PAYLOAD_TOO_LARGE;
+        let e = ApiError::new(e.status(), e.body_text());
+        if large {
+            e.coded(answers::REFUSED)
+        } else {
+            e
+        }
+    })?;
     // Named by another of its ids: the one it is reported under, which all of this goes by.
     let session_id = state
         .registry()
@@ -1327,9 +1532,18 @@ async fn session_action(
     if action == "needs-you" {
         return dismiss_flag(&state, &session_id, &body).map(Json);
     }
+    if action == "news" {
+        return see_news(&state, &session_id, &body).await.map(Json);
+    }
+    if action == "remove" {
+        if let Some(done) = state.remove_unreachable(&session_id, Instant::now()) {
+            return remove_later(&session_id, done).map(Json);
+        }
+    }
     if action == "pin_order" {
         return move_pin(&state, &session_id, &body).await.map(Json);
     }
+    let mut answers = Vec::new();
     let command = match action.as_str() {
         "stop" => Command::Stop {
             session_id: session_id.clone(),
@@ -1373,7 +1587,6 @@ async fn session_action(
                 session_id: session_id.clone(),
                 tools: req.tools.map(|t| t.min(50)),
                 shown: false,
-                salt: None,
             }
         }
         "model" => {
@@ -1391,11 +1604,20 @@ async fn session_action(
         "reply" => {
             let req: ReplyRequest = json_body(&body, r#"{"text": "your reply"}"#)?;
             not_blank(&req.text, "a reply")?;
+            if !req.answers.is_empty() && req.dialog.as_deref().unwrap_or_default().is_empty() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "answers need the dialog they are for",
+                ));
+            }
+            answers = req.answers;
             Command::Reply {
                 session_id: session_id.clone(),
                 text: req.text,
                 images: req.images,
-                dialog: None,
+                dialog: req.dialog,
+                send_id: send_id(req.send_id)?,
+                tried_ms_ago: req.tried_ms_ago,
             }
         }
         "rewind" => {
@@ -1422,8 +1644,22 @@ async fn session_action(
     let machine = {
         let reg = state.registry();
         let now = Instant::now();
-        reg.holder(&session_id, now)
-            .ok_or_else(|| no_holder(&reg, &session_id, now))?
+        reg.holder(&session_id, now).ok_or_else(|| {
+            let e = no_holder(&reg, &session_id, now);
+            let away = action == "reply" && reg.offline_holder(&session_id, now).is_some();
+            let again = matches!(
+                command,
+                Command::Reply {
+                    tried_ms_ago: Some(_),
+                    ..
+                }
+            );
+            match (away, again) {
+                (true, true) => unsure(e.message()),
+                (true, false) => e.coded(answers::TRY_AGAIN),
+                (false, _) => e,
+            }
+        })?
     };
     // Stopping, restoring, cutting and restarting a long session takes a while: wait for the
     // whole of the agent's budget for it, so the view gets the answer (and its prompt) rather
@@ -1443,34 +1679,157 @@ async fn session_action(
             .is_some_and(|s| s.info.pinned != *pinned),
         _ => false,
     };
-    let mut pending = None;
-    if let (Command::Reply { text, .. }, Some(a)) = (&command, &state.assistant) {
-        // The owner answers from a view: the assistant keeps quiet in this session for a while.
-        // Marked before sending, so the assistant's own check before a send sees a reply still
-        // in flight; a failed send only holds it back for a while.
-        a.owner_replied(&session_id, crate::util::now_ms());
-        // A would-reply this answers is resolved and compared once the reply is taken.
-        pending = assistant::before_owner_reply(&state, a, &session_id)
-            .await
-            .map(|p| (a.clone(), p, text.clone()));
-    }
-    let out = run_command_for(&state, machine, command, wait).await;
+    let out = match command {
+        command @ Command::Reply { .. } => {
+            let told = state.registry().news_at(&session_id);
+            let out = view_reply(&state, machine, &session_id, command, &answers, wait).await;
+            if out.as_ref().is_ok_and(|o| o.result.ok) {
+                state.wrote_to(&session_id, told);
+            }
+            out
+        }
+        command => run_command_for(&state, machine, command, wait).await,
+    };
     if repinned && out.as_ref().is_ok_and(|o| o.result.ok) {
         if let Err(e) = state.forget_pin_place(&session_id) {
             tracing::warn!("a pin's old place: {e:#}");
         }
     }
-    if let (Some((a, p, text)), Ok(Json(o))) = (pending, &out) {
-        let queued = crate::fleet::server::assistant::run::is_queued(&o.result);
-        if o.result.ok || queued {
-            assistant::after_owner_reply(&state, &a, p, text, queued);
-        }
-    }
     out
 }
 
+/// A view's reply: `answers` to the dialog it names, each to its question, or else the text.
+/// Refused with a code where a view that keeps the reply can tell what to do with it: the dialog
+/// is over, [`answers::REFUSED`] or [`answers::TRY_AGAIN`]. `504`: nobody knows whether the session has it.
+async fn view_reply(
+    state: &Shared,
+    machine: String,
+    session_id: &str,
+    command: Command,
+    answers: &[crate::fleet::dialog::DialogAnswer],
+    wait: Duration,
+) -> Result<Json<CommandOutcome>, ApiError> {
+    use crate::fleet::proto::{IMAGE_REFUSED, ONLY_THERE};
+    let Command::Reply {
+        images,
+        dialog,
+        send_id,
+        tried_ms_ago,
+        text,
+        ..
+    } = &command
+    else {
+        unreachable!("only called for a reply");
+    };
+    let (once, again) = (send_id.is_some(), tried_ms_ago.is_some());
+    let mut over = None;
+    if let (Some(dialog), false) = (
+        dialog.as_deref().filter(|d| !d.is_empty()),
+        answers.is_empty(),
+    ) {
+        let its = answers::Its {
+            dialog,
+            send_id: send_id.as_deref(),
+            tried_ms_ago: *tried_ms_ago,
+            text: Some(text),
+            one_text: false,
+        };
+        match answers::give_answers(state, &machine, session_id, (answers, images), its).await {
+            Ok(true) => {
+                return Ok(Json(CommandOutcome {
+                    machine,
+                    result: CommandResult {
+                        ok: true,
+                        session_id: Some(session_id.to_owned()),
+                        ..CommandResult::default()
+                    },
+                    placement: None,
+                }))
+            }
+            Ok(false) => {}
+            // Unless it was their text that answered it: the machine knows.
+            Err(e) if again && answers::is_over(&e) => over = Some(e),
+            Err(e) if again && answers::not_looked_for(&e) => return Err(unsure(e.message())),
+            // As a text that the machine could not deliver.
+            Err(e) if e.0 == StatusCode::BAD_GATEWAY => {
+                return Ok(Json(CommandOutcome {
+                    machine,
+                    result: CommandResult::err(e.message()),
+                    placement: None,
+                }))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let for_dialog = dialog.is_some();
+    let passing = |why: String| ApiError::new(StatusCode::CONFLICT, why).coded(answers::TRY_AGAIN);
+    let result = match state.call(&machine, command, wait).await {
+        Ok(r) => r,
+        Err(CallError::Enqueue(e @ super::registry::EnqueueError::Offline(_))) => {
+            return Err(match again {
+                true => unsure(&e.to_string()),
+                false => passing(e.to_string()),
+            })
+        }
+        Err(CallError::Enqueue(e)) => return Err(e.into()),
+        Err(CallError::Timeout) => {
+            return Err(ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("machine {machine} did not answer in time"),
+            ))
+        }
+    };
+    if for_dialog && answers::moved_on(&result) {
+        return Err(over.unwrap_or_else(answers::dialog_over));
+    }
+    match result.error.as_deref() {
+        Some(_) if once && answers::unsure(&result) => Err(unsure("it did not say")),
+        // Also for one sent before: its machine looked for it first.
+        Some(why) if once && !result.ok && passes(why) => Err(passing(why.to_owned())),
+        Some(why)
+            if once
+                && !result.ok
+                && [IMAGE_REFUSED, ONLY_THERE].iter().any(|w| why.contains(w)) =>
+        {
+            Err(ApiError::new(StatusCode::CONFLICT, why).coded(answers::REFUSED))
+        }
+        _ => Ok(Json(CommandOutcome {
+            machine,
+            result,
+            placement: None,
+        })),
+    }
+}
+
+/// Nobody knows whether the session has a reply: also when one that was sent before can't be asked
+/// about now, as it may have arrived then.
+fn unsure(why: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        format!("the session may have the reply already, and nobody can tell now: {why}"),
+    )
+}
+
+/// Whether what kept a machine from delivering a reply is over by itself after a while.
+fn passes(why: &str) -> bool {
+    [
+        // `claude::lock`: a move, a rewind, a restart.
+        "while it moves to",
+        "is being moved to",
+        "try again when",
+        // `claude::reply` and `claude::actions`: a session that was not up in time.
+        "gave up waiting for the session",
+        "no time left to send",
+        "took too long",
+        // `agent::replies`: a full disk, say.
+        "keep replies.json",
+    ]
+    .iter()
+    .any(|w| why.contains(w))
+}
+
 /// Calls an admin may make on the pool this server runs in: its status and usage, signing
-/// accounts in, and inference ([`pool_inference`]).
+/// accounts in, its client keys, and inference ([`pool_inference`]).
 fn pool_call_allowed(method: &axum::http::Method, path: &str) -> bool {
     if pool_inference(method, path) {
         return true;
@@ -1482,6 +1841,8 @@ fn pool_call_allowed(method: &axum::http::Method, path: &str) -> bool {
         ("POST", ["api", "v1", "accounts", id, "login"]) => !id.is_empty(),
         ("GET", ["api", "v1", "signin", id]) => !id.is_empty(),
         ("POST", ["api", "v1", "signin", id, "code" | "bind"]) => !id.is_empty(),
+        ("GET" | "POST", ["api", "v1", "keys"]) => true,
+        ("DELETE", ["api", "v1", "keys", name]) => crate::fleet::server::auth::valid_name(name),
         _ => false,
     }
 }
@@ -1849,5 +2210,10 @@ mod tests {
         assert!(pool_call_allowed(&Method::GET, "api/v1/status"));
         assert!(!pool_inference(&Method::GET, "api/v1/status"));
         assert!(!pool_call_allowed(&Method::DELETE, "api/v1/accounts/a"));
+        assert!(pool_call_allowed(&Method::GET, "api/v1/keys"));
+        assert!(pool_call_allowed(&Method::POST, "api/v1/keys"));
+        assert!(pool_call_allowed(&Method::DELETE, "api/v1/keys/ci"));
+        assert!(!pool_call_allowed(&Method::DELETE, "api/v1/keys"));
+        assert!(!pool_call_allowed(&Method::DELETE, "api/v1/keys/a/b"));
     }
 }

@@ -59,40 +59,87 @@ pub fn scan_transcripts(
 ) -> Option<Vec<TranscriptHit>> {
     let mut out = Vec::new();
     for dir in profile_dirs {
-        let projects = dir.join("projects");
-        if !projects.exists() {
-            continue;
-        }
-        let rd = std::fs::read_dir(&projects).ok()?;
-        for p in rd {
-            let p = p.ok()?;
-            let Ok(ft) = p.file_type() else { return None };
-            if !ft.is_dir() {
+        for t in transcripts(dir)? {
+            if now.duration_since(t.written).unwrap_or(Duration::ZERO) > window {
                 continue;
             }
-            let project_dir = p.file_name().to_string_lossy().into_owned();
-            let files = std::fs::read_dir(p.path()).ok()?;
-            for f in files {
-                let path = f.ok()?.path();
-                if path.extension().is_none_or(|e| e != "jsonl") {
-                    continue;
+            out.push(TranscriptHit {
+                cwds: tail_cwds(&t.path),
+                session_id: t.session_id,
+                project_dir: t.project_dir,
+                written: t.written,
+            });
+        }
+    }
+    Some(out)
+}
+
+/// A conversation file of a profile: a session's own, or one of its subagents'.
+pub(super) struct Transcript {
+    pub path: PathBuf,
+    /// The session it belongs to.
+    pub session_id: String,
+    pub subagent: bool,
+    /// Its folder under `projects/`.
+    pub project_dir: String,
+    pub written: SystemTime,
+}
+
+/// What is in `dir`; nothing when it doesn't exist, `None` when it can't be read.
+pub(super) fn entries(dir: &Path) -> Option<Vec<PathBuf>> {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => rd.map(|e| Some(e.ok()?.path())).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
+/// Every conversation under a profile's `projects/`: `<project>/<session>.jsonl`, and its
+/// subagents' anywhere below `<project>/<session>/subagents/`. `None` when they can't all be read.
+pub(super) fn transcripts(profile: &Path) -> Option<Vec<Transcript>> {
+    let mut out = Vec::new();
+    for project in entries(&profile.join("projects"))? {
+        if !project.is_dir() {
+            continue;
+        }
+        let project_dir = project.file_name()?.to_string_lossy().into_owned();
+        let mut add = |path: PathBuf, session_id: &str, subagent: bool| {
+            let written = match std::fs::metadata(&path) {
+                Ok(m) => m.modified().ok()?,
+                // Deleted just now.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(()),
+                Err(_) => return None,
+            };
+            out.push(Transcript {
+                path,
+                session_id: session_id.to_owned(),
+                subagent,
+                project_dir: project_dir.clone(),
+                written,
+            });
+            Some(())
+        };
+        for e in entries(&project)? {
+            let is_log = |p: &Path| p.extension().is_some_and(|x| x == "jsonl");
+            if is_log(&e) {
+                let id = e.file_stem()?.to_string_lossy().into_owned();
+                add(e, &id, false)?;
+                continue;
+            }
+            let id = e.file_name()?.to_string_lossy().into_owned();
+            let subagents = e.join("subagents");
+            let mut dirs = match subagents.is_dir() {
+                true => vec![subagents],
+                false => continue,
+            };
+            while let Some(d) = dirs.pop() {
+                for p in entries(&d)? {
+                    if is_log(&p) {
+                        add(p, &id, true)?;
+                    } else if p.is_dir() && !p.is_symlink() {
+                        dirs.push(p);
+                    }
                 }
-                let meta = std::fs::symlink_metadata(&path).ok()?;
-                let Ok(written) = meta.modified() else {
-                    return None;
-                };
-                if now.duration_since(written).unwrap_or(Duration::ZERO) > window {
-                    continue;
-                }
-                out.push(TranscriptHit {
-                    session_id: path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    project_dir: project_dir.clone(),
-                    cwds: tail_cwds(&path),
-                    written,
-                });
             }
         }
     }
@@ -190,6 +237,24 @@ pub fn active(s: &SessionInfo) -> bool {
         || s.needs.is_some()
 }
 
+/// Done or stopped, with nothing left that it or its user may come back for: no pin, schedule,
+/// question, board or open pull request, and nothing running. Claude Code says `done` after every
+/// turn, so on its own this doesn't mean that its work is: whoever asks also looks whether that
+/// landed, how long the session has been quiet, and for what only the fleet server knows or a move
+/// does ([`super::claims::Claims::over`]). What can't be told counts as something left.
+pub fn over(s: &SessionInfo) -> bool {
+    let landed = |state: &str| matches!(state, "merged" | "closed");
+    s.finished()
+        && !active(s)
+        && !s.pinned
+        && s.scheduled == Some(false)
+        && s.board.is_none()
+        && s.dialog.is_none()
+        && !s.dialogs
+        && s.prs.iter().all(|p| landed(&p.state))
+        && s.pr.iter().all(|p| landed(&p.state))
+}
+
 /// `inner` is `outer` or inside it, as given or resolved (a symlinked home must still match).
 pub fn inside(inner: &Path, outer: &Path) -> bool {
     if inner.starts_with(outer) {
@@ -208,14 +273,25 @@ pub fn mentions(cmd: &str, path: &Path) -> bool {
     let p = p.trim_end_matches('/');
     !p.is_empty()
         && cmd.match_indices(p).any(|(i, _)| {
-            matches!(
-                cmd[i + p.len()..].chars().next(),
-                None | Some('/' | ' ' | '"' | '\'' | ':' | '=')
-            )
+            // Any character that can't go on a name ends the path (`cd /w/a;`, `source=/w/a,`).
+            cmd[i + p.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || "-_.+@~".contains(c)))
         })
 }
 
 impl Snapshot {
+    /// Without the sessions `over`, for a worktree whose work landed. Their transcripts still say
+    /// when they last did something there.
+    pub fn without(&self, over: &std::collections::BTreeSet<String>) -> Snapshot {
+        let mut out = self.clone();
+        if let Some(sessions) = &mut out.sessions {
+            sessions.retain(|s| !(self::over(s) && over.contains(&s.session_id)));
+        }
+        out
+    }
+
     /// Why `path` is in use (or must be taken as in use); `None` when nothing uses it.
     pub fn why_live(&self, path: &Path, owner: Option<&Owner>, now: SystemTime) -> Option<String> {
         let canon = path.canonicalize().ok();
@@ -589,5 +665,56 @@ mod tests {
         assert!(!lock_stale(Some("on a usb disk"), &dead), "no pid: never");
         assert!(!lock_stale(None, &dead));
         assert!(pid_alive(std::process::id()));
+    }
+
+    #[test]
+    fn a_session_is_over_only_with_nothing_left_to_come_back_for() {
+        use crate::fleet::proto::PrInfo;
+        let pr = |state: &str| PrInfo {
+            state: state.into(),
+            ..PrInfo::default()
+        };
+        let done = SessionInfo {
+            scheduled: Some(false),
+            prs: vec![pr("merged"), pr("closed")],
+            ..session("s1", "/w/a", SessionState::Done)
+        };
+        assert!(over(&done));
+        let left: [fn(&mut SessionInfo); 10] = [
+            |s| s.board = Some(Default::default()),
+            |s| s.dialogs = true,
+            |s| s.state = SessionState::Working,
+            |s| s.state = SessionState::Blocked,
+            |s| s.status = Some(SessionStatus::Busy),
+            |s| s.pinned = true,
+            |s| s.scheduled = Some(true),
+            |s| s.scheduled = None,
+            |s| s.needs = Some("an answer".into()),
+            |s| s.prs[0].state = "open".into(),
+        ];
+        for (i, change) in left.iter().enumerate() {
+            let mut s = done.clone();
+            change(&mut s);
+            assert!(!over(&s), "case {i}");
+        }
+        let mut unknown = done.clone();
+        unknown.prs[1].state = String::new();
+        assert!(!over(&unknown));
+        // For a worktree whose work landed only its transcript counts, while that is new.
+        let now = SystemTime::now();
+        let mut snap = Snapshot {
+            sessions: Some(vec![done]),
+            ..quiet()
+        };
+        assert!(snap.why_live(Path::new("/w/a"), None, now).is_some());
+        snap = snap.without(&["s1".to_owned()].into());
+        assert_eq!(snap.why_live(Path::new("/w/a"), None, now), None);
+        snap.transcripts = Some(vec![TranscriptHit {
+            session_id: "s1".into(),
+            project_dir: "-w-a".into(),
+            cwds: Some(vec![]),
+            written: now,
+        }]);
+        assert!(snap.why_live(Path::new("/w/a"), None, now).is_some());
     }
 }

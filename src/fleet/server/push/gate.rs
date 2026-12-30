@@ -3,11 +3,13 @@
 //! input (never dropped, only delayed), and each finish or move nobody saw at a view since.
 //! A flag's push goes through here even when they are away, so that one past a device's limit
 //! is sent later: a session that works on gets no reminder to make up for it. News a session's
-//! agent has for its owner waits here for either reason.
+//! agent has for its owner waits here for either reason, and always goes in the end: input at a
+//! view doesn't say that it was seen there.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use super::news_store::NewsStore;
 use super::watch::{Transition, FORGET_AFTER};
 use super::Notice;
 use crate::config::PushEvent;
@@ -18,8 +20,8 @@ pub const HELD_MAX: usize = 256;
 /// One held push of a session.
 #[derive(Clone, Debug)]
 struct Item {
-    /// Its `what` is a flag the owner has not been told of, also when a question or an
-    /// assistant item came on top of it.
+    /// Its `what` is a flag the owner has not been told of, also when a question came
+    /// on top of it.
     transition: Transition,
     /// When it happened: a view's input after this means the owner saw it.
     at: Instant,
@@ -38,7 +40,7 @@ pub enum Still {
     /// Its session is offline or missing: kept (not sent) until it is back or for
     /// [`FORGET_AFTER`].
     Unknown,
-    /// Answered, or the item closed: forgotten.
+    /// Answered: forgotten.
     Done,
 }
 
@@ -49,8 +51,8 @@ struct Move {
     at: Instant,
 }
 
-/// What a session's agent tells its owner once ([`super::news`]). No `Debug`: the message is never
-/// logged.
+/// What a session's agent tells its owner once ([`super::news`]), or several such at once
+/// ([`Held::news_for`]). No `Debug`: the message is never logged.
 #[derive(Clone)]
 pub struct News {
     pub session_id: String,
@@ -59,36 +61,97 @@ pub struct News {
     pub profile_label: Option<String>,
     /// One line.
     pub message: String,
-    /// When it was told: a view's input after this means the owner saw it.
-    pub at: Instant,
-    /// The devices done with it: it reached them, or failed to.
+    /// Unix microseconds: when it, or the newest in it, was told.
+    pub at: u64,
+}
+
+impl News {
+    /// What [`News::at`] is now.
+    pub fn now() -> u64 {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.map_or(0, |d| d.as_micros() as u64)
+    }
+}
+
+/// One thing told, until every device has it.
+pub struct Message {
+    pub text: String,
+    /// [`News::at`]: no two of a session are the same.
+    pub at: u64,
+    /// The devices it reached.
     pub done: HashSet<String>,
 }
+
+/// The news of one session that waits, the oldest first.
+pub struct Queue {
+    pub name: String,
+    pub profile_label: Option<String>,
+    pub messages: Vec<Message>,
+    /// It goes no earlier.
+    pub not_before: Option<Instant>,
+    /// While its session waits on the owner, whom a push told of that, it goes no earlier.
+    pub behind_wait: Option<Instant>,
+    /// The held wait that is for ([`Item::at`]).
+    pub behind: Option<Instant>,
+}
+
+/// The most messages kept of a session: the oldest go first.
+const QUEUE_MAX: usize = 100;
+
+/// The longest text of several news in one push, in bytes: FCM takes 4 KB in all, and some
+/// messages carry the text twice.
+const NEWS_JOINED_MAX: usize = 1200;
+
+/// News no device took is forgotten after this.
+pub const NEWS_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// How long news lets the push of a wait of its session stand on the phone before it takes its
+/// place. Less when the wait ends.
+pub const BEHIND_WAIT: Duration = Duration::from_secs(600);
 
 /// The pushes held back while the owner is active, at most one per session and kind (a newer one
 /// replaces it, as it would replace it on the phone): a session's held wait and its held move
 /// are kept apart, so a move never drops a needs-input that still waits. So is its news, which
-/// goes unless a wait does ([`Held::release_news`]).
+/// goes after a wait's ([`Held::release_news`]), and which a newer one joins.
 #[derive(Default)]
 pub struct Held {
     items: HashMap<String, Item>,
     moves: HashMap<String, Move>,
     /// At most one per session, which bounds it: it takes no room from the others.
-    news: HashMap<String, News>,
+    news: HashMap<String, Queue>,
+    /// Where the news is kept over a restart.
+    store: Option<NewsStore>,
 }
 
 /// Whether a push of `event` tells of a wait (kept until the session stops waiting), rather than
 /// of something that happened (dropped once the owner saw it).
 fn waits(event: PushEvent) -> bool {
-    matches!(
-        event,
-        PushEvent::NeedsInput | PushEvent::Held | PushEvent::Reminder
-    )
+    matches!(event, PushEvent::NeedsInput | PushEvent::Reminder)
+}
+
+/// Several news as one text, `texts` being the newest first.
+pub fn joined<'a>(texts: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    let mut more = 0;
+    for text in texts {
+        if out.is_empty() {
+            out.push_str(text);
+        } else if more > 0 || out.len() + text.len() > NEWS_JOINED_MAX {
+            more += 1;
+        } else {
+            out.push_str(" · ");
+            out.push_str(text);
+        }
+    }
+    if more > 0 {
+        out.push_str(&format!(" · and {more} more"));
+    }
+    out
 }
 
 impl Held {
     /// Hold `t`, or give it back when the store is full (it is then sent at once).
-    /// A flag raised on top of a held question or assistant item goes with it.
+    /// A flag raised on top of a held question goes with it.
     pub fn hold(&mut self, mut t: Transition, now: Instant) -> Option<Transition> {
         if self.len() >= HELD_MAX && !self.items.contains_key(&t.session_id) {
             return Some(t);
@@ -102,8 +165,7 @@ impl Held {
             self.moves.remove(&t.session_id);
         }
         if let Some(i) = self.items.get_mut(&t.session_id) {
-            let on_top = i.transition.asks || i.transition.event == PushEvent::Held;
-            if on_top && t.what.is_some() && !t.asks {
+            if i.transition.asks && t.what.is_some() && !t.asks {
                 i.transition.what = t.what;
                 // A device the question reached has not heard of the flag.
                 i.reached.clear();
@@ -146,14 +208,128 @@ impl Held {
         None
     }
 
-    /// Hold `n` in place of its session's older news.
-    pub fn hold_news(&mut self, n: News) {
-        self.news.insert(n.session_id.clone(), n);
+    /// Keep the news in `store` from now on, and hold what it has.
+    pub fn keep_news_in(&mut self, store: NewsStore) -> anyhow::Result<()> {
+        self.news = store.load()?;
+        self.store = Some(store);
+        Ok(())
     }
 
-    /// Forget session `session`'s held news: something newer goes in its place.
-    pub fn drop_news(&mut self, session: &str) {
-        self.news.remove(session);
+    /// Hold `n` behind its session's older news.
+    pub fn hold_news(&mut self, n: News) {
+        let q = self
+            .news
+            .entry(n.session_id.clone())
+            .or_insert_with(|| Queue {
+                name: String::new(),
+                profile_label: None,
+                messages: Vec::new(),
+                not_before: None,
+                behind_wait: None,
+                behind: None,
+            });
+        q.name = n.name;
+        q.profile_label = n.profile_label;
+        let at = q.messages.last().map_or(n.at, |m| n.at.max(m.at + 1));
+        // The same again, and nobody has it yet: once is enough.
+        let same = |m: &Message| m.done.is_empty() && m.text == n.message;
+        let again: Vec<u64> = (q.messages.iter().filter(|m| same(m)).map(|m| m.at)).collect();
+        q.messages.retain(|m| !again.contains(&m.at));
+        q.messages.push(Message {
+            text: n.message,
+            at,
+            done: HashSet::new(),
+        });
+        self.stored(|s| {
+            s.delete(&n.session_id, &again)?;
+            s.add(&n.session_id, &self.news[&n.session_id])
+        });
+        let all = &self.news[&n.session_id].messages;
+        if all.len() > QUEUE_MAX {
+            let first = all[all.len() - QUEUE_MAX].at;
+            self.drop_news(&n.session_id, |m| m.at < first);
+        }
+    }
+
+    /// What device `token` has not been told of `session` yet, as one, the newest first.
+    pub fn news_for(&self, session: &str, token: &str) -> Option<News> {
+        let q = self.news.get(session)?;
+        let left = q.messages.iter().rev().filter(|m| !m.done.contains(token));
+        let newest = left.clone().next()?;
+        let message = joined(left.map(|m| m.text.as_str()));
+        Some(News {
+            session_id: session.to_owned(),
+            name: q.name.clone(),
+            profile_label: q.profile_label.clone(),
+            message,
+            at: newest.at,
+        })
+    }
+
+    /// Device `token` got the news of `session` up to that of `at`.
+    pub fn news_reached(&mut self, session: &str, token: &str, at: u64) {
+        let Some(q) = self.news.get_mut(session) else {
+            return;
+        };
+        let mut got = Vec::new();
+        for m in q.messages.iter_mut().filter(|m| m.at <= at) {
+            if m.done.insert(token.to_owned()) {
+                got.push(m.at);
+            }
+        }
+        if let Some(q) = self.news.get(session) {
+            let got = q.messages.iter().filter(|m| got.contains(&m.at));
+            self.stored(|s| s.set_done(session, got));
+        }
+    }
+
+    /// Forget the news of `session` that each of `devices` has. Without any, it waits for one.
+    pub fn settle_news(&mut self, session: &str, devices: &[&str]) {
+        if !devices.is_empty() {
+            self.drop_news(session, |m| devices.iter().all(|d| m.done.contains(*d)));
+        }
+    }
+
+    /// The owner saw the news of `session` up to that of `at`: no device needs it any more.
+    pub fn news_seen(&mut self, session: &str, at: u64) {
+        self.drop_news(session, |m| m.at <= at);
+    }
+
+    /// Forget the news of sessions that may tell none any more.
+    pub fn retain_news(&mut self, may_tell: impl Fn(&str) -> bool) {
+        let ids: Vec<String> = (self.news.keys().filter(|id| !may_tell(id)))
+            .cloned()
+            .collect();
+        for id in ids {
+            self.drop_news(&id, |_| true);
+        }
+    }
+
+    fn drop_news(&mut self, session: &str, goes: impl Fn(&Message) -> bool) {
+        let Some(q) = self.news.get_mut(session) else {
+            return;
+        };
+        let gone: Vec<u64> = (q.messages.iter().filter(|m| goes(m)).map(|m| m.at)).collect();
+        q.messages.retain(|m| !gone.contains(&m.at));
+        if q.messages.is_empty() {
+            self.news.remove(session);
+        }
+        if !gone.is_empty() {
+            self.stored(|s| s.delete(session, &gone));
+        }
+    }
+
+    /// The owner is told of a wait of `session` at `now`: its older news doesn't cover that.
+    pub fn news_behind_wait(&mut self, session: &str, now: Instant) {
+        if let Some(q) = self.news.get_mut(session) {
+            q.behind_wait = Some(now + BEHIND_WAIT);
+        }
+    }
+
+    fn stored(&self, f: impl FnOnce(&NewsStore) -> anyhow::Result<()>) {
+        if let Some(Err(e)) = self.store.as_ref().map(f) {
+            tracing::warn!("news won't outlast a restart: {e:#}");
+        }
     }
 
     pub fn has_news(&self, session: &str) -> bool {
@@ -171,7 +347,7 @@ impl Held {
     }
 
     /// The held pushes still worth sending now that the owner is away, in the order they happened;
-    /// what is no longer is forgotten. A wait (needs input, held item) goes while `still` (which
+    /// what is no longer is forgotten. A wait goes while `still` (which
     /// may bring the push up to date) says it [`Still::Waits`], is
     /// kept unsent while that is [`Still::Unknown`] (for at most [`FORGET_AFTER`]); a finish while
     /// its session `still_finished` (it did not start a new turn) and no view saw input after it
@@ -222,26 +398,32 @@ impl Held {
         out.into_iter().map(|m| m.notice).collect()
     }
 
-    /// The held news to send now (and forgotten here), in the order it was told: not that of a
-    /// session whose wait is held (after [`Held::release`]: that goes instead, unless nobody knows
-    /// whether it still waits), nor what a view
-    /// saw input after, nor that of a session which may tell none (any more, `may_tell`).
-    pub fn release_news(
-        &mut self,
-        may_tell: impl Fn(&str) -> bool,
-        seen_after: impl Fn(Instant) -> bool,
-    ) -> Vec<News> {
-        let items = &self.items;
-        let goes = |i: &Item| waits(i.transition.event) && i.unknown_since.is_none();
-        let wait_held = |id: &str| items.get(id).is_some_and(goes);
-        let mut out: Vec<News> = self
-            .news
-            .drain()
-            .map(|(_, n)| n)
-            .filter(|n| may_tell(&n.session_id) && !seen_after(n.at) && !wait_held(&n.session_id))
-            .collect();
-        out.sort_by_key(|n| n.at);
-        out
+    /// The sessions whose held news goes now, in the order it was told. That of a session whose wait
+    /// is held stays (after [`Held::release`]: that goes first, unless nobody knows whether it still
+    /// waits), and for [`BEHIND_WAIT`] after that went, while the session `still_waits`. What nobody
+    /// took for [`NEWS_KEEP`] is forgotten.
+    pub fn due_news(&mut self, now: Instant, still_waits: impl Fn(&str) -> bool) -> Vec<String> {
+        let old = News::now().saturating_sub(NEWS_KEEP.as_micros() as u64);
+        for id in self.news.keys().cloned().collect::<Vec<_>>() {
+            self.drop_news(&id, |m| m.at < old);
+        }
+        let mut out = Vec::new();
+        for (id, q) in &mut self.news {
+            let goes = |i: &Item| waits(i.transition.event) && i.unknown_since.is_none();
+            // Once for each: one that a device can't get stays held, and must not keep the news back
+            // longer.
+            let held = self.items.get(id).filter(|i| goes(i)).map(|i| i.at);
+            if held.is_some() && q.behind != held {
+                q.behind = held;
+                q.behind_wait = Some(now + BEHIND_WAIT);
+            }
+            let early = |t: Option<Instant>| t.is_some_and(|t| now < t);
+            if !early(q.not_before) && !(early(q.behind_wait) && still_waits(id)) {
+                out.push((q.messages[0].at, id.clone()));
+            }
+        }
+        out.sort();
+        out.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Whether session `session`'s held push already reached device `token`.
@@ -293,6 +475,8 @@ mod tests {
             profile_label: None,
             what: None,
             asks: event == PushEvent::NeedsInput,
+            says: None,
+            failed: false,
         }
     }
 
@@ -327,7 +511,7 @@ mod tests {
         let mut h = Held::default();
         let t0 = Instant::now();
         h.hold(t("s1", PushEvent::NeedsInput), t0);
-        h.hold(t("s2", PushEvent::Held), t0);
+        h.hold(t("s2", PushEvent::NeedsInput), t0);
         assert!(h.release(t0, done, |_| true, |_| false).is_empty());
         assert!(h.is_empty(), "forgotten once the session stops waiting");
     }
@@ -341,7 +525,7 @@ mod tests {
             t("waits", PushEvent::NeedsInput),
             t0 + Duration::from_secs(1),
         );
-        h.hold(t("item", PushEvent::Held), t0 + Duration::from_secs(2));
+        h.hold(t("too", PushEvent::NeedsInput), t0 + Duration::from_secs(2));
         // Input after them does not matter: a wait is sent while it waits.
         let due = h.release(
             t0,
@@ -357,7 +541,10 @@ mod tests {
         );
         assert_eq!(
             ids(&due),
-            [("waits", PushEvent::NeedsInput), ("item", PushEvent::Held)]
+            [
+                ("waits", PushEvent::NeedsInput),
+                ("too", PushEvent::NeedsInput)
+            ]
         );
     }
 
@@ -412,23 +599,22 @@ mod tests {
             assert_eq!(due.len(), 1);
             due[0].what.clone()
         };
-        for event in [PushEvent::NeedsInput, PushEvent::Held] {
-            let mut h = Held::default();
-            h.hold(flag("s1", "Plug in your iPhone"), t0);
-            h.hold(t("s1", event), t0);
-            assert_eq!(what(&mut h).as_deref(), Some("Plug in your iPhone"));
-            // A later flag takes its place.
-            h.hold(flag("s1", "Add the API key"), t0);
-            assert_eq!(what(&mut h).as_deref(), Some("Add the API key"));
-        }
-        // Nor does the flag drop what was held before it: the item may outlast it.
         let mut h = Held::default();
-        h.hold(t("s1", PushEvent::Held), t0);
+        h.hold(flag("s1", "Plug in your iPhone"), t0);
+        h.hold(t("s1", PushEvent::NeedsInput), t0);
+        assert_eq!(what(&mut h).as_deref(), Some("Plug in your iPhone"));
+        // A later flag takes its place.
+        h.hold(flag("s1", "Add the API key"), t0);
+        assert_eq!(what(&mut h).as_deref(), Some("Add the API key"));
+        // Nor does the flag drop what was held before it: the question may outlast it.
+        let mut h = Held::default();
+        h.hold(t("s1", PushEvent::NeedsInput), t0);
         h.mark_reached("s1", "phone");
         h.hold(flag("s1", "Plug in your iPhone"), t0);
         assert!(!h.reached("s1", "phone"), "it has not heard of the flag");
         let due = h.release(t0, yes, |_| true, |_| false);
-        assert_eq!(ids(&due), [("s1", PushEvent::Held)]);
+        assert_eq!(ids(&due), [("s1", PushEvent::NeedsInput)]);
+        assert!(due[0].asks);
         assert_eq!(due[0].what.as_deref(), Some("Plug in your iPhone"));
         // A finish tells of no flag.
         h.hold(t("s1", PushEvent::Finished), t0);
@@ -513,25 +699,115 @@ mod tests {
         assert!(h.is_empty());
     }
 
+    fn tell(h: &mut Held, message: &str) {
+        h.hold_news(News {
+            session_id: "s1".into(),
+            name: "fix-login".into(),
+            profile_label: None,
+            message: message.into(),
+            at: News::now(),
+        });
+    }
+
+    fn text(h: &Held, token: &str) -> Option<String> {
+        h.news_for("s1", token).map(|n| n.message)
+    }
+
     #[test]
     fn news_goes_when_nobody_knows_of_the_held_wait() {
         let t0 = Instant::now();
         for (still, goes) in [(Still::Unknown, 1), (Still::Waits, 0)] {
             let mut h = Held::default();
             h.hold(t("s1", PushEvent::NeedsInput), t0);
-            h.hold_news(News {
-                session_id: "s1".into(),
-                name: "fix-login".into(),
-                profile_label: None,
-                message: "The build is on the test phone".into(),
-                at: t0,
-                done: HashSet::new(),
-            });
+            tell(&mut h, "The build is on the test phone");
             h.release(t0, |_| still, |_| false, |_| false);
-            let news = h.release_news(|_| true, |_| false);
-            assert_eq!(news.len(), goes, "{still:?}");
+            assert_eq!(h.due_news(t0, |_| true).len(), goes, "{still:?}");
             assert_eq!(h.len(), 1, "the wait is kept");
         }
+    }
+
+    #[test]
+    fn news_stands_behind_a_wait_for_a_while_only() {
+        let t0 = Instant::now();
+        let mut h = Held::default();
+        tell(&mut h, "one");
+        h.news_behind_wait("s1", t0);
+        // A newer one doesn't bring it forward.
+        tell(&mut h, "two");
+        assert!(h.due_news(t0, |_| true).is_empty());
+        assert_eq!(h.due_news(t0, |_| false), ["s1"], "answered: at once");
+        assert_eq!(h.due_news(t0 + BEHIND_WAIT, |_| true), ["s1"]);
+        assert_eq!(text(&h, "a").unwrap(), "two · one");
+        // A wait one device can't get stays held: no longer than that, either.
+        let mut h = Held::default();
+        tell(&mut h, "one");
+        h.hold(t("s1", PushEvent::NeedsInput), t0);
+        assert!(h.due_news(t0, |_| true).is_empty());
+        assert!(h.due_news(t0 + BEHIND_WAIT / 2, |_| true).is_empty());
+        let later = t0 + BEHIND_WAIT;
+        assert_eq!(h.due_news(later, |_| true), ["s1"]);
+        // Another question, held while the same news still waits, gets its own time.
+        h.hold(t("s1", PushEvent::NeedsInput), later);
+        assert!(h.due_news(later, |_| true).is_empty());
+        assert_eq!(h.due_news(later + BEHIND_WAIT, |_| true), ["s1"]);
+    }
+
+    #[test]
+    fn a_session_s_queue_has_an_end() {
+        let mut h = Held::default();
+        for i in 0..QUEUE_MAX + 5 {
+            tell(&mut h, &format!("n{i}"));
+        }
+        let q = &h.news["s1"].messages;
+        assert_eq!((q.len(), q[0].text.as_str()), (QUEUE_MAX, "n5"));
+    }
+
+    #[test]
+    fn each_device_is_told_what_it_has_not_got_newest_first() {
+        let mut h = Held::default();
+        tell(&mut h, "one");
+        let got = h.news_for("s1", "a").unwrap().at;
+        // Told while the push went.
+        tell(&mut h, "two");
+        h.news_reached("s1", "a", got);
+        h.settle_news("s1", &["a", "b"]);
+        assert_eq!(text(&h, "a").unwrap(), "two");
+        assert_eq!(text(&h, "b").unwrap(), "two · one");
+        let got = h.news_for("s1", "a").unwrap().at;
+        h.news_reached("s1", "a", got);
+        assert_eq!(text(&h, "a"), None);
+        // No device now: it waits for one. The one that failed is gone: the other has all.
+        h.settle_news("s1", &[]);
+        assert!(h.has_news("s1"));
+        h.settle_news("s1", &["a"]);
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn news_told_again_is_said_once_and_much_of_it_is_counted() {
+        let mut h = Held::default();
+        for m in ["pass", "fail", "pass"] {
+            tell(&mut h, m);
+        }
+        assert_eq!(text(&h, "a").unwrap(), "pass · fail");
+        let long = |c: &str| c.repeat(200);
+        for c in ["u", "v", "w", "x", "y", "z"] {
+            tell(&mut h, &long(c));
+        }
+        let said = text(&h, "a").unwrap();
+        assert!(said.starts_with(&format!("{} · {}", long("z"), long("y"))));
+        assert!(said.ends_with(" · and 3 more"), "{said}");
+        assert!(said.len() < NEWS_JOINED_MAX + 50);
+    }
+
+    #[test]
+    fn news_nobody_took_for_a_week_is_forgotten() {
+        let mut h = Held::default();
+        tell(&mut h, "one");
+        h.news.get_mut("s1").unwrap().messages[0].at -= NEWS_KEEP.as_micros() as u64 + 1;
+        tell(&mut h, "two");
+        assert_eq!(h.due_news(Instant::now(), |_| false), ["s1"]);
+        assert_eq!(text(&h, "a").unwrap(), "two");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # UI rules for pooltime
 
-For the terminal view, the phone app and the Assistant. Read them **before designing** a visible change, and check the
+For the terminal view and the phone app. Read them **before designing** a visible change, and check the
 built result against them before it merges (AGENTS.md, "UI changes").
 
 They come from user feedback on pooltime itself. "Evidence" counts separate pieces of feedback, and how many came after
@@ -8,7 +8,8 @@ the change had shipped. The strongest rules come first: feedback after shipping 
 evidence is thin, not that the rule matters less. New feedback changes this file: update the rule it touches, or add one.
 
 The owner checks UI work themselves until reviews with no feedback have become the norm; these rules are there to get to
-that point, not to replace the look. "User" below is whoever uses the screen.
+that point, not to replace the look. (One exception: AGENTS.md, "UI changes", step 5.) "User" below is whoever uses the
+screen.
 
 "Automatic test" says whether a machine can check the rule. "Partly" means a person still has to look.
 
@@ -151,6 +152,11 @@ These three hold for every screen.
     - Check: Recording: cut the network for ten seconds with a session open.
     - Evidence: 2 (2 after shipping)
     - Automatic test: Yes. Drop the connection in a test and assert the same screen, then a reconnect.
+
+26. **A question brings what it is about: what happens today, why it is asked, and a link that opens to every picture or file it names.**
+    - Check: Screenshot the question alone, with no earlier messages; open each link from a phone.
+    - Evidence: 1 (the owner's own rule)
+    - Automatic test: Partly. Test that each link in a question opens; enough context needs a person.
 
 ## An example
 

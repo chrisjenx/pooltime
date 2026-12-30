@@ -6,6 +6,22 @@ use std::time::{Duration, Instant};
 
 use super::escapes::pieces;
 
+/// How a link to a session starts; its id follows, and nothing else.
+const SESSION_LINK: &str = "pooltime://session/";
+
+/// Whether `url` is one of pooltime's own links, which no browser is ever given.
+pub fn is_own(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("pooltime"))
+}
+
+/// The id in a link to a session. The link's text comes from a session, so it must be exactly
+/// an id as Claude Code makes them.
+pub fn session_of(url: &str) -> Option<&str> {
+    url.strip_prefix(SESSION_LINK)
+        .filter(|id| crate::fleet::attach::frame::plain_session_id(id))
+}
+
 /// A second click on the same link this soon is a double click: it opens nothing more.
 const DOUBLE: Duration = Duration::from_millis(500);
 
@@ -28,8 +44,8 @@ pub struct Clicks {
 pub struct Judged {
     /// What goes to the session.
     pub pass: Vec<u8>,
-    /// The links clicked.
-    pub open: Vec<String>,
+    /// The links clicked, each with how much of `pass` was typed before it.
+    pub open: Vec<(String, usize)>,
 }
 
 impl Clicks {
@@ -57,7 +73,7 @@ impl Clicks {
                             *url == down.url && now.saturating_duration_since(*t) < DOUBLE
                         });
                         if !again {
-                            out.open.push(down.url.clone());
+                            out.open.push((down.url.clone(), out.pass.len()));
                         }
                         self.opened = Some((down.url, now));
                         continue;
@@ -101,6 +117,28 @@ fn report(seq: &[u8]) -> Option<(u16, (u16, u16), bool)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_an_exact_link_to_a_session_names_one() {
+        let long = format!("pooltime://session/{}", "a".repeat(65));
+        for (url, own, id) in [
+            ("pooltime://session/0a1b-2c", true, Some("0a1b-2c")),
+            ("pooltime://session/", true, None),
+            ("pooltime://session/a/b", true, None),
+            ("pooltime://session/a?x=1", true, None),
+            ("pooltime://session/a%20b", true, None),
+            ("pooltime://session/--a b", true, None),
+            ("pooltime://session/é", true, None),
+            (&long, true, None),
+            ("pooltime://join/abc", true, None),
+            ("pooltime:session/a", true, None),
+            ("PoolTime://session/a", true, None),
+            ("https://session/a", false, None),
+            ("https://example.com/pooltime://session/a", false, None),
+        ] {
+            assert_eq!((is_own(url), session_of(url)), (own, id), "{url}");
+        }
+    }
+
     /// Row 4, columns 10 to 19 are a link.
     fn link(row: u16, col: u16) -> Option<String> {
         (row == 4 && (10..20).contains(&col)).then(|| "https://example.com/a".to_owned())
@@ -115,8 +153,11 @@ mod tests {
     fn a_click_on_a_link_opens_it_and_never_reaches_the_session() {
         let (mut c, now) = (Clicks::default(), Instant::now());
         let j = c.input(b"\x1b[<0;11;5M\x1b[<0;11;5m", now, link);
-        assert_eq!(j.open, ["https://example.com/a"]);
+        assert_eq!(j.open, [("https://example.com/a".to_owned(), 0)]);
         assert!(j.pass.is_empty());
+        // What was typed around it goes on, and it says what came first.
+        let j = Clicks::default().input(b"hi\x1b[<0;11;5M\x1b[<0;11;5m!", now, link);
+        assert_eq!((j.open[0].1, &j.pass[..]), (2, &b"hi!"[..]));
         // In reads of its own, the pointer reported still in between.
         let later = now + Duration::from_secs(2);
         assert_eq!(run(&mut c, "\x1b[<0;12;5M", later), (String::new(), 0));

@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use super::at_prompt::{Guard, Runs};
+
 const PROTO: u32 = 1;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ANSWER: u64 = 64 * 1024;
@@ -20,6 +22,11 @@ const RETRY_EVERY: Duration = Duration::from_millis(200);
 const BUSY_RETRIES: u32 = 10;
 // While the session restarts (`ERESPAWNING`), which takes longer, a reply retries until its
 // deadline (`ClaudeCli::reply_session`'s, inside the server's wait for the answer).
+
+/// How the error of a reply ends that nobody knows the end of: a dialog or the background service
+/// may have it. Any other error means that nothing was delivered (but
+/// [`REPLY_QUEUED`](super::actions::REPLY_QUEUED)).
+pub const REPLY_UNSURE: &str = "the reply may or may not have arrived";
 
 /// The service requests a reply made: each one's answer code (`ok`, the service's code, or
 /// `unreachable` / `no-answer`) and how long it took. Never the text or the key.
@@ -73,6 +80,8 @@ pub enum Delivery {
     Failed(String),
     /// Not sent: the dialog open there is not the one it is for.
     MovedOn,
+    /// Not sent: a permission prompt is open there, or nobody can say.
+    AtPrompt,
 }
 
 /// What to send, and the one dialog it may answer, where that is known.
@@ -80,11 +89,17 @@ pub enum Delivery {
 pub struct Words<'a> {
     pub text: &'a str,
     pub only: Option<&'a ForDialog>,
+    /// Set for words that must not go to a permission prompt.
+    pub guard: Option<&'a Guard>,
 }
 
 impl<'a> From<&'a str> for Words<'a> {
     fn from(text: &'a str) -> Words<'a> {
-        Words { text, only: None }
+        Words {
+            text,
+            only: None,
+            guard: None,
+        }
     }
 }
 
@@ -96,13 +111,41 @@ pub struct ForDialog {
     pub session_id: String,
     pub job_id: String,
     pub id: String,
+    /// As in [`Target`].
+    pub or_nowhere: bool,
+}
+
+/// The dialog a reply is for.
+#[derive(Clone, Copy, Debug)]
+pub struct Target<'a> {
+    /// The id of its call, empty for a reply that is for none.
+    pub id: &'a str,
+    /// It is a question dialog, and the words go into it or nowhere: they never wait for the session
+    /// to start, and don't go while something else is open in front of the dialog (a permission
+    /// prompt, say), which Claude Code would queue them behind.
+    pub or_nowhere: bool,
+}
+
+impl<'a> From<&'a str> for Target<'a> {
+    fn from(id: &'a str) -> Target<'a> {
+        Target {
+            id,
+            or_nowhere: false,
+        }
+    }
 }
 
 impl ForDialog {
     /// Whether it is what is open there now.
     pub async fn open(&self) -> bool {
         let d = self.clone();
-        let is = move || super::peek::dialog_is(&d.config_dir, &d.session_id, &d.job_id, &d.id);
+        let is = move || {
+            let at = (&*d.config_dir, &*d.session_id, &*d.job_id);
+            match d.or_nowhere {
+                true => super::peek::waits_at(at, &d.id),
+                false => super::peek::dialog_is(at.0, at.1, at.2, &d.id),
+            }
+        };
         tokio::task::spawn_blocking(is).await.unwrap_or(false)
     }
 }
@@ -239,7 +282,68 @@ pub async fn present_at(sock: &Path, config_dir: &Path, job_id: &str) -> Option<
     }
 }
 
+/// How the background service takes a request that changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Service {
+    /// It answers, and runs since then (Unix ms).
+    Up(u64),
+    /// It takes the request and says nothing.
+    Stuck,
+    /// None is there.
+    Gone,
+}
+
+async fn state_at(sock: &Path, config_dir: &Path, job_id: &str) -> Service {
+    let body = json!({
+        "proto": PROTO, "op": "has", "short": job_id, "auth": control_key(config_dir)
+    });
+    match request(sock, &body, REQUEST_TIMEOUT).await {
+        Answer::NoAnswer {
+            connected: true, ..
+        } => Service::Stuck,
+        Answer::NoAnswer { .. } => Service::Gone,
+        // It makes its socket when it starts.
+        Answer::Value(_) => {
+            let made = std::fs::metadata(sock).and_then(|m| m.modified()).ok();
+            let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            Service::Up(made.map_or(0, |t| t.as_millis() as u64))
+        }
+    }
+}
+
+/// Whether the service at `sock` runs job `job_id`.
+async fn runs_at(sock: &Path, config_dir: &Path, job_id: &str) -> Runs {
+    match present_at(sock, config_dir, job_id).await {
+        None => Runs::of(None, state_at(sock, config_dir, job_id).await),
+        present => Runs::of(present, Service::Stuck),
+    }
+}
+
 impl super::ClaudeCli {
+    /// Whether `guard` lets words to its session now.
+    pub(super) async fn guard_clear(&self, guard: &Guard) -> bool {
+        let sock = self.service_socket(&guard.config_dir);
+        let runs = || async {
+            match &sock {
+                Ok(sock) => runs_at(sock, &guard.config_dir, &guard.job_id).await,
+                Err(_) => Runs::Maybe,
+            }
+        };
+        guard.clear(runs).await
+    }
+
+    /// [`state_at`] for this CLI's service, before a reply that it may have goes again.
+    pub(crate) async fn service_state(&self, session_id: &str) -> Service {
+        let dir = self.resolved_config_dir();
+        let Ok(sock) = self.service_socket(&dir) else {
+            return Service::Gone;
+        };
+        let (d, sid) = (dir.clone(), session_id.to_owned());
+        let job = tokio::task::spawn_blocking(move || super::peek::job_for_session(&d, &sid));
+        let job = job.await.ok().flatten().unwrap_or_default();
+        state_at(&sock, &dir, &job).await
+    }
+
     /// The service socket to talk to: Claude Code's own for the config dir (or a test's).
     fn service_socket(&self, config_dir: &Path) -> Result<PathBuf, String> {
         #[cfg(test)]
@@ -280,7 +384,7 @@ async fn send(
     deadline: Instant,
     trace: &mut Trace,
 ) -> Delivery {
-    let Words { text, only } = words.into();
+    let Words { text, only, guard } = words.into();
     let mut key = control_key(config_dir);
     let mut busy = 0;
     let mut reauthed = false;
@@ -306,6 +410,13 @@ async fn send(
                 return Delivery::MovedOn;
             }
         }
+        // Last, and before every try as well: one may have come up meanwhile.
+        if let Some(g) = guard {
+            if !g.clear(|| runs_at(sock, config_dir, job_id)).await {
+                trace.push("at-prompt", Duration::ZERO);
+                return Delivery::AtPrompt;
+            }
+        }
         let asked = Instant::now();
         let answer = request(sock, &body, REQUEST_TIMEOUT.min(left)).await;
         let took = asked.elapsed();
@@ -323,7 +434,7 @@ async fn send(
                 error,
             } => {
                 trace.push("no-answer", took);
-                return Delivery::Failed(format!("{error}; the reply may or may not have arrived"));
+                return Delivery::Failed(format!("{error}; {REPLY_UNSURE}"));
             }
         };
         if v.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -480,10 +591,12 @@ mod tests {
             session_id: "s-1".into(),
             job_id: "aacb3435".into(),
             id: "t1".into(),
+            or_nowhere: false,
         };
         let words = Words {
             text: "Yes.",
             only: Some(&only),
+            guard: None,
         };
         let mut trace = Trace::default();
         let wait = Duration::from_millis(400);
@@ -504,6 +617,55 @@ mod tests {
         };
         let (got, ()) = tokio::join!(sent, next);
         assert_eq!(got, Delivery::MovedOn);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// A permission prompt that came up while the service had the words wait gets none of them.
+    #[tokio::test]
+    async fn every_try_looks_for_a_permission_prompt() {
+        let cfg = config_with_key("k1");
+        let sock = cfg.path().join("c.sock");
+        let sessions = cfg.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let file = sessions.join(format!("{}.json", std::process::id()));
+        std::fs::write(&file, r#"{"jobId":"aacb3435","status":"busy"}"#).unwrap();
+        let seen = serve(
+            sock.clone(),
+            vec![
+                r#"{"ok":false,"code":"ESTARTING","error":"starting"}"#,
+                r#"{"ok":true}"#,
+            ],
+        );
+        let guard = Guard {
+            config_dir: cfg.path().to_path_buf(),
+            session_id: "s-1".into(),
+            job_id: "aacb3435".into(),
+            dialog: None,
+        };
+        let words = Words {
+            text: "Yes.",
+            only: None,
+            guard: Some(&guard),
+        };
+        let (mut trace, wait) = (Trace::default(), Duration::from_millis(400));
+        let sent = send(
+            &sock,
+            cfg.path(),
+            "aacb3435",
+            words,
+            wait,
+            far(),
+            &mut trace,
+        );
+        let next = async {
+            while seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let at = r#"{"jobId":"aacb3435","status":"waiting","waitingFor":"permission prompt"}"#;
+            std::fs::write(&file, at).unwrap();
+        };
+        let (got, ()) = tokio::join!(sent, next);
+        assert_eq!(got, Delivery::AtPrompt);
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 

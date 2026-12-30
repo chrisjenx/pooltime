@@ -6,8 +6,14 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context};
 
+use super::cleanup::claims::By;
 use crate::fleet::git::{git, git_out};
 use crate::util::human_duration;
+
+mod leftover;
+mod lost;
+
+pub use lost::{Lost, LOST};
 
 /// One linked worktree (never a repo's main checkout). Anything git could not answer is set to
 /// the value that keeps the worktree.
@@ -19,7 +25,7 @@ pub struct Worktree {
     pub path: PathBuf,
     pub branch: Option<String>,
     pub locked: bool,
-    /// Uncommitted changes or untracked files.
+    /// Uncommitted changes or untracked files, but for [`leftover`]s.
     pub dirty: bool,
     /// Commits on HEAD that no remote ref has.
     pub unpushed: bool,
@@ -28,6 +34,12 @@ pub struct Worktree {
     pub merged: bool,
     /// Newest mtime of the worktree root and its git HEAD files.
     pub touched: Option<SystemTime>,
+    /// It holds git-ignored files of this machine's own (`.env*`, ...); then it is `dirty` too.
+    pub local_files: bool,
+    /// It has changes or untracked files that git doesn't ignore, or git couldn't say.
+    pub uncommitted: bool,
+    /// Newest mtime of its changed, untracked and [`Self::local_files`].
+    pub edited: Option<SystemTime>,
     /// Short name of the remote default branch (`main`), never deleted locally.
     pub default_branch: Option<String>,
     /// Changes to tracked files (staged or not); untracked and ignored files don't count.
@@ -55,6 +67,19 @@ pub struct Worktree {
     /// or a machine-local file (`.env*`, ...), which `git worktree remove` would delete with
     /// it, or one couldn't be searched, or they were too big to search. `None`: nothing found.
     pub ignored_local: Option<&'static str>,
+    /// Work `git status` doesn't show: a rebase, merge, cherry-pick, revert or bisect in the
+    /// middle, or a file git was told to overlook changes to. Or neither could be told.
+    pub hidden_work: Option<&'static str>,
+    /// Some session on this machine has it, or nobody could tell ([`super::cleanup::claims`],
+    /// filled in by a cleanup pass).
+    pub claimed: bool,
+    /// Who has it, when it is [`Self::claimed`].
+    pub by: By,
+    /// In a project outside the agent's list, and not in a `.claude/worktrees/`: someone may
+    /// have made it by hand for good, so it is never removed.
+    pub by_hand: bool,
+    /// Not a worktree any more: a folder git no longer knows, and what it holds.
+    pub lost: Option<Lost>,
 }
 
 impl Worktree {
@@ -62,6 +87,16 @@ impl Worktree {
     /// deleted with nothing unpushed. A fresh worktree with no commits is not merged here.
     pub fn work_landed(&self) -> bool {
         (self.merged && self.own_commits) || (self.upstream_gone && !self.unpushed)
+    }
+
+    /// [`Self::work_landed`], also by a pull request that was squashed.
+    pub fn work_done(&self) -> bool {
+        self.work_landed() || self.merged_pr.is_some()
+    }
+
+    /// When anything in it last changed, deep edits too.
+    pub fn changed(&self) -> Option<SystemTime> {
+        self.touched.max(self.edited)
     }
 
     pub fn idle(&self, now: SystemTime) -> Option<Duration> {
@@ -119,6 +154,10 @@ pub struct Limits {
     pub on_remote: Duration,
     pub local: Duration,
     pub subagent: Duration,
+    /// At most this for one in Claude's worktree folder.
+    pub stale: Duration,
+    /// One in Claude's worktree folder that no session has ([`Worktree::claimed`]).
+    pub unclaimed: Duration,
 }
 
 impl Limits {
@@ -131,6 +170,28 @@ impl Limits {
         }
     }
 
+    /// How long `wt` must sit untouched. One of Claude's that no session has needs no long wait.
+    /// A subagent's does, as its session may yet take the work over, unless that landed.
+    fn for_worktree(self, wt: &Worktree, tier: Tier) -> Duration {
+        let limit = self.of(tier);
+        if !made_by_claude(&wt.path) {
+            return limit;
+        }
+        let by = match wt.claimed {
+            true => wt.by,
+            false => By::Nobody,
+        };
+        let landed = matches!(tier, Tier::Merged | Tier::UpstreamGone);
+        let left = match by {
+            By::Session => false,
+            By::Done => wt.work_done(),
+            // Also when nothing was done in it: a reviewer's, say.
+            By::Subagent => landed,
+            By::Nobody => landed || !subagent_unpushed(wt),
+        };
+        limit.min(if left { self.unclaimed } else { self.stale })
+    }
+
     /// Every tier at `d` (tests, and event passes with no idle wait).
     pub fn all(d: Duration) -> Self {
         Limits {
@@ -138,8 +199,18 @@ impl Limits {
             on_remote: d,
             local: d,
             subagent: d,
+            stale: d,
+            unclaimed: d,
         }
     }
+}
+
+/// It lies in a `.claude/worktrees/`, where Claude Code makes them for sessions and subagents.
+pub fn made_by_claude(path: &Path) -> bool {
+    let parts: Vec<_> = path.iter().collect();
+    parts
+        .windows(3)
+        .any(|w| w[0] == ".claude" && w[1] == "worktrees")
 }
 
 /// `agent-` and 17 lowercase hex digits: the folder Claude Code makes for a subagent's worktree.
@@ -150,6 +221,11 @@ pub fn subagent_name(path: &Path) -> bool {
         .is_some_and(|h| h.len() == 17 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// A subagent's worktree that was never pushed.
+fn subagent_unpushed(wt: &Worktree) -> bool {
+    subagent_name(&wt.path) && wt.has_upstream == Some(false)
+}
+
 /// The worktree's removal tier; `None` for a detached HEAD whose commits nothing else holds.
 pub fn tier(wt: &Worktree) -> Option<Tier> {
     if wt.in_default || wt.merged_pr.is_some() {
@@ -158,7 +234,7 @@ pub fn tier(wt: &Worktree) -> Option<Tier> {
         Some(Tier::UpstreamGone)
     } else if !wt.unpushed {
         Some(Tier::OnRemote)
-    } else if subagent_name(&wt.path) && wt.has_upstream == Some(false) {
+    } else if subagent_unpushed(wt) {
         Some(Tier::Subagent)
     } else if wt.branch.is_some() {
         Some(Tier::LocalBranch)
@@ -176,6 +252,11 @@ pub fn stale_lock(wt: &Worktree) -> bool {
         )
 }
 
+/// Its session moved to another machine, and something in it didn't go along.
+fn left_by_move(wt: &Worktree) -> bool {
+    wt.locked && wt.lock_reason.as_deref() == Some(crate::fleet::agent::moves::git::LEFT_LOCK)
+}
+
 /// Why the policy keeps a worktree; empty means it may be removed.
 pub fn keep_reasons(
     wt: &Worktree,
@@ -184,10 +265,40 @@ pub fn keep_reasons(
     limits: &Limits,
 ) -> Vec<String> {
     let mut why = Vec::new();
-    if wt.locked && !stale_lock(wt) {
-        why.push("locked".to_owned());
+    if let Some(holds) = wt.lost {
+        if holds == Lost::Files {
+            why.push(LOST.to_owned());
+        }
+        if in_use {
+            why.push("in use".to_owned());
+        }
+        // Also when who has it can't be told.
+        let limit = match wt.claimed {
+            true => limits.stale,
+            false => limits.unclaimed,
+        };
+        match idle {
+            None => why.push("idle time unknown".to_owned()),
+            Some(d) if d < limit => why.push(format!(
+                "idle {} (< {})",
+                human_duration(d),
+                human_duration(limit)
+            )),
+            Some(_) => {}
+        }
+        return why;
     }
-    if wt.dirty {
+    if wt.locked && !stale_lock(wt) {
+        let why_locked = match left_by_move(wt) {
+            true => LEFT_BY_MOVE,
+            false => "locked",
+        };
+        why.push(why_locked.to_owned());
+    }
+    if wt.local_files {
+        why.push(LOCAL_FILES.to_owned());
+    }
+    if wt.uncommitted || (wt.dirty && !wt.local_files) {
         why.push("uncommitted changes".to_owned());
     }
     if wt.has_upstream.is_none() {
@@ -195,6 +306,12 @@ pub fn keep_reasons(
     }
     if let Some(why_ignored) = wt.ignored_local {
         why.push(why_ignored.to_owned());
+    }
+    if let Some(hidden) = wt.hidden_work {
+        why.push(hidden.to_owned());
+    }
+    if wt.by_hand {
+        why.push("outside .claude/worktrees, in a project not in the repos list".to_owned());
     }
     if !wt.has_git {
         why.push("no .git of its own".to_owned());
@@ -206,7 +323,7 @@ pub fn keep_reasons(
     if in_use {
         why.push("in use".to_owned());
     }
-    let limit = tier.map(|t| limits.of(t)).unwrap_or(limits.merged);
+    let limit = tier.map_or(limits.merged, |t| limits.for_worktree(wt, t));
     match idle {
         None => why.push("idle time unknown".to_owned()),
         Some(d) if d < limit => why.push(match tier {
@@ -226,6 +343,16 @@ pub fn keep_reasons(
 /// `merged, clean, idle 3d`, `merged (PR #12), clean, idle 31m`, `local commits only, clean,
 /// idle 31d`.
 pub fn removal_reason(wt: &Worktree, idle: Option<Duration>) -> String {
+    if wt.lost.is_some() {
+        return format!(
+            "only {}, which git no longer knows, idle {}",
+            match wt.lost {
+                Some(Lost::Output) => "build output",
+                _ => "empty folders",
+            },
+            idle.map_or_else(|| "?".to_owned(), human_duration)
+        );
+    }
     let what = match (tier(wt), wt.merged_pr) {
         (Some(Tier::Merged), Some(n)) if !wt.in_default => format!("merged (PR #{n})"),
         (Some(t), _) => t.label().to_owned(),
@@ -238,18 +365,18 @@ pub fn removal_reason(wt: &Worktree, idle: Option<Duration>) -> String {
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct Entry {
-    path: PathBuf,
+pub(super) struct Entry {
+    pub(super) path: PathBuf,
     head: Option<String>,
     branch: Option<String>,
-    bare: bool,
+    pub(super) bare: bool,
     locked: bool,
     lock_reason: Option<String>,
-    prunable: bool,
+    pub(super) prunable: bool,
 }
 
 /// `git worktree list --porcelain`: blank-line separated records, main checkout first.
-fn parse_porcelain(text: &str) -> Vec<Entry> {
+pub(super) fn parse_porcelain(text: &str) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut cur: Option<Entry> = None;
     for line in text.lines() {
@@ -305,8 +432,18 @@ fn default_ref(repo: &Path) -> Option<String> {
     })
 }
 
-/// The linked worktrees of the repo checked out at `repo_path`.
+/// The linked worktrees of the repo checked out at `repo_path`, and the folders among them that
+/// are none any more ([`Worktree::lost`]).
 pub fn discover(repo: &str, repo_path: &Path) -> anyhow::Result<Vec<Worktree>> {
+    let entries = entries(repo_path)?;
+    let lost = lost::find(repo, repo_path, &entries);
+    let mut out = inspect_all(repo, repo_path, entries, None);
+    out.extend(lost);
+    Ok(out)
+}
+
+/// What `git worktree list` says there.
+fn entries(repo_path: &Path) -> anyhow::Result<Vec<Entry>> {
     let out = git(repo_path, &["worktree", "list", "--porcelain"])
         .with_context(|| format!("run git in {}", repo_path.display()))?;
     if !out.status.success() {
@@ -316,15 +453,25 @@ pub fn discover(repo: &str, repo_path: &Path) -> anyhow::Result<Vec<Worktree>> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let entries = parse_porcelain(&String::from_utf8_lossy(&out.stdout));
+    Ok(parse_porcelain(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The linked worktrees of `entries`, or just the one at `only`.
+fn inspect_all(
+    repo: &str,
+    repo_path: &Path,
+    entries: Vec<Entry>,
+    only: Option<&Path>,
+) -> Vec<Worktree> {
     let default = default_ref(repo_path);
     let default_branch = default
         .as_deref()
         .and_then(|r| r.strip_prefix("refs/remotes/")?.split_once('/'))
         .map(|(_, b)| b.to_owned());
-    Ok(entries
+    entries
         .into_iter()
         .skip(1)
+        .filter(|e| only.is_none_or(|p| e.path == p))
         .filter(|e| !e.bare && !e.prunable && e.path.is_dir())
         .map(|e| {
             inspect(
@@ -335,7 +482,7 @@ pub fn discover(repo: &str, repo_path: &Path) -> anyhow::Result<Vec<Worktree>> {
                 default_branch.clone(),
             )
         })
-        .collect())
+        .collect()
 }
 
 fn inspect(
@@ -346,18 +493,15 @@ fn inspect(
     default_branch: Option<String>,
 ) -> Worktree {
     let wt = &e.path;
-    let status = git_out(
-        wt,
-        &[
-            "status",
-            "--porcelain",
-            "--ignored=matching",
-            "--untracked-files=normal",
-        ],
-    );
-    let dirty = status.as_deref().is_none_or(dirty_or_local);
+    let status = status(wt);
+    let mut budget = Budget::default();
+    let uncommitted =
+        (status.as_deref()).is_none_or(|s| uncommitted(wt, repo_path, s, &mut budget));
+    let local_files =
+        (status.as_deref()).is_some_and(|s| local_files(wt, repo_path, s).next().is_some());
+    let dirty = uncommitted || local_files;
     let ignored_local = match status.as_deref() {
-        Some(s) => ignored_dirs_hold_local(wt, s, IGNORED_WALK_BUDGET),
+        Some(s) => ignored_dirs_hold_local(wt, repo_path, s, budget),
         None => Some(IGNORED_UNSEARCHABLE),
     };
     let unpushed = git_out(
@@ -387,6 +531,11 @@ fn inspect(
     };
     Worktree {
         ignored_local,
+        hidden_work: hidden_work(wt),
+        by_hand: false,
+        lost: None,
+        claimed: true,
+        by: By::Session,
         has_git: std::fs::symlink_metadata(wt.join(".git")).is_ok(),
         has_upstream,
         head: e.head.clone(),
@@ -399,6 +548,11 @@ fn inspect(
         repo: repo.to_owned(),
         repo_path: repo_path.to_path_buf(),
         touched: last_touched(wt),
+        edited: dirty
+            .then(|| last_edited(wt, repo_path, status.as_deref().unwrap_or_default()))
+            .flatten(),
+        local_files,
+        uncommitted,
         path: e.path.clone(),
         branch: e.branch,
         locked: e.locked,
@@ -409,19 +563,169 @@ fn inspect(
     }
 }
 
-/// Whether `git status --porcelain --ignored=matching` output means the worktree must be kept:
-/// any change or untracked file, or a git-ignored file that holds this machine's own setup or
-/// secrets (`.env*`, local Claude settings, `local.properties`), which removal would lose.
-fn dirty_or_local(status: &str) -> bool {
-    status
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .any(|l| l.strip_prefix("!! ").is_none_or(is_local_file))
+/// What git says is changed, untracked or ignored in `wt`.
+fn status(wt: &Path) -> Option<String> {
+    git_out(
+        wt,
+        &[
+            "status",
+            "--porcelain",
+            "--ignored=matching",
+            "--untracked-files=normal",
+        ],
+    )
 }
 
-/// How many entries the search of a worktree's ignored folders looks at before it gives up
-/// (and keeps the worktree).
-const IGNORED_WALK_BUDGET: usize = 1_000_000;
+/// Whether [`status`] lists a change or an untracked file that is no [`leftover`]. `main` is the
+/// main checkout.
+fn uncommitted(wt: &Path, main: &Path, status: &str, budget: &mut Budget) -> bool {
+    let mut lines = status.lines().filter(|l| !l.trim().is_empty());
+    lines.any(|l| match l.strip_prefix("?? ") {
+        // A quoted name (unusual characters): don't guess what it is.
+        Some(rel) if !rel.starts_with('"') => {
+            let path = wt.join(rel.trim_end_matches('/'));
+            !leftover::only_leftovers(wt, main, &path, budget)
+        }
+        _ => !l.starts_with("!! "),
+    })
+}
+
+/// The files of this machine's own that git ignores, in that output: `.env*`, local Claude
+/// settings, `local.properties`, which removal would lose, unless the main checkout has the same.
+fn local_files<'a>(wt: &'a Path, main: &'a Path, status: &'a str) -> impl Iterator<Item = &'a str> {
+    let ignored = status.lines().filter_map(|l| l.strip_prefix("!! "));
+    ignored.filter(move |p| is_own_file(wt, main, &wt.join(p)))
+}
+
+/// `path` in `wt` holds something of this machine's own that is nowhere else.
+fn is_own_file(wt: &Path, main: &Path, path: &Path) -> bool {
+    is_local_file(&path.to_string_lossy())
+        && !only_sdk_paths(path)
+        && !leftover::copy_of_main(wt, main, path)
+}
+
+/// Keep reasons for work `git status` doesn't show.
+pub const LEFT_BY_MOVE: &str =
+    "locked, as its session moved away and something here didn't go along \
+     (`git worktree unlock` before you remove it)";
+pub const LOCAL_FILES: &str = "ignored files of this machine's own (.env or the like)";
+pub const HALFWAY: &str = "in the middle of a rebase, merge or bisect";
+pub const OVERLOOKED: &str = "git overlooks changes to some of its files";
+pub const SUBMODULE: &str = "holds a submodule's checkout";
+pub const HIDDEN_UNKNOWN: &str = "whether git hides changes in it is unknown";
+
+/// See [`Worktree::hidden_work`]. A paused rebase has a clean tree with its HEAD detached,
+/// maybe on the default branch: it would count as merged.
+fn hidden_work(wt: &Path) -> Option<&'static str> {
+    let Some(gitdir) = git_out(wt, &["rev-parse", "--absolute-git-dir"]) else {
+        return Some(HIDDEN_UNKNOWN);
+    };
+    let gitdir = Path::new(gitdir.trim_end_matches('\n'));
+    let halfway = [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "sequencer",
+    ];
+    if halfway
+        .iter()
+        .any(|f| std::fs::symlink_metadata(gitdir.join(f)).is_ok())
+    {
+        return Some(HALFWAY);
+    }
+    // `S`: skip-worktree, lower case: assume-unchanged. A sparse checkout marks the files it
+    // leaves out too; those aren't there.
+    // `<tag> <mode> <object> <stage>\t<path>`; mode 160000 is a submodule, which git never
+    // removes a worktree with, once it is checked out.
+    let Some(files) = git_out(wt, &["ls-files", "-v", "-s", "-z"]) else {
+        return Some(HIDDEN_UNKNOWN);
+    };
+    let files = || {
+        files.split('\0').filter_map(|l| {
+            let (about, path) = l.split_once('\t')?;
+            Some((about, path))
+        })
+    };
+    // Its repo stays in the git folder after a `submodule deinit`, and git still refuses.
+    let modules = std::fs::symlink_metadata(gitdir.join("modules")).is_ok();
+    let checked_out =
+        |(about, f): (&str, &str)| about.contains(" 160000 ") && wt.join(f).join(".git").exists();
+    if modules || files().any(checked_out) {
+        return Some(SUBMODULE);
+    }
+    files()
+        .filter_map(|(about, f)| Some((about.split_once(' ')?.0, f)))
+        .filter(|(tag, _)| *tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()))
+        .any(|(_, f)| std::fs::symlink_metadata(wt.join(f)).is_ok())
+        .then_some(OVERLOOKED)
+}
+
+/// The newest of the commits this worktree had checked out that nothing else has (made on a
+/// detached HEAD, say, or on a branch deleted since): only its own HEAD log still names them, and
+/// that goes with it. What was amended or dropped on a branch is in that branch's log.
+fn stray_commits(wt: &Path) -> anyhow::Result<Vec<String>> {
+    let gitdir = git_out(wt, &["rev-parse", "--absolute-git-dir"]).context("no git folder")?;
+    let log = match std::fs::read(Path::new(gitdir.trim_end_matches('\n')).join("logs/HEAD")) {
+        Ok(l) => String::from_utf8_lossy(&l).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("read its HEAD log"),
+    };
+    let on_branches = git_out(wt, &["log", "-g", "--format=%H", "--branches", "--"])
+        .context("read the branches' logs")?;
+    let on_branches: std::collections::HashSet<&str> = on_branches.lines().collect();
+    // `<old> <new> <who> <when>\t<subject>`
+    let mut made: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.split(' ').nth(1))
+        .filter(|c| !on_branches.contains(c) && c.bytes().any(|b| b != b'0'))
+        .collect();
+    // The newest first, each once.
+    made.reverse();
+    let mut seen = std::collections::HashSet::new();
+    made.retain(|c| seen.insert(*c));
+    let mut left: Vec<String> = Vec::new();
+    let mut parents = std::collections::HashSet::new();
+    // An argument list has its limits.
+    for some in made.chunks(500) {
+        let mut args = vec!["rev-list", "--parents", "--ignore-missing"];
+        args.extend(some);
+        args.extend(["--not", "--all"]);
+        let out = git_out(wt, &args).context("look for commits nothing else has")?;
+        for line in out.lines() {
+            let mut ids = line.split(' ').map(str::to_owned);
+            left.extend(ids.next().filter(|c| made.contains(&c.as_str())));
+            parents.extend(ids);
+        }
+    }
+    left.retain(|c| !parents.contains(c));
+    left.sort_by_cached_key(|c| made.iter().position(|m| m == c));
+    left.dedup();
+    Ok(left)
+}
+
+/// How much the search of a worktree's ignored and untracked folders may look at before it gives
+/// up (and keeps the worktree).
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    entries: usize,
+    /// Clones to ask git about, about a tenth of a second each. Apart from the entries: an iOS app's
+    /// build folder has some fifty checkouts of Swift packages beside half a million files.
+    repos: usize,
+}
+
+const WALK_BUDGET: usize = 1_000_000;
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget {
+            entries: WALK_BUDGET,
+            repos: 300,
+        }
+    }
+}
 
 /// Keep reasons from the search of a worktree's git-ignored folders.
 pub const IGNORED_HOLDS: &str = "a git-ignored folder holds a repo or local files";
@@ -432,9 +736,13 @@ pub const IGNORED_TOO_BIG: &str = "its git-ignored folders are too big to search
 /// the worktree: one holds a `.git` file or folder (a repo or worktree, whose commits and
 /// changes `git worktree remove` would delete unseen) or a machine-local file, at any depth,
 /// symlinks not followed; or one can't be read or has a strange name; or more than `budget`
-/// entries would have to be looked at. `None` when nothing was found.
-fn ignored_dirs_hold_local(wt: &Path, status: &str, budget: usize) -> Option<&'static str> {
-    let mut budget = budget;
+/// would have to be looked at. `None` when nothing was found.
+fn ignored_dirs_hold_local(
+    wt: &Path,
+    main: &Path,
+    status: &str,
+    mut budget: Budget,
+) -> Option<&'static str> {
     for line in status.lines() {
         let Some(rel) = line.strip_prefix("!! ") else {
             continue;
@@ -447,17 +755,19 @@ fn ignored_dirs_hold_local(wt: &Path, status: &str, budget: usize) -> Option<&'s
             continue;
         }
         let dir = wt.join(rel.trim_end_matches('/'));
-        if let Some(why) = holds_local(&dir, &mut budget) {
+        if let Some(why) = holds_local(wt, main, &dir, &mut budget) {
             return Some(why);
         }
     }
     None
 }
 
-/// A `.git` or machine-local file in `dir` or below it (see [`ignored_dirs_hold_local`]).
-fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
+/// A `.git` or machine-local file in `dir` or below it (see [`ignored_dirs_hold_local`]), but for
+/// clones with nothing of their own ([`only_a_clone`]) and what installed packages bring along.
+fn holds_local(wt: &Path, main: &Path, dir: &Path, budget: &mut Budget) -> Option<&'static str> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
+        let package = d.iter().any(|c| c == "node_modules");
         let Ok(rd) = std::fs::read_dir(&d) else {
             return Some(IGNORED_UNSEARCHABLE);
         };
@@ -465,10 +775,10 @@ fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
             let Ok(e) = e else {
                 return Some(IGNORED_UNSEARCHABLE);
             };
-            if *budget == 0 {
+            if budget.entries == 0 {
                 return Some(IGNORED_TOO_BIG);
             }
-            *budget -= 1;
+            budget.entries -= 1;
             let name = e.file_name();
             let Some(name) = name.to_str() else {
                 return Some(IGNORED_UNSEARCHABLE);
@@ -477,7 +787,17 @@ fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
                 return Some(IGNORED_UNSEARCHABLE);
             };
             let rel = e.path();
-            if name == ".git" || is_local_file(&rel.to_string_lossy()) {
+            if name == ".git" {
+                if budget.repos == 0 {
+                    return Some(IGNORED_TOO_BIG);
+                }
+                budget.repos -= 1;
+                if !ft.is_dir() || !only_a_clone(&d) {
+                    return Some(IGNORED_HOLDS);
+                }
+                continue;
+            }
+            if !package && is_own_file(wt, main, &rel) {
                 return Some(IGNORED_HOLDS);
             }
             if ft.is_dir() {
@@ -488,10 +808,100 @@ fn holds_local(dir: &Path, budget: &mut usize) -> Option<&'static str> {
     None
 }
 
+/// Why the git-ignored folder `dir` in the worktree `wt` (of the checkout `main`) isn't only what
+/// tools made: it holds a repo with work of its own or a machine-local file, at any depth, or
+/// that can't be told. `None` when nothing was found.
+pub fn holds_own(wt: &Path, main: &Path, dir: &Path) -> Option<&'static str> {
+    holds_local(wt, main, dir, &mut Budget::default())
+}
+
+/// The repo at `dir` has no work that its remotes don't: no change or untracked file, no commit
+/// (in any ref or its history), stash or worktree of its own. Its remotes are on other machines
+/// (one on this disk may go with the worktree), but for the checkouts Swift's package manager
+/// makes from its own copies. False when any of it can't be told.
+fn only_a_clone(dir: &Path) -> bool {
+    let none = |args: &[&str]| git_out(dir, args).is_some_and(|s| s.trim().is_empty());
+    let git = dir.join(".git");
+    // Git answers for the worktree around it when it can't make sense of this one.
+    let own = git_out(dir, &["rev-parse", "--absolute-git-dir"])
+        .and_then(|d| Path::new(d.trim_end_matches('\n')).canonicalize().ok());
+    if own.is_none() || own != git.canonicalize().ok() {
+        return false;
+    }
+    let package = swift_package(dir);
+    // A package's checkout is at a tag, which no branch may have (a tag made there by hand is
+    // taken for one of those).
+    let refs: &[&str] = match package {
+        true => &[
+            "HEAD",
+            "--branches",
+            "--reflog",
+            "--not",
+            "--remotes",
+            "--tags",
+        ],
+        false => &["HEAD", "--all", "--reflog", "--not", "--remotes"],
+    };
+    let commits = [&["rev-list", "--max-count=1"], refs].concat();
+    (package || remotes_elsewhere(dir))
+        && std::fs::symlink_metadata(git.join("worktrees")).is_err()
+        && std::fs::symlink_metadata(git.join("modules")).is_err()
+        && hidden_work(dir).is_none()
+        && none(&["status", "--porcelain", "--untracked-files=all"])
+        && none(&["for-each-ref", "refs/stash"])
+        && none(&commits)
+}
+
+/// `dir` is where Swift's package manager checks a package out: `checkouts/<package>` in
+/// `.build`, Xcode's `SourcePackages` or Kotlin's `swiftPMCheckouts`.
+fn swift_package(dir: &Path) -> bool {
+    let above = dir.parent();
+    above.is_some_and(|p| p.file_name().is_some_and(|n| n == "checkouts"))
+        && above.into_iter().flat_map(Path::iter).any(|c| {
+            [".build", "SourcePackages", "swiftPMCheckouts"]
+                .iter()
+                .any(|n| c == *n)
+        })
+}
+
+/// The repo at `dir` has remotes, all by `https://` or `ssh` (`git@host:repo`).
+fn remotes_elsewhere(dir: &Path) -> bool {
+    // As git uses them, with `insteadOf`: `<name>\t<url> (fetch)`
+    let Some(remotes) = git_out(dir, &["remote", "-v"]) else {
+        return false;
+    };
+    let away = |line: &str| {
+        let url = line.split('\t').nth(1).unwrap_or_default();
+        let host = url.split(':').next().unwrap_or_default();
+        ["https://", "ssh://"].iter().any(|s| url.starts_with(s))
+            || (host.contains('@') && !host.contains('/') && url.contains(':'))
+    };
+    !remotes.trim().is_empty() && remotes.lines().all(away)
+}
+
+/// A `local.properties` that only says where this machine has its SDKs, as Android's tools write
+/// it by themselves.
+fn only_sdk_paths(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "local.properties")
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && std::fs::read_to_string(path).is_ok_and(|text| {
+            let mut lines = text.lines().map(str::trim);
+            lines.all(|l| {
+                let key = l.split('=').next().unwrap_or_default().trim();
+                l.is_empty()
+                    || (l.starts_with('#') && !l.contains('='))
+                    || matches!(key, "sdk.dir" | "ndk.dir")
+            })
+        })
+}
+
+/// Named like a file of this machine's own: not `.env.example` and the like, which show what one
+/// looks like.
 fn is_local_file(path: &str) -> bool {
     let path = path.trim_end_matches('/');
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.starts_with(".env")
+    let sample = [".example", ".sample", ".template"];
+    (name.starts_with(".env") && !sample.iter().any(|s| name.ends_with(s)))
         || name == "CLAUDE.local.md"
         || name == "local.properties"
         || path.ends_with(".claude/settings.local.json")
@@ -562,12 +972,67 @@ fn last_touched(wt: &Path) -> Option<SystemTime> {
         .max()
 }
 
+/// The newest mtime of its changed and untracked files, and of the ignored ones of this machine's
+/// own that `status` names. Of a deleted one that of the folder it was in.
+fn last_edited(wt: &Path, main: &Path, status: &str) -> Option<SystemTime> {
+    // Not `git diff`: it writes the index, whose time says when the worktree was last used.
+    let changed = git_out(wt, &["diff-index", "--name-only", "-z", "HEAD"]);
+    let new = git_out(wt, &["ls-files", "-o", "--exclude-standard", "-z"]);
+    [changed, new]
+        .iter()
+        .flatten()
+        .flat_map(|l| l.split('\0').filter(|f| !f.is_empty()))
+        .chain(local_files(wt, main, status))
+        .filter_map(|f| {
+            let path = wt.join(f);
+            let there = path.ancestors().take_while(|p| p.starts_with(wt));
+            let meta = there.map(std::fs::symlink_metadata).find_map(Result::ok)?;
+            meta.modified().ok()
+        })
+        .max()
+}
+
+/// How long nobody changed anything in a worktree before it counts as abandoned.
+const ABANDONED_AFTER: Duration = Duration::from_secs(86_400);
+
+/// What a worktree that no session has holds, so that cleanup never removes it by itself: someone
+/// has to look. Empty when it isn't abandoned (used, locked by anything but a move that left it,
+/// touched in the last day, or one that goes by its idle limit).
+pub fn abandoned(wt: &Worktree, in_use: bool, now: SystemTime) -> Vec<String> {
+    let quiet = wt.touched.is_some()
+        && wt
+            .changed()
+            .is_some_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= ABANDONED_AFTER);
+    let left = !wt.claimed && !in_use && quiet;
+    if let Some(holds) = wt.lost {
+        let look = left && holds == Lost::Files;
+        return look.then(|| LOST.to_owned()).into_iter().collect();
+    }
+    // Without a `.git` of its own, git would answer whoever looks for the main checkout.
+    let locked = wt.locked && !stale_lock(wt) && !left_by_move(wt);
+    if !left || wt.by_hand || !wt.has_git || locked {
+        return Vec::new();
+    }
+    // Without its idle time, what is left are the reasons that don't pass by waiting.
+    keep_reasons(wt, false, Some(Duration::MAX), &Limits::all(Duration::ZERO))
+}
+
 /// The worktree's state right now, for a last check before removing it.
 pub fn recheck(wt: &Worktree) -> Option<Worktree> {
-    discover(&wt.repo, &wt.repo_path)
-        .ok()?
+    let entries = entries(&wt.repo_path).ok()?;
+    let found = match wt.lost {
+        Some(_) => lost::find(&wt.repo, &wt.repo_path, &entries),
+        None => inspect_all(&wt.repo, &wt.repo_path, entries, Some(&wt.path)),
+    };
+    found
         .into_iter()
         .find(|w| w.path == wt.path)
+        .map(|w| Worktree {
+            by_hand: wt.by_hand,
+            claimed: wt.claimed,
+            by: wt.by,
+            ..w
+        })
 }
 
 /// What [`remove`] did besides removing the worktree.
@@ -575,6 +1040,8 @@ pub fn recheck(wt: &Worktree) -> Option<Worktree> {
 pub struct Removal {
     /// The backup ref written first (`refs/pooltime/kept/<name>`).
     pub backup: Option<String>,
+    /// Those of commits only its own history had.
+    pub strays: Vec<String>,
     /// A stale lock was lifted.
     pub unlocked: bool,
 }
@@ -587,7 +1054,11 @@ pub const KEPT_REFS: &str = "refs/pooltime/kept/";
 /// existing ref (a second one gets the commit's short id appended), and read it back. Any
 /// failure is an error: the worktree is then kept.
 pub fn write_backup_ref(wt: &Worktree) -> anyhow::Result<String> {
-    let head = wt.head.as_deref().context("HEAD unknown")?;
+    keep_commit(wt, wt.head.as_deref().context("HEAD unknown")?, "")
+}
+
+/// [`write_backup_ref`] for the commit `head`, with `mark` after the name.
+fn keep_commit(wt: &Worktree, head: &str, mark: &str) -> anyhow::Result<String> {
     let name = wt
         .branch
         .clone()
@@ -596,11 +1067,15 @@ pub fn write_backup_ref(wt: &Worktree) -> anyhow::Result<String> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
         })
-        .context("no name for the backup ref")?;
+        .context("no name for the backup ref")?
+        + mark;
     let short = &head[..head.len().min(12)];
+    // A ref `fix` and one `fix/a` can't both exist: the last name has no folders.
+    let mut failed = None;
     for candidate in [
         format!("{KEPT_REFS}{name}"),
         format!("{KEPT_REFS}{name}-{short}"),
+        format!("{KEPT_REFS}{}-{short}", name.replace('/', "-")),
     ] {
         if let Some(existing) = git_out(&wt.repo_path, &["rev-parse", "--verify", "-q", &candidate])
         {
@@ -612,10 +1087,11 @@ pub fn write_backup_ref(wt: &Worktree) -> anyhow::Result<String> {
         // The empty old value: create only, never overwrite.
         let out = git(&wt.repo_path, &["update-ref", &candidate, head, ""]).context("run git")?;
         if !out.status.success() {
-            bail!(
+            failed = Some(format!(
                 "git update-ref {candidate}: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            );
+            ));
+            continue;
         }
         let back = git_out(&wt.repo_path, &["rev-parse", "--verify", "-q", &candidate]);
         if back.as_deref().map(str::trim) != Some(head) {
@@ -623,18 +1099,49 @@ pub fn write_backup_ref(wt: &Worktree) -> anyhow::Result<String> {
         }
         return Ok(candidate);
     }
-    bail!("backup refs for {name} already point elsewhere")
+    match failed {
+        Some(why) => bail!("{why}"),
+        None => bail!("backup refs for {name} already point elsewhere"),
+    }
 }
 
-/// Remove the worktree: its backup ref first when its tier needs one (no ref, no removal); a
+/// The log of branch `b` names commits that nothing else has (amended, or dropped by a reset that
+/// may have been a mistake); deleting the branch deletes its log. True when it can't be told.
+fn log_has_more(repo: &Path, b: &str) -> bool {
+    let r = format!("refs/heads/{b}");
+    let Some(log) = git_out(repo, &["reflog", "show", "--format=%H", &r, "--"]) else {
+        return true;
+    };
+    let mut args = vec!["rev-list", "--max-count=1", "--ignore-missing"];
+    // An argument list has its limits.
+    args.extend(log.lines().take(1000));
+    args.extend(["--not", "--all"]);
+    git_out(repo, &args).is_none_or(|s| !s.trim().is_empty())
+}
+
+/// Remove the worktree: its backup ref first when its tier needs one, and one for each line of
+/// commits only its own history has (no ref, no removal); a
 /// stale lock lifted; `git worktree remove` (which itself refuses a dirty tree); then a safe
 /// `git branch -d` of its branch unless that is the default branch (refused for unmerged
-/// work, which then keeps its branch too). A failed branch delete is not an error.
+/// work, which then keeps its branch too) or its log has commits nothing else has. A failed branch delete is not an error.
 pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
     let mut done = Removal::default();
+    // Nothing here may ask git, which would answer for the main checkout.
+    if let Some(holds) = wt.lost {
+        if holds == Lost::Files {
+            bail!("{LOST}");
+        }
+        lost::remove(&wt.path, &wt.repo_path)?;
+        return Ok(done);
+    }
     if tier(wt).is_some_and(Tier::needs_backup) {
         done.backup = Some(write_backup_ref(wt).context("write a backup ref")?);
     }
+    for commit in stray_commits(&wt.path)? {
+        let kept = keep_commit(wt, &commit, "-stray").context("write a backup ref")?;
+        done.strays.push(kept);
+    }
+    let leftovers = leftover::find(&wt.path, &wt.repo_path)?;
     let path = wt.path.to_string_lossy();
     if wt.locked {
         if !stale_lock(wt) {
@@ -649,7 +1156,8 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         }
         done.unlocked = true;
     }
-    let out = git(&wt.repo_path, &["worktree", "remove", &path]).context("run git")?;
+    leftover::remove(&leftovers).context("remove what tools left")?;
+    let out = git_remove(&wt.repo_path, &path).context("run git")?;
     if !out.status.success() {
         bail!(
             "git worktree remove {path}: {}",
@@ -657,7 +1165,7 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         );
     }
     if let Some(b) = wt.branch.as_deref() {
-        if wt.default_branch.as_deref() != Some(b) {
+        if wt.default_branch.as_deref() != Some(b) && !log_has_more(&wt.repo_path, b) {
             match git(&wt.repo_path, &["branch", "-d", b]) {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => tracing::debug!(
@@ -670,6 +1178,13 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         }
     }
     Ok(done)
+}
+
+/// `git worktree remove`, which looks for changes itself first. It does that as the user's
+/// settings say, and one of them would hide a file written since our own look.
+fn git_remove(repo: &Path, path: &str) -> std::io::Result<std::process::Output> {
+    let look = "status.showUntrackedFiles=normal";
+    git(repo, &["-c", look, "worktree", "remove", path])
 }
 
 #[cfg(test)]
@@ -791,6 +1306,9 @@ pub(crate) mod tests {
             unpushed: false,
             merged: true,
             touched: None,
+            local_files: false,
+            uncommitted: false,
+            edited: None,
             default_branch: Some("main".into()),
             tracked_changes: false,
             own_commits: true,
@@ -802,7 +1320,18 @@ pub(crate) mod tests {
             has_upstream: Some(true),
             merged_pr: None,
             ignored_local: None,
+            hidden_work: None,
+            by_hand: false,
+            lost: None,
+            claimed: true,
+            by: By::Session,
         }
+    }
+
+    /// Whether that output keeps the worktree, by what lies outside its ignored folders.
+    fn kept_for(wt: &Path, status: &str) -> bool {
+        uncommitted(wt, wt, status, &mut Budget::default())
+            || local_files(wt, wt, status).next().is_some()
     }
 
     const DAY: Duration = Duration::from_secs(86_400);
@@ -813,6 +1342,8 @@ pub(crate) mod tests {
             on_remote: 30 * DAY,
             local: 30 * DAY,
             subagent: 2 * DAY,
+            stale: 3 * DAY,
+            unclaimed: DAY / 8,
         }
     }
 
@@ -946,6 +1477,134 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_worktree_no_session_has_goes_after_hours() {
+        let own = |name: &str| Worktree {
+            path: Path::new("/r/app/.claude/worktrees").join(name),
+            claimed: false,
+            ..safe()
+        };
+        let pushed = Worktree {
+            in_default: false,
+            merged: false,
+            ..own("w")
+        };
+        let local = Worktree {
+            unpushed: true,
+            ..pushed.clone()
+        };
+        let hours = |h: u64| Some(Duration::from_secs(h * 3600));
+        for wt in [own("w"), pushed.clone(), local.clone()] {
+            assert!(keep_reasons(&wt, false, hours(4), &limits()).is_empty());
+            assert_eq!(keep_reasons(&wt, false, hours(2), &limits()).len(), 1);
+            // A session has it, or it was made by hand: the wait of its tier.
+            let claimed = Worktree {
+                claimed: true,
+                ..wt.clone()
+            };
+            let by_hand = Worktree {
+                path: "/r/app-2".into(),
+                ..wt
+            };
+            assert_eq!(keep_reasons(&claimed, false, hours(4), &limits()).len(), 1);
+            assert_eq!(keep_reasons(&by_hand, false, hours(4), &limits()).len(), 1);
+        }
+        // A subagent's keeps its two days, merged or not.
+        let sub = Worktree {
+            path: own("agent-a834c138fe4670dd8").path,
+            has_upstream: Some(false),
+            ..local.clone()
+        };
+        assert_eq!(keep_reasons(&sub, false, hours(40), &limits()).len(), 1);
+        assert!(keep_reasons(&sub, false, hours(49), &limits()).is_empty());
+        // Nothing else about it changes: detached work and changes stay.
+        let detached = Worktree {
+            branch: None,
+            ..local.clone()
+        };
+        let dirty = Worktree {
+            dirty: true,
+            ..local
+        };
+        for wt in [detached, dirty] {
+            assert_eq!(keep_reasons(&wt, false, hours(9999), &limits()).len(), 1);
+        }
+    }
+
+    #[test]
+    fn only_one_nobody_has_that_holds_something_is_abandoned() {
+        let now = SystemTime::now();
+        let dirty = Worktree {
+            path: "/r/app/.claude/worktrees/w".into(),
+            claimed: false,
+            dirty: true,
+            touched: Some(now - 2 * DAY),
+            edited: Some(now - 2 * DAY),
+            ..safe()
+        };
+        assert_eq!(abandoned(&dirty, false, now), ["uncommitted changes"]);
+        let detached = Worktree {
+            dirty: false,
+            branch: None,
+            unpushed: true,
+            in_default: false,
+            merged: false,
+            ..dirty.clone()
+        };
+        assert_eq!(
+            abandoned(&detached, false, now),
+            ["detached, with commits on no branch or remote"]
+        );
+        // Used, just changed, of unknown age, claimed, locked by hand; or one that goes by itself.
+        assert!(abandoned(&dirty, true, now).is_empty());
+        for wt in [
+            Worktree {
+                edited: Some(now - DAY / 2),
+                ..dirty.clone()
+            },
+            Worktree {
+                touched: None,
+                ..dirty.clone()
+            },
+            Worktree {
+                claimed: true,
+                ..dirty.clone()
+            },
+            Worktree {
+                locked: true,
+                ..dirty.clone()
+            },
+            Worktree {
+                by_hand: true,
+                ..dirty.clone()
+            },
+            Worktree {
+                has_git: false,
+                ..dirty.clone()
+            },
+            Worktree {
+                dirty: false,
+                ..dirty
+            },
+        ] {
+            assert!(abandoned(&wt, false, now).is_empty(), "{wt:?}");
+        }
+    }
+
+    #[test]
+    fn only_claudes_worktree_folder_counts_as_made_by_claude() {
+        for (path, yes) in [
+            ("/r/app/.claude/worktrees/x", true),
+            ("/r/app/.claude/worktrees/feat/x", true),
+            ("/r/app/.claude/worktrees", false),
+            ("/r/app/.claude/x", false),
+            ("/r/app/worktrees/x", false),
+            ("/r/app-2", false),
+        ] {
+            assert_eq!(made_by_claude(Path::new(path)), yes, "{path}");
+        }
+    }
+
+    #[test]
     fn a_lock_naming_a_dead_process_is_stale() {
         let wt = Worktree {
             locked: true,
@@ -984,13 +1643,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn status_lines_decide_dirty_or_local() {
-        assert!(!dirty_or_local(""));
-        assert!(!dirty_or_local("!! target/\n!! node_modules/\n"));
-        assert!(dirty_or_local("!! target/\n!! .env\n"));
-        assert!(dirty_or_local(" M src/a.rs\n!! target/\n"));
-        assert!(dirty_or_local("M  src/a.rs"));
-        assert!(dirty_or_local("?? new.txt\n"));
+    fn status_lines_decide_kept_for() {
+        assert!(!kept_for(Path::new("/r"), ""));
+        assert!(!kept_for(Path::new("/r"), "!! target/\n!! node_modules/\n"));
+        assert!(kept_for(Path::new("/r"), "!! target/\n!! .env\n"));
+        assert!(kept_for(Path::new("/r"), " M src/a.rs\n!! target/\n"));
+        assert!(kept_for(Path::new("/r"), "M  src/a.rs"));
+        assert!(kept_for(Path::new("/r"), "?? new.txt\n"));
     }
 
     #[test]
@@ -999,7 +1658,7 @@ pub(crate) mod tests {
         let wt = tmp.path();
         std::fs::create_dir_all(wt.join("target/debug/deps")).unwrap();
         std::fs::write(wt.join("target/debug/deps/a.rlib"), "x").unwrap();
-        let search = |status: &str| ignored_dirs_hold_local(wt, status, IGNORED_WALK_BUDGET);
+        let search = |status: &str| ignored_dirs_hold_local(wt, wt, status, Budget::default());
         assert_eq!(search("!! target/\n"), None);
         // Files and untracked lines are not searched here.
         assert_eq!(search("!! a.log\n?? new/\n"), None);
@@ -1018,24 +1677,288 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_tools_make_again_is_no_file_of_the_machines_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().canonicalize().unwrap();
+        let put = |rel: &str, text: &str| {
+            std::fs::create_dir_all(wt.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(wt.join(rel), text).unwrap();
+        };
+        let kept = |status: &str| {
+            kept_for(&wt, status)
+                || ignored_dirs_hold_local(&wt, &wt, status, Budget::default()).is_some()
+        };
+        put("local.properties", "## by the IDE\n\nsdk.dir=/sdk\n");
+        put("x/src/deploy/.env.example", "KEY=");
+        put("x/src/local.properties", "sdk.dir = /sdk\nndk.dir=/ndk\n");
+        put("x/node_modules/pkg/.claude/settings.local.json", "{}");
+        assert!(!kept("!! local.properties\n!! .env.example\n!! x/\n"));
+        // With anything else in it, or one that can't be read, it is.
+        put("local.properties", "sdk.dir=/sdk\napi.key=abc\n");
+        assert!(kept("!! local.properties\n") && kept("!! gone/local.properties\n"));
+        put("local.properties", "sdk.dir=/sdk\n#api.key=abc\n");
+        assert!(kept("!! local.properties\n"));
+        put("x/src/.env", "KEY=abc");
+        assert!(kept("!! x/\n"));
+        std::fs::remove_file(wt.join("x/src/.env")).unwrap();
+
+        // A clone goes as long as its remote, on another machine, has all there is in it.
+        let origin = wt.join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        g(&origin, &["init", "-q"]);
+        std::fs::write(origin.join("a"), "a").unwrap();
+        g(&origin, &["add", "a"]);
+        g(&origin, &["commit", "-q", "-m", "base"]);
+        let made = |n: &str| {
+            let dir = wt.join("x/clones").join(n);
+            std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+            g(
+                &wt,
+                &[
+                    "clone",
+                    "-q",
+                    origin.to_str().unwrap(),
+                    dir.to_str().unwrap(),
+                ],
+            );
+            let url = "git@example.test:o/r.git";
+            g(&dir, &["remote", "set-url", "origin", url]);
+            dir
+        };
+        made("clean");
+        assert!(!kept("!! x/\n"));
+        // Many clones don't use up what the files may cost, and are limited by themselves.
+        let within = |repos| {
+            let budget = Budget {
+                entries: 100,
+                repos,
+            };
+            ignored_dirs_hold_local(&wt, &wt, "!! x/\n", budget)
+        };
+        assert_eq!(within(1), None);
+        assert_eq!(within(0), Some(IGNORED_TOO_BIG));
+        let second = made("clean-too");
+        assert_eq!(within(1), Some(IGNORED_TOO_BIG));
+        assert_eq!(within(2), None);
+        std::fs::remove_dir_all(second).unwrap();
+        type Change = (&'static str, fn(&Path));
+        let changes: [Change; 10] = [
+            ("untracked", |d| std::fs::write(d.join("new"), "n").unwrap()),
+            ("changed", |d| std::fs::write(d.join("a"), "b").unwrap()),
+            ("local-file", |d| {
+                std::fs::write(d.join(".git/info/exclude"), ".env\n").unwrap();
+                std::fs::write(d.join(".env"), "KEY=abc").unwrap();
+            }),
+            ("commit", |d| {
+                g(d, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+            }),
+            ("dropped-commit", |d| {
+                g(d, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+                g(d, &["reset", "-q", "--hard", "HEAD~1"]);
+            }),
+            ("stash", |d| {
+                std::fs::write(d.join("a"), "b").unwrap();
+                g(d, &["stash", "-q"]);
+            }),
+            ("tag", |d| {
+                g(d, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+                g(d, &["tag", "mine"]);
+                g(d, &["reset", "-q", "--hard", "HEAD~1"]);
+                g(d, &["reflog", "expire", "--expire=now", "--all"]);
+            }),
+            ("kept-ref", |d| {
+                g(d, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+                g(d, &["update-ref", "refs/pooltime/kept/x", "HEAD"]);
+                g(d, &["reset", "-q", "--hard", "HEAD~1"]);
+                g(d, &["reflog", "expire", "--expire=now", "--all"]);
+            }),
+            ("remote-on-this-disk", |d| {
+                g(d, &["remote", "set-url", "origin", "../../../origin"]);
+            }),
+            ("no-remote", |d| {
+                g(d, &["remote", "remove", "origin"]);
+            }),
+        ];
+        for (name, change) in changes {
+            let d = made(name);
+            change(&d);
+            assert!(kept("!! x/\n"), "{name}");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+        // Swift's package manager clones from its own copy on this disk, at a tag.
+        g(&origin, &["checkout", "-q", "--detach"]);
+        g(&origin, &["commit", "-q", "--allow-empty", "-m", "release"]);
+        g(&origin, &["tag", "1.0"]);
+        let package = wt.join("x/.build/checkouts/pkg");
+        std::fs::create_dir_all(package.parent().unwrap()).unwrap();
+        let to = package.to_str().unwrap();
+        g(&wt, &["clone", "-q", origin.to_str().unwrap(), to]);
+        g(&package, &["checkout", "-q", "1.0"]);
+        assert!(!kept("!! x/\n"));
+        std::fs::write(package.join("a"), "edited").unwrap();
+        assert!(kept("!! x/\n"));
+        g(&package, &["checkout", "-q", "a"]);
+        // One that git can't read, inside a repo with nothing of its own.
+        assert!(!kept("!! x/\n"));
+        let broken = made("broken");
+        g(&broken, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        std::fs::remove_dir_all(broken.join(".git/refs")).unwrap();
+        g(&wt, &["init", "-q"]);
+        g(
+            &wt,
+            &["remote", "add", "origin", "https://example.test/o/r.git"],
+        );
+        std::fs::write(wt.join(".git/info/exclude"), "*\n").unwrap();
+        assert!(kept("!! x/\n"));
+        std::fs::remove_dir_all(&broken).unwrap();
+        assert!(!kept("!! x/\n"));
+        std::fs::create_dir_all(wt.join("x/broken/.git")).unwrap();
+        assert!(kept("!! x/\n"));
+    }
+
+    #[test]
+    fn somebody_hears_of_what_a_move_left_behind() {
+        let now = SystemTime::now();
+        let locked = |why: Option<&str>| Worktree {
+            path: "/r/app/.claude/worktrees/w".into(),
+            claimed: false,
+            touched: Some(now - 2 * DAY),
+            locked: true,
+            lock_reason: why.map(str::to_owned),
+            ..safe()
+        };
+        let left = locked(Some(crate::fleet::agent::moves::git::LEFT_LOCK));
+        assert_eq!(abandoned(&left, false, now), [LEFT_BY_MOVE]);
+        assert_eq!(
+            keep_reasons(&left, false, Some(9 * DAY), &limits()),
+            [LEFT_BY_MOVE]
+        );
+        assert!(abandoned(&locked(None), false, now).is_empty());
+        assert!(abandoned(&locked(Some("on a usb disk")), false, now).is_empty());
+    }
+
+    #[test]
+    fn a_finished_subagents_landed_worktree_goes_after_hours() {
+        let landed = Worktree {
+            path: "/r/app/.claude/worktrees/agent-a834c138fe4670ddf".into(),
+            has_upstream: Some(false),
+            by: By::Subagent,
+            ..safe()
+        };
+        let hours = |h: u32| Some(DAY / 24 * h);
+        assert!(!keep_reasons(&landed, false, hours(2), &limits()).is_empty());
+        assert!(keep_reasons(&landed, false, hours(4), &limits()).is_empty());
+        // The session itself works with it, or its work hasn't landed.
+        let had = Worktree {
+            by: By::Session,
+            ..landed.clone()
+        };
+        assert!(!keep_reasons(&had, false, hours(4), &limits()).is_empty());
+        let not_landed = Worktree {
+            in_default: false,
+            merged: false,
+            unpushed: true,
+            ..landed
+        };
+        assert!(!keep_reasons(&not_landed, false, hours(47), &limits()).is_empty());
+        assert!(keep_reasons(&not_landed, false, hours(49), &limits()).is_empty());
+    }
+
+    #[test]
+    fn work_with_a_session_sitting_waits_days_and_what_a_done_one_landed_hours() {
+        let of = |by: By, landed: bool| Worktree {
+            path: "/r/app/.claude/worktrees/w".into(),
+            by,
+            in_default: landed,
+            merged: landed,
+            ..safe()
+        };
+        let wait = |wt: &Worktree| {
+            let goes = |h: &u32| keep_reasons(wt, false, Some(DAY / 24 * *h), &limits()).is_empty();
+            (0..24 * 40).find(goes)
+        };
+        assert_eq!(wait(&of(By::Session, false)), Some(72));
+        assert_eq!(wait(&of(By::Done, false)), Some(72));
+        assert_eq!(wait(&of(By::Session, true)), Some(24));
+        assert_eq!(wait(&of(By::Done, true)), Some(3));
+        // Nothing was done in it: that isn't work that landed.
+        let unused = Worktree {
+            own_commits: false,
+            ..of(By::Done, true)
+        };
+        assert_eq!(wait(&unused), Some(24));
+        // Made by hand somewhere else.
+        let by_hand = Worktree {
+            path: "/r/app-2".into(),
+            ..of(By::Session, false)
+        };
+        assert_eq!(wait(&by_hand), Some(30 * 24));
+    }
+
+    #[test]
+    fn gits_own_last_look_sees_new_files_whatever_the_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q"]);
+        g(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        g(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        let wt = repo.join("wt");
+        let to = wt.to_str().unwrap();
+        g(&repo, &["worktree", "add", "-q", to]);
+        std::fs::write(wt.join("new.md"), "x").unwrap();
+        assert!(!git_remove(&repo, to).unwrap().status.success());
+        assert!(wt.join("new.md").exists());
+        std::fs::remove_file(wt.join("new.md")).unwrap();
+        assert!(git_remove(&repo, to).unwrap().status.success());
+    }
+
+    #[test]
+    fn untracked_folders_too_big_to_search_count_as_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        for i in 0..5 {
+            std::fs::create_dir_all(wt.join(format!("a/{i}"))).unwrap();
+            std::fs::write(wt.join(format!("a/{i}/.DS_Store")), "x").unwrap();
+        }
+        let changed = |entries| {
+            let mut budget = Budget {
+                entries,
+                ..Budget::default()
+            };
+            uncommitted(wt, wt, "?? a/\n", &mut budget)
+        };
+        // 5 folders and 5 files.
+        assert!(!changed(10));
+        assert!(changed(9));
+    }
+
+    #[test]
     fn ignored_folders_too_big_to_search_say_so() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path();
         std::fs::create_dir_all(wt.join("target/a/b")).unwrap();
+        let entries = |entries| Budget {
+            entries,
+            ..Budget::default()
+        };
         for i in 0..5 {
             std::fs::write(wt.join(format!("target/a/b/{i}.o")), "x").unwrap();
         }
         // 2 folders and 5 files: a budget of 7 searches it all, 6 doesn't.
-        assert_eq!(ignored_dirs_hold_local(wt, "!! target/\n", 7), None);
         assert_eq!(
-            ignored_dirs_hold_local(wt, "!! target/\n", 6),
+            ignored_dirs_hold_local(wt, wt, "!! target/\n", entries(7)),
+            None
+        );
+        assert_eq!(
+            ignored_dirs_hold_local(wt, wt, "!! target/\n", entries(6)),
             Some(IGNORED_TOO_BIG)
         );
         // The budget spans every ignored folder.
         std::fs::create_dir_all(wt.join("build")).unwrap();
         std::fs::write(wt.join("build/out"), "x").unwrap();
         assert_eq!(
-            ignored_dirs_hold_local(wt, "!! target/\n!! build/\n", 7),
+            ignored_dirs_hold_local(wt, wt, "!! target/\n!! build/\n", entries(7)),
             Some(IGNORED_TOO_BIG)
         );
         let wtree = Worktree {
@@ -1064,6 +1987,7 @@ pub(crate) mod tests {
             "node_modules/",
             "build/out.env.txt",
             ".claude/settings.json",
+            "deploy/.env.example",
         ] {
             assert!(!is_local_file(drop), "{drop}");
         }

@@ -21,7 +21,7 @@ use crate::fleet::proto::{
 };
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::moves::{abort_refusal, new_move_id, MoveEvent, MoveRecord, SOURCE_AWAY};
-use crate::fleet::server::placement::{self, Target};
+use crate::fleet::server::placement::{self, Target, Work};
 
 #[derive(Deserialize)]
 struct MoveRequest {
@@ -33,6 +33,10 @@ struct MoveRequest {
     /// Only check the move: nothing is moved ([`crate::fleet::proto::server_capability::MOVE_CHECK`]).
     #[serde(default)]
     check: bool,
+    /// What the session will do there (`light` or `build`), for the machine placement picks.
+    /// Absent: `light` for an automated one or an assistant, else as its project's weight says.
+    #[serde(default)]
+    work: Option<Work>,
 }
 
 fn conflict(m: impl Into<String>) -> ApiError {
@@ -90,7 +94,7 @@ pub(super) async fn request(
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
     let req: MoveRequest = json_body(&body, r#"{"to": "mini-1" | "@remote" | "@local" | ""}"#)?;
-    let (id, to) = start_move(&state, &session_id, &req.to, req.force, req.check)?;
+    let (id, to) = start_move(&state, &session_id, &req.to, req.force, req.check, req.work)?;
     if req.check {
         // Held until the answer is built: a caller gone before then aborts it.
         let (rec, _guard) = state
@@ -116,11 +120,13 @@ pub(crate) fn start_move(
     to: &str,
     force: bool,
     check_only: bool,
+    work: Option<Work>,
 ) -> Result<(String, String), ApiError> {
     let req = MoveRequest {
         to: to.to_owned(),
         force,
         check: check_only,
+        work,
     };
     let session_id = session_id.to_owned();
     let rec = {
@@ -158,7 +164,15 @@ pub(crate) fn start_move(
                             .as_deref()
                             .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
                 };
-                match reg.place_among(&repo, requested, &movers, now, &allowed) {
+                // As the machine reported it: the row views see has no board's `manages`.
+                let is_light =
+                    (source.sessions.iter()).any(|s| s.is(&session_id) && reg.is_light(s));
+                let work = req.work.unwrap_or(if is_light {
+                    Work::Light
+                } else {
+                    Work::ByProject
+                });
+                match reg.place_among(&repo, requested, work, &movers, now, &allowed) {
                     Ok(p) => p.machine,
                     Err(e) => {
                         let at = match requested {
@@ -249,6 +263,20 @@ pub(crate) fn start_move(
         );
         rec.rsync = rsync;
         rec.tree = true;
+        let tuned = session.model_info.and_then(|m| m.tuned);
+        if let Some(t) = tuned.filter(|t| t.failed.is_none()) {
+            if !reg.has_capability(&rec.to, capability::TUNE) {
+                rec.findings.push(CheckFinding::note(
+                    CheckKind::Agent,
+                    format!(
+                        "fleet_tune's choice for it ({}) ends with the move: {}'s pooltime is too \
+                         old for it",
+                        crate::fleet::claude::tune::words(t.model.as_deref(), t.effort.as_deref()),
+                        rec.to
+                    ),
+                ));
+            }
+        }
         // The commits go with git. The routes trust allows are what the check probes (the
         // target fetching from the source, the source pushing into the target when it has the
         // repo); the way is what the check found, never trust alone.

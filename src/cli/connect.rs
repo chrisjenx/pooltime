@@ -111,19 +111,7 @@ pub async fn connect(
         )
         .await?;
     print_profiles("connected", &v["profiles"]);
-    // Connected here now: no longer pointed at a remote pool.
-    forget_remote(paths, &v["profiles"])?;
     Ok(0)
-}
-
-/// Forget the remote records of the profiles in a connect/disconnect answer.
-fn forget_remote(paths: &Paths, list: &Value) -> anyhow::Result<()> {
-    for p in list.as_array().into_iter().flatten() {
-        if let Some(id) = p["id"].as_str() {
-            remote::forget(paths, id)?;
-        }
-    }
-    Ok(())
 }
 
 pub async fn disconnect(paths: &Paths, profiles: Vec<String>) -> anyhow::Result<i32> {
@@ -169,7 +157,6 @@ pub async fn disconnect(paths: &Paths, profiles: Vec<String>) -> anyhow::Result<
                 .post("/api/v1/profiles/disconnect", json!({ "profiles": names }))
                 .await?;
             print_profiles("disconnected", &v["profiles"]);
-            forget_remote(paths, &v["profiles"])?;
             return Ok(0);
         }
         client::Located::Absent { addr, probe } => eprintln!(
@@ -187,9 +174,7 @@ pub async fn disconnect(paths: &Paths, profiles: Vec<String>) -> anyhow::Result<
         resolve_profiles(&names, &cfg.profiles).map_err(anyhow::Error::msg)?
     };
     let outcomes = crate::claude_code::disconnect(paths, &targets)?;
-    let list = profiles_json(&targets, &outcomes);
-    print_profiles("disconnected", &list);
-    forget_remote(paths, &list)?;
+    print_profiles("disconnected", &profiles_json(&targets, &outcomes));
     Ok(0)
 }
 
@@ -370,16 +355,11 @@ async fn route_local(
         names
     };
     let code = connect(paths, names, false, opts.statusline, opts.mcp).await?;
-    if code == 0 {
-        for p in targets {
-            remote::forget(paths, &p.id)?;
-        }
-        if !opts.mcp {
-            println!(
-                "note: the MCP server is not registered again; add --mcp to register it (a \
-                 switch to a remote pool removed it)"
-            );
-        }
+    if code == 0 && !opts.mcp {
+        println!(
+            "note: the MCP server is not registered again; add --mcp to register it (a switch to \
+             a remote pool removed it)"
+        );
     }
     Ok(code)
 }
@@ -596,7 +576,7 @@ async fn route_remote(
         if !managed {
             println!(
                 "Accounts, sign-ins and the dashboard unlock are managed on that machine. {}",
-                client::setup_remote_hint(url)
+                client::setup_remote_hint(paths, url)
             );
         }
     }

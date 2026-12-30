@@ -26,6 +26,7 @@ use tokio::time::Instant as TokioInstant;
 
 use super::AnthropicProvider;
 use crate::accounts::AccountStatus;
+use crate::models::CODEX_EFFORTS;
 use crate::providers::ProviderId;
 use crate::upstream::{join_url, Limits};
 
@@ -248,6 +249,12 @@ fn to_row(raw: &Value) -> Option<Value> {
     if let Some(n) = raw.get("max_input_tokens").and_then(Value::as_u64) {
         row.insert("max_input_tokens".into(), json!(n));
     }
+    // The levels it takes an effort of; left out when it doesn't say.
+    if let Some(effort) = raw["capabilities"]["effort"].as_object() {
+        let takes = |e: &&&str| effort.get(**e).is_some_and(|l| l["supported"] == true);
+        let levels: Vec<&str> = CODEX_EFFORTS.iter().filter(takes).copied().collect();
+        row.insert("supported_efforts".into(), json!(levels));
+    }
     Some(Value::Object(row))
 }
 
@@ -259,7 +266,8 @@ mod tests {
     fn rows_keep_known_fields_and_drop_malformed_entries() {
         let rows = parse_models(
             r#"{"data":[
-                {"type":"model","id":"claude-a","display_name":"A","created_at":"2026-08-28T00:00:00Z","max_input_tokens":1000000,"extra":1},
+                {"type":"model","id":"claude-a","display_name":"A","created_at":"2026-08-28T00:00:00Z","max_input_tokens":1000000,"extra":1,
+                 "capabilities":{"effort":{"supported":true,"low":{"supported":true},"max":{"supported":true},"xhigh":{"supported":false}}}},
                 {"id":"claude-b","created_at":"not a date"},
                 {"id":""}, {"id":5}, {"display_name":"no id"}, 7
             ]}"#,
@@ -269,7 +277,8 @@ mod tests {
         assert_eq!(
             rows[0],
             json!({"id":"claude-a","object":"model","created":1787875200,
-                   "owned_by":ANTHROPIC_OWNER,"display_name":"A","max_input_tokens":1000000})
+                   "owned_by":ANTHROPIC_OWNER,"display_name":"A","max_input_tokens":1000000,
+                   "supported_efforts":["low","max"]})
         );
         assert_eq!(
             rows[1],

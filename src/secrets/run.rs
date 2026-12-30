@@ -420,25 +420,31 @@ mod tests {
         CHILD.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
         FORWARD_INT.store(interrupts, Ordering::SeqCst);
-        std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap()
+        let mut c = std::process::Command::new("/bin/sleep");
+        c.arg("30");
+        // Tests started with `&` by a script ignore SIGINT, and their children with them.
+        // SAFETY: signal(2) is async-signal-safe.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut c, || {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        c.spawn().unwrap()
     }
 
-    /// The signal that ended `child` within a second, or None if it is still running after
-    /// 300 ms (then it is killed).
+    /// The signal that ended `child`, however long that takes; None when it ran to its end.
     fn ended_by(mut child: std::process::Child) -> Option<i32> {
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_millis(300) {
-            if let Some(status) = child.try_wait().unwrap() {
-                return status.signal();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        child.kill().unwrap();
-        child.wait().unwrap();
-        None
+        child.wait().unwrap().signal()
+    }
+
+    /// `child` still runs a moment after a signal that must not reach it (then it is killed).
+    fn runs_on(mut child: std::process::Child) -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let on = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        on
     }
 
     #[test]
@@ -463,7 +469,7 @@ mod tests {
         let child = sleeper(false);
         started(child.id() as i32);
         forward(libc::SIGINT);
-        assert_eq!(ended_by(child), None);
+        assert!(runs_on(child));
         CHILD.store(0, Ordering::SeqCst);
     }
 

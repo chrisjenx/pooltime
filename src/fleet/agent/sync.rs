@@ -240,6 +240,8 @@ pub struct Engine {
     keys_gen: u64,
     /// Failed tries at applying a server change, by path.
     failures: HashMap<String, u32>,
+    /// The last `apply` was skipped because a command holds the lock on agent.toml: not a failed try.
+    lock_busy: std::sync::atomic::AtomicBool,
     /// This pass may spread what the guards would hold back ([`CONFIRM_FILE`]).
     confirmed: bool,
     pub status: ShareStatus,
@@ -285,6 +287,7 @@ impl Engine {
             read_cache: RefCell::new(HashMap::new()),
             keys_gen: 0,
             failures: HashMap::new(),
+            lock_busy: std::sync::atomic::AtomicBool::new(false),
             confirmed: false,
         })
     }
@@ -1802,6 +1805,16 @@ impl Engine {
         err: Option<anyhow::Error>,
         retry_from: &mut Option<u64>,
     ) {
+        // Skipped for a command that holds the lock on agent.toml: asked for again next pass, and no try used up,
+        // however long it takes (giving up would leave this machine with colours it never agreed on).
+        if err.is_none()
+            && self
+                .lock_busy
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            *retry_from = Some(retry_from.map_or(seq, |s| s.min(seq)));
+            return;
+        }
         if let Some(e) = err {
             self.status.problems.push(format!("{path}: {e:#}"));
         }
@@ -1993,6 +2006,8 @@ impl Engine {
     /// Write (or delete) the server's copy here, unless the file changed since it was read
     /// (`loc`): false when skipped, so a later pass takes it.
     fn apply(&self, place: &Place, rf: &SyncFile, loc: Option<&Local>) -> Result<bool> {
+        self.lock_busy
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let expect = loc.and_then(|l| l.raw_sha.clone());
         let body = if rf.deleted {
             None
@@ -2145,6 +2160,23 @@ impl Engine {
                 };
                 let colors = super::colors::from_shared(&b, &self.home)?;
                 let file = self.file_of(place);
+                // A command that changes agent.toml holds this: the agent never waits for it. Skipped, as for
+                // a file that changed since it was read, and tried again at a later pass.
+                let _held = match file.parent().filter(|_| file.exists()) {
+                    Some(dir) => match super::config::AgentConfig::try_lock(dir)? {
+                        Some(lock) => Some(lock),
+                        None => {
+                            self.lock_busy
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(false);
+                        }
+                    },
+                    None => None,
+                };
+                // Nothing here may stay readable by others: the file holds the machine's token.
+                if file.exists() {
+                    crate::fsutil::ensure_mode(&file, 0o600)?;
+                }
                 guarded_write(&file, &expect, |cur| {
                     // No agent.toml: not an agent's folder; nothing to write into.
                     let Some(cur) = cur else { return Ok(None) };

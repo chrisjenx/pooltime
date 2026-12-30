@@ -7,7 +7,7 @@ one terminal, the way `claude agents` shows one machine's sessions.
 
 ## What it is
 
-Fleet mode adds three commands. Each is opt-in; nothing fleet-related runs, listens or writes files
+Fleet mode adds four commands. Each is opt-in; nothing fleet-related runs, listens or writes files
 until you run one of them.
 
 | Command | Runs on | Does |
@@ -15,6 +15,7 @@ until you run one of them.
 | `pooltime server` | one host | the fleet server: knows every machine and session, places new sessions, hands out join codes |
 | `pooltime agent` | every machine that runs sessions | reports this machine's Claude Code sessions and load; runs the server's commands (start, stop, remove, pin, rename, reorder, reply, rewind, move) |
 | `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
+| `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine, `move` and `respawn` act on sessions |
 
 One machine can be server, agent and view at once.
 
@@ -102,7 +103,9 @@ pool's host).
   `..` segment: a percent-encoded path is refused, at the relay and again at the server, so no
   encoding can reach anything else. On loopback the relay adds well under a millisecond per
   request.
-- **Who may use it.** The server route takes machine tokens only (views and admins are refused).
+- **Who may use it.** The server route takes machine tokens (views and admins are refused) and
+  [client keys](remote-access.md#client-keys-for-ci-and-scripts), for programs outside the fleet:
+  those reach `/v1/*` and the probe, not `/health`, and their answers don't name the account.
   The relay itself checks no key: it passes on the key Claude Code sends (`ANTHROPIC_AUTH_TOKEN`:
   the machine's own pool key from `agent join`, or the pool's `proxy_key` that `agent setup`
   wrote), and the pool checks it exactly as before, so a request without it is refused and the
@@ -214,8 +217,10 @@ space that keeps it out of shell history where the shell ignores such lines. The
 sets the machine's own `user@hostname`, and `add-machine` warns). On a machine that
 isn't `--role light` the script also turns [config sync through the fleet server](#through-the-fleet-server)
 on as a joining machine and has the server's [secrets](#secrets-for-mcp-servers) put into the
-profile it set up; `--no-share` and `--no-secrets` leave either off (`--no-secrets` also writes
-`fleet_login = false`, so the machine keeps its own [Bitwarden login](secrets.md)), and `add-machine` says which
+profile it set up. On a Mac, a light one too, it first asks whether the machine may use the fleet's
+secrets, which also brings the fleet's [Bitwarden login](secrets.md); a no leaves both off.
+`--no-share` and `--no-secrets` leave either off without asking (`--no-secrets` also writes
+`fleet_login = false`), and `add-machine` says which
 the script will do. Each is decided once per machine: running the script again never turns on
 what was left off then or turned off since (`agent share --off`). Only an unused,
 unexpired machine code opens that URL; fetching does not use it up, and anything else gets a bare 404.
@@ -254,7 +259,8 @@ code) for the app to scan, or paste the code. Sessions work with any view. Chat 
 the app need an `--admin` view and a server that runs inside `pooltime serve` with
 `[fleet] enabled = true` (above): they go through the server's pool passthrough
 (`/fleet/v1/pool/v1/messages`, `/fleet/v1/pool/v1/models`, `/fleet/v1/pool/api/v1/status`), which a
-standalone `pooltime server run` does not have. The journal records chat requests with the client
+standalone `pooltime server run` does not have. `pooltime keys` uses it too
+(`/fleet/v1/pool/api/v1/keys`). The journal records chat requests with the client
 `view:NAME`.
 
 ### 2. Each agent
@@ -282,29 +288,33 @@ other hard links is refused. The folder it is in is resolved once, when the file
 the agent goes by that folder from then on, so a link on the way that is repointed later changes
 nothing.
 
-`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
+`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts, except `--fleet-login` (within a minute), `--own-worktrees` and `--prompt-answers` (see [Entering a worktree without asking](#entering-a-worktree-without-asking) and [Allow and Deny from a view](#allow-and-deny-from-a-view)).
 
 `pooltime secrets setup` is optional on a fleet Mac: once the fleet server has the Bitwarden
 login for [deploy keys](secrets.md) (`pooltime server secrets-login set`, or
-`pooltime secrets share` from a machine that has it), every macOS machine's agent but a `light`
-one's saves it within a minute, and the setup script installs `bw`. See
+`pooltime secrets share` from a machine that has it), the agent of
+every Mac that may use the fleet's secrets saves it within a minute. Setup asks you that, and
+installs `bw` on a yes. See
 [Deploying from any machine](#deploying-from-any-machine-pooltime-secrets).
 
 | Flag | Meaning |
 |---|---|
-| `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos are cleaned up automatically |
-| `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
+| `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos' worktrees are removed automatically |
+| `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos' worktrees are removed automatically |
 | `--ssh [USER@]HOST` | how a view on another machine reaches this one over ssh. Only needed when this machine runs a pooltime older than the attach relay (see [Opening a session](#opening-a-session)) and for `pooltime fleet onboard`; a current agent opens sessions through the fleet server with no ssh |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
-| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (set `--claude-config-dir` too: the [Assistant](#profiles-are-separate-tenants) needs it) |
+| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (name the folder it uses with `--claude-config-dir` too) |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
-| `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
+| `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (one with too little memory for builds). [Light sessions](#a-light-machine) go to a light machine while it has room; sessions that build stay off it. See [Placement](#placement-and-resources) |
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
 | `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
+| `--fleet-login on\|off\|auto` | take the fleet server's Bitwarden login, which `pooltime secrets` needs (`on`), or keep whatever login is here (`off`). `auto` (the default): every Mac but a `light` one and one set up without secrets. See [Deploy keys](secrets.md) |
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
 | `--project-color PROJECT=COLOR` | the colour new sessions in a repo (its folder, or its remote like `github.com/acme/app`) or in any other folder get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by project](#default-colours-by-project) |
+| `--own-worktrees off\|all\|OWNER/REPO[,...]` | answer yes when a session enters a worktree of its own project: `off`, `all` (every project on the machine) or a list of GitHub projects (replaces the list). Counts from the next prompt on, with no restart. See [Entering a worktree without asking](#entering-a-worktree-without-asking) |
+| `--prompt-answers on\|off` | let a view allow or deny a permission prompt. Off counts from the next prompt on; on counts at once if the agent was started with it on, otherwise after a restart. See [Allow and Deny from a view](#allow-and-deny-from-a-view) |
 
 A session refuses to start in a folder whose Claude Code trust prompt nobody accepted.
 `pooltime agent trust NAME ...` (or `--all` for every `--repo`) accepts it for each repo in every
@@ -331,8 +341,8 @@ started with a `--settings` of its own. To keep a server off, name it in `disabl
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
 pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
 inference from the default profile's `settings.json`, and that the default profile's id is one the
-other machines serve. It warns when no [Assistant](#profiles-are-separate-tenants) run can work in a profile
-because of its settings or the `claude` command. On a machine that isn't `light` it warns when config sync is off or secrets
+other machines serve. It warns when [waiting shells](#sessions-that-need-you-while-they-work) can't be checked in a
+profile because of its settings or the `claude` command. On a machine that isn't `light` it warns when config sync is off or secrets
 go nowhere (or into another profile than the default); it says whether the
 [pool's MCP](#the-pools-mcp-server-on-every-machine) is set up here or why not, and names (never the
 values) the MCP servers [kept on this machine](#mcp-servers-kept-on-one-machine) because they hold a
@@ -499,23 +509,33 @@ auto_update = true                # agent set --auto-update: keep pooltime on th
 enabled = true                    # automatic cleanup on or off
 mode = "on"                       # on | report (plan and log only, delete nothing) | off
 off = []                          # cleaners turned off here: worktrees, build-output, caches,
-                                  # session-folders, temp-folders
+                                  # session-folders, temp-folders, processes, conversations
 report_only = []                  # cleaners that only plan and log here
-worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
+every_repo = true                 # worktrees of every project here, not only the --repo ones
+unclaimed_hours = 3               # how long a worktree that no session has sits untouched before removal
+worktree_idle_hours = 24          # ... a merged one that a session still has
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
 local_days = 30                   # ... one with commits only on its local branch (backup ref first)
+stale_days = 3                    # ... but one in a .claude/worktrees/ never longer than this
 subagent_days = 2                 # ... a subagent's never-pushed worktree (backup ref first)
 merged_settle_minutes = 30        # a finished session whose PR merged loses its worktree after this
 gh = true                         # ask gh whether a PR merged at exactly the worktree's HEAD
 interval_minutes = 30             # how often the cleanup runs
 build_output = true               # delete target/ and build/ of merged, clean, idle worktrees
+build_output_hours = 0            # ... of the others too, once nothing wrote to them this long (0: off)
 builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Safe worktree auto-clean)
+keep_free_percent = 50            # with less of the disk free, old builds and caches go (0: off)
+old_days = 3                      # ... once nothing wrote to them this long (at least 1)
 sessions_root = "~/pooltime-sessions"  # folders of sessions with no project (@home)
 folder_finished_days = 7          # a no-project folder goes to the trash this long after its session finished
 folder_trash_days = 2             # and is deleted from the trash this much later
 temp_folders = "on"               # delete old leftovers in $TMPDIR and /tmp; "report" (log only), "off"
 temp_days = 7                     # a leftover there is old once nothing in it changed this long
 temp_repo_days = 30               # ... one that holds a git repository with no remote (0: keep them)
+conversation_extras_days = 1      # a session on no list any more, untouched this long: its subagents'
+                                  # conversations and tool output in files go (0: keep them)
+conversation_days = 7             # ... and its conversation after this long (0: keep it); its text is kept
+conversation_text_days = 365      # ... for this long (0: for good)
 
 [rewind]                          # see "Rewinding a session"
 enabled = true                    # false: refuse rewinds on this machine
@@ -525,6 +545,9 @@ any_claude_version = false        # true: try on Claude Code versions outside th
 enabled = true                    # false: respawn sessions only when asked
 idle_minutes = 10                 # how long a session must have done nothing
 
+[resume]                          # see "After a reboot or a power cut"
+enabled = true                    # false: after a restart sessions stay asleep until a message
+
 [uploads]                         # see "Uploads from the phone app"
 enabled = true                    # false: take no uploads (the app offers no File for this machine)
 
@@ -533,6 +556,13 @@ enabled = true                    # false: not offered here; views then use ssh 
 
 [dialogs]                         # see "Each question of a dialog its own answer"
 answers = true                    # false: an answer from a view goes as one text, for all questions
+
+[prompts]                         # see "Entering a worktree without asking"
+own_worktrees = false             # true: entering a worktree of the same project needs no yes, in
+                                  # any project; ["owner/repo"]: in these GitHub projects
+                                  # (`pooltime agent set --own-worktrees off|all|OWNER/REPO,...`)
+answers = false                   # true: a view can allow or deny a prompt, see "Allow and Deny from a view"
+                                  # (`pooltime agent set --prompt-answers on|off`)
 
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
@@ -554,6 +584,33 @@ path = "~/Library/Caches/some-tool"
 max_gb = 20
 ```
 
+#### Renaming a machine
+
+From an admin view, while the machine goes on working:
+
+```sh
+pooltime fleet rename-machine mini-1 studio-1
+```
+
+- **What stays:** its sessions with their conversations, pins, order, tags, flags and schedules, its
+  token and pool key, and the settings in its `agent.toml`, the [secrets](#secrets-for-mcp-servers) meant for it and what it may adopt,
+  and the [cleanup times the server sets for it](#cleanup-times-from-the-fleet-server)
+  (if it has none, any already set for the new name count).
+- **What happens:** the server uses the new name at once. The agent reads it in the answer to its next
+  report, writes it into `agent.toml` and restarts when no command, move or SSH connection would be
+  cut off (6 hours later at the latest). Until then it goes by the old name, which the server still
+  takes, and so does an agent too old to know of renaming, or one that is offline now.
+- **Refused** while a session moves to or from it, and for a name another machine has.
+- **By hand:** the command names the machines whose [`[shell] allow_from`](#ssh-to-any-fleet-machine)
+  has the old name; change it there. `pooltime ssh` and `NAME.pooltime` take only the new name from then
+  on, also in scripts and `~/.ssh/config` entries of your own; the host key stays. A session open in a
+  view may have to be opened again. The phone app asks again whether the machine's HTML pages may run
+  scripts.
+- The machine's own hostname is not pooltime's: it neither reads nor changes it.
+- **With the [Ansible role](fleet-rollout.md)**, rename first. Change the inventory once `pooltime agent
+  doctor` on the machine says `agent.toml: machine` with the new name, and don't run the playbook on it in
+  between: with a name `agent.toml` doesn't have it joins the machine anew.
+
 ### 3. A view
 
 ```sh
@@ -564,6 +621,23 @@ pooltime view
 
 `pooltime view --json` prints the fleet snapshot (machines and sessions) as JSON and exits. It
 shows the same profile's sessions as the view would (below).
+
+An open view starts itself again when pooltime is upgraded under it (by a release; not a
+build of your own): in the same terminal, with the same cursor, folds and find, and only while you are at the
+list with nothing typed, open or being sent, and no file of a session read in the browser for 10 minutes. The box of a
+[permission prompt](#allow-and-deny-from-a-view) holds it back while you are in it, or an answer isn't confirmed; after
+the change you read the prompt anew. A session you have open stays open; the view follows once you leave
+it. When the new version can't take over, the header says that it is installed: reopen the view.
+
+A view follows the fleet over `GET /fleet/v1/events`: Server-Sent Events, each a `snapshot` with the
+whole list, sent on every change (at most every 250 ms). `?encoding=zstd` asks for the stream
+compressed (`Content-Encoding: zstd`): one zstd frame for the whole stream, flushed after each event,
+so a list costs little more than what changed since the one before (about 3 KB instead of 325 KB on
+a busy fleet). Without it, or with an encoding the server doesn't know, the stream is plain, as from
+an older server, so look at the answer's `Content-Encoding`. `Accept-Encoding` alone changes nothing:
+phones and proxies send it on their own. The phone app reads the plain stream. A view that can't read
+the compressed one, because a proxy changed it, asks for the plain one instead. A compressed stream
+takes about 8 MB of memory at each end.
 
 Scripts (smoke tests, an Ansible verify step) can drive sessions without the TUI, through the
 same fleet API:
@@ -651,7 +725,8 @@ all profiles, then each profile the fleet knows, then all again.
 - **Machines**: each machine's load, available memory (cached files count as free), "memory pressure"
   in amber while the machine is short of memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
-  the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
+  the state of its shared Claude files. With less than half of the disk free it also says what takes
+  the space: what pooltime clears by itself, and what it keeps and only you can delete. `Esc` goes back to the list. You can still type a task here.
 
 Sessions tagged [automated](#automated-sessions-fleet_tag) list in one Automated group, after the
 others and folded at first, in the State and Folder screens. They stay there while they wait for an
@@ -685,6 +760,76 @@ them as load. Agents that report no activity (older ones) are grouped by state a
 `s:idle` and `s:scheduled` in the find box filter on the new groups; `s:working` matches only
 the Working group. The phone app groups and counts sessions the same way.
 
+### After a reboot or a power cut
+
+When a machine comes back after a reboot, a power cut or a crash, its sessions go on by themselves with
+what they were doing. A planned shutdown is the same to them. This is on by default; `pooltime agent set
+--auto-resume off` (`[resume] enabled = false`) leaves them asleep on that machine until a message wakes
+them.
+
+| What the session was at | What happens |
+|---|---|
+| in the middle of a turn, or something it had started in the background still ran | started with its conversation and one message (below), and goes on |
+| at a question dialog, a plan or a permission prompt, or it had asked something in its text | started and told that nobody answered; it asks the same again |
+| a wake-up or schedule to come | started without a message: that arms them again |
+| a wake-up or schedule that fell due while the machine was down | told to do it now, once, however often it was missed |
+| finished or idle | left asleep, as it was |
+| stopped or removed, moved away, or its folder is gone | left |
+| an assistant that a keeper of its own starts on this machine (`assistant keep`) | left to that, so that it isn't started twice |
+
+The message says when the machine went down and came back, and that every process the session had is
+gone (background commands, watchers, dev servers, emulators, subagents), with the commands pooltime
+knows of. It asks the session to look at how things stand first, and to check whether a command that was
+cut off took effect before it repeats one: a push, a merge, a deploy, a migration.
+
+**How it knows.** The agent writes down what each session with a process is at, with every change and
+every 20 seconds (`running.json` in its folder), so nothing depends on a clean shutdown. When it starts
+and finds the processes gone, it reads each session's job file and the end of its conversation, decides,
+and keeps that in `resumes.json`: a second power cut in the middle goes on from there. What was decided stays
+decided when only the agent starts again.
+
+**Only the processes ended**, and the machine stayed up (a logout, a crash of Claude Code's service): a
+session that was cut off at work while the agent was away too goes on the same way, and is told so. One
+that ended by itself, as idle sessions do, stays asleep, and so does one at a question that can still be
+answered. After an update of the agent the processes are all there, and nothing happens.
+
+**One after the other.** They start once the fleet server answers, 5 seconds apart: turns first, then
+questions, then schedules.
+
+**Never twice.** A message goes the way of a reply. A session that somebody's message started
+meanwhile gets it into the process it has, and is told that what was written to it since counts more; one
+that has come to its end by then, or that Claude Code brought back by itself, is left alone. When
+the agent ends while it sends, the conversation tells the next one whether the message arrived.
+
+**Giving up.** A session that goes down again within 15 minutes of its start, with the machine or alone, is
+started 3 times in all, and then left. A message still starts it.
+
+**Turned off** while some are still to come: they stay asleep, also when it is turned on again later.
+
+**Where it shows.** The machines screen of `pooltime view` and the machines in the phone app have a line under
+the machine: `restarted 7h ago, down 7m · 5 of 5 sessions resumed · 8 others idle or done`. It counts those
+that had something to go on with, and goes after a day. A session that did not resume is named there, with what
+it was at, why it didn't, and what to do; the view says so above its list too, and the app in its title. That stays
+until it runs again or is removed, a week at most. After another restart only those that were given up are still
+named. While resuming is turned off nothing is shown.
+
+`pooltime agent doctor` on the machine says what came of the last restart (how many resumed, how many were
+left and why) and names each session that should have resumed and did not, and `logs/fleet-agent.log` has a line for each session.
+
+A one-shot kept in the project's `.claude/scheduled_tasks.json` (`durable`) that was missed is Claude
+Code's own to raise: it asks you whether to run it.
+
+**What a Mac needs** to come back with nobody there; the doctor warns of what is missing on a `remote`
+machine:
+
+- *Power:* `sudo pmset -a autorestart 1`, or a desktop Mac stays off after a power cut. Off by default.
+- *FileVault off*, or somebody has to unlock the disk after every restart
+  ([Headless machines](#headless-machines)).
+- *Automatic login* (System Settings, Users & Groups), or the agent installed with `--headless`: the
+  usual service starts only once somebody is logged in.
+
+On Linux the agent's unit needs lingering (`loginctl enable-linger`), which `--headless` turns on.
+
 ### Sessions that need you while they work
 
 A session can need something only you can do while it carries on with other work: plug in a phone, add
@@ -708,11 +853,31 @@ goes back to its group by itself. If it stays, or was wrong, press `Opt+D`. The 
 take it back` for 5 seconds, then the dismissal is sent. Quitting or opening the session sends it
 at once. The session isn't told: reply to it for that. Dismissing doesn't answer a question the session also
 asks, and works while its machine is offline. The
-[phone app](mobile.md#sessions-that-need-you) has the same flags, and on the Assistant's pages they are
-[to-dos](#in-pooltime-view).
+[phone app](mobile.md#sessions-that-need-you) has the same flags.
 
 The phone gets one push for a new flag, and up to three reminders, only while the session has nothing else to do
 ([push.md](push.md#flags-and-news)).
+
+### What a session last told you
+
+An agent tells you something with Claude Code's `PushNotification` tool ([push.md](push.md#flags-and-news)). That
+is then the text of its session's row, bright, on up to two lines, until you have seen it:
+
+```
+  Working
+  ✻ search index   waiting on 2 subagents · Half of the index is rebuilt                  mini-2   1h
+  ✻ photo upload   The test build is on your phone, you can try it now                    mini-1  50m
+```
+
+A question, a flag or anything else the row has to say keeps its first line, and the news goes under it. The header
+counts the sessions with news you have not seen (`2 news`), offline ones too, but no automated ones. The peek (`Space`)
+has all of it. While a session is open, the news of another shows on its bottom row, after that session's name, and its
+own without one; one at a time.
+
+It counts as seen when you open its session, or when all of it was on screen, in the window you use, and you press a
+key there 5 seconds or more after it came up. Another session's text that is cut (`…`) never counts: after such a
+key, there or in the list, it is off the bottom row, and it stays bright in the list. Once seen it is grey, on one line, in every view and the app, and no phone gets
+it. It makes way for something newer: a question, a flag, other news, the session's result, or your next prompt.
 
 A session shows one flag at a time: its agent's first, then a waiting shell's. An agent can raise a
 dismissed flag again. A shell's stays away for that shell. When the agent's is settled, replaced or dismissed,
@@ -743,7 +908,7 @@ whether it waits for something only you can do. Only a sure yes raises a flag. A
 deploy, a server, a tunnel, a timer or another session is a no.
 
 - **It runs** as `claude -p` in the session's own profile, with no tools, one check at a time. It counts in the pool's
-  usage, also with the Assistant off. A check that fails is tried twice more, 5 minutes apart.
+  usage, as the project `pooltime-assistant`. A check that fails is tried twice more, 5 minutes apart.
 - **The model reads** the shell's command and its description, the start of the script it runs (8 KB), and what the
   session said last (4 KB).
 - **Masked** first: in the command and the script, values given to names like `API_KEY` or `password`, `Authorization` and
@@ -763,6 +928,298 @@ deploy, a server, a tunnel, a timer or another session is a no.
 `{"dismiss": true}` (view token) dismisses the flag that shows. Add `"since": <the flag's>` to name it: when
 another flag shows by then, or none, nothing changes and the answer is still 200.
 
+### Entering a worktree without asking
+
+Claude Code asks before a session or its subagent enters a worktree that it "can't confirm as its own", such as one
+in another worktree's `.claude/worktrees/`. The session stands still until you answer. To have that question
+answered with yes on a machine, set this in its `agent.toml`:
+
+```toml
+[prompts]
+own_worktrees = ["acme/shop"]     # in these GitHub projects; true: in every project on the machine
+```
+
+A project is the one that `origin` of its main checkout names. A session can change that in its own repository, so the
+list is a convenience and no guard against a session that does. A repository whose name starts with a dot, such as
+`.github`, can't be listed. It is off until you set it, and a change counts from the
+next prompt on, without a restart. `pooltime agent doctor` says what it covers, and names what is no project.
+`pooltime agent set --own-worktrees off|all|OWNER/REPO[,OWNER/REPO...]` sets it (a list replaces the one there; it
+refuses what is no project). With no other setting beside it, the rest of the file stays as it is, its comments too,
+but for two things: a comment inside a multi-line list, and CRLF line ends, which become LF.
+
+**What you give up.** Entering a worktree gives the session write access there and loads that folder's `CLAUDE.md`,
+settings and hooks. A stranger's pull request that somebody checked out is a worktree of your project, too: with this
+on, a session enters it, and takes its files for the project's own, without a word to you. So name only projects whose
+worktrees hold code you trust.
+
+The pooltime plugin's hook gives the answer, for that one time, and only when all of this holds:
+
+- The call names an existing folder by its full path, and nothing else. (A call without a path makes a new worktree.)
+  A path through a link doesn't count, nor one with `..` or with characters that don't show.
+- The folder lies in `.claude/worktrees/` of the project's main checkout, or in another worktree there.
+- Git lists it as a worktree of the repository that the session works in and was started in, and the folder still
+  belongs to that repository.
+- The folder the session is in belongs to the main checkout, or to a worktree that the repository itself lists in
+  `.claude/worktrees/` of the main checkout or of another such worktree.
+- The folder the session was started in is the top of one of these. A session started in a subfolder, or in a worktree
+  somewhere else, keeps its prompt, and so does one started in another project that is checked out inside this one.
+  One exception is a clone right in this project's `.claude/worktrees/` that has git list it as a worktree here (a
+  session in it can do that): it can't be told from one. Another is a session that moves this project's whole checkout
+  to where it was started itself, and repairs git's list.
+
+In any other case the prompt stays as it is, for you: also when git is missing, fails or takes over 5 s, when the
+settings can't be read, and in the `dontAsk` mode, where Claude Code refuses instead of asking.
+
+It is no guard against a project you trusted: the settings of one can set `POOLTIME_HOME` or `PATH` for the hook, and so
+turn this on, as they could bring a hook of their own that says yes.
+
+It needs the pooltime plugin in the profile. A session that runs already gets the hook once it is restarted or you type
+`/reload-plugins` there.
+
+### Allow and Deny from a view
+
+A session that asks for a permission stands still until somebody answers. With this in the `agent.toml` of its
+machine, and the agent restarted, the owner's views can answer without opening the session:
+
+```toml
+[prompts]
+answers = true
+```
+
+`pooltime agent set --prompt-answers on|off` sets it (the same way as `--own-worktrees` above), and
+`pooltime agent doctor` says where it stands. It is off until you turn it on, and the agent has to run with it on:
+turned on in the file, it counts once the agent restarts, but at once if the agent was started with it on (and
+turned off since). Turned off again, it counts at once, without a restart: the hook looks here first, and
+once more before it says yes or no. One that waits already goes within 3 s, and its prompt is the session's again. The
+phone app [has them](mobile.md#allow-and-deny), too.
+
+**In `pooltime view`.** Rest the cursor on a session that stands at such a prompt, and a box over the new-session line
+shows who asks and the call:
+
+```
+╭───────────────────────────────────────────────╮
+│ Cards wants to run a command           1 of 3 │
+│ same as you allowed 4m ago                    │
+│                                               │
+│ git push                                      │
+│ It says: Push the branch                      │
+│                                               │
+│   Allow once                                  │
+│   Deny                                        │
+╰───────────────────────────────────────────────╯
+  tab to answer · enter opens the session
+```
+
+It takes at most a third of the window, and no key but `Tab`: the list, the new-session line, `Enter` and `→` work as ever.
+It goes when the cursor or the prompt does. `Tab`, with nothing typed, steps in:
+
+- If all of the call was on the screen for half a second, Allow is picked, and `Enter` allows it. So a short call is
+  `Tab`, `Enter`.
+- If not, the box grows and you read on, from the first line that wasn't there yet.
+
+`Space`, or a click on Allow or Deny, steps in with nothing picked. In the box:
+
+| Key | |
+|---|---|
+| `↓` or `Tab`, `↑` | read on or back a line, and past the last line go through the choices; `↑` at the top goes to Deny |
+| `Space`, `PgDn`, `PgUp` | a page; on Deny a space is a part of your words |
+| typing, on Deny | a few words for the session, sent with the Deny (`Shift+Enter` for a new line); while there are any, there is no Allow |
+| `Enter` | do what is picked: the line under the box says what that is |
+| `→` | open the session |
+| `Esc` | back to the list, with nothing sent |
+
+There is no undo, so nothing is quick by accident:
+
+- Only `Tab` picks an Allow by itself, and only after that half second, which starts again with every other prompt and
+  after a session was open. No letter or number answers. In the box a click on a choice is that choice and `Enter`.
+  `Enter` twice doesn't answer the next prompt as well.
+- A letter, a paste, or any other key that does nothing there takes a picked Allow away. So `no, not that` and
+  `Enter` sends nothing. From then on `↓` goes to Deny at once, where you can type it, and `Tab` picks nothing: Allow is
+  one `↑` up from Deny. A paste that comes as keys, from a terminal that doesn't mark it, allows nothing either.
+- An `Enter` that comes too soon, or in one go with another key, sends nothing and says `not sent: enter again`.
+- Allow can't be picked before the last line was on the screen. A window too small for that has no choices.
+- A call that can't be shown whole has no Allow. There are its first lines, how many it has (`lines 1-8 of 60`, with a
+  `+` where it was cut), the names of the fields that come after, the way to the session, and Deny.
+- The folder is said (`in ~/shop`) unless it is the usual one: the session's worktree, or the folder it was started in
+  when it isn't known to have a worktree. A call that seems to delete always says it. `~` is the home folder of the session's own user, no other's.
+- Lines that seem to delete something for good are red and counted, and Allow names them (`Allow once, with the 2
+  deletes`). It is a help for the eye: a line that isn't marked may still delete. Letters that may only look like others
+  are marked in amber (after the first 200 it says `and more, not marked`), and so are blanks at the end of a line.
+  Characters that don't show, or have no width, are spelled out, as in `<U+200B>`.
+- When a prompt is answered somewhere else while you are in its box, the box says `It was answered already.` in place of
+  the call. The next one comes with `Enter`, never by itself.
+
+What came of your answer is one line over the next prompt, and no more than is known: `✓ Cards allowed, it runs` only
+when the session went on with it, and `– Cards: sent, not confirmed, look there` when that isn't sure. Where
+the machine or the fleet server is too old for this, or the setting is off, no box shows by itself, the peek box is what
+it always was, and `Enter` opens the session.
+
+**When the agent restarts**, as for every update, a prompt that is open stays answerable: its hook goes to the next
+agent, which lists it again under the same id, usually within 2 s. Until then an answer is refused, and nothing was sent.
+
+- The agent gives the hook what it knows of the prompt: its id, when it came, and which results of the same call are
+  older. The next agent takes it up only where nothing says that it is over: the session stands at a permission prompt
+  right then, and the call has no result since. Else the hook is let go.
+- The hook of a prompt that the session shows looks for an agent for up to an hour, and ends when the session went on
+  meanwhile. One beside a subagent's prompt in the background hides that prompt: it goes 10 s after the last word of an
+  agent, and the prompt comes up in the session. So it does when the next agent stops within 30 s, too.
+- An agent says so when it lets a hook go. A hook of an older pooltime, or beside an older agent, ends with its agent:
+  the prompt is then answered in the session.
+- When the agent stops right after it handed over an answer, the sender is told that it isn't sure, and the prompt may
+  be left for the session.
+- A prompt that comes up while no agent runs, or in the moment before the agent has taken it up, has no hook: answer it
+  in the session.
+
+**For other views.** As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
+prompt. (An older pooltime's is let go at once: it couldn't say whether it used an answer.) A session has
+`prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
+ask. That a view gets when it asks. Do so, and show Allow and Deny, only with `prompt_answers_2` in both the
+`server_capabilities` and the `capabilities` of the session's machine. Without it, offer the way to the session as ever.
+(1.77 has `prompt_answers`, an earlier form that lacks part of this. Take no notice of it.)
+
+```
+GET /fleet/v1/sessions/{id}/prompt
+{"prompts": [{"id": "p3f…", "digest": "9c1…", "tool": "Bash",
+              "input": [{"name": "command", "type": "string", "text": "git push", "length": 8, "lines": 1},
+                        {"name": "timeout", "type": "number", "text": "5", "length": 1, "lines": 1}],
+              "cwd": "/home/me/shop", "agent": "general-purpose", "asked_at": 1798421486885, "allowable": true,
+              "asked_before": {"times": 2, "allowed_at": 1798421246885}}]}
+```
+
+What isn't there is left out: `agent`, `gap`, `hints`, `odd`, `odd_more`, `odd_name`, `odd_in`, `deletes` and
+`asked_before`. Leave alone what you don't know.
+
+- `input` is the whole call, field by field: a text as it is, anything else as JSON. Show all of it, line ends and runs
+  of spaces too. `type` tells a text `5` from the number, and a text with JSON in it from an object: `string`, `number`,
+  `boolean`, `null`, `array` or `object`. `length` (in characters) and `lines` are those of the `text`, so that a view
+  can say how much there is to read. `agent` is the kind of subagent that asks, left out for the session itself.
+- Claude Code's reason for asking isn't there: it tells the hook none.
+- `allowable: false` means that this is not all of it, and `gap` says why: `hidden` (something looks like a credential
+  and is masked), `unseen` (it has characters that don't show, or not as what they are, or a
+  name in it has a line end, a tab, or a blank at its edge) or `cut` (over 32 KB), which
+  counts before the other two. Then it can only be denied, or answered in the session. Of one that is cut, `lines` and
+  `deletes` are only about the part that is there: say `At least`.
+- `hints`, left out when there are none, names what is easily overlooked in a call that is all there: `blank_run` (three
+  blank lines or 40 columns of blanks in a row, so the rest may be out of sight) and `odd_characters` (one that isn't
+  ASCII in a word, path or option with ones that are). Say so beside the prompt, also for one you don't know.
+- `odd`, in a field that has such characters, names the first 200, for a view to mark: `{"at": 5, "char": "а"}`, where
+  `at` counts the characters (Unicode scalar values, not UTF-16 units) before it in `text`. `odd_more: true` says that
+  there are more than those, further on or in what is masked or cut off: say `and more, not marked`.
+  One with no width, or that is drawn on the one before it, is named too when that is ASCII, a blank or nothing, in a
+  word or not: an accent of its own (U+0301), say, or a Hangul vowel. A view may show it on something else, or not at all.
+- Such a character may stand outside the texts, and then it is said which part has one: `odd_name: true` in a field for
+  its `name`, and `odd_in` in the prompt, a list of `tool`, `cwd` and `agent`. Mark that part as a whole.
+- Many odd characters are harmless, as the `ü` in `für` is. And it is no proof that the rest is what it looks like: a
+  word all in look-alike letters isn't named, nor is a look-alike within ASCII, such as `l` for `1`.
+- `deletes`, in the `command` of a shell, has the numbers of the lines (from 1) that seem to delete
+  something for good: `rm`, `git clean`, `git reset --hard`, a forced push and the like. It is a help for the eye and no
+  judgement: a line that isn't named may still delete, by a script it starts, say. Never call a command safe because
+  it has none.
+- `asked_before` says that the session asked for the very same call (tool, input and folder) in the last 10 minutes:
+  how many `times` before this one, and when it was last allowed from a view (`allowed_at`, left out if it wasn't).
+  With more than one of them a no may have come after that, so say `same as you allowed 4m ago` only for one.
+  The agent keeps only a checksum of the call for it, in memory, and starts over when it restarts.
+- A call that not everybody reads the same, with a key twice in an object, say, isn't offered here at all.
+
+The answer names the prompt and its digest, both as they were shown:
+
+```
+POST /fleet/v1/sessions/{id}/prompt
+{"id": "p3f…", "digest": "9c1…", "decision": "allow"}
+{"id": "p3f…", "digest": "9c1…", "decision": "deny", "words": "line 23 deletes today's build too"}
+```
+
+`words` may only go with a Deny, are at most 2000 characters, and can be left out. Nothing else is taken.
+
+Allow is for this one call: no rule is kept and no mode changes. Deny tells Claude `The user denied this in pooltime.`,
+followed by your words if there are any, and it goes on without. The first answer counts, here or in the session.
+
+`200` with `{"ok": true}` means that the hook gave Claude Code the answer and the session went on with it. For a denied
+call, Claude was told so. For an allowed one, it has a result, or the session has worked on for 2 s, at no permission
+prompt and with no refusal in its transcript, in case somebody said no there at the same moment. It doesn't mean that the
+call is done, or that it worked.
+
+| Refused with | When |
+|---|---|
+| `400` | the body has something else than those, `words` with an Allow, or too many of them |
+| `403` | it isn't a view's own token: a machine's, or a plugin's |
+| `409`, `code: "moved_on"` | no such prompt waits there now, or it is another one than you were shown |
+| `409`, `code: "answered_first"` | another answer came before it, in the session or from a view; this one was not used |
+| `409`, `code: "not_whole"` | Allow for one with `allowable: false` |
+| `409`, `code: "no_hook"` | the hook ended, or threw the answer away (this was turned off meanwhile); it was not used, and the prompt may still stand in the session |
+| `409`, `code: "moving"` or `"unsupported"` | the session is moving, or its machine doesn't take answers |
+| `409`, `code: "offline"` | the session's machine can't be reached; nothing was sent |
+| `404` | no machine has that session; with `code: "offline"` it is on one that is away |
+| `504`, `code: "unsure"` | it was sent, and nothing showed that the session took it: look there first |
+
+`unsure` is also what a good Allow gets when the session stands at a second prompt while the allowed call still runs after
+10 s: nothing tells that apart from an Allow that wasn't taken.
+
+No answer to the `POST` at all, because the connection broke, is as `unsure`: the session may have taken it. Don't send it
+again, ask what stands there now. Sent twice, the second one is `answered_first` or `moved_on` though the first was yours.
+
+**A subagent's prompt.** Claude Code shows the prompt of a subagent in the background only once the hooks beside it are
+done, so a hook that waits hides it in the session. The hook therefore waits only while the owner sees the prompt
+elsewhere: the fleet server lists it (the agent asks every 3 s), and nobody has the session open. Meanwhile the session
+is reported as one at a permission prompt, with push and reminders as for any other. The hook lets go, and the prompt
+comes up in the session, when somebody opens it, from a view or on the machine, when the server is gone, or the agent for 10 s,
+when the agent hangs (it has to say every 3 s that it is there, and the hook goes after 10 s without), on any error, and
+when the session is stopped, restarted or moved. `claude agents` on the machine itself lists such a
+session as working until you open it.
+
+**Who can answer.** Only the owner's own views and apps. There is no tool for sessions, a machine's token is refused,
+and so are the plugins'. So pooltime gives no session a way to allow what another one asks. It is no wall between
+programs of one user: on a machine where you use `pooltime view`, a program that runs as you can read the view's token,
+which the [guard rules](secrets.md) keep sessions from; one can take the place of the agent's socket
+(`~/.pooltime/fleet/hook.sock`) and say yes there; and a project whose settings you trusted can bring a hook of its own
+that says yes.
+
+**Where it goes.** What a prompt says is only in memory, on its machine and on the way to a view, and pooltime logs none
+of it. The exception is a subagent's prompt: the tool and up to 200 characters of the call, credentials masked, are what
+its session `needs`, as Claude Code says it itself of a prompt it shows. That is in the agent's report, so every view gets
+it in its list.
+
+The other exception is what is [counted](#which-prompts-come-up) of it, which has no value.
+
+**Not answered from here:** question dialogs (they have their own way), plans (they come with a choice of mode), and
+sessions in the `dontAsk` mode, where nothing is asked.
+
+### Which prompts come up
+
+The fleet server counts which kinds of permission prompts come up in each project, and how often you allowed or denied
+them from a view. Nothing is offered or answered by it. Any joined view reads the counts:
+
+```sh
+pooltime fleet prompts                        # every project, the most asked first
+pooltime fleet prompts --project acme/shop
+pooltime fleet prompts --json                 # with the first and last time of each, and the reasons by name
+```
+
+```
+acme/shop
+  asked  allowed  denied
+     12        9       0  Bash ./gradlew :app:testDebugUnitTest --tests [value]
+      4        1       0  Bash cd; git status; for
+                          no kind: more than one command, the shell fills something in ($ or `)
+```
+
+- **Kept** are the tool, the program, bare words and option names, the counts, and when it first came up and last came up or was answered:
+  in `fleet.db`, until it hasn't come up for 90 days, 1000 kinds a project at most.
+- **Never kept** is a value: `[value]` stands for what follows an option or `--`, is quoted, or has a digit, a dot or a `/`
+  in it, and for the arguments of programs like `echo`, `cat` or `grep`. After a program one bare word is kept (`cargo test`, `git
+  commit`), two for `npm run test:unit` and its like, up to four for `make` or gradle. Of `-la` only
+  `-l[value]` is kept, as `-psecret` looks the same. A program of the worktree is kept from its top on: `./gradlew`.
+  An unquoted word that reads like a name is taken for one, so a command of such words and option names alone
+  (`cargo fmt --check`) is there as you typed it.
+- `no kind` says why a prompt could never be answered by a rule. Then only words from pooltime's own lists are kept,
+  `[program]` for any other program (or for one that isn't known and has a digit in its name), and of several
+  commands only the known programs they start.
+- `allowed` and `denied` are the answers from a view that the session took. The rest was answered in the session, or not
+  at all, or the answer wasn't confirmed.
+- Only prompts that a view could answer are counted: with `[prompts] answers` on, and no plans or question dialogs. An
+  agent sends each count on. One that the server doesn't take, or that waits when the agent restarts, may be lost, so a
+  count can be a little low.
+
 ### Keys
 
 `?` shows the shortcut grid. Everything in it, plus the keys the hint line names:
@@ -771,8 +1228,8 @@ another flag shows by then, or none, nothing changes and the answer is still 200
 |---|---|
 | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` | move (in a prompt or quick reply of more than one row, `↑`/`↓` move the cursor between rows first, see below) |
 | `Enter`, `→` | open the session (on a group header, `Enter` folds or unfolds it) |
-| `←` on an empty prompt, inside a session | back to the list |
-| `Ctrl+]` | leave a session at once, from anywhere |
+| `←` on an empty prompt, inside a session | back to the list, or to the session whose [link](#links-to-other-sessions) you clicked |
+| `Ctrl+]` | leave a session at once, from anywhere, to the same place |
 | `Opt+1`…`Opt+9` | open the nth session |
 | `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups |
 | `Shift+↑`/`↓` | reorder: swap with the neighbour in the same group |
@@ -837,8 +1294,9 @@ When a machine goes offline (it restarts, sleeps or loses the network), its sess
 list, under **Offline** at the bottom, as it last reported them: `mini-1 offline for 12m ·
 reconnects when it is back`. They don't count toward the header's totals. Opening one waits:
 the status line says so until the session opens by itself once its machine lists it again.
-`Esc`, opening or starting another session, or 10 minutes without the machine stop the wait. Replies, stop, remove, pin, rename and moves are refused with the machine's name
-rather than sent. In the view running on that machine itself, which is plainly on, only
+`Esc`, opening or starting another session, or 10 minutes without the machine stop the wait. Replies, stop, pin, rename and moves are refused with the machine's name
+rather than sent. Remove takes the session off the list at once, and the status line says that it
+is removed on its machine once that is back ([below](#removing-a-session-that-cant-be-reached)). In the view running on that machine itself, which is plainly on, only
 its agent is away: the top of the list says `this machine's agent is not connected · run pooltime agent
 doctor`, its rows `agent not connected for 12m`, and refusals name the agent. The phone app lists them the same way and marks the session's own screen.
 
@@ -852,6 +1310,18 @@ comes back, and at least every 10 minutes. After a restart such a machine stays 
 saved sessions, until its agent sends a full report (within about 10 seconds of reconnecting),
 and nothing is sent to it before then. In the snapshot they are `offline_sessions`, each with
 `offline_since` (Unix ms), apart from `sessions`, so older views and apps simply don't show them.
+
+#### Removing a session that can't be reached
+
+`POST /fleet/v1/sessions/{id}/remove` (Remove in the view, `pooltime view remove`) also takes a session
+whose machine is offline, or one that a move has not started on its new machine yet; the snapshot's
+`server_capabilities` then has `remove_away`. The session leaves the list at once, and the answer's
+`note` says why it waits. The server keeps it in `removals.json` beside `fleet.db` and removes the
+session (`claude rm`) as soon as its machine lists it again. It is listed again instead when it
+went on in the meantime (its state is another, or it finished anew), when `claude rm` refuses
+(its worktree has commits on no remote; removing it again then says so), or when its machine only
+comes back after 30 days. `fleet_remove` does not do this: it only
+removes sessions on machines that are online.
 
 ### Opening a session
 
@@ -916,7 +1386,7 @@ Opening and leaving are meant to feel like `claude agents`:
   Nothing half-drawn shows in between. A session that is not ready within 0.1 s gets an opening
   screen meanwhile: its name, machine and folder, state, last summary and PRs, and whether
   the view is still connecting, attaching or fitting the session to your window (with the
-  time taken after a second). `Esc` there goes back to the list, and an `Esc` just after the
+  time taken after a second). `Esc` there goes back as `←` does, and an `Esc` just after the
   session replaced it (0.3 s) still does, instead of reaching the session. Other keys typed at
   the opening screen are dropped, so nothing acts on a screen you can't see. The session's
   terminal queries that do not depend on the screen (colours, device attributes, keyboard
@@ -1066,13 +1536,27 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
 
 ### Quick reply, pins, order, removal
 
+- **Allow and Deny:** on a session at a permission prompt a box shows what it asks, and `Tab` answers it, if its
+  machine has [that turned on](#allow-and-deny-from-a-view).
 - **Reply:** `Space` opens the peek box. Type and press `Enter` to send the text to the session,
   the way Claude Code's peek box does. With nothing typed, `Enter` or `→` opens the session.
+  A reply you began stays with its session: go to another one and it is there again when you come
+  back (`Esc` takes it away, `Ctrl+Y` brings it back). It is never sent to a session at a permission
+  prompt, where it could count as the answer: `Enter` then says so, and keeps it. The session's machine
+  looks once more right before the words go in, for a prompt that came up meanwhile.
+  A reply that could not be delivered is back in its session's box, with its images and before what you
+  typed there since. While that box is open the line under it says why, until you send the reply or
+  take it away. If nobody knows whether it arrived (no answer in time), it says that instead: look
+  before you send it again. Quitting the view prints the replies that were not delivered.
+  If the list changes under you and the cursor lands on another session, the box closes and what you
+  go on typing still goes in the reply you began, until you pause.
   The reply completes as that session's own prompt would: `/` as its first word lists the slash
   commands and skills of the session's profile and repo (a worktree counts as its repo), and `@`
   lists files in the session's
   folder (only from machines whose agent lists files; a path with a space goes in as `@"a b.md"`).
   The list shows in the box under the reply. `Esc` hides it; a second `Esc` closes the box.
+- **Reply to a question:** while a dialog with one question waits, a reply is its answer (see
+  [A reply reaches its session, once](#a-reply-reaches-its-session-once)).
 - **Pin:** `Ctrl+T` pins in Claude Code's own pin list on the session's machine, so `claude agents`
   there shows the pin too. Pinned sessions list first.
 - **Reorder:** `Shift+↑`/`↓` swaps a session with its neighbour, on any machine. No view keeps an
@@ -1272,6 +1756,9 @@ referenced by this session and not under this machine's repos, temp folders or s
 folders`; a named one in a place that is never sent answers `PATH is referenced by this session
 but not under …`, with the reason. Without `session` (older apps and servers) nothing changes.
 
+The pictures and pages on the session's [board](#a-sessions-board) count as named by a tool call,
+under these same rules and no others.
+
 **A name the session wrote elsewhere.** The app links a bare file name in a message
 (`profile-compare.html` in a code span) by joining it to the session's folder, but the session may
 have written the file somewhere else (a tool's own folder, say). When a request with `session`
@@ -1293,8 +1780,19 @@ for where the session meant:
 A file in the session's folder always wins. The answer names the file really read: the agent's
 result carries it in `path`, the server sends it in an `x-pooltime-path` header (percent-encoded),
 the app's file viewer shows it in its title and subtitle and resolves the page's relative links
-from it, and `pooltime view` redirects its link there. With nothing found the answer is `no file
-named NAME in FOLDER or mentioned in this session`.
+from it, and `pooltime view` redirects its link there. With nothing found the agent answers `no file
+named NAME in FOLDER or mentioned in this session`, and the server looks further:
+
+**A file of a session on another machine.** Sessions repeat each other's paths: an assistant shows
+you another session's question with its links, while the picture lies on the machine that session
+runs on. When the machine asked has no such file, the server looks for that exact path on the other
+machines where a session's folder (or its job folder) holds it, the closest folder first, under
+each machine's own rules above. It does not when a session of the machine asked works in that folder
+as closely: the same checkout has the same path on many machines, and an old file in another one is
+not the one meant. The answer names the machine it came from in an `x-pooltime-machine` header,
+which the app shows in the file's subtitle, and the session it was read for in `x-pooltime-session`
+(both percent-encoded), with which the app gets the files a page loads. A file that is nowhere answers `no file on MACHINE or MACHINE at PATH`, with every machine it was looked
+for on, and names one that may have it but is offline or did not answer.
 
 **Shared hidden folders.** Some tools keep their work files (mocks, compare pages, reports) in a
 hidden folder in your home, such as `~/.mytool`. List it in `share_hidden` (`agent.toml`:
@@ -1309,6 +1807,333 @@ every other rule holds: credentials are still refused, and a named file in a hid
 it (`~/.mytool/.cache/…`, `~/.mytool/.git/config`) still is. A named file refused because it is in
 a hidden folder that could be shared says how, ending ``…; to open files in ~/.mytool, run
 `pooltime agent set --share-hidden ~/.mytool` on MACHINE``. A running agent picks the list up when it restarts.
+
+### A reply reaches its session, once
+
+`POST /fleet/v1/sessions/{id}/reply` sends a session its user's next message, for every view and the
+phone app:
+
+```json
+{"text": "Blue", "send_id": "6f1c2a90-reply", "tried_ms_ago": 4200,
+ "dialog": "toolu_…", "answers": [{"question": "Which color?", "picked": ["Blue"]}]}
+```
+
+Only `text` is needed (and `images` when it has any).
+
+**Into the open question.** While a dialog with one question is open, and the pooltime plugin's hook
+[waits beside it](#each-question-of-a-dialog-its-own-answer), the machine hands the reply to that hook.
+Claude Code's background service would answer the dialog with it too, but not while something else is
+open in front of it, such as a subagent's permission prompt: Claude Code then queues the message
+behind the question, which goes on waiting. Slash commands, replies to a dialog of several questions
+and those with no hook to take them go through the background service, as before.
+
+**Not into a permission prompt.** What goes through the background service could count as the answer to a
+permission prompt. So the machine looks right before every try (Claude Code's `sessions/<pid>.json`, the
+job's file, and the hooks that [wait beside prompts](#allow-and-deny-from-a-view)), and sends nothing while
+one is open, or when it can't tell: `409`, `code: "try_again"` for a reply with a `send_id`, else `ok: false`
+with the reason. `pooltime view reply` ends with that error. The only words let through are those that name
+the plan that waits to be approved. A prompt that comes up within the few milliseconds after that look can't
+be seen.
+
+- `dialog` is the id of the dialog the reply is for: a question's, or a plan's that waits to be
+  approved. When another one is open by now, or none, nothing is sent: `409`, `code: "moved_on"`. No hook
+  waits beside a plan, so a reply to one goes through the background service.
+- `answers` has [an answer to each question](#each-question-of-a-dialog-its-own-answer) of that
+  dialog. `text` says the same and goes in their place where no hook waits, the machine is too old
+  for them, or they don't fit the dialog as the machine has it. `409`, `code: "answered_first"`: the
+  dialog had another answer already. `409`, `code: "hidden_label"`: a picked label has a hidden part, so
+  a text can't say which it is.
+
+**Once.** `send_id` is the sender's own id for the reply: 1 to 64 letters, digits or dashes, the same
+each time it is sent. `tried_ms_ago` says that it was sent before, and how long ago the first time was.
+Where both the server (`server_capabilities`) and the session's machine (`capabilities`) list
+`reply_once`, sending it again is always safe, whatever became of the last try:
+
+- The machine keeps what became of each reply for two weeks in `~/.pooltime/fleet/replies.json`: ids,
+  times and a fingerprint of the words, never the words. One that the session has is answered `ok` and
+  not sent again. Where that file can't be written, no reply with a `send_id` goes.
+- One that may have arrived (the agent stopped while it sent it, Claude Code never answered, the
+  session has moved here since) is looked for in the session's transcript and its queued prompt, by the
+  same words from then on. It is sent when it isn't there, 15 s after the last try ended: until then it
+  could still show. When the same words were sent more than once, each reply has a row of its own; for
+  one that names a dialog, those from before that dialog don't count.
+- After a try that Claude Code's background service never answered it isn't sent before the session has
+  written something since, the service was restarted, or 10 minutes are over: each copy that a stuck one
+  takes would reach the session later. Nor is it while the service answers nothing at all.
+- An answered dialog counts as having the reply only when the reply names that dialog, or when its answer
+  (or what you told Claude in place of approving a plan) is the whole reply, word for word. A plan's
+  approval says nothing of the words that gave it: it counts for a reply that names the plan and says yes
+  and nothing else (`Yes, go ahead`). For any other reply to it, but a no, the answer is `504` for up to 10
+  minutes, unless this machine knows that the session was never given it, and then `moved_on`. A bare yes
+  that names no plan is `504` for those 10 minutes too when a plan was approved since, unless another
+  reply was for that plan: sent again, it could approve something else.
+- **What it can't tell apart:** a reply that this machine has no note of (the first request never got
+  here, or the session was on another machine) is looked for from 2 minutes before its first try. The
+  same words are taken for it when they were typed in the session since then, or sent through a view
+  while the session was on the other machine, whose notes stay there. It is then answered `ok` and not sent.
+
+| Answer | What it means for a reply with a `send_id` |
+|---|---|
+| `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a permission prompt, a move, a rewind, a machine that is away |
+| `409`, `code: "refused"` (`413` for a request over 64 MB) | not delivered, and the same again would be refused again: an image of a kind that isn't taken, broken or too large |
+| `409`, any other | not delivered, and it won't be |
+| `504` | nobody knows yet whether the session has it: send it again with the same id. Also in place of `try_again` for one with `tried_ms_ago` that its machine can't look for now |
+| `200`, with `ok: false` in the result | not delivered, for the reason in `error`, which may pass or not |
+
+With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
+that as a note in the result's `error`: it goes when the session next starts.
+
+#### Each question of a dialog its own answer
+
+The pooltime plugin has a hook that Claude Code runs beside an open `AskUserQuestion` dialog. It
+waits for an answer from a view, or one that another session passes on
+([`fleet_answer`](#answering-another-sessions-question-fleet_answer)), while you can still answer the dialog in
+the session. The first answer counts. A view sends such an answer as a reply (above), with `dialog` and
+`answers`:
+
+```json
+{"text": "Color: dark green\nFruits: Apple, Plum", "dialog": "toolu_…", "answers": [
+  {"question": "Which color?", "words": "dark green"},
+  {"question": "Which fruits?", "picked": ["Apple", "Plum"], "note": "ripe ones"}
+]}
+```
+
+- `question` is the question's text and `picked` the labels, both as the dialog has them.
+  `words` is an answer in your own words, `note` a remark on the answer. A question takes one label
+  or your words; one with `multi_select` takes several labels, and words too. Leave a skipped
+  question out: the session is told only what you answered.
+- A session has `dialog_hook`, the dialog's id, while a hook waits beside its dialog.
+- Where the answers can't go in one by one (no hook waits, the machine is too old, or they don't fit
+  the dialog), `text` is sent as any reply. The first question of an open dialog gets all of it, and the
+  dialog closes with the others unanswered. So for several questions make it one text with a line to each
+  (`Header: answer`).
+- The refusals are those of any reply ([above](#a-reply-reaches-its-session-once)). `answers` without
+  `dialog` is a `400`. A `504` can also come for a reply without a `send_id`: the session did not
+  confirm that it took the answers.
+
+**Pictures** (`images`) can't be handed over as pictures, as a dialog's answers are text. The
+machine saves each and puts its path in the words or the note that name it (`[Image #1]`), so the
+session can open it. An answer of labels alone has no place for one: add a note. A picture that no
+`words` or `note` names makes the answers not fit: `text` is then sent as one reply, as above.
+
+**What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
+that profile, and a session in the fleet (a background one). In any other case the hook ends at
+once and says nothing, and the dialog is as without it. So it does when two questions, or two
+options of one, look the same because what differs is hidden. An agent brings the plugin up to date when
+it starts and once a day (see [Through the fleet server](#through-the-fleet-server)); a session
+that runs already keeps the hooks it started with until it is restarted or you type
+`/reload-plugins` there.
+
+**When the agent restarts**, as it does for every update, the waiting hooks stay and go to the next agent,
+which has them within seconds. So does the hook of a dialog that opened while no agent was there. A hook
+looks for an agent every second for up to an hour, and ends when the dialog is answered meanwhile,
+`[dialogs]` is turned off or Claude Code is gone, also when that crashed or was killed. It is for its own dialog only, also when another one
+asks in the same words by then.
+
+- An agent that lets a hook go says so. A connection that ends without that word was cut off, and the hook comes
+  back.
+- An agent of an older pooltime (after a rollback, say) never says it. The hook then goes by the dialog, which is over
+  or not, and by the agent: one that is still the same and ends the connection a second time let it go.
+- A hook of an older pooltime ends when its agent does. Its dialog takes one text from then on.
+- When the agent stops right after it handed over an answer, nobody hears whether the session took it: the sender
+  is told that it isn't sure.
+- The hook beside a [permission prompt](#allow-and-deny-from-a-view) comes back too, within narrower bounds
+  ([below](#allow-and-deny-from-a-view), "When the agent restarts").
+
+**When its process ends.** Claude Code ends the process of a session that did nothing for an hour. It means to leave
+one that waits for you, but now and then ends that too (`docs/spikes.md`), and with it the dialog and its hook.
+
+- So the agent pins a session that has shown a dialog or a permission prompt for 20 minutes, which keeps its process, and
+  unpins it when it waits no more. Only `claude agents` on the machine shows that pin. The file `pooltime-kept` in the
+  job's folder marks it; an agent older than this one doesn't know it, and shows the pin as yours until it is updated again.
+- A pin of yours stays, from before the wait or from a view. In `claude agents` there you have to unpin the session first,
+  and give the agent a few seconds before you pin it: it can't tell a quick change from none. Only unpinned, it
+  isn't pinned again for that wait.
+- A dialog can still lose its process (a restart of the machine, a crash). The session then has `dialog_ended: true`
+  beside its `dialog`, where the transcript shows that one dialog open (not with several, nor with one that isn't there): nothing takes an answer into that one any more. The fleet server tells the session to ask again,
+  5 to 10 minutes later: once for each dialog and at most once a day, never one you stopped or one that failed. It says that
+  you haven't answered.
+
+The plugin also has a `PreToolUse` hook for the tool that does nothing. Claude Code (2.1.358)
+writes an open dialog to the transcript only where such a hook matches; otherwise it does so once
+the dialog is answered.
+
+**A dialog that is not in the transcript.** Now and then an open one is missing there all the same, until it is
+answered; when that happens is not known. The agent then takes it from the job's `state.json`, once it has been open
+for 20 seconds:
+
+- It has an id of pooltime's own, `unwritten:…`, in place of `toolu_…`. Should the call be written while the dialog is
+  open, it goes by that one's id from then on, and an answer sent to the old id still reaches it (`fleet_answer`
+  asks for the new one). The same questions asked again are another dialog, with another id.
+- The session has it in full as `question` (`{"tool_use_id", "questions", "at"}`), with `dialog` as its id. Only such a
+  dialog is there: any other is in the transcript.
+- The hook waits beside it as beside any other, so it takes [an answer to each question](#each-question-of-a-dialog-its-own-answer).
+- Without a hook, one question takes its answer as text, as any dialog does. Several questions take none, as a text would
+  close them with only the first answered: that dialog is answered in the session, and the phone app says so.
+- `state.json` has no headers and doesn't say which question takes several labels. The hook knows both. Without one,
+  `header` is missing and `multi_select` is `false`.
+
+**Who can answer.** The hook reaches the agent over a socket in its fleet folder,
+`~/.pooltime/fleet/hook.sock`. Only your user can open the folder and the socket, and the agent
+turns away a caller of any other user. A path too long for a socket (over 103 bytes on a Mac) turns
+the feature off, with a warning in the agent's log.
+
+**Turning it off** on a machine: `[dialogs]` `answers = false` in its `agent.toml`, then restart
+the agent.
+
+### Links to other sessions
+
+A session's own link (OSC 8) to `pooltime://session/<session id>` opens that session in the view
+instead of your browser: a plain click leaves the one you are in, which keeps running, and leaving
+the other (`←`, `Ctrl+]`, or `Esc` on its opening screen) brings you back to it, through up to 10
+such clicks. The id may be any that session goes by. It opens only a session in the view's list, in
+the profiles shown; otherwise you are in the list, which says why, as it does when the session's
+machine is offline or it is moving. A link to the session you are in, and any other `pooltime:`
+link, does nothing. In a session on the view's own machine clicks are Claude Code's, these links'
+too.
+
+### A session's board
+
+A session can keep a list of questions for its owner, its **board**, by writing `board.json` in its
+job folder's `tmp` (`$CLAUDE_JOB_DIR/tmp/board.json`). To change it, write a new file beside it and
+rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` lists
+a session with open questions on its board under Needs input (`7 questions`), but does not show the
+questions yet.
+
+```json
+{
+  "v": 1,
+  "title": "shop",
+  "at": 1798400000,
+  "questions": [
+    {
+      "id": "Q29",
+      "text": "Build the card like this?",
+      "detail": "markdown, may be empty",
+      "why": "Less to read, as you asked.",
+      "at": 1798396000,
+      "from": {"name": "Shop: cards", "session": "<session id>"},
+      "prepared": true,
+      "state": "open",
+      "options": [{"label": "Yes", "send": "Q29: 1", "pick": true, "description": ""}],
+      "own_words": "Q29: ",
+      "pictures": [{"path": "/path/to/1.png", "caption": "After", "said": "bigger please"}],
+      "said": [{"text": "bigger please", "where": "Shop: cards"}],
+      "page": "/path/to/index.html"
+    }
+  ]
+}
+```
+
+- Only `v` (always 1), and a question's `id` and `text`, must be there; any other field may be missing
+  or `null`. Unknown fields are ignored.
+- `state` is `open` (also when it is missing) or `kept`: answered, but not yet with the session that
+  asked; `answer` then holds the words.
+- An answer is a plain reply to the session: an option's `send`, or `own_words` followed by what
+  you typed.
+- The file is at most 256 KiB, a regular file, and neither it, its `tmp` nor the job folder is a
+  link: no file in a repository is a board. Code the session runs from a repository can still write
+  one, as it can do anything else the session can.
+- Anything else is no board, without an error in a view. That includes a file that is not valid JSON,
+  such as one with half an emoji (`"\ud83d"`) where a text was cut: cut texts between whole
+  characters. The agent logs such a file at `debug`, once per content, with the job and the place but
+  no text.
+
+The agent reports only this on the session, and leaves `board` out when there is none:
+
+```json
+"board": {
+  "title": "shop",
+  "waiting": 1,
+  "asks": "Build the card like this?",
+  "version": "5f0c2a9be1d34c77",
+  "path": "/path/to/profile/jobs/<id>/tmp/board.json",
+  "live": true
+}
+```
+
+`title` is one line of at most 120 characters without invisible or direction-changing ones (empty when
+nothing is left), `waiting` counts the open questions, `asks` is the first of them (at most 1000 characters, for a
+[push](push.md#what-a-push-says)), and `version` is
+made from the content, so it changes exactly when that does, not when the file is only touched.
+`live` says that the file was written in the last 10 minutes (left out otherwise): whoever keeps a
+board touches it now and then, also when nothing changed. A changed board is reported as soon as a renamed session is (the agent watches the job folders;
+without a watch, at its next look, every 2 s), and read again only when its file changed. A view
+gets the file itself, and the pictures and pages it names, with
+`GET /fleet/v1/files/{machine}?path=PATH&session=ID`: the board lies in the session's job folder, and
+what it names opens [as a file the session names](#files-from-remote-sessions) does. So a picture in
+a hidden folder (`.scratch/show/1.png` in a worktree) opens while any session of the profile that is
+working or blocked has its folder in that worktree, and after that only when its repo is one of the
+machine's repos or under a repo root. A picture in the job's own `tmp` opens for as long as the
+session is listed.
+
+**While its board is live, that says what the session asks you.** Claude Code calls a session
+`blocked` too when it only reads a question into its last message, and then it stays so until its
+next turn. With a live board such a guess doesn't count: the session is under Needs input for open
+questions on its board, for a dialog or a permission prompt of its own, and for a
+[flag](#sessions-that-need-you-while-they-work). Otherwise it goes by what it does (its `activity`).
+The server says so with `"guessed": true` on the session, whose `state` stays `blocked`. What names
+a sign-in, a limit, credit or billing always counts, as a session stopped by one can't tell of it on
+its board. Without a live board the guess counts, so also once it is stale or its machine's agent
+has sent no report for 2 minutes.
+
+**The board pushes once.** When its open questions go from none to some, that is one needs-input
+push for the session, whatever it does: held while you are at a view, reminded of as set, and taken
+off the phone when no question is open any more. More questions on a board that already waits, or
+others in their place, don't push, but once a reminder went out they bring new ones. The end of a
+turn meanwhile doesn't push either, finished or not. A dialog or permission prompt of the session
+itself does, and so does a flag its agent raises. Only a flag raised within 2 minutes of the board's
+first question, before or after it, is the same news: whichever comes first tells of both, and that
+stays on the phone while either stands.
+
+A board that is stale or gone asks nothing, and the session pushes as one without a board. For the
+first 5 minutes (it is being written, the session moved, or its machine just woke) its push stays on
+the phone, and whatever is on the board when it is live again goes on with that. After that the push
+goes from the phone, and the board pushes when it is back only if it is another one than you were
+told of. What is there when the server starts counts as known. A question that Claude Code read in
+the session's last message pushes once until the session's next turn, however often its board goes
+stale.
+
+**Questions of other sessions.** A session that looks after others may put their questions on its own
+board. It names them there, so that they don't ask for you a second time:
+
+```json
+"manages": ["<session id>"],
+"covers": [
+  {"session": "<session id>", "dialog": "<id of the dialog's tool call>"},
+  {"session": "<session id>", "needs": "<the line it waits with>"},
+  {"session": "<session id>", "flag": "<what its flag asks for>"}
+]
+```
+
+- A question dialog is covered by the id of its call, a question in a session's text by the line
+  Claude Code gives as what it needs, and a [flag](#sessions-that-need-you-while-they-work) its agent
+  raised by its text. Of the two texts the first 300 characters count, white space squashed. An
+  entry names one wait, in one way. The next question of the same session is another wait.
+- **Always shown:** a permission prompt, or anything that can't be told from one, whatever a board
+  says; the flag of a waiting shell; and a dialog whose id nobody knows (its transcript doesn't show it yet).
+- A board covers nothing once it isn't `live`, its session is gone, its machine is offline or that
+  machine's agent has sent no report for 2 minutes. What it covered then shows again at once.
+- Nor does it cover anything without a question that is `open` or `kept`, as nobody would show it then.
+- An automated session's board covers nothing and looks after nobody: it isn't shown to you either.
+- It speaks only for sessions of its own profile, on any machine, and never for its own.
+- `manages`: a new dialog of these sessions has 3 minutes to get on the board. Until then it doesn't
+  show under Needs input and pushes nothing. After that it does both.
+
+The fleet server decides this, once for every view. A session whose question is covered has `"with":
+{"name": "shop lead", "session": "<session id>"}`, with `"pending": true` during those 3 minutes,
+and a covered flag is left out of `needs_you`. Such a session isn't under Needs input, isn't
+counted, pushes nothing and isn't reminded of. In `pooltime view` it is under Idle when it waits for
+an answer, with `→ shop lead` before its question (`shop lead first` while pending); one whose flag
+alone is covered stays where its work puts it, with the same arrow. A question that comes back
+pushes, unless a push had already reached a phone with it before it was covered: then only the
+reminders go on. A push that was still held back (you were at a view) is dropped when the question
+is covered, and made anew when it comes back. A restart of the server forgets who was told, so a
+covered question that comes back after one may push once more. A view that doesn't know `with` shows
+a covered question as before.
+
+A move does not carry the board (it is in the job's `tmp`), nor counts it among the files the session
+should save first (another file of that name does count): the session writes it again on the new machine. The text of a board is never logged.
 
 ## Uploads from the phone app
 
@@ -1373,8 +2198,7 @@ the last page or batch) to resume after a reconnect without gaps.
 
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
 (`?agent=ID` reads a subagent's transcript, `?machine=` prefers the session's row on that machine
-while a move shows it on two; with the assistant on, a user message that is one of its replies
-carries `"by_assistant": true`). `?at=` (Unix ms) starts the page at the first message of that time or
+while a move shows it on two). `?at=` (Unix ms) starts the page at the first message of that time or
 later instead: page on from its `after`, and back from its `before` (`transcript_at` in both the
 server's and the machine's capabilities; an older agent is not asked). And `GET /fleet/v1/sessions/{id}/files?q=` lists
 files in the session's folder for `@` mentions (git's files, 200 at most; outside a git repo a
@@ -1400,10 +2224,11 @@ runs at most four page or file-list reads at a time.
 ## Model and effort
 
 Each session row carries `model_info`: the model and effort of its last answer (read from the end of
-its transcript), the `--model`/`--effort` it restarts with (its job's `respawnFlags`, where Claude
-Code also keeps a `/model` or `/effort` picked in a terminal), an effort fixed by
-`CLAUDE_CODE_EFFORT_LEVEL`, and a change still waiting for its turn to end. Agents and servers with
-the `session_model` capability serve:
+its transcript) and how many tokens the conversation had with it, the `--model`/`--effort` it
+restarts with (its job's `respawnFlags`, where Claude Code also keeps a `/model` or `/effort` picked
+in a terminal), an effort fixed by `CLAUDE_CODE_EFFORT_LEVEL`, a change still waiting for its turn to
+end, and what `fleet_tune` set (`tuned`, [below](#changing-it-while-the-session-works-fleet_tune)).
+Agents and servers with the `session_model` capability serve:
 
 - `POST /fleet/v1/sessions/{id}/model` `{"model": "sonnet", "effort": "low"}` (either may be left
   out; `"default"` goes back to the profile's): the agent sets the job's restart flags and restarts
@@ -1417,9 +2242,64 @@ the `session_model` capability serve:
 - `effort` on `POST /fleet/v1/dispatch` (`claude --bg --effort=`), placed only on agents that list
   `session_model`.
 
+A model of `"default"` is written out as the profile's `model` setting, else as `--model default`,
+which `claude respawn` resolves: without a `--model`, a session starts on the model of its last answer.
+
 It does not send `/model` through the reply path: with a warm prompt cache that opens Claude Code's
 "Switch model?" dialog, which nothing outside a terminal can answer, and it saves the profile's
 default. A restart costs the session's MCP connections and monitors, like a rewind's.
+
+### Changing it while the session works: `fleet_tune`
+
+A session can change another one's model and effort (or its own) with the fleet's MCP tool
+`fleet_tune {session, model?, effort?}`, such as down to a smaller model once the hard part is done
+and only CI is left to watch. Nothing restarts and the session's own flags stay: the pooltime plugin
+has a hook in the session that sends its requests on the model and effort its agent wrote to the
+job's folder
+([the spike](spikes.md#changing-a-running-sessions-model-and-effort-claude-code-21358-2026-12-27)).
+
+- The model changes with the next request, also in the middle of a turn. The effort changes with the
+  next turn: Claude Code keeps a turn on the effort it began with. A sleeping session takes both with
+  its next message.
+- Its subagents and background commands go on as they are. A subagent started later without a
+  model of its own gets the session's own model, not the tuned one.
+- It holds after a respawn, a wake-up, `/clear` and a move, and never changes the profile's defaults.
+  A move to a machine whose agent lacks the `tune` capability ends it: `fleet_move` and the move's
+  check say so.
+- A session that has no `--model` stays on the tuned model if the plugin is off when it wakes up:
+  Claude Code takes the model of its last answer.
+- What you pick later wins, in the session (`/model`, `/effort`) and in a view, and stays: for 10
+  minutes after it took effect, `fleet_tune` refuses to change that session's model or effort, says
+  what you picked and how long ago, and tells its caller to leave it unless you ask. The same while a
+  choice made in a view still waits for the session's work to end. After that it works, and its answer
+  says that it replaced your pick. A pick made while the plugin's hook was off shows only in the
+  session's flags, with no time: that one doesn't hold it back.
+- A request that goes unanswered goes out again on the session's own model and effort. After two in a
+  row the session stays on its own, and the next `fleet_tune` says so.
+- Claude Code's own fallback model stands. Compaction goes by the window of the model Claude Code
+  takes for the session's own, so a conversation can outgrow a smaller tuned model.
+- The answer says what the session last ran on, when the change applies and how many tokens its
+  conversation has: another model reads all of them anew once, so for a long conversation with little
+  left to do, a small new session may be cheaper.
+
+It is refused, with the reason:
+
+- for a session whose process runs without the hook: started before the plugin had it, on a Claude Code
+  without function hooks, or with the plugin off. Start a new session on the model you want instead;
+- on a machine whose agent lacks the `tune` capability;
+- for a model that is neither an alias (`opus`, `sonnet`, `haiku`, `fable`) nor an id the pool lists,
+  one whose window has less than a fifth to spare for the conversation, and an effort the model
+  doesn't have, where the pool lists its levels (`supported_efforts`);
+- for a session on `opusplan`, which changes models by itself.
+
+Loading a hooks module costs each Claude Code process of the profile some 15 MB to 40 MB of memory,
+and in fleet sessions Claude Code spends about 0.1 ms of CPU on each streamed piece of an answer to
+hand it through the hook, tuned or not
+([measured](spikes.md#changing-a-running-sessions-model-and-effort-claude-code-21358-2026-12-27)).
+
+`model_info.tuned` says what was set (`model`, `effort`), what the session ran on before (`from`), who
+set it (`by`: a session's name, or its machine), when (`at`), and since when it is off because it went
+unanswered (`failed`). The agent and the server log each change.
 
 ## Rewinding a session
 
@@ -1755,17 +2635,21 @@ record on each agent, so a restart of either carries on or aborts cleanly.
 
    A cleanup that fails (a busy background service, a file in use) is tried three times, about a
    minute in all (after 20 seconds, then 40), each try checking again that the worktree still
-   holds only what the move carried. Meanwhile the row says `cleaning up here failed (try 1 of 3;
-   trying again in 20 s): <why>`. Then the move is done, the old copy (its stopped job, its
-   worktree) stays, and the row says "the session's old copy here is kept: <why>; remove it by
-   hand (claude rm <job> on <machine>)". Its work is in the moved ref either way. The session
+   holds only what the move carried. Meanwhile the row says `cleaning up on <machine> failed (try 1
+   of 3; trying again in 20 s): <why>`. Then the move is done, the old copy (its stopped job, its
+   worktree) stays, and the row says "old copy kept on <machine>: <why>; remove it by
+   hand (claude rm <job> on <machine>)". Its work is in the moved ref either way. The lock Claude
+   Code leaves on a stopped session's worktree (it names a process that is gone) is lifted; one for
+   a process that still runs, or set by hand, fails the cleanup. The session
    stays marked as moved on the source, so nothing there restarts the old copy (a reply, a stop,
    pooltime's remove) or claims its row back; the owner gets one "Old copy kept" push (held like
    the others while you are at a view); and the server keeps the move's record for as long as the
    copy is there, with the session's newest move (which names the machine holding it, so a later
-   move on keeps its place). A move back to that machine is refused until it is gone. Once the job
-   is removed by hand, the source's next report says so ("the session's old copy here was
-   removed"), the marker goes, and the record is forgotten a week later like any other. The server
+   move on keeps its place). The old copy never shows as the session: once that has run on its new
+   machine, it leaves the list when it is removed there. A move back to that machine is refused
+   until it is gone. Once the job is removed by hand, the source's next report says so ("old copy
+   removed from <machine>"), the marker goes, and the record is forgotten a week later like any
+   other. The server
    also lets go of the copy when the source reports without that move any more (its agent's state
    was wiped) or leaves the fleet (its token revoked).
 
@@ -1786,7 +2670,8 @@ Claude Code versions, a compaction. (In its job's `state.json` they are `session
 - The conversation from before a `/clear` is another one: its transcript stays in the source's
   profile. When a session comes back to a machine that has it under the same file name, it is kept
   there under a new id with its tasks and rewind copies, never written over (the agent's log says
-  the id; `claude --resume <id>` opens it).
+  the id; `claude --resume <id>` opens it, until the cleanup takes it as a session that is gone:
+  after a week untouched).
 - The ids it had before the move keep finding it on the target (kept in the job's folder, in
   `pooltime-former-ids.json`), also after the next move.
 - When the current conversation's transcript isn't on the source, or the job's file can't be read,
@@ -2203,8 +3088,9 @@ Claude Code changes:
 POOLTIME_MOVE_E2E=1 cargo test --test it move_e2e -- --nocapture
 ```
 
-They need `claude` on `PATH` and take about 15 minutes, one test at a time. They start Claude Code's
-background service for each temporary profile and stop it at the end. Each agent also has a
+They need `claude` on `PATH`, run four at a time (add `--test-threads 4` on a machine with fewer
+cores) and take about 8 minutes. They start Claude Code's background service for each temporary
+profile and stop it at the end. Each agent also has a
 temporary home folder for everything pooltime derives from it (Deploy's login, for
 one), and each move is checked to have restored no env keys and written
 nothing there; only the `claude` and `git` processes see your real `HOME` (Claude Code's own files
@@ -2243,8 +3129,8 @@ sender_id = "123456789012"
 |---|---|---|
 | `enabled` | `false` | send pushes |
 | `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
-| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting), put a [flag](#sessions-that-need-you-while-they-work) up, or has news for you (`PushNotification`). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push, which waits while the assistant may still answer and goes late if the assistant lets go of the stall without holding or replying, or if its deadline, `grace` plus a minute after the stall was first suspected, passes with no judge running; a server restart inside that window can lose a held-back generic push) |
-| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title (at most 60 characters) and what happened as the body ("Needs your input"), with the session's profile label as subtitle and group when the fleet's sessions span more than one profile (apps that draw nothing themselves show "Work · fix-login needs your input"). A flag's words ("Needs you: Plug in your iPhone") and the message of a `PushNotification` are then shown too, so they can be on the lock screen. Never question or file text |
+| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting), put a [flag](#sessions-that-need-you-while-they-work) up, or has news for you (`PushNotification`). `finished`: a working session ended done or failed. `held`: the same as `needs_input` (it was the removed [Assistant](#assistant-fleetassistant)'s) |
+| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title and what it needs, or came to, as the text: its question, what a permission prompt is for, a flag's or news' words, a finish's result ([what a push says](push.md#what-a-push-says)). These can then be on the lock screen; credentials are masked, and a command's arguments never show. With the session's profile label as subtitle and group when the fleet's sessions span more than one profile |
 | `min_interval` | `60s` | at most one push per device, session and event this often. A repeated question or finish within it is dropped; a flag or news waits until it has passed |
 | `idle_after` | `5m` | pushes wait while you are at a pooltime view (a key or mouse input less than this long ago) and go, what still matters, once you have been away this long. `"0s"`: never held ([push.md](push.md)) |
 | `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |
@@ -2297,7 +3183,7 @@ reminders.
 whenever they change (Settings > Notifications): Needs you, Finished and Reminders on or off, and
 the reminder interval (5, 10, 15, 30 or 60 minutes; other values move up to the next one, at most
 60). Each device gets only the categories it asked for. While a session still needs input, a
-device with Needs you and Reminders on gets a reminder ("fix-login still needs your input", or "A session still
+device with Needs you and Reminders on gets a reminder ("Still waiting: " and the question, or "A session still
 needs your input") at `interval`, `2 × interval` and `3 × interval` after the wait started, then
 no more; answering stops them, and a new wait starts over. A flag gets none while its session has other work; once
 it has none they start ("Still needs you: Plug in your iPhone", or "A session still needs you"), and work now and then
@@ -2308,12 +3194,6 @@ already waiting when the server (re)starts gets at most one reminder, never a bu
 wait out a backoff and a device's full cap (20 in ten minutes) but do not count toward that cap,
 so they never use up what new questions need; one held back is sent on a later check, not
 dropped, and only reminders sent count toward the three.
-
-With the [assistant](#assistant-fleetassistant) on, a session it is handling (its generic push
-held back while it may answer, at `safe` or above) gets no reminders: you have not been told yet.
-Once the assistant holds the item for you (the `held` push) or lets go of it (the late generic
-push), reminders count from then, not from when the wait began. A `held` push is a Needs you
-notice: a device with Needs you off gets neither it nor the late generic push.
 
 **Routes** (view or admin token; machine tokens get 403; errors are `{"error": "..."}`):
 
@@ -2347,1606 +3227,12 @@ VIEW has no registered devices (register in the app under Settings > Notificatio
 
 ## Assistant (`[fleet.assistant]`)
 
-The fleet server can supervise background sessions that stall: notice them, judge what to do, and (only
-where you allow it) answer. It is off by default. With `enabled = false` the server, agents, pushes, views and
-the status line behave exactly as before.
-
-```toml
-[fleet.assistant]
-enabled = true
-default_level = "watch"
-default_care = "normal"
-
-# One table per Claude Code profile that needs its own policy.
-[fleet.assistant.profiles.claude-work]
-max_level = "shadow"
-default_care = "strict"
-store_text = false
-daily_judge_cap = 30
-daily_summary_cap = 20
-```
-
-| Key | Default | Meaning |
-|---|---|---|
-| `enabled` | `false` | run the assistant |
-| `default_level` | `"watch"` | level of every project and session that has no setting of its own |
-| `default_care` | `"normal"` | care of every project and session that has no setting of its own |
-| `grace` | `"90s"` | how long a stall lasts before the assistant looks at it |
-| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it (its own replies are not you typing). While you type in the session itself nothing in it is read or listed either; after an answer from a view, what it asks next is listed, read and pushed at once, and only held where the assistant would have replied ("you just answered there") |
-| `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile), over all its runs on every machine. This is the real limit; the daily caps below only stop a runaway. A profile on its own account has no allowance, only the caps: set lower ones there if they matter |
-| `daily_judge_cap` | `500` | judge and compare runs per profile per day (UTC; the count survives a server restart). A stall that comes while the budget is used up is held for you with "couldn't judge", and judged as soon as the budget returns |
-| `daily_summary_cap` | `200` | project summaries per profile per day (UTC; the count survives a server restart), apart from `daily_judge_cap` and inside the same `allowance`. When it is used up, a project keeps its last lines, grey and dated for up to a day, then shows without them. `0`: none |
-| `routine_model` | `"sonnet"` | model for routine stalls and project summaries; care `strict` uses the profile's default model instead |
-| `judge_timeout` | `"10m"` | longest a judge run may take |
-| `buried_scan_every` | `"5m"` | how often it rescans for stalls buried under later output |
-| `retention` | `"30d"` | how long decisions and stored session text are kept |
-| `profiles.NAME` | (none) | per-profile policy, below |
-
-### Turning it on
-
-Add the `[fleet.assistant]` table with `enabled = true` to the fleet server's `config.toml` and restart
-the fleet server (`pooltime server run`, its service, or `pooltime serve` when that runs it); the
-config is read at start. Nothing changes for your sessions yet: every project and session of the
-pooled profile starts at `watch`, which lists stalls with the session's own question and runs no
-model (other profiles stay `off`; see [Automating a work profile](#automating-a-work-profile)). Then,
-one project at a time (a project is a GitHub repo, `owner/repo`: its worktrees, branches and folders
-share its level, care, figures and suggestions; a folder outside GitHub is its own project):
-
-1. Raise a project to `shadow` to gather figures: the assistant judges each stall and shows what it
-   would have said beside the item, and sends nothing.
-2. When those suggestions look right, raise it to `safe`: low-risk steps go out on their own, the rest
-   is held for you with its suggested answer ready.
-3. Projects with a good track record go to `autopilot` (the Assistant mode suggests "move to
-   autopilot?" when the figures argue for it; see [Figures and suggestions](#figures-and-suggestions)).
-
-Give a customer-facing project care `strict`, infrastructure and hobby projects `relaxed`. Agents
-need no change beyond being up to date: an agent that answers the assistant's judge runs reports the
-capability `judge`; an older one keeps working, and its sessions are not judged. The same goes for
-project summaries and the capability `summarise`.
-
-### Levels
-
-A level is how much the assistant may do. Order: `off < watch < shadow < safe < autopilot`.
-
-| Level | Notices stalls | Judges them | Sends | Use |
-|---|---|---|---|---|
-| `off` | no (fleet state only; no transcript text read or stored) | no | no | other people's or work profiles |
-| `watch` | yes, lists them with the session's own question | no | no | the default: free, no model runs |
-| `shadow` | yes | yes, and shows "I'd say ..." beside each item | no | gathering data before trusting it |
-| `safe` | yes | yes | only low-risk steps; the rest is held with its suggested answer ready | first real use |
-| `autopilot` | yes | yes | everything the acting rules allow | trusted projects |
-
-**Only high confidence is ever sent, and it has to be earned.** The judge must quote what its reply rests on,
-whole, and code looks the quote up:
-
-- a **standing rule** from the profile's rules file, whole and word for word: one under `## Never ask`, or under
-  a project's `### owner/repo` heading for that project alone. The fleet server checks it against the file as it
-  is right before sending;
-- **your own last words** in this session, when you typed them in the session itself. The session's machine looks
-  them up, and the fleet server checks that it didn't deliver them.
-
-What counts as your words is narrow on purpose. Only the last message of the session counts, and only when the
-quote is **all of it**: the rest of a message may turn a sentence around ("Use region B. No wait, C."), and so may
-whatever came after it, an answer to a dialog and a tool use you turned down too. It must be plain sentences: one
-with a tag, a code block, a quoted line, quotation marks, a list, a lead-in (`:`) or a question backs nothing. The
-session's first message never counts (another session may have written it), nor a suggested reply you accepted.
-
-**Nothing pooltime delivered counts**: a new session's prompt, an answer from the Assistant or its card,
-`pooltime view reply`, a reply from any view or the phone. Claude Code shows those as typed, and the server can't
-tell who is behind a view. It keeps a hash of each line it delivers, and the time, for as long as `retention`;
-without that record (the assistant was off, a delivery could not be recorded, or the message is older) your words
-back nothing either. A server older than this feature records nothing and leaves no sign of it: after going back
-to one for a while, treat what was delivered meanwhile as able to count. What is typed into the session's own
-terminal counts as you typing, whoever does it: also through an attached terminal (a view that opened the session,
-`ssh`), which another session with your sign-in could do.
-
-Something in the project's **memory** is a reason, never enough to answer: sessions write those notes.
-
-A rule the judge names under a **suggestion** is looked up in the same way: one that isn't in the file makes it a
-guess, so nothing is suggested on it for an act that can't be taken back, and it isn't shown as your rule.
-
-Whether the quote names this very decision is the judge's reading. A quote that isn't found, or none, makes the
-reply `medium` at most: it is held for you. The session's own recommendation is never a reason to answer (it may
-be shown as a guess), and the assistant never tells a session not to ask again.
-
-Low-risk steps (what `safe` may send, with those grounds): a reversible, private answer to an offered next step,
-loose ends, a silent end or a wait; to a question only when a standing rule answers it. Never at `safe`: merges
-to a shared branch, releases, deploys, anything that leaves the machine or the repo.
-
-A guess shown beside a held item is not a reply the assistant may send at any level.
-
-On top of the judge's own answer, a fixed **keyword screen** reads the session's question, the
-judge's question and the reply. If any of them has one of these words (whole words, any case,
-simple endings such as "merged", "keys", "deployment", "migration" or "publication"), the reply
-is held with the reason "keyword screen: WORD": merge, release, tag, deploy, publish, public,
-force-push, push --force, push -f, delete, drop, rm -rf, rm -fr, rm -r, purge, migrate, pay,
-paid, purchase, invoice, price, email, message, slack, tweet, post, secret, token, password,
-credential, key. The same goes for an act that can't be taken back in other words, whatever its form and with
-words between: remove, squash, truncate, charge or discard something, close an account, empty a bucket, notify
-your customers. What does such a thing is [never guessed at](#the-decision-as-a-dialog) either; a word that only names it
-is held here alone. At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
-unless the care is `relaxed` and the reply rests on one of your standing rules that is in the
-profile's file (a new profile's starting file has none, so nothing gets past the screen there until
-you add one). Merge, release, tag, deploy and publish hold even then: those are yours.
-`shadow` files what autopilot would have done. It over-holds on purpose (a
-"commit message" is held): a held item only means you are asked. Like the hard limits it is code,
-not rules.
-
-### Asking the session first
-
-A question should reach you with what you need to decide it: a picture of anything visible, why it asks, what
-happens today and what it checked, and proof that finished work was really tested. When the judge finds one of
-those missing from a stall it holds for you, the assistant can ask the session for it instead of answering.
-
-- The message is fixed text in code that names which of the three are missing. Nothing the judge or the session
-  wrote goes into it. It starts with `[pooltime Assistant]`, says it isn't from you, and that it is no answer and
-  no approval.
-- **At `shadow` nothing is sent**: the Assistant's screens suggest it (below), `pooltime view assistant` says what
-  it would ask for, and `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
-  question named; what only an earlier look found missing still holds the item, and is yours to ask for.
-- Once per question: not again until you have written in that session yourself, by the command neither.
-- Never into an open question dialog or a permission prompt (it would count as the answer). One exception, only when
-  you ask for it: a dialog with one question whose [hook](#each-question-of-a-dialog-its-own-answer) waits takes
-  the message as words of its own, which say that they are no answer. Never in a session you
-  are driving or have open in a terminal, and never when the session has moved on or is working again. The command is
-  refused there too. An item refused for a dialog, or because the session was asked before, is no longer offered; after
-  any other refusal it still is.
-
-The item stays under Needs you meanwhile. When the session asks again, in words or with nothing but a
-new dialog, its new question takes the item's place. A dialog about something else doesn't: nobody has answered the
-first question then, so both are listed, and an answer to one from a view closes only that one, also
-once the session stops on other words. The others close as ever: when the session settles them itself or asks something new, when it
-fails, is stopped or is gone, when you write there yourself, or on `x`. What the
-session asks in its text beside that dialog is listed too, in the first question's place if it is about that. At
-`safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
-answer, or when the session stops without asking anything more, or on the same words.
-
-**In the Assistant mode** it is the one suggestion of its decision, on the page and on the card:
-
-```
-❯ Header colour                                                                       header · 40m
-    Pick blue or green for the header
-    Now        The buttons don't stand out on the white header
-
-    I'd do     Ask the session for a picture first                                       tab agree
-               1  Blue
-               2  Green
-```
-
-It goes as an answer does: `tab` ticks it and sends nothing, `enter` holds it for 5 seconds (`asking for a picture ·
-sends in 4s · u take it back`), and `u` puts the tick back. A number ticks
-that answer in its place, `esc` or `ctrl+c` unticks it, and words you write go before it. Where you have an answer
-already `tab` changes nothing and says how to clear it. A decision with several questions has one ask for all of them. A held
-ask does not go once the question changed, was answered or was asked about elsewhere.
-
-The assistant's guess is not shown while asking is offered, held or waited for. After that the first line of the answers says how
-it stands, and you can answer at any time:
-
-| Line | Closed row | Means |
-|---|---|---|
-| `I'd do  Ask the session for a picture first` | `I'd ask for a picture` | it can be asked |
-| `Asked  for a picture, 3m ago` | `asked for a picture`, all in grey | it is at work on that: no decision for now, counted `· 1 asked` and listed last when the page is opened again |
-| `Asked  for a picture: the session answered, look first` | `the session answered` | in amber; `o` opens it. The guess is back, but it was made before that: its `Why` starts with `Before it answered:` |
-| `Asked  for a picture 22m ago: no answer` | `asked, no answer` | 15 minutes went by. The guess is back |
-| `Missing  a picture` | `missing a picture` | it can't be asked: it can't take a message now (a dialog is open there), or it was asked once already; the card's Notes say which where that is known (`Not asked`). The guess is there |
-
-A decision you ticked it for and left says `ask for a picture: enter not pressed yet` (`no enter yet` in a narrow window).
-When the server refuses, the decision's title says why in amber until you leave the page:
-
-| `not asked: …` | Can be asked again |
-|---|---|
-| `header has a dialog open`, `header was asked once already` | no: it reads `Missing` from then on |
-| `header is working again` | yes, once it has stopped |
-| `you have header open`, `the assistant is off for header`, `can't reach header`, `can't reach the fleet server`, `something else is on its way to header`, `header can't be asked now` | yes, once that is over |
-| `header has moved on` | yes, if its question still lacks something |
-
-One nobody confirmed reads as asked until the server says
-otherwise. What a decision tells you to look at first goes before all this. A fleet server too old to ask shows `Missing`.
-
-A session's level is its own setting, else its project's, else `default_level`; then capped by its profile's
-`max_level`. The global Pause caps everything at `shadow`.
-
-### Care
-
-Care is how careful the assistant is with what it may send. Nothing below earned high confidence goes at any care.
-
-| Care | At `autopilot`, sends |
-|---|---|
-| `strict` | a reversible, private step, or what a rule scoped to this project (or to all personal repos) allows |
-| `normal` | any reply with grounds |
-| `relaxed` | the same, and a standing rule also gets a reply past the keyword screen, but never a merge, release or deploy |
-
-Learning rules from your answers and checking a session for drift from its plan come in a later
-phase.
-
-Care also picks the judge model: `strict` uses the profile's default (strongest) model, `normal` and
-`relaxed` use `routine_model`. Hard limits (money, going public, contacting people, secrets, destructive
-actions, physical or console steps, risky deploys) are held at every level and care.
-
-### Needs you and To check
-
-**Needs you** counts sessions, not items: a session waiting on you is one, however many times
-it was looked at. Each session has at most one open item about its stall, the newest; a new
-stall replaces what was held or would have been said for the earlier one. A shadow "I would
-have said ..." item needs you while the session still stands at that stall, whether fleet state
-shows it stalled or it finished on a question or an offer.
-
-An open item closes by itself ("resolved without you") when its stall is over: you wrote in the
-session, or it stopped again on something else, or it went back to work or finished with nothing
-left of that stall. A question the session wrote in its own text is not over because the session
-works on, sleeps until a wake-up, finishes, or only repeats that it is still waiting for you: it
-stays listed as one item, read by the judge once and pushed once (also when the first read failed or
-had to wait). A question is the message that asks it: the same closing words in another message
-("Can I merge it for you?" about the next pull request) are another question, with an item, a read
-and a push of its own. What ends one:
-
-| What happens | When its item closes |
-|---|---|
-| you write in the session, from anywhere | at the next look (from a view: at once) |
-| you answer a dialog that asks the same | when the dialog goes. Turned down, cancelled or left until it timed out, that is no answer: the question in the text is listed again, without a second push |
-| the session puts a newer question to you in its text | at the next look, which lists that one |
-| it stops on other words (finished, or asleep until a wake-up) | after one more read, which is told the question, and only when the judge says that it is settled. When nobody can say (that read fails twice, the judge doesn't say, or the machine's pooltime is too old to be asked) it stays, marked `unread`. At `watch` nothing is read and it stays |
-| the session fails, is stopped or is removed | at the next look |
-| it only talks on while it works | not; it is looked at again when it stops |
-| a dialog about something else opens | not; it waits beside the dialog's item |
-
-After three such reads of one question that keeps standing, it is read again once an hour at most, and
-only when the session has stopped on something new since.
-
-A dialog is known by its call, so the next one is another item, also in the very same words. The item
-of a question in the text becomes the dialog's (its words, options and ready-made answers) only when
-the dialog asks that one question and nothing else: in the same words but for case, spaces,
-punctuation and markdown, or with the whole of the shorter question in the longer one, where that has
-at least four telling words. In doubt they are two items. A dialog goes as soon as it is over, and
-answering one does not hold back what the session asks next. Only the questions of a dialog that got an
-answer count as answered: one you skipped stays open where the text asks it too.
-
-A message that leads straight into a dialog, with nothing between, is taken for that dialog's
-question when each question in it is the same by the rule above, or asks only which, what, who, where,
-when or how without a word of what it is about ("Which one do you prefer?", "What do you think?"), and
-the message says nothing else, or the sentence right before it shares a telling word with the dialog's
-question ("Two layouts are drawn. Which one do you prefer?" before "Which layout should I use?").
-While the dialog is open, and once all of it was answered, such a message is not listed by
-itself; an item that is listed already stays. Any other question in the text is an item of its own,
-while the dialog is open and after it: only its own answer, your writing in the session or a look at
-it closes it. So one question can be there twice, in two wordings. The dialog's item comes first, and
-the assistant sends no answer to the other while a dialog is open there. Both found in one look are
-one push, unless the dialog's item is closed by the time the other is listed.
-
-Stopped (a crash, a restart) while an answer of the assistant's goes out, it can't tell whether that
-arrived: it reads the question again after the start and holds it for you, and sends nothing for it.
-
-An answer from an item goes only to the question it is for: when the session has said something else
-since it was last looked at, or asks something newer, the answer is refused ("moved on") unless you
-force it. With a dialog open, that is any answer but one to that dialog's own item. The session's
-machine looks once more right before it hands the words over, each time it tries, and refuses the same
-way when another dialog or a permission prompt is open by then; one with an older pooltime does not.
-
-**A finished session that asks you something** is a question like any other, whatever its form: a
-question in the last paragraph of its last message, also with a sentence after it ("Are these screens
-good, so I can merge #12? If not, tell me what to change."), or a request to reply, choose, confirm,
-approve, look or tell ("Reply "build it" for pictures 1 to 5."), or a plain statement that it needs
-you ("I need a decision from you on the price.", "Your approval is needed before I merge.",
-"Blocked: I can't continue without the staging URL."). A short paragraph or two may follow it. At
-`shadow` and above the judge decides whether it needs you, once per question; at `watch` it is listed as it
-is. `safe` answers one only on a standing rule. When the judge itself names no question in those words, nothing
-goes into the session by itself at any level: no answer, and no request for what is missing. Not taken for a
-question: one the session answers itself in the next sentence ("Is the build green? All 40 checks
-passed."), one that is quoted or in a code block, a report that only sounds like a request ("The
-change is live, ready for you to use."), and courtesies such as "let me know if you have
-any questions". An offer at the very end ("Want me to ...?") stays an offer.
-
-**What a view gets with an item** (`GET /fleet/v1/assistant` and `…/items/{id}`; the server says
-`assistant_looks` in its `server_capabilities`), taken by code and not written by the judge, so it is
-there before anything was read:
-
-- `asked_at`: when the session wrote the message that asks (Unix ms). Left out when its machine does
-  not say (an older agent); `created_at` is when it was listed.
-- `looks`: what there is to look at, up to 24 `{"label", "target"}`: what the dialog (each question, its
-  options, their descriptions and previews) and the message link to, in their order: `https://` addresses, a server of the session's own (`http://localhost:…`, or any other name of its machine for itself, read as a browser reads it: `0.0.0.0`, `[::1]`, `127.1`, `….localhost`),
-  any file a link names, and the pictures, pages, `md` and `pdf` files written out as a path; then the
-  issues and pull requests that the question, the brief, the answers and the message name: `owner/repo#12`,
-  and `#12` where the text calls it an issue or a pull request, or the session worked with that number
-  itself, and names no other project beside it ("infra #36" is nobody's). An issue of another tracker
-  that the dialog names (`ABC-1710`; without a dialog, the text around the question) opens at the address that the
-  session's messages or dialogs gave, or that you typed (not what you quote). Where two of those are of different workspaces
-  (`https://linear.app/<workspace>/issue/`, `https://<host>/browse/`) both are there as far as there is room, the session's first, each a `maybe`, and
-  the row says whose each is (`ABC-1710 (linear.app/acme)`). No address is ever guessed or replaced: without one an issue is only named,
-  with `wont: "no address"`, where the judge names it. A label that looks like a file on
-  a link to a web page says where that is (`notes.md (example.com)`). A relative path is from the folder the session worked in when it wrote it, its
-  worktree for one that has its own; where the file isn't there but is in the checkout of that worktree, it is that one. It is one
-  look, and `gone` where it is in neither, or where the session looked from another folder and nobody checked this one. The view's links
-  go by the same folder (`asked.folder`); for an item without it, from an older agent, by the session's own and what was found. The same path in another repository is another look. One in the session's home starts with `~/`. A label that is or names an address
-  gives way to the name of the host it opens, and a host in another alphabet is shown as it is looked up (`xn--…`). Kept as the other text is, so not for a profile without `store_text`
-  once the server has restarted.
-
-  Where the judge names something to look at first, or the question asks about something shown ("Are the
-  seven drawings good?"), and none of these is that, code looks further, in the last 48 MB of the
-  transcript, and takes only what the question says of it: a link of an earlier message where its label, file
-  name or line shares a telling word with the question (two of them beyond an hour, up to a day), or the
-  links of the last message within the hour that has any of the kind the question names; else files that the
-  session's tools wrote or sent. Nothing else is taken: no link is better than another one. `maybe: true`
-  says that the match is weak: only the kind fits and the question doesn't name it, one word of several
-  fits, it is more than an hour old, or there are fewer than the question counts. Where nothing sure is found, what the
-  question and its message link to is a `maybe` too, whatever it is called; the `ask` for the `link` is then offered,
-  not suggested. What was found in an earlier message, or made before, has `at`, when
-  it was written (Unix ms), and `from: "made"` for a file: one that `Write` or `Edit` wrote or a command's
-  output names (`-o`, `>`, the target of `cp` and `mv`) and that is newer than that command, never one that
-  was only read. A folder a message names stands for its `index.html`, or for the files in it. The judge
-  never gives a target.
-
-  The session's machine looks whether each file opens, by the rules it [opens files by](#files-from-remote-sessions),
-  when the item is made: `wont` says why one doesn't (`gone`, `folder`, `big`, `refused`). It never
-  goes into a folder that macOS guards (Desktop, Documents, Downloads, …), as that may ask someone who isn't
-  there: such a file has `unchecked: true`, and is opened only when you do. An older agent says
-  none of this; the messages since you last wrote are then all that is searched. With nothing to
-  open of what the judge says to look at, the item's `ask` offers to ask the session for the `link` (a pull
-  request counts only where it may be meant: it is not "the drawings"). A document that is
-  not in the session's folder but on the repository's default branch is linked to on GitHub.
-- `brief.job` and `brief.todo`: the question wants you to do something yourself (not only to tell something: "What is in the way?" is no job), and what exactly:
-  up to 24 `{"do", "value", "open", "note", "from", "link"}`, `from` being `message` (the one that
-  asks), `an earlier message`, `a later message` or what the message names (`issue #163`, `docs/ops/shop.md`), and `link` where that opens. `do` is the source's own line; where that is a name and a value (a row of a table, `Retention: 30 days`), code cuts `value` out of it
-  (`do` ends in it). `open` says that it is not settled: that part is then its `note`, and `do` begins with
-  "Not settled yet: ", for a view that doesn't know `open`. `brief.job_what` is
-  the job in one clause, and left out where it has a value that the texts don't; `brief.job_where` the place
-  (`label`, and a web `target`), both only as the texts have them.
-  Only lines that the judge
-  quoted are steps, in the order they stand in, each by its place: the same words may be there twice.
-  `brief.passages` has where they stand, as written: `{"from", "link", "at", "of", "rest", "lines"}`, `at` being
-  when another message than the asking one was written, `of` how many lines the passage has and `rest` how many
-  more its text has. Each of `lines` is `{"n", "text", "deep", "step", "extra", "over", "after", "joined", "code"}`: `n` its place
-  from 1 to `of` (one that isn't there was left out: 60 lines and 8 KB at most, the steps first), `text` with its
-  markdown, `step` which of `todo` it is, `extra: true` a step for which `todo` has no room, `over: true` what says what the steps under it are (the line that leads
-  the list in, a table's head, the item they are in), `after: true` the line right after the last step (the ones right before and after each step are there before any other), whatever it
-  says (shown, dimmed, wherever that step is: it may turn the steps around), `joined: true` a further sentence of one paragraph, `code: true`
-  no markdown. A line without `step` or `extra` is only there to read: a client never shows it as something to do, and
-  one that shows fewer lines than `of` and `rest` together says so. `brief.also` names every other place that may have steps, whether it
-  does or not: `{"label", "link", "at", "why", "other", "more"}`, `why` having what the judge didn't get of it
-  (`unread`, `skipped`, `cut`, `section`, `comments`, `stranger`). In this order: what the message that asks names,
-  what the passages name, what was not read or not all, and then, with `other: true`, earlier messages with a list.
-  Issues, pull requests and documents that only the session's other messages name are one last entry (`7 named in its
-  other messages`); `more` is how many an entry only counts. A job without steps only means that none were found: `ask` then offers
-  to ask for the `steps`, and that is the suggestion only where there are no `passages` and `also` has nothing but those with `other`. Only you ask for a
-  `link` or `steps`: the assistant doesn't by itself, at any level.
-- `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
-  restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
-  that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is
-  cut at its start, never the question); `dialog`: each question of an `AskUserQuestion` call with
-  `header`, `question`, `multi_select` and `options` (`label`, `description`, `preview`), 2 KB at most
-  each, 8 questions and 8 options at most (`more`: how many are left out). The lists have
-  only the short parts (`short: true`: no `text`, descriptions or previews, and 200 characters of each
-  question, header and label); `…/items/{id}` has it all. A label is sent as it stands: one with
-  `cut: true` goes on, so never send that (a dialog with a label over 200 characters has no
-  ready-made answers either, and a label with a masked part, `•••`, is none of them). For a question in
-  text, `quote` is the question as it stands in `text`; when it was asked more than once, `first_at` and
-  `times` say since when and how often, and `earlier` (`at`, `text`; 3 at most) what else it asked before.
-- `since`: what the session did after it asked, where it went on: `messages` (with `at_least` when older ones
-  are no longer read), `newest` (the first sentence of the last one) and `stopped_at`. `brief.since` is the
-  judge's one line on it. Counted anew at each look at the session.
-- `unread`: `{"why", "next_at", "final"}` while no judge has read it (and nothing at `watch`, where
-  none does). On an item with a verdict it says that nobody could tell whether its question still
-  stands after the session stopped on other words; the item keeps its own `reason` and brief. `next_at` (Unix ms) is left out where the time is not known; `final` means it is not
-  tried again. `failures` counts failed reads, when there were any.
-
-| `why` | What it is | Read again |
-|---|---|---|
-| `limit` | the day's `daily_judge_cap` is used up | when the day turns (00:00 UTC) |
-| `allowance` | the assistant's share of the pool is used up | every 10 minutes, and as soon as it is back |
-| `capacity` | the pool itself is nearly full | the same |
-| `no_machine` | the session's machine is offline | when it is back |
-| `timed_out` | the run took longer than `judge_timeout` | once, 5 minutes later |
-| `failed` | the run failed or gave no verdict | once, 5 minutes later |
-| `rules` | the profile's rules file can't be read | once, 5 minutes later |
-| `agent` | the machine's pooltime is too old to judge | no |
-
-Only what was seen before a machine went away is listed: a session that stops while its machine is
-offline shows once that is back. The item's `reason` says the same in words ("couldn't judge: daily run cap reached").
-
-#### The decision as a dialog
-
-With `assistant_dialog` in `server_capabilities`, `brief.dialog` has the decision in the shape of Claude
-Code's own question dialog, a question each:
-
-```json
-{"header": "Empty page", "question": "Which of these should the empty page open with?", "whose": "its_list",
- "options": [{"label": "A) the last five searches", "description": "It keeps them in the browser."},
-             {"label": "B) the best sellers"}],
- "pick": [1], "basis": "answer", "why": "You wanted the best sellers first on the home page too."}
-```
-
-| `whose` | The question | Its options |
-|---|---|---|
-| `its` | the session's open dialog, word for word | the same |
-| `its_list` | a whole sentence of the session's, word for word | its list: every item, whole and in its order; what an item goes on with is in `description` |
-| `my_options` | a sentence of the session's, word for word | the assistant's |
-| `my_wording` | the assistant's: the session's can't be read alone | the assistant's |
-| `nothing_asked` | the assistant's: the session asked nothing, not even for something to be done | the assistant's |
-
-The server compares the words with what the session wrote and goes by that, not by what the judge claims. An open dialog is never the judge's to word: only the picks are, and those only while the options
-are the ones it read.
-
-- `pick`: the options (from 0) the assistant would take, several only with `multi_select`; `basis`: what that
-  rests on, `rule`, `answer` (of yours, or your own words) or `guess`; `why`: one sentence, also on why there is
-  no pick. A pick that names no option is dropped. What the session itself recommends is no basis
-  ("It recommends 1; I have nothing of yours on this.").
-- `lasting`: an answer does something that can't simply be taken back. It has a pick only from a rule, or from
-  your own words on this very thing (a merge also from your answer to a like one), and a view shows that without
-  choosing it for you. The words of the question, the options and their descriptions decide, by what they do, as well as
-  the judge: "Post it to the channel" or "Drop the old column" lasts, a word that is only the topic ("What colour
-  for the price?", "Shows an error message") doesn't. What the assistant would send is held on either. No option of such a question is ever a guess, not even the harmless one; where the judge says it can't be undone and not of which question, all
-  of them last. `why` names an act only where the sentence that asks, the header or an option does: where only
-  what leads up to the question names one ("nothing is deployed yet"), there is no pick either, and the judge's reason stays. A sentence that says nothing by
-  itself ("Shall I go ahead?") is about what stands before it, and `why` is, too. Your own words count only where code found them in the session, typed by you.
-- With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
-  before you opened something.
-- On a job, an option `means` `done` or `later`, and `done` is never picked. Where nothing says the steps and
-  the session can be asked, the last option is the assistant's own (`means: "ask"`): it is no answer (the
-  answer route refuses it) but the `ask` route.
-- It is left out where no judge read a question in text, for a permission prompt, and by an older server or agent.
-  A dialog the session opened is never taken for a permission prompt, whatever its options are called ("Approve",
-  "Reject"): it is read and shown like any other. The assistant still never answers one that asks for approval.
-  `needs`, `parts`, `suggested_answers` and `recommend_*` still say the same as far as they can; `needs` and the
-  `ask` of a part are the sentence that asks, where a question is longer than 160 characters. Several
-  picks to one question are only in `dialog`.
-- It stays on an answered item, with `answers` (also for what the assistant sent) saying what was answered.
-
-`POST …/items/{id}/looked` says that you opened something of what there is to look at (`looked_at`), or with
-`{"job": true}` that you saw what a job asks of you (`job_seen_at`). The first time counts, for every view.
-
-**A job you put off.** An answer to a job that says it is not done yet (an option that `means` `later`, or words
-such as "Later" and "Not yet") goes to the session and closes the item, which is then listed under `jobs` with
-`later` (`at`, `text`) and waits on nobody. The `answer` route takes another answer to it: a bare "later" again,
-with nothing else said, is only noted (`sent_as: "kept"`). Anything else goes to the session, with
-`You asked: "…"` in front where those are its words, else with what the job is, and takes the job off unless it
-puts it off once more. That is refused with `409` while a dialog or permission prompt is open there
-(`code: "dialog"`), and where nothing says any more what the job was. `dismiss` takes it off too, and so does
-the session when it asks for the same job again: the same `job_what`, the same question about it in other words ("Set the data form", "Fill in the
-store's data form"), or, where one of the two has no `job_what`, the same question in the same message. In doubt
-both stay ("Is it done?" fits any job).
-
-**Answered in the session.** When an item closed because you wrote to its session yourself, or answered its dialog
-there, it is listed under `answered` with `answered` (`at`, and the start of your `text`); never with what
-pooltime or the assistant sent there. It needs an agent that says `judge_dialog`. The server knows its own by the
-lines it delivered: the agent gives those of your message as hashes under a salt that the server makes for that one
-question, so no view, log or file has a hash that a short line could be guessed from.
-
-`POST /fleet/v1/assistant/items/{id}/answer` takes `images` beside `text`, as
-`POST /fleet/v1/sessions/{id}/reply` does and within the same limits (`assistant_images` in
-`server_capabilities`). An item is answered once: a repeated request is refused with `409` and sends
-nothing. A `409` with `code: "moved_on"` sent nothing either and leaves the item open; `"force": true` sends it
-anyway. It is not refused where all that happened since the question is what pooltime sent there for the session's other
-items, and what it said on that; it is when you wrote there yourself, the session asks something new, or a dialog or
-permission prompt is open.
-
-Unless the question is still the last the session said, your words go with it in front, forced or not:
-`You asked: "…"`, or `About what you asked of me before (…):` where those aren't its own words. The response then has
-that line as `in_front`; `owner_text` stays your words alone. The assistant's own replies are never sent to a session
-that went on.
-
-A `502` with
-`code: "queued"` ("the reply is queued ...") means that the session's machine has the words and could
-not start the session: they go when it next starts, and the item is answered (`queued: true`), so do not
-send them again. Moving such a session does not take the waiting words along unless it is asked to wrap up
-first. With a dialog open, `text` becomes the answer to its first question, whatever it says, and the
-dialog closes with the others unanswered. So for one question send the option's label, several labels
-with `, ` between them, your own words, or both in one text; for several questions send one text with a
-line to each (`Header: answer`), or answer each question by itself, as follows.
-
-#### Each question of a dialog its own answer
-
-The pooltime plugin has a hook that Claude Code runs beside an open `AskUserQuestion` dialog. It
-waits for an answer from a view, while you can still answer the dialog in the session. The first
-answer counts. In place of `text`, the route above takes `answers` (`assistant_answers` in
-`server_capabilities`):
-
-```json
-{"answers": [
-  {"question": "Which color?", "words": "dark green"},
-  {"question": "Which fruits?", "picked": ["Apple", "Plum"], "note": "ripe ones"}
-]}
-```
-
-- `question` is the question's text and `picked` the labels, both as the item's `dialog` has them.
-  `words` is an answer in your own words, `note` a remark on the answer. A question takes one label
-  or your words; one with `multi_select` takes several labels, and words too. Leave a skipped
-  question out: the session is told only what you answered. Not with `text`.
-- An open item has `hook: true` while a hook waits beside its dialog, and the session has
-  `dialog_hook`, the dialog's id. Without a hook, `answers` are sent as one text, as above: the
-  first question gets all of it. The response's `sent_as` says which it was, `answers` or
-  `message`; or `kept`: a bare "later" to a job you had put off before is noted, not sent.
-- The item is closed as answered, with `answers` on it: kept only for a profile that stores text.
-  For any other they are on their way in memory only.
-
-| Refused with | When | The item |
-|---|---|---|
-| `400` | the answers don't fit the dialog: another question or label, two answers to one question, nothing in one | stays open |
-| `409`, `code: "moved_on"` | that dialog is not the one open now | stays open |
-| `409`, `code: "hidden_label"` | no hook waits, and a picked label has a hidden part (`•••`, as for a token): a message with it would not say which option. Pick it in the session, or answer in your own words | stays open |
-| `409`, `code: "answered_first"` | you answered in the session first; what you sent was not used | closes at the next look |
-| `504` | the answer was handed over, and the session did not show within 10 s that it took it: look there before you send again | stays open |
-
-The assistant's own answers don't go this way: what it may send, and when, is as before.
-
-**Pictures** (`images`) can't be handed over as pictures, as a dialog's answers are text. The
-machine saves each and puts its path in the words or the note that name it (`[Image #1]`), so the
-session can open it. An answer of labels alone has no place for one: add a note.
-
-**What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
-that profile, and a session in the fleet (a background one). In any other case the hook ends at
-once and says nothing, and the dialog is as without it. So it does when two questions, or two
-options of one, look the same because what differs is hidden. An agent brings the plugin up to date when
-it starts and once a day (see [Through the fleet server](#through-the-fleet-server)); a session
-that runs already keeps the hooks it started with until it is restarted or you type
-`/reload-plugins` there. When the agent restarts, its waiting hooks end, and the dialogs open then
-take one text.
-
-The plugin also has a `PreToolUse` hook for the tool that does nothing. Claude Code (2.1.358)
-writes an open dialog to the transcript only where such a hook matches; otherwise it does so once
-the dialog is answered, and until then neither the agent nor the assistant can see its questions.
-
-**Who can answer.** The hook reaches the agent over a socket in its fleet folder,
-`~/.pooltime/fleet/hook.sock`. Only your user can open the folder and the socket, and the agent
-turns away a caller of any other user. A path too long for a socket (over 103 bytes on a Mac) turns
-the feature off, with a warning in the agent's log.
-
-**Turning it off** on a machine: `[dialogs]` `answers = false` in its `agent.toml`, then restart
-the agent.
-
-**To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
-session with a PR up for review), guesses an earlier version sent that you have not kept yet, and any
-other open item of a session that has more than one (the one in Needs you is a held item before
-a would-hold before a would-reply, the newest of its kind). Loose ends whose text does ask you something
-still need you. Nothing in To check pushes a notification.
-
-### Figures and suggestions
-
-Each project's track record is counted per profile, over the last 14 days but only since the
-project's level was last set (figures from another level never argue for this one; changing only
-the care keeps them):
-
-- **Shadow**: whether each "I'd say ..." matched what you then said. It is compared
-  when you answer from the item (`enter`/`r` in the view) and also when you reply to the
-  session any other way through the fleet (the session view's reply, the phone app) while the
-  session still stands at that stall: the same compare, on the session's own machine and
-  profile, within the budget; for a profile that keeps no text, the text is used in memory
-  only. You can also mark a shadow reply right or wrong yourself with `k` / `w` (no model
-  run); a compare never overrides your own mark. A compare also says what kind of decision
-  your answer made; a newer agent always says it.
-- **Sent** (at `safe` and `autopilot`): **kept** only when you confirm it (`k`), **undone**
-  (`u`), **marked wrong** (`w`), or else **unreviewed**. Leaving a reply alone no longer counts
-  as keeping it.
-
-What the Assistant mode suggests:
-
-| From | To | When |
-|---|---|---|
-| `shadow` | `safe` | at least 15 shadow replies that `safe` itself would have sent (at the project's care, keyword screen included), at least 90 % of them matched by an answer known not to be an always-ask type (money, going public, contacting people, ...), none at all (matched or not) where your answer was of an always-ask type, and nothing undone or marked wrong |
-| `safe` | `autopilot` | at least 15 sent replies you kept, and nothing undone or marked wrong; unreviewed replies never count |
-| `safe` / `autopilot` | one level down | any reply undone or marked wrong |
-
-A suggestion is logged in the activity feed once. `x` on its project dismisses it (or `POST
-/fleet/v1/assistant/projects/suggestion/dismiss`): it is shown and logged again only when its
-figures change materially (15 more decisions for a raise, one more undo or wrong reply for a
-lowering).
-
-### Profiles are separate tenants
-
-Each Claude Code profile is treated on its own. Judge runs happen in the session's own profile, with only that
-profile's memory and rules; rules, budget, items, activity and figures are kept per profile, and a decision
-never reads another profile's data. A project's summary is of one profile too: a project of the same name in
-two profiles has two, each written in its own profile. A work profile runs on its own account, not the pool.
-
-| Key (`[fleet.assistant.profiles.NAME]`) | Default | Meaning |
-|---|---|---|
-| `max_level` | `"autopilot"` for the pooled profile (and an older agent that reports none), `"off"` for every other profile | the highest level any project or session of the profile may have |
-| `default_level` | the top-level `default_level` | level of the profile's projects and sessions without a setting |
-| `default_care` | the top-level `default_care` | likewise for care |
-| `store_text` | `true` for the pooled profile, `false` for every other profile | keep session-derived text in `fleet.db`. Off: it holds none for the profile |
-| `daily_judge_cap` | the top-level `daily_judge_cap` | judge and compare runs per day for the profile |
-| `daily_summary_cap` | the top-level `daily_summary_cap` | project summaries per day for the profile |
-| `routine_model` | the top-level `routine_model` | model for routine stalls in the profile |
-
-So a profile that does not use the pool stays at `off` until its `max_level` is raised here, and keeps no
-session text unless `store_text = true`.
-
-**What a run may read.** A judge run can only read: files in its own work folder, the session's folder, and
-that session's project folder in the profile (its transcript and memory). Compare and summary runs have no
-tools at all. Every run starts Claude Code with `--restricted`, which refuses a path outside those folders
-even when your settings allow `Read` everywhere, and loads neither your nor the project's settings files,
-and not your own `CLAUDE.md`. No hook of yours runs. From the profile's `settings.json` the agent passes on
-only `env`, what picks the model and the sign-in, `cleanupPeriodDays`, and your `permissions.deny` and `permissions.ask` rules, so what you deny
-stays denied inside those folders too. With a `settings.json` it can't make sense of, or a Claude Code too old
-for `--restricted` (tested with 2.1.355), the run fails and the stall is held for you with "couldn't judge".
-A profile folder whose path has a `..`, a `[` or a backslash fails it too when a rule starts with a single `/`
-(`Read(/x)`, a path beside the settings file): name the folder by a plain path. What is passed on, other than
-`env` without its `PATH`, is in the run's arguments, which other users of the machine can see in its process
-list: the rules, and commands such as `apiKeyHelper`, so keep keys out of those commands themselves.
-An organization's managed settings are not yours to leave out: they, their hooks included, may still apply.
-
-When the agent's `claude` command is a wrapper (a program by another name, or `env` with options such as
-`-u NAME`), runs work only with its folder named by `pooltime agent set --claude-config-dir DIR`, and only when
-the script keeps the `CLAUDE_CONFIG_DIR` it is given (each run checks this for any script, one named `claude`
-too): otherwise a run could sign in as one profile with the rules of another. The rest of the agent needs
-neither. `pooltime agent doctor` names each profile where no run can work for such a reason, or for its
-`settings.json`.
-
-### What the config does not hold
-
-The config only sets defaults and per-profile policy. The level and care of an individual project or session
-are set from the view (`l` on a project, `L` on a session, `c` for care) or the `pooltime view` command
-line, stored on the fleet server and logged in the activity feed (`GET /fleet/v1/assistant/activity`).
-
-### In `pooltime view`
-
-With the assistant on, the session list gains a few quiet touches: the header's counts end with
-"· 3 need you · 7 handled since 23:40 · ctrl+n" (each part only when there is something; the count in
-amber, "· paused" in amber while paused), a session the assistant is judging says "answering…" ("answered
-2m ago · …" before its summary for ten minutes after it replied), a session with an item waiting on you
-that the list doesn't show under Needs input says "needs you: …" in amber, and a session at `shadow` or
-above shows its level at the right edge (left out for the frame when it would cut what a session needing
-input asks). With it off, the view looks and behaves as before.
-
-`ctrl+n` opens the **Assistant** mode from any list mode (only when the server runs the assistant), and
-`ctrl+n`, `esc` or `ctrl+s` there goes back to the list mode it was opened from; `ctrl+s` cycles only the
-list modes. It goes one step in at a time: the projects, a project's page, an item's card, the session.
-`→` goes in, `←` comes back.
-
-**The first screen lists projects**, one line each. Under "Needs you" are the ones with something for
-you to decide or to do: how many decisions (in amber), how many sessions have a flag up (`3 to do`), how many have an answer ready to agree with, how many
-only a guess (`· 2 guesses`, never counted as ready; several questions of which one has an answer ready count
-as one, and their own line says `2 questions · 1 ready`), how many need nothing (`· 1 to leave`, not counted as decisions), how many wait for a session that was [asked first](#asking-the-session-first) (`· 1 asked`, neither), how many open pull requests fail their checks (`1 PR failing`, in red; drafts don't count), what is to check, its sessions, its level (with the care when it isn't `normal`, and "move to autopilot?" when
-the figures argue for it) and the longest wait. A project with one decision names its always-ask risk
-in red instead ("deletes data", "spends money", "goes public", "contacts someone", "physical step",
-"secrets", "risky deploy"; a [job](#the-question-dialog) that is only physical has none). Under "Nothing needs you" are the rest, with what they are doing. Under
-the cursor's project are its first three decisions, one to a line, each with what the assistant would
-say to it (in amber `your words, not sent` where an answer of yours waits), and how many more there are. On a
-screen of under 30 rows it is one line: the first
-decision and what the assistant would do, then the topics of the next ones while they fit.
-Sessions started with no project (`@home`) are listed together as `No project`, last
-among their like. Each has a level of its own (`per session`): `l` does nothing there; on its page
-`L` sets the level and `c` the care of the session under the cursor, and `Other sessions` lists
-those that ask nothing. From 158 columns the right side lists the decisions instead:
-
-```
- Assistant · 5 decisions in 2 projects                                  budget 4% of 15% this week
-
- Needs you                                                       sessions          level      wait
-❯ acme/shop-app             4 decisions · 2 answers ready        12, 5 working     safe         3h
-    Two texts need your pick, the flag rollout a start and the refunds a rule.
-    Empty-cart copy               I'd say "Keep the short one"
-    Flag rollout                  I'd say "Start at 5%"
-    Coupon stacking               guess "One coupon per order"
-    1 more
-
-  acme/homelab              1 decision · physical step           1, none working   shadow       9h
-    The new switch is in place. It needs a restart at the console.
-
- Nothing needs you
-  acme/analytics            4 working                            4, 4 working      safe
-
- Since 13:46 I answered 3 for you
-```
-
-The last line is there when I answered any.
-
-The order is most decisions first, then the longest wait. It is worked out when you come to the
-screen and holds while you are on it. When there are more projects than rows it scrolls (`↓ 3 more
-need you`). With several profiles shown, each has its own block with its own counts and budget: a
-project of the same name in two profiles is two lines, and nothing is added up across them. Under 100
-columns only the name, the count and the wait show.
-
-| Key | Does |
-|---|---|
-| `enter`, `→`, a click | open the project's page |
-| `l` / `c` | set the project's level / care, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. A second footer line says what the level under the cursor does, what is set now and the project's figures so far. It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked. While it is being stored the project's line shows `watch → shadow…`, and once stored the footer says what changed until the next key: "homelab is now at shadow (was watch). I'll look again at the 2 already listed, unless one is busy or yours." when the level went up to one that judges (counting items filed below `safe`, in sessions that are online and have no level of their own), else "It applies to what comes next"; outside the mode the status line says it, and a newer status line replaces it. The items keep the old level until the server stored the new one |
-| `x` | dismiss the project's level suggestion |
-| `p` / `P` | switch the profile / pause or resume the assistant (nothing is sent while paused, and everything runs at `shadow`) |
-| `?` | the keys |
-| `/` | nothing to write on here: the footer says where it works, and what you type on is no command until `enter`, `esc` or an arrow |
-| `esc` | close the help, else leave the mode |
-
-**A project's page** has every decision of every session in it, so you can settle them all without
-opening a session:
-
-```
- acme/shop-app · 4 decisions · 2 answers ready          12 sessions, 5 working · safe · oldest 3h
- ────────────────────────────────────────────────────────────────────────────────────────────────
- Overall   Empty-cart copy and flag rollout wait on you, and 2 more. Checkout is built.
- Moving    The address step merged. The payment step (#91) is on CI.
-
- Decisions                                                   enter sends · u undoes it within 5s
-❯ Empty-cart copy                                                              checkout-copy · 2h
-    It asks    Both drafts passed review and are in PR #88.
-
-    Ask · Copy · its question, my options
-
-    Which line should the empty cart show?
-    ❯ ✦ 1. Keep the short one
-           "Your cart is empty." It fits every language.
-        2. Use the friendly one
-           Two lines on a phone.
-        3. Type something else
-    ✦ I'd say · You chose the short one on the wishlist page too.
-
-    enter to submit · 1-3 to pick · space to add a note
-
-  Coupon stacking                                                                    coupons · 1h
-    Decide whether two coupons stack.                              guess "One coupon per order"
-
- ────────────────────────────────────────────────────────────────────────────────────────────────
-❯ / to start new work in acme/shop-app
-```
-
-At the top is [where the project stands](#where-each-project-stands), or without that its sessions and open
-pull requests (`Sessions  12: 4 wait on you · 5 working · 3 done`, `Open  #88 open, checks passed`).
-
-A decision is called by its topic when the judge wrote one, else by the first clause of what it needs
-of you (all of it up to 48 characters). It has the same name open or not; on a line that is not open the rest of
-that sentence follows in grey, where all of it fits. A topic has up to 60 characters and is cut only where its row is
-full: the name of the session goes first.
-
-The decision under the cursor is open: what the session said, and [the question dialog](#the-question-dialog); one that has
-no dialog (a permission prompt, a nudge, anything from an older fleet server) shows the card's brief (below) and its answers, each in full. Once `enter` would send, a line under its answers says
-[what that does](#what-sending-does) (`enter merges #12`). On an answered line the cursor shows
-the whole reply, an answer to a line. The others are two
-lines each, or one where the judge wrote no topic: the second would say the first again. When not all of them fit, room goes in this order: the blank lines between the closed
-decisions, those around the open one, the one inside it, the closed ones' second line, then of the
-open one the facts after the second (`+2 more`), why, and the other facts (`+4 facts, 1 blocked`). What a decision is called,
-what it needs and its answers never go. Under 100 columns closed decisions are one line from the start
-and the project's own two lines go first. After that the page scrolls (`Decisions · 3 of 12`). An
-answer ready to agree with comes first, then those with a guess, then the rest, and last what is to be
-left alone, each by the longest wait; the order holds while the page is
-open, and what arrives meanwhile goes last (`· 1 new`). Above them, under `To do`, is a line for each
-session of the project that has a flag up, with what it needs you to do. They take half of the screen at most, and one
-line in all on a very short one while the cursor is on something else. Below them are the project's other sections:
-Your jobs (what you put off), Working, Other sessions, To check and Answered for you. They are folded, and open on a page with nothing
-to decide. The [sessions](#the-sessions-of-a-project) of a folded one are named on its line. From 158 columns the right side shows
-what the open decision's session said and its recent lines (and, on the first screen, the decisions of
-the project under the cursor).
-
-| Key | Does |
-|---|---|
-| `↑` `↓`, the wheel, a click | move between the to-dos, the decisions and the sections; a click never agrees, picks or sends |
-| `tab` | agree: the suggested answer, or [asking the session first](#asking-the-session-first), is picked; any other suggested action is done at once. It never sends |
-| `1`-`9` | pick that answer; of several questions, answer the marked one |
-| `backspace` | of several questions, back to the one before |
-| `space`, `r` | write your own words at what the cursor is on: a question (a note, where an option is picked), an answered decision (more for its session), a to-do (to its session) or a session |
-| `ctrl+v` | put the image on the clipboard in what you write |
-| `/` | write on the line at the bottom: new work in this project (below) |
-| `enter` | send what is given (see below). With nothing given it does nothing; with nothing left to decide, and once no answer is held, it opens the next project of the profile (a dismissed to-do goes then) |
-| `u` | take back the newest of what is held, an answer or a dismissed to-do; else bring back what `x` took off the list, the latest first; else undo a reply the assistant sent |
-| `→` | the item's card; on a session's row or a to-do, the session; on a section, open or close it; on `14 older ▸`, show them |
-| `o` | open the session |
-| `b` | open the pull request the footer names in the browser: the one the brief mentions, else the newest open one, else the newest draft; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
-| `v` | open what the decision has to look at (its `Look at` row), else its pull request |
-| `x` | take the decision off the list (`u` brings it back, unless the session has an open stall item, held or a shadow reply waiting, or a newer item by then). On a to-do: dismiss it, held for 5 seconds like an answer (`dismissed · sends in 3s · u take it back`) |
-| `t` | take the session over, or hand it back |
-| `k` / `w` | a reply it sent, or would have sent, was right / was wrong (with an optional note). Only kept replies count toward `autopilot` |
-| `l` / `L` / `c` | the project's level / this session's own level / the project's care |
-| `ctrl+c` | clear the answer to one question: the words being typed, else the marked question's, else the last one given (`ctrl+y` while writing puts the words back); with nothing given, press twice to quit |
-| `←`, `esc` | back to the projects (`esc` first stops writing, then takes the ticks off: `esc clear ticks` where words stay) |
-
-#### The question dialog
-
-A decision looks and works like Claude Code's own question dialog, filled in by the assistant. `✦`, on a colour of
-its own with the option in bold, marks what the assistant would answer. It stays there when you pick something else,
-and is never on what only the session recommends (`(Recommended)`). The title says whose words you read: `its question,
-my options`, `my wording of its question`, `it asked nothing; my question and options`. The row under the options says
-why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
-
-- **A question is shown as it was written**, in its order: what leads up to it under `It asks`, the sentence that asks
-  in white, and what follows it (a condition, a command) in grey straight below. Over 160 characters, or on several
-  lines, that is the last sentence that ends in a question mark; not one in quotes or in code, and one of a list only
-  where no other asks. Where none does, or two sentences or more follow it, all of it is the question. Of a message in
-  prose what stands around the question is shown the same way.
-- **What has no room gives way** in this order: the options' own words to a row each, then what leads up to the question,
-  from its start (its last two rows stay), then the options' own words, and last what follows the question. What is
-  missing is said where it stood: `… 8 lines before this`, `… goes on: 3 more lines`.
-- **What was not all on screen is read before it goes.** Where something of the question itself, or of what follows it,
-  is missing, `enter` sends nothing: it opens the card there (`enter for all of its question`), and each further one goes
-  on by a screen, whose first row was the last one before (`enter to read on`). At the end it goes to the options, and
-  from there it sends. With several questions that holds for each: `enter` goes from `Submit` to the first one that was
-  not read, on through it, and back. The window is too small only where a row of the question, what is picked and what
-  `enter` does have no room together.
-- What a session wrote before it opened a dialog is mostly where it stands, so only the card has that (`→ all 8 lines`).
-- **An address always shows whole.** A path does where its row has the room; else its middle gives way
-  (`config/…/settings.toml`), never its first folder or its name, and its link opens the whole. Two that would read
-  the same are both whole, and so is one that changed since you looked. What is sent is the text as the session wrote it.
-- **`enter` sends what the pointer (`❯`) is on**, and the row above the footer says so. The pointer starts on the
-  assistant's pick when that rests on a rule or an answer of yours. A guess and an answer that does something lasting
-  are only marked: `tab` or the number picks it, then `enter` sends. With something to look at first, a job, or a
-  question that was not read, there is no pick.
-- `↑` `↓` move the pointer and at the ends leave the decision; `1`-`9` pick; none of them ever sends. `tab` goes back to the
-  assistant's pick, `esc` to how the decision opened. The words you wrote stay.
-- **An answer goes only as the last screen showed it.** Every key that sends one (`enter`, `y` at `Send anyway?`) passes
-  the same check: the question, what is picked, your words, note and images, and the row that says what lasts were all on
-  the last screen drawn. Else nothing goes, what was missing comes in sight, and it says `look again`. A window too small
-  for all of it says so while it is.
-- The session's message comes a moment after the decision (`reading its message…`): no answer goes before it is here, or
-  before it says `couldn't read its message`.
-- When the session's message, the question, an option or what it says, their order, the pick, or whether an answer lasts
-  changed since the decision was in front of you, the first `enter` says `what it asks changed: look again` and sends
-  nothing. Another reason for a pick is no change.
-- **Your own words** go on the last row, `Type something else`: its number, or `space` with nothing picked, writes there.
-  `space` on an option adds a note to it (`Note: …`), and `backspace` at its start makes it your own answer. Picking an
-  option after you wrote your own words makes them its note, as in Claude Code. `r` is `space`. On an option other letters
-  are commands, never an answer.
-- **On the text field you just type.** Where the pointer is on that last row, and a question without options opens there,
-  the first key is the first of the answer, whatever it does elsewhere (`o`, `x`, `u`, `?`), and so is a digit: `30 days`
-  picks nothing. The hint says `type your answer · ↑ for the options`, and numbers pick there; without options it says
-  `esc for other keys`: after `esc` letters are commands again, digits never are. In an empty field the arrows and `tab` do
-  what they do elsewhere.
-- **A letter meant for what is gone does nothing.** When a question closes by itself, or changes so that the text field is
-  not where you are any more, while you are about to type, letters, digits, `space` and `enter` do nothing until you pause for
-  700 ms, and for 1.5 seconds at the least (`it changed: letters wait until you pause`, `that question closed: …`). A paste, an
-  arrow, `tab` or `esc` ends that. Once you write no letter is dropped: a change shows, and the next `enter` is only a look. After `Send anyway?` the `y` or `n` that answered it does nothing while it is held. Where the
-  terminal doesn't tell a held key from another press, the same letter waits for 0.6 seconds.
-- **Words are never lost, nor sent with something else.** When the question they were for is another now, a row says
-  `1 kept, not sent: "…"`: `space`, then `ctrl+y`, puts them in, `ctrl+c` clears them. Asking the session first takes no
-  words: yours stay here. Those of a decision that closed stay on its row, beside an answer that came back, and are in its
-  dialog again when it is asked again. Such a decision still has what it asked and its options, without numbers, with
-  `✔` at what you gave.
-- **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You left out 1 and added 3.`).
-- **Several questions** are tabs, `Ask  Guests ✔   Extras   Submit`: `←` `→` switch, and an answer goes on to the next
-  question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every question, whole
-  where it has up to 3 rows with what follows it and there is room for them, and its answer with why, and which are yours, and is
-  the only tab `enter` sends from: elsewhere it goes there once each question has one. A question that is cut there (`…`)
-  and was not read on its own tab is read first: `enter` goes to it, on the card. Without [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as
-  one message, and `Submit` says so.
-- `enter` does nothing for 600 ms after the cursor came to a decision by itself (`enter in a moment`).
-
-**A job for you** has its steps above the question: what to set, where, each value as the session or its issue has it,
-and `not settled` for what is still open.
-
-```
-    Your job   Set these 3 values, from #52
-    Where      Store console › Data safety
-                 Field           Answer
-               ▸ Email address   Collected
-               ▸ Payment card    Not collected
-               ▸ Advertising ID  not settled · #52 waits for marketing's answer
-                 The rest of the form stays as it is.
-               → 13 of 19 lines as written · Also see: #57 (not looked at)
-```
-
-- `▸` marks a step, and nothing else has it. Dimmed around them are the line that leads them in and, wherever the steps
-  are from, the one right before and the one right after each step, which may turn it around; more between two steps is
-  `… 3 lines left out here`, which also stands in the place of a line that had no room in what was kept. Where a list is cut
-  for room, the last steps go before such a line does. `→ 13 of 19 lines as written`: the card has that much of the text, its other
-  lines dimmed, and says what is left out (`… 2 lines left out here`, `+6 lines around this, not shown`). There an
-  unsettled step says `not settled` before its own words.
-- Steps that stand in the message that asks are marked in it on the card, and `Your job` says `as marked above`. Lines are
-  counted as written, each sentence as one, without blank ones, the marks around code and the rule under a table's head.
-- A job says `a job for you`; that a step is physical is no other mark on it.
-- A message that asks and has the steps in it is there once: the steps, with up to three more lines before what leads them
-  in. Else what it asks stays above the job, one line at least, unless fewer than three steps would fit under it. A
-  table's head goes first where it only names its columns (`Do not set` stays).
-- `Also see` names the other places that may have steps, as in the `Steps` row of [the card](#the-item-card).
-- Steps that don't fit beside the question are a tab of their own (`Ask  Job   Data form`), shown first: there `→` is the
-  question, and again `→` the card. A list longer than the screen scrolls and says what is under it (`↓ 14 more
-  steps`), with `Also see` in sight. Steps over the 24th are on the card alone (`+2 more steps on the card`). A card too small for all of it opens on the job: the session's message is above.
-- When a step changes, what the job is, where it is, what leads the steps in, a heading over them, or a line between or
-  right beside them, the first `enter` says `look again`.
-- `I found no steps` only means that: there may be some. To ask the session is then an option, and the pick only where
-  the question points to no other place; `enter` sends that and the job stays here.
-
-"Done" is never picked for you. "Later" puts the job under `Your jobs`, where only `Is it done now?` is left to answer.
-
-**A question nobody read** (at `watch`, or while a read waits) is a dialog too, with the session's own list, "Yes, go ahead" and "No,
-leave it" for an offer, or only your own words, and says why there is no pick.
-
-**Answered for you** lists what the assistant sent by itself: each question with its answer, and what that rests on.
-
-**Images.** `ctrl+v`, or an image file dropped on the terminal, puts `[Image #1]` in what you write: your own words, a
-note, words to a session, the line of a project. With nothing being written it starts that. A picked option alone
-carries none. The image goes with the words that name it: 25 MB at most, and for an answer the server needs
-`assistant_images`. One that can't be read stops the answer, and your words are back (`not sent: image 1 can't be
-read`). Quitting prints where the images of words that were not sent are.
-
-**Completions.** `@` lists the files of the session you write to and a leading `/` its skills and commands; on a project's
-line they are machines, and the skills and commands there. The list opens under the row you write on (over the line) and moves nothing. `tab` or
-`enter` takes the pick, `esc` closes the list. A second `enter` within 150 ms sends nothing. On the line a task that starts
-with just the name of a skill offers that skill: `ship` becomes `/ship`.
-
-#### Answers without a dialog
-
-**Answering in place.** What you give shows at its question, and only there. A tick (`✓`) takes the place of the
-number of the answer you picked. `space` opens a line under the question, and what you type on it is the answer:
-
-```
-    I'd say    1  Keep the short one                                                    tab agree
-               2  Use the friendly one
-    You say    short, but with a full stop
-```
-
-While you write, every key is text: the arrows, `shift+enter` for a new line, a paste with its lines, and the
-completions of the session list's reply (`@file`, a leading `/command`). `esc` stops writing and keeps the words as the
-answer, `ctrl+c` clears them. `enter` on an empty line only closes it, and the footer says so: an answer you
-had ticked shows again, and the next `enter` sends it. Your words go out as you
-typed them, and while a question has them none of its answers is
-ticked. More than 8 rows of them scroll (`↑ 3 lines`).
-
-The line you write on is yours: nothing that arrives closes it, moves the cursor off it or makes a key mean something
-else. When its question goes, it stays open on the same words, marked `that question is gone, not sent`, and `enter`
-sends nothing. When what is asked changes while you answer, the decision's title says `what it asks changed`, and
-`enter` does nothing for 400 ms.
-
-What you gave and did not send stays with its decision when you move on, leave the page or the mode, or when the
-lists change (`2 answers, not sent`, `your words, not sent`; one that was sent and did not arrive says `2 answers came
-back`, or why). Ticks go when the decision closes or its question reads otherwise, your words never do;
-quitting prints them. `esc` on words that are not sent says so, and a second one leaves the page with the words kept.
-
-**New work.** The line at the bottom of a project's page (and of its cards) belongs to that project. `/` writes on it, and
-`enter` starts a new session there with the words as its task, in the page's profile, on the machine an
-`@machine` names, `ctrl+o` chose or the fleet picks. The footer says so before (`enter start a new session in
-acme/shop-app, on any machine`; in less room `enter start in acme/shop-app, any machine`, then without the machine, and
-`esc back` always stays), and `started in acme/shop-app, on mini-1 · under Working` after; with several profiles
-on screen both name the page's (`acme/shop-app (Personal)`). Any other `@word` is part of
-the task, so the line never starts work in another project, and where the profile can't be honoured it starts nothing. The words
-stay on their project's line until they are started, and come back to it when the start fails. A page of sessions with no
-project has no line.
-
-**Sending.** `enter`, on the page or on the card, closes the decision to one line and moves on to the next, and the
-answer is held for 5 seconds: `you said "Keep the short one" · sends in 4s · u take it back`. `u` in that time
-(`u undo` under 100 columns) sends nothing and puts every answer back at its question. Then the line reads `sending…`,
-and `sent 13:53`
-only once the server has confirmed it.
-
-An answer to a session that went on since it asked goes with its question in front (`You asked: "…"`). As only the server
-knows, the held line of one that did something since, or that goes past a refusal, says `with its question`. Once it went, the
-line has what was in front of your words, in grey (`you said "You asked: "Turn it off?" No, leave it"`). Where that doesn't fit it has
-only your words, and the rest is under it while the cursor is there.
-
-#### What sending does
-
-`enter` sends without asking. What the answer does is said before, on a line under the answers (in a dialog in place of the keys: `enter merges
-#12 · 5 seconds to take it back with u`), from the moment `enter` would send it, and again on its held line for the 5 seconds in which `u` takes it back:
-
-```
-    I'd say    ✓  Merge it
-               2  Not yet
-    enter      merges #12
-
-  Merge #12               you said "Merge it" · merges #12 · sends in 5s · u take it back
-```
-
-The line is there for the suggested reply (`tab`), an answer picked by its number and a reply built from several
-questions, when what is asked or the answer names an act that can't be taken back, a sign-off or a word of the keyword
-screen, or the judge said that it can't be undone. It is amber for what the answer does for sure (`merges #12`,
-`signs off "Mock v2"`, `can't be undone: deletes "Old backups"`) and grey where an act is only named: `mentions a
-merge` by the answer or your own words, `its question mentions a merge` by what is asked. The same act counts once, by its
-more exact name (`dropping a table`, not also `a drop`); the two weightiest are named, then how many more (`+1`). A number is
-named only when it is one of the session's open pull requests or is written `PR #12`: any other may be an issue's, and the
-line just says `merges`.
-Where the judge marked the decision with a risk (deletes data, spends money, goes public, contacts someone, a risky
-deploy, secrets, a physical step), the line always says so, whatever you ticked: `this decision is marked "deletes
-data"`, or beside other acts `merges #12 · marked "deletes data"`. It goes without only where the decision asks one
-thing, and the answer is named as doing that same act and no more (`deletes "Old backups"`). "Keep them" has it too: the line never says that something will not happen, as a
-"No" may be what lets it. Where a question has an answer that lasts and the act has no name here, it says `does something
-that lasts` for the assistant's pick and `may do something that lasts` for another. An act that is only told on the
-way to a long question ("none of them is deployed yet, … Which goes first?") is no more than mentioned; `can't be undone` takes
-one that is named in the sentence that asks, in the question's header or in the answer. A decision that can't be undone, with no act named, is `marked "can't be undone"` the same way.
-Where there is little room a mark is `deletes data?`. Words you type yourself have none. With nothing ticked, nothing marks
-a decision that would have one. The line never gives way to make room (why does, first) and stays in sight when the
-answers are longer than the screen, on the page and on the card.
-
-A held line always has the act, how long is left and `u`. In less room your words go first, then the act's name is cut.
-The footer says it too, in amber and with the time left, since the line may be out of sight in a long list: `u take back:
-merges #12 · 5s`, your answer where it does nothing of note (`u take back: "West" · 5s`), or the to-do you dismissed
-(`u take back: dismisses "Plug in your iPhone" · 5s`). While you write, or a picker
-is open, `u` is a letter or does something else: the held line says `esc, then u takes it back` where it has the room.
-
-`Send anyway?` is the only question left, for an answer the server refused since the session has moved on or could not be
-checked. It is the last line of the decision, right under the answers as they go out, and no other key acts while it
-asks. It doesn't come where only your answers to the session's other items went there in between. Answers longer than the screen show from their first line under the decision's title, `↑` `↓` scroll them, and the
-question stays in sight. The rows around them say how much is cut (`↑ 9 lines`, `↓ 6 more lines`). Only lines you typed
-are ever cut when it comes: what is ticked further on, and a question that goes without an answer, stay above it.
-It is asked on the page, also when `enter` was pressed on the card. `n` or `esc`
-goes back to the answers as they were (`nothing sent`).
-
-**No key sends more than one answer**, and none agrees to more than one. After the cursor moved on by
-itself, a key meant for the decision before never acts on the next. After your own answer or `x`,
-the keys that act at once (`t` `l` `L` `c` `x` `k` `b`, and `u` on a reply the
-assistant sent) are ignored for 600 ms, and `tab` and `enter` for 150 ms: `tab` and
-`enter` in turn answer one decision after another without a wait, and `enter` alone does nothing there. What you gave earlier at a decision the
-cursor comes to by itself is grey (`Not sent`) until `tab` takes it up
-(`tab your answers again`). While an answer is held, `enter` never opens the next project, so it can't cut the 5
-seconds short. When the page changed under you instead (the row was answered
-elsewhere), `tab` and `enter` are ignored for 400 ms and the others for 1.5 seconds. Moving the cursor
-ends the wait of the keys that act at once. What the footer says of a key goes at the next one or a click, or after 6 seconds;
-an error stays for those. An ignored key says so in the footer and is ignored for
-150 ms more, so a key held down does nothing until it is let go, and one pressed again soon works.
-
-An answer is never dropped quietly:
-
-- Leaving the page (`←`, `esc`, `o`, `ctrl+n`, `ctrl+s`) sends what is held at once; opening a card (`→`) does not, and
-  `u` takes it back there too. So does
-  quitting, closing the terminal window or stopping the view (`SIGTERM`), which wait up to 3 seconds
-  for the server. Then a line is printed for each answer that didn't go (`pooltime: not sent to
-  checkout-copy: "Keep the short one" (checkout-copy has moved on). It is still in Needs you.`) or
-  that the server never confirmed (`pooltime: not confirmed: "Keep the short one" to checkout-copy (no
-  answer from the fleet server). It may have arrived: check the session before answering again.`).
-- An answer that did not go through opens its decision again with your words and why, in amber: `not
-  sent: checkout-copy has moved on`, `not sent: can't reach the fleet server`, `not sent: already
-  answered`. Its answers are at their questions again when you move to it; when the cursor lands there by itself they
-  show in grey (`You said`) and wait for `tab` (`tab your answers again`). On a row the cursor is not on they read `2 answers kept`:
-  `enter` acts on the open decision only. The project's line on the first screen
-  counts them (`1 not sent`). When the session has
-  moved on or could not be checked, `enter` there asks `Send anyway? y send · n cancel`; only `y`
-  sends it. Sent that way the words answer whatever is open there, so the line above says what that is: `y`
-  `answers "Drop the old table?" with "Merge it"`, with the act that question names (`its question mentions a drop`), or
-  `sends "Merge it" to whatever it asks now` where the view doesn't know it. Only where the same question is
-  still open does it say what the answer does (`merges #12`), and `It asks now: "Merge #12 now?"` under it.
-- One the server took but never answered for reads `not confirmed: no answer from the fleet server`,
-  and the view asks the server what became of it. Its dialog says `it may have arrived: o opens the session`: look there before you send it again. A profile that keeps no text has no words to compare,
-  so there it stays "not confirmed", and the view stops asking.
-- A held answer whose item was resolved or changed meanwhile is not sent: it comes back the same way.
-- An answer to a session that is moving to another machine waits for the move, or goes at once when
-  you leave the page.
-
-An item you always decide is tagged in red with the hard limit it was held for; a permission prompt,
-or a kind the server doesn't name, reads "always asked" in grey on its card. A loose end is named by
-what is open: `Left open: #412 open · checks passed` (or `2 checks failed`, `checks running`, `3 PRs ·
-1 with failed checks`, `Still running: 1 monitor`, `Left something open` when nothing open can be
-named).
-
-#### The sessions of a project
-
-Every session the page's header counts is on the page once: as a to-do, as a decision, under Your jobs, under To check, under **Working**, or under
-**Other sessions**, which has the rest: done, failed, stopped, idle, scheduled, and one that asks with no decision held.
-Automated sessions and those on a machine that is offline are not counted and have no row. None of the rows under
-Working and Other sessions adds to what needs you. A session has two lines only where each is about something else: a to-do
-beside its decision or its job, or beside its row under Other sessions while it asks something no decision has yet. A dismissed to-do
-keeps its line until the page closes, and you can write to its session there. When a flag goes up while the cursor is on
-the session's row, that row stays until the cursor leaves it.
-
-```
- Working  2 ▸  payment-step · address-form
-
- Other sessions  22 ▾
-❯   search-index                      Reindexed 1,204 products. The report is in docs/search.md.   18m
-    flaky-test-hunt                   failed · Gave up after 3 reruns                               1d
-    old-spike                         stopped                                                       5d
-    14 older ▸
-```
-
-One that asks is first (`asks · Which port does staging use?`, in amber), then the one that stopped last. The first 8
-show, and `→` on `14 older ▸` shows the others until the page closes; one that asks, one with your words and the row under
-the cursor are never among those. Under the cursor a long last line goes on under the row, up to three lines. A folded
-section names its sessions in the same order, and counts those that have no room (`· +3`). A row stays where it is while
-the cursor or words of yours that are not sent are on it: a session that starts work after your reply moves to Working once
-the cursor leaves.
-
-`space` on a session's row writes to that session: the footer names it, and the words are held like an answer, on its row.
-Where they don't fit there they are whole under it (`you said`). They go the way `pooltime view reply` sends them: a session that
-runs gets them, and one that is done, idle, failed or stopped is started again with them. Where that can't be done the words are back
-on the row with why: the machine is offline, the session is being moved, or it is gone.
-
-When the machine has the words and could not wake the session, they stay on the row as a **note** with that machine:
-`queued on mini-1 · goes when it next starts`. No key sends them again, and nothing you write, send or take back after
-them changes them. The note goes once the session is seen to start there. While the session is missing from the list it
-says `queued on mini-1, which doesn't list the session now`. `x` only takes the note off the row, as the words can't be
-stopped: `hidden here; mini-1 may still send it`.
-
-A move leaves the queue behind. Once the session is seen on another machine the words don't go any more, also if it comes
-back: the note reads `queued on mini-1, but the session moved: not sent`, and it counts as something that needs you, on
-the first screen and on the page. `space` moves its words into what you write, before what there is, and from then on they
-are a draft like any other. `x` clears the note, the oldest first, and says its words once more.
-
-A decision's queued answer is on its row the same way, and once that is lost the decision has its place on the page and
-the note again. The server has it down as answered and takes no second answer, so the words you send then go to the
-session as a message. What you have not cleared, and is not known to have arrived, is listed when you quit.
-
-#### The item card
-
-The **item card** leads with a short **brief** and what the assistant would answer, so the common
-case takes one look and one key. Its header line names the project and session on the left and, in
-grey, the kind of stall ("still running", "left open", "question", "offer", "waiting", "wants your
-OK", "stopped partway", "asked earlier"), the level, the care and how long it has waited ("waiting 2h"
-when it needs you, "open 25m" when it is to check, "answered 3m ago" once answered). Then, in a label
-column:
-
-- **What it is called**, in bold, with an always-ask risk at the right edge.
-- **What it needs of you**, on the line under it without a label: amber when something is needed (the
-  question itself, "Yes or no: …" for an offer, "Allow or deny: npm publish" for a permission prompt,
-  "A nudge: the checks passed and it doesn't know."), grey when nothing is ("I found no question. #412
-  is ready and not merged.") or the assistant would leave it. Two lines at most on the page, all of
-  it on the card, and none when the title as it is drawn says all of it. For several
-  questions, their labels (`Photo · Size · Caption`).
-- **What is going on**, a fact to a line, four at most, with its state in the label column, said once
-  for a run of them: `Blocked`, then `Now`, then `Done`, so what holds it up is the last to go. A brief from before facts has a summary instead:
-  its sentences, one to a line, three at most, under `Going on`. Without a model that is the first
-  sentence of the session's last message and its closing sentence; for a waiting session, the
-  sentence it said it waits in and that nothing will tell it.
-- **The answers**, numbered, one to a line and each in full: they are what the number sends. The one
-  the assistant would give has **I'd say** in the label column, is in bold, and has the key that agrees
-  at the right edge. It is printed there only. What all the answers open with is grey from the second
-  on. An action has a line above them instead: **I'd do** ("Open the session and answer there.",
-  "Leave it until they end.", "Keep it."), and so does no suggestion: **No pick** ("This one is
-  yours to pick.", with `b look at #412` at the right), one line on the page and all of it on the
-  card. Where it would leave it, an answer that only says to wait is not listed: `tab` is that.
-- **Why**, one grey sentence on a line of its own. A recommendation the assistant made without reading
-  the session is a rule of thumb, and says so ("All 6 checks on #88 passed. A rule of thumb: at watch
-  I haven't read it.").
-
-The page draws an open decision with the same code. Under it the card has the session's **PRs**
-(number, title, state and checks, in the session list's colours) and what is still **Running** ("2
-background shells, 3h after its last word"), when there are any. Where the decision doesn't fit the
-screen, the card gives up what the page does, in the same order, before it scrolls, and what had no
-room is under `more` as "More on this"; an answer is never broken off at the end of the screen.
-
-The rules of thumb, at `watch` or whenever the assistant has no reply of its own: a question the
-session marked "(Recommended)" leans to that option ("the session's own pick"), else to Claude
-Code's own suggested reply, else no suggestion; an offer to "Yes, go ahead"; a stop after an error to
-"Carry on"; a session waiting on CI to "CI is done, carry on" once the checks passed, "The checks
-failed. Fix them." when they failed, and to leave it while they run; a loose end with failed checks
-to fixing them, with checks running to leaving it, with work still running to leaving it for its
-first hour ("It stopped 20m ago and its shells are still working.") and then to "Stop what you
-left running, unless something still needs it.", and with a PR ready to no suggestion: a merge is
-never a rule of thumb.
-
-What may be suggested for a risky reply comes in two tiers. **Acts that can't
-be taken back** (a merge, a release, a deploy, publishing, deleting, a purge, a migration, a
-force-push, paying, `rm -rf`, dropping a table or a database): where what was asked or the reply names one, a rule of thumb or your habit gives
-no suggestion (`No pick  A deploy is yours to decide.`), with nothing for `tab`
-to do. **Anything else the keyword screen names** (a message out, a post, a tag, a key or token, a
-price, going public): the suggestion stays. For both, [the line under the answers](#what-sending-does) says what sending
-does. Its words are the view's own, never the judge's. An act is named as done only when it is sure: for a plain yes
-to a question that asks to do it, or an answer that says only that ("Merge it", "Yes, merge #12", not "Merge later").
-Everything else that names one only `mentions a merge`, or `its question mentions a merge`. An answer `sends a message` when it
-is to email, notify, tell or reply to people, or to send or post a message (a mail, a newsletter, an invite, an
-announcement) to them, and it `goes to a client` when those are customers or clients; "Publish the post" only
-`mentions a message`. What the line says is settled when `tab` ticks
-the answer, so a brief that changes before `enter` doesn't drop it. Only what
-was asked and the reply count,
-never the rest of what the session said, nor, in a dialog, the options that are not picked. A reply the judge read itself may be suggested even for an act that
-can't be taken back. A permission prompt always leads
-to opening the session, and an item you always decide gets no suggestion from a rule of thumb. At `shadow` and above the judge writes the brief in the
-same run that judges the item (no extra cost): what is going on (two to four separate facts, each done,
-open or blocked; an open one is shown as `Now`), what the owner has to decide, what
-it would do in their place (a reply, take it off the list, open the session, wait, or no suggestion) and
-why, and what that rests on (a standing rule, your past answers, a precedent in memory, the repo or
-the transcript, the session's own recommendation, or a guess; Notes says so, with how sure it was).
-For an act that can't be taken back or a sign-off, only a rule of yours or your own words on that very thing give a
-suggestion, never an answer to a like question; a merge may rest on one, whatever else the question names. Where the judge says that the
-answer can't be undone, the same goes for every answer that names no merge.
-It also names the decision in a few words (its topic), writes it as [a dialog](#the-decision-as-a-dialog) with a pick
-and a reason for each question, and says what you should look at first. A fact that the session's message says already is
-left out (four of five of its words, in order).
-The server tidies it before keeping it (one line each, cut to length at a word; a reply or an answer
-is never cut, one that is too long is left out; on a held item a reply to
-agree to must be one of its suggested answers, and on a shadow reply it is that reply, word for
-word) and keeps it like the item's other text: not at all
-for a profile that keeps no text, where it lives in memory only. A permission prompt is still
-opened, whatever the judge says. An older server or agent writes no
-brief, and the card shows the rule of thumb; a shadow reply from one is still the recommendation.
-Sending a shadow reply as it was (`tab` then `enter`) counts as "I'd have been right", as `k` does,
-and runs no compare.
-
-**A guess** is a suggestion that rests on no rule, past answer or precedent of yours: the judge's own
-best guess, or the session's recommendation. It is for taste and product calls and ordinary questions,
-and it is marked wherever it shows, by its words and not by a colour: `My guess` in normal weight
-instead of a bold `I'd say`, `← my guess` beside the answer to one of several questions,
-and `guess "…"` on a closed decision and the
-first screen. `tab` agrees to it like to any suggestion. A design call is one about something seen (a layout, a colour, a screen); taste alone
-is a product call.
-
-There is never a guess for an act that can't be taken back, a permission prompt, secrets, money, going
-public, contacting someone, deleting, a physical step, a risky deploy, or a sign-off of something you
-haven't opened. The judge is told so, and the server checks what it can itself: by the kind of decision
-the judge named and whether it can be undone, and by the words of the question, of what it needs and of
-the answer (for a bare "yes", of everything said around it too: every fact, the summary, why, the
-judge's reason and the other answers, before any of it is cut): an act that can't be taken back, an
-approval, a step only you can take. In a decision with a `dialog` more acts in ordinary words bar it, too ("get rid of the old rows"). A word
-of the keyword screen that is only the topic ("message", "key") bars nothing, and a question about direction may name a payment ("Who pays the late
-fee?"), but not ask to make one ("Pay the invoice now?"). A
-guess that hits one becomes `No pick`, with why; the view checks the same again, for a server from
-before this. A guess changes nothing the assistant does by itself: the judge settles its verdict, reply
-and confidence first, and what is sent is decided from those.
-
-**Look first.** When a decision is about something you have to see (a mock, a screenshot) and nothing
-shows that you opened it, the closed decision says `look first · 3 options`, the open one names it
-(`Look first the new layout in PR #88 · no suggestion until you've seen it`, with `b look at #88`; of
-several questions, once, beside the one that waits for it), and
-there is no guess. With several questions only the sign-off waits; the others keep their guesses.
-
-Whatever a question links to is on its own row, on the page and on the card, each thing by its name:
-
-```
-    Look first The page on a phone · The page on a desktop · #163                        v look at all 3
-```
-
-(`Look at` where nothing says it has to be seen first.) A name is a link; `v` opens them all, one as it is,
-several on one page with each under its name. It works from any machine: each file is asked for on the
-session's machine first and then comes [as the links in a session do](#files-from-remote-sessions). The row
-says `opening…`, then `opened 15:01`, or under it why one did not: `couldn't open "The page on a phone": the
-file is gone` (or too big, a folder, not shared, or the machine is offline). What was linked to in an earlier
-message says so (`from 14:08`), and so does a file that was only made (`made 14:08`). Where the match is weak
-the row reads `Maybe` in place of `Look first`, and so it does where nothing is called what you are to look at but
-the question or its message has links: `Maybe      the log · ABC-1710 (no address)`, with asking for the link as `Or`. What else the message links to comes after `also`. Something
-that is gone is no link, and says `(gone)`; one in a folder that macOS guards says `(not checked)`. A session
-on this machine opens the kinds that are only shown: never a script, a program or a file without an ending. The
-closed row says `look first · 3 to see`. Where the session gave nothing to
-open that may be it, the row says `I found no link`, and `tab` asks it for one. `→` has all of the message that asks, with its
-links.
-
-**Steps.** Where a question wants you to do something outside the session, or asks whether you did, the steps
-stand above the answers, each with where it says so (a link):
-
-```
-    Steps      In the Data form:
-               - Set Retention to 30 days
-               - Set Shared with to nobody  issue #163
-               The rest stays as it is.
-               → all 7 lines as written · Also see: #170 · an earlier message, 14:02
-```
-
-They come from the session's message and what it names. The agent reads up to 3 issues or pull requests, of
-the session's own repository and of others you can write to (with `gh`, kept in memory for 30 minutes for
-that profile, a failure for one; of the text and the last 5 comments only what people with write access to
-that repository wrote), and up to 3 `md` or `txt` documents of the session's repository, from the worktree it was in when it asked, else from
-its checkout (the section that is named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
-finds the whole sentence, item, row or line of code that has the quote word for word. One that isn't there is
-dropped, and so is one that is ticked off or struck out. A "Don't do this yet." beside it drops nothing: you read it right there. A "not" in what leads
-it in, in a heading over it or in the remark over its code is put before it. Markdown's marks go only where they stand in pairs around words:
-`*.example.com` and `__init__` stay as they are. For a profile without `store_text` nothing it names is read: only
-the message counts.
-
-Only the quoted lines are steps, and never an answer that an open dialog offers. What the lines around them mean is yours to read: `→` has the passage as
-written, from its heading and the line that leads it in to the sentence after it and any short paragraphs right beside it, with the steps marked (`▸`) and
-the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
-decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right before and the one right after each, whatever they say (a picture or a mark alone says nothing: the next line with words is it); where such a line had no
-room in what was kept, `… 1 line left out here` stands in its place. It says
-`→ all 7 lines as written` whenever the message has more than that, also outside the passage.
-
-A line over the steps that says not to do them stands before each step too (`Never do these: Delete the bucket`); one
-that tells to do them and then how not to (`Run these in your own terminal, not in a container:`) stands over them once.
-
-`Also see` names every other place that may have steps, without a guess whether it does (the message that asks only
-where none of its steps are shown, or it was cut): the issues and
-documents that the message or its sources name, the web pages they link to (`http://` ones too, but no server the session runs itself), the session's other messages since you last wrote that have a
-list or an instruction, and what was not read (`couldn't read #163`, `docs/ops/shop.md (cut)`, `more comments`,
-`others' words not read`). What the question itself names comes first. What only the session's other messages name
-is counted at the end (`7 named in its other messages`). Without steps the row says `I found no steps`, never that there are none, and names
-those places; to ask the session is then offered beside them (`Or`), and is the suggestion (`I'd do`) only where
-the question points to no such place: an earlier message with a list is none. With an older server or agent, an item that offers "Done" says that `the steps are not listed here`.
-
-A new look at a question that is still open keeps the steps that were marked, and only adds to them, as long as the
-message that asks, what it names and every source with a step read the same and neither the session nor you said
-anything since. Else the steps are found anew.
-
-**Several questions** at once are tabs of [the dialog](#the-question-dialog). Without one (an older fleet server) they are answered one by one, on the page and on the card:
-
-```
-❯ Kettle page                                                                         kettles · 1h
-    Photo · Size · Caption
-    Done       Both photos are cropped
-
-    ✓ 1 of 3   Photo: the red kettle.  ← my guess
-    ▸ 2 of 3   How large is it?                                                          tab agree
-                 1  Half the width      2  All of it  ← my guess
-      3 of 3   Does it have a caption?
-                 1  Yes      2  No
-    Why        They follow the other pages.
-```
-
-A number answers the marked question (`▸`) and marks the next; `tab` agrees to the marked question only,
-and does nothing where there is no suggestion. An answered question folds to the line that is sent for it, with a tick;
-once all are answered, the block is the reply. A question without a suggestion has no `Why`, and says `no pick: can't be undone` where it names such an act (not
-for a merge, which can be reverted): what was said for a
-suggestion that was dropped goes with it. A question may
-have a suggestion for something that is always yours, a merge say, when a rule or a past answer of
-yours backs it. Why names the question it is about ("Merge #88: you
-OK'd one like it today."). The key is on the question's row, or by its
-answers where the question needs all of it.
-
-`space` writes your own answer to the marked question, and the answers at the others stay. `enter` there goes on to the
-next question without an answer (the footer says `enter next question`) and sends nothing; the next `enter` is dropped for
-600 ms, so a double one sends nothing either. A number on a question that has your words says so and changes nothing.
-In the reply they follow the question's label word for word (`Size: as wide as the text`).
-When the questions change while you answer (a new look at the item), an answer stays only where the question and its
-answers are the same. Words to one that is no longer asked are kept beside it (`Kept "…" for "Size", no longer
-asked · space then ctrl+y puts it in`), also after the rest was sent (`1 kept, not sent`): they go only when you put them
-in what you write, clear them (`ctrl+c`, which leaves an answer that came back alone), or it is asked again.
-A `Send anyway?` that was open is called off.
-The same key counts again after 250 ms. After a press that came too fast, every key that answers is
-ignored until you pause for as long, and the footer says so: what you typed on was meant for a later
-question. A key held down answers two at most and never sends. `backspace` goes back one and keeps the
-other answers. An answer too long
-to list is counted under its question (`1 longer answer not listed: o opens the session`). The reply is one message, an answer to a line ("Photo: the red kettle.", "Size: all of it."), since a
-session whose dialog asks several things gets all of it as the answer to the first and the dialog closes.
-A label that is empty, only punctuation or used twice gives way to the question's own words. `enter` sends it once every question has an answer. With words of your own among them it also sends what there is, on a question without an answer: `enter
-send without question 3`. `esc` takes the ticks off and leaves your words. The
-questions come from the judge, or from the session's own dialog when that asks several (then without
-suggestions, also at `watch`).
-
-The question on an item is the open dialog's own, without Claude Code's `answer:` and its list of
-options, which are the numbered answers instead. A path in a home folder is cut to the file's name.
-"(Recommended)" is no part of an answer, and no answer carries a
-standing instruction ("don't ask again"): the server takes both off. A loose end that turns out to ask
-you something is under Needs you, not To check. An item that was judged before briefs existed is looked
-at again once after the fleet server starts, within the budget and only at `shadow`. So is an open one
-whose brief has no facts, one every 5 minutes, when an agent that writes them serves the session, and
-not while the assistant is paused. One that waits for it says `reading again` before its age, or the line over the decisions says `reading these again` when all do. Such a look takes nothing away: when it fails the item stays as it
-was, and when it finds no suggestion one that rests on a rule or a past answer of yours stays, beside
-the new facts; but not when the new look says that it is always yours, can't be undone or has something
-to look at first: then the item is filed anew, as that look has it, also when that look would leave it, and
-so it is when that look has a reply with grounds. What the session still owes you (a picture, say) stays as long as
-its question does, unless the new look names something else, and an item whose session was asked for it is not read again. A reply
-the assistant would have sent, which the new look holds or leaves, no longer counts for a raise, unless you marked it
-right or wrong (`k`, `w`): your mark counts. When it finds nothing left to do, the item says that. Raising the level while such a
-look runs can send its reply, as any raise from `shadow` can.
-
-**Mixed versions.** A guess travels as its own action, which an older server or view doesn't know:
-
-| Agent | Server | View | A guess shows as |
-|---|---|---|---|
-| any | new | new | `My guess` (or `No pick` where none may be) |
-| any | new | old | not at all: the older view's own rule of thumb, or "No suggestion"; several questions have no numbered answers |
-| new | old | new | `My guess`; no topic, no separate questions, nothing to look at first |
-| new | old | old | not at all; but the reply an old server files with an item it held because the judge wasn't sure shows as `I'd say`, as before |
-| old | old | new | `My guess`, for a reply that rests on a guess, on the session's own pick or on nothing it names, the held one above too |
-| old | old | old | unmarked: nothing there knows a guess |
-
-Facts travel beside the summary: a new agent writes every fact into the summary too, which is what an
-older server keeps and screens and an older view shows. A brief without facts shows its summary.
-
-Where the card has a rule of thumb, **your habit** takes its place, without a model: each open
-item carries what you did with the last 5 like items (same profile, repo, kind of stall and
-to-check flag, within 60 days). When you sent the same reply in your own words at least 3 times, the
-card says it (`I'd say  2  Close it`, `Why  You said this the last 3 times a pooltime session left
-something open.`); when you took at least 3 off the list, it would take this one off too (`You
-took the last 4 like this off the list.`, and `tab` does). A question's habit counts only when the
-reply is one of its answers now, and a reply of the assistant's you let stand is no answer of yours.
-One marked wrong or undone among the five, a permission prompt, an item you always decide, or failed
-checks ("The checks failed. Fix them." stays): no habit. A habit for an act that can't be taken
-back is no suggestion, only a fact beside it: `No pick  Merging is yours to decide. You merged the last 4
-like this (1).`, the number being the answer that does it. Above `watch` the judge's brief still wins. The
-judge sees your record too, at `shadow` only: each run below `safe` gets up to 6 past stalls of the
-same profile only (one marked wrong first, with your note; then the same repo; then the same kind of
-stall in its other projects), each text cut to 240 characters and read as data, never as a rule.
-They shape only the brief it writes for you (what it would recommend and why), never its verdict,
-its reply or how sure it is, and a level that sends gets none (raised to one while such a run is in
-flight, the stall is judged again without them): they never widen what the assistant
-sends by itself, which the hard limits, the keyword screen and the level's rules still decide.
-
-Without [a dialog](#the-question-dialog) the numbered answers are the session's options, the assistant's
-suggested answers, or ready-made replies: "Merge it" once its checks passed (else "Merge it once the
-checks pass"), "Close it" for an open PR,
-none for a draft; "CI is done, carry on" only when it waits on CI or the checks; "Carry on" when it
-waits on something else; "Yes, go ahead", "No, leave it" for an offer; "Carry on" after an
-error. The keys that answer too are in the footer (`b`, `x`, `space`, and
-`k` and `w` for a shadow reply).
-A recommended reply that is none of the numbered answers comes first, as number 1,
-the ready-made replies after it (without the ready-made one it stands in for: the judge's "Stop the
-2 background shells." leaves out "Stop what you left running, …").
-Options with descriptions take a line each, the description beside the label in grey; Claude Code's
-"(Recommended)" mark is left off, since the label says it. A question with
-several answers to pick, or assistant answers that aren't among the options list the session's
-questions and options with `·` above it, and the numbers pick the assistant's answers.
-
-Below a thin `── more` line: **The session said**, the session's latest message in full (wrapped,
-with bold marks dropped, lists and paragraphs kept and tables in columns), read from its machine when the card opens
-(or, when that can't be read, the line the item is about from its transcript; left out when it is
-short and the brief quoted all of it); **Recent**, the last lines of the session's conversation
-(`you`, `session`, `assistant` for what the assistant sent, `pooltime` for its other notes, `message` for
-one from another session or agent, `task` for news of a background task; what else Claude Code puts
-in is left out; Claude Code's own record of who typed a message decides, so words you typed stay yours
-whatever they quote, and your `!` and `/` commands are shown as you typed them), the line it is about marked with an
-amber `?` (when the transcript can't be read, the assistant's activity for the session instead,
-titled "Assistant activity"); and **Notes** in grey, a sentence to a line under a label each: `Here`,
-why it is listed ("The session stopped with a pull request still open. I found no question for you."); the
-assistant's own reason when the why-line didn't say it, as `Yours`; `How sure` it was and what that rests on; and at `watch`, `Level`: "At watch I
-only list things. Raise the project to shadow (l) and I read the session before I suggest." An item
-listed before a raise, with no suggestion yet, says "Listed at watch, before the level went up." and
-that it looks again (not on a permission prompt) until the look again replaces or updates it. A card
-for a reply the assistant sent shows **It asked**, **I answered** (or **I guessed**) and "Nothing. Check
-what I said.", with `tab keep · u undo · w wrong` as its keys and `Why` in Notes; its "The session said"
-is the line the reply answered, from the transcript.
-
-Links in what the session said are links: a markdown link shows its label underlined and hides its
-address, and bare `https://` addresses, file paths and PR numbers of the session (`#412`) are
-underlined too, all opened with a click (OSC 8) in terminals that support it. A label that looks like
-another address (`https://…`, a path, or a host like `github.com/o/r/pull/9` on a link that goes
-elsewhere: any dotted name, unless it ends in a file's extension like `main.rs`) shows the real one. A file of a session on another machine opens through the view's
-loopback link server, and a `file://` address, bare or as a label, shows as the path it names, never
-as it is.
-
-The card uses what it reads only while it is about this item: not once you have written to the
-session since, and for a question only while the session still has it open. Otherwise, or when the
-session can't be read (its machine is offline, or an older agent), the card shows the question as
-the server has it.
-
-The card opens for **reading**: nothing you type goes to the session. Answers are given on it as on the page, in the same
-places: **`tab` agrees** (`enter` then sends it, `esc` takes it off), `1`-`9` pick an answer, `space` writes your
-own words under the question, and what is given on one shows on the other. Where the recommendation is an action (but [asking the session first](#asking-the-session-first), which is ticked), `tab` does it at once: opens the session for a
-permission prompt, keeps a sent reply, or leaves the item on the page and goes back to it; with no
-suggestion it does nothing and says so. `tab` never replaces words you typed, is ignored for the
-first 400 ms after the card opens (so a key meant for the list doesn't agree), and never sends by
-itself; where the answer does something that matters, the line under the answers [says what](#what-sending-does). Letters are commands (`→` or `o` opens
-the session, `t` takes it over or hands it back, `l` sets the project's level from the same picker as
-the first screen (the footer offers it at `watch`), `k` / `u` / `w` for a reply the assistant sent at `safe`
-or `autopilot`, `k` / `w` for a shadow reply, `b` opens the PR, `x` takes the item off the list and
-goes back to the page with the cursor on the next decision (`u` there brings it back; not with an answer
-of yours here), `←` goes back to the page), and any other letter only says
-"press space to write". `enter` does what it does on the page: the answer is held for 5 seconds, back on the page with
-the cursor on the next decision, and `u` there takes it back.
-`w` opens a line for its note (`Note`), which `enter` sends with the verdict and `esc` drops. The wheel, `PageUp`/`PageDown` and the arrows scroll the card when it is taller than the
-screen, and a dim `↑ more` / `↓ more` on a row of its own above and below
-says there is more (at the card's right edge, however wide the terminal). A profile that
-keeps no text shows "(text isn't kept for this profile)" in place of what it doesn't have (the live
-question, when the session still shows it).
-
-The same from the command line, for a script or a quick change:
-
-```sh
-pooltime view assistant                  # Needs you, To check and Projects (one line for no project), then exit
-pooltime view assistant --json           # the server's answers, {"overview": ..., "projects": ...}
-pooltime view assistant level shop-app safe --care strict
-pooltime view assistant level homelab default    # back to the default level
-pooltime view assistant level SESSION-ID autopilot
-pooltime view assistant pause
-pooltime view assistant resume
-pooltime view assistant ask 12           # have item 12's session asked for what its question lacks
-pooltime view assistant rules            # the rules it may answer on, numbered (admin view)
-pooltime view assistant rules add "Fix flaky tests in this repo." --project o/shop-app
-pooltime view assistant rules add "A new colour or font." --always-ask
-pooltime view assistant rules remove 3   # by number, or by its exact words
-```
-
-`rules` is of one profile: `--profile ID`, else the one `CLAUDE_CONFIG_DIR` names, else `default`. It needs an
-admin view (`pooltime server promote NAME`), and an older server says so instead.
-
-`level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
-lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
-`--care`, a care); a care you do not name is left alone. To scope it to one profile, add `--profile ID`
-(`pooltime view assistant --profile ID …`, or before `assistant`); without it, `CLAUDE_CONFIG_DIR`
-decides, as for the view.
-
-### Raising a project, pausing
-
-Levels and care live on the fleet server, per profile and project (and per session when you set one),
-and every change is logged in the activity feed (`GET /fleet/v1/assistant/activity`). Change them from the view (`l` / `L` / `c` in the Assistant mode)
-or the command line (any view client can also use `PUT /fleet/v1/assistant/settings`):
-
-```sh
-pooltime view assistant level o/homelab shadow            # judge and show, send nothing
-pooltime view assistant level o/homelab safe --care relaxed
-pooltime view --profile claude-work assistant level o/shop-app safe --care strict
-pooltime view assistant level SESSION-ID off              # leave this one session alone
-```
-
-Raising a level to `shadow` or above looks again at what is already listed for the sessions it
-covers: an item filed at a lower level (listed at `watch`, say) is judged at the new level on the
-next pass, within the budget, and what it comes to replaces the item (a would-reply at `shadow`;
-at `safe` or `autopilot` it may be sent). When the judge leaves it to you, an item held for you stays
-(what it is about is still there), now at the new level and with the judge's reason, and a "leave it"
-never pushes; a suggestion the new level leaves is closed. When the look again holds the item for
-you at `safe` or above, it pushes your phone only if this stall had no needs-input or held push yet
-(a finished session that only had its "finished" push gets its first). An item filed at `safe` or above is never looked at again: a reply may
-have gone for it. A session you are driving, or one the assistant is judging, is looked at once
-that ends. Lowering a level, or the pause being lifted, never does: those apply to what comes
-next. After a server restart (or a session back from offline) only items listed at `watch` under
-a level that judges are looked at again; a raise from `shadow` made while the server was down is
-not seen.
-
-A level above the profile's `max_level` is stored but has no effect beyond the cap. `pooltime view
-assistant pause` (or `P` in the view) is the global Pause: everything is capped at `shadow`, so the
-assistant still judges and shows what it would have said but sends nothing, until `pooltime view
-assistant resume` (the view shows a project above `shadow` as "shadow (paused)"). The Pause survives a server restart. Taking a session over (`t`) keeps the
-assistant out of that one session until you hand it back.
-
-### Where each project stands
-
-A model writes two lines per project: `Overall`, where it is and what it is stuck on, and `Moving`, what
-goes on without you. The first is the line under a project on the first screen (for a project that needs
-nothing only under the cursor); both are at the top of its page. Where the page is short, `Moving` goes and
-then `Overall`, before a decision is out of sight. Under 100 columns only the project under the cursor has
-it: its first sentence, where nothing scrolls off for it; the page there has the facts.
-
-While a decision of the project is open, a sentence that says nothing waits on you is left out, whenever it
-was written.
-
-They only tell. They suggest nothing, send nothing and change no decision; the judge never sees them.
-
-- **Made from** what the server already has of that one profile: the open items' briefs, the sessions'
-  names, states and one-line summaries, their pull requests, what the assistant answered there in the last
-  day, and the last two lines. No transcript, no repo and no tools. Sessions below `shadow`, and ones you
-  took over, are left out, also while their machine is offline. Two accounts under one profile name are
-  never written about together: the lines are about the one the assistant may work for (of two, the one on
-  the pool).
-- **When**: 60 seconds after something they would say changed: an open item came or went, a pull request
-  changed state or its checks ended, a session came, finished, or started or stopped working. Per project at
-  most once in 10 minutes for the first 6 of a day, then in 30 minutes for 6 more, then in an hour; never on
-  a timer, never because a view looked, and not while the assistant is paused. A run that fails waits 20
-  minutes, then 40, and after three over the same state for the next change. A server restart keeps these
-  waits.
-- **Where**: only for projects at `shadow` or above, in the project's own profile, on a machine that serves
-  it. Like a judge run it keeps no session, so none shows in any list, and it counts in the pool's usage as
-  `pooltime-assistant`.
-- **Cost**: about 7,000 to 8,500 tokens in (most of them Claude Code's own prompt) and up to 1,500 out a
-  run, at most `daily_summary_cap` a day. The last quarter of it is for projects with fewer than 3 that
-  day, so one busy project can't use it up.
-- **When they no longer hold** (you answered something, or one of the changes above) they turn grey and
-  say from when they are (`as of 13:46`, `as of yesterday 02:00`), until they are written again. Under the
-  cursor on the first screen the decisions take their place. After a day they are gone, and once nothing is
-  left to decide the facts show instead. Lines that still hold are dated too once they are 3 hours old.
-- **Without them** (`watch` or below, an older agent or server, the cap reached, a run that failed) a
-  project is one line, and its page shows its sessions and open pull requests (`PRs`).
-
-They are kept like briefs: in `fleet.db` where the profile stores text, else in the server's memory only.
-
-### Automating a work profile
-
-A work profile (one whose settings do not point at the pool) is its own tenant, and it is `off`
-until the config raises it:
-
-```toml
-[fleet.assistant.profiles.claude-work]
-max_level = "safe"          # the most any work project may reach
-default_care = "strict"     # optional: only private, reversible steps or what a rule allows
-daily_judge_cap = 30        # optional: judge and compare runs a day for this profile
-# store_text = true         # optional: keep this profile's session text in fleet.db (off by default)
-```
-
-Then raise the work projects you want, as above (`pooltime view --profile claude-work assistant
-level ...`). What that means:
-
-- **Its own account.** The judge runs `claude -p` on the machine the session runs on, with that
-  profile's `CLAUDE_CONFIG_DIR`, so it bills the work profile's own account, never the pool, and
-  never runs on another machine. It reads only the session's folder and that profile's memory and
-  transcript folders for the project (not the session's folder when that is the home folder or
-  holds a profile's or the agent's own folder); it has read-only tools (`Read`, `Grep`, `Glob`),
-  starts none of the profile's MCP servers (`--strict-mcp-config`, every `mcp__*` tool refused),
-  fires none of its hooks (`--settings '{"disableAllHooks":true}'`) and keeps no session of its
-  own. The session's words reach it fenced, as data it is told never to take as rules.
-- **Its own rules, budget and record.** The work profile has its own rules file (seeded with the
-  always-ask list only, none of the personal rules), its own daily cap, its own items, activity and
-  figures. No decision in one profile reads another profile's data.
-- **No text on the server.** With `store_text` off (the default for every profile but the pooled
-  one), `fleet.db` holds no session-derived text for the profile: its rows keep ids, levels, kinds
-  and outcomes, short hashes of the lines delivered to sessions, plus the project and machine names (as the fleet itself lists them). The question and suggested answers are held in the server's memory only (gone after a
-  restart; a view then fetches the live question from the machine with a peek), and the view shows
-  "(text isn't kept for this profile)" where it has none.
-
-### Rules and the decision log
-
-The assistant's files are in the fleet server's `assistant` folder, beside `fleet.db`
-(`~/.pooltime/fleet/assistant/` by default; `GET /fleet/v1/assistant` lists the rules paths under
-`rules_paths`):
-
-- `rules/<profile>.md`: your standing rules for one profile, in plain markdown (`## Never ask`,
-  `## Always ask`, and `### owner/repo` headings for rules that apply to one project only). Each is
-  made on first use: the pooled profile's with the personal starting rules, every other profile's
-  with the always-ask list alone. See and change them with `pooltime view assistant rules` (an admin
-  view; each change is in the activity feed, without its words for a profile that keeps no text), or in any editor; the next judge run reads the change.
-  Any session on a machine with an admin view can run that command too, so look at the feed. A rule
-  backs an answer only in the file's own form: a list item under `## Never ask`, or under a project's
-  heading, with no other heading over it and no sentence of its own in that section (one could turn
-  the rules around). Rules in comments and code blocks, of a word or two ("Small follow-ups."), and
-  ones that speak of asking, approval or what the session recommends back nothing. `rules` marks those
-  "(backs no answer)". A change is refused when it would not read back as that rule, or when the same
-  words are both a rule and something to ask. A session in a folder that is no repo has no rules of
-  its own: a heading names a project only as `owner/repo`. The
-  hard limits (money, going public, contacting people, secrets, destructive actions, physical or
-  console steps, risky deploys) are code, not rules, and no rule loosens them. Files made before had the
-  starting rule "Apply the session's own recommendation when it isn't marked ask-first.": it is no
-  longer followed. That line, exactly, is taken out of a file once, which the activity feed says;
-  the rest of the file is left alone.
-- `decisions.md`: one line per item, resolution and level or care change, with ids, levels, kinds
-  and outcomes (and the judge's reason, only for a profile that keeps text). It is pruned with the
-  rest after `retention`.
-
-### Turning it off
-
-Set `enabled = false` (or remove the `[fleet.assistant]` table) and restart the fleet server. The
-server, agents, pushes, views and the status line then behave as they did before it was on: the
-Assistant mode and the `/fleet/v1/assistant` routes go away (404), sessions get the generic push
-again, and each agent removes its `assistant-status.json` with its next report, so the status line
-clause goes too. Settings, items and the rules files are kept for when you turn it back on; what is
-past `retention` is still pruned once a day while it is off. Delete `~/.pooltime/fleet/assistant/`
-to drop the rules files and the decision log at once. To stop it acting without turning it off, use
-the Pause, or lower the projects to `watch`.
+The server-side Assistant was removed ([#482](https://github.com/chrisjenx/pooltime/issues/482)); the `view assistant`
+command only says so. A `[fleet.assistant]` table left in a config does nothing, and goes when pooltime next saves the
+config. What the Assistant stored in `fleet.db` is deleted when the fleet server starts.
+
+Its rules files (`rules/*.md`) and `decisions.md` stay in the `assistant` folder beside `fleet.db`
+(`~/.pooltime/fleet/assistant/` by default): nothing reads or deletes them, and you can delete them by hand.
 
 ## Port tunnels
 
@@ -4066,7 +3352,7 @@ server's `config.toml`, by repo name or GitHub project:
 [fleet.weights]
 "mobile-app" = "heavy"            # 3
 "acme/route-planner" = "medium"      # 2 (a project without a weight is medium)
-pooltime = "light"                # 1; a number (above 0, at most 10) works too
+handbook = "light"                # 1; a number (above 0, at most 10) works too
 ```
 
 or with `pooltime server weights --set mobile-app=heavy` (`--clear NAME` removes one). A running
@@ -4097,12 +3383,13 @@ The lowest score wins, equal scores take turns, after these rules:
 - **Memory pressure:** a machine under memory pressure (macOS' memory pressure level is warn or
   critical; Linux PSI `/proc/pressure/memory` `some avg10` over 10) is skipped unless every
   candidate is.
-- **Heavy projects** (weight 3 or more) skip `light` machines while a `heavy` machine has room
-  (busy weight within its capacity, no memory pressure). With none, light machines compete with
-  +0.5.
-- **Light projects** (weight 1 or less) take 0.5 off a `light` machine that has room, so the laptop
-  takes short, light work while it can; a mini still wins when the laptop is full or short of memory.
-- **Medium projects:** the least loaded machine.
+- **Light sessions** (automated ones, assistants, and those started as such) go to a
+  [light machine](#a-light-machine) while one has room (busy weight within its capacity, no memory
+  pressure), whatever their project weighs, and then to another machine with room.
+- **Sessions that build** (of a medium or heavy project, or started as such) go to a `light`
+  machine only when no `heavy` one can take them, however busy those are. This comes before the
+  memory pressure rule.
+- **Light projects** (weight 1 or less) take 0.5 off a `light` machine that has room.
 
 **A machine doesn't need the repo.** Every online machine that can clone it (from the GitHub project
 another machine's copy comes from; a project no machine has is only cloned on a machine or location
@@ -4116,12 +3403,13 @@ There is no queue: when every machine is over capacity, the session still starts
 one, with a warning. A machine asked for (`@machine`, a machine picked in the app, or `Ctrl+O` for
 a repo it has) is always used when it is online, has the repo or can clone it, and can start sessions, with the same warning when it
 is over capacity or short of memory. `@remote` / `@local` keeps the machines at that location and
-applies the rules above among them (rule `location`).
+applies the rules above among them (rule `location`, or `light_preferred` for a light session on a
+light machine).
 
 **Why it went there.** Every placement says why, with the numbers it decided on:
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
-least loaded remote (or local) machine for `@remote` / `@local`, heavy project kept off the light
-machines, light project on a light machine, all busy: least bad, all short of memory: least bad,
+least loaded remote (or local) machine for `@remote` / `@local`, kept off the light
+machines, light session on a light machine, all busy: least bad, all short of memory: least bad,
 asked for, the only machine that can take it, no remote (or local) machine can take it). The view's status
 line shows it after a start, the phone app after a start and in the session's details, and the
 dispatch answer carries it (`placement`), as do rows of sessions the server placed lately.
@@ -4140,6 +3428,40 @@ pooltime server weights --apply web         # take the suggestion for web
 
 The phone app lists them under Settings → Project weights, with Apply for an admin view (it
 writes `[fleet.weights]` in the server's `config.toml`, the one in its `POOLTIME_HOME`).
+
+### A light machine
+
+A machine with little memory (a 16 GB Mac, say) can carry many sessions that watch, pass work on or
+run on a schedule, but no builds. Give it the role `light`, on the machine:
+
+```sh
+pooltime agent set --role light --location remote --capacity 16 --fleet-login on
+pooltime agent mcp use on
+```
+
+and restart its agent. `--fleet-login on` brings the fleet's [Bitwarden login](secrets.md), which
+`pooltime secrets` needs (with `brew install bitwarden-cli`), and `mcp use on` the fleet's MCP
+sign-ins. Setup does the first when you answered yes to its question about the fleet's secrets.
+
+- **Set the capacity yourself.** Each automated session and assistant counts 1 there, and only while it works or waits for
+  input. The
+  capacity taken from the hardware is meant for builds and is 1 on a 16 GB machine, so it would
+  be full at once. A session's process takes about 0.3 GB: 16 suits 16 GB.
+- **Which sessions are light:** those tagged [automated](#automated-sessions-fleet_tag), a project's
+  assistant (a session whose live [board](#a-sessions-board) names sessions it looks after), and any
+  started with `work: "light"` (`fleet_start`). An assistant has no board before it runs: start it
+  with `work: "light"`. That only picks the machine: a session that is neither tagged nor keeps a board
+  counts there as its project does once it runs.
+- **They go there while it has room.** When it is full, short of memory or down, they start on
+  another machine; with every machine full, on the least bad one. Those already running stay where they are; one on a machine
+  that went down is not started again elsewhere.
+- **A light session that has to build** does that on a building machine: it moves there
+  (`fleet_move` with `work: "build"` and no `to`) or starts a session for it (`fleet_start` with
+  `work: "build"`, which also goes for an automated session that will build from the start).
+  Sessions on a light machine are told so in the fleet tools' instructions.
+- **Nothing is refused.** A session you send there by name starts there, and one that builds does
+  too when no building machine is up. A [light project](#placement-and-resources) (weight 1) still
+  prefers it: give a small project that compiles the weight `medium`.
 
 ### What uses a machine
 
@@ -4184,8 +3506,41 @@ nothing else from a process's environment. macOS hides the environment of its ow
 
 ### Safe worktree auto-clean
 
-The agent removes linked git worktrees of its `--repo` repos (never `--repo-root` repos, never a
-repo's main checkout) by removal tiers. Each worktree falls under the first tier that fits:
+The agent removes linked git worktrees, never a repo's main checkout, of every project on the machine:
+
+- its `--repo` repos: all their worktrees, wherever they are;
+- any other checkout up to four folders below a `--repo-root` or the clone folder (`~/git`), or that
+  a session of the machine works in, or that Claude Code was ever used in (the `projects` of the
+  `.claude.json` of the machine's profiles; not one that is, or has a worktree, on another volume, behind
+  a link or in a folder macOS guards, such as `~/Documents`): only those in a `.claude/worktrees/`, where Claude Code makes
+  them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
+  worktrees alone.
+
+How long one must sit untouched first depends on whether a session still has it. The time counts from the
+last change to its top folder, its last commit or checkout, or when a session that has it last worked with it,
+whichever is latest.
+
+**No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
+not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
+terminal) and it, or a subagent of it, works in it or named it in a tool call; being in the output of a
+command, as in `git worktree list`, or in the news that a subagent or command ended doesn't count, and a
+subagent's use counts for 2 days after it last worked. So does a background session of a Claude Code profile
+the agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7
+days. When any of that, or what programs have open, can't be read, no worktree goes early. A terminal
+session that was closed is not listed any more, and its worktree goes. A subagent's never-pushed
+worktree keeps its limit below, as its session may still take the work over, unless that landed; commits
+on a detached HEAD that nothing else has never go.
+
+**Its work landed, and nobody is at it any more:** also after `unclaimed_hours`. That is so when only
+subagents had it and none of them wrote anything for 3 hours (then also when they did nothing in it), or when the sessions that have it are done or
+stopped and wrote nothing for 3 hours. A session with a pin, a schedule, a question or a flag for you, a board
+or an open pull request, or one being moved, still has its worktree, and so does one where any of that can't be told. A done session whose work
+didn't land keeps its own worktree: Claude Code says `done` after every turn, and a session can't be started
+again once its folder is gone.
+
+**A session has it, or it was made by hand:** by removal tiers. The worktree falls under the first that fits.
+One in a `.claude/worktrees/` never waits longer than `stale_days` (3); the longer limits are for those made by
+hand:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
@@ -4198,11 +3553,13 @@ repo's main checkout) by removal tiers. Each worktree falls under the first tier
 
 For every tier but merged and upstream gone the agent first writes a backup ref (a branch "on a
 remote" may only be on a stale remote-tracking ref, which the next `git fetch --prune` drops),
-`refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken; never moved),
+`refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken, with `-` for `/` if need be; never moved),
 in the repo, and reads it back; if it can't, the worktree stays. These refs are outside
 `refs/heads/`, so branch listings and `[gone]`-branch cleaners don't see or drop them:
 `git log refs/pooltime/kept/<branch>` shows the commits, `git branch <name> refs/pooltime/kept/<branch>`
-brings one back, `git update-ref -d` drops one.
+brings one back, `git update-ref -d` drops one. Commits
+that only the worktree's own history has (made on a detached HEAD, say) get one too, whatever the tier:
+`refs/pooltime/kept/<branch>-stray`.
 
 Whatever the tier, a worktree is removed only when all of these hold:
 
@@ -4212,36 +3569,98 @@ Whatever the tier, a worktree is removed only when all of these hold:
 - it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
   machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
   `local.properties`) at any depth, and no git-ignored folder that holds a repo or worktree of its
-  own (a `.git`; the search doesn't follow symlinks, and a folder it can't read, or ignored
-  folders too big to search, over a million entries, keep the worktree); other ignored files,
-  such as build output, go with it. `git status` failing counts as changes, and so does git
-  failing to say whether the branch was ever pushed;
+  own. What tools make again doesn't count: a `local.properties` that names only SDK folders,
+  `.env.example` and the like, such files inside `node_modules`, and clones whose remotes, on other
+  machines, have all there is in them (no change, stash or commit of their own), nor the checkouts of
+  Swift's package manager. Nor does a setup file that the main checkout has too, byte for byte, at the
+  same place. The search
+  doesn't follow symlinks, and a folder it can't read, or ignored folders too big to search, over a
+  million entries or 300 clones, keep the worktree. Other ignored files, such as build output, go with it. `git status` failing counts as changes, and so does git
+  failing to say whether the branch was ever pushed. Some untracked files are no change, and go with the
+  worktree: folders whose tool marks them as a cache with a [`CACHEDIR.TAG`](https://bford.info/cachedir/)
+  (SwiftPM's `.build`, cargo's `target`), `.gradle`, `.kotlin` and `__pycache__`, unless they
+  hold a repo or setup file as above; `.DS_Store` and `.metadata_never_index`; and such a copy of the main
+  checkout's setup file. Anything else that only looks like scratch (screenshots, a script, a tool's notes)
+  keeps it: whether that is worth something a person or an agent has to say;
+- it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
+  then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
+- it holds no checked-out submodule (git doesn't remove such a worktree);
 - it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
   no process of this user has its working directory inside it (the process list must show the
-  agent's own working directory, else it is not trusted) or names it on its command line, no
-  listed session (of any served profile) works in it, and no transcript under a served profile's
+  agent's own working directory, else it is not trusted; `adb`'s server, which stays for good wherever it was
+  first started, doesn't count) or names it on its command line, no
+  listed session (of any served profile) works in it (but one that is done with work that landed, above), and no transcript under a served profile's
   `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
   session that started in the main checkout and moved into the worktree; a transcript that only
-  mentions the path in text doesn't count; a transcript that can't be read, or whose end is one
+  mentions the path in text doesn't count; subagents' transcripts do; a transcript that can't be read, or whose end is one
   line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
-  hashed folder name by its first 200 characters);
-- it has been untouched for its tier's limit.
+  hashed folder name by its first 200 characters), and no process of this user has a file in it open
+  (an editor that has read a file and closed it again can't be seen: a clean worktree shown in one can go);
+- it has been untouched for its limit (above).
 
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before
 removal. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
 it), then `git branch -d` for its branch unless that is the default branch (git refuses it for
-unmerged work, so that branch stays too).
+unmerged work, so that branch stays too, and so does one whose log names commits nothing else has,
+amended or dropped by a reset, as the log goes with the branch).
+
+**Folders git no longer knows.** What is left in a `.claude/worktrees/` once its worktree is gone: a
+folder that holds only empty folders (a build tool made them again) goes after `unclaimed_hours`, or
+after `stale_days` when a session has it or that can't be told, when nothing uses it. So does one with nothing
+but files in `build`, `target`, `.build`, `.gradle`, `.kotlin`, `DerivedData`, `node_modules` or `__pycache__`
+folders, or an IDE's `.idea/*.xml` and `*.iml`, when git's ignore rules in the main checkout (your own for every repo too) cover every one of them and none is a
+`.env` or the like. One with any other file in it stays whole, and is reported as an abandoned worktree (below). One that
+is itself a git repository, or a worktree of another, is left alone, and so is a `.claude/worktrees` that is
+a link.
 
 **When a session is done with it.** The agent also removes a session's worktree at once, without
 the idle wait, when its work is merged (the first two tiers): when the session's pull request has
 merged and the session has been finished (done, failed or stopped) and quiet for
 `merged_settle_minutes` (30); when the session is stopped; and when it is removed. The session's
 own row counts as using the worktree only while it is working, waiting for input or pinned, or its
-transcript was written within the settle time; every other rule above still applies. A pinned
+transcript was written within the settle time; every other rule above still applies, and one that another session has too waits for its
+limit. A pinned
 session keeps its worktree. The session stays listed, and its row says
-`worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their tier's limit.
+`worktree removed (PR #12 merged)`. Unmerged worktrees always wait for their limit.
+
+**Abandoned worktrees.** One in a `.claude/worktrees/` that no session has, that nobody changed
+anything in for a day, and that holds something cleanup never deletes (uncommitted changes, commits on
+a detached HEAD, a paused rebase, a `.env`), or that git no longer knows but still has files, or that a move left behind with something that didn't go
+along, needs someone to look. The fleet server tells the project's
+assistant session of it: what each one is, where, and what it holds. The assistant finds out what it is,
+saves what is worth keeping and removes the rest; unsaved work it never throws away without asking you.
+
+- A project's assistant is the one session whose live board ([`manages`](#a-sessions-board)) looks
+  after sessions of that GitHub repo in its own profile, wherever it works itself. With none (its board
+  is older than 10 minutes, or it looks after nobody there now), or more than one, nobody is told:
+  `pooltime agent cleanup --dry-run` on the machine lists them.
+- It hears of a project's worktrees at most once a day, of ten at a time, and of each one once unless
+  something in it changed. Only while it runs and neither works nor waits for you (a command it left in the
+  background is no work): a notice never wakes or restarts a session. The notice is marked as pooltime's, never as yours, and being told of a worktree
+  doesn't make it the assistant's. What was told is kept in `fleet.db`.
+- Nobody hears of a machine's worktrees while cleanup is off there: which sessions have them isn't looked
+  up then. Nor does an assistant in a profile whose `crossSessionInbound` isn't `accept`.
+- A process that works in one (an editor, a dev server) doesn't count as somebody using it here; the
+  notice asks the assistant to check for that before it removes one.
+
+**Sessions that do nothing.** One that did nothing for 3 days still keeps its worktree, often with work
+that is out of date by then. The fleet server asks it to save what is worth keeping (a pushed branch, a
+draft pull request, the issue tracker) and to remove itself; it asks you first when something needs your
+decision. A sleeping session is started for it: one at a time on each machine, the longest idle first.
+The next one waits until the last has gone or sleeps again, a day at most.
+
+- Left out: a session that waits for you (a question, a permission prompt, `fleet_needs_you`), a pinned
+  one, one with a schedule or something running, one that keeps a [board](#a-sessions-board) (a project's
+  assistant), an [automated](#automated-sessions-fleet_tag) one (it has rules of its own), one you stopped, one
+  that failed, one at a terminal, and one outside a `.claude/worktrees/`.
+- Each is asked once, and again only after it worked and then did nothing for another 3 days. One that
+  couldn't be asked is tried again a day later. What was asked is kept in `fleet.db`.
+- One that ever set a schedule and didn't cancel it counts as having one, also after that fired. A
+  machine on an older version can't say whether a session has one: nobody there is asked.
+- Nothing is removed by the server: a session that says why it should stay, stays. A folder that
+  `claude rm` leaves behind goes by the rules above.
 
 **No-project folders** (`@home`): only direct children of `sessions_root` that carry a
 `.pooltime-session.json` marker the agent wrote are ever touched, never through a symlink (a
@@ -4265,7 +3684,7 @@ for everything in it:
 - it belongs to this user, and for `temp_days` (7, at least 1) nothing in it was written or changed
   (a time in the future counts as recent). A recent read time keeps it too, but reads often leave
   none: macOS stamps only the first read after a write, and a `noatime` volume none;
-- no process of this user has it open, mapped or as its working folder (by inode, so another name
+- no process of this user has it open, mapped or as its working folder (`adb`'s server aside; by inode, so another name
   of the same file counts), no running process has its name anywhere on its command line, and no
   listed session or transcript written in the last 3 hours works in it;
 - it holds no socket, pipe or device, no lock or pid file, no mount point (on Linux not in any
@@ -4303,11 +3722,42 @@ little longer to settle what it already moved (one huge entry can take longer); 
 one line per folder for what went (the agent's own log names each entry). `pooltime agent cleanup --log` ends
 with the last report's counts, and `pooltime agent cleanup --dry-run` lists every entry.
 
+**Old conversations** (`conversations`, on by default). Claude Code keeps every conversation in
+`<profile>/projects/` until its own `cleanupPeriodDays`, and a busy week can write tens of GB: most of
+it subagents' conversations, and most of that the same screenshots two or three times over. Of a session
+that is gone, untouched for
+
+- `conversation_extras_days` (1), its subagents' conversations and the tool output kept in files go;
+  the conversation still opens with `claude --resume <id>`, but its old subagents can't be asked again;
+- `conversation_days` (7), the conversation goes too.
+
+A session is gone when for a day the profile's `claude agents` list hasn't had it (those open in a
+terminal are on it; one closed there is not), and no job, running session, process, open file, or move
+of the last week names it. That day counts only while the agent looks: a machine that sleeps takes
+longer. Beside a listed background session that got a new id (a `/clear`, a compaction) everything
+stays, as an earlier part of it may be there. Sessions on the list, sleeping ones too, keep every byte
+whatever their age, and when any of this can't be told, everything stays. Only profiles this agent
+serves are looked at (not one whose `projects/` another profile links to), and in them never Claude
+Code's memory.
+
+The text is saved first, and read back before anything is deleted: what you and Claude wrote, questions
+and answers, tool calls, errors and results. Pictures, Claude Code's log of its API requests and what it
+adds by itself (lists of skills, reminders) aren't kept, and of long tool output and other files in the
+session's folder only the start and the end (errors are kept whole). It is a few percent of the size, in
+`~/.pooltime/fleet/conversation-text/<profile>/<project>/<session>.jsonl.gz`, with the subagents' in
+`<session>/`, readable only by you, on the machine the session ran on. Nothing opens it as a session. It
+goes `conversation_text_days` (365) after it was saved. To search it: `find
+~/.pooltime/fleet/conversation-text -name '*.gz' -exec zgrep -l WORDS {} +`.
+
+A pass saves for five minutes at most, which an update waits for too; the next one goes on. `off =
+["conversations"]` turns this cleaner off, `report_only` makes it only count.
+
 **Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without
 deleting anything; `off = [...]` and `report_only = [...]` do the same per cleaner (`worktrees`,
-`build-output`, `caches`, `session-folders`, `temp-folders`, `processes`). Every removal and failure is written to
-`~/.pooltime/fleet/cleanup-log.json` (the last 2,000 entries and 30 days), with one summary per pass
-that counts what each cleaner kept, by reason, and what one in report mode would have removed.
+`build-output`, `caches`, `session-folders`, `temp-folders`, `processes`, `conversations`). Every removal and failure is written to
+`~/.pooltime/fleet/cleanup-log.json` (30 days, and at most the last 1,000 entries of each
+cleaner; what went from a cache in one pass is one entry, and the agent's own log says more), with one
+summary per pass that counts what each cleaner kept, by reason, and what one in report mode would have removed.
 
 **Processes** (`processes`, on by default): once a minute the agent stops what sessions left
 running, on every machine it runs on.
@@ -4325,6 +3775,13 @@ running, on every machine it runs on.
 - `cat`, `grep x`, `head` and the like in a session's command, without a file to read, that have
   waited 30 minutes for the input Claude Code gave the command, which never comes. The command they
   are part of then goes on or ends, and its session hears of it.
+- A shell that a program of a session's left behind (its parent is gone; known by the session's id,
+  or by a working folder in a `.claude/worktrees/`), whose script ends in a loop that only sleeps
+  until a file is there, in a randomly named temporary folder (`.tmpXXXXXX`, `tmp.XXXXXX`) that no
+  longer exists: that file never comes. It must have looked so for 30 minutes, at one look a
+  minute, with nothing but the loop's own short pauses seen under it, and write to no other
+  program. About one in ten such folders has a name that could be a word; a shell waiting in one
+  stays.
 
 Everything else stays, whoever started it: build daemons (they end by themselves when idle), `adb`,
 databases, `tmux`, servers, emulators with a window, and anything still running under
@@ -4347,7 +3804,7 @@ unless you set `crossSessionInbound` yourself.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
-folders only when all of these hold: its work has landed (commits were made on the branch, per its
+folders, however much of the disk is free, only when all of these hold: its work has landed (commits were made on the branch, per its
 reflog, and they are in the default branch; or its upstream was deleted with nothing unpushed); it
 has no changes to tracked files; nothing changed its tracked files or index for at least an hour;
 and no session or process has its working directory inside it or names it on its command line.
@@ -4355,6 +3812,19 @@ Only folders that git lists as untracked and ignored go, at any depth, that hold
 no git checkout anywhere inside, and nothing written in the last hour. Just before deleting,
 the agent lists sessions and processes again and re-reads git; any doubt keeps the folders. Its
 sources stay until the worktree's own rule removes it.
+
+With `build_output_hours` set (0, the default, leaves this off), such folders also go from a worktree whose
+work hasn't landed, or that has changes, once nothing wrote to anything in them for that many hours. As that work
+isn't finished, only what is sure to be build output goes: `target/` beside a `Cargo.toml`, `pom.xml` or
+`build.sbt`, `build/` beside a Gradle build or settings file, a `CMakeLists.txt` or a `package.json`, with nothing in it that would
+keep a worktree (a repo with work of its own or a `.env`, at any depth, as above). A session
+that only sits there doesn't keep them, even one that waits for you, as Claude Code's own processes stay in a
+worktree for days: it builds again when it goes on. A key or a note someone put into such a folder goes with it, as a
+`gradle clean` would take it. They stay while any other program works in the worktree or
+names it, a file in them is open, a session that works there wrote to its conversation in the last 3 hours, the
+worktree is locked by hand, or by a move that left something there which didn't go along (a lock that names no
+process), or any of that can't be told. The folder is first
+renamed into the worktree's own git folder, so a session that goes on meanwhile finds all of its build or none.
 
 **Caches:** the entries of a cache folder that were written to least recently (by the newest time
 inside each, a few levels deep) go while it is over its cap (never `/`, the home folder or a parent
@@ -4368,7 +3838,78 @@ transforms folder (`transforms-*`, `<version>/transforms`; 20 GB each), and carg
 `~/.cargo/registry/cache/<registry>` (10 GB). A `[[cleanup.caches]]` entry with the same path sets
 another cap.
 
+Gradle's build cache is the exception to that wait, as on a busy machine some Gradle always runs:
+its entries are single files that never change, so one that goes is only built again. While a Gradle
+runs, the ones over the cap go too, oldest first, but never one less than a day old or one a process
+has open.
+
+**Leftovers of builds** go on every pass, however much of the disk is free (with `builtin_caches` on;
+the modes below hold them back as `caches`): the logs of Gradle daemons that ended (`~/.gradle/daemon`)
+an hour after their last write; and after a day files in Gradle's scratch folder `~/.gradle/.tmp` and the
+memory dumps of Java programs that ended (`java_pid<N>.hprof`, gigabytes each). Dumps are looked for
+directly in the temporary folders (unless `temp-folders` is held back), the home folder,
+`~/.gradle/daemon/<version>`, and the worktrees that stay with their main checkouts (none that git
+tracks); one moved to another folder stays. Nothing goes that a process has open or names, or when that
+can't be told.
+
+A Kotlin/Native toolchain (`~/.konan/kotlin-native-…`, 1 to 6 GB) goes in the same way once no build used
+its version for 30 days, by its `.lock` file, which every build writes; Gradle downloads it again when a
+project needs it. What the toolchains share (`~/.konan/dependencies`) stays.
+
+**Keeping half of the disk free.** Disks slow down and wear faster as they fill up, so each pass ends
+by looking at the free space. With less than `[cleanup] keep_free_percent` (50) of the disk free, what
+nothing wrote to for `old_days` (3) goes, caches first, until enough is free; if that isn't enough,
+what is older than a day goes too:
+
+- entries of Gradle's build cache; a Gradle version's whole folder in `~/.gradle/caches` that no build
+  used that long; Xcode's DerivedData, a project's
+  folder at a time; Homebrew's downloads (installed versions stay). A folder is renamed first and then
+  deleted, so its tool finds all of it or none;
+- what tools downloaded and fetch again by themselves, but only after 30 days: SwiftPM's repositories and
+  archives (`org.swift.swiftpm` in the user's cache folder) and Yarn 1's cache. Not uv's and pnpm's, as
+  environments and projects can link into those, nor the packages `npx` runs (`~/.npm/_npx`): a running
+  one can't always be told;
+- the build output of linked worktrees on that disk, merged or not, with changed files or not: a
+  `target/` or `build/` folder that git ignores, with no tracked file or git checkout inside, once no
+  session or process uses the worktree. This covers every repo the machine offers, not only `--repo`
+  ones. Sources, notes and commits stay, and a main checkout keeps its builds.
+
+Nothing goes that a process has open or names, or whose tool runs (Xcode, Swift, Yarn, Homebrew, a Gradle daemon of
+that version), and nothing at all when open files can't be listed. A cache with a `[[cleanup.caches]]`
+entry keeps to its own cap. This only ever deletes: sessions and builds start as before, however full
+the disk is, and with nothing old left it stays that full. The modes below hold it back as `caches`
+and `build-output`.
+
+Every three hours the agent also measures what takes the space (Gradle, Android emulators and SDK, iOS
+simulators, worktrees, conversations, ...), including what it never deletes, and reports it to the
+fleet server (`disk_use` in the machine's resources). The machines screen and the phone app show it
+while less than half of the disk is free.
+
+#### Cleanup times from the fleet server
+
+A machine that needs its disk back sooner than others, as it also runs CI, say, can get shorter times from the
+fleet server, without touching its `agent.toml`:
+
+```sh
+# on the fleet server's host
+pooltime server cleanup mini-a --set unclaimed_hours=1,worktree_idle_hours=4,build_output_hours=12,old_days=1
+pooltime server cleanup                      # every machine that has times set here
+pooltime server cleanup mini-a --clear all   # back to its agent.toml
+```
+
+They are `[fleet.machines."mini-a".cleanup]` in the server's `config.toml`, which a running server reads again.
+The agent takes them from the answer to its next report, within seconds, and its next pass uses them. They stand
+for the keys of the same name in its own `[cleanup]`, and hold while the server is away and over the agent's
+restarts (`~/.pooltime/fleet/cleanup-times.json`), or can't read its config. Only these four can be set there, from 1 to
+8760 (a year in hours). `build_output_hours` is a rule that is off unless set, so setting it here turns it on, and 0 turns it
+off, whatever `agent.toml` has. Whether cleanup runs at all, in which mode and which cleaners (`enabled`, `mode`, `off`,
+`report_only`, `build_output`) stays the machine's own setting. An agent older than this ignores them, and one keeps the
+times it last heard from a server that goes back to an older version: clear them first, or delete that file and restart the
+agent.
+`pooltime agent cleanup --dry-run` on the machine says which times the server set and what would go.
+
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
+2 minutes after a session moved to the machine or away from it (with 10 minutes between two passes),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of
 the volume). `[cleanup] enabled = false` turns it off. To see what it would do, or to run it once
 now:
@@ -5690,7 +5231,8 @@ and the conversation, nothing else), how to show you a file (left in the worktre
 machine and linked by its full path, in a type both the app and the view open, never copied to
 your laptop), keys (a missing one: ask you,
 then add it on your laptop through the tunnel, the value on stdin, for you to approve with Touch
-ID), sign-ins, sessions, headless tools, cleaning up, and other machines. In a shared folder,
+ID), sign-ins, sessions, headless tools, waiting on GitHub's events rather than polling (every
+session shares your account's hourly limits), cleaning up, and other machines. In a shared folder,
 upgrade the machines together when a release changes the text: an older pooltime takes the newer text for
 one it wrote and puts its own back, until every machine has the new one. A new pooltime brings
 its newer text while the file still holds text
@@ -5817,7 +5359,7 @@ on by default and macOS only.
   would hold that job), and the stand-in comes back at once when the move ends, without the
   backoff a stand-in that keeps failing gets.
 - **Not shown elsewhere.** `claude agents` doesn't list stand-ins, and neither do `pooltime
-  view`, the phone app or the assistant: they show real sessions only.
+  view` or the phone app: they show real sessions only.
 
 ### Messages
 
@@ -5867,8 +5409,7 @@ the next one says how many failures in between went without a notice. A notice t
 written doesn't count. A notice that the target isn't running says to list agents again before
 resending. The notice says not to reply, so a failure can't ping-pong.
 
-A message from another machine is not owner activity: it doesn't count towards the assistant's
-`owner_quiet`, and nothing about it reaches the assistant or the phone. The only change to
+A message from another machine is not owner activity, and nothing about it reaches the phone. The only change to
 pushes is that a turn which a peer message started doesn't push "finished", since two chatting
 sessions would buzz the phone on every exchange. "Needs input" still pushes.
 
@@ -5915,8 +5456,9 @@ sleeping ones and ones that run without prompts included. See the trust note bel
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, `fleet_move` and `fleet_tag` (below), and `fleet_needs_you`
-([Sessions that need you while they work](#sessions-that-need-you-while-they-work)). Files and apps go between machines over SSH
+tools, `fleet_move`, `fleet_tag` and `fleet_answer` (below), `fleet_needs_you`
+([Sessions that need you while they work](#sessions-that-need-you-while-they-work)) and `fleet_tune`
+([Model and effort](#changing-it-while-the-session-works-fleet_tune)). Files and apps go between machines over SSH
 ([Fetching files and showing apps over SSH](#fetching-files-and-showing-apps-over-ssh)): the
 `fleet_fetch`, `fleet_show_app` and `fleet_action_status` tools of earlier versions are gone, and
 a call to one answers with that pointer.
@@ -5926,8 +5468,10 @@ a call to one answers with that pointer.
 - `fleet_start`: starts a session. The tool and the fleet rule tell sessions that when you say a
   new, different or separate session you mean this, and that a subagent, subworker or background
   agent is one inside the session you are talking to. `prompt` is required, and `project` or `folder: true`; `name`,
-  `machine`, `model`, `automated` and `started_by` are optional (the last two:
-  [Automated sessions](#automated-sessions-fleet_tag)). `project` is `owner/repo[/subdir]`, as in the session's
+  `machine`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`), `automated` and
+  `started_by` are optional (the last two: [Automated sessions](#automated-sessions-fleet_tag)), and so is
+  `work`, `light` or `build`, for the machine picked ([A light machine](#a-light-machine)).
+  Without `model` or `effort` the session runs on the profile's. `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions (on a remote machine, unless [`start_on`](#where-new-sessions-start) says otherwise), among the machines that accept starts; `machine` may also be `@remote` or `@local`,
@@ -5950,8 +5494,10 @@ A session that runs on a schedule and the sessions it starts can be tagged autom
 apart from yours. Nothing is guessed: a session nobody tagged is yours. A session is tagged by:
 
 - `fleet_tag { session, automated, waiting_on }`: tags any session in the same profile, the caller
-  included (`automated: false` untags it). `session` is its id, job id or exact name; one just
-  started with `claude --bg` is waited for, up to 15 seconds, until its machine lists it.
+  included (`automated: false` untags it, except in a call that also has `waiting_on`, where it is
+  ignored). The answer says whether it was tagged before. `session` is its id, job id or exact
+  name; one just started with `claude --bg` is waited for, up to 15 seconds, until its machine
+  lists it.
   `waiting_on` alone tags nothing: it only changes a session that is tagged already.
 - `fleet_start` with `automated: true`, or with `started_by` naming a session that is tagged.
 - a view: `POST /fleet/v1/sessions/{id}/automated` with `{"automated": true}`.
@@ -5965,7 +5511,8 @@ session tagged only after it started (with `claude --bg`, say) stays where it is
 A session you untag from a view stays yours: `fleet_tag` can't tag it again, only a view can.
 
 `waiting_on` says where the answer a session ended its turn to wait for comes from (`Slack`). The
-session sets it before it waits and clears it (`""`) once answered.
+session sets it before it waits and clears it (`""`) once answered, leaving `automated` out of both
+calls.
 
 The server removes a tagged session (`claude rm`) once it has been done or stopped for 30 minutes
 with nothing keeping it. The 30 minutes start again when something did (a hold cleared, a pin taken
@@ -5979,16 +5526,62 @@ Code refuses (commits on no remote), the session stays and says why; it is tried
 has worked again. A removal that fails any other way (no answer, a timeout) is tried again an hour
 later. Only machines on this version or later are asked.
 
-Tagged sessions send no phone pushes and raise no flags, and the Assistant leaves them alone: it doesn't look at them,
-answer them or count them under "need you".
+Tagged sessions send no phone pushes and raise no flags.
 
 The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
 tag of a session no machine has listed for 90 days is forgotten.
 
+### Answering another session's question: `fleet_answer`
+
+`fleet_answer { session, dialog, answers, skipped, from }` puts your answer into the question dialog that another
+session of the same profile has open, on any machine. It is for a session that shows you the questions of
+others: you pick there, and it passes on what you chose, in your words. The tool tells sessions never to answer
+from their own judgement; the server can't check that.
+
+- `session`: its id, job id or exact name.
+- `dialog`: the `tool_use` id (`toolu_…`) of the `AskUserQuestion` call in that session's transcript, or the
+  `unwritten:…` id of [one that isn't there](#each-question-of-a-dialog-its-own-answer). Refused when
+  another dialog is open by now, also one that asks in the same words ("Merge this PR?" about the next one).
+- `answers`: a list of `{question, picked, words, note}`, as in
+  [Each question of a dialog its own answer](#each-question-of-a-dialog-its-own-answer).
+- `skipped`, optional: the texts of the questions you chose not to answer. The dialog closes with the answer, so
+  one that leaves out a question without naming it here is refused.
+- `from`, optional: the caller's own session id. Its own dialog is refused; without `from` the server can't tell,
+  as it knows only the caller's machine.
+
+Anything else in the call is refused, so that nothing you said is dropped unseen.
+
+The server looks at the session first and sends the answer only when a dialog is open that has those questions and
+labels. It goes to the [hook that waits beside it](#each-question-of-a-dialog-its-own-answer). Where none does, a
+dialog of one question gets it as its one text, with a note after a dash, through Claude Code's background service. Right
+before that the machine looks once more: that very dialog has to be the only one open, with nothing in front of it (such as a
+permission prompt), in a session that runs. A slash command and a label with a hidden part don't go this way. A dialog of
+several questions takes nothing without its hook, as one text would close it with the others unanswered.
+
+So the answer never goes to another dialog or as a message, but for a gap: Claude Code's service can't be told
+which dialog a text is for. Two things can happen in the moment between that look and the text, and after both the
+caller hears `not sure`:
+
+- You answer the dialog in the session yourself: the text is a message there.
+- A permission prompt opens in front of the dialog: Claude Code keeps the text for later, and the dialog goes on
+  waiting.
+
+A text that may have arrived is never sent a second time.
+
+The caller hears one of these:
+
+| What it hears | When |
+|---|---|
+| the session took the answer | it is in the dialog; says how many questions were skipped |
+| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or nothing can hand it to the dialog (above, or its [process ended](#each-question-of-a-dialog-its-own-answer)), which the reason says. Where part of the question is hidden (`•••`) or nothing can hand it over, open the session and answer there; for a dialog of several questions right after an update, try again in a minute first |
+| it was answered already | you or another view were first; this answer was not used |
+| not sure | nothing confirmed it: look at the session before sending it again |
+
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 
-- `fleet_move { to, session }`: moves a session in the same profile to `to` (a machine,
-  `@remote` or `@local`; left out, the machine the fleet picks by load), exactly as
+- `fleet_move { to, session, work }`: moves a session in the same profile to `to` (a machine,
+  `@remote` or `@local`; left out, the machine the fleet picks by load, and by `work`, `light` or `build`:
+  [A light machine](#a-light-machine)), exactly as
   `pooltime fleet move` without `--force`
   ([Moving a session](#moving-a-session)). `session` is its id (or another it goes by), job id or
   exact name; a session moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
@@ -6046,7 +5639,7 @@ yours (as for the pool's entry).
 A session on a mini can run a deployment itself, with keys from a Bitwarden collection that a
 read-only "fleet" account can see, even with the laptop off:
 `pooltime secrets run Deploy -- ./deploy.sh`. Give the fleet server the fleet account's login
-once, and every Mac it serves takes it, with no setup step there:
+once, and every Mac you allowed it when setting it up takes it:
 
 ```sh
 pooltime server secrets-login set              # on the fleet server (hidden prompts, or --stdin)
@@ -6054,7 +5647,7 @@ pooltime server secret allow-adopt mini-1      # or let mini-1 send the login it
 pooltime secrets share                         # ...on mini-1
 ```
 
-Each minute the agent of every macOS machine but a `light` one fetches it
+Each minute the agent of every Mac that [takes it](secrets.md) fetches it
 (`GET /fleet/v1/secrets/login`, machine tokens only, and only a machine whose last report says
 it takes the login; others get `403`) and saves it in
 `~/.pooltime/secrets/creds` as `pooltime secrets setup` would; the server's login wins over one
@@ -6083,12 +5676,10 @@ that open the server's API, with `pooltime secrets guard` (or `pooltime agent do
   that profile's sessions on every machine, not just the ones it started. Likewise any machine can
   message sessions on every machine with `inbound` on, in the profiles both serve; set
   `inbound = false` where that is not wanted.
-- **Starts are bounded**, because sessions can start sessions that start sessions: each machine may
-  start 3 sessions a minute and 20 an hour (the tool answers with a message Claude can read), and
-  at most 8 sessions started through `fleet_start` may run in the fleet at once. A start counts
-  from its request, stays counted for 2 minutes whatever its state, and then only while the session
-  is working or blocked. A session that finished its turn and is waiting no longer counts toward
-  the 8; neither does a stopped one. A start whose request got lost frees its slot after 6 minutes.
+- **Starts are rate-limited**, because sessions can start sessions that start sessions: a loop is
+  slowed to 3 a minute and 20 an hour for each machine (the tool answers with a message Claude can
+  read; a start that fails counts too). Nothing limits how many run at once: when the machines are
+  full, add a machine.
 - **Limits.** One line is at most 1 MiB; at most 16 connections to a stand-in at once; the server
   remembers sessions it saw for 30 seconds; a message id is delivered once (the last 1024 ids in
   10 minutes).
@@ -6307,7 +5898,7 @@ A shell is per machine, not per Claude Code profile. Every profile on a machine 
 same OS user, so a shell there can read any of them, as a terminal at that machine can; a rule
 per profile could not be enforced on a process running as that user. So there is no per-account
 rule. The work profile stays separate where pooltime keeps it separate: its own account (never
-the pool), config sync never carries it, and the assistant never reads it. pooltime moves no
+the pool), and config sync never carries it. pooltime moves no
 profile data over SSH. What SSH does add, a session in one profile reaching another profile's
 files on another machine, is covered by the classifier rules below; if a machine must not be
 reachable from the others at all, turn its shells off.
@@ -6442,7 +6033,7 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
 - **Join codes and tokens.** A join code is single-use and expires after 10 minutes. Joining
   exchanges it for a bearer token. The server stores codes and tokens only as SHA-256 hashes in
   `fleet.db` and compares them in constant time. Agents and views keep their token in `agent.toml`
-  or `view.toml`, mode 0600. `pooltime server revoke NAME` takes a token away on the next request.
+  or `view.toml`, mode 0600. [Renaming a machine](#renaming-a-machine) keeps its token. `pooltime server revoke NAME` takes a token away on the next request.
 - **Roles.**
   - `machine` (an agent): report its sessions, take commands.
   - `view`: list sessions and machines, follow live updates, start, stop, remove, pin, rename,
@@ -6455,8 +6046,9 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
   - `admin`: everything a view can do, plus the pool the server runs in (`pooltime serve` with
     `[fleet]`): `pooltime view status` shows its accounts, and `pooltime view login NAME` signs an
     account in from here (open the URL in any browser, paste the code it shows; a new name creates
-    the account). Only those calls reach the pool. Managing tokens is done with `pooltime server`
-    on the server host.
+    the account; `pooltime accounts login NAME` does the same on a machine whose pooled
+    profiles all use this pool through the relay). Only those calls reach the pool. Managing tokens is
+    done with `pooltime server` on the server host.
   A view token can't report; a machine token can't start or list sessions.
 - **Bind address.** The server binds 127.0.0.1 unless you pass `--bind`. Prefer a private network
   or overlay (Tailscale, WireGuard) over the open internet. [Remote access](remote-access.md)
@@ -6474,14 +6066,6 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
   makes a machine local: a machine reporting the view's host name is still opened remotely, through
   the server when it reports `attach` and the server relays it, else over ssh.
   PR links open only when they are plain `http(s)://` URLs.
-- **Assistant text on the server.** With the assistant on (`[fleet.assistant] enabled`), the server
-  stores text derived from sessions at level `watch` and above: the question a session is stuck on,
-  the replies it would send or sent, the assistant's reasons, two lines on where each project stands (from
-  `shadow`), and the decision log
-  (`fleet/assistant/decisions.md`). It lives in `fleet.db` (mode 0600) and is deleted after
-  `retention` once the assistant is turned off. Sessions at `off` store none, and neither does a
-  profile with `store_text = false`: its rows keep only ids, levels and outcomes, and its
-  `decisions.md` lines hold no text.
 - **Port tunnels** reach only a machine's own loopback, on ports its sessions listen on unless the
   machine allows any port; see [Port tunnels](#port-tunnels).
 - **Brokered MCP servers.** The fleet server holds the refresh token of every server signed in
@@ -6520,8 +6104,10 @@ An agent sends the server, and the server passes to every view:
   command line); its worktrees (path, branch, size, state) and what cleanup
   removed; the state of shared Claude files;
 - for each session: name, folder, project, state, the row summary and the question it asks, what it
-  [needs you for](#sessions-that-need-you-while-they-work), PR numbers, links and check status, colour, branch and times;
-- the message of a session's `PushNotification` call, for your phone.
+  [needs you for](#sessions-that-need-you-while-they-work), the title, first open question and number of open
+  questions of its [board](#a-sessions-board) and that file's path, what a finished one came to in a line, PR numbers, links and check status, colour, branch and times;
+- the message of a session's `PushNotification` call, for its row and your phone; the server keeps it in `fleet.db`
+  until something newer takes its place, and for up to a week until it has gone to the phone.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names
   of the files left out of the pack (never their contents).
 
@@ -6602,8 +6188,9 @@ pooltime agent set --claude-config-dir /Users/me/.claude-fleet --ssh me@mini-1 \
 pooltime agent run
 ```
 
-A wrapper script works too. Name its folder with `--claude-config-dir` all the same, and have the script keep
-the folder it is given, or the Assistant can't run on this machine:
+A wrapper script works too. Name its folder with `--claude-config-dir` all the same. The script must keep a
+`CLAUDE_CONFIG_DIR` that is set, as this one does: with one that sets its own, the machine can't check whether a
+[waiting shell](#sessions-that-need-you-while-they-work) needs you.
 
 ```sh
 cat > ~/bin/claude-fleet <<'EOF'
@@ -6649,8 +6236,6 @@ come back when it restarts).
   elsewhere with the same `~/.pooltime/fleet/` (`fleet.db` and `tls/`), reachable at the same
   address, so tokens and the pinned certificate stay valid. Agents and views keep one server URL
   and reconnect on their own; the session list rebuilds from the next reports.
-- **Pinned order is per machine.** Pins live in each machine's Claude Code, so pinned sessions on
-  different machines can't be reordered against each other.
 - **Claude Code internals.** Row summaries, questions, PRs, pins, order, rename and replies use
   Claude Code's internal files and its background service. If a Claude Code release changes them,
   rows fall back to the documented fields (name, state, age) and those actions may fail.

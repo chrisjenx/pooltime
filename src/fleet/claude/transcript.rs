@@ -743,7 +743,7 @@ fn agent_image(path: &str) -> bool {
 /// `text` without the `[Image: source: <path>]` tags the agent appended to a reply sent with
 /// images (only a run of them at the end, each pointing at an image it saved), and an image
 /// block for each; `None` when it ends with none. Anything a person typed stays as typed.
-fn split_reply_images(text: &str) -> Option<(String, Vec<Block>)> {
+pub(super) fn split_reply_images(text: &str) -> Option<(String, Vec<Block>)> {
     let mut rest = text.trim_end();
     let mut images = Vec::new();
     while let Some(inner) = rest.strip_suffix(']') {
@@ -846,7 +846,7 @@ fn blocks_of(row: &Value, content: &Value) -> Vec<Block> {
 
 /// Whether a row is a `<task-notification>`: its origin says so, or its text (a string or the
 /// first text block) starts with the tag.
-fn is_task_notification(origin: Option<&str>, content: &Value) -> bool {
+pub(crate) fn is_task_notification(origin: Option<&str>, content: &Value) -> bool {
     let text = match content {
         Value::String(s) => Some(s.as_str()),
         Value::Array(parts) => parts

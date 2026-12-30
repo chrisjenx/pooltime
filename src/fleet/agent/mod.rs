@@ -10,31 +10,33 @@ pub mod credentials;
 pub mod dialogs;
 pub mod doctor;
 pub mod files;
-pub mod grounds;
 pub mod guard_rules;
 pub mod images;
 pub mod inbox;
 pub mod inference;
 pub mod instance;
-pub mod judge;
 pub mod launched;
 pub mod ledger;
 pub mod mcp;
 pub mod mcp_login;
 pub mod mcp_status;
+pub mod model_run;
 pub mod moves;
+pub mod own_worktree;
 pub mod peer_settings;
 pub mod peers;
 pub mod profiles;
+pub mod prompts;
+pub mod rename;
+pub mod replies;
 pub mod report;
 pub mod resources;
+pub mod resume;
 pub mod runner;
 pub mod secrets_login;
 pub mod share;
 pub mod shell_waits;
-pub mod status_cache;
 pub mod stuck;
-pub mod summarise;
 pub mod sync;
 pub mod tail;
 pub mod trust;
@@ -50,7 +52,7 @@ use anyhow::{bail, Context};
 use serde_json::Value;
 
 pub use config::AgentConfig;
-pub use runner::{run, run_launched};
+pub use runner::{run, run_launched, Ended};
 
 use super::join::redeem;
 use super::tls;
@@ -110,6 +112,21 @@ pub async fn join(
     fleet_dir: &Path,
     code: &str,
 ) -> anyhow::Result<(AgentConfig, Option<(String, String)>)> {
+    join_within(fleet_dir, code, config::LOCK_WAIT).await
+}
+
+/// [`join`], waiting `lock_wait` at most for another command that changes `agent.toml`. The lock is taken before
+/// the code is redeemed and held to the end: redeeming revokes this machine's old token and spends the code, so
+/// a busy lock must fail before that, not after, which would leave the machine with neither token.
+#[doc(hidden)]
+pub async fn join_within(
+    fleet_dir: &Path,
+    code: &str,
+    lock_wait: std::time::Duration,
+) -> anyhow::Result<(AgentConfig, Option<(String, String)>)> {
+    tls::create_private_dir(fleet_dir)?;
+    let lock = AgentConfig::lock_within(fleet_dir, lock_wait)?
+        .context("the folder of agent.toml is not there")?;
     let joined = redeem(code).await?;
     if joined.role != "machine" {
         bail!(
@@ -117,11 +134,11 @@ pub async fn join(
             joined.role
         );
     }
-    tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
     save_cert(&cert, joined.pem.as_deref())?;
-    let cfg = joined_config(AgentConfig::load(fleet_dir).ok(), &joined, cert);
-    cfg.save(fleet_dir)?;
+    let cfg = AgentConfig::update_or_new_held(fleet_dir, &lock, |old| {
+        Ok(joined_config(old, &joined, cert))
+    })?;
     Ok((cfg, joined.inference))
 }
 

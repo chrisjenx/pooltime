@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::config::AgentConfig;
+use super::config::{AgentConfig, OwnWorktrees};
 use super::trust;
 use crate::claude_code::Profile;
 use crate::fleet::proto::{FleetUpdate, MachineUpdate, PROTOCOL_VERSION, VERSION_HEADER};
@@ -35,13 +35,13 @@ pub struct Check {
 }
 
 impl Check {
-    pub(super) fn ok(text: impl Into<String>) -> Check {
+    pub(in crate::fleet::agent) fn ok(text: impl Into<String>) -> Check {
         Check {
             mark: Mark::Ok,
             text: text.into(),
         }
     }
-    pub(super) fn warn(text: impl Into<String>) -> Check {
+    pub(in crate::fleet::agent) fn warn(text: impl Into<String>) -> Check {
         Check {
             mark: Mark::Warn,
             text: text.into(),
@@ -83,6 +83,74 @@ impl Report {
     pub fn failed(&self) -> bool {
         self.lines.iter().any(|c| c.mark == Mark::Fail)
     }
+}
+
+/// Where the prompt to enter a worktree of the same project is answered here (`[prompts]`).
+pub fn check_own_worktrees(on: &OwnWorktrees) -> Check {
+    let what = "entering a worktree of the same project";
+    let asks = format!("{what}: asks you when Claude Code does");
+    let known = |p: &&String| crate::fleet::proto::valid_github_project(p);
+    let (of, odd) = match on {
+        OwnWorktrees::Unknown(v) => {
+            return Check::warn(format!(
+                "{asks} ([prompts] own_worktrees is {v}: it takes true, false or a list of \
+                 \"owner/repo\")"
+            ))
+        }
+        on if on.is_off() => {
+            return Check {
+                mark: Mark::Info,
+                text: format!("{asks} ([prompts] own_worktrees is off)"),
+            }
+        }
+        OwnWorktrees::All(_) => ("every project on this machine".to_owned(), vec![]),
+        OwnWorktrees::Of(projects) => {
+            let (good, odd): (Vec<_>, Vec<_>) = projects.iter().partition(known);
+            let good: Vec<&str> = good.into_iter().map(String::as_str).collect();
+            (good.join(", "), odd)
+        }
+    };
+    let odd = (!odd.is_empty()).then(|| {
+        format!(
+            "[prompts] own_worktrees has {odd:?}, which can't be listed and covers nothing: it takes \
+             \"owner/repo\", and no name that starts with a dot"
+        )
+    });
+    if let (true, Some(odd)) = (of.is_empty(), &odd) {
+        return Check::warn(format!("{asks} ({odd})"));
+    }
+    let yes = format!(
+        "{what}: yes without asking you in {of}, also one with somebody else's pull request, whose \
+         CLAUDE.md, settings and hooks are then loaded ([prompts] own_worktrees)"
+    );
+    match odd {
+        Some(odd) => Check::warn(format!("{yes}; {odd}")),
+        None => Check::ok(yes),
+    }
+}
+
+/// Whether a view can allow or deny a permission prompt of a session here (`[prompts] answers`).
+pub fn check_prompt_answers(on: bool) -> Check {
+    if on {
+        Check::ok(
+            "permission prompts: a view can allow or deny them ([prompts] answers is on; an agent \
+             started with it off needs a restart)",
+        )
+    } else {
+        Check {
+            mark: Mark::Info,
+            text: "permission prompts: answered in the session only ([prompts] answers is off)"
+                .into(),
+        }
+    }
+}
+
+/// The checks of `[prompts]`, in the order `run` says them.
+pub fn check_prompts(cfg: &AgentConfig) -> Vec<Check> {
+    vec![
+        check_own_worktrees(&cfg.prompts.own_worktrees),
+        check_prompt_answers(cfg.prompts.answers),
+    ]
 }
 
 /// Every check, the network ones included (the fleet server, the inference endpoint).
@@ -134,8 +202,16 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     ) {
         lines.push(c);
     }
-    lines.extend(check_assistant(cfg, &cc, &home).await);
+    lines.extend(check_shell_waits(cfg, &cc, &home).await);
     lines.extend(check_repos(cfg, &dirs, &home));
+    lines.extend(check_prompts(cfg));
+    {
+        use super::resume::comes_back;
+        let start = tokio::task::spawn_blocking(comes_back::look).await;
+        let state = super::runner::state_dir(cfg);
+        lines.extend(comes_back::sessions(cfg.resume.enabled, &state));
+        lines.extend(comes_back::check(start.unwrap_or_default(), cfg.location));
+    }
     let default_dir = dirs
         .first()
         .cloned()
@@ -181,26 +257,23 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     Report { lines }
 }
 
-/// The profiles in which every Assistant run would fail for how this machine is set up, and why.
-/// Nothing when all is well: the agent doesn't know whether the fleet uses the Assistant.
-async fn check_assistant(
+/// The profiles in which no waiting shell can be checked ([`super::shell_waits`]) for how this
+/// machine is set up, and why. Nothing when all is well.
+async fn check_shell_waits(
     cfg: &AgentConfig,
     base: &crate::fleet::claude::ClaudeCli,
     home: &Path,
 ) -> Vec<Check> {
-    if let Err(e) = super::profiles::assistant_folder(cfg) {
-        return vec![Check::warn(format!("the Assistant can't run here: {e:#}"))];
-    }
     // A set that can't be made stops the agent itself, which says why.
     let Ok(set) = super::profiles::ProfileSet::new(cfg, base, home) else {
         return Vec::new();
     };
-    let work = super::judge::work_dir(&super::runner::state_dir(cfg));
+    let work = super::model_run::work_dir(&super::runner::state_dir(cfg));
     let mut out = Vec::new();
     for p in set.all().iter().filter(|p| p.dir.is_dir()) {
-        if let Err(e) = super::judge::ready(&p.cli, &work).await {
+        if let Err(e) = super::model_run::ready(&p.cli, &work).await {
             out.push(Check::warn(format!(
-                "the Assistant can't run in profile {}: {e:#}",
+                "can't tell in profile {} whether a waiting shell needs you: {e:#}",
                 p.id
             )));
         }
@@ -807,6 +880,85 @@ mod tests {
     use crate::fleet::agent::profiles::fake::FakeProfiles;
 
     #[test]
+    fn it_says_where_a_worktree_is_entered_without_asking() {
+        let of = |p: &[&str]| OwnWorktrees::Of(p.iter().map(|p| (*p).into()).collect());
+        for (on, mark, says) in [
+            (OwnWorktrees::default(), Mark::Info, "asks you"),
+            (of(&[]), Mark::Info, "asks you"),
+            (true.into(), Mark::Ok, "in every project on this machine"),
+            (of(&["acme/app", "acme/x"]), Mark::Ok, "in acme/app, acme/x"),
+            (
+                of(&["acme/app", "app"]),
+                Mark::Warn,
+                "you in acme/app, also",
+            ),
+            (of(&["acme/app", "app"]), Mark::Warn, "has [\"app\"]"),
+            (of(&["app"]), Mark::Warn, "asks you"),
+            (of(&["acme/.github"]), Mark::Warn, "can't be listed"),
+            (
+                OwnWorktrees::Unknown("acme/app".into()),
+                Mark::Warn,
+                "asks you",
+            ),
+            (
+                OwnWorktrees::Unknown("acme/app".into()),
+                Mark::Warn,
+                "is \"acme/app\"",
+            ),
+        ] {
+            let c = check_own_worktrees(&on);
+            assert_eq!(c.mark, mark, "{on:?}");
+            assert!(c.text.contains(says), "{on:?}: {}", c.text);
+            let named = c.text.contains("somebody else's pull request");
+            assert_eq!(
+                named,
+                on.covers(|| Some("github.com/acme/app".into())),
+                "{on:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_answers_are_said_on_or_off() {
+        let on = check_prompt_answers(true);
+        assert_eq!(on.mark, Mark::Ok);
+        assert!(on.text.contains("[prompts] answers is on"), "{}", on.text);
+        assert!(on.text.contains("needs a restart"), "{}", on.text);
+        let off = check_prompt_answers(false);
+        assert_eq!(off.mark, Mark::Info);
+        assert!(off.text.contains("answers is off"), "{}", off.text);
+    }
+
+    #[test]
+    fn the_prompts_of_the_config_are_both_checked() {
+        let mut cfg = AgentConfig::new(
+            "https://fleet.example".into(),
+            "t".into(),
+            "mini".into(),
+            "cert.pem".into(),
+        );
+        let says = |cfg: &AgentConfig| {
+            check_prompts(cfg)
+                .iter()
+                .map(|c| c.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let off = says(&cfg);
+        assert!(
+            off.contains("own_worktrees is off") && off.contains("answers is off"),
+            "{off}"
+        );
+        cfg.prompts.own_worktrees = crate::fleet::agent::config::OwnWorktrees::All(true);
+        cfg.prompts.answers = true;
+        let on = says(&cfg);
+        assert!(
+            on.contains("every project") && on.contains("answers is on"),
+            "{on}"
+        );
+    }
+
+    #[test]
     fn the_service_and_extra_agents_are_checked() {
         use crate::fleet::service::Status;
         let log = Path::new("/Users/me/.pooltime/logs/fleet-agent.log");
@@ -947,29 +1099,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doctor_says_why_no_assistant_run_can_work() {
+    async fn doctor_says_why_no_waiting_shell_can_be_checked() {
         let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
         let (mut cfg, home) = (f.cfg(), f.home());
-        assert_eq!(check_assistant(&cfg, &f.base(), &home).await, []);
+        assert_eq!(check_shell_waits(&cfg, &f.base(), &home).await, []);
         std::fs::write(f.dir(1).join("settings.json"), "{SECRET").unwrap();
-        let said = check_assistant(&cfg, &f.base(), &home).await;
+        let said = check_shell_waits(&cfg, &f.base(), &home).await;
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].mark, Mark::Warn);
         assert!(said[0].text.contains("claude-b") && said[0].text.contains("settings.json"));
         assert!(!said[0].text.contains("SECRET"));
-
-        cfg.claude_profiles.clear();
-        cfg.claude = vec!["sh".into(), "/opt/my-wrapper".into()];
-        let said = check_assistant(&cfg, &f.base(), &home).await;
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].text.contains("--claude-config-dir"), "{said:?}");
+        assert!(!said[0].text.contains("Assistant"), "{said:?}");
 
         // Told the folder, but the script picks its own.
+        cfg.claude_profiles.clear();
         cfg.claude = vec![f.pinning_wrapper(0)];
         cfg.claude_config_dir = Some(f.dir(0));
         let mut base = f.base();
         base.argv = cfg.claude.clone();
-        let said = check_assistant(&cfg, &base, &home).await;
+        let said = check_shell_waits(&cfg, &base, &home).await;
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].text.contains("CLAUDE_CONFIG_DIR"), "{said:?}");
     }

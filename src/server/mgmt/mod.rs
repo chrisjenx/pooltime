@@ -22,7 +22,7 @@
 //! `GET /api/v1/session` says whether the caller may manage (the CLI asks before prompting).
 //!
 //! The debugging views (`/requests`, `/timeline`, `/stats`, `/debug`) live in
-//! [`super::journal_api`], the weekly burn (`/analytics/burn`) and usage by project
+//! [`super::journal_api`], client keys (`/keys`) in `keys`, the weekly burn (`/analytics/burn`) and usage by project
 //! (`/analytics/projects`) in [`super::analytics_api`]; all need the key for reads too.
 //!
 //! # Errors
@@ -72,6 +72,7 @@ use crate::providers::anthropic::anthropic_error;
 use crate::providers::ProviderId;
 use crate::routing::Tuning;
 
+mod keys;
 mod profiles;
 mod signins;
 mod views;
@@ -337,6 +338,15 @@ pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/v1/models/refresh",
             write(post(models_refresh), "POST"),
+        )
+        // Client keys: key or session required for the list too.
+        .route(
+            "/api/v1/keys",
+            write(get(keys::keys_list).post(keys::keys_add), "GET, POST"),
+        )
+        .route(
+            "/api/v1/keys/{name}",
+            write(delete(keys::keys_remove), "DELETE"),
         )
         // Debugging views (journal_api): key or session required for reads too.
         .route("/api/v1/requests", write(get(journal_api::requests), "GET"))

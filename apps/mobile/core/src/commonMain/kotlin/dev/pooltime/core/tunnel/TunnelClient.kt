@@ -14,6 +14,7 @@ import io.ktor.websocket.readBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.CoroutineContext
@@ -72,6 +73,9 @@ interface LocalSocket {
     suspend fun read(buf: ByteArray): Int
 
     suspend fun write(bytes: ByteArray)
+
+    /** Nothing more will be written; what the other side still sends can be read. */
+    suspend fun finish()
 
     fun close()
 }
@@ -200,7 +204,8 @@ class TunnelSession(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            errorPage(sock, port, e.message ?: "the tunnel could not be opened")
+            val rest = scope.launch { discard(sock) }
+            errorPage(sock, port, e.message ?: "the tunnel could not be opened", rest)
             return
         }
         lock.withLock { links.add(link) }
@@ -226,6 +231,8 @@ class TunnelSession(
             } catch (_: Throwable) {
             }
             runCatching { link.close() }
+            // The tunnel may have gone first: see [errorPage].
+            discard(sock)
         }
         var received = false
         try {
@@ -240,13 +247,33 @@ class TunnelSession(
         }
         // Refused before a byte came back: tell the browser why, as a page.
         val reason = link.closeReason?.takeIf { it.isNotBlank() }
-        if (!received && reason != null) errorPage(sock, port, reason)
+        if (!received && reason != null) errorPage(sock, port, reason, up)
         up.cancel()
         sock.close()
     }
 
-    private suspend fun errorPage(sock: LocalSocket, port: Int, reason: String) {
-        runCatching { sock.write(errorResponse(machine, port, reason).encodeToByteArray()) }
+    /**
+     * Shows the browser [reason] as a page. [reading] reads what the browser sends until it closes,
+     * which it does once it has the page: closing a socket with some of the request unread resets
+     * the connection, and the browser then drops the page it was just sent.
+     */
+    private suspend fun errorPage(sock: LocalSocket, port: Int, reason: String, reading: Job) {
+        runCatching {
+            sock.write(errorResponse(machine, port, reason).encodeToByteArray())
+            sock.finish()
+        }
+        withTimeoutOrNull(PAGE_READ_WITHIN) { reading.join() }
+    }
+
+    /** Reads what [sock] still gets, to no use, until it closes. */
+    private suspend fun discard(sock: LocalSocket) {
+        val buf = ByteArray(CHUNK)
+        try {
+            while (sock.read(buf) >= 0) Unit
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
     }
 
     /** Close every listener, connection and tunnel (at once, on another thread); idempotent. */
@@ -278,6 +305,9 @@ class TunnelSession(
         /** The server allows 32 per view. */
         const val MAX_CONCURRENT = 32
         const val CHUNK = 16 * 1024
+
+        /** How long a browser may take to read an error page and close; then it is closed on. */
+        const val PAGE_READ_WITHIN = 2_000L
 
         /** An HTTP 502 page saying why [port] on [machine] could not be reached. */
         fun errorResponse(machine: String, port: Int, reason: String): String {

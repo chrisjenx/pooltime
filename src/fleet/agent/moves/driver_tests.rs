@@ -21,7 +21,7 @@ const CHUNK: u64 = 1024;
 
 /// A fake `claude`: logs `cwd|args`, lists the session as `agents.json` says (without a process
 /// once stopped), answers a reply's restart with `answer` (then lists it idle), refuses `rm` once
-/// when `refuse-rm` exists, keeps a dirty worktree named in `rm-worktree` as Claude Code does, and resumes as `$FAKE_JOB` (else the session's own job).
+/// when `refuse-rm` exists, keeps a dirty worktree named in `rm-worktree` as Claude Code does, and resumes as `$FAKE_JOB` (else the session's own job), or not at all when `fail-bg` exists.
 const SCRIPT: &str = r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"
 case "$1" in
   --version) echo "2.1.353 (Claude Code)" ;;
@@ -69,6 +69,7 @@ case "$1" in
     rm -rf "$FAKE_CFG/jobs/$2"
     echo "removed $2" ;;
   --bg)
+    [ -f "$FAKE_DIR/fail-bg" ] && { echo "Error: the background service is busy" >&2; exit 1; }
     job="${FAKE_JOB:-$(echo "$3" | cut -c1-8)}"
     mkdir -p "$FAKE_CFG/jobs/$job"
     if [ -n "$FAKE_CRON" ]; then
@@ -390,8 +391,10 @@ fn machine_in(
     std::fs::create_dir_all(&fake).unwrap();
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::write(fake.join("claude.sh"), SCRIPT).unwrap();
+    // Not `sh`: one Mac (macOS 26.7) kills `/bin/sh <file>` when its arguments pass 1 KB, as the
+    // move's note to the session does. `bash`, and `claude` itself, are left alone there.
     let mut cli = ClaudeCli::new(vec![
-        "sh".into(),
+        "bash".into(),
         fake.join("claude.sh").display().to_string(),
     ]);
     cli.config_dir = Some(cfg.clone());
@@ -1041,6 +1044,51 @@ async fn go_removes_stale_job_record_first() {
     lock::clear_moving(&w.sid);
 }
 
+/// What `fleet_tune` set goes along, and is there before the session's first request. The model it
+/// starts with is its own, not the one it last answered on.
+#[tokio::test]
+async fn what_fleet_tune_set_is_there_before_the_session_starts() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let job = w.src.cfg.join("jobs").join(&w.job);
+    write(
+        &job.join("pooltime-tune.json"),
+        r#"{"model": {"value": "sonnet", "at": 5}, "by": "lead"}"#,
+    );
+    write(
+        &job.join("pooltime-tune.hook.json"),
+        r#"{"pid": 7, "own": {"model": "claude-own-1", "effort": "high", "flag": null}}"#,
+    );
+    let state = job.join("state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    v["respawnFlags"] = json!([]);
+    std::fs::write(&state, v.to_string()).unwrap();
+    let up = w.uploaded().await;
+    // As the server sends it.
+    let unpack = UnpackCmd {
+        model: None,
+        ..w.unpack_cmd(up.pack.unwrap())
+    };
+    target::unpack(&w.tgt.ctx, unpack).unwrap();
+    assert_eq!(w.tgt.settle(&w.move_id()).await.step, MoveStep::Prepared);
+    let id = w.move_id();
+    // The resume fails before it starts anything: what was put there is no job.
+    std::fs::write(w.tgt.fake.join("fail-bg"), "").unwrap();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Failed);
+    std::fs::remove_file(w.tgt.fake.join("fail-bg")).unwrap();
+    let there = w.tgt.cfg.join("jobs").join(&w.job);
+    assert!(there.join("pooltime-tune.json").exists());
+    assert!(!there.join("state.json").exists());
+    let calls = w.tgt.calls();
+    let line = &calls[index_of(&calls, "--bg --resume")];
+    assert!(line.contains("--model=claude-own-1"), "{line}");
+    let flags = ["--model".to_owned(), "claude-own-1".to_owned()];
+    let tuned = crate::fleet::claude::tune::current(&w.tgt.cfg, &w.job, &flags, None).unwrap();
+    assert_eq!(tuned.model.as_deref(), Some("sonnet"));
+    assert_eq!(tuned.from.model.as_deref(), Some("claude-own-1"));
+    lock::clear_moving(&w.sid);
+}
+
 #[tokio::test]
 async fn go_detects_copy_started() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
@@ -1401,8 +1449,9 @@ async fn a_cleanup_that_keeps_failing_gives_up_and_keeps_the_old_copy() {
     );
     let detail = rec.detail.unwrap();
     assert!(
-        detail.starts_with("the session's old copy here is kept: cleaning up failed 3 times (")
+        detail.starts_with("old copy kept on laptop: ")
             && detail.contains("the background service is busy")
+            && detail.contains("(removing the session's job, tried 3 times); ")
             && detail.ends_with(&format!(
                 "; remove it by hand (claude rm {} on laptop)",
                 w.job
@@ -1446,16 +1495,13 @@ async fn a_cleanup_that_keeps_failing_gives_up_and_keeps_the_old_copy() {
         3
     );
     // The owner removes the job by hand: the next sweep lets the session go and says so.
-    w.src.ctx.moves.sweep_kept();
+    w.src.ctx.moves.sweep_kept("laptop");
     assert!(w.src.ctx.moves.get(&id).unwrap().kept);
     std::fs::remove_dir_all(w.src.cfg.join("jobs").join(&w.job)).unwrap();
-    w.src.ctx.moves.sweep_kept();
+    w.src.ctx.moves.sweep_kept("laptop");
     let rec = w.src.ctx.moves.get(&id).unwrap();
     assert!(!rec.kept && rec.kept_job.is_none());
-    assert_eq!(
-        rec.detail.as_deref(),
-        Some("the session's old copy here was removed")
-    );
+    assert_eq!(rec.detail.as_deref(), Some("old copy removed from laptop"));
     assert_eq!(lock::moving_to(&w.sid), None);
     assert!(!w.src.ctx.moves.progress().iter().any(|p| p.kept));
 }
@@ -1546,12 +1592,12 @@ async fn a_worktree_that_stays_does_so_when_its_job_goes_only_later() {
     assert!(!w.src.cfg.join("jobs").join(&w.job).exists());
     assert!(w.folder.join("target/notes.md").is_file());
     // And the row goes on saying where it is.
-    w.src.ctx.moves.sweep_kept();
+    w.src.ctx.moves.sweep_kept("laptop");
     let rec = w.src.rec(&id);
     assert!(!rec.kept);
     let detail = rec.detail.unwrap();
     assert!(
-        detail.starts_with(&format!("the session's old copy here was removed; {stays}")),
+        detail.starts_with(&format!("old copy removed from laptop; {stays}")),
         "{detail}"
     );
     lock::clear_moving(&w.sid);
@@ -1630,6 +1676,74 @@ async fn a_session_back_in_its_kept_worktree_unlocks_it() {
     resume(&w.tgt.ctx);
     assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
     assert!(!locked());
+    lock::clear_moving(&w.sid);
+}
+
+/// Lock the session's worktree as Claude Code does, for process `pid`.
+fn lock_as_claude(w: &World, pid: u32) {
+    let why = format!("claude session feat (pid {pid} start Tue Dec 29 22:45:54 2026)");
+    let top = w.folder.to_str().unwrap();
+    git(&w.repo, &["worktree", "lock", "--reason", &why, top]);
+}
+
+/// Claude Code's lock outlives the session it stopped: the old copy goes all the same.
+#[tokio::test]
+async fn the_lock_of_the_stopped_session_does_not_keep_its_old_copy() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let mut ended = std::process::Command::new("true").spawn().unwrap();
+    ended.wait().unwrap();
+    lock_as_claude(&w, ended.id());
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(
+        (rec.step, rec.kept, rec.detail),
+        (MoveStep::Done, false, None)
+    );
+    assert!(!w.folder.exists());
+    assert!(!w.src.cfg.join("jobs").join(&w.job).exists());
+    assert_eq!(lock::moving_to(&w.sid), None);
+}
+
+/// A process that still runs keeps the worktree, and the row says so first, naming the machine.
+#[tokio::test]
+async fn a_worktree_a_process_still_uses_keeps_the_old_copy() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    lock_as_claude(&w, std::process::id());
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert!(rec.kept && w.folder.is_dir());
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.starts_with(
+            "old copy kept on laptop: a running process uses its worktree (claude session feat"
+        ),
+        "{detail}"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+/// A lock somebody set by hand keeps the worktree.
+#[tokio::test]
+async fn a_lock_set_by_hand_keeps_the_old_copy() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let top = w.folder.to_str().unwrap();
+    git(&w.repo, &["worktree", "lock", "--reason", "mine", top]);
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert!(rec.kept && w.folder.is_dir());
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.starts_with(
+            "old copy kept on laptop: its worktree is locked by hand (mine), unlock it first"
+        ),
+        "{detail}"
+    );
     lock::clear_moving(&w.sid);
 }
 
@@ -2521,6 +2635,18 @@ async fn a_main_checkout_session_s_crons_are_held_and_put_back() {
     let rec = w.uploaded().await;
     assert!(rec.held_crons.is_empty());
     assert!(tasks(&w).contains("\"c1\""));
+    lock::clear_moving(&w.sid);
+}
+
+/// Pinned by pooltime itself, to keep its process while it waited.
+#[tokio::test]
+async fn a_pin_of_pooltimes_own_does_not_follow_the_session() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let jobs = w.src.cfg.join("jobs");
+    std::fs::write(jobs.join("pins.json"), format!("[\"{}\"]", w.job)).unwrap();
+    std::fs::write(jobs.join(&w.job).join("pooltime-kept"), "").unwrap();
+    w.prepared().await;
+    assert!(!target_manifest(&w.tgt, &w.move_id()).extra.pinned);
     lock::clear_moving(&w.sid);
 }
 

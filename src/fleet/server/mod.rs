@@ -1,23 +1,30 @@
 //! The fleet server: JSON over HTTPS under `/fleet/v1`, an in-memory registry of what the agents
 //! report, and the TLS accept loop.
 
-pub mod assistant;
 pub mod auth;
 pub mod automated;
+pub mod covers;
 pub mod local_pool;
+pub mod machines;
 pub mod mcp;
 pub mod moves;
 pub mod needs_you;
+pub mod notices;
+pub mod old_assistant;
 pub mod peers;
 pub mod pin_order;
 pub mod placement;
+pub mod prompt_counts;
 pub mod push;
 pub mod registry;
 pub mod remote_update;
+pub mod removals;
+pub mod rename;
 pub mod rollout;
 pub mod routes;
 pub mod ssh;
 pub mod sync;
+pub mod told_news;
 pub mod transcripts;
 pub mod tunnel;
 pub mod update;
@@ -37,10 +44,9 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
-use self::assistant::Assistant;
 use self::auth::{FleetAuth, Role};
 use self::registry::{EnqueueError, Registry};
-use crate::config::{AssistantCfg, FleetCfg};
+use crate::config::FleetCfg;
 use crate::fleet::proto::{Command, CommandResult, Snapshot};
 use crate::fleet::tls;
 
@@ -61,17 +67,14 @@ pub struct Settings {
     pub sse_keepalive: Duration,
     /// `[fleet.push]`: remote push notifications.
     pub push: crate::config::PushCfg,
-    /// `[fleet.assistant]`: the supervising assistant. Off by default.
-    pub assistant: AssistantCfg,
-    /// The assistant's folder (rules files, `decisions.md`), beside the `fleet.db` whose tables
-    /// it shares. `None`: no assistant, whatever `assistant` says.
-    pub assistant_dir: Option<PathBuf>,
     /// Uploads from views to sessions' machines; `None` takes none.
     pub uploads: Option<uploads::UploadSettings>,
     /// `[fleet.weights]` as the server started.
     pub weights: placement::Weights,
     /// `[fleet] start_on` as the server started.
     pub start_on: crate::fleet::proto::StartOn,
+    /// `[fleet.machines]` as the server started; `None`: it can't be read.
+    pub machines: Option<weights::Machines>,
     /// `fleet.db`, where what projects cost is sampled for weight suggestions. `None`: none.
     pub fleet_db: Option<PathBuf>,
     /// The pool's paths, whose `config.toml` holds `[fleet.weights]` (re-read when it changes,
@@ -110,6 +113,9 @@ pub struct Settings {
     /// A standalone server's pool, on its own host or over https: machines' inference is
     /// forwarded there ([`local_pool`]). A server inside a pool uses that pool instead.
     pub local_pool: Option<Arc<local_pool::LocalPool>>,
+    /// The pooltime home whose client keys ([`crate::client_keys`]) may use the inference relay.
+    /// `None`: none may.
+    pub keys_home: Option<PathBuf>,
     /// Names machines reach this host by (advertised names, the bind address), for the pool
     /// URLs a machine's profiles may use ([`local_pool::relay_names`]).
     pub relay_hosts: Vec<String>,
@@ -246,11 +252,10 @@ impl Default for Settings {
             inference_url: None,
             sse_keepalive: SSE_KEEPALIVE,
             push: Default::default(),
-            assistant: AssistantCfg::default(),
-            assistant_dir: None,
             uploads: None,
             weights: placement::Weights::new(),
             start_on: Default::default(),
+            machines: Some(Default::default()),
             fleet_db: None,
             config: None,
             join: None,
@@ -264,6 +269,7 @@ impl Default for Settings {
             move_timing: moves::MoveTiming::default(),
             known_dir: None,
             local_pool: None,
+            keys_home: None,
             relay_hosts: Vec::new(),
             relay_url_hint: None,
             relays_in_flight: InFlight::default(),
@@ -367,6 +373,8 @@ pub struct FleetState {
     /// The pool this server runs in (admins' pool calls).
     pub pool: Arc<std::sync::OnceLock<Pool>>,
     registry: Mutex<Registry>,
+    /// Removals of sessions that can't be reached. Locked before the registry.
+    removals: Mutex<removals::RemovalStore>,
     changed: watch::Sender<u64>,
     /// Live transcript batches for the views streaming a session.
     pub transcripts: transcripts::Hubs,
@@ -376,10 +384,8 @@ pub struct FleetState {
     pub presence: push::presence::Presence,
     /// Files views upload for sessions' machines; `None` when this server takes none.
     pub uploads: Option<uploads::Uploads>,
-    /// The supervising assistant; `None` when it is off.
-    pub assistant: Option<Arc<Assistant>>,
-    /// [`FleetState::snapshot_json`] with the assistant's brief or `owner_active`.
-    assistant_json: Mutex<Option<BriefedJson>>,
+    /// [`FleetState::snapshot_json`] with what the registry's lacks.
+    whole_json: Mutex<Option<WholeJson>>,
     /// `[fleet.weights]`, re-read when `config.toml` changes.
     weights_file: Mutex<weights::WeightsFile>,
     /// What projects cost, for weight suggestions; `None` without a `fleet.db`.
@@ -389,6 +395,8 @@ pub struct FleetState {
     /// The flags of sessions that need the owner; `None` without a `fleet.db` (kept in memory
     /// only). Its lock is held over every change of one.
     needs_you: Mutex<Option<needs_you::NeedsYouStore>>,
+    /// `None` without a `fleet.db`: nothing is counted.
+    prompt_counts: Option<prompt_counts::PromptCountStore>,
     /// The order of pinned sessions; `None` without a `fleet.db` (kept in memory only). Its lock
     /// is held over every change of the order.
     pins: Mutex<Option<pin_order::PinOrderStore>>,
@@ -408,7 +416,10 @@ pub struct FleetState {
     versions: Mutex<update::VersionBook>,
     /// Peer messages each machine sent lately ([`peers::RateLimit`]).
     peer_sends: Mutex<peers::RateLimit>,
-    /// `fleet_start`'s rate limits and running sessions ([`peers::Starts`]).
+    /// A test holds the limiter's clock still, so no token refills however slow the machine is.
+    #[cfg(test)]
+    peer_clock: Mutex<Option<Instant>>,
+    /// Each machine's `fleet_start` calls lately ([`peers::Starts`]).
     fleet_starts: Mutex<peers::Starts>,
     /// `pooltime fleet update`: the host's update and the nudge.
     pub remote_update: Arc<remote_update::RemoteUpdate>,
@@ -426,11 +437,10 @@ pub struct FleetState {
 pub const JOIN_CODE_LIMIT: usize = 10;
 pub const JOIN_CODE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// A snapshot's JSON with the assistant's brief and `owner_active`: the registry's JSON it was
-/// made from, the brief's version, `owner_active`, the failed update, and the result.
-type BriefedJson = (
+/// A snapshot's JSON with `owner_active` and the failed update: the registry's JSON it was made
+/// from, those two, and the result.
+type WholeJson = (
     Arc<str>,
-    u64,
     bool,
     Option<crate::fleet::proto::UpdateProblem>,
     Arc<str>,
@@ -531,10 +541,18 @@ impl FleetState {
                     for (id, flag) in store.told()? {
                         registry.tell_flags(&id, &[flag]);
                     }
+                    registry.set_news(store.news()?);
                     Ok(store)
                 })
                 .map_err(|e| {
                     tracing::warn!(error = %format!("{e:#}"), "needs-you flags won't outlast a restart: fleet.db");
+                })
+                .ok()
+        });
+        let prompt_counts = settings.fleet_db.as_deref().and_then(|db| {
+            prompt_counts::PromptCountStore::open(db)
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "permission prompts are not counted: fleet.db");
                 })
                 .ok()
         });
@@ -553,7 +571,8 @@ impl FleetState {
             settings.config.as_ref().map(|p| p.config.clone()),
             settings.weights.clone(),
         )
-        .starting_on(settings.start_on);
+        .starting_on(settings.start_on)
+        .with_machines(settings.machines.clone());
         if uploads.is_some() {
             registry.advertise(crate::fleet::proto::server_capability::UPLOADS);
         }
@@ -590,9 +609,12 @@ impl FleetState {
         }
         let moves = moves::MoveStore::open(settings.moves_dir.as_deref());
         registry.set_moves(moves.overlay(std::time::SystemTime::now()));
+        let removals = removals::RemovalStore::open(settings.moves_dir.as_deref());
+        registry.set_removed(removals.ids());
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
         registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
-        Arc::new(FleetState {
+        registry.advertise(crate::fleet::proto::server_capability::PROMPT_ANSWERS);
+        let state = Arc::new(FleetState {
             rollout: Mutex::new(rollout),
             started: Instant::now(),
             remote_update,
@@ -602,11 +624,11 @@ impl FleetState {
             auth,
             pool,
             uploads,
-            push: push::Push::from_cfg(&settings.push),
+            push: push::Push::from_cfg(&settings.push).keep_news_in(settings.fleet_db.as_deref()),
             presence: Default::default(),
             registry: Mutex::new(registry),
-            assistant: Assistant::from_settings(&settings).map(Arc::new),
-            assistant_json: Mutex::new(None),
+            removals: Mutex::new(removals),
+            whole_json: Mutex::new(None),
             join_codes: Mutex::default(),
             settings,
             changed: watch::channel(0).0,
@@ -615,14 +637,28 @@ impl FleetState {
             weight_store,
             automated,
             needs_you: Mutex::new(needs_you),
+            prompt_counts,
             pins: Mutex::new(pins),
             owned: Mutex::new(owned),
             sampled: Default::default(),
             sync,
             mcp,
             peer_sends: Mutex::default(),
+            #[cfg(test)]
+            peer_clock: Mutex::new(None),
             fleet_starts: Mutex::default(),
-        })
+        });
+        state.finish_renames();
+        state
+    }
+
+    /// The time the peer-send limiter reads: `now`, but in a test that holds the clock, that one.
+    fn peer_clock(&self, now: Instant) -> Instant {
+        #[cfg(test)]
+        if let Some(held) = *self.peer_clock.lock().unwrap_or_else(|e| e.into_inner()) {
+            return held;
+        }
+        now
     }
 
     /// Sample what `machine`'s working sessions cost now (at most once per
@@ -648,7 +684,7 @@ impl FleetState {
             let w = reg.weights().clone();
             let samples = reg
                 .report_of(machine)
-                .map(|r| weights::samples(&w, r))
+                .map(|r| weights::samples(&w, r, &|s| reg.is_light(s)))
                 .unwrap_or_default();
             (samples, w)
         };
@@ -727,12 +763,35 @@ impl FleetState {
         let mut f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
         let (w, changed) = f.current();
         if changed {
-            tracing::info!(projects = w.len(), "fleet weights and start_on reloaded");
+            tracing::info!(
+                projects = w.len(),
+                "fleet weights, start_on and machines reloaded"
+            );
             let w = w.clone();
             let mut reg = self.registry();
             reg.set_weights(w);
             reg.set_start_on(f.start_on());
         }
+    }
+
+    /// The cleanup times `config.toml` sets for `machine`, as it is now; `None` when that can't be
+    /// told.
+    pub fn cleanup_times(&self, machine: &str) -> Option<crate::fleet::proto::CleanupTimes> {
+        // Before the file: a rename that ends in between has moved them there.
+        let renames = self.auth.unfinished_renames().ok()?;
+        self.refresh_weights();
+        let f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
+        let all = f.machines()?;
+        // They still stand under the name it had.
+        let under_old = |(old, new): &(String, String)| new == machine && all.contains_key(old);
+        if renames.iter().any(under_old) {
+            return None;
+        }
+        Some(
+            all.get(machine)
+                .map(|m| m.cleanup.valid())
+                .unwrap_or_default(),
+        )
     }
 
     /// Start sending push notifications for session changes, when `[fleet.push]` is on and its
@@ -798,16 +857,19 @@ impl FleetState {
     /// Drop machines whose machine token was revoked (`pooltime server revoke` writes the
     /// database from another process) from the snapshot. Returns whether any went.
     pub fn forget_revoked(self: &Arc<Self>) -> bool {
-        let live = match self.auth.active_names(Role::Machine) {
-            Ok(live) => live,
-            Err(e) => {
-                tracing::warn!("listing live machine tokens failed: {e:#}");
-                return false;
+        // An old copy kept on a machine that left: nothing there to remove any more.
+        self.forget_kept_on_gone();
+        let gone = {
+            let mut registry = self.registry();
+            // Read with the registry held: a rename changes both at once.
+            match self.auth.active_names(Role::Machine) {
+                Ok(live) => registry.retain_machines(|name| live.contains(name)),
+                Err(e) => {
+                    tracing::warn!("listing live machine tokens failed: {e:#}");
+                    return false;
+                }
             }
         };
-        // An old copy kept on a machine that left: nothing there to remove any more.
-        self.forget_kept_on_gone(&live);
-        let gone = self.registry().retain_machines(|name| live.contains(name));
         if gone {
             self.bump();
         }
@@ -927,6 +989,10 @@ impl FleetState {
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn removals(&self) -> MutexGuard<'_, removals::RemovalStore> {
+        self.removals.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn tunnels(&self) -> MutexGuard<'_, tunnel::Tunnels> {
@@ -1080,8 +1146,8 @@ impl FleetState {
         self.call_with(machine, command, wait, true).await
     }
 
-    /// [`FleetState::call`] that never wakes the `/events` streams: the assistant's own peeks,
-    /// which change nothing a view shows.
+    /// [`FleetState::call`] that never wakes the `/events` streams: for a peek, which changes nothing
+    /// a view shows.
     pub(crate) async fn call_quietly(
         &self,
         machine: &str,
@@ -1091,16 +1157,6 @@ impl FleetState {
         self.call_with(machine, command, wait, false).await
     }
 
-    /// `text` is about to go to a session (`session_id` empty: a new one). On record before it goes,
-    /// whether or not it arrives, so that it never counts as something the owner typed.
-    pub(crate) async fn delivering(&self, session_id: &str, text: &str) {
-        let Some(a) = self.assistant.clone() else {
-            return;
-        };
-        let (sid, text) = (session_id.to_owned(), text.to_owned());
-        let _ = tokio::task::spawn_blocking(move || a.note_delivery(&sid, &text)).await;
-    }
-
     async fn call_with(
         &self,
         machine: &str,
@@ -1108,9 +1164,8 @@ impl FleetState {
         wait: Duration,
         wakes: bool,
     ) -> Result<CommandResult, CallError> {
-        // Reads (transcript pages, the 20 s transcript lease renewals, files and file lists) and the
-        // assistant's judge and compare runs, and peer traffic change nothing a view shows, so
-        // they do not wake every `/events` stream.
+        // Reads (transcript pages, the 20 s transcript lease renewals, files and file lists) and
+        // peer traffic change nothing a view shows, so they do not wake every `/events` stream.
         let reads = matches!(
             command,
             Command::Transcript { .. }
@@ -1118,39 +1173,11 @@ impl FleetState {
                 | Command::ListFiles { .. }
                 | Command::ReadFile { .. }
                 | Command::RewindPoints { .. }
+                | Command::Prompts { .. }
                 | Command::Rewind { dry_run: true, .. }
-                | Command::Judge { .. }
-                | Command::Compare { .. }
-                | Command::Summarise { .. }
                 | Command::Peers { .. }
                 | Command::PeerDeliver { .. }
         );
-        if let Command::Reply {
-            session_id, text, ..
-        } = &command
-        {
-            self.delivering(session_id, text).await;
-        }
-        if let Command::Answer {
-            session_id,
-            answers,
-            ..
-        } = &command
-        {
-            // As the session reads them, and each by itself.
-            let one = |a: &crate::fleet::dialog::DialogAnswer| {
-                let own = [a.words(), a.note()].into_iter().flatten();
-                let picked = a.picked.iter().map(String::as_str);
-                own.chain(picked).collect::<Vec<_>>().join("\n")
-            };
-            let each: Vec<String> = answers.iter().map(one).collect();
-            let all = format!(
-                "{}\n{}",
-                crate::fleet::dialog::as_text(&[], answers),
-                each.join("\n")
-            );
-            self.delivering(session_id, &all).await;
-        }
         let (id, rx) = self
             .registry()
             .enqueue(machine, command, Instant::now())
@@ -1412,9 +1439,6 @@ impl FleetState {
 
     pub fn snapshot(&self) -> Snapshot {
         let mut snap = self.registry().snapshot(Instant::now());
-        if let Some(a) = &self.assistant {
-            a.annotate(&mut snap);
-        }
         snap.owner_active = self.owner_active();
         snap.update_problem = self.rollout().problem(&snap.machines);
         snap
@@ -1425,17 +1449,12 @@ impl FleetState {
         let base = self.registry().snapshot_json(Instant::now());
         let active = self.owner_active();
         let problem = self.update_problem();
-        if self.assistant.is_none() && !active && problem.is_none() {
+        if !active && problem.is_none() {
             return base;
         }
-        let version = self.assistant.as_ref().map_or(0, |a| a.version());
-        let mut cached = self
-            .assistant_json
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((from, v, was_active, was, json)) = &*cached {
-            if Arc::ptr_eq(from, &base) && *v == version && *was_active == active && *was == problem
-            {
+        let mut cached = self.whole_json.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((from, was_active, was, json)) = &*cached {
+            if Arc::ptr_eq(from, &base) && *was_active == active && *was == problem {
                 return json.clone();
             }
         }
@@ -1443,7 +1462,7 @@ impl FleetState {
         snap.owner_active = active;
         snap.update_problem.clone_from(&problem);
         let json: Arc<str> = serde_json::to_string(&snap).unwrap_or_default().into();
-        *cached = Some((base, version, active, problem, json.clone()));
+        *cached = Some((base, active, problem, json.clone()));
         json
     }
 }
@@ -1569,14 +1588,13 @@ impl Hosted {
             settings: Settings {
                 inference_url: cfg.inference_url.clone(),
                 push: cfg.push.clone(),
-                assistant: cfg.assistant.clone().bounded(),
                 adopt_refused_profiles: cfg.mcp_adopt_refuse.clone(),
-                assistant_dir: Some(fleet_dir.join("assistant")),
                 uploads: Some(uploads::UploadSettings::under(uploads::dir_under(
                     fleet_dir,
                 ))),
                 weights: crate::config::weight_map(&cfg.weights),
                 start_on: cfg.start_on,
+                machines: Some(cfg.machines.clone()),
                 fleet_db: Some(fleet_dir.join("fleet.db")),
                 sync_dir: Some(fleet_dir.to_path_buf()),
                 mcp_dir: Some(fleet_dir.to_path_buf()),
@@ -1589,6 +1607,7 @@ impl Hosted {
                     .map(remote_update::StarterRef),
                 moves_dir: Some(fleet_dir.to_path_buf()),
                 known_dir: Some(fleet_dir.to_path_buf()),
+                keys_home: fleet_dir.parent().map(Path::to_path_buf),
                 relay_hosts: cfg
                     .advertise
                     .iter()
@@ -1615,6 +1634,12 @@ impl Hosted {
         self
     }
 
+    /// The config file couldn't be read: until it can, machines keep the settings they last heard.
+    pub fn with_machines_unknown(mut self) -> Hosted {
+        self.settings.machines = None;
+        self
+    }
+
     /// A standalone server: relay machines' inference to `pool` (on this host, or https), and
     /// tell machines the pool's network URL is `url_hint` too (`[fleet] inference_url`).
     pub fn with_local_pool(
@@ -1625,6 +1650,21 @@ impl Hosted {
         self.settings.local_pool = Some(Arc::new(pool));
         self.settings.relay_url_hint = url_hint;
         self
+    }
+
+    /// The base URL a client key ([`crate::client_keys`]) is used with from anywhere: the
+    /// inference relay on the server's public URL. `None` unless that URL's certificate is one
+    /// every system trusts (`pooltime server join-url URL --trust system`): a client outside the
+    /// fleet has nothing to pin.
+    pub fn client_base_url(&self) -> Option<String> {
+        let (url, system) = self.settings.join.as_ref()?.current();
+        system.then(|| {
+            format!(
+                "{}{}",
+                url.trim_end_matches('/'),
+                crate::fleet::proto::INFERENCE_PATH
+            )
+        })
     }
 
     /// Machines' inference relayed now: stopping waits for it ([`InFlight::idle`]).
@@ -1689,12 +1729,11 @@ impl Hosted {
     pub async fn serve_on(self, listener: TcpListener) -> std::io::Result<()> {
         let state = FleetState::in_pool(self.auth, self.settings, self.pool);
         state.start_push();
-        if state.assistant.is_some() {
-            assistant::run::spawn(&state);
-        } else {
-            assistant::run::prune_while_off(&state.settings);
+        if let Some(db) = state.settings.fleet_db.clone() {
+            tokio::task::spawn_blocking(move || old_assistant::clear(&db));
         }
         automated::spawn(&state);
+        notices::spawn(&state);
         state.start_upload_sweeps();
         state.start_revoked_sweeps();
         state.start_move_ticks();
@@ -1806,6 +1845,26 @@ async fn serve_until_ended(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_starts_again_still_sets_a_machines_cleanup_times() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::under(d.path());
+        machines::write_cleanup(&paths, "mini", &[("old_days".into(), Some(1))]).unwrap();
+        let open = || {
+            let cfg = crate::config::Config::load_file(&paths).unwrap().fleet;
+            Hosted::open(&paths.fleet_dir(), &cfg)
+                .unwrap()
+                .with_config(&paths)
+        };
+        let says = |h: &Hosted| {
+            let state = FleetState::new(h.auth.clone(), h.settings.clone());
+            state.cleanup_times("mini").map(|t| t.to_string())
+        };
+        assert_eq!(says(&open()).as_deref(), Some("old_days=1"));
+        // Started with a file it couldn't read: it says nothing, not that there are none.
+        assert_eq!(says(&open().with_machines_unknown()), None);
+    }
 
     #[tokio::test]
     async fn accept_tuned_sets_nodelay() {
@@ -2213,35 +2272,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_wakes_views_except_for_reads_and_judge_runs() {
-        use crate::fleet::proto::{capability, StallKind};
+    async fn call_wakes_views_except_for_reads() {
+        use crate::fleet::proto::capability;
         let d = tempfile::tempdir().unwrap();
         let state = state_in(d.path());
-        machine(&state, &[capability::PEEK, capability::JUDGE]);
+        machine(&state, &[capability::PEEK, capability::LIST_FILES]);
         let changed = state.changed.subscribe();
-        let judge = Command::Judge {
-            session_id: "s1".into(),
-            stall: StallKind::Question,
-            rules: String::new(),
-            care: crate::config::Care::Normal,
-            model: None,
-            timeout_secs: None,
-            examples: Vec::new(),
-            earlier: None,
-            named: false,
-            marks: Vec::new(),
+        let read = Command::ListFiles {
+            dir: "~".into(),
+            query: String::new(),
         };
         let (r, _) = tokio::join!(
-            state.call("m1", judge, Duration::from_secs(5)),
+            state.call("m1", read, Duration::from_secs(5)),
             answer_next(&state)
         );
         assert!(r.unwrap().ok);
-        assert!(!changed.has_changed().unwrap(), "a judge run wakes no view");
+        assert!(!changed.has_changed().unwrap(), "a read wakes no view");
         let peek = Command::Peek {
             session_id: "s1".into(),
             tools: None,
             shown: false,
-            salt: None,
         };
         let (r, _) = tokio::join!(
             state.call("m1", peek, Duration::from_secs(5)),
@@ -2273,6 +2323,7 @@ mod tests {
             from_name: "api".into(),
             hop: 1,
             line: "hi".into(),
+            wakes: false,
         };
         for cmd in [peers, deliver] {
             let (r, _) = tokio::join!(
@@ -2297,7 +2348,6 @@ mod tests {
             session_id: "s1".into(),
             tools: None,
             shown: false,
-            salt: None,
         };
         let (r, _) = tokio::join!(
             state.call_quietly("m1", peek, Duration::from_secs(5)),
@@ -2316,7 +2366,6 @@ mod tests {
             session_id: "s1".into(),
             tools: None,
             shown: false,
-            salt: None,
         };
         let r = state.call("m1", peek(), Duration::from_millis(20)).await;
         assert_eq!(r, Err(CallError::Timeout));
@@ -2326,6 +2375,8 @@ mod tests {
             text: "x".into(),
             images: vec![],
             dialog: None,
+            send_id: None,
+            tried_ms_ago: None,
         };
         let r = state.call("m1", reply, Duration::from_millis(20)).await;
         assert!(matches!(
@@ -2341,17 +2392,56 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn open_passes_the_assistant_config_and_folder() {
+    /// Starting on what 1.82.0 left, with its config: the removed Assistant's tables go, and the
+    /// owner's files in its folder and everything else in the database stay.
+    #[tokio::test]
+    async fn a_server_that_starts_on_what_1_82_0_left_drops_only_the_old_assistants_tables() {
+        use old_assistant::tests::{of_1_82_0, tables};
         let d = tempfile::tempdir().unwrap();
-        let mut cfg = FleetCfg::default();
-        cfg.assistant.enabled = true;
-        let hosted = Hosted::open(d.path(), &cfg).unwrap();
-        assert!(hosted.settings.assistant.enabled);
-        assert_eq!(
-            hosted.settings.assistant_dir.as_deref(),
-            Some(d.path().join("assistant").as_path())
-        );
+        let conn = of_1_82_0(&d.path().join("fleet.db"));
+        let theirs = [
+            ("assistant/rules/default.md", "## Never ask\n- my rule\n"),
+            ("assistant/rules/claude-work.md", "## Always ask\n- money\n"),
+            ("assistant/decisions.md", "10 an old line\n"),
+        ];
+        std::fs::create_dir_all(d.path().join("assistant/rules")).unwrap();
+        for (path, text) in theirs {
+            std::fs::write(d.path().join(path), text).unwrap();
+        }
+        let before = tables(&conn);
+        let kept: Vec<&String> = before
+            .iter()
+            .filter(|t| !t.starts_with("assistant_"))
+            .collect();
+        assert!(kept.len() < before.len());
+
+        let cfg: crate::config::Config = toml::from_str(
+            "[fleet]\nport = 0\n[fleet.push]\nevents = [\"held\"]\n\
+             [fleet.assistant]\nenabled = true\ndefault_level = \"safe\"\nretention = \"1d\"\n",
+        )
+        .unwrap();
+        let hosted = Hosted::open(d.path(), &cfg.fleet).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let serving = tokio::spawn(hosted.serve_on(listener));
+        let old = || tables(&conn).iter().any(|t| t.starts_with("assistant_"));
+        for _ in 0..1000 {
+            if !old() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        serving.abort();
+        assert!(!old(), "{:?}", tables(&conn));
+        let left = tables(&conn);
+        assert!(kept.iter().all(|t| left.contains(t)), "{left:?}");
+        for table in ["tokens", "push_tokens", "proxy_keys", "pin_order"] {
+            let sql = format!("SELECT count(*) FROM {table}");
+            let n: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{table}");
+        }
+        for (path, text) in theirs {
+            assert_eq!(std::fs::read_to_string(d.path().join(path)).unwrap(), text);
+        }
     }
 
     #[test]

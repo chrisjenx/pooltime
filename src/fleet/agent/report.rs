@@ -70,6 +70,7 @@ pub fn build(
             Vec::new()
         },
         ssh_open: None,
+        restart: None,
     }
 }
 
@@ -93,6 +94,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::RENAME,
         capability::ORDER,
         capability::REPLY,
+        capability::REPLY_ONCE,
         capability::FILES,
         capability::IMAGES,
         capability::PEEK,
@@ -102,14 +104,10 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::LIST_FILES,
         capability::REWIND,
         capability::PROFILES,
-        capability::JUDGE,
-        capability::JUDGE_FACTS,
-        capability::JUDGE_DIALOG,
-        capability::JUDGE_EARLIER,
-        capability::SUMMARISE,
         capability::CLONE,
         capability::HOME_FOLDER,
         capability::SESSION_MODEL,
+        capability::TUNE,
         capability::RESPAWN,
         capability::REMOVE_FINISHED,
     ]
@@ -169,6 +167,14 @@ pub fn add_moves(
 pub fn add_dialogs(report: &mut MachineReport, listening: bool) {
     if listening {
         report.capabilities.push(capability::DIALOG_ANSWERS.into());
+    }
+}
+
+/// The prompts part of a report: whether a view can allow or deny one (`listening`, as for
+/// [`add_dialogs`]).
+pub fn add_prompts(report: &mut MachineReport, listening: bool) {
+    if listening {
+        report.capabilities.push(capability::PROMPT_ANSWERS.into());
     }
 }
 
@@ -246,6 +252,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         ssh_allow_from,
         // The next heartbeat says it soon enough.
         ssh_open: _,
+        restart,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -267,6 +274,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *moves == b.moves
         && *peers == b.peers
         && *peers_rev == b.peers_rev
+        && *restart == b.restart
         && *ssh_host_key == b.ssh_host_key
         && *ssh_allow_from == b.ssh_allow_from
         && same_worktrees_and_cleanups(resources, &b.resources)
@@ -445,6 +453,7 @@ mod tests {
             "rename",
             "order",
             "reply",
+            "reply_once",
             "files",
             "images",
             "peek",
@@ -454,14 +463,10 @@ mod tests {
             "list_files",
             "rewind",
             "profiles",
-            "judge",
-            "judge_facts",
-            "judge_dialog",
-            "judge_earlier",
-            "summarise",
             "clone",
             "home_folder",
             "session_model",
+            "tune",
             "respawn",
             "remove_finished",
             "tunnel",

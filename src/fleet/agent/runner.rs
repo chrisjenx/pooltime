@@ -15,16 +15,16 @@ use tokio::task::JoinSet;
 use super::cleanup::processes;
 use super::cleanup::{self, Tracker};
 use super::config::AgentConfig;
-use super::judge;
 use super::ledger::{Claim, Ledger};
+use super::model_run;
 use super::profiles::ProfileSet;
 use super::report::{self, Identity, Sent};
 use crate::fleet::attach::host::MAX_ATTACHES;
 use crate::fleet::claude::list::Listed;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
-    Command, CommandResult, Load, MachineReport, QueuedCommand, SessionInfo, ACKS_HEADER,
-    PROTOCOL_VERSION, VERSION_HEADER,
+    Command, CommandResult, Load, MachineReport, PromptCounted, QueuedCommand, SessionInfo,
+    ACKS_HEADER, INTERRUPTED, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -36,6 +36,9 @@ const POLL_WAIT_SECS: u64 = 25;
 pub const RETIRED_ANSWER: &str = "fleet_fetch and fleet_show_app were removed from pooltime: \
      copy files with scp or rsync and show apps with ssh <machine> adb or xcrun simctl \
      (pooltime ssh, docs/fleet.md)";
+/// The answer to a job an older server's Assistant sends.
+pub const RETIRED_JOB_ANSWER: &str =
+    "the server-side Assistant was removed from pooltime: update pooltime on the fleet server";
 /// How long a changed session file waits for the rest of its save before the agent reports.
 const WAKE_SETTLE: Duration = Duration::from_millis(50);
 /// The shortest time between two reports a changed session file asks for.
@@ -59,9 +62,13 @@ static RESULT_SENDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 const WORKTREE_SCAN_EVERY: Duration = Duration::from_secs(120);
 /// Full re-measure of every worktree's size (a disk walk).
 const SIZE_EVERY: Duration = Duration::from_secs(30 * 60);
+/// What else takes the disk's space is measured this often (a long walk).
+const DISK_USE_EVERY: Duration = Duration::from_secs(3 * 3600);
 /// First automatic cleanup after the agent starts, so restarts don't postpone it forever.
 const FIRST_CLEANUP_AFTER: Duration = Duration::from_secs(120);
 const RESOURCE_TICK: Duration = Duration::from_secs(15);
+/// A cleanup pass runs this long after a session moved here or away.
+const CLEANUP_AFTER_MOVE: Duration = Duration::from_secs(120);
 /// With free disk under the low-disk floor, a cleanup pass runs at once, but no more often
 /// than this.
 const LOW_DISK_CLEANUP_GAP: Duration = Duration::from_secs(10 * 60);
@@ -113,8 +120,8 @@ impl ClientRefs {
 }
 
 /// Which session folders a model run may be shown files of.
-fn read_guard(cfg: &AgentConfig, profiles: &ProfileSet) -> judge::Guard {
-    judge::Guard::new(
+fn read_guard(cfg: &AgentConfig, profiles: &ProfileSet) -> model_run::Guard {
+    model_run::Guard::new(
         crate::config::home_dir(),
         crate::config::Paths::resolve().home,
         std::iter::once(state_dir(cfg)).chain(profiles.all().iter().map(|p| p.dir.clone())),
@@ -234,6 +241,13 @@ impl Link {
 
 /// How often the peer manager re-applies its last snapshot (removal graces, respawns).
 const PEERS_TICK: Duration = Duration::from_secs(2);
+/// How long the server may take to say which prompts it lists: they are hidden meanwhile.
+const PROMPTS_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most prompts that wait to be counted.
+const PROMPT_COUNTS: usize = 500;
+/// How often, and how long apart, it is tried to have one counted while the server is away.
+const PROMPT_COUNT_TRIES: usize = 60;
+const PROMPT_COUNT_RETRY: Duration = Duration::from_secs(30);
 /// A relayed message's limit: the server waits up to 75 s for the target machine.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(80);
 /// Inbound lines being relayed at once (each in its own task).
@@ -464,12 +478,21 @@ async fn peer_command(
     })
 }
 
-/// Run until `shutdown` completes.
+/// Why the agent stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// It was told to.
+    Shutdown,
+    /// To start again under the machine's new name ([`super::rename`]).
+    Renamed,
+}
+
+/// Run until `shutdown` completes, or the agent has to start again.
 pub async fn run(
     cfg: AgentConfig,
     cli: ClaudeCli,
     shutdown: impl Future<Output = ()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Ended> {
     run_launched(cfg, cli, None, shutdown).await
 }
 
@@ -479,12 +502,22 @@ pub async fn run_launched(
     cli: ClaudeCli,
     launched: Option<Arc<super::launched::Launched>>,
     shutdown: impl Future<Output = ()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Ended> {
     let updates = Arc::new(super::update::Shared::launched_by(launched));
     // An update waits for the SSH connections in use.
     let link = Arc::new(Link::new(&cfg)?.with_shells(updates.shells().clone()));
     let home = crate::config::home_dir().unwrap_or_default();
     let profiles = Arc::new(ProfileSet::new(&cfg, &cli, &home)?);
+    // Before anything starts Claude Code's service, which clears what its files say of the sessions
+    // that ran before the machine went down.
+    let resumer = {
+        let (dir, name, on) = (state_dir(&cfg), cfg.machine.clone(), cfg.resume.enabled);
+        let (profiles, timing) = (profiles.clone(), super::resume::Timing::default());
+        tokio::task::spawn_blocking(move || {
+            super::resume::Resumer::start(&dir, &name, on, &profiles, timing)
+        })
+        .await?
+    };
     // Refuse to mix profiles up: each must list from its own folder.
     profiles.verify().await?;
     // The agent's fleet dir is `<pooltime home>/fleet`.
@@ -528,7 +561,7 @@ pub async fn run_launched(
         RELAY_REBIND,
     );
     let resend = Arc::new(Notify::new());
-    let tracker = Mutex::new(Tracker::default());
+    let tracker = new_tracker(&state_dir(&cfg));
     let refs = Arc::new(ClientRefs::default());
     let ports = Arc::new(PortWatch::default());
     let ledger = Arc::new(Ledger::new(&state_dir(&cfg)));
@@ -596,16 +629,27 @@ pub async fn run_launched(
     let move_ctx = Arc::new(move_ctx);
     // Carried on where they were (an agent restarted mid-move); reported with the first report.
     super::moves::resume(&move_ctx);
+    let hooks = super::dialogs::Serves {
+        dialogs: cfg.dialogs.answers,
+        prompts: cfg.prompts.answers.then(|| prompts_listed(&link)),
+    };
+    let (count, counted) = tokio::sync::mpsc::channel(PROMPT_COUNTS);
+    profiles.prompts().count_to(count);
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
+    let mut ended = Ended::Shutdown;
+    let state = state_dir(&cfg);
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone())) => {}
+        _ = super::rename::taken_over(&cfg, &updates, &state) => ended = Ended::Renamed,
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone()), &resumer) => {}
+        () = resumer.drive(&profiles) => {}
         _ = relay_task => {}
+        () = count_prompts(&link, counted) => {}
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
-        _ = super::dialogs::listen(profiles.clone(), state_dir(&cfg), cfg.dialogs.answers, resend.clone()) => {}
-        _ = resource_loop(&cfg, &profiles, &tracker, &updates) => {}
+        _ = super::dialogs::listen(profiles.clone(), state_dir(&cfg), hooks, resend.clone()) => {}
+        _ = resource_loop(&cfg, &profiles, &tracker, &updates, &moves) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
         _ = super::update::keep_command(state_dir(&cfg)) => {}
@@ -619,7 +663,7 @@ pub async fn run_launched(
         ) => {}
     }
     tracing::info!("agent stopped");
-    Ok(())
+    Ok(ended)
 }
 
 /// How often the profiles are looked at for pins an earlier pooltime wrote.
@@ -1058,7 +1102,7 @@ fn usage_repos(cfg: &AgentConfig) -> Vec<(String, PathBuf)> {
 #[allow(clippy::too_many_arguments)]
 async fn report_loop(
     cfg: &AgentConfig,
-    profiles: &ProfileSet,
+    profiles: &Arc<ProfileSet>,
     endpoints: &[String],
     link: &Link,
     resend: &Notify,
@@ -1069,6 +1113,7 @@ async fn report_loop(
     moves: &super::moves::Moves,
     peers: Option<&Arc<super::peers::PeerManager>>,
     relay_switch: Option<Arc<std::sync::Mutex<super::inference::Switch>>>,
+    resumer: &Arc<super::resume::Resumer>,
 ) {
     let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
@@ -1088,8 +1133,8 @@ async fn report_loop(
     let mut last_look = Instant::now();
     let usage = super::usage::Watch::start(usage_repos(cfg), &state_dir(cfg));
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
-    // The assistant's status line clause, from the answers to the reports.
-    let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
+    // What an earlier agent kept of the removed Assistant.
+    let _ = std::fs::remove_file(state_dir(cfg).join("assistant-status.json"));
     let mut painter = super::colors::Painter::new(&cfg.colors, &state_dir(cfg));
     let mut last: Option<Sent> = None;
     let mut backoff = Backoff::new();
@@ -1144,6 +1189,11 @@ async fn report_loop(
         match (!none).then_some(listing.sessions) {
             Some(mut sessions) => {
                 updates.listed(&sessions);
+                {
+                    let (r, p) = (resumer.clone(), profiles.clone());
+                    let (all, failed) = (sessions.clone(), listing.failed.clone());
+                    let _ = tokio::task::spawn_blocking(move || r.look(&p, &all, &failed)).await;
+                }
                 // Model changes asked for mid-turn, for the sessions whose turn has ended.
                 for p in profiles.all() {
                     let default = profiles.default().id.as_str();
@@ -1170,6 +1220,7 @@ async fn report_loop(
                 }
                 refs.apply(&mut sessions);
                 profiles.dialogs().mark(&mut sessions);
+                profiles.prompts().mark(&mut sessions);
                 shell_checks.look(profiles, &mut sessions, complete, crate::util::now_ms());
                 if cfg.tunnel.enabled {
                     ports.fill(&mut sessions, &home).await;
@@ -1180,7 +1231,7 @@ async fn report_loop(
                         Duration::from_secs(cfg.cleanup.merged_settle_minutes.saturating_mul(60));
                     t.observe(&sessions, complete, SystemTime::now(), settle);
                     t.decorate(&mut sessions);
-                    let r = t.resources(&sessions, &cfg.cleanup, SystemTime::now());
+                    let r = t.resources(&sessions, &t.policy(&cfg.cleanup), SystemTime::now());
                     (r, t.profile_commands().clone())
                 };
                 let mut report = report::build(
@@ -1194,10 +1245,13 @@ async fn report_loop(
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
+                report.restart = resumer.result(&report.sessions);
                 report.ssh_open = u32::try_from(updates.shells().open_count()).ok();
-                moves.sweep_kept();
+                moves.sweep_kept(&cfg.machine);
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
-                report::add_dialogs(&mut report, profiles.dialogs().listening());
+                let hooks = profiles.dialogs().listening();
+                report::add_dialogs(&mut report, hooks && cfg.dialogs.answers);
+                report::add_prompts(&mut report, hooks && cfg.prompts.answers);
                 if let Some(m) = peers {
                     let part = peers_part(m, &by_id, &report.sessions).await;
                     report::add_peers(&mut report, &cfg.peers, part);
@@ -1273,7 +1327,13 @@ async fn report_loop(
                     let answer = post_report(link, &report).await;
                     updates.reported(answer.as_ref().map(|_| ()));
                     match answer {
-                        Ok((assistant, update, relays, automated)) => {
+                        Ok((update, relays, automated, times, name)) => {
+                            if let Some(times) = times {
+                                take_times(tracker, &state_dir(cfg), times);
+                            }
+                            if let Some(name) = name {
+                                updates.name_heard(name);
+                            }
                             if let Some(ids) = automated {
                                 shell_checks.automated(ids);
                             }
@@ -1281,17 +1341,11 @@ async fn report_loop(
                             if let Some(s) = &relay_switch {
                                 apply_relay(s, relays);
                             }
-                            // Never fails or delays the loop: a write that fails is tried again
-                            // with the next answer.
-                            if let Err(e) = status_cache
-                                .apply(assistant.as_ref(), time::OffsetDateTime::now_utc())
-                            {
-                                tracing::debug!("assistant status cache: {e:#}");
-                            }
                             if failing {
                                 tracing::info!("server reachable again");
                             }
                             failing = false;
+                            resumer.reached();
                             backoff.reset();
                             last = Some(Sent::new(report, Instant::now()));
                         }
@@ -1323,6 +1377,68 @@ async fn report_loop(
     }
 }
 
+/// Use the cleanup times the server sets for this machine, and keep them for when it is away.
+fn take_times(tracker: &Mutex<Tracker>, dir: &Path, times: crate::fleet::proto::CleanupTimes) {
+    let other = lock(tracker).set_times(times);
+    if other {
+        match times.is_empty() {
+            true => tracing::info!("cleanup times: this machine's own"),
+            false => tracing::info!("cleanup times set by the fleet server: {times}"),
+        }
+    }
+    // Compared with the file, so one that couldn't be written is tried again.
+    if cleanup::times::load(dir) != times {
+        match cleanup::times::save(dir, &times) {
+            Err(e) if other => tracing::warn!("cleanup times: {e:#}"),
+            Err(e) => tracing::debug!("cleanup times: {e:#}"),
+            Ok(()) => {}
+        }
+    }
+}
+
+/// A tracker with the cleanup times the fleet server last set.
+fn new_tracker(state_dir: &Path) -> Mutex<Tracker> {
+    let mut t = Tracker::default();
+    t.set_times(cleanup::times::load(state_dir));
+    Mutex::new(t)
+}
+
+/// Asks the server which prompts of this machine it lists for the owner's views.
+fn prompts_listed(link: &Link) -> super::prompts::Reach {
+    let link = link.clone();
+    Arc::new(move || {
+        let link = link.clone();
+        Box::pin(async move {
+            let path = "/fleet/v1/prompts";
+            let asked = link.send(reqwest::Method::GET, path, None::<&()>, PROMPTS_TIMEOUT);
+            let said = asked.await.ok()?.bytes().await.ok()?;
+            let listed: crate::fleet::proto::PromptsListed = serde_json::from_slice(&said).ok()?;
+            Some(listed.ids)
+        })
+    })
+}
+
+/// Has the server count the permission prompts that come up here, one after the other. What it
+/// doesn't take in time is left out: a count that is a little low does no harm, one twice might.
+async fn count_prompts(link: &Link, mut from: tokio::sync::mpsc::Receiver<PromptCounted>) {
+    while let Some(c) = from.recv().await {
+        for _ in 0..PROMPT_COUNT_TRIES {
+            let path = "/fleet/v1/prompts/counted";
+            let sent = link.send(reqwest::Method::POST, path, Some(&c), PROMPTS_TIMEOUT);
+            let Err(e) = sent.await else { break };
+            // Only where it can't have it already: no connection, or it said to come back.
+            let connects = |e: &reqwest::Error| e.is_connect();
+            let unheard = e.chain().filter_map(|c| c.downcast_ref()).any(connects)
+                || retry::refused(&e).is_some_and(|r| [429, 503].contains(&r.status.as_u16()));
+            if !unheard {
+                break;
+            }
+            tokio::time::sleep(PROMPT_COUNT_RETRY).await;
+        }
+    }
+    std::future::pending().await
+}
+
 /// What a file read may open, for reads in one profile.
 struct FileScope {
     roots: Vec<PathBuf>,
@@ -1335,6 +1451,8 @@ struct FileScope {
     protected: Vec<PathBuf>,
     /// The read's session's transcript, from its own profile only.
     transcript: Option<PathBuf>,
+    /// The profile's folder and the read's session's job there, whose board names files too.
+    job: Option<(PathBuf, String)>,
 }
 
 /// The [`FileScope`] of a read in profile `p` (the session's, or the default one for a read
@@ -1349,6 +1467,7 @@ async fn file_scope(
     let mut roots = super::files::roots(cfg);
     let mut folders: Vec<String> = Vec::new();
     let mut session_folders: Vec<String> = Vec::new();
+    let mut job = None;
     let mut protected = vec![crate::config::Paths::resolve().home, state_dir(cfg)];
     protected.extend(profiles.all().iter().map(|p| p.dir.clone()));
     // Plus the job folders of the profile's sessions now, and the git work trees of those still
@@ -1366,6 +1485,10 @@ async fn file_scope(
                     .filter(|s| s.session_id == sid)
                     .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
                     .collect();
+                job = sessions
+                    .iter()
+                    .find(|s| s.session_id == sid)
+                    .map(|s| (p.dir.clone(), s.job_id.clone()));
             }
             folders = running_folders(&sessions);
         }
@@ -1382,6 +1505,7 @@ async fn file_scope(
         session_folders,
         protected,
         transcript,
+        job,
     }
 }
 
@@ -1418,6 +1542,7 @@ impl Reader {
             session_folders,
             protected,
             transcript,
+            job,
         } = self.scope;
         let home = crate::config::home_dir();
         roots.extend(super::files::session_roots(
@@ -1428,11 +1553,20 @@ impl Reader {
             &protected,
             super::files::git_toplevel,
         ));
-        let refs = self.with_session.then(|| match &transcript {
-            Some(t) => {
-                crate::fleet::claude::refs::SessionRefs::of(t, &session_folders, home.as_deref())
-            }
-            None => crate::fleet::claude::refs::SessionRefs::none(),
+        let refs = self.with_session.then(|| {
+            let refs = match &transcript {
+                Some(t) => crate::fleet::claude::refs::SessionRefs::of(
+                    t,
+                    &session_folders,
+                    home.as_deref(),
+                ),
+                None => crate::fleet::claude::refs::SessionRefs::none(),
+            };
+            // What the session's board names opens as what its transcript names.
+            let board = job.map_or_else(Vec::new, |(dir, id)| {
+                crate::fleet::claude::board::named(&dir, &id)
+            });
+            refs.naming(&board, home.as_deref())
         });
         let session = refs.as_ref().map(|refs| super::files::SessionFiles {
             refs,
@@ -2892,6 +3026,13 @@ fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
     tracker.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// When the next cleanup pass runs after a move ended at `now`: [`CLEANUP_AFTER_MOVE`] later, but
+/// with at least [`LOW_DISK_CLEANUP_GAP`] since the last, and never later than it was due.
+fn after_move(due: Instant, last: Option<Instant>, now: Instant) -> Instant {
+    let soon = now + CLEANUP_AFTER_MOVE;
+    due.min(last.map_or(soon, |l| soon.max(l + LOW_DISK_CLEANUP_GAP)))
+}
+
 /// Keep the tracker's worktree list and sizes current and run the automatic cleanup. Scans run
 /// on blocking threads so a slow disk never delays a report.
 async fn resource_loop(
@@ -2899,13 +3040,16 @@ async fn resource_loop(
     profiles: &ProfileSet,
     tracker: &Mutex<Tracker>,
     updates: &super::update::Shared,
+    moves: &super::moves::Moves,
 ) {
     let start = Instant::now();
     let mut next_scan = start;
+    let (mut next_others, mut other_worktrees) = (start, Vec::new());
     let mut next_size = start + SIZE_EVERY;
     let mut next_clean = start + FIRST_CLEANUP_AFTER;
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
     let mut last_clean: Option<Instant> = None;
+    let mut moved = moves.finished();
     let home = crate::config::home_dir();
     let sessions_root = cfg.cleanup.sessions_root_in(home.as_deref());
     lock(tracker).set_sessions_root(sessions_root.clone());
@@ -2922,8 +3066,12 @@ async fn resource_loop(
             profiles.all().iter().map(|p| p.dir.clone()).collect(),
             &state_dir(cfg),
         ),
+        roots: cfg.project_roots(),
+        state_dir: Some(state_dir(cfg)),
         log: Some(cleanup::log::Log::path(&state_dir(cfg))),
     };
+    let mut next_measure = start + FIRST_CLEANUP_AFTER;
+    let mut measuring: Option<std::sync::mpsc::Receiver<Vec<crate::fleet::proto::DiskUse>>> = None;
     // An earlier agent may have died with temporary files set aside: they go back, whatever the
     // settings say now.
     let mut recover_at = Some(next_clean);
@@ -2940,14 +3088,13 @@ async fn resource_loop(
         // Session events (a merged PR settled, a stop, a removal): their worktrees now.
         let evs = lock(tracker).take_events();
         if !evs.is_empty() && cfg.cleanup.enabled {
-            let pass = cleanup::run_events(
-                cfg.repos.clone(),
-                cfg.cleanup.clone(),
-                &clis(),
-                evs,
-                opts.clone(),
-            )
-            .await;
+            // They come once: not without `gh` because the last pass used up its calls.
+            if let Some(g) = &gh {
+                g.new_pass();
+            }
+            let policy = lock(tracker).policy(&cfg.cleanup);
+            let pass =
+                cleanup::run_events(cfg.repos.clone(), policy, &clis(), evs, opts.clone()).await;
             for e in &pass.errors {
                 tracing::warn!("cleanup: {e}");
             }
@@ -2962,6 +3109,12 @@ async fn resource_loop(
                 next_scan = Instant::now();
             }
         }
+        // A session moved here or away: what it left or brought is looked at soon.
+        let over = moves.finished();
+        if !over.is_subset(&moved) {
+            next_clean = after_move(next_clean, last_clean, Instant::now());
+        }
+        moved = over;
         // Short of disk: clean now rather than at the next interval.
         let low = crate::config::home_dir()
             .and_then(|h| super::resources::disk_usage(&h))
@@ -2987,21 +3140,42 @@ async fn resource_loop(
                     .collect::<Vec<_>>(),
                 cfg.all_repos(),
             );
-            let repos = cfg.repos.clone();
+            let (repos, policy) = (cfg.repos.clone(), lock(tracker).policy(&cfg.cleanup));
+            let (roots, mut at) = (opts.roots.clone(), lock(tracker).session_folders());
+            let served: Vec<PathBuf> = clis().iter().map(|c| c.resolved_config_dir()).collect();
+            let home = home.clone();
+            // Those of projects outside the list are only for show here: less often.
+            let scan_others = Instant::now() >= next_others;
+            if scan_others {
+                next_others = Instant::now() + clean_every;
+            }
+            let mut others = std::mem::take(&mut other_worktrees);
             let (commands, wts) = tokio::join!(
                 tokio::task::spawn_blocking(move || {
                     dirs.into_iter()
                         .map(|(id, dir)| (id, crate::fleet::claude::commands::scan(&dir, &all)))
                         .collect::<HashMap<_, _>>()
                 }),
-                tokio::task::spawn_blocking(move || cleanup::scan(&repos)),
+                tokio::task::spawn_blocking(move || {
+                    let mut wts = cleanup::scan(&repos);
+                    if let (true, true) = (scan_others, policy.every_repo) {
+                        let used = |home: &PathBuf| cleanup::projects::used(home, &served);
+                        at.extend(home.as_ref().map(used).unwrap_or_default());
+                        let more = cleanup::projects::find(&roots, &at);
+                        others = cleanup::scan_more(&cleanup::other_repos(&repos, &more));
+                    }
+                    others.retain(|w| w.path.is_dir());
+                    wts.extend(others.iter().cloned());
+                    (wts, others)
+                }),
             );
             if let Ok(c) = commands {
                 let mut t = lock(tracker);
                 t.set_commands(c.get(&profiles.default().id).cloned().unwrap_or_default());
                 t.set_profile_commands(c);
             }
-            if let Ok(wts) = wts {
+            if let Ok((wts, others)) = wts {
+                other_worktrees = others;
                 lock(tracker).set_worktrees(wts);
             }
             let full = Instant::now() >= next_size;
@@ -3050,6 +3224,41 @@ async fn resource_loop(
             }
             next_scan = Instant::now() + WORKTREE_SCAN_EVERY;
         }
+        // The walk takes minutes: on a thread of its own, which nothing waits for, not even an
+        // agent that stops.
+        if let Some(m) = &measuring {
+            match m.try_recv() {
+                Ok(uses) => {
+                    lock(tracker).set_disk_use(uses);
+                    measuring = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => measuring = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if measuring.is_none() && Instant::now() >= next_measure {
+            if let Some(home) = home.clone() {
+                let dirs: Vec<_> = profiles.all().iter().map(|p| p.dir.clone()).collect();
+                let mut repos: Vec<_> = cfg
+                    .all_repos()
+                    .values()
+                    .filter_map(|p| Path::new(p).canonicalize().ok())
+                    .collect();
+                repos.sort();
+                repos.dedup();
+                let policy = lock(tracker).policy(&cfg.cleanup);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let started =
+                    std::thread::Builder::new()
+                        .name("disk-use".into())
+                        .spawn(move || {
+                            let _ =
+                                tx.send(cleanup::headroom::measure(&home, &repos, &dirs, &policy));
+                        });
+                measuring = started.is_ok().then_some(rx);
+            }
+            next_measure = Instant::now() + DISK_USE_EVERY;
+        }
         if recover_at.is_some_and(|at| Instant::now() >= at) {
             recover_at = None;
             let _ = tokio::task::spawn_blocking(cleanup::temp::recover_left).await;
@@ -3065,9 +3274,10 @@ async fn resource_loop(
             if let Some(g) = &gh {
                 g.new_pass();
             }
+            let policy = lock(tracker).policy(&cfg.cleanup);
             let pass = cleanup::run_once(
                 cfg.repos.clone(),
-                cfg.cleanup.clone(),
+                policy,
                 &clis(),
                 sizes,
                 false,
@@ -3077,6 +3287,7 @@ async fn resource_loop(
             for e in &pass.errors {
                 tracing::warn!("cleanup: {e}");
             }
+            lock(tracker).set_claims(pass.claims);
             if !pass.removed.is_empty() {
                 let mut t = lock(tracker);
                 for c in pass.removed {
@@ -3093,18 +3304,19 @@ async fn resource_loop(
     }
 }
 
-/// Post the report. The answer's assistant summary, when the server sends one (an older server,
-/// or the assistant being off, answers without a body, and a body that is not a summary counts as
-/// that too), the fleet's version target (none from an older server), whether the server relays
-/// inference, and the sessions it has tagged automated.
+/// Post the report. The answer: the fleet's version target (none from an older server), whether
+/// the server relays inference, the sessions it has tagged automated, this machine's cleanup times,
+/// and what it calls this machine. What it says that this agent doesn't know (an older server's
+/// Assistant) is passed over.
 async fn post_report(
     link: &Link,
     report: &MachineReport,
 ) -> anyhow::Result<(
-    Option<crate::fleet::proto::MachineAssistant>,
     super::update::Heard,
     Option<super::inference::Heard>,
     Option<Vec<String>>,
+    Option<crate::fleet::proto::CleanupTimes>,
+    Option<String>,
 )> {
     let resp = link
         .send(
@@ -3114,29 +3326,30 @@ async fn post_report(
             CALL_TIMEOUT,
         )
         .await?;
-    // An older server, with the assistant off.
+    // An older server.
     let status = resp.status();
     if status == reqwest::StatusCode::NO_CONTENT {
         return Ok((
-            None,
             super::update::Heard::Older,
             super::inference::answer_relays(status, &[]),
             Some(Vec::new()),
+            None,
+            None,
         ));
     }
-    // The report itself went through: a body that cannot be read is only "no summary", and says
+    // The report itself went through: a body that cannot be read says
     // nothing about the fleet's version (the last target stays) or the relay (the route stays).
     match resp.bytes().await {
-        Ok(body) => {
-            let (assistant, heard) = super::status_cache::decode_answer(&body);
-            Ok((
-                assistant,
-                heard,
-                super::inference::answer_relays(status, &body),
-                super::shell_waits::answer_automated(&body),
-            ))
-        }
-        Err(_) => Ok((None, super::update::Heard::Unreadable, None, None)),
+        Ok(body) => Ok((
+            super::update::answer_target(&body),
+            super::inference::answer_relays(status, &body),
+            super::shell_waits::answer_automated(&body),
+            super::cleanup::times::answer_times(&body),
+            serde_json::from_slice::<crate::fleet::proto::ReportAnswer>(&body)
+                .ok()
+                .and_then(|a| a.machine),
+        )),
+        Err(_) => Ok((super::update::Heard::Unreadable, None, None, None, None)),
     }
 }
 
@@ -3261,11 +3474,6 @@ async fn read_bounded<T: Send + 'static>(
     }
 }
 
-/// Concurrent judge and compare runs on this machine.
-static JUDGE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-/// The same for project summaries, so that a judge never waits for one.
-static SUMMARY_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-
 /// How long a file read reuses the session list and a session's transcript path: an HTML page's
 /// assets come in a burst, and each would otherwise run `claude agents --json --all`.
 const FILE_LIST_TTL: Duration = Duration::from_secs(3);
@@ -3374,7 +3582,9 @@ async fn execute(
         Command::Dispatch { .. }
             | Command::Reply { .. }
             | Command::Answer { .. }
+            | Command::AnswerPrompt { .. }
             | Command::SetModel { .. }
+            | Command::Tune { .. }
             | Command::Respawn { .. }
             | Command::Rewind { dry_run: false, .. }
             | Command::FetchUpload { .. }
@@ -3410,10 +3620,10 @@ async fn execute(
         // Running it again could start a second session: say so instead.
         Claim::Interrupted => {
             tracing::warn!(command = %queued.id, "command was interrupted: not running it again");
-            CommandResult::err(
-                "it was interrupted (the agent stopped while running it): check the list \
-                 before trying again",
-            )
+            CommandResult::err(format!(
+                "{INTERRUPTED} (the agent stopped while running it): check the list before \
+                     trying again"
+            ))
         }
     };
     if once {
@@ -3477,6 +3687,19 @@ async fn run_command(
     // A view may name a resumed session by another of its ids: act on the one reported.
     let canonical = canonical_command(profiles, &queued.command).await;
     let command = canonical.as_ref().unwrap_or(&queued.command);
+    // These end the session's process or take it elsewhere: its prompts are its own again first.
+    if let (
+        Command::Stop { .. }
+        | Command::Remove { .. }
+        | Command::SetModel { .. }
+        | Command::Respawn { .. }
+        | Command::Rewind { dry_run: false, .. }
+        | Command::MoveStart { .. },
+        Some(session),
+    ) = (command, session_of(command))
+    {
+        profiles.prompts().let_go(session, false);
+    }
     let result = match command {
         Command::OpenTunnel { id, port, any_port } => {
             open_tunnel(cfg, link, ports, id, *port, *any_port).await
@@ -3544,15 +3767,6 @@ async fn run_command(
                 handle(cfg, profiles, command),
             )
             .await
-        }
-        // Model runs take minutes: their own few at a time, so they never hold up the reads.
-        command @ (Command::Judge { .. } | Command::Compare { .. }) => {
-            let _permit = JUDGE_RUNS.acquire().await;
-            handle(cfg, profiles, command).await
-        }
-        command @ Command::Summarise { .. } => {
-            let _permit = SUMMARY_RUNS.acquire().await;
-            handle(cfg, profiles, command).await
         }
         command => handle(cfg, profiles, command).await,
     };
@@ -3994,12 +4208,6 @@ async fn handle(
     profiles: &ProfileSet,
     command: &Command,
 ) -> anyhow::Result<CommandResult> {
-    if matches!(
-        command,
-        Command::Judge { .. } | Command::Compare { .. } | Command::Summarise { .. }
-    ) {
-        super::profiles::assistant_folder(cfg)?;
-    }
     let routed = match session_of(command) {
         Some(sid) => Some(profiles.route(sid).await?),
         None => None,
@@ -4186,23 +4394,51 @@ async fn handle(
             text,
             images,
             dialog,
+            send_id,
+            tried_ms_ago,
         } => {
-            let text = super::images::attach(&super::images::dir(), text, images)?;
-            cli.reply_to_dialog(session_id, &text, dialog.as_deref())
+            let reply = super::replies::Outgoing {
+                cli,
+                dialogs: profiles.dialogs(),
+                prompts: profiles.prompts(),
+                session: session_id,
+                text,
+                images,
+                dialog: dialog.as_deref(),
+                image_dir: super::images::dir(),
+            };
+            let note = reply
+                .deliver(&state_dir(cfg), send_id.as_deref(), *tried_ms_ago)
                 .await?;
-            Ok(done(session_id))
+            Ok(CommandResult {
+                error: note,
+                ..done(session_id)
+            })
         }
         Command::Answer {
             session_id,
             dialog,
             answers,
             images,
+            send_id,
+            tried_ms_ago,
+            text,
+            one_text,
         } => {
-            let path = cli.transcript_file(session_id, None).await?;
-            let dir = super::images::dir();
-            let hooks = profiles.dialogs();
-            let answer = hooks.answer(session_id, &path, dialog, answers, images, &dir);
-            let r = answer.await;
+            let answers = super::replies::Answers {
+                cli,
+                text: text.as_deref(),
+                dialogs: profiles.dialogs(),
+                session: session_id,
+                dialog,
+                answers,
+                images,
+                image_dir: super::images::dir(),
+                one_text: *one_text,
+            };
+            let r = answers
+                .deliver(&state_dir(cfg), send_id.as_deref(), *tried_ms_ago)
+                .await;
             tracing::info!(
                 session = %session_id,
                 outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
@@ -4211,6 +4447,39 @@ async fn handle(
             if r.ok {
                 crate::fleet::claude::model::note_reply(session_id);
             }
+            Ok(CommandResult {
+                session_id: Some(session_id.clone()),
+                ..r
+            })
+        }
+        Command::Prompts { session_id } => Ok(CommandResult {
+            ok: true,
+            session_id: Some(session_id.clone()),
+            prompts: Some(profiles.prompts().list(session_id)),
+            ..Default::default()
+        }),
+        Command::AnswerPrompt {
+            session_id,
+            prompt,
+            digest,
+            allow,
+            words,
+        } => {
+            let hooks = profiles.prompts();
+            let (digest, words) = (digest.clone(), words.clone());
+            let verdict = crate::fleet::prompt::Verdict {
+                allow: *allow,
+                digest,
+                words,
+            };
+            let r = hooks.answer(session_id, prompt, verdict).await;
+            // Never what it asked.
+            tracing::info!(
+                session = %session_id,
+                allow,
+                outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
+                "answer to a permission prompt"
+            );
             Ok(CommandResult {
                 session_id: Some(session_id.clone()),
                 ..r
@@ -4226,6 +4495,21 @@ async fn handle(
                 .await?;
             Ok(CommandResult {
                 model_change: Some(change.to_owned()),
+                ..done(session_id)
+            })
+        }
+        Command::Tune {
+            session_id,
+            model,
+            effort,
+            by,
+        } => {
+            let (change, note) = cli
+                .tune(session_id, model.as_deref(), effort.as_deref(), by)
+                .await?;
+            Ok(CommandResult {
+                model_change: Some(change.to_owned()),
+                note,
                 ..done(session_id)
             })
         }
@@ -4288,15 +4572,15 @@ async fn handle(
             session_id,
             tools,
             shown,
-            salt,
         } => {
             let tools = tools.map_or(crate::fleet::claude::peek::DEFAULT_TOOLS, |t| t as usize);
-            let peek = cli.peek_with(session_id, tools, *shown, salt.as_deref());
+            let peek = cli.peek_with(session_id, tools, *shown);
             let mut peek = peek.await?;
             if !peek.shown.is_empty() {
                 let p = routed.unwrap_or(default);
                 peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
             }
+            profiles.dialogs().fill(&mut peek.question);
             peek.machine = cfg.machine.clone();
             Ok(CommandResult {
                 ok: true,
@@ -4390,94 +4674,6 @@ async fn handle(
                 ..Default::default()
             })
         }
-        Command::Judge {
-            session_id,
-            stall,
-            rules,
-            care,
-            model,
-            timeout_secs,
-            examples,
-            earlier,
-            named,
-            marks,
-        } => {
-            let mut input = judge::gather(cli, session_id, *stall, *care, rules).await?;
-            input.examples = examples.clone();
-            input.earlier = earlier.clone();
-            input.marks = marks.clone();
-            input.gh = named.then(|| crate::fleet::claude::named::gh().to_owned());
-            // The session's folder is read only when it is not the home folder or a folder
-            // holding (or inside) a profile's or this agent's own.
-            let guard = read_guard(cfg, profiles);
-            let verdict = judge::judge(
-                cli,
-                &judge::work_dir(&state_dir(cfg)),
-                input,
-                model.as_deref(),
-                judge::run_timeout(*timeout_secs),
-                &guard,
-            )
-            .await?;
-            Ok(CommandResult {
-                ok: true,
-                session_id: Some(session_id.clone()),
-                judge: Some(verdict),
-                ..Default::default()
-            })
-        }
-        Command::Summarise {
-            profile,
-            project,
-            input,
-            model,
-            timeout_secs,
-        } => {
-            // In the profile it names or not at all: another one is another tenant.
-            let p = profiles
-                .get(profile)
-                .filter(|p| p.dir.is_dir())
-                .ok_or_else(|| anyhow!("profile {profile} isn't served on {}", cfg.machine))?;
-            let summary = super::summarise::summarise(
-                &p.cli,
-                &judge::work_dir(&state_dir(cfg)),
-                project,
-                input,
-                model.as_deref(),
-                judge::run_timeout(*timeout_secs),
-            )
-            .await?;
-            Ok(CommandResult {
-                ok: true,
-                summary: Some(summary),
-                ..Default::default()
-            })
-        }
-        Command::Compare {
-            session_id,
-            question,
-            owner_text,
-            would_text,
-            model,
-            timeout_secs,
-        } => {
-            let verdict = judge::compare(
-                cli,
-                &judge::work_dir(&state_dir(cfg)),
-                question,
-                owner_text,
-                would_text,
-                model.as_deref(),
-                judge::run_timeout(*timeout_secs),
-            )
-            .await?;
-            Ok(CommandResult {
-                ok: true,
-                session_id: Some(session_id.clone()),
-                compare: Some(verdict),
-                ..Default::default()
-            })
-        }
         Command::MoveStart { .. }
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
@@ -4496,6 +4692,7 @@ async fn handle(
             bail!("peer commands are run in run_command")
         }
         Command::Retired => Ok(CommandResult::err(RETIRED_ANSWER)),
+        Command::RetiredJob => Ok(CommandResult::err(RETIRED_JOB_ANSWER)),
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
@@ -4527,15 +4724,16 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::Prompts { session_id }
+        | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
-        | Command::Judge { session_id, .. }
-        | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
         | Command::MoveStart { session_id, .. }
         | Command::MoveSurvey { session_id, .. }
@@ -4551,7 +4749,6 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
         | Command::Dispatch { .. }
-        | Command::Summarise { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
@@ -4559,6 +4756,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::OpenAttach { .. }
         | Command::OpenShell { .. }
         | Command::Retired
+        | Command::RetiredJob
         | Command::Unsupported => None,
     }
 }
@@ -4574,15 +4772,16 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::Prompts { session_id }
+        | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
-        | Command::Judge { session_id, .. }
-        | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
         | Command::MoveStart { session_id, .. }
         | Command::MoveSurvey { session_id, .. }
@@ -4598,7 +4797,6 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
         | Command::Dispatch { .. }
-        | Command::Summarise { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
@@ -4606,6 +4804,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::OpenAttach { .. }
         | Command::OpenShell { .. }
         | Command::Retired
+        | Command::RetiredJob
         | Command::Unsupported => None,
     }
 }
@@ -4621,9 +4820,6 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::ListFiles { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
-            | Command::Judge { .. }
-            | Command::Compare { .. }
-            | Command::Summarise { .. }
             | Command::OpenTunnel { .. }
             | Command::OpenAttach { .. }
             | Command::OpenShell { .. }
@@ -4633,6 +4829,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::MoveGitPush { .. }
             | Command::MoveGitPushed { .. }
             | Command::Retired
+            | Command::RetiredJob
             | Command::Peers { .. }
             | Command::PeerDeliver { .. }
             | Command::Unsupported
@@ -4650,7 +4847,10 @@ fn kind_of(command: &Command) -> &'static str {
         Command::SetOrder { .. } => "set_order",
         Command::Reply { .. } => "reply",
         Command::Answer { .. } => "answer",
+        Command::Prompts { .. } => "prompts",
+        Command::AnswerPrompt { .. } => "answer_prompt",
         Command::SetModel { .. } => "set_model",
+        Command::Tune { .. } => "tune",
         Command::Respawn { .. } => "respawn",
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
@@ -4660,14 +4860,11 @@ fn kind_of(command: &Command) -> &'static str {
         Command::ListFiles { .. } => "list_files",
         Command::Rewind { .. } => "rewind",
         Command::RewindPoints { .. } => "rewind_points",
-        Command::Judge { .. } => "judge",
-        Command::Compare { .. } => "compare",
-        Command::Summarise { .. } => "summarise",
         Command::OpenTunnel { .. } => "open_tunnel",
         Command::OpenAttach { .. } => "open_attach",
         Command::OpenShell { .. } => "open_shell",
         Command::FetchUpload { .. } => "fetch_upload",
-        Command::Retired => "retired",
+        Command::Retired | Command::RetiredJob => "retired",
         Command::MoveStart { .. } => "move_start",
         Command::MoveUnpack { .. } => "move_unpack",
         Command::MoveGo { .. } => "move_go",
@@ -4702,7 +4899,6 @@ fn target_of(command: &Command) -> &str {
         Command::Dispatch { repo, .. } => repo,
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
-        Command::Summarise { project, .. } => project,
         Command::FetchUpload { upload_id, .. } => upload_id,
         Command::MoveStart { session_id, .. }
         | Command::MoveUnpack { session_id, .. }
@@ -4721,22 +4917,23 @@ fn target_of(command: &Command) -> &str {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::Prompts { session_id }
+        | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
-        | Command::Judge { session_id, .. }
-        | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id } => session_id,
         Command::OpenTunnel { .. } => "tunnel",
         Command::Peers { .. } => "peers",
         Command::PeerDeliver { to_session, .. } => to_session,
         Command::OpenAttach { .. } => "attach",
         Command::OpenShell { .. } => "ssh",
-        Command::Retired | Command::Unsupported => "",
+        Command::Retired | Command::RetiredJob | Command::Unsupported => "",
     }
 }
 
@@ -4778,6 +4975,41 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    #[test]
+    fn the_servers_cleanup_times_are_used_and_kept_until_it_takes_them_back() {
+        let d = tempfile::tempdir().unwrap();
+        let tracker = new_tracker(d.path());
+        let own = crate::fleet::agent::config::CleanupConfig::default();
+        let hears = |body: &[u8]| {
+            if let Some(times) = cleanup::times::answer_times(body) {
+                take_times(&tracker, d.path(), times);
+            }
+            let policy = lock(&tracker).policy(&own);
+            let restarted = lock(&new_tracker(d.path())).policy(&own);
+            assert_eq!(policy, restarted, "after a restart too");
+            (policy.unclaimed_hours, policy.old_days)
+        };
+        assert_eq!(hears(b"{}"), (3, 3));
+        assert_eq!(hears(br#"{"cleanup": {"unclaimed_hours": 1}}"#), (1, 3));
+        assert_eq!(hears(b"<html>"), (1, 3), "not an answer: nothing changes");
+        assert_eq!(hears(b"{}"), (1, 3), "the server can't tell");
+        let zero = br#"{"cleanup": {"unclaimed_hours": 0, "old_days": 1}}"#;
+        assert_eq!(hears(zero), (3, 1), "0 is no time");
+        assert_eq!(hears(br#"{"cleanup": {}}"#), (3, 3));
+    }
+
+    #[test]
+    fn a_move_brings_the_next_cleanup_forward() {
+        let min = |n: u64| Duration::from_secs(60 * n);
+        let t = Instant::now();
+        let now = t + min(60);
+        assert_eq!(after_move(now + min(25), Some(t), now), now + min(2));
+        assert_eq!(after_move(now + min(25), None, now), now + min(2));
+        assert_eq!(after_move(now + min(1), Some(t), now), now + min(1));
+        let last = now - min(4);
+        assert_eq!(after_move(now + min(26), Some(last), now), now + min(6));
+    }
 
     /// What the process cleaner and the machines screen go by: a terminal session is there though
     /// it isn't reported, every id a session had counts, and only a finished one is over.
@@ -5373,6 +5605,7 @@ esac
                 session_folders: vec![folder.clone()],
                 protected: vec![],
                 transcript: Some(transcript.clone()),
+                job: None,
             };
             let (shown, fleet) = (shown.clone(), home.join("fleet"));
             let task = rt.spawn(async move {
@@ -5514,6 +5747,8 @@ esac
                 text: "carry on".into(),
                 images: vec![],
                 dialog: None,
+                send_id: None,
+                tried_ms_ago: None,
             }
         }
 
@@ -5588,157 +5823,6 @@ esac
             assert!(t.requests(0).iter().all(|v| v["short"] == "aaaa1111"));
         }
 
-        const VERDICT: &str = r#"{"structured_output":{"stall":"offer","verdict":"reply",
-            "ask_type":"none","reply":"Yes, go ahead.","reason":"own recommendation",
-            "confidence":"high","decision_key":"offer/next-step"}}"#;
-
-        fn judge_cmd(sid: &str) -> Command {
-            Command::Judge {
-                session_id: sid.into(),
-                stall: crate::fleet::proto::StallKind::Offer,
-                rules: "NEVER ASK: next steps".into(),
-                care: crate::config::Care::Normal,
-                model: Some("sonnet".into()),
-                timeout_secs: None,
-                examples: Vec::new(),
-                earlier: None,
-                named: false,
-                marks: Vec::new(),
-            }
-        }
-
-        #[tokio::test]
-        async fn judge_runs_in_the_sessions_own_profile_only() {
-            let t = two();
-            let slug = crate::fleet::agent::share::project_dir_name(&t.repo);
-            for i in 0..2 {
-                std::fs::write(t.f.dir(i).join("judge-out.json"), VERDICT).unwrap();
-                std::fs::create_dir_all(t.f.dir(i).join("projects").join(&slug).join("memory"))
-                    .unwrap();
-            }
-            let r = handle(&t.cfg, &t.set, &judge_cmd(SB)).await.unwrap();
-            assert!(r.ok, "{:?}", r.error);
-            assert_eq!(r.session_id.as_deref(), Some(SB));
-            let v = r.judge.expect("a verdict");
-            assert_eq!(v.verdict, crate::fleet::proto::Verdict::Reply);
-            let runs = |i: usize| -> Vec<_> {
-                let dir = t.f.dir(i).to_string_lossy().into_owned();
-                t.f.calls()
-                    .into_iter()
-                    .filter(|c| c.dir == dir && c.args.starts_with("-p "))
-                    .collect()
-            };
-            assert!(runs(0).is_empty(), "A's profile ran nothing");
-            let b = runs(1);
-            assert_eq!(b.len(), 1, "{b:?}");
-            assert!(b[0].cwd.ends_with("/pooltime-assistant"), "{}", b[0].cwd);
-            assert!(b[0].args.contains("--tools Read,Grep,Glob"));
-            assert!(b[0].args.contains("--model sonnet"));
-            let own = t.f.dir(1).to_string_lossy().into_owned();
-            let other = t.f.dir(0).to_string_lossy().into_owned();
-            assert!(b[0].args.contains(&format!("--add-dir {own}/projects")));
-            assert!(!b[0].args.contains(&other), "A's memory is never named");
-        }
-
-        /// What the server says was marked reaches the judge's run, which keeps it.
-        #[tokio::test]
-        async fn what_was_marked_is_passed_on_to_the_judge() {
-            let t = two();
-            let slug = crate::fleet::agent::share::project_dir_name(&t.repo);
-            let dir = t.f.dir(1).join("projects").join(slug);
-            std::fs::create_dir_all(&dir).unwrap();
-            let says = serde_json::json!({"type": "assistant", "uuid": "u-1", "sessionId": SB,
-                "timestamp": "2026-12-01T10:00:00Z", "message": {"role": "assistant",
-                "content": [{"type": "text", "text": "Is it set? Press Save after."}]}});
-            std::fs::write(dir.join(format!("{SB}.jsonl")), format!("{says}\n")).unwrap();
-            let run = async |todo: serde_json::Value, was: Vec<crate::fleet::proto::TodoRead>| {
-                let mut out: serde_json::Value = serde_json::from_str(VERDICT).unwrap();
-                out["structured_output"]["job"] = todo[0].is_object().into();
-                out["structured_output"]["todo"] = todo;
-                std::fs::write(t.f.dir(1).join("judge-out.json"), out.to_string()).unwrap();
-                let mut cmd = judge_cmd(SB);
-                if let Command::Judge { marks, .. } = &mut cmd {
-                    *marks = was;
-                }
-                let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
-                r.judge.expect("a verdict").brief
-            };
-            let quote = serde_json::json!([{"quote": "Press Save after", "from": "message"}]);
-            let first = run(quote, Vec::new()).await;
-            assert_eq!(first.todo.len(), 1);
-            let none = serde_json::json!([]);
-            assert!(run(none.clone(), Vec::new()).await.todo.is_empty());
-            let marks = vec![first.todo_read.clone().unwrap()];
-            assert_eq!(run(none, marks).await.todo, first.todo);
-        }
-
-        #[tokio::test]
-        async fn a_wrapper_whose_folder_isnt_named_runs_nothing_for_the_assistant() {
-            let mut t = two();
-            std::fs::write(t.f.dir(1).join("judge-out.json"), VERDICT).unwrap();
-            t.cfg.claude_profiles.clear();
-            t.cfg.claude = vec!["my-wrapper".into()];
-            let profile = t.set.all()[1].id.clone();
-            for cmd in [
-                judge_cmd(SB),
-                Command::Compare {
-                    session_id: SB.into(),
-                    question: "q".into(),
-                    owner_text: "a".into(),
-                    would_text: "b".into(),
-                    model: None,
-                    timeout_secs: None,
-                },
-                Command::Summarise {
-                    profile,
-                    project: "acme/shop-app".into(),
-                    input: Default::default(),
-                    model: None,
-                    timeout_secs: None,
-                },
-            ] {
-                let e = handle(&t.cfg, &t.set, &cmd).await.unwrap_err();
-                assert!(e.to_string().contains("--claude-config-dir"), "{e}");
-            }
-            assert!(!t.f.calls().iter().any(|c| c.args.starts_with("-p ")));
-            // Once it is named, they run.
-            t.cfg.claude_config_dir = Some(t.f.dir(1));
-            assert!(handle(&t.cfg, &t.set, &judge_cmd(SB)).await.unwrap().ok);
-        }
-
-        #[tokio::test]
-        async fn a_summary_runs_in_the_profile_it_names_or_not_at_all() {
-            let t = two();
-            for i in 0..2 {
-                let out = format!(
-                    r#"{{"structured_output":{{"overall":"Line {i}.","moving":"","reply":"yes"}}}}"#
-                );
-                std::fs::write(t.f.dir(i).join("judge-out.json"), out).unwrap();
-            }
-            let cmd = |profile: &str| Command::Summarise {
-                profile: profile.into(),
-                project: "acme/shop-app".into(),
-                input: Default::default(),
-                model: Some("sonnet".into()),
-                timeout_secs: None,
-            };
-            let b = t.set.all()[1].id.clone();
-            let r = handle(&t.cfg, &t.set, &cmd(&b)).await.unwrap();
-            let s = r.summary.expect("a summary");
-            assert_eq!((s.overall.as_deref(), s.moving), (Some("Line 1."), None));
-            let own = t.f.dir(1).to_string_lossy().into_owned();
-            let runs = || -> Vec<_> {
-                let all = t.f.calls().into_iter();
-                all.filter(|c| c.args.starts_with("-p ")).collect()
-            };
-            assert_eq!(runs().len(), 1);
-            assert_eq!(runs()[0].dir, own);
-            assert!(runs()[0].cwd.ends_with("/pooltime-assistant"));
-            // One not served here runs nowhere, least of all in the default profile.
-            assert!(handle(&t.cfg, &t.set, &cmd("claude-other")).await.is_err());
-            assert_eq!(runs().len(), 1);
-        }
-
         #[tokio::test]
         async fn a_retired_command_from_an_older_server_is_refused_cleanly() {
             let t = two();
@@ -5749,55 +5833,6 @@ esac
             assert!(!r.ok);
             assert_eq!(r.error.as_deref(), Some(RETIRED_ANSWER));
             assert!(t.f.calls().is_empty(), "nothing ran");
-        }
-
-        #[tokio::test]
-        async fn judge_of_an_unknown_session_fails_and_runs_nothing() {
-            let t = two();
-            for i in 0..2 {
-                std::fs::write(t.f.dir(i).join("judge-out.json"), VERDICT).unwrap();
-            }
-            let e = handle(
-                &t.cfg,
-                &t.set,
-                &judge_cmd("cccc3333-0000-0000-0000-00000000000c"),
-            )
-            .await
-            .unwrap_err();
-            assert!(e.to_string().contains("unknown session"), "{e:#}");
-            let c = Command::Compare {
-                session_id: "cccc3333-0000-0000-0000-00000000000c".into(),
-                question: "q".into(),
-                owner_text: "a".into(),
-                would_text: "b".into(),
-                model: None,
-                timeout_secs: None,
-            };
-            assert!(handle(&t.cfg, &t.set, &c).await.is_err());
-            assert!(t.f.calls().iter().all(|c| !c.args.starts_with("-p ")));
-        }
-
-        #[tokio::test]
-        async fn compare_answers_from_the_sessions_profile() {
-            let t = two();
-            std::fs::write(
-                t.f.dir(0).join("judge-out.json"),
-                r#"{"structured_output":{"matched":false,"reason":"different region"}}"#,
-            )
-            .unwrap();
-            let c = Command::Compare {
-                session_id: SA.into(),
-                question: "Which region?".into(),
-                owner_text: "use B".into(),
-                would_text: "use A".into(),
-                model: None,
-                timeout_secs: None,
-            };
-            let r = handle(&t.cfg, &t.set, &c).await.unwrap();
-            let v = r.compare.expect("a verdict");
-            assert!(!v.matched);
-            assert!(t.calls_in(1).iter().all(|c| !c.starts_with("-p ")));
-            assert!(t.calls_in(0).iter().any(|c| c.starts_with("-p ")));
         }
 
         #[tokio::test]
@@ -5992,7 +6027,6 @@ esac
                     session_id: sid(),
                     tools: None,
                     shown: false,
-                    salt: None,
                 },
                 Command::Transcript {
                     session_id: sid(),
@@ -6200,7 +6234,6 @@ esac
                     session_id: SA.into(),
                     tools: None,
                     shown,
-                    salt: None,
                 };
                 let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
                 let got = r.peek.unwrap().shown;
@@ -6298,6 +6331,80 @@ esac
             let settings = settings.to_string_lossy().into_owned();
             assert!(handle(&t.cfg, &t.set, &read(&settings, SA)).await.is_err());
             assert!(handle(&t.cfg, &t.set, &read(&settings, SB)).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn a_board_is_reported_and_opens_with_what_it_names() {
+            // Outside the system temp folder, which is readable on its own.
+            let t = two_in(FakeProfiles::outside_tmp(&[".claude-a", ".claude-b"]));
+            let tmp = t.f.dir(0).join("jobs/aaaa1111/tmp");
+            let picture = t.repo.join(".scratch/show/1.png");
+            let elsewhere = t.f.root().join("shots/2.png");
+            for dir in [
+                &tmp,
+                &t.repo.join(".scratch/show"),
+                &t.f.root().join("shots"),
+            ] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            for file in [&picture, &elsewhere, &elsewhere.with_file_name("3.png")] {
+                std::fs::write(file, "png").unwrap();
+            }
+            let file = tmp.join("board.json");
+            let text = serde_json::json!({"v": 1, "title": "shop", "questions": [
+                {"id": "Q1", "text": "Like this?",
+                 "pictures": [{"path": picture}, {"path": elsewhere}]},
+            ]})
+            .to_string();
+            std::fs::write(&file, &text).unwrap();
+
+            let sessions = t.set.list().await.sessions;
+            let board_of = |sid: &str| {
+                let s = sessions.iter().find(|s| s.session_id == sid).unwrap();
+                serde_json::to_value(s).unwrap().get("board").cloned()
+            };
+            let version = &crate::release::sha256_hex(text.as_bytes())[..16];
+            assert_eq!(
+                board_of(SA),
+                Some(serde_json::json!({
+                    "title": "shop", "waiting": 1, "asks": "Like this?", "version": version, "path": file, "live": true
+                }))
+            );
+            assert_eq!(board_of(SB), None);
+
+            let read = |path: &Path, sid: &str| Command::ReadFile {
+                path: path.to_string_lossy().into_owned(),
+                session_id: Some(sid.into()),
+                offset: None,
+                len: None,
+            };
+            let got = handle(&t.cfg, &t.set, &read(&file, SA)).await.unwrap();
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD.decode(got.data.unwrap());
+            assert_eq!(data.unwrap(), text.as_bytes());
+            // The session of another profile has no part in it.
+            assert!(handle(&t.cfg, &t.set, &read(&file, SB)).await.is_err());
+            // A picture in the repo the session works in, hidden folder and all.
+            assert!(
+                handle(&t.cfg, &t.set, &read(&picture, SA))
+                    .await
+                    .unwrap()
+                    .ok
+            );
+            // One elsewhere counts as named, for that session only. (Whether the place is one
+            // that opens depends on where this test's folder is: `agent::files` tests that.)
+            let named = |path: PathBuf, sid: &'static str| {
+                let t = &t;
+                async move {
+                    match handle(&t.cfg, &t.set, &read(&path, sid)).await {
+                        Ok(r) => r.ok,
+                        Err(e) => !format!("{e:#}").contains("is not referenced by this session"),
+                    }
+                }
+            };
+            assert!(named(elsewhere.clone(), SA).await);
+            assert!(!named(elsewhere.clone(), SB).await);
+            assert!(!named(elsewhere.with_file_name("3.png"), SA).await);
         }
 
         #[tokio::test]
@@ -6622,11 +6729,129 @@ esac
                 from_name: "remote".into(),
                 hop: 1,
                 line: "{}".into(),
+                wakes: false,
             };
             run(cfg, "cmd-2", deliver).await;
             let r = results.lock().unwrap()[1].clone();
             assert_eq!(r["ok"], false);
             assert!(r["error"].as_str().unwrap().contains("messages"), "{r}");
+        }
+
+        /// A command, run as one handed out by the server.
+        async fn run_one(
+            f: &FakeProfiles,
+            set: &Arc<ProfileSet>,
+            server: &str,
+            (id, command): (&str, Command),
+        ) {
+            let cfg = f.cfg();
+            let link = link_to(server.to_owned());
+            let moves = Arc::new(crate::fleet::agent::moves::Moves::load(
+                &state_dir(&cfg),
+                Arc::new(crate::fleet::agent::update::Shared::default()),
+            ));
+            let resend = Arc::new(Notify::new());
+            let mctx = move_ctx(&cfg, set, &link, &moves, &resend, &state_dir(&cfg));
+            execute(
+                &cfg,
+                set,
+                &link,
+                QueuedCommand {
+                    id: id.into(),
+                    command,
+                },
+                &ClientRefs::default(),
+                &Ledger::new(&f.root().join("fleet")),
+                &PortWatch::default(),
+                &Arc::new(mctx),
+                None,
+            )
+            .await;
+        }
+
+        /// What ends a session's process, or takes it elsewhere, first lets the hooks beside its
+        /// prompts go.
+        #[tokio::test]
+        async fn what_ends_a_session_lets_its_prompts_go() {
+            // Moves are marked for the whole process.
+            const SID: &str = "lets-its-prompts-go";
+            let (server, _) = serve("/fleet/v1/commands/{id}/result", vec![]).await;
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let set = Arc::new(f.set());
+            let command = |mut v: serde_json::Value| -> Command {
+                v["session_id"] = SID.into();
+                serde_json::from_value(v).unwrap()
+            };
+            for (v, goes) in [
+                (serde_json::json!({"kind": "stop"}), true),
+                (serde_json::json!({"kind": "remove"}), true),
+                (serde_json::json!({"kind": "respawn"}), true),
+                (
+                    serde_json::json!({"kind": "set_model", "model": "opus"}),
+                    true,
+                ),
+                (
+                    serde_json::json!({"kind": "rewind", "message_uuid": "m1", "mode": "both"}),
+                    true,
+                ),
+                (
+                    serde_json::json!({"kind": "rewind", "message_uuid": "m1", "mode": "both", "dry_run": true}),
+                    false,
+                ),
+                (
+                    serde_json::json!({"kind": "move_start", "move_id": "mv1", "to": "mini-1"}),
+                    true,
+                ),
+                (serde_json::json!({"kind": "prompts"}), false),
+                (serde_json::json!({"kind": "reply", "text": "hi"}), false),
+            ] {
+                set.prompts().let_go(SID, false);
+                for (session, unseen) in [(SID, true), (SID, false), ("s2", true)] {
+                    set.prompts().hold(session, unseen);
+                }
+                let id = v.to_string();
+                run_one(&f, &set, &server, (&id, command(v))).await;
+                let left = set.prompts().list(SID).len();
+                assert_eq!(left, if goes { 0 } else { 2 }, "{id}");
+                assert!(
+                    !set.prompts().list("s2").is_empty(),
+                    "another session: {id}"
+                );
+            }
+            crate::fleet::claude::lock::clear_moving(SID);
+        }
+
+        /// Handed out again, an answer is not given again: another prompt may be there by now.
+        #[tokio::test]
+        async fn an_answer_to_a_prompt_runs_once() {
+            use crate::fleet::claude::lock;
+            use crate::fleet::proto::{MOVED_ON, STOPPED_FOR_MOVE};
+            // Moves are marked for the whole process.
+            const SID: &str = "a77ac422-0000-0000-0000-000000000001";
+            let (server, results) = serve("/fleet/v1/commands/{id}/result", vec![]).await;
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let cwd = f.root().to_string_lossy().into_owned();
+            f.sessions(0, &[("a77ac422", SID, &cwd)]);
+            let set = Arc::new(f.set());
+            let answer = || Command::AnswerPrompt {
+                session_id: SID.into(),
+                prompt: "p1".into(),
+                digest: "d".into(),
+                allow: true,
+                words: None,
+            };
+            run_one(&f, &set, &server, ("cmd-1", answer())).await;
+            // It would come to something else now.
+            lock::set_moving(SID, "mini-1");
+            lock::set_move_stopped(SID);
+            for id in ["cmd-1", "cmd-2"] {
+                run_one(&f, &set, &server, (id, answer())).await;
+            }
+            lock::clear_moving(SID);
+            let results = results.lock().unwrap();
+            let said: Vec<_> = results.iter().map(|r| r["error"].as_str()).collect();
+            let (first, now) = (Some(MOVED_ON), Some(STOPPED_FOR_MOVE));
+            assert_eq!(said, [first, first, now]);
         }
 
         fn ledger_has(dir: &Path, id: &str) -> bool {
@@ -6718,9 +6943,7 @@ esac
             assert!(last_relay_error(&dir.path().join("peers-error.json"))
                 .is_some_and(|e| e.contains("timed out")));
 
-            let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = closed.local_addr().unwrap().port();
-            drop(closed);
+            let port = crate::test_ports::reserve();
             let gone = HttpRelay::new(
                 link_to(format!("http://127.0.0.1:{port}")),
                 dir.path().join("peers-error.json"),
@@ -6755,5 +6978,49 @@ esac
         );
         assert_eq!(parse_version("2.1.333").as_deref(), Some("2.1.333"));
         assert_eq!(parse_version(" \n"), None);
+    }
+
+    /// One the server doesn't take doesn't hold up the next, and isn't sent twice.
+    #[tokio::test]
+    async fn prompts_to_count_are_sent_once_each() {
+        use axum::http::StatusCode;
+        let got: Arc<std::sync::Mutex<Vec<PromptCounted>>> = Arc::default();
+        let app = {
+            let got = got.clone();
+            let take = move |axum::Json(c): axum::Json<PromptCounted>| async move {
+                let mut got = got.lock().unwrap();
+                got.push(c);
+                match got.len() {
+                    1 => StatusCode::NOT_FOUND,
+                    _ => StatusCode::NO_CONTENT,
+                }
+            };
+            axum::Router::new().route("/fleet/v1/prompts/counted", axum::routing::post(take))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let _server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (to, from) = tokio::sync::mpsc::channel(9);
+        let sent: Vec<PromptCounted> = ["s1", "s2"]
+            .map(|s| PromptCounted {
+                session_id: s.into(),
+                kind: Default::default(),
+                allowed: None,
+            })
+            .into();
+        for c in &sent {
+            to.send(c.clone()).await.unwrap();
+        }
+        let link = Link::plain(&url, "t");
+        let all = async {
+            while got.lock().unwrap().len() < sent.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            () = count_prompts(&link, from) => unreachable!(),
+            () = all => {}
+        }
+        assert_eq!(*got.lock().unwrap(), sent);
     }
 }

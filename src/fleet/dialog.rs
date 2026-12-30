@@ -11,10 +11,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::claude::peek::HIDDEN;
+use super::looks::unseen;
 
 /// The tool whose dialog this is, and the hook that answers it beside the open dialog.
 pub const TOOL: &str = "AskUserQuestion";
 pub const EVENT: &str = "PermissionRequest";
+
+/// How Claude Code puts an open dialog in what a session `needs`: the question and its options
+/// follow.
+pub const LINE: &str = "answer:";
+
+pub fn is_line(needs: &str) -> bool {
+    needs.trim_start().starts_with(LINE)
+}
 
 /// The answer to one question of a dialog. A question that is skipped has none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +42,43 @@ pub struct DialogAnswer {
     pub note: Option<String>,
 }
 
+/// `text` as the answer to `q`: the options it names, where it is nothing but them (several with
+/// `, ` between them where the question takes that), else the owner's words, after any such options.
+pub fn from_text(q: &Question, text: &str) -> DialogAnswer {
+    let mut rest = text.trim();
+    let mut picked: Vec<String> = Vec::new();
+    while !rest.is_empty() {
+        let fits = |label: &str| {
+            let after = rest.strip_prefix(label).filter(|_| !label.is_empty())?;
+            match after.strip_prefix(", ") {
+                Some(more) if q.multi_select => Some(more.trim_start()),
+                _ => after.is_empty().then_some(""),
+            }
+        };
+        let labels = q.options.iter().map(|o| o.label.as_str());
+        let named = labels.filter(|l| !picked.iter().any(|p| p == l));
+        // The longest: one label can be the start of another.
+        let Some((label, more)) = named
+            .filter_map(|l| Some((l, fits(l)?)))
+            .max_by_key(|(l, _)| l.len())
+        else {
+            break;
+        };
+        picked.push(label.to_owned());
+        rest = more;
+    }
+    DialogAnswer {
+        question: q.question.clone(),
+        picked,
+        words: (!rest.is_empty()).then(|| rest.to_owned()),
+        note: None,
+    }
+}
+
+/// Not one that only holds what shows as nothing, such as a zero-width space.
 fn said(text: &Option<String>) -> Option<&str> {
-    text.as_deref().map(str::trim).filter(|t| !t.is_empty())
+    let shows = |c: char| !c.is_whitespace() && !c.is_control() && !unseen(c);
+    (text.as_deref().map(str::trim)).filter(|t| t.chars().any(shows))
 }
 
 impl DialogAnswer {
@@ -88,6 +132,12 @@ pub fn options_apart(raw: &Value, shown: &[Question]) -> bool {
 /// in, so it is no answer in a message.
 pub fn picks_hidden(answers: &[DialogAnswer]) -> bool {
     (answers.iter().flat_map(|a| &a.picked)).any(|l| l.contains(HIDDEN))
+}
+
+/// Whether something of what the dialog asks is hidden from a view.
+pub fn hides(questions: &[Question]) -> bool {
+    let hidden = |t: &str| t.contains(HIDDEN);
+    (questions.iter()).any(|q| hidden(&q.question) || q.options.iter().any(|o| hidden(&o.label)))
 }
 
 /// Which question each of `answers` is for and which options it picks, by their places. Says what
@@ -250,6 +300,30 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn a_text_is_the_options_it_names_or_words() {
+        let one = q("Which color?", "Color", false, &["Red", "Red, dark"]);
+        let many = q("Which fruits?", "Fruits", true, &["Apple", "Plum"]);
+        for (q, text, picked, words) in [
+            (&one, " Red ", vec!["Red"], None),
+            (&one, "Red, dark", vec!["Red, dark"], None),
+            (&one, "Red, but light", vec![], Some("Red, but light")),
+            (&one, "Reddish", vec![], Some("Reddish")),
+            (&many, "Plum, Apple", vec!["Plum", "Apple"], None),
+            (&many, "Plum, a ripe one", vec!["Plum"], Some("a ripe one")),
+            (&many, "Plum, Plum", vec!["Plum"], Some("Plum")),
+            (&many, "None", vec![], Some("None")),
+        ] {
+            let a = from_text(q, text);
+            let got: Vec<&str> = a.picked.iter().map(String::as_str).collect();
+            assert_eq!((got, a.words()), (picked, words), "{text}");
+            assert_eq!(
+                places(std::slice::from_ref(q), &[a]).map(|p| p.len()),
+                Ok(1)
+            );
+        }
+    }
+
     fn raw(questions: &[Question]) -> Value {
         let one = |q: &Question| {
             let options: Vec<Value> = q
@@ -311,6 +385,18 @@ mod tests {
         let updated = &out["hookSpecificOutput"]["decision"]["updatedInput"];
         assert_eq!(updated["answers"], json!({"Which size?": "M"}));
         assert!(updated.get("annotations").is_none());
+    }
+
+    #[test]
+    fn words_that_show_nothing_are_no_answer() {
+        let nothing = Some("\u{200b} \u{feff}\u{2060}");
+        let e = places(&dialog(), &[a("Which color?", &[], nothing, None)]).unwrap_err();
+        assert!(e.contains("a pick or words"), "{e}");
+        let picked = a("Which color?", &["Red"], nothing, nothing);
+        assert_eq!((picked.words(), picked.note()), (None, None));
+        // Beside something that shows they stay.
+        let joined = a("Which color?", &[], Some("👩\u{200d}💻"), None);
+        assert_eq!(joined.words(), Some("👩\u{200d}💻"));
     }
 
     #[test]
