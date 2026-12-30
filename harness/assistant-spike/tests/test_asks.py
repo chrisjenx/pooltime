@@ -207,6 +207,16 @@ esac
         self.s.owner_said(rid, "look", "Yes, merge A")
         self.assertTrue(self.passed_look(rid))
 
+    def test_a_request_noted_while_the_session_still_asked_counts(self):
+        rid, qid = self.pressed_in_a_session()
+        with self.at(2050):
+            noted = self.s.change("added", lambda d: self.s.new(d, {"title": "Noted late", "words": "late", "own": True}))["id"]
+            self.its(noted, "cart")
+        with self.at(2100):
+            self.s.answered(qid, "Yes, merge A (Recommended)")
+        self.s.owner_answered(noted, "look", qid)
+        self.assertTrue(self.passed_look(noted))
+
     def refused(self, rid, qid):
         for words in ("Yes, merge A (Recommended)", f"{qid}: 1"):
             with self.assertRaisesRegex(Refused, "no such words"):
@@ -237,7 +247,8 @@ esac
 
     def test_only_for_the_request_of_the_session_that_asked(self):
         rid, qid = self.pressed_in_a_session()
-        self.s.answered(qid, "Yes, merge A (Recommended)")
+        with self.at(2100):
+            self.s.answered(qid, "Yes, merge A (Recommended)")
         with self.at(1500):
             other = self.s.change("added", lambda d: self.s.new(d, {"title": "Other", "words": "other", "own": True}))["id"]
             self.its(other, "cart")
@@ -249,7 +260,7 @@ esac
         self.refused(other, qid)
         with self.at(2500):
             later = self.s.change("added", lambda d: self.s.new(d, {"title": "Later", "words": "later", "own": True}))["id"]
-            self.its(later, "cart")  # did not exist yet when it asked
+            self.its(later, "cart")  # did not exist yet when they answered
         self.refused(later, qid)
         marked = lambda for_: self.s.write("questions.json", [{**q, "for": for_} for q in self.s.read("questions.json", [])])  # noqa: E731
         marked(rid)

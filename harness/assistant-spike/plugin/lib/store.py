@@ -357,12 +357,12 @@ class Store:
 
     def of_its_session(self, q, request):
         """Whether the session that asked has the request, or had it when it asked: one that has done its job is taken off. A question
-        that says which requests it is for is for those only, and none is for a request the owner made after it."""
+        that says which requests it is for is for those only, and no answer is for a request made after it was given."""
         if q["who"] == "assistant":
             return False
         if about(q):
             return request["id"] in about(q)
-        if q["at"] < request["asked_at"]:
+        if q["answered_at"] < request["asked_at"]:
             return False
         if q["who"] in request["who"]:
             return True
