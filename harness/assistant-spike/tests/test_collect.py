@@ -582,7 +582,7 @@ class Collect(unittest.TestCase):
         self.assertEqual(q["page"]["pictures"], 2)
         with open(q["page"]["path"]) as f:
             page = f.read()
-        for words in ("Which way?", "<h2>Way A</h2>", "Two &lt;ways&gt;: Way A and Way B", "cart"):
+        for words in ("Which way?", "<div class=dim>Way A</div>", 'Two &lt;ways&gt;: <a href="1.png"><b>Way A</b></a> and <a href="2.png">Way B</a>', "cart"):
             self.assertIn(words, page)
         self.assertNotIn("Old", page)
         with open(os.path.join(os.path.dirname(q["page"]["path"]), "2.png"), "rb") as f:

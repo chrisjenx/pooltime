@@ -4,11 +4,15 @@ import base64, html, os, re, shutil, time
 
 from collect import run_on
 from store import Refused, now
+from words import Page, question
 
-CSS = """body{margin:0;background:#16171d;color:#ddd;font:17px/1.5 -apple-system,system-ui,sans-serif}main{max-width:1100px;margin:auto;padding:24px}
-h1{font-size:24px;line-height:1.3;margin:0 0 12px}h2{font-size:18px;margin:36px 0 8px}ol{padding-left:24px}li{margin:4px 0}.pick{color:#7d7}
-.dim{color:#999;font-size:15px}img,video{max-width:100%;max-height:90vh;border-radius:6px;background:#fff}blockquote{border-left:3px solid #fd7;margin:8px 0;padding:2px 14px}
-pre{white-space:pre-wrap;font:inherit;border-left:3px solid #444;padding:2px 14px;margin:8px 0}a{color:#7bf}"""
+CSS = """body{margin:0;background:#16171d;color:#ddd;font:17px/1.5 -apple-system,system-ui,sans-serif;overflow-wrap:anywhere}main{max-width:680px;margin:auto;padding:24px 16px 48px}
+h2{font-size:19px;margin:40px 0 8px;padding-top:20px;border-top:1px solid #333}h3{font-size:17px;margin:24px 0 4px}p,ul,ol,pre,.table,.pics{margin:12px 0}ul,ol{padding-left:24px}li{margin:6px 0}li>ul,li>ol{margin:0}
+b{color:#fff}hr{border:0;border-top:1px solid #333}.dim{color:#999;font-size:15px}.point{display:flex;gap:8px}.point span{flex:none}.choices{margin-top:20px}.choices li{margin:12px 0}.pick{color:#7d7}code,pre{font:15px/1.5 ui-monospace,Menlo,monospace;background:#262830;border-radius:4px}
+code{padding:1px 4px}pre{white-space:pre-wrap;padding:10px 12px}blockquote{border-left:3px solid #fd7;margin:8px 0;padding:0 14px}a{color:#7bf}.table{overflow-x:auto}table{border-collapse:collapse}
+th,td{text-align:left;vertical-align:top;padding:6px 12px 6px 0;border-bottom:1px solid #333;overflow-wrap:normal}th{color:#999;font-weight:600}
+.pics{display:flex;flex-wrap:wrap;gap:16px}figure{margin:0;flex:0 1 auto;max-width:100%}.pics figure:not(:only-child){max-width:calc(50% - 8px)}img,video{display:block;max-width:100%;max-height:70vh;border-radius:6px;background:#fff}
+@media(max-width:560px){body{font-size:16px}.pics figure:not(:only-child){max-width:100%}}"""
 MOST = 12
 
 
@@ -48,39 +52,46 @@ def page(store, q, items, wrote="", links=()):
     shutil.rmtree(new, ignore_errors=True)
     os.makedirs(new)
     e, out, missing, shown_as = html.escape, [], [], []
-    who = "" if q["who"] == "assistant" else f" · asked by {q['who']}"
-    out.append(f"<h1>{e(q['text'])}</h1>")
+    out.append(f"<p class=dim>{e(q['who'])} asked · {day(q['at'])}</p>" if q["who"] != "assistant" else f"<p class=dim>{day(q['at'])}</p>")
+    out.append(question(q["text"]))
     if q["options"]:
-        more = {o["label"]: o for o in q.get("told", [])}
-        out.append("<ol>" + "".join(f"<li{' class=pick' if q.get('pick') == n else ''}>{e(o)}{' ✦' if q.get('pick') == n else ''}"
-                                    f"<div class=dim>{e(more.get(o, {}).get('description') or '')}</div></li>" for n, o in enumerate(q["options"], 1)) + "</ol>")
+        more = {o["label"]: o for o in q.get("told") or []}
+        out.append("<ol class=choices>" + "".join(f"<li><span{' class=pick' if q.get('pick') == n else ''}>{e(plain(o))}{' ✦ my pick' if q.get('pick') == n else ''}</span>"
+                                                  f"<div class=dim>{e(more.get(o, {}).get('description') or '')}</div></li>" for n, o in enumerate(q["options"], 1)) + "</ol>")
     if q.get("command"):
         out.append(f"<p>In Terminal, on {e(q['command']['on'])}:</p><pre>{e(q['command']['text'])}</pre>")
     if q.get("why"):
         out.append(f"<p>✦ {e(q['why'])}</p>")
-    out.append(f"<p class=dim>{day(q['at'])}{e(who)}</p>")
+    figures = {}
     for n, item in enumerate(items, 1):
         got = files[item["machine"], item["path"]]
-        out.append(f"<h2>{e(item.get('caption') or os.path.basename(item['path']))}</h2>")
+        caption, name, figure = f"<div class=dim>{e(item.get('caption') or os.path.basename(item['path']))}</div>", "", []
         if isinstance(got, str):
             missing.append(f"{item['path']}: {got}")
-            out.append(f"<p class=dim>Not here: {e(got)}</p>")
+            figure.append(f"{caption}<div class=dim>Not here: {e(got)}</div>")
         else:
             name = f"{n}{os.path.splitext(item['path'])[1].lower()}"
             with open(os.path.join(new, name), "wb") as f:
                 f.write(got)
             shown_as.append({"path": os.path.join(folder, name), "caption": item.get("caption") or "", "said": item.get("said") or ""})
             shown = f"<video controls src={name}></video>" if name.endswith(".mp4") else f"<img src={name}>" if not name.endswith((".pdf", ".html")) else "Open the page" if name.endswith(".html") else "Open the document"
-            out.append(f"<a href={name}>{shown}</a>")
+            figure.append(f"<a href={name}>{shown}</a>{caption}")
             for gone in lacking[item["machine"], item["path"]]:
                 missing.append(f"{item['path']}: the owner can't see {gone} in it. Give the pictures themselves with --show.")
-                out.append(f"<p class=dim>Not in the page: {e(gone)}</p>")
-        if item.get("session"):
-            out.append(f"<div class=dim>{e(item['session'])}{', ' + day(item['at']) if item.get('at') else ''}</div>")
+                figure.append(f"<div class=dim>Not in the page: {e(gone)}</div>")
+        shown_by = [x for x in (item.get("session") if item.get("session") != q["who"] else "", day(item.get("at"))) if x]
+        if shown_by:
+            figure.append(f"<div class=dim>{e(', '.join(shown_by))}</div>")
         if item.get("said"):
-            out.append(f"<blockquote>You: {e(item['said'])}</blockquote>")
+            figure.append(f"<blockquote>You: {e(item['said'])}</blockquote>")
+        figures.setdefault(item["path"], (name, f"<figure>{''.join(figure)}</figure>"))
+    text = Page(figures.get)
+    written = text.draw(wrote if len(wrote) < 3000 else f"…{wrote}") if wrote else ""
+    apart = [f for path, (_, f) in figures.items() if path not in text.used]
+    if apart:
+        out.append(f"<div class=pics>{''.join(apart)}</div>")
     if wrote:
-        out.append(f"<h2>What {e(q['who'])} wrote</h2><pre>{e(plain(wrote))}</pre>")
+        out.append(f"<h2>What {e(q['who'])} wrote</h2>{written}")
     if links:
         out.append("<h2>More</h2><ul>" + "".join(f"<li><a href=\"{e(u, quote=True)}\">{e(u)}</a></li>" for u in links if re.match(r"https?://", u)) + "</ul>")
     with open(os.path.join(new, "index.html"), "w", encoding="utf-8", errors="replace") as f:
@@ -90,8 +101,8 @@ def page(store, q, items, wrote="", links=()):
     return {"path": os.path.join(folder, "index.html"), "pictures": len(shown_as), "shown": shown_as, "items": items, "at": now()}, missing
 
 
-def plain(text):
-    return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text).replace("**", "")
+def plain(option):
+    return re.sub(r"\s*\(recommended\)", "", option, flags=re.I)
 
 
 def attach(store, qid, items, wrote="", links=()):

@@ -49,7 +49,7 @@ class Pane(unittest.TestCase):
         self.s.ask("What may it cost?", ["A (Recommended)", "B"], who="check", key="c3:unwritten-1:0", more={"stuck": True, "there": True})
         rows = screen(self.s, 80, opened=[])
         said = text(rows)
-        for words in ("What may it cost?", "• A", "• B", "can't pick this one here", "open check"):
+        for words in ("What may it cost?", "•  A", "•  B", "can't pick this one here", "open check"):
             self.assertIn(words, said)
         self.assertNotIn("own words", said)
         self.assertNotIn("1-", said)
@@ -260,6 +260,52 @@ class Pane(unittest.TestCase):
         self.assertIsNone(self.s.current())  # they closed all: nothing opens by itself
         self.s.looks_anew()
         self.assertEqual(self.s.current()["id"], "Q1")
+
+    def test_a_question_stands_there_as_it_was_written(self):
+        said = ("Almost there: one wrong setting. \"Denver\" arrives as \"Dnv\".\n\nOpen the rule and set these three fields:\n1. Method: Remove\n"
+                "2. Data Type: Anything (it seems to be on \"Regex matches\" now; the pattern field then disappears)\n3. Source, only this text: $user.geo.**\nThen Save Rule.\n\n\nDone?")
+        why = "It stays on the launch list, and the city stays half readable until you have changed it there."
+        self.s.ask(said, ["Changed it", "Not now"], who="rule", key="c:toolu_1:0", more={"told": [{"label": "Changed it", "description": ""}, {"label": "Not now", "description": why}]})
+        for columns in (24, 34, 70, 100):
+            seen = screen(self.s, columns)
+            rows = text(seen).split("\n")
+            self.assertTrue(all(width(r) <= columns for r in rows), rows)
+            whole = " ".join(text(seen).split()).replace(" 0m ", " ")  # its age stands beside the first row
+            for words in (*said.split("\n"), why):
+                self.assertIn(" ".join(words.split()), whole)
+            for words in ("1. Method:", "2. Data", "3. Source", "Then Save", "Done?"):
+                self.assertTrue(any(r.startswith("    " + words) for r in rows), (words, rows))
+            self.assertEqual([x["t"] for r in seen for x in r["p"] if x.get("b") and x["t"].startswith(("Almost", "Done", "1."))], ["Done?"])
+        rows = text(screen(self.s, 70)).split("\n")
+        self.assertEqual(rows[rows.index("    Done?") - 1], "")
+        self.assertTrue(rows[next(n for n, r in enumerate(rows) if "2. Data" in r) + 1].startswith("       now; "))
+        self.assertEqual([r.get("press") for r in screen(self.s, 70) if "launch list" in text([r])], [None])
+
+    def test_a_question_taller_than_the_pane_opens_with_its_start_and_what_it_asks(self):
+        text_of = "It is ready.\n\n" + "\n".join(f"{n}. Point {n}" for n in range(1, 31)) + "\n\nSend it?"
+        self.s.ask(text_of, ["Yes", "No"])
+        self.assertIn("30. Point 30", text(screen(self.s, 70, rows=60)))
+        seen = screen(self.s, 70, rows=30)
+        self.assertNotIn("Point 30", text(seen))
+        for words in ("It is ready.", "▸ Show all of it (30 more lines)", "Send it?"):
+            self.assertIn(words, text(seen))
+        asked = self.s.read("questions.json", [])
+        asked[0].update(pick=1, why="a reason that comes later " * 5)
+        self.s.write("questions.json", asked)
+        self.assertEqual(sum("Show all" in text([r]) for r in screen(self.s, 70, rows=40)), 0)  # what comes in later folds nothing
+        self.assertEqual([r["press"]["open"] for r in seen if "Show all" in text([r])], ["whole:Q1"])
+        seen = text(screen(self.s, 70, ["whole:Q1"], rows=30))
+        self.assertIn("▾ Show less", seen)
+        self.assertEqual(seen.count("Point "), 30)
+        self.assertEqual(seen.count("Send it?"), 1)
+
+    def test_what_comes_later_moves_no_choice(self):
+        self.s.ask("Which?", ["A", "B"], who="cart", key="c:toolu_1:0", more={"about_it": {"wrote": "x", "items": []}})
+        at = lambda: [n for n, r in enumerate(screen(self.s, 70)) if (r.get("press") or {}).get("answer")]  # noqa: E731
+        was, asked = at(), self.s.read("questions.json", [])
+        asked[0].update(pick=2, why="you said so before", page={"path": "/x/index.html", "pictures": 0})
+        self.s.write("questions.json", asked)
+        self.assertEqual(at(), was)
 
     def test_down_is_said(self):
         self.s.write("beat.json", {"at": now() - 400})

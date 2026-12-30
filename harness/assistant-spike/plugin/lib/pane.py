@@ -1,15 +1,12 @@
 """What the pane shows, as lines of coloured pieces for a given width. All of the layout is here, so it can be tested."""
-import os, re, time, unicodedata
+import os, re, time
 from urllib.parse import quote
 
 from store import DONE_FOR, UNSORTED_AMBER, about, now
+from words import asking, rows as laid, tidy, width
 
 AMBER, GREEN, RED = "warning", "success", "error"
 MARK = {"check": "●", "owner": "●", "session": "◐"}
-
-
-def width(text):
-    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
 
 
 def cut(text, most):
@@ -272,22 +269,21 @@ class Pane:
     def question(self, q, whole):
         """`?` and one line for each; the one they are at, and those they opened, with all it takes to answer."""
         who, first, c = q["who"] if q["who"] != "assistant" else "", bool(self.at) and q["id"] == self.at["id"], self.columns
-        text = " ".join(q["text"].split())
-        ask, rest = (text[:text.index("?") + 1], text[text.index("?") + 1:].strip()) if "?" in text else (text, "")
         there = f"in {cut(who, 20)} " if who and self.wide and not whole else ""
-        rows = wrap(ask, c - 9 - width(there), 6 if whole else 1 if self.wide else 2)
-        out = [line(*between([p("  ✓ ", GREEN) if q.get("held") else p("  ? ", AMBER, bold=True), p(rows[0] if rows else "", bold=whole)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **(({"turn": q["id"], "here": 1} if q.get("there") else {}) if first else {"open": f"held:{q['id']}"} if q.get("held") else {"turn": q["id"]}))]  # the one they are at is no stop, but where none of its choices is one
-        out += [line(p("    " + r, bold=whole)) for r in rows[1:]]
+        if whole:
+            body, choices = self.written(q), self.choices(q, first)
+        else:
+            body = [[(r, False)] for r in wrap(" ".join(q["text"].split()).partition("?")[0] + "?" * ("?" in q["text"]), c - 9 - width(there), 1 if self.wide else 2)]
+        top, *more = body or [[]]
+        out = [line(*between([p("  ✓ ", GREEN) if q.get("held") else p("  ? ", AMBER, bold=True), *(p(t, bold=b) for t, b in top)], [p(there, dim=True), p(age(q["at"]).rjust(4), dim=True)], c), **(({"turn": q["id"], "here": 1} if q.get("there") else {}) if first else {"open": f"held:{q['id']}"} if q.get("held") else {"turn": q["id"]}))]  # the one they are at is no stop, but where none of its choices is one
         if not whole:
-            return out
-        if q.get("held"):  # what they said, before what it was about
+            return out + [line(p("    " + r[0][0])) for r in more]
+        out[0]["top"] = q["id"]  # where reading starts
+        for row in more:
+            out.append(row if isinstance(row, dict) else line(p("    "), *(p(t, bold=b) for t, b in row)) if row else line())
+        out.append(line())
+        if q.get("held"):  # what they said, before the choices
             out += [line(p("    " + r, GREEN)) for r in wrap(f"You: {self.plain(q['held'])}", c - 5, 8)]
-        out += [line(p("    " + r, dim=True)) for r in wrap(rest, c - 5, 8)]  # what a yes means often stands last
-        if q.get("page"):
-            n = q["page"]["pictures"]
-            out.append(line(p("    ▣ " + (f"See {n} picture{'s' * (n > 1)}, and what was said" if n else "Read what was said")), link="file://" + quote(q["page"]["path"])))
-        elif q.get("about_it"):  # its place is kept: the choices would slide down when it comes
-            out.append(line(p("    ▣ " + ("Getting what was said…" if q.get("tries", 0) < 3 else "What was said can't be shown"), dim=True)))
         if q.get("command"):
             run, on = q["command"], q["command"]["on"]
             said = f" (copied {time.strftime('%H:%M' if now() - run['copied'] < 43200 else '%b %d, %H:%M', time.localtime(run['copied']))})" if run.get("copied") else ""
@@ -298,28 +294,59 @@ class Pane:
         if q.get("there"):  # said before the choices: as plain text they look like buttons that don't work
             out += [line(p("    " + r, AMBER)) for r in wrap("You can't pick this one here. Open its session and pick there:", c - 5, 3)]
             out.append(self.door(who or q["who"], "    ", "open "))
-        for n, option in enumerate(q["options"], 1):
-            pick = q.get("pick") == n
-            keyed = first and n < 10 and not q.get("there")  # its key is drawn before it
-            number = "" if keyed else "    ○  "  # numbers stand only where a key takes them
-            option = self.plain(option)
-            pieces = [p(number), p(cut(option, c - (width(number) or 7) - 13), GREEN if pick else None, bold=pick), p("  ✦ my pick" if pick else "", GREEN)]
-            more = option.endswith("…")  # it asks for words of theirs after it: typed, not sent
-            if q.get("there"):  # no press takes it: they pick in the session
-                out.append(line(p("    • "), *pieces[1:]))
-                continue
-            out.append(line(*pieces, **({"fill": f"{q['id']}: {option[:-1]}: "} if more else {"answer": f"{q['id']}: {n}"}), **({"key": str(n)} if keyed else {})))
-        n = len(q["options"]) + 1  # the last choice, as in Claude Code's own questions
-        keyed = first and n < 10
-        if not q.get("there"):
-            out.append(line(p("" if keyed else "    ○  "), p(cut("✎ In my own words" if q["options"] else "✎ Answer in my own words", c - 8)), fill=f"{q['id']}: ", **({"key": str(n)} if keyed else {})))
+        out += [*choices, line()]
         if q.get("why"):
             out += [line(p("    " + r, dim=True)) for r in wrap(("✦ " if q.get("pick") or not q["options"] else "") + q["why"], c - 5, 3)]
+        if q.get("page"):
+            n = q["page"]["pictures"]
+            out.append(line(p("    ▣ " + (f"See {n} picture{'s' * (n > 1)}, and what was said" if n else "Read what was said")), link="file://" + quote(q["page"]["path"])))
+        elif q.get("about_it"):
+            out.append(line(p("    ▣ " + ("Getting what was said…" if q.get("tries", 0) < 3 else "What was said can't be shown"), dim=True)))
         if who and not q.get("there"):
             out.append(self.door(who, "    ", "asked by "))
             if not self.store.answerable(q):
                 out += [line(p("    " + r, dim=True)) for r in wrap(self.late(q), c - 5, 3)]
-        return out + [line()]
+        return out + ([line()] if out[-1]["p"] else [])
+
+    def written(self, q):
+        """The question as it was written, whole. Where it and its choices are taller than the pane, its first part and what it asks, with a row that
+        opens the rest: the choices are in view as it opens, and the middle of a text is no place to start reading."""
+        text = tidy(q["text"])
+        asks = asking(text)
+        body, first = laid(text, self.columns - 9, asks), text.partition("\n\n")[0]
+        short = laid(first, self.columns - 9, asks)
+        apart = asks[0] >= len(first)
+        ask = laid(text[asks[0]:asks[1]], self.columns - 9, (0, asks[1])) if apart and asks[1] else []
+        hidden = sum(bool(r) for r in body) - len(short) - len(ask)
+        # what comes in later, as the reason for a pick, stands under the choices and is not counted: it must not fold what they are reading
+        if len(body) + 1 + len(self.choices(q, True)) <= (self.rows or 45) or hidden < 4:
+            return body
+        if f"whole:{q['id']}" in self.opened:
+            return [*short, line(p("    ▾ Show less", dim=True), open=f"whole:{q['id']}"), *body[len(short):]]
+        return [*short, line(p(f"    ▸ Show all of it ({hidden} more lines)"), open=f"whole:{q['id']}"), *([[]] + ask if ask else [])]
+
+    def choices(self, q, first):
+        """Its choices, each with all of what the session said about it. Only the choice itself takes a press, not the words under it."""
+        out, c = [], self.columns
+        told = {o.get("label"): o.get("description") for o in q.get("told") or []}
+        for n, option in enumerate(q["options"], 1):
+            pick = q.get("pick") == n
+            keyed = first and n < 10 and not q.get("there")  # its key is drawn before it
+            number = "" if keyed else "    ○  "  # numbers stand only where a key takes them
+            means = [line(p("       "), *(p(t, dim=True) for t, _ in r)) for r in laid(tidy(told.get(option)), c - 12) if r]
+            option = self.plain(option)
+            pieces = [p(number), p(cut(option, c - (width(number) or 7) - 13), GREEN if pick else None, bold=pick), p("  ✦ my pick" if pick else "", GREEN)]
+            more = option.endswith("…")  # it asks for words of theirs after it: typed, not sent
+            if q.get("there"):  # no press takes it: they pick in the session
+                out += [line(p("    •  "), *pieces[1:]), *means]
+                continue
+            out.append(line(*pieces, **({"fill": f"{q['id']}: {option[:-1]}: "} if more else {"answer": f"{q['id']}: {n}"}), **({"key": str(n)} if keyed else {})))
+            out += means
+        n = len(q["options"]) + 1  # the last choice, as in Claude Code's own questions
+        keyed = first and n < 10
+        if not q.get("there"):
+            out.append(line(p("" if keyed else "    ○  "), p(cut("✎ In my own words" if q["options"] else "✎ Answer in my own words", c - 8)), fill=f"{q['id']}: ", **({"key": str(n)} if keyed else {})))
+        return out
 
     def late(self, q):
         """Why an answer given here doesn't get there at once."""

@@ -33,7 +33,8 @@ const reach = (lines: Line[]) => {
   return { stops: presses.map(keyOf), first: first && keyOf(first), last: keyed.length ? keyOf(keyed[keyed.length - 1]!) : undefined }
 }
 
-const see = ($: EngineInterface, to: 'start' | 'end' | { key: string }) => $.ui.scroll({ to, in: PANE }).catch(() => {})
+const see = ($: EngineInterface, to: 'start' | 'end' | { key: string }, block?: 'start') => $.ui.scroll({ to, in: PANE, block }).catch(() => {})
+const topOf = (line?: Line) => line && (line.press ? keyOf(line.press) : `top-${line.top}`)
 const move = async ($: EngineInterface, key: string) => {
   ring = key
   await $.ui.focus({ requestId: PANE, key }).catch(() => {})
@@ -42,11 +43,16 @@ const move = async ($: EngineInterface, key: string) => {
   })
 }
 
-// They came in, opened a question or answered one: the ring goes to the first choice of the one that is open now, with all of its choices in view.
+// They came in, opened a question or answered one: the ring goes to the first choice of the one that is open now, with all of its choices
+// in view, and the start of its text too where both have room.
 const toStart = async ($: EngineInterface) => {
-  const { first, last } = reach((await read($, shown)).lines)
+  const { lines } = await read($, shown)
+  const { first, last } = reach(lines)
   if (!first) return
   await move($, first)
+  const its = lines.slice(0, lines.findIndex(l => l.press && keyOf(l.press) === first) + 1).filter(l => l.top)
+  const top = topOf(its[its.length - 1])
+  if (top) await see($, { key: top })
   if (last) await see($, { key: last })
   await see($, { key: first })
 }
@@ -251,6 +257,10 @@ export const register: Register = on => {
           opened: was.opened.includes(id) ? was.opened.filter(o => o !== id) : [...was.opened, id],
         }))
         await load($)
+        if (id.startsWith('whole:')) {
+          const top = topOf((await read($, shown)).lines.find(l => l.top === id.slice(6)))
+          if (top) await see($, { key: top }, 'start') // all of a long question: read from its first row
+        }
       } else if (what.fill) {
         const draft = (await $.prompt.read()).text // what the person had typed stays, after it
         await $.prompt.fill({ text: what.fill + draft.replace(/^Q\d+: /, '') })
@@ -285,7 +295,12 @@ export const register: Register = on => {
                 <Link href={what.link}>{pieces}</Link>
               </Box>
             )
-          if (!what) return <Box flexDirection="row">{pieces}</Box>
+          if (!what)
+            return (
+              <Box key={line.top && topOf(line)} flexDirection="row">
+                {pieces}
+              </Box>
+            )
           if (what.key)
             return (
               <Box key={`row-${what.key}`} flexDirection="row">
