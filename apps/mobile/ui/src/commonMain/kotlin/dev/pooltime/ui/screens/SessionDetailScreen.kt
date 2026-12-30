@@ -326,7 +326,7 @@ fun SessionDetailScreen(
     }
     // One in a question that another session asks is on that one's machine.
     val asker = board.asker
-    val questionLinks = remember(links, asker?.sessionId, asker?.machine, asker?.cwd, asker?.projectDir) {
+    val questionLinks = remember(links, s?.board?.path, asker?.sessionId, asker?.machine, asker?.cwd, asker?.projectDir) {
         if (asker == null) links else linksTo { ref -> s?.let { questionFile(ref, it, asker) } }
     }
     fun fieldValue(): TextFieldValue {
