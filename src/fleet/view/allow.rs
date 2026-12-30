@@ -1541,6 +1541,7 @@ impl App {
             open && !a.sent() && Some(&a.id) == its.as_ref()
         });
         if !same {
+            self.ask_leave();
             let s = self.selected_session();
             self.ask = s.zip(its).map(|(s, id)| Ask::new(s, id, None));
         }
@@ -1557,6 +1558,13 @@ impl App {
     /// Whether an answer to the prompt `id` is on its way: it is not offered again until that is told.
     fn ask_going(&self, id: &str) -> bool {
         self.ask_flying.contains(id)
+    }
+
+    /// Take the box away. One with an answer on its way is kept for as long as that is.
+    pub(super) fn ask_leave(&mut self) {
+        if let Some(ask) = self.ask.take().filter(Ask::sent) {
+            self.ask_left.insert(ask.id.clone(), ask);
+        }
     }
 
     /// Step in from the list. Where all of the call was on the screen for long enough, the next key can
@@ -1603,7 +1611,7 @@ impl App {
             }
         }
         if self.mode == ViewMode::Machines {
-            self.ask = None;
+            self.ask_leave();
             return;
         }
         let queue = self.ask_queue();
@@ -1616,7 +1624,15 @@ impl App {
                 let its = queue.iter().find(|(q, p)| q == id && !self.ask_going(p));
                 its.map(|(_, p)| p.clone())
             };
-            self.ask = s.and_then(|s| Some(Ask::new(s, its(&s)?, None)));
+            let new = s.and_then(|s| Some(Ask::new(s, its(&s)?, None)));
+            let on = s.map(|s| s.info.session_id.clone());
+            // The one with the answer on its way again, and no place for a reply: typed words could
+            // answer the prompt.
+            let left = |(s, id): &&(String, String)| {
+                Some(s) == on.as_ref() && self.ask_left.contains_key(id)
+            };
+            let left = queue.iter().find(left).map(|(_, id)| id.clone());
+            self.ask = new.or_else(|| self.ask_left.remove(&left?));
         }
         let may_count = self.ask.as_ref().is_some_and(|a| self.ask_may_count(&a.id));
         let machine = self.ask.as_ref().map(|a| a.machine.as_str());
@@ -1750,6 +1766,7 @@ impl App {
     /// What came of the answer to the prompt `id` of the session `name`.
     pub fn ask_answered(&mut self, a: &Answer, name: &str, outcome: Outcome, now: Instant) {
         self.ask_flying.remove(&a.id);
+        self.ask_left.remove(&a.id);
         let here = self.ask.as_ref().is_some_and(|x| x.id == a.id && x.sent());
         let machine = self.ask_session(&a.session).map(|s| s.machine.clone());
         let machine = machine.or_else(|| self.ask.as_ref().map(|x| x.machine.clone()));

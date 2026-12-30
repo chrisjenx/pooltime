@@ -2297,7 +2297,21 @@ fn a_prompt_is_not_offered_again_while_its_answer_is_on_its_way() {
         (r, a)
     };
     let (mut r, a) = sent(snap());
-    assert!(r.app.peek && r.app.ask.is_none(), "{}", r.screen());
+    // The box as it was left, and nothing that is typed there goes to the session.
+    assert!(r.has("Allow once  sent…"), "{}", r.screen());
+    assert_eq!(r.app.ask_wanted(r.now), None);
+    for sent in r.types("no, wait\n", Some(700)) {
+        assert_eq!(sent, Action::None);
+    }
+    assert!(r.app.paste("no, wait", r.now) == Action::None && r.app.reply.is_empty());
+    assert_eq!(r.key(KeyCode::Enter), Action::None);
+    assert!(r.has("Allow once  sent…"), "{}", r.screen());
+    // Also where a link leads there.
+    let from = r.app.snap.sessions[1].clone();
+    let end = super::super::relay::End::Open("cards".into());
+    r.app.follow(&from, &end, Vec::new());
+    assert_eq!(r.app.open_linked(r.now), Action::None);
+    assert!(r.has("Allow once  sent…"), "{}", r.screen());
     // Nor after the answer to another.
     r.key(KeyCode::Esc);
     r.app.select(&RowId::Session("search".into()));

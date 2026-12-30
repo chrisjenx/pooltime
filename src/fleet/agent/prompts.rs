@@ -358,6 +358,8 @@ impl Watch {
             None => d.at.is_some_and(|at| at < self.asked_at),
         };
         rows.done.retain(|d| !before(d));
+        rows.lost
+            .retain(|id| self.before.as_ref().is_none_or(|b| !b.contains(id)));
         Some(rows)
     }
 
@@ -461,7 +463,8 @@ impl Watch {
                 };
             }
             // Only a look that worked says that there is no refusal.
-            let clear = rows.is_some_and(|r| !r.done.iter().any(peek::CallDone::refused));
+            let clear = rows
+                .is_some_and(|r| r.lost.is_empty() && !r.done.iter().any(peek::CallDone::refused));
             // What runs now has no result yet. A session that went on may have been told so, or no, by
             // the owner there; a No would be in the transcript soon, and leave most sessions idle. One
             // that the session didn't show nobody else could answer, unless that shows it now.
@@ -578,9 +581,10 @@ impl Transcript {
             t.len = its.first().map_or(Some(0), |p| Some(stamp(p)?.0))?;
             let before = match its.is_empty() {
                 true => Some(HashSet::new()),
-                false => {
-                    (t.calls(&tool, &input)).map(|r| r.done.into_iter().map(|d| d.id).collect())
-                }
+                false => t.calls(&tool, &input).map(|r| {
+                    let done = r.done.into_iter().map(|d| d.id);
+                    done.chain(r.lost).collect()
+                }),
             };
             Some((t, before))
         };
@@ -1426,6 +1430,42 @@ mod tests {
         rig.status("busy", true);
         let r = watch.confirmed(true, SETTLE * 8).await;
         assert_eq!(error(&r), ANSWERED_FIRST);
+    }
+
+    /// Its call may be further back than what is read: the result of one beside it was long.
+    #[tokio::test]
+    async fn a_no_to_a_call_that_is_not_read_is_never_said_to_be_an_allow() {
+        let no = "The user doesn't want to proceed with this tool use.";
+        // One from before says nothing.
+        for (old, want) in [(false, ANSWER_UNSURE), (true, "none")] {
+            let rig = Rig::new().await;
+            rig.ran("git push", "t1", false, None);
+            rig.ran(
+                "cat big",
+                "t2",
+                false,
+                Some((false, &"x".repeat(3_000_000))),
+            );
+            let refused = || {
+                let mut f = std::fs::File::options();
+                let mut f = f.append(true).open(&rig.transcript).unwrap();
+                let r = json!({"type": "user", "message": {"content": [{"type": "tool_result",
+                    "tool_use_id": "t1", "is_error": true, "content": no}]}});
+                writeln!(f, "{r}").unwrap();
+            };
+            if old {
+                refused();
+            }
+            rig.status("waiting", true);
+            let (_c, _) = rig.waiting(false).await;
+            let watch = rig.watch();
+            if !old {
+                refused();
+            }
+            rig.status("busy", true);
+            let r = watch.confirmed(true, SETTLE * 8).await;
+            assert_eq!(error(&r), want, "old: {old}");
+        }
     }
 
     /// Its prompt comes up in the session only a moment after the hook is done.
