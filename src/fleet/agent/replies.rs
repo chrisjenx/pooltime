@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OwnedMutexGuard;
 
 use super::dialogs::{self, Dialogs};
+use super::prompts::Prompts;
 use crate::fleet::claude::actions::{REPLY_DEADLINE, REPLY_QUEUED};
 use crate::fleet::claude::arrived::{even, letters, Other, Sought};
 use crate::fleet::claude::peek;
@@ -26,8 +27,8 @@ use crate::fleet::claude::reply::{Service, Target, REPLY_UNSURE};
 use crate::fleet::claude::unwritten;
 use crate::fleet::claude::ClaudeCli;
 use crate::fleet::dialog::{self, DialogAnswer};
-use crate::fleet::proto::ONLY_THERE;
 use crate::fleet::proto::{CommandResult, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, NO_HOOK};
+use crate::fleet::proto::{AT_PROMPT, ONLY_THERE};
 use crate::fsutil::{atomic_write, FileLock};
 use crate::util::{now_ms, random_hex};
 
@@ -241,6 +242,7 @@ const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
 pub struct Outgoing<'a> {
     pub cli: &'a ClaudeCli,
     pub dialogs: &'a Dialogs,
+    pub prompts: &'a Prompts,
     pub session: &'a str,
     pub text: &'a str,
     pub images: &'a [PastedImage],
@@ -270,11 +272,25 @@ impl Outgoing<'_> {
                 bail!("{ONLY_THERE}");
             }
         }
-        let text = super::images::attach(&self.image_dir, self.text, self.images)?;
+        // The owner has one of a subagent before them, which the session doesn't show while its hook
+        // waits: it may come up there any moment. (A plan or question that is named is not that.)
+        let named = self.dialog.is_some_and(|d| !d.is_empty());
+        if !named && !self.prompts.list(self.session).is_empty() {
+            bail!("{AT_PROMPT}");
+        }
+        let (text, files) = super::images::attach_saved(&self.image_dir, self.text, self.images)?;
         let left = until.saturating_duration_since(Instant::now());
-        self.cli
+        let sent = self
+            .cli
             .reply_with(self.session, &text, self.dialog.map(Into::into), left)
-            .await?;
+            .await;
+        if let Err(e) = sent {
+            // It is sent again and again while the prompt is open.
+            if e.to_string() == AT_PROMPT {
+                super::images::drop_saved(&files);
+            }
+            return Err(e);
+        }
         Ok(None)
     }
 
@@ -894,6 +910,7 @@ mod tests {
             Outgoing {
                 cli: &self.cli,
                 dialogs: self.rig.profiles.dialogs(),
+                prompts: self.rig.profiles.prompts(),
                 session: &self.rig.sid,
                 text,
                 images: &[],
@@ -1098,6 +1115,84 @@ mod tests {
         until(|| s.rig.marked().is_none()).await;
         s.deliver("Blue", None).await.unwrap();
         assert_eq!(s.sent(), ["/compact keep the plan", "Blue"]);
+    }
+
+    /// The session's process says that it is at `waits`, or works.
+    fn stands(s: &Session, waits: Option<&str>) {
+        let dir = s.rig.f.dir(1).join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = waits.map_or("busy", |_| "waiting");
+        let v = json!({"sessionId": s.rig.sid, "status": status, "waitingFor": waits});
+        let file = dir.join(format!("{}.json", std::process::id()));
+        std::fs::write(file, v.to_string()).unwrap();
+    }
+
+    /// The list of whoever sent it didn't have the prompt yet.
+    #[tokio::test]
+    async fn no_words_go_to_a_session_at_a_permission_prompt() {
+        let s = Session::new().await;
+        stands(&s, Some("permission prompt"));
+        for text in ["yes", "/compact"] {
+            let e = s.deliver(text, None).await.unwrap_err();
+            assert_eq!(e.to_string(), AT_PROMPT);
+        }
+        // Sent again under its id until the prompt is answered: then it goes, once.
+        for ago in [None, Some(5)] {
+            let e = s.once("a", "Go on.", ago).await.unwrap_err();
+            assert_eq!(e.to_string(), AT_PROMPT);
+        }
+        let images = [PastedImage {
+            id: 1,
+            ext: "png".into(),
+            data: "aGk=".into(),
+        }];
+        let out = Outgoing {
+            images: &images,
+            ..s.out("[Image #1]", None)
+        };
+        let e = out.deliver(s.fleet.path(), None, None).await.unwrap_err();
+        assert_eq!(e.to_string(), AT_PROMPT);
+        let left = std::fs::read_dir(&out.image_dir).unwrap().count();
+        assert_eq!(left, 0, "no image stays of a reply that didn't go");
+        assert!(s.sent().is_empty());
+        stands(&s, None);
+        for _ in 0..2 {
+            s.once("a", "Go on.", Some(9)).await.unwrap();
+        }
+        assert_eq!(s.sent(), ["Go on."]);
+        // What it asks in a dialog is answered by words.
+        stands(&s, Some("input needed"));
+        s.deliver("Blue", None).await.unwrap();
+        assert_eq!(s.sent(), ["Go on.", "Blue"]);
+    }
+
+    /// One of a subagent, which the owner has before them and the session doesn't show yet.
+    #[tokio::test]
+    async fn no_words_go_to_a_session_whose_hidden_prompt_waits_for_its_owner() {
+        let s = Session::new().await;
+        stands(&s, None);
+        let prompts = s.rig.profiles.prompts();
+        prompts.hold(&s.rig.sid, true);
+        let e = s.deliver("yes", None).await.unwrap_err();
+        assert_eq!(e.to_string(), AT_PROMPT);
+        assert!(s.sent().is_empty());
+        prompts.let_go(&s.rig.sid, false);
+        s.deliver("yes", None).await.unwrap();
+    }
+
+    /// The answer to a question goes to its hook, past a prompt in front of it.
+    #[tokio::test]
+    async fn a_prompt_in_front_does_not_keep_a_question_from_its_answer() {
+        let s = Session::new().await;
+        let c = s.asks(json!([color()])).await;
+        stands(&s, Some("permission prompt"));
+        let session = async {
+            let got: Value = serde_json::from_str(&heard(c).await).unwrap();
+            s.answered(got["answers"].clone());
+        };
+        let (r, ()) = tokio::join!(s.deliver("Blue", None), session);
+        r.unwrap();
+        assert!(s.sent().is_empty());
     }
 
     #[test]

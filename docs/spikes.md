@@ -534,6 +534,12 @@ and may change in a release.
     0.1 s, both rows refused 0.1 s later. `Bash` and `Write` in one message ask one after the other, the
     second when the first is done, so an Allow of the first shows as `busy`.
 
+18. (2026-12-30, with the end-to-end tests' scripted model.) `waitingFor` is `input needed` at a question dialog and
+    `permission prompt` at a plan too, where the job's `needs` is `approve plan` (`approve Bash: …` at a prompt).
+    Words sent through the background service answer the question. At a prompt and at a plan this version queues them
+    (`queue-operation`, `enqueue`), and the prompt stays. The program has other values for `waitingFor` as well:
+    `worker request`, `sandbox request`, `dialog open`.
+
 ## When Claude Code ends a waiting session's process: 2.1.358 (2026-12-29)
 
 Recorded for #605: an answer to a question dialog was refused an hour after it opened. From the background service's
@@ -552,3 +558,27 @@ sessions of a small model. These are Claude Code internals and may change in a r
 5. A pinned session (`jobs/pins.json`, read while the service runs) is left alone: of two finished ones, the one with
    the pin was there after 67 minutes, the other was ended after 61. Of four that asked something in their text, the two
    with a pin were there after 69 minutes, the other two were ended after 61 as `idle-prompt`.
+
+## What a power cut leaves of Claude Code's sessions: 2.1.358 (2026-12-30)
+
+Recorded for #613, in temporary profiles with a fake model: background sessions in a turn, with a background command,
+at a dialog, with schedules, finished and stopped; then every process of the profile killed at once. Also the agent's
+log of a machine that was shut down and came back. These are Claude Code internals and may change in a release.
+
+1. Nothing comes back by itself: no process, no request. `claude agents --json --all` lists every session that had a
+   process as `failed`, also one that had finished, and starts nothing.
+2. `jobs/<id>/state.json` stays as it was at that moment (`tempo`, `needs`, `inFlight`). As soon as the service starts
+   again, for any one session, it writes `failed` into the file of every job whose process is gone and clears `needs` and
+   `inFlight` (`bg adopt: adopted=0 respawned=0 dead=7` in `daemon.log`).
+3. When the processes are asked to end first (SIGTERM, as in a shutdown), a session at a dialog also clears its `needs`
+   and `blocked` before it goes, and all remove their `sessions/<pid>.json`. The rest is as in 2.
+4. `claude respawn` brings the conversation back and no turn. With a `queuedPrompt` in the job's file that is sent, also by
+   the respawn that starts the service. A call that was cut off is in the conversation as `[Tool call interrupted: …
+   its outcome is unknown …]`, a background command as a notification that it didn't finish.
+5. Session crons and a `ScheduleWakeup` whose time is still to come are armed again by the respawn and fire on time. One
+   whose time passed is dropped without a word; a recurring one goes on with its next slot. A durable one-shot
+   that was missed is raised by Claude Code in a turn of its own, which asks the user first; a durable recurring one isn't.
+6. With the service alive, a session whose process is killed is started again by it within half a minute, and with a turn
+   when it was in one or at a dialog: `Continue from where you left off. Note: this session was automatically restarted
+   after its process exited unexpectedly …`.
+7. After the boot the agent was up within 14 s, and names resolved 25 s later.

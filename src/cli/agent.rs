@@ -171,6 +171,10 @@ pub enum AgentCmd {
         /// or not (`off`: only when asked, with `pooltime fleet respawn`).
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         auto_respawn: Option<bool>,
+        /// Let sessions go on with what they were doing after this machine was restarted or lost
+        /// its power (`on`, the default), or leave them asleep (`off`).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        auto_resume: Option<bool>,
         /// List the sessions on the other machines as local peers here, so `SendMessage`
         /// reaches them (`on`, the default; macOS only), or not (`off`). See `[peers]` in
         /// docs/fleet.md.
@@ -2423,6 +2427,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             trust,
             auto_update,
             auto_respawn,
+            auto_resume,
             peers,
             own_worktrees,
             prompt_answers,
@@ -2448,6 +2453,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             if let Some(on) = auto_respawn {
                 cfg.respawn.enabled = on;
+            }
+            if let Some(on) = auto_resume {
+                cfg.resume.enabled = on;
             }
             if let Some(on) = peers {
                 cfg.peers.enabled = on;
@@ -2566,6 +2574,16 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                         "auto-respawn on: idle sessions move to a newly installed Claude Code by themselves (restart the agent to apply)"
                     } else {
                         "auto-respawn off: respawn sessions yourself with `pooltime fleet respawn` (restart the agent to apply)"
+                    }
+                );
+            }
+            if let Some(on) = auto_resume {
+                println!(
+                    "{}",
+                    if on {
+                        "auto-resume on: sessions go on by themselves after a restart or a power cut (restart the agent to apply)"
+                    } else {
+                        "auto-resume off: after a restart sessions stay asleep until a message wakes them (restart the agent to apply)"
                     }
                 );
             }

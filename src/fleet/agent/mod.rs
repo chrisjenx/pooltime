@@ -31,6 +31,7 @@ pub mod rename;
 pub mod replies;
 pub mod report;
 pub mod resources;
+pub mod resume;
 pub mod runner;
 pub mod secrets_login;
 pub mod share;

@@ -244,10 +244,10 @@ async fn e2e_an_answer_gets_past_a_permission_prompt_once() {
     assert!(!rig::read(&t).contains("\"content\":\"Blue\""));
 }
 
-/// What makes the first test's case the one of #451: with no hook beside the question, Claude Code
-/// queues the same answer behind the prompt.
+/// With no hook beside the question the same answer would go to the background service, and the prompt
+/// is in front (#451, #602).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_without_the_hook_an_answer_waits_behind_the_prompt() {
+async fn e2e_without_the_hook_no_answer_goes_to_the_prompt() {
     let Some(_one) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let file = prompted(&rig.laptop);
@@ -255,15 +255,84 @@ async fn e2e_without_the_hook_an_answer_waits_behind_the_prompt() {
         .route("/v1/messages", move |r: &Recorded, _| model(r, &file));
     ask_first(&rig.laptop, false);
     let s = at_a_prompt(&rig, false).await;
-    let (code, _) = reply(&rig, &s.sid, json!({"text": "Blue"})).await;
-    assert_eq!(code, 200);
-    tokio::time::sleep(Duration::from_secs(20)).await;
+    refuses(&rig, &s.sid, "Blue").await;
     assert_eq!(answered(&rig), None);
-    let t = rig::read(&rig.laptop.transcript(&s.sid).unwrap());
-    assert!(
-        t.contains("\"content\":\"Blue\""),
-        "queued behind the question"
-    );
+    assert!(!s.folder.join("made-by-the-subagent").exists());
+}
+
+/// `text` is not sent to the session, which stands at a permission prompt: Claude Code has nothing of it.
+async fn refuses(rig: &Rig, sid: &str, text: &str) {
+    let (code, out) = reply(rig, sid, json!({ "text": text })).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(false)), "{out}");
+    let why = out["result"]["error"].to_string();
+    assert!(why.contains("permission prompt"), "{out}");
+    let (code, out) = reply(rig, sid, json!({"text": text, "send_id": "r-1"})).await;
+    assert_eq!((code, &out["code"]), (409, &json!("try_again")), "{out}");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let t = rig::read(&rig.laptop.transcript(sid).unwrap());
+    assert!(!t.contains(&format!("\"content\":\"{text}\"")), "{t}");
+}
+
+/// The scripted model: "RUN-IT" has the session run a command that needs a yes, "PLAN-IT" show a plan.
+fn asks_or_plans(r: &Recorded) -> Reply {
+    let body = r.json();
+    let stream = body["stream"].as_bool().unwrap_or(false);
+    let (said, all) = (user_text(&body), body["messages"].to_string());
+    let call = |id: &str, name: &str, input: Value| rig::tool_call(id, name, &input, stream);
+    if said.contains("RUN-IT") && !all.contains("toolu_run") {
+        return call(
+            "toolu_run",
+            "Bash",
+            json!({"command": "touch ran", "description": "Run"}),
+        );
+    }
+    if said.contains("PLAN-IT") && !all.contains("toolu_plan") {
+        if !all.contains("toolu_enter") {
+            return call("toolu_enter", "EnterPlanMode", json!({}));
+        }
+        if !all.contains("toolu_write") {
+            // Claude Code names the plan's file.
+            let at = all.find("/plans/").expect("a plan's file");
+            let ends = |c: char| c.is_whitespace() || matches!(c, '`' | '"');
+            let from = all[..at].rfind(ends).unwrap() + 1;
+            let file = &all[from..at + all[at..].find(".md").unwrap() + 3];
+            let input = json!({"file_path": file, "content": "1. Do it."});
+            return call("toolu_write", "Write", input);
+        }
+        return call("toolu_plan", "ExitPlanMode", json!({}));
+    }
+    rig::answer("ok", stream)
+}
+
+/// No words go to a permission prompt (#602), nor to a plan but those that name it: Claude Code says of
+/// both that they are one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_no_words_go_to_a_permission_prompt() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    rig.fake
+        .route("/v1/messages", |r: &Recorded, _| asks_or_plans(r));
+    ask_first(&rig.laptop, false);
+    for (name, says, needs) in [
+        ("run", "RUN-IT", "approve Bash"),
+        ("plan", "PLAN-IT", "approve plan"),
+    ] {
+        let s = rig.start_session(&worktree(&rig, name)).await;
+        let (code, out) = reply(&rig, &s.sid, json!({ "text": says })).await;
+        assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        rig.wait("the prompt", rig::SESSION_WAIT, async |r| {
+            let job = r.laptop.job(&s.sid);
+            job["needs"].as_str()?.starts_with(needs).then_some(())
+        })
+        .await;
+        refuses(&rig, &s.sid, "yes").await;
+        assert!(!s.folder.join("ran").exists());
+        if name == "plan" {
+            let named = json!({"text": "Yes, go ahead.", "dialog": "toolu_plan"});
+            let (code, out) = reply(&rig, &s.sid, named).await;
+            assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        }
+    }
 }
 
 /// The answer of `fleet_answer` from a session on the laptop: whether it failed, and its words.

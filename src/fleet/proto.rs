@@ -2905,6 +2905,13 @@ pub const INTERRUPTED: &str = "it was interrupted";
 /// sent.
 pub const MOVED_ON: &str = "the session has moved on: that dialog is not the one open there";
 
+/// An agent's refusal of a [`Command::Reply`] to a session that stands at a permission prompt: the
+/// words could count as its answer. Nothing was sent. The server knows by its last words that this
+/// passes.
+pub const AT_PROMPT: &str =
+    "the session waits at a permission prompt or another dialog, and words \
+                             could count as the answer: try again when it is answered";
+
 /// An agent's refusals of a [`Command::Answer`]; nothing went to the session but for
 /// [`ANSWER_UNSURE`]. No hook waits for the dialog, which is open: it takes one text.
 pub const NO_HOOK: &str = "no hook waits for that dialog";
@@ -2983,7 +2990,8 @@ pub enum Command {
         session_id: String,
         order: u64,
     },
-    /// Send `text` to the session as the user's next message.
+    /// Send `text` to the session as the user's next message. Refused with [`AT_PROMPT`] when a
+    /// permission prompt is open right before it goes.
     Reply {
         session_id: String,
         text: String,

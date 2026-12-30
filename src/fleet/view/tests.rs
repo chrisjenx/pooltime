@@ -137,9 +137,13 @@ fn fleet() -> Snapshot {
 }
 
 fn screen(app: &App, w: u16, h: u16) -> String {
+    screen_at(app, Instant::now(), w, h)
+}
+
+fn screen_at(app: &App, now: Instant, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| {
-        render(f, app, Instant::now(), NOW);
+        render(f, app, now, NOW);
     })
     .unwrap();
     let buf = term.backend().buffer();
@@ -1841,15 +1845,12 @@ fn nothing_is_sent_to_a_session_whose_machine_is_offline() {
     use super::app::Action;
     let mut a = App::new(None);
     let mut s = sess("mini-04", "slack watcher", SessionState::Working, 60, "");
-    assert!(matches!(
-        super::refuse_offline(Action::Stop(s.clone()), &a),
-        Ok(Action::Stop(_))
-    ));
+    assert_eq!(super::refuse_offline(&Action::Stop(s.clone()), &a), None);
     s.offline_since = Some(NOW);
-    let why = super::refuse_offline(Action::Stop(s.clone()), &a).unwrap_err();
+    let why = super::refuse_offline(&Action::Stop(s.clone()), &a).unwrap();
     assert!(why.starts_with("mini-04 is offline"), "{why}");
     a = App::new(Some("mini-04".into()));
-    let why = super::refuse_offline(Action::Reply(s, "hi".into(), vec![]), &a).unwrap_err();
+    let why = super::refuse_offline(&Action::Reply(s, "hi".into(), vec![]), &a).unwrap();
     assert!(why.starts_with("this machine's agent is not"), "{why}");
 }
 
@@ -1859,12 +1860,12 @@ fn a_session_whose_machine_is_offline_can_be_removed_with_a_server_that_does_it_
     let mut a = App::new(None);
     let mut s = sess("mini-04", "slack watcher", SessionState::Done, 60, "");
     s.offline_since = Some(NOW);
-    let why = super::refuse_offline(Action::Remove(vec![s.clone()]), &a).unwrap_err();
+    let why = super::refuse_offline(&Action::Remove(vec![s.clone()]), &a).unwrap();
     assert!(why.starts_with("mini-04 is offline"), "{why}");
     let mut snap = fleet();
     snap.server_capabilities = vec!["remove_away".into()];
     a.set_snapshot(snap);
-    assert!(super::refuse_offline(Action::Remove(vec![s.clone()]), &a).is_ok());
+    assert!(super::refuse_offline(&Action::Remove(vec![s.clone()]), &a).is_none());
     // The first ctrl+x has nothing to stop there; the second removes.
     s.info.status = Some(crate::fleet::proto::SessionStatus::Busy);
     let mut snap = fleet();

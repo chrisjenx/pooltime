@@ -85,6 +85,9 @@ pub struct AgentConfig {
     /// Whether idle sessions move to a newly installed Claude Code by themselves.
     #[serde(default, skip_serializing_if = "RespawnConfig::is_default")]
     pub respawn: RespawnConfig,
+    /// Whether sessions go on by themselves after a reboot or a power cut.
+    #[serde(default, skip_serializing_if = "ResumeConfig::is_default")]
+    pub resume: ResumeConfig,
     /// Whether files views upload are fetched into sessions' folders here.
     #[serde(default, skip_serializing_if = "UploadsConfig::is_default")]
     pub uploads: UploadsConfig,
@@ -393,6 +396,26 @@ impl RespawnConfig {
     pub fn idle(&self) -> Option<std::time::Duration> {
         self.enabled
             .then(|| std::time::Duration::from_secs(self.idle_minutes.saturating_mul(60)))
+    }
+}
+
+/// `[resume]`: sessions that go on by themselves once the machine is back (`docs/fleet.md`,
+/// [`super::resume`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResumeConfig {
+    pub enabled: bool,
+}
+
+impl Default for ResumeConfig {
+    fn default() -> Self {
+        ResumeConfig { enabled: true }
+    }
+}
+
+impl ResumeConfig {
+    fn is_default(&self) -> bool {
+        *self == ResumeConfig::default()
     }
 }
 
@@ -834,6 +857,7 @@ impl AgentConfig {
             share: Default::default(),
             rewind: RewindConfig::default(),
             respawn: RespawnConfig::default(),
+            resume: ResumeConfig::default(),
             uploads: UploadsConfig::default(),
             profile_labels: BTreeMap::new(),
             tunnel: TunnelConfig::default(),

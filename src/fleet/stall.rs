@@ -352,6 +352,11 @@ pub fn prompts(needs: &str) -> bool {
     is_permission(Some(needs)) || is_dialog(needs)
 }
 
+/// Whether what a session `needs` is a permission, and no answer to a dialog.
+pub fn asks_permission(needs: &str) -> bool {
+    is_permission(Some(needs))
+}
+
 /// Wide on purpose: a permission prompt is never to be taken for a question.
 /// Never a dialog, whatever its question and options say.
 fn is_permission(needs: Option<&str>) -> bool {

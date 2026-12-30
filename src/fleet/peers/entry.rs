@@ -257,7 +257,7 @@ fn entry_files(dir: &Path) -> Vec<(u32, PathBuf)> {
     out
 }
 
-fn pid_alive(pid: u32) -> bool {
+pub fn pid_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }

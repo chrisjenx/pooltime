@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.84.0](https://github.com/chrisjenx/pooltime/compare/v1.83.0...v1.84.0) (2026-12-30)
+
+
+### Features
+
+* **fleet:** sessions go on by themselves after a reboot or a power cut ([#618](https://github.com/chrisjenx/pooltime/issues/618)) ([101ecc1](https://github.com/chrisjenx/pooltime/commit/101ecc1d98696ee3edd314fbee34de9e5c80df0e))
+
+
+### Bug Fixes
+
+* **fleet:** an open question or permission prompt can still be answered after an hour, and after an update ([#610](https://github.com/chrisjenx/pooltime/issues/610)) ([fd3d1e3](https://github.com/chrisjenx/pooltime/commit/fd3d1e3e494d11060ff04bc4e1bb4356df82d1e4))
+* **view:** a reply that was not delivered is back in its box, and none goes to a permission prompt ([#615](https://github.com/chrisjenx/pooltime/issues/615)) ([c5a4af6](https://github.com/chrisjenx/pooltime/commit/c5a4af67808cb2aeb77d5a78cb6ab4fd0ec2ca89))
+
 ## [1.83.0](https://github.com/chrisjenx/pooltime/compare/v1.82.0...v1.83.0) (2026-12-30)
 
 
