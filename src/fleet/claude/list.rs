@@ -347,6 +347,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         prompt_hooks: Vec::new(),
         board: None,
         dialog: None,
+        dialog_ended: false,
         dialogs: false,
         asked: None,
         result: (job.as_ref().and_then(|j| j.result.as_deref()))

@@ -826,6 +826,10 @@ pub struct SessionInfo {
     /// one open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// The process that had that dialog open is gone (Claude Code ends one that did nothing for an
+    /// hour, a machine restarts): no answer can go into it any more, and the session has to ask again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_ended: bool,
     /// Several question dialogs of it are open: which of them it waits at, nobody
     /// knows. A hook may still wait beside one ([`SessionInfo::dialog_hook`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -956,6 +960,7 @@ impl Default for SessionInfo {
             prompt_hooks: Vec::new(),
             board: None,
             dialog: None,
+            dialog_ended: false,
             dialogs: false,
             asked: None,
             question: None,

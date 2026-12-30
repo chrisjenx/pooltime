@@ -1095,6 +1095,15 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
              to see the new question first"
         ));
     }
+    if s.info.dialog_ended && s.info.dialog.as_ref() == Some(&passed.dialog) {
+        return refuse(format!(
+            "the process of {shown} on {} ended with that dialog open, so nothing can take its answer \
+             any more. Tell the session with SendMessage to ask its question again with \
+             AskUserQuestion (pooltime does so by itself after some minutes), and answer the new \
+             dialog",
+            s.machine
+        ));
+    }
     let asked = &open.questions;
     let answered = passed.answers.iter_mut().map(|a| &mut a.question);
     let names = answered.chain(&mut passed.skipped);
@@ -3309,6 +3318,29 @@ mod tests {
 
     /// Nothing goes out unless the dialog open there is the one the answer fits, and all of what the
     /// owner said is read.
+    /// Known before anything is tried there.
+    #[tokio::test]
+    async fn fleet_answer_says_when_the_process_of_the_dialog_is_gone() {
+        for (dialog, gone) in [("t1", true), ("t0", false)] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            let (laptop, task, seen) = at_a_dialog(&state, ANSWERS, Some(a_dialog()), taken());
+            let mut m = state.registry().report_of("mini-1").unwrap().clone();
+            m.sessions[0].dialog = Some(dialog.into());
+            m.sessions[0].dialog_ended = true;
+            state.registry().report("mini-1", m, Instant::now());
+            let args = json!({"session": "s-1111", "dialog": "t1", "skipped": ["Which fruits?"],
+                "answers": [{"question": "Which color?", "picked": ["Red"]}]});
+            let r = call_tool(&state, &laptop, "fleet_answer", args).await;
+            task.abort();
+            assert_eq!(r["isError"], gone, "{r}");
+            assert_eq!(seen.lock().unwrap().is_empty(), gone);
+            let t = result_text(&r);
+            let said = t.contains("ended with that dialog open") && t.contains("SendMessage");
+            assert_eq!(said && t.ends_with("Nothing was sent."), gone, "{t}");
+        }
+    }
+
     #[tokio::test]
     async fn fleet_answer_sends_nothing_that_does_not_fit_the_open_dialog() {
         // A key given as null is left out.
