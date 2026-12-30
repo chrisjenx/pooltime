@@ -21,6 +21,7 @@ let focused = false
 let marked = { answer: '', at: 0 }
 let changed = 0 // when what can be pressed was last another
 let ring = '' // the choice they are at
+let room = 0 // the rows the pane has now
 let entered = 0 // when Enter was last pressed
 
 const keyOf = (x: Press) => (x.turn ?? x.open ?? x.copy ?? x.answer ?? x.fill ?? x.submit)!
@@ -46,6 +47,10 @@ const move = async ($: EngineInterface, key: string) => {
 // They came in, opened a question or answered one: the ring goes to the first choice of the one that is open now, with all of its choices
 // in view, and the start of its text too where both have room.
 const toStart = async ($: EngineInterface) => {
+  if (room && room !== (await read($, shown)).rows) {
+    await update($, shown, was => ({ ...was, rows: room }))
+    await load($)
+  }
   const { lines } = await read($, shown)
   const { first, last } = reach(lines)
   if (!first) return
@@ -232,7 +237,9 @@ export const register: Register = on => {
     focused = e.props.isFocused
     const columns = Math.floor(e.props.bodyColumns)
     const rows = Math.floor(e.props.scroll.bodyRows)
-    if (columns !== now.columns || rows !== now.rows) void update($, shown, was => ({ ...was, columns, rows })).then(() => load($))
+    room = rows
+    // a long draft or a dialog under it makes it lower: what they read must not fold by that, only when they come in or open one
+    if (columns !== now.columns || rows > now.rows) void update($, shown, was => ({ ...was, columns, rows })).then(() => load($))
 
     const { first } = reach(now.lines)
     const press = async (what: Press, surface?: RenderSurface) => {
