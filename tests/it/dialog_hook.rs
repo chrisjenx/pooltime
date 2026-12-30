@@ -247,7 +247,10 @@ async fn a_question_open_while_the_agent_restarts_is_answered_after_it() {
 async fn a_plan_open_while_the_agent_restarts_is_answered_after_it() {
     for (words, result) in [
         ("yes", "User has approved your plan."),
-        ("tests first", "the user said:\ntests first"),
+        (
+            "tests first",
+            &*pooltime::fleet::plan::refusal("tests first"),
+        ),
     ] {
         let home = Home::new();
         let plan = json!({"plan": "1. Do it.", "planFilePath": "/p.md"});

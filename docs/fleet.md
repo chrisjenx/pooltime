@@ -1770,7 +1770,7 @@ be seen.
 nowhere: Claude Code would queue the words behind it.
 
 - A plain yes and nothing else (`yes`, `Yes, go ahead with the plan.`) approves it. The session then has the
-  permission mode it was in before it planned. Any other words, also `yes, but …` and `ok?`, send the plan
+  permission mode it was in before it planned. Anything else, also `yes, but …`, `ok?` and `ok :)`, sends the plan
   back: Claude is told that it isn't approved, with your words, and goes on planning.
 - A session has `plan` (the id of its call, and its text with credentials masked, at most 8 KB) while a hook
   waits beside its plan. `pooltime view` shows it in the box that `space` opens, and a reply typed there
@@ -1778,7 +1778,10 @@ nowhere: Claude Code would queue the words behind it.
   more.
 - With no hook beside it (`[dialogs]` is off, or the session was started before the plugin had one for plans)
   the plan can only be answered in the session: `409`, `code: "refused"` for a reply with a `send_id`, else
-  `ok: false` with the reason. A slash command that names a plan is `try_again`.
+  `ok: false` with the reason. A slash command that names a plan isn't sent
+  either (`try_again`).
+- When the session's process ended at the plan (the machine restarted, say), the plan is open nowhere any more:
+  the reply starts the session again, as a message.
 
 **Once.** `send_id` is the sender's own id for the reply: 1 to 64 letters, digits or dashes, the same
 each time it is sent. `tried_ms_ago` says that it was sent before, and how long ago the first time was.

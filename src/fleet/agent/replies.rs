@@ -300,7 +300,8 @@ impl Outgoing<'_> {
     }
 
     /// The plan that it names, once that has it: through the hook that waits beside it, or not at all.
-    /// `None` when it names none.
+    /// `None` when it names none, and for one whose process ended there: the words start the session
+    /// again, as a message.
     async fn to_plan(&self) -> anyhow::Result<Option<String>> {
         let Some(id) = self.dialog.filter(|d| !d.is_empty()) else {
             return Ok(None);
@@ -309,6 +310,9 @@ impl Outgoing<'_> {
             return Ok(None);
         };
         if !super::plans::has(&transcript, id).await {
+            return Ok(None);
+        }
+        if self.cli.session_ended(self.session).await {
             return Ok(None);
         }
         // Meant for Claude Code, which is at the plan.
@@ -1064,7 +1068,7 @@ mod tests {
             self.rig.row(
                 json!({"type": "user", "timestamp": now(), "message": {"content": [
                 {"type": "tool_result", "is_error": true, "tool_use_id": id,
-                 "content": format!("{REFUSED}{words}")}]}}),
+                 "content": plan::refusal(words)}]}}),
             );
         }
 
@@ -1738,6 +1742,7 @@ mod tests {
         for (id, text) in [
             ("p1", "Yes, go ahead with the plan."),
             ("p2", "No, keep planning: tests first"),
+            ("p3", "👎"),
         ] {
             s.plan(id);
             let c = s.plan_hook(id).await;
@@ -1748,7 +1753,7 @@ mod tests {
             let sent = out.deliver(s.fleet.path(), Some(id), None);
             let (sent, refused) = tokio::join!(sent, s.takes(id, c));
             sent.unwrap();
-            assert_eq!(refused.as_deref(), (id == "p2").then_some(text));
+            assert_eq!(refused.as_deref(), (id != "p1").then_some(text));
             // Sent again, as after a connection that broke; and by another view.
             let again = out.deliver(s.fleet.path(), Some(id), Some(50));
             again.await.unwrap();
@@ -1762,7 +1767,11 @@ mod tests {
     #[tokio::test]
     async fn an_answer_that_a_plan_took_is_found_there() {
         let s = Session::new().await;
-        for (id, text) in [("p1", "Yes, go ahead."), ("p2", "Tests\nfirst")] {
+        for (id, text) in [
+            ("p1", "Yes, go ahead."),
+            ("p2", "Tests\nfirst"),
+            ("p3", "?"),
+        ] {
             s.plan(id);
             let tried = Tried::new(id, &s.rig.sid, text, now_ms());
             let given = true;
@@ -1811,18 +1820,38 @@ mod tests {
         assert!(s.sent().is_empty());
     }
 
+    /// Claude Code ended the process, or the machine restarted: the plan is open nowhere, and the words
+    /// wake the session.
+    #[tokio::test]
+    async fn a_reply_to_a_plan_whose_process_ended_starts_the_session() {
+        let s = Session::new().await;
+        *s.says.lock().unwrap() = "{\"ok\":true,\"present\":false,\"alive\":false}\n";
+        s.rig.f.sessions(1, &[("job1", &s.rig.sid, "/w/shop")]);
+        s.plan("p1");
+        s.needs("approve plan");
+        let e = s.deliver("yes", Some("p0")).await.unwrap_err();
+        assert_eq!(e.to_string(), crate::fleet::proto::MOVED_ON);
+        s.deliver("No, smaller", Some("p1")).await.unwrap();
+        assert_eq!(s.sent(), ["No, smaller"]);
+    }
+
     /// The owner was faster in the session.
     #[tokio::test]
     async fn an_answer_that_comes_second_is_told_so() {
         let s = Session::new().await;
-        for (id, text) in [("p1", "No, tests first"), ("p2", "yes")] {
+        for (id, text) in [("p1", "No, tests first"), ("p2", "yes"), ("p4", "no")] {
             s.plan(id);
             let c = s.plan_hook(id).await;
             let session = async {
                 heard(c).await;
                 match id {
                     "p1" => s.ended(id, APPROVED, 0),
-                    _ => s.refuses(id, "Smaller"),
+                    // In Claude Code's own words, which have a "no" in them.
+                    _ => s.rig.row(
+                        json!({"type": "user", "timestamp": now(), "message": {"content": [
+                        {"type": "tool_result", "is_error": true, "tool_use_id": id,
+                         "content": format!("{REFUSED}Smaller, not this")}]}}),
+                    ),
                 }
             };
             let (e, ()) = tokio::join!(s.deliver(text, Some(id)), session);

@@ -426,6 +426,38 @@ async fn e2e_a_plan_is_approved_or_sent_back_from_a_view() {
     }
 }
 
+/// The session's process ended while its plan was open: the plan is open nowhere, and the owner's words
+/// start the session again as a message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_words_to_a_plan_whose_process_is_gone_wake_the_session() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    rig.fake
+        .route("/v1/messages", |r: &Recorded, _| asks_or_plans(r));
+    ask_first(&rig.laptop, true);
+    let s = rig.start_session(&worktree(&rig, "gone")).await;
+    let (code, out) = reply(&rig, &s.sid, json!({ "text": "PLAN-IT" })).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+    let plan = plan_of(&rig, &s.sid).await;
+    rig.laptop.cli.stop_session(&s.sid).await.unwrap();
+    rig.wait("its hook to end", rig::SESSION_WAIT, async |r| {
+        let snap = r.view.snapshot().await?;
+        let mut all = snap.sessions.iter();
+        let its = all.find(|x| x.info.session_id == s.sid)?;
+        its.info.plan.is_none().then_some(())
+    })
+    .await;
+    let body = json!({"text": REFUSE, "dialog": plan.id, "send_id": "gone"});
+    let (code, out) = reply(&rig, &s.sid, body).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+    rig.wait("the words", rig::SESSION_WAIT, async |r| {
+        (typed(&r.laptop.transcript(&s.sid)?, REFUSE) == 1).then_some(())
+    })
+    .await;
+    let t = rig::read(&rig.laptop.transcript(&s.sid).unwrap());
+    assert!(!t.contains("User has approved your plan"), "{t}");
+}
+
 /// The answer of `fleet_answer` from a session on the laptop: whether it failed, and its words.
 async fn pass_on(rig: &Rig, sid: &str, answers: Value) -> (bool, String) {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {

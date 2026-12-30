@@ -22,7 +22,7 @@ use super::dialogs::{gone, say, whose, Changes, Word, CONFIRM, FIND, LOOK};
 use super::profiles::ProfileSet;
 use super::prompts::Asked;
 use super::replies::NOT_CONFIRMED;
-use crate::fleet::claude::arrived::{letters, APPROVED};
+use crate::fleet::claude::arrived::{even, APPROVED};
 use crate::fleet::claude::peek::{self, DialogRows};
 use crate::fleet::claude::reply::REPLY_UNSURE;
 use crate::fleet::plan::{self, Answer};
@@ -113,8 +113,10 @@ impl Plans {
         };
         let (told, has) = oneshot::channel();
         if give.send((answer.clone(), told)).is_err() || has.await.is_err() {
-            // It ended meanwhile, with nothing printed.
-            bail!(PLAN_ONLY_THERE);
+            // It ended meanwhile, with nothing printed: the plan was answered in the session, or stands.
+            if read(transcript).await.is_none_or(|r| is_open(&r, &id)) {
+                bail!(PLAN_ONLY_THERE);
+            }
         }
         confirmed(transcript, &answer).await
     }
@@ -129,7 +131,7 @@ async fn confirmed(transcript: &Path, answer: &Answer) -> anyhow::Result<()> {
         if let Some(d) = done {
             let ours = match &answer.refused {
                 None => !d.failed && d.said.trim_start().starts_with(APPROVED),
-                Some(words) => d.failed && letters(&d.said).contains(&letters(words)),
+                Some(words) => d.failed && even(&d.said) == even(&plan::refusal(words)),
             };
             // The owner was faster in the session: Claude Code ignores what a hook says after that.
             return match ours {
@@ -208,7 +210,8 @@ async fn hand(write: &mut OwnedWriteHalf, answer: &Answer) -> anyhow::Result<()>
     let mut line = serde_json::to_vec(answer)?;
     line.push(b'\n');
     write.write_all(&line).await?;
-    write.shutdown().await?;
+    // The hook may have read it, and be done already.
+    let _ = write.shutdown().await;
     Ok(())
 }
 

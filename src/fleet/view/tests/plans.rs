@@ -130,6 +130,41 @@ fn a_yes_to_a_plan_that_is_over_is_no_message_by_accident() {
     assert_eq!(sends(&mut a), None);
 }
 
+/// Not after another session's reply either, nor in the version that takes this one's place.
+#[test]
+fn each_reply_knows_the_plan_it_was_begun_for() {
+    let mut a = at("p1", PLAN);
+    let mut s = a.snap.clone();
+    let mut other = s.sessions[0].clone();
+    other.info.session_id = "other".into();
+    other.info.name = "other".into();
+    other.info.plan = None;
+    other.info.waiting_for = Some("input needed".into());
+    s.sessions.push(other);
+    a.set_snapshot(s);
+    screen(&a, 90, 40);
+    types(&mut a, "yes");
+    a.select(&RowId::Session("other".into()));
+    a.reply_follow();
+    screen(&a, 90, 40);
+    types(&mut a, "hello");
+    let kept = a.replies_kept();
+    plan(&mut a, None);
+    let mut next = App::new(None);
+    next.connected = true;
+    next.replies_restore(kept);
+    next.set_snapshot(a.snap.clone());
+    for a in [&mut a, &mut next] {
+        a.select(&RowId::Session("limits".into()));
+        a.reply_follow();
+        a.peek = true;
+        screen(a, 90, 40);
+        assert_eq!(a.reply.text, "yes");
+        assert_eq!(sends(a), None);
+        assert!(said(a).contains("is over"), "{}", said(a));
+    }
+}
+
 #[test]
 fn a_plan_that_does_not_fit_says_how_much_is_missing() {
     let long: String = (1..=80).map(|n| format!("{n}. Step\n")).collect();

@@ -64,9 +64,14 @@ pub fn output(hook: &Value, answer: &Answer) -> Option<Value> {
     text(hook)?;
     let decision = match &answer.refused {
         None => json!({"behavior": "allow", "updatedInput": hook.get("tool_input")?}),
-        Some(words) => json!({"behavior": "deny", "message": format!("{REFUSED}{words}")}),
+        Some(words) => json!({"behavior": "deny", "message": refusal(words)}),
     };
     Some(json!({"hookSpecificOutput": {"hookEventName": EVENT, "decision": decision}}))
+}
+
+/// What Claude is told of a plan that the owner sent back with `words`.
+pub fn refusal(words: &str) -> String {
+    format!("{REFUSED}{words}")
 }
 
 /// The plan `text` of the call `id`, as a view is shown it.

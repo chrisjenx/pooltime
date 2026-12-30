@@ -41,9 +41,10 @@ pub(super) struct Replies {
     back: HashMap<String, Back>,
     /// How many were sent.
     count: u64,
-    /// What the peek box showed last, and what it showed when the open reply was begun.
+    /// What the peek box showed last.
     pub(super) drawn: RefCell<Option<Shown>>,
-    begun: Option<Shown>,
+    /// The plan that was there when each session's reply was begun.
+    begun: HashMap<String, String>,
 }
 
 /// A session in the peek box, and the plan of it that could be read there.
@@ -90,6 +91,17 @@ pub(super) struct Kept {
     pub images: Images,
     /// Why it was not delivered; empty for one that was only begun.
     pub why: String,
+    /// The plan that was there when it was begun.
+    pub plan: Option<String>,
+}
+
+impl Replies {
+    fn begins(&mut self, on: Shown) {
+        match on.plan {
+            Some(plan) => self.begun.insert(on.session, plan),
+            None => self.begun.remove(&on.session),
+        };
+    }
 }
 
 impl App {
@@ -261,6 +273,9 @@ impl App {
                 id.clone_from(&to);
             }
         }
+        if let Some(its) = r.begun.remove(from) {
+            r.begun.insert(to.clone(), its);
+        }
         if let Some(its) = r.back.remove(from) {
             r.back.insert(to.clone(), its);
         }
@@ -276,6 +291,7 @@ impl App {
             cut: i.killed().to_owned(),
             images: images.clone(),
             why: (self.replies.back.get(id)).map_or_else(String::new, |b| b.why.text.clone()),
+            plan: self.replies.begun.get(id).cloned(),
         };
         let away = self.replies.away.iter();
         let away = away.map(|(id, (i, m))| (id.clone(), kept(id, i, m)));
@@ -302,6 +318,9 @@ impl App {
             (id.clone(), back)
         });
         self.replies.back = failed.collect();
+        let begun = kept.iter();
+        let begun = begun.filter_map(|(id, k)| Some((id.clone(), k.plan.clone()?)));
+        self.replies.begun = begun.collect();
         let all = kept.into_iter();
         let all = all.map(|(id, k)| (id, (input(&k.text, k.cut), k.images)));
         self.replies.away = all.collect();
@@ -321,9 +340,7 @@ impl App {
                 "not sent: the plan of {name} isn't on the screen; open the session to answer it"
             ));
         }
-        let begun = (self.replies.begun.as_ref()).filter(|b| b.session == now.session);
-        let begun = begun.and_then(|b| b.plan.clone());
-        if begun == now.plan {
+        if self.replies.begun.get(&now.session) == now.plan.as_ref() {
             return Ok(now.plan);
         }
         let why = match now.plan {
@@ -334,14 +351,17 @@ impl App {
                 "not sent: that plan of {name} is over; enter again to send it as a message"
             ),
         };
-        self.replies.begun = Some(now);
+        self.replies.begins(now);
         Err(why)
     }
 
     /// After a key or a paste: with a reply that was `empty` before, one is begun.
     pub(super) fn reply_begins(&mut self, empty: bool) {
-        if empty && !self.reply.is_empty() {
-            self.replies.begun = self.replies.drawn.borrow().clone();
+        let drawn = self.replies.drawn.borrow().clone();
+        // Not when the cursor went to a session that has one.
+        let its = drawn.filter(|d| self.replies.of.as_ref() == Some(&d.session));
+        if let (Some(d), true) = (its, empty && !self.reply.is_empty()) {
+            self.replies.begins(d);
         }
     }
 

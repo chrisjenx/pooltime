@@ -24,6 +24,8 @@ pub struct Guard {
 enum Stands {
     Prompt,
     Clear,
+    /// No process of it is there, and it stood at none when it ended.
+    Away,
     /// It stood at one when that was written, if its process is still there.
     Before,
 }
@@ -37,11 +39,21 @@ impl Guard {
         let g = self.clone();
         let stands = tokio::task::spawn_blocking(move || g.stands()).await;
         match stands.unwrap_or(Stands::Prompt) {
-            Stands::Clear => true,
+            Stands::Clear | Stands::Away => true,
             Stands::Prompt => false,
             // Its process is gone, and the prompt with it: the words start it again.
             Stands::Before => service().await == Runs::No,
         }
+    }
+
+    /// Whether its process is gone, for sure: nothing is open there any more, and words start it again.
+    pub(super) async fn ended<F>(&self, service: impl FnOnce() -> F) -> bool
+    where
+        F: std::future::Future<Output = Runs>,
+    {
+        let g = self.clone();
+        let stands = tokio::task::spawn_blocking(move || g.stands()).await;
+        matches!(stands, Ok(Stands::Before | Stands::Away)) && service().await == Runs::No
     }
 
     fn stands(&self) -> Stands {
@@ -51,7 +63,7 @@ impl Guard {
         // Without a word of its process.
         let before = || match state.is_none() || asked {
             true => Stands::Before,
-            false => Stands::Clear,
+            false => Stands::Away,
         };
         let ids = [
             Some(&*self.session_id),
@@ -238,7 +250,7 @@ mod tests {
         assert_eq!(at("jobId", JOB), Stands::Prompt);
         assert_eq!(at("sessionId", "s-1"), Stands::Prompt);
         assert_eq!(at("sessionId", "s-2"), Stands::Prompt);
-        assert_eq!(at("sessionId", "s-3"), Stands::Clear);
+        assert_eq!(at("sessionId", "s-3"), Stands::Away);
     }
 
     /// What a dead process left says nothing, so it doesn't keep the words for ever.
@@ -248,14 +260,14 @@ mod tests {
         let waits = json!({"jobId": JOB, "status": "waiting", "waitingFor": "permission prompt"});
         let r = Rig::new("");
         r.says(gone, waits.clone());
-        assert_eq!(r.stands(), Stands::Clear);
+        assert_eq!(r.stands(), Stands::Away);
         let r = Rig::new("approve Bash: ls");
         r.says(gone, waits);
         assert_eq!(r.stands(), Stands::Before);
         // Nor does what can't be read of it.
         let r = Rig::new("");
         std::fs::write(r.0.path().join(format!("sessions/{gone}.json")), "").unwrap();
-        assert_eq!(r.stands(), Stands::Clear);
+        assert_eq!(r.stands(), Stands::Away);
     }
 
     /// Linux has another start in the file than `ps` says, and so has a process with a dead one's
@@ -295,6 +307,22 @@ mod tests {
         assert_eq!(r.stands(), Stands::Before);
     }
 
+    /// Whatever the service says: a process that is there may have it open.
+    #[tokio::test]
+    async fn a_session_with_a_process_has_not_ended_at_its_prompt() {
+        for (status, waits) in [("waiting", Some("permission prompt")), ("busy", None)] {
+            let r = Rig::new("approve plan");
+            let v = json!({"jobId": JOB, "status": status, "waitingFor": waits});
+            r.says(std::process::id(), v);
+            let g = Guard {
+                config_dir: r.0.path().to_path_buf(),
+                session_id: "s-1".into(),
+                job_id: JOB.into(),
+            };
+            assert!(!g.ended(|| async { Runs::No }).await, "{status}");
+        }
+    }
+
     #[tokio::test]
     async fn a_prompt_from_before_counts_unless_the_session_does_not_run() {
         let r = Rig::new("approve Bash: ls");
@@ -312,6 +340,8 @@ mod tests {
         ] {
             let got = g.clear(|| async { Runs::of(present, service) }).await;
             assert_eq!(got, want, "{present:?} {service:?}");
+            let ended = g.ended(|| async { Runs::of(present, service) }).await;
+            assert_eq!(ended, want, "{present:?} {service:?}");
         }
     }
 }

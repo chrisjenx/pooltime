@@ -100,7 +100,7 @@ impl ClaudeCli {
 }
 
 /// Whether `want` is the id of the dialog that job `job_id` of `session_id` has open now, or it is
-/// empty and none is. Read from the files, for right before words go there. In doubt, no.
+/// empty and none is; or that of its open plan (whether words may go there is the guard's to say). Read from the files, for right before words go there. In doubt, no.
 pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want: &str) -> bool {
     let state = read_state(config_dir, job_id);
     let path = transcript_path(config_dir, session_id, state.as_ref());
@@ -111,6 +111,9 @@ pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want:
     let peek = parse_live(&text, 1, |uuid| {
         live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
     });
+    if !want.is_empty() && plans(&path).is_some_and(|p| p.open.iter().any(|(id, _)| id == want)) {
+        return true;
+    }
     if is_stand_in(want) {
         return waits_at((config_dir, session_id, job_id), want);
     }
