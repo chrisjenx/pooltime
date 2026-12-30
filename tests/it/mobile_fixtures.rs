@@ -10,7 +10,8 @@ use pooltime::fleet::proto::{
     capability, model_change, Activity, ActivityKind, CommandInfo, CommandResult, FlagSource,
     FleetSession, Load, MachineInfo, MachineRole, ModelInfo, NeedsYou, NotResumed, PendingModel,
     Placement, PrBadge, PrInfo, ProfileInfo, Repo, Resources, RestartResult, RolloutStatus,
-    SessionInfo, SessionNews, SessionState, SessionStatus, Snapshot, UpdateProblem, WorktreeInfo,
+    SessionInfo, SessionNews, SessionState, SessionStatus, Snapshot, UpdateProblem, Usage,
+    UsageGroup, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -144,7 +145,28 @@ fn snapshot() -> Snapshot {
             swap_used_mb: Some(0.0),
             custom: None,
             mem_pressure: Some(false),
-            usage: None,
+            usage: Some(Usage {
+                cores: 5.5,
+                secs: 60,
+                other_cores: 0.5,
+                groups: vec![UsageGroup {
+                    kind: "ios simulator".into(),
+                    detail: Some("iPhone 17".into()),
+                    device: Some("0A1B2C3D-0000-4000-8000-000000000001".into()),
+                    project: Some("app".into()),
+                    worktree: Some("nav".into()),
+                    session: Some("a1b20001-8b4d-4c7a-9e21-5d0b7a9c3f6c".into()),
+                    shared_with: vec!["a1b20002-8b4d-4c7a-9e21-5d0b7a9c3f6c".into()],
+                    cores: 5.0,
+                    mem_bytes: 3 << 30,
+                    procs: 40,
+                    pid: 4821,
+                    age_secs: 2_100,
+                    left_behind: true,
+                    attached: false,
+                    warning: Some("draws on the CPU".into()),
+                }],
+            }),
         },
         capabilities: [
             capability::DISPATCH,

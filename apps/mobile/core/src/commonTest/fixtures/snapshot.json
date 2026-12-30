@@ -25,7 +25,32 @@
         "mem_free": 0.42,
         "swap_used_mb": 0.0,
         "custom": null,
-        "mem_pressure": false
+        "mem_pressure": false,
+        "usage": {
+          "cores": 5.5,
+          "secs": 60,
+          "other_cores": 0.5,
+          "groups": [
+            {
+              "kind": "ios simulator",
+              "detail": "iPhone 17",
+              "device": "0A1B2C3D-0000-4000-8000-000000000001",
+              "project": "app",
+              "worktree": "nav",
+              "session": "a1b20001-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+              "shared_with": [
+                "a1b20002-8b4d-4c7a-9e21-5d0b7a9c3f6c"
+              ],
+              "cores": 5.0,
+              "mem_bytes": 3221225472,
+              "procs": 40,
+              "pid": 4821,
+              "age_secs": 2100,
+              "left_behind": true,
+              "warning": "draws on the CPU"
+            }
+          ]
+        }
       },
       "capabilities": [
         "dispatch",

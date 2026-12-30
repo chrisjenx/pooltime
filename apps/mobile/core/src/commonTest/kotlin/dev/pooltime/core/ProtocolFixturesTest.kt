@@ -56,6 +56,13 @@ class ProtocolFixturesTest {
         assertEquals(listOf(3, 0, 8), listOf(restart.resumed, restart.toCome, restart.others))
         assertEquals(420_000L, restart.downMs)
         assertEquals("remove it", restart.failed.single().next)
+        val usage = m.load.usage!!
+        assertEquals(listOf(5.5, 60, 0.5), listOf(usage.cores, usage.secs, usage.otherCores))
+        val group = usage.groups.single()
+        assertEquals(listOf("ios simulator", "iPhone 17", "app", "nav"), listOf(group.kind, group.detail, group.project, group.worktree))
+        assertEquals(listOf(5.0, 3L shl 30, 40), listOf(group.cores, group.memBytes, group.procs))
+        assertEquals(1, group.sharedWith.size)
+        assertTrue(group.session != null && group.device != null && group.leftBehind && group.warning != null)
         assertTrue(m.online)
         assertTrue(m.repos.any { it.project == "example/app" })
         assertTrue(m.repos.any { it.project == null })

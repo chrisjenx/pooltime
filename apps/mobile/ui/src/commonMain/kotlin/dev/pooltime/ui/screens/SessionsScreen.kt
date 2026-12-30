@@ -243,11 +243,11 @@ fun SessionsScreen(
         snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
         if (machinesSheet) MachinesSheet(
-            ui.machines, now,
-            onOpen = {
+            ui.machines, ui.allSessions, now,
+            onOpen = { id, name ->
                 haptics.tap()
                 machinesSheet = false
-                onOpen(dev.pooltime.core.proto.FleetSession(sessionId = it.sessionId, name = it.name))
+                onOpen(dev.pooltime.core.proto.FleetSession(sessionId = id, name = name))
             },
         ) { machinesSheet = false }
         if (profileSheet && ui.showSwitcher) {

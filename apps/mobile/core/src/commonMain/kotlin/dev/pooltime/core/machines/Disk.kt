@@ -19,8 +19,8 @@ private const val CLEANED_KEPT = 20
 
 /** A machine's disk, as its card says it. The view's machines screen reads the same (`view/machines.rs`). */
 data class DiskView(
-    /** `46% free` */
-    val share: String,
+    /** Adds up to a hundred with the free share, which never reads as a limit it is just under. */
+    val usedPercent: Int,
     /** `453 GB free of 994 GB` */
     val free: String,
     /** 0 to 1. */
@@ -40,7 +40,7 @@ fun diskView(m: MachineInfo): DiskView? {
     val share = (free.toDouble() / total).coerceIn(0.0, 1.0)
     val uses = m.resources.diskUse.filter { it.bytes > 0 }.takeIf { share < HALF }.orEmpty()
     return DiskView(
-        share = "${percent(share)}% free",
+        usedPercent = 100 - percent(share),
         free = "${diskSize(free)} free of ${diskSize(total)}",
         used = (1 - share).toFloat(),
         low = share < LOW,
@@ -49,9 +49,16 @@ fun diskView(m: MachineInfo): DiskView? {
     )
 }
 
-/** Those that need a look first (a low disk, a session that did not resume), then as they came, offline ones last. */
+/** Those the title names first (a low disk, a session that did not resume), then those under strain, the others as they came, offline ones last. */
 fun byNeed(machines: List<MachineInfo>): List<MachineInfo> =
-    machines.sortedBy { if (!it.online) 2 else if (diskView(it)?.low == true || it.restart.failures() > 0) 0 else 1 }
+    machines.sortedBy {
+        when {
+            !it.online -> 3
+            diskView(it)?.low == true || it.restart.failures() > 0 -> 0
+            strains(it).isNotEmpty() -> 1
+            else -> 2
+        }
+    }
 
 /** What the title line adds about machines that need a look; null: nothing. */
 fun needLook(machines: List<MachineInfo>): String? =
@@ -86,7 +93,7 @@ private fun cleanedName(path: String): String {
 }
 
 /** A line never breaks between a name and its size. */
-private const val NBSP = '\u00A0'
+internal const val NBSP = '\u00A0'
 
 private fun names(uses: List<DiskUse>): String? =
     uses.sortedByDescending { it.bytes }.joinToString(" · ") { it.name + NBSP + diskSize(it.bytes).replace(' ', NBSP) }.ifEmpty { null }

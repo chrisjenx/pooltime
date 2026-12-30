@@ -113,6 +113,44 @@ data class Load(
     val custom: Double? = null,
     /** The machine is short of memory (swapping hard, or the system says so); null from older agents. */
     @SerialName("mem_pressure") val memPressure: Boolean? = null,
+    /** What the processor and memory go to; null from older agents. */
+    val usage: Usage? = null,
+)
+
+/** What uses a machine, averaged over the last [secs] seconds (0 until it has measured). */
+@Serializable
+data class Usage(
+    /** Cores in use, every user's processes counted. */
+    val cores: Double = 0.0,
+    val secs: Int = 0,
+    /** The part of [cores] no group holds: the system, and small groups. */
+    @SerialName("other_cores") val otherCores: Double = 0.0,
+    /** The most cores first. */
+    val groups: List<UsageGroup> = emptyList(),
+)
+
+/** Processes that belong together: an emulator, a worktree's build daemon, a session's shells. */
+@Serializable
+data class UsageGroup(
+    /** `emulator`, `gradle daemon`, ..., or the program's name. */
+    val kind: String = "",
+    /** The emulator's or simulator's name. */
+    val detail: String? = null,
+    /** A simulator's device id. */
+    val device: String? = null,
+    val project: String? = null,
+    val worktree: String? = null,
+    /** The id of the session that started it, listed or not. */
+    val session: String? = null,
+    /** Other sessions that used it, by id. */
+    @SerialName("shared_with") val sharedWith: List<String> = emptyList(),
+    val cores: Double = 0.0,
+    @SerialName("mem_bytes") val memBytes: Long = 0,
+    val procs: Int = 0,
+    /** None of its sessions is on this machine any more. */
+    @SerialName("left_behind") val leftBehind: Boolean = false,
+    /** Something wasteful about how it runs, and what to do, in words. */
+    val warning: String? = null,
 )
 
 @Serializable

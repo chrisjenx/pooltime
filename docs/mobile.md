@@ -123,9 +123,13 @@ shows its profile beside its machine ("laptop · Work").
 
 ### Machines
 
-A tap on the title (`Live · 3/3 machines`) lists the machines with how full each disk is. With less
-than half free, a card also says what takes the space: what pooltime clears by itself, and what it
-keeps and only you can delete. Under a tenth free, the title says so without a tap
+A tap on the title (`Live · 3/3 machines`) lists the machines with how much of each one's
+processor, memory and disk is in use. One under strain says why (`CPU busy`,
+`high load`, `memory low`, `disk low`) and what takes the most, and comes first; the limits are those of the
+machines screen of `pooltime view`. A tap on a machine shows what uses its processor and memory,
+averaged over the last minute, with the sessions behind it (a tap opens one), and what nobody needs
+any more. With less than half of the disk free it also says what takes the space: what pooltime
+clears by itself, and what it keeps and only you can delete. Under a tenth free, the title says so without a tap
 (`mini-1 disk low`).
 
 ### Where a session goes

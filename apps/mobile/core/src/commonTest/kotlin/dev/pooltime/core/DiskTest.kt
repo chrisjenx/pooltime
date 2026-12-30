@@ -38,19 +38,19 @@ class DiskTest {
     @Test
     fun saysWhatTakesTheSpaceUnderHalfFree() {
         val d = diskView(machine(460))!!
-        assertEquals("46% free", d.share)
+        assertEquals(54, d.usedPercent)
         assertEquals("460 GB free of 1000 GB", d.free)
         // No-break spaces before the size and in it: a line never breaks between a name and its size.
         assertEquals("Gradle\u00A0129\u00A0GB · Worktrees\u00A0126\u00A0GB", d.clears)
         assertEquals("Android emulators\u00A029\u00A0GB", d.keeps)
         assertFalse(d.low)
-        assertEquals("49% free", diskView(machine(499))!!.share)
+        assertEquals(51, diskView(machine(499))!!.usedPercent)
     }
 
     @Test
     fun aHalfFreeDiskHasNoLists() {
         val d = diskView(machine(500))!!
-        assertEquals("50% free", d.share)
+        assertEquals(50, d.usedPercent)
         assertNull(d.clears)
         assertNull(d.keeps)
     }
@@ -58,7 +58,7 @@ class DiskTest {
     @Test
     fun aLowDiskIsNamedInTheTitle() {
         assertTrue(diskView(machine(99))!!.low)
-        assertEquals("9% free", diskView(machine(99))!!.share)
+        assertEquals(91, diskView(machine(99))!!.usedPercent)
         assertNull(lowDisks(listOf(machine(100), machine(20, online = false))))
         assertEquals("mini-4 disk low", lowDisks(listOf(machine(460), machine(60, "mini-4"))))
         assertEquals("2 disks low", lowDisks(listOf(machine(60), machine(60, "mini-4"))))
