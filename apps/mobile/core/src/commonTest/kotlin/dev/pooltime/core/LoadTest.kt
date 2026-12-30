@@ -73,7 +73,8 @@ class LoadTest {
     @Test
     fun strainedMachinesComeFirstAndOnesAwayLast() {
         val away = machine(cores = 10.0, name = "away").copy(online = false)
-        assertEquals(listOf("busy", "calm", "away"), byNeed(listOf(away, machine(name = "calm"), machine(cores = 9.0, name = "busy"))).map { it.name })
+        val full = machine(name = "full").let { it.copy(resources = it.resources.copy(diskFreeBytes = 50 * GB)) }
+        assertEquals(listOf("full", "busy", "calm", "away"), byNeed(listOf(away, machine(name = "calm"), machine(cores = 9.0, name = "busy"), full)).map { it.name })
         assertNull(cpuMeter(away))
         assertNull(memoryMeter(away))
         assertNull(usageView(away, emptyList()))

@@ -261,35 +261,35 @@ private fun UsageLine(r: UsageRow, byMemory: Boolean, onOpen: (id: String, name:
     // One session: all of the row opens it. Several are a finger apart.
     val single = r.sessions.singleOrNull()
     var all by remember { mutableStateOf(false) }
-    Row(
-        Modifier.fillMaxWidth().then(single?.let(::opens) ?: Modifier).padding(vertical = Spacing.s),
-        horizontalArrangement = Arrangement.spacedBy(Spacing.m),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(r.what, style = MaterialTheme.typography.bodyMedium, color = text)
-            r.place?.let { Text(it, style = small, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-            r.sessions.take(if (all) r.sessions.size else NAMED_SESSIONS).forEach { s ->
-                Row(
-                    if (single == null) opens(s).heightIn(min = 40.dp) else Modifier,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(s.name, style = small, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                }
+    val cores = coresText(r.cores)
+    val memory = r.memBytes.takeIf { it > 0 }?.let(::memoryText)
+    Column(Modifier.fillMaxWidth().then(single?.let(::opens) ?: Modifier).padding(vertical = Spacing.s)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(Spacing.m)) {
+            Column(Modifier.weight(1f)) {
+                Text(r.what, style = MaterialTheme.typography.bodyMedium, color = text)
+                r.place?.let { Text(it, style = small, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
-            (r.sessions.size - NAMED_SESSIONS).takeIf { it > 0 && !all }?.let {
-                Box(Modifier.clickable(onClickLabel = "Name them all", role = Role.Button) { all = true }.heightIn(min = 40.dp), contentAlignment = Alignment.CenterStart) {
-                    Text("+ $it more", style = small, color = MaterialTheme.colorScheme.primary)
-                }
+            Column(horizontalAlignment = Alignment.End) {
+                Text((if (byMemory) memory else cores) ?: cores, style = MaterialTheme.typography.bodyMedium, color = text)
+                (if (byMemory) cores.takeIf { memory != null } else memory)?.let { Text(it, style = small, color = muted) }
             }
-            r.notes.forEach { Text(it, style = small, color = LocalStatusColors.current.needsInput) }
         }
-        val cores = coresText(r.cores)
-        val memory = r.memBytes.takeIf { it > 0 }?.let(::memoryText)
-        Column(horizontalAlignment = Alignment.End) {
-            Text((if (byMemory) memory else cores) ?: cores, style = MaterialTheme.typography.bodyMedium, color = text)
-            (if (byMemory) cores.takeIf { memory != null } else memory)?.let { Text(it, style = small, color = muted) }
+        // Under both, so that a name has all of the width.
+        r.sessions.take(if (all) r.sessions.size else NAMED_SESSIONS).forEach { s ->
+            Row(
+                if (single == null) opens(s).heightIn(min = 40.dp) else Modifier,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(s.name, style = small, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+            }
         }
+        (r.sessions.size - NAMED_SESSIONS).takeIf { it > 0 && !all }?.let {
+            Box(Modifier.clickable(onClickLabel = "Name them all", role = Role.Button) { all = true }.heightIn(min = 40.dp), contentAlignment = Alignment.CenterStart) {
+                Text("+ $it more", style = small, color = MaterialTheme.colorScheme.primary)
+            }
+        }
+        r.notes.forEach { Text(it, style = small, color = LocalStatusColors.current.needsInput) }
     }
 }
 

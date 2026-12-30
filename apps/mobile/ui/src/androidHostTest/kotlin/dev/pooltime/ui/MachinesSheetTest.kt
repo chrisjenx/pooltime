@@ -193,8 +193,8 @@ class MachinesSheetTest {
         val (machines, fleet) = four()
         show(machines, ThemeMode.Dark, fleet)
         open("usage")
-        // All four on one screen, those under strain first.
-        val tops = listOf("mini-2", "mini-4", "mini-1", "laptop").map { rule.onNodeWithText(it, useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot().top }
+        // All four on one screen, the one the title names first, then the other under strain.
+        val tops = listOf("mini-4", "mini-2", "mini-1", "laptop").map { rule.onNodeWithText(it, useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot().top }
         assertEquals(tops.sorted(), tops)
         rule.onNodeWithText("CPU busy", useUnmergedTree = true).assertIsDisplayed()
         rule.onNodeWithText("memory low", useUnmergedTree = true).assertIsDisplayed()

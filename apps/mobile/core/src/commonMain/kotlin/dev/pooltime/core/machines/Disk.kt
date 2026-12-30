@@ -49,9 +49,16 @@ fun diskView(m: MachineInfo): DiskView? {
     )
 }
 
-/** Those that need a look first (one under strain, a session that did not resume), then as they came, offline ones last. */
+/** Those the title names first (a low disk, a session that did not resume), then those under strain, the others as they came, offline ones last. */
 fun byNeed(machines: List<MachineInfo>): List<MachineInfo> =
-    machines.sortedBy { if (!it.online) 2 else if (strains(it).isNotEmpty() || it.restart.failures() > 0) 0 else 1 }
+    machines.sortedBy {
+        when {
+            !it.online -> 3
+            diskView(it)?.low == true || it.restart.failures() > 0 -> 0
+            strains(it).isNotEmpty() -> 1
+            else -> 2
+        }
+    }
 
 /** What the title line adds about machines that need a look; null: nothing. */
 fun needLook(machines: List<MachineInfo>): String? =
