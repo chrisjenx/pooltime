@@ -1,6 +1,6 @@
 # pooltime — parity inventory of bro-cli (appendix to the design)
 
-Source: bro-cli @ `bd0019f` (`~/git/personal/bro-cli`). Compiled 2026-11-07 from a full read of
+Source: bro-cli @ `bd0019f` (`~/git/bro-cli`). Compiled 2026-11-07 from a full read of
 the root CLI (`src/*.js`), the Bun pool (`pool/src/**`), `pool/ARCHITECTURE.md`, and ~650 test titles
 (root `node:test` 58, pool `bun:test` ~594; biggest: `manager.test.ts` 138, `codex-translate.test.ts` 58,
 `openai-codex.test.ts` 43, `anthropic.test.ts` 36). File:line refs are to that commit.
@@ -245,7 +245,7 @@ account id from id_token claim. Import from `~/.codex/auth.json`.
 ## 10. Known gaps in bro (fix in pooltime — from the observability audit)
 
 1. Account state changes never logged (`markRefreshTokenDead/RateLimited/AccessDenied/BillingBlocked` only mutate
-   usage.json). Two accounts died silently (6d / 16d) with zero log lines.
+   usage.json). Accounts died silently, with zero log lines.
 2. `fetchUsageResult` collapses every failure to "usage refresh failed (see logs)" with nothing logged.
 3. `recordError` is a single 500-char `lastError` wiped by next success; non-invalid_grant refresh failures, 401
    after refresh, and all Codex refresh failures leave account "Ready".

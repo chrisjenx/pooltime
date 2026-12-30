@@ -19,6 +19,7 @@ mod flags;
 mod lists;
 mod news;
 mod replies;
+mod restart;
 mod upgrade;
 
 const NOW: u64 = 1_800_000_000_000;
@@ -27,6 +28,7 @@ fn machine(name: &str, host: &str, online: bool) -> MachineInfo {
     MachineInfo {
         update: None,
         ssh_open: None,
+        restart: None,
         name: name.into(),
         host: host.into(),
         user: "x".into(),
@@ -2364,6 +2366,33 @@ fn a_half_free_disk_adds_no_lines_and_a_full_one_is_amber() {
     );
 }
 
+/// [`machines_with_usage`] as text, in a view on `local`; `shell`: the machines take shells.
+fn machines_with_usage_seen_from(local: &str, shell: bool) -> String {
+    let from = machines_with_usage();
+    let mut snap = from.snap.clone();
+    for m in &mut snap.machines {
+        if !shell {
+            m.capabilities.clear();
+        }
+    }
+    let mut a = App::new(Some(local.into()));
+    a.set_snapshot(snap);
+    machines_page(&a, 200).join("\n")
+}
+
+#[test]
+fn the_command_that_stops_something_is_one_that_can_be_run() {
+    for (local, shell, stop) in [
+        ("laptop", true, "stop it: pooltime ssh mini-1 -- kill 48211"),
+        ("laptop", false, "stop it, on mini-1: kill 48211"),
+        ("mini-1", true, "stop it: kill 48211"),
+        ("mini-1", false, "stop it: kill 48211"),
+    ] {
+        let text = machines_with_usage_seen_from(local, shell);
+        assert!(text.contains(stop), "{local} {shell}: {text}");
+    }
+}
+
 /// Two minis and a laptop: one busy, one on an agent too old to say, one offline.
 fn machines_with_usage() -> super::app::App {
     use crate::fleet::proto::{Usage, UsageGroup};
@@ -2391,6 +2420,8 @@ fn machines_with_usage() -> super::app::App {
     };
     for m in &mut snap.machines {
         m.online = true;
+        m.capabilities
+            .push(crate::fleet::proto::capability::SSH.into());
         m.load.cores = 18;
         m.load.load1 = Some(4.0);
         m.load.mem_free = Some(0.5);

@@ -206,7 +206,7 @@ fn without_pooltime_a_machine_keeps_its_own_status_line() {
 fn memory_follows_the_repo_wherever_it_is_cloned_and_deletes_spread() {
     let f = fx();
     let (lap, mini) = (&f.homes[0], &f.homes[1]);
-    let lap_repo = lap.join("git/personal/app");
+    let lap_repo = lap.join("git/app");
     let mini_repo = mini.join("git/app");
     let mem = |h: &Path, r: &Path| memory_dir(&h.join(".claude-personal"), r);
     write(&mem(lap, &lap_repo).join("MEMORY.md"), "- [a](a.md)\n");
@@ -215,7 +215,7 @@ fn memory_follows_the_repo_wherever_it_is_cloned_and_deletes_spread() {
         &format!("see {}/x", lap.display()),
     );
     // A repo the mini hasn't got: its memory stays off the mini, and isn't deleted anywhere.
-    let other = lap.join("git/personal/other");
+    let other = lap.join("git/other");
     write(&mem(lap, &other).join("MEMORY.md"), "other");
     let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
     let key = "git__github.com__acme__app".to_owned();
@@ -1677,7 +1677,7 @@ fn mode(p: &Path) -> u32 {
 fn a_repos_local_scope_mcp_servers_follow_it_to_each_machines_main_checkout_only() {
     let f = fx();
     let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
-    let lap_repo = f.homes[0].join("git/personal/app");
+    let lap_repo = f.homes[0].join("git/app");
     let mini_repo = f.homes[1].join("git/app");
     let mini_wt = f.homes[1].join("git/app-wt");
     for d in [&lap_repo, &mini_repo, &mini_wt] {
@@ -2091,13 +2091,13 @@ fn without_a_snapshot_the_prior_waits_in_the_fleet_dir() {
 fn repo_paths_in_memory_fit_each_machines_clone() {
     let f = fx();
     let (lap, mini) = (&f.homes[0], &f.homes[1]);
-    let lap_repo = lap.join("git/personal/app");
+    let lap_repo = lap.join("git/app");
     let mini_repo = mini.join("src/app");
     let mem = |h: &Path, r: &Path| memory_dir(&h.join(".claude-personal"), r);
     write(
         &mem(lap, &lap_repo).join("a.md"),
         &format!(
-            "Run {}/scripts/x.sh; see ~/git/personal/app/README.md and ~/git/personal/app2",
+            "Run {}/scripts/x.sh; see ~/git/app/README.md and ~/git/app2",
             lap_repo.display()
         ),
     );
@@ -2116,7 +2116,7 @@ fn repo_paths_in_memory_fit_each_machines_clone() {
     pass(&f, &mut b);
     assert_eq!(
         read(&mem(mini, &mini_repo).join("a.md")),
-        "Run ~/src/app/scripts/x.sh; see ~/src/app/README.md and ~/git/personal/app2"
+        "Run ~/src/app/scripts/x.sh; see ~/src/app/README.md and ~/git/app2"
     );
     let seq = seq_now(&f);
     pass(&f, &mut a);
@@ -2135,7 +2135,7 @@ fn repo_paths_in_memory_fit_each_machines_clone() {
     pass(&f, &mut a);
     assert_eq!(
         read(&mem(lap, &lap_repo).join("b.md")),
-        "Build in ~/git/personal/app/out"
+        "Build in ~/git/app/out"
     );
 }
 

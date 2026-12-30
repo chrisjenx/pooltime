@@ -11,8 +11,8 @@ use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
 use crate::fleet::agent::usage::{DISPOSABLE, SIMULATOR};
 use crate::fleet::proto::{
-    capability, Cleanup, DiskUse, MachineInfo, MachineUpdate, UpdateProblem, UpdateState,
-    UsageGroup,
+    capability, Cleanup, DiskUse, MachineInfo, MachineUpdate, NotResumed, RestartResult,
+    UpdateProblem, UpdateState, UsageGroup,
 };
 use crate::util::human_bytes;
 
@@ -345,6 +345,19 @@ fn dark() -> Style {
     Style::new().fg(DARK_GREY)
 }
 
+/// How a command is run on `m` from here: what is said before it (`, on mini-1`) and what it starts
+/// with. A machine can't open a shell on itself through the fleet, nor on one that takes none.
+fn run_on(app: &App, m: &MachineInfo) -> (String, String) {
+    let shell = m.capabilities.iter().any(|c| c == capability::SSH);
+    if app.local_machine() == Some(m.name.as_str()) {
+        (String::new(), String::new())
+    } else if shell {
+        (String::new(), format!("pooltime ssh {} -- ", m.name))
+    } else {
+        (format!(", on {}", m.name), String::new())
+    }
+}
+
 /// What the machine's processor and memory go to.
 fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line<'static>> {
     let Some(u) = &m.load.usage else {
@@ -415,19 +428,21 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
         }
         if let Some((why, stop)) = &r.stop {
             let why = Span::styled(format!("{INDENT}  {why}"), Style::new().fg(AMBER));
-            let ssh = format!("pooltime ssh {} --", m.name);
-            let one = format!(" · stop it: {ssh} {stop}");
+            let (on, ssh) = run_on(app, m);
+            let one = format!(" · stop it{on}: {ssh}{stop}");
             if why.content.chars().count() + one.chars().count() <= width {
                 out.push(Line::from(vec![why, Span::styled(one, dark())]));
                 continue;
             }
             // A command that is cut is no use.
             out.push(Line::from(why));
-            let own = format!("{INDENT}  stop it: {ssh} {stop}");
+            let own = format!("{INDENT}  stop it{on}: {ssh}{stop}");
             if own.chars().count() <= width {
                 out.push(Line::styled(own, dark()));
             } else {
-                out.push(Line::styled(format!("{INDENT}  stop it: {ssh} \\"), dark()));
+                let cont = if ssh.is_empty() { "" } else { "\\" };
+                let lead = format!("{INDENT}  stop it{on}: {ssh}{cont}");
+                out.push(Line::styled(lead.trim_end().to_owned(), dark()));
                 out.push(Line::styled(format!("{INDENT}    {stop}"), dark()));
             }
         }
@@ -627,6 +642,146 @@ fn update_text(u: &MachineUpdate) -> Option<(String, bool)> {
     }
 }
 
+/// Sessions that did not resume that get rows of their own.
+const NOT_RESUMED_ROWS: usize = 5;
+
+/// A machine's last restart in a line: what it says, what of it needs a look, and what goes first when
+/// there is no room.
+fn restart_words(r: &RestartResult, now_ms: u64) -> (String, Option<String>, Option<String>) {
+    let ago = age(now_ms, Some(r.at));
+    let mut text = match (r.rebooted, r.down_ms) {
+        (true, Some(ms)) => {
+            let down = crate::util::human_duration(std::time::Duration::from_millis(ms));
+            format!("restarted {ago} ago, down {down}")
+        }
+        (true, None) => format!("restarted {ago} ago"),
+        (false, _) => format!("sessions were cut off {ago} ago"),
+    };
+    let failed = r.failed.len() as u32;
+    let all = r.resumed + r.to_come + failed;
+    match all {
+        0 => text.push_str(" · no session to resume"),
+        1 => text.push_str(&format!(" · {} of 1 session resumed", r.resumed)),
+        n => text.push_str(&format!(" · {} of {n} sessions resumed", r.resumed)),
+    }
+    if r.to_come > 0 {
+        text.push_str(&format!(", {} to come", r.to_come));
+    }
+    let others = match (r.others, all) {
+        (0, _) => None,
+        (n, 0) => Some(format!("{n} idle or done")),
+        (1, _) => Some("1 other idle or done".to_owned()),
+        (n, _) => Some(format!("{n} others idle or done")),
+    };
+    (
+        text,
+        (failed > 0).then(|| format!("{failed} did not")),
+        others,
+    )
+}
+
+/// What the machine's last restart came to; each session that did not resume, why, and what to do.
+fn restart_lines(m: &MachineInfo, now_ms: u64, width: usize, out: &mut Vec<Line<'static>>) {
+    let Some(r) = &m.restart else {
+        return;
+    };
+    let head = |r: &RestartResult| {
+        let (text, look, others) = restart_words(r, now_ms);
+        let mut line = Line::styled(format!("{INDENT}{text}"), grey());
+        if let Some(l) = look {
+            line.push_span(Span::raw(" · "));
+            line.push_span(Span::styled(l, Style::new().fg(AMBER)));
+        }
+        (line, others)
+    };
+    let (mut line, others) = head(r);
+    if line.width() > width {
+        // For how long it was down says the least.
+        let short = RestartResult {
+            down_ms: None,
+            ..r.clone()
+        };
+        line = head(&short).0;
+    }
+    if let Some(o) = others.map(|o| format!(" · {o}")) {
+        if line.width() + o.chars().count() <= width {
+            line.push_span(Span::raw(o));
+        }
+    }
+    out.push(line);
+    // A line that says "1 more" takes the room of that one.
+    let shown = match r.failed.len() {
+        n if n <= NOT_RESUMED_ROWS + 1 => n,
+        _ => NOT_RESUMED_ROWS,
+    };
+    for s in &r.failed[..shown] {
+        not_resumed(s, width, out);
+    }
+    if r.failed.len() > shown {
+        let more = r.failed.len() - shown;
+        let text = format!(
+            "{INDENT}+ {more} more · pooltime agent doctor on {} lists them",
+            m.name
+        );
+        out.push(Line::styled(text, grey()));
+    }
+}
+
+/// In one line if it fits, else the name has one to itself.
+fn not_resumed(s: &NotResumed, width: usize, out: &mut Vec<Line<'static>>) {
+    let name = Span::styled(format!("{INDENT}{}", s.name), Style::new().fg(AMBER));
+    let why = format!("was {} · {}", s.was, s.why);
+    let next = s.next.as_ref().map(|n| format!(" · {n}"));
+    let next = Span::styled(next.unwrap_or_default(), grey());
+    let one = Line::from(vec![
+        name.clone(),
+        Span::raw(format!(" · {why}")),
+        next.clone(),
+    ]);
+    if one.width() <= width {
+        out.push(one);
+        return;
+    }
+    out.push(Line::from(name));
+    let two = Line::from(vec![Span::raw(format!("{INDENT}  {why}")), next.clone()]);
+    if two.width() <= width {
+        out.push(two);
+        return;
+    }
+    // What to do is never cut.
+    out.push(Line::raw(format!("{INDENT}  {why}")));
+    let next = next.content.trim_start_matches(" · ").to_owned();
+    if !next.is_empty() {
+        out.push(Line::styled(format!("{INDENT}  {next}"), grey()));
+    }
+}
+
+/// What the list says above its rows about sessions of `m` that did not resume, in `width` columns. One
+/// alone is named where it can be found in the list, and something can be done about it there.
+pub(super) fn restart_banner(app: &App, m: &MachineInfo, width: usize) -> Option<String> {
+    let r = m.restart.as_ref().filter(|_| m.online)?;
+    let listed = |id: &str| {
+        let mut all = app.snap.sessions.iter();
+        all.any(|s| s.info.session_id == id && app.profile.matches(&s.info))
+    };
+    if let [one] = r.failed.as_slice() {
+        if let Some(next) = one.next.as_ref().filter(|_| listed(&one.session_id)) {
+            let line = |name: &str| format!("{}: {name} did not resume · {next}", m.name);
+            let room = width.saturating_sub(line("").chars().count());
+            return Some(line(&truncate(&one.name, room)));
+        }
+    }
+    let n = match r.failed.len() {
+        0 => return None,
+        1 => "1 session".to_owned(),
+        n => format!("{n} sessions"),
+    };
+    Some(format!(
+        "{}: {n} did not resume · ctrl+s to see the machines",
+        m.name
+    ))
+}
+
 /// `lost`: what is said once for the whole fleet, under the first machine it is about.
 fn one_machine(
     app: &App,
@@ -718,6 +873,7 @@ fn one_machine(
     if let Some(p) = failed {
         failed_lines(p, local, width, out);
     }
+    restart_lines(m, now_ms, width, out);
     out.extend(usage_lines(app, m, &s, width));
     let count = |g: Group| {
         app.snap
@@ -791,9 +947,7 @@ fn housekeeping(
         ));
     }
     if let Some(sh) = &r.share {
-        let local = app.local_machine() == Some(m.name.as_str());
-        let shell = m.capabilities.iter().any(|c| c == capability::SSH);
-        share_lines(sh, &m.name, (local, shell), width, out);
+        share_lines(sh, &m.name, run_on(app, m), width, out);
         if sh.online && !sh.lost_plugins.is_empty() {
             if let Some(text) = lost.take() {
                 problem_lines(&text, &format!("{INDENT}  "), width, out);
@@ -962,12 +1116,12 @@ fn lost_plugins(machines: &[MachineInfo]) -> Option<String> {
     ))
 }
 
-/// A machine's shared Claude files in a line, then what is wrong with them. `local`: it is the
-/// one the view runs on; `shell`: it takes shells from the others.
+/// A machine's shared Claude files in a line, then what is wrong with them. `on` and `own`: how a
+/// command is run there ([`run_on`]).
 fn share_lines(
     sh: &crate::fleet::proto::ShareStatus,
     name: &str,
-    (local, shell): (bool, bool),
+    (on, own): (String, String),
     width: usize,
     out: &mut Vec<Line<'static>>,
 ) {
@@ -1001,14 +1155,9 @@ fn share_lines(
     let look = amber_if(!sh.conflicts.is_empty());
     out.push(Line::styled(format!("{INDENT}{text}"), look));
     let under = format!("{INDENT}  ");
-    // The command as it can be run: a machine can't open a shell on itself through the fleet, nor
-    // on one that takes none.
+    // Agents write the command as for a machine that takes shells.
     let ssh = format!(": pooltime ssh {name} -- ");
-    let direct = match (local, shell) {
-        (true, _) => ": ".to_owned(),
-        (false, true) => ssh.clone(),
-        (false, false) => format!(", on {name}: "),
-    };
+    let direct = format!("{on}: {own}");
     for p in sh.problems.iter().take(PROBLEMS_SHOWN) {
         problem_lines(&p.replace(&ssh, &direct), &under, width, out);
     }

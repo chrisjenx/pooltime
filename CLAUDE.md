@@ -9,10 +9,11 @@ Feature docs live in `docs/*.md` (`docs/fleet.md` for the fleet, `docs/secrets.m
 ## Rules
 - Repo `github.com/chrisjenx/pooltime` (public). Work status lives in its issues and PRs.
 - Never print, log, or commit tokens/credentials, account names, emails or token fingerprints (use placeholders such
-  as `acct-a`, `user@example.com`). Never modify the `~/.claude-work` profile while developing or testing (the fleet
-  agent may serve it at runtime when its owner configures it). Ask before changing the live `~/.claude` /
-  `~/.claude-personal` profiles.
-- Gates before every commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (no
-  network in tests).
+  as `acct-a`, `user@example.com`). This repository, its issues and its PRs are public: never put private
+  details of its owner's machines, hosts, other projects or personal setup in files, commit messages, issues or PRs.
+- Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`, `~/.claude-*`) while
+  developing or testing, and ask before changing a live one for any other reason.
+- Gates before every commit: all five in AGENTS.md, "Gates" (docs and private-information checks included), plus the
+  harness run when that section asks for it. No network in tests.
 - PR titles are conventional commits (`feat(app): ...`, `fix: ...`, `docs: ...`); squash-merged titles become the
   changelog. Releases are release-please PRs: never edit versions or `CHANGELOG.md` by hand (AGENTS.md, "Releasing").

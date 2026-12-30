@@ -266,15 +266,15 @@ How items become keys:
   decode it.
 
 A session [moving to another machine](fleet.md#moving-a-session) gets the keys of the env files
-in its checkout (not of ones elsewhere, such as `~/.infra.env`) from Deploy, merged into the same
+in its checkout (not of ones elsewhere, such as `~/.app.env`) from Deploy, merged into the same
 files there.
 
 **Adding keys and files from your own machine.** Add a key by name, with your own Bitwarden (not
 the fleet account, which can only read); pooltime asks for its value without showing it:
 
 ```sh
-pooltime secrets add Deploy LINODE_TOKEN   # LINODE_TOKEN: (hidden), then Touch ID
-pbpaste | pooltime secrets add Deploy LINODE_TOKEN
+pooltime secrets add Deploy FLY_API_TOKEN   # FLY_API_TOKEN: (hidden), then Touch ID
+pbpaste | pooltime secrets add Deploy FLY_API_TOKEN
 ```
 
 A move that finds keys of the checkout's env files missing from Deploy names them and the command
@@ -300,7 +300,7 @@ pooltime secrets add Deploy --env '.env:API_TOKEN,DB_URL'
   added or already there. When one is there with a different value, or was not added, it adds
   the rest first, then names those on stderr and exits 1. When one fails partway,
   the keys it said it added are in the collection: run it again to add the rest.
-- Each `NAME` (a variable name, such as `LINODE_TOKEN`) is asked for at a `NAME: ` prompt that
+- Each `NAME` (a variable name, such as `FLY_API_TOKEN`) is asked for at a `NAME: ` prompt that
   doesn't echo. When stdin is not a terminal, the values are read from it instead: one line per
   name, in order (the line ending taken off; an empty line, a missing one or an extra one adds
   nothing). The env files and files are read before anything is asked.

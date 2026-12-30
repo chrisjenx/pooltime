@@ -22,7 +22,7 @@ pooltime_repo_roots:
 # pooltime_ssh_target: "me@{{ inventory_hostname }}"
 
 # Placement: minis are heavy machines; capacity in weight units from cores and memory unless set
-# (an 18-core 64 GB mini: 12). A laptop agent gets `pooltime_role: light` in its host vars.
+# (a 12-core 48 GB mini: 8). A laptop agent gets `pooltime_role: light` in its host vars.
 pooltime_role: heavy
 pooltime_capacity: auto
 pooltime_auto_update: true
