@@ -283,7 +283,7 @@ other hard links is refused. The folder it is in is resolved once, when the file
 the agent goes by that folder from then on, so a link on the way that is repointed later changes
 nothing.
 
-`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts, except `--own-worktrees` and `--prompt-answers` (see [Entering a worktree without asking](#entering-a-worktree-without-asking) and [Allow and Deny from a view](#allow-and-deny-from-a-view)).
+`pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts, except `--fleet-login` (within a minute), `--own-worktrees` and `--prompt-answers` (see [Entering a worktree without asking](#entering-a-worktree-without-asking) and [Allow and Deny from a view](#allow-and-deny-from-a-view)).
 
 `pooltime secrets setup` is optional on a fleet Mac: once the fleet server has the Bitwarden
 login for [deploy keys](secrets.md) (`pooltime server secrets-login set`, or
@@ -303,6 +303,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
 | `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
+| `--fleet-login on\|off\|auto` | take the fleet server's Bitwarden login, which `pooltime secrets` needs (`on`), or keep whatever login is here (`off`). `auto` (the default): every Mac but a `light` one and one set up without secrets. See [Deploy keys](secrets.md) |
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
 | `--project-color PROJECT=COLOR` | the colour new sessions in a repo (its folder, or its remote like `github.com/acme/app`) or in any other folder get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by project](#default-colours-by-project) |
@@ -4839,12 +4840,13 @@ A machine with little memory (a 16 GB Mac, say) can carry many sessions that wat
 run on a schedule, but no builds. Give it the role `light`, on the machine:
 
 ```sh
-pooltime agent set --role light --location remote --capacity 16
-pooltime agent mcp use on      # the fleet's MCP sign-ins: a light machine leaves them out by default
+pooltime agent set --role light --location remote --capacity 16 --fleet-login on
+pooltime agent mcp use on
 ```
 
-and restart its agent. For the fleet's [Bitwarden login](secrets.md), which a light machine doesn't
-take by default either, set `fleet_login = true` under `[secrets]` in its `agent.toml`.
+and restart its agent. `--fleet-login on` brings the fleet's [Bitwarden login](secrets.md), which
+`pooltime secrets` needs, and `mcp use on` the fleet's MCP sign-ins: a light machine takes neither by
+default.
 
 - **Set the capacity yourself.** Each automated session and assistant counts 1 there, and only while it works or waits for
   input. The

@@ -85,7 +85,8 @@ one you sign in on, and take it back when it no longer needs it
   `secrets_profile`) counts as off when the key is unset. Under `[secrets]` in
   `~/.pooltime/fleet/agent.toml`, `fleet_login = false` keeps whatever login the machine has
   (typed here, or the server's saved before) and never changes or removes it, and
-  `fleet_login = true` takes the server's on a light machine too. The agent reads the setting
+  `fleet_login = true` takes the server's on a light machine too: `pooltime agent set
+  --fleet-login on|off|auto` sets it (`auto` unsets it). The agent reads the setting
   each pass, so no restart is needed.
 - **How.** Every minute the agent asks the server (`GET /fleet/v1/secrets/login`, with its machine
   token; view tokens are refused). The server answers only a machine whose last report says it
