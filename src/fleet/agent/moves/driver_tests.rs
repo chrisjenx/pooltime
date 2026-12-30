@@ -1449,8 +1449,9 @@ async fn a_cleanup_that_keeps_failing_gives_up_and_keeps_the_old_copy() {
     );
     let detail = rec.detail.unwrap();
     assert!(
-        detail.starts_with("the session's old copy here is kept: cleaning up failed 3 times (")
+        detail.starts_with("old copy kept on laptop: ")
             && detail.contains("the background service is busy")
+            && detail.contains("(removing the session's job, tried 3 times); ")
             && detail.ends_with(&format!(
                 "; remove it by hand (claude rm {} on laptop)",
                 w.job
@@ -1494,16 +1495,13 @@ async fn a_cleanup_that_keeps_failing_gives_up_and_keeps_the_old_copy() {
         3
     );
     // The owner removes the job by hand: the next sweep lets the session go and says so.
-    w.src.ctx.moves.sweep_kept();
+    w.src.ctx.moves.sweep_kept("laptop");
     assert!(w.src.ctx.moves.get(&id).unwrap().kept);
     std::fs::remove_dir_all(w.src.cfg.join("jobs").join(&w.job)).unwrap();
-    w.src.ctx.moves.sweep_kept();
+    w.src.ctx.moves.sweep_kept("laptop");
     let rec = w.src.ctx.moves.get(&id).unwrap();
     assert!(!rec.kept && rec.kept_job.is_none());
-    assert_eq!(
-        rec.detail.as_deref(),
-        Some("the session's old copy here was removed")
-    );
+    assert_eq!(rec.detail.as_deref(), Some("old copy removed from laptop"));
     assert_eq!(lock::moving_to(&w.sid), None);
     assert!(!w.src.ctx.moves.progress().iter().any(|p| p.kept));
 }
@@ -1594,12 +1592,12 @@ async fn a_worktree_that_stays_does_so_when_its_job_goes_only_later() {
     assert!(!w.src.cfg.join("jobs").join(&w.job).exists());
     assert!(w.folder.join("target/notes.md").is_file());
     // And the row goes on saying where it is.
-    w.src.ctx.moves.sweep_kept();
+    w.src.ctx.moves.sweep_kept("laptop");
     let rec = w.src.rec(&id);
     assert!(!rec.kept);
     let detail = rec.detail.unwrap();
     assert!(
-        detail.starts_with(&format!("the session's old copy here was removed; {stays}")),
+        detail.starts_with(&format!("old copy removed from laptop; {stays}")),
         "{detail}"
     );
     lock::clear_moving(&w.sid);
@@ -1678,6 +1676,74 @@ async fn a_session_back_in_its_kept_worktree_unlocks_it() {
     resume(&w.tgt.ctx);
     assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
     assert!(!locked());
+    lock::clear_moving(&w.sid);
+}
+
+/// Lock the session's worktree as Claude Code does, for process `pid`.
+fn lock_as_claude(w: &World, pid: u32) {
+    let why = format!("claude session feat (pid {pid} start Tue Dec 29 22:45:54 2026)");
+    let top = w.folder.to_str().unwrap();
+    git(&w.repo, &["worktree", "lock", "--reason", &why, top]);
+}
+
+/// Claude Code's lock outlives the session it stopped: the old copy goes all the same.
+#[tokio::test]
+async fn the_lock_of_the_stopped_session_does_not_keep_its_old_copy() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let mut ended = std::process::Command::new("true").spawn().unwrap();
+    ended.wait().unwrap();
+    lock_as_claude(&w, ended.id());
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(
+        (rec.step, rec.kept, rec.detail),
+        (MoveStep::Done, false, None)
+    );
+    assert!(!w.folder.exists());
+    assert!(!w.src.cfg.join("jobs").join(&w.job).exists());
+    assert_eq!(lock::moving_to(&w.sid), None);
+}
+
+/// A process that still runs keeps the worktree, and the row says so first, naming the machine.
+#[tokio::test]
+async fn a_worktree_a_process_still_uses_keeps_the_old_copy() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    lock_as_claude(&w, std::process::id());
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert!(rec.kept && w.folder.is_dir());
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.starts_with(
+            "old copy kept on laptop: a running process uses its worktree (claude session feat"
+        ),
+        "{detail}"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+/// A lock somebody set by hand keeps the worktree.
+#[tokio::test]
+async fn a_lock_set_by_hand_keeps_the_old_copy() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let top = w.folder.to_str().unwrap();
+    git(&w.repo, &["worktree", "lock", "--reason", "mine", top]);
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert!(rec.kept && w.folder.is_dir());
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.starts_with(
+            "old copy kept on laptop: its worktree is locked by hand (mine), unlock it first"
+        ),
+        "{detail}"
+    );
     lock::clear_moving(&w.sid);
 }
 

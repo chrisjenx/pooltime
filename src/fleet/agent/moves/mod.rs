@@ -181,8 +181,9 @@ impl Moves {
     }
 
     /// Let go of the old copies kept after a cleanup gave up whose job is gone now (the owner
-    /// removed it): the session is no longer marked, and the report says the copy is gone.
-    pub fn sweep_kept(&self) {
+    /// removed it): the session is no longer marked, and the report says the copy is gone from
+    /// `machine`, this one.
+    pub fn sweep_kept(&self, machine: &str) {
         let gone: Vec<AgentMove> = self
             .lock()
             .values()
@@ -196,7 +197,7 @@ impl Moves {
             // The folder kept for its files is still there, `claude rm` or not.
             let left = rec.folder_stays.as_deref().map(|n| format!("; {n}"));
             rec.detail = Some(server_note(&format!(
-                "the session's old copy here was removed{}",
+                "old copy removed from {machine}{}",
                 left.unwrap_or_default()
             )));
             rec.updated_at = SystemTime::now();

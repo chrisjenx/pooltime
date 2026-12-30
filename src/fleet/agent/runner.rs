@@ -1214,7 +1214,7 @@ async fn report_loop(
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
                 report.ssh_open = u32::try_from(updates.shells().open_count()).ok();
-                moves.sweep_kept();
+                moves.sweep_kept(&cfg.machine);
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 let hooks = profiles.dialogs().listening();
                 report::add_dialogs(&mut report, hooks && cfg.dialogs.answers);

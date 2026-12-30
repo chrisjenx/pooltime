@@ -2643,7 +2643,7 @@ mod tests {
         let r = running(None);
         let mut kept = progress(MoveSide::Source, MoveStep::Done);
         kept.kept = true;
-        kept.detail = Some("the session's old copy here is kept: busy; remove it by hand".into());
+        kept.detail = Some("old copy kept on laptop: busy; remove it by hand".into());
         let (r, actions) = advance(&r, MoveEvent::SourceReport(kept.clone()), t0() + 3 * MIN);
         assert_eq!(r.state, MoveStep::Done);
         assert!(r.kept);
@@ -2684,14 +2684,11 @@ mod tests {
         assert_eq!(store.refuse_new("s1", "mini-2"), None);
         // The source says the copy is gone: let go of, then forgotten in time.
         let mut gone = progress(MoveSide::Source, MoveStep::Done);
-        gone.detail = Some("the session's old copy here was removed".into());
+        gone.detail = Some("old copy removed from laptop".into());
         let (r, actions) = advance(&r, MoveEvent::SourceReport(gone), t0() + 5 * MIN);
         assert!(!r.kept);
         assert!(!actions.iter().any(|a| matches!(a, MoveAction::Notify)));
-        assert_eq!(
-            r.detail.as_deref(),
-            Some("the session's old copy here was removed")
-        );
+        assert_eq!(r.detail.as_deref(), Some("old copy removed from laptop"));
         assert!(!keep(&r, late));
         store.hold(r);
         assert_eq!(store.refuse_new("s1", "laptop"), None);
