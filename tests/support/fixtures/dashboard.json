@@ -587,6 +587,7 @@
         "output_tokens": null,
         "cache_read": null,
         "cache_write": null,
+        "client": "key:ci-app",
         "session_hash": "9c01d7e2aa5b3f18",
         "attempts": 1,
         "account": "personal"
@@ -734,6 +735,7 @@
           "output_tokens": null,
           "cache_read": null,
           "cache_write": null,
+          "client": "key:ci-app",
           "session_hash": "9c01d7e2aa5b3f18"
         },
         "attempts": [
@@ -1306,5 +1308,16 @@
       ],
       "sessions_total": 11
     }
+  },
+  "keys": {
+    "base_url": "https://fleet.example.com/fleet/v1/inference",
+    "keys": [
+      {"name": "ci-app", "client": "key:ci-app", "created_at": "2026-10-31T09:00:00Z", "last_used": "2026-11-07T11:57:00Z",
+       "last_24h": {"requests": 412, "errors": 3, "tokens": 1240000}, "last_7d": {"requests": 2960, "errors": 11, "tokens": 9800000}},
+      {"name": "ci-site", "client": "key:ci-site", "created_at": "2026-11-05T15:00:00Z", "last_used": "2026-11-07T10:02:00Z",
+       "last_24h": {"requests": 38, "errors": 0, "tokens": 210000}, "last_7d": {"requests": 96, "errors": 0, "tokens": 540000}},
+      {"name": "nightly", "client": "key:nightly", "created_at": "2026-11-05T16:30:00Z", "last_used": null,
+       "last_24h": {"requests": 0, "errors": 0, "tokens": 0}, "last_7d": {"requests": 0, "errors": 0, "tokens": 0}}
+    ]
   }
 }

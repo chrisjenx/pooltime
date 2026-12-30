@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use super::profiles::{ProfileCli, ProfileSet};
 use crate::fleet::claude::transcript::is_task_notification;
 use crate::fleet::claude::{actions::REPLY_QUEUED, board, lock, state};
-use crate::fleet::proto::{SessionInfo, SessionState};
+use crate::fleet::proto::{NotResumed, RestartResult, SessionInfo, SessionState};
 use crate::util::now_ms;
 use was::{Running, Was, What};
 
@@ -38,6 +38,9 @@ const RESUMES: &str = "resumes.json";
 const TRIES: usize = 3;
 /// A process that is gone is remembered for this long as one that was cut off.
 const GONE_FOR: u64 = 3 * 60_000;
+/// How long a restart after which every session resumed is worth a line, and how long a session that did not is.
+const WELL_FOR: u64 = 24 * 3_600_000;
+const FAILED_FOR: u64 = 7 * WELL_FOR;
 /// The most of an error that is kept.
 const MAX_DETAIL: usize = 200;
 
@@ -225,6 +228,23 @@ impl Resume {
         self.was.needs = None;
     }
 
+    fn not_resumed(&self) -> NotResumed {
+        let why = self.why.unwrap_or(Reason::Other);
+        let next = match why {
+            Reason::FolderGone => Some("remove it"),
+            // Not listed any more, and unreadable: nothing that a view could do.
+            Reason::ProfileGone | Reason::Damaged => None,
+            _ => Some("message it to try again"),
+        };
+        NotResumed {
+            session_id: self.session.clone(),
+            name: self.was.name.clone(),
+            was: self.was.what.words().to_owned(),
+            why: why.words().to_owned(),
+            next: next.map(Into::into),
+        }
+    }
+
     /// Why it did not go on, for a person.
     pub fn reason(&self) -> String {
         let why = self.why.unwrap_or(Reason::Other).words();
@@ -255,13 +275,51 @@ impl Restart {
         read(&state_dir.join(RESUMES))
     }
 
-    /// `30 Dec 00:06:22, back at 30 Dec 00:13:06: 5 went on, 1 started for its schedule, 3 left (2 idle,
+    /// What the view and the app show of it (Unix ms `now`). `None`: nothing any more.
+    pub fn result(&self, now: u64) -> Option<RestartResult> {
+        // Sessions that were cut off later in this boot are news of their own.
+        let news = |r: &&Resume| r.step != Step::Left || r.failed() || r.why == Some(Reason::Off);
+        let cut = self.sessions.iter().filter(news).map(|r| r.up).max();
+        let cut = cut.filter(|up| *up > self.up);
+        let at = cut.unwrap_or(self.up);
+        let rebooted = self.rebooted && cut.is_none();
+        let its = || self.sessions.iter().filter(|r| r.up >= at);
+        if its().any(|r| r.why == Some(Reason::Off)) {
+            // Not all were tried, and the owner knows why.
+            return None;
+        }
+        let rests = |r: &&Resume| {
+            let why = [Reason::Idle, Reason::Finished, Reason::Stopped];
+            r.step == Step::Left && r.why.is_some_and(|w| why.contains(&w))
+        };
+        let failed = (self.sessions.iter())
+            .filter(|r| r.failed() && now.saturating_sub(r.up) < FAILED_FOR)
+            .map(Resume::not_resumed)
+            .collect();
+        let out = RestartResult {
+            at,
+            rebooted,
+            down_ms: (self.up.checked_sub(self.down)).filter(|_| rebooted && self.down > 0),
+            resumed: its()
+                .filter(|r| matches!(r.step, Step::Resumed | Step::Started))
+                .count() as u32,
+            to_come: self.sessions.iter().filter(|r| r.open()).count() as u32,
+            others: its().filter(rests).count() as u32,
+            failed,
+        };
+        let busy = out.to_come > 0 || !out.failed.is_empty();
+        // Without a reboot there is nothing to tell but what was cut off.
+        let any = rebooted || out.resumed > 0;
+        (busy || (any && now.saturating_sub(at) < WELL_FOR)).then_some(out)
+    }
+
+    /// `30 Dec 00:06:22, back at 30 Dec 00:13:06: 5 resumed, 1 started for its schedule, 3 left (2 idle,
     /// 1 stopped)`.
     pub fn summary(&self) -> String {
         let count = |s: &[Step]| self.sessions.iter().filter(|r| s.contains(&r.step)).count();
         let mut parts = Vec::new();
         for (steps, words) in [
-            (&[Step::Resumed][..], "went on"),
+            (&[Step::Resumed][..], "resumed"),
             (&[Step::Started], "started for a schedule"),
             (&[Step::Waiting, Step::Sending], "still to come"),
             (&[Step::GaveUp], "given up"),
@@ -472,6 +530,21 @@ impl Resumer {
         if let Some(r) = &inner.restart {
             write(&self.dir.join(RESUMES), r);
         }
+    }
+
+    /// What the report says of the last restart, each session under the name it has now. Nothing while
+    /// this is off: nobody looks then whether a session runs again.
+    pub fn result(&self, sessions: &[SessionInfo]) -> Option<RestartResult> {
+        if !self.on {
+            return None;
+        }
+        let mut out = self.inner().restart.as_ref()?.result(now_ms())?;
+        for f in &mut out.failed {
+            if let Some(s) = sessions.iter().find(|s| s.session_id == f.session_id) {
+                f.name.clone_from(&s.name);
+            }
+        }
+        Some(out)
     }
 
     /// The fleet server answers, so the network is there.
@@ -1180,6 +1253,10 @@ fn find(
         let mut f = found(&r.session, &r.was, r.down, r.tries.clone());
         let now_at = std::mem::replace(&mut f.was.what, r.was.what);
         f.gave_up = gave_up;
+        if gave_up.is_some() {
+            // Not of this restart: what is said of it has an end.
+            (f.up, f.rebooted) = (r.up, r.rebooted);
+        }
         let dir = profiles.get(&r.was.profile).map(|p| p.dir.as_path());
         let first = note::first_line(now.machine, r.down, r.up, r.rebooted);
         let arrived = |d: &Path| {
@@ -1196,9 +1273,12 @@ fn find(
             let answered = now_at.asks() && was::end_of(&t).0 == was::End::Model;
             f.was.what = if answered { What::Turn } else { now_at };
             f.was.needs = f.was.needs.filter(|_| f.was.what.asks());
-            f.down = f.down.max(before.at);
+            if gave_up.is_none() {
+                f.down = f.down.max(before.at);
+            }
         }
-        if told {
+        // One that was given up keeps both its times: they find its message again.
+        if told && gave_up.is_none() {
             // It has what was due until then.
             f.down = f.down.max(before.at);
         }

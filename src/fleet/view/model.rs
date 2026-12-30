@@ -2718,6 +2718,7 @@ mod tests {
         let machine = |name: &str, online: bool, repos: &[&str]| MachineInfo {
             update: None,
             ssh_open: None,
+            restart: None,
             name: name.into(),
             host: String::new(),
             user: String::new(),

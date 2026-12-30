@@ -11,7 +11,7 @@
 //! key. A command that changes something calls [`Client::check_manage`] before it asks anything,
 //! and every refusal says how to fix it ([`manage_hint`]).
 //!
-//! A sign-in ([`find_for_signin`]) also reaches the pool in the fleet server, when this machine's
+//! A sign-in ([`find_for_signin`]) and `pooltime keys` ([`find_for_keys`]) also reach the pool in the fleet server, when this machine's
 //! Claude Code uses that pool and there is an admin view of the server here.
 
 use std::io::{BufRead, Write};
@@ -156,6 +156,28 @@ pub async fn require(paths: &Paths) -> anyhow::Result<Client> {
 /// view here can sign accounts in to. `None` when there is no pool at all; a pool here that
 /// refuses this machine's key is an error that says what to do.
 pub async fn find_for_signin(paths: &Paths) -> anyhow::Result<Option<Client>> {
+    find_here_or_in_fleet(
+        paths,
+        "sign in",
+        "signing in there, as `pooltime view login` does",
+    )
+    .await
+}
+
+/// The pool whose client keys `pooltime keys` manages, found as [`find_for_signin`] does.
+pub async fn find_for_keys(paths: &Paths) -> anyhow::Result<Client> {
+    find_here_or_in_fleet(paths, "manage client keys", "its client keys")
+        .await?
+        .ok_or_else(|| anyhow!(not_running_hint(paths)))
+}
+
+/// `to` and `what`: what the command does, for the notes that say it can't, or does, go to the
+/// fleet server's pool.
+async fn find_here_or_in_fleet(
+    paths: &Paths,
+    to: &str,
+    what: &str,
+) -> anyhow::Result<Option<Client>> {
     let found = find_managed(paths).await?;
     if let Some(c) = &found {
         // A remote pool was set up by hand: never another one in its place. Nor on a hiccup.
@@ -163,11 +185,8 @@ pub async fn find_for_signin(paths: &Paths) -> anyhow::Result<Option<Client>> {
             return Ok(found);
         }
     }
-    if let Some((server, c)) = fleet_pool(paths).await {
-        eprintln!(
-            "note: Claude Code here uses the pool in the fleet server at {server}: signing in \
-             there, as `pooltime view login` does"
-        );
+    if let Some((server, c)) = fleet_pool(paths, to).await {
+        eprintln!("note: Claude Code here uses the pool in the fleet server at {server}: {what}");
         return Ok(Some(c));
     }
     if let Some(c) = &found {
@@ -181,7 +200,7 @@ pub async fn find_for_signin(paths: &Paths) -> anyhow::Result<Option<Client>> {
 /// agent's relay now, and the agent and the view are on the same server) and the
 /// view may manage it (it is an admin's, and the server runs inside the pool). Says why when only
 /// that last part fails.
-async fn fleet_pool(paths: &Paths) -> Option<(String, Client)> {
+async fn fleet_pool(paths: &Paths, to: &str) -> Option<(String, Client)> {
     let dir = paths.fleet_dir();
     let agent = AgentConfig::load(&dir).ok()?;
     let view = ViewConfig::load(&dir).ok()?;
@@ -207,7 +226,7 @@ async fn fleet_pool(paths: &Paths) -> Option<(String, Client)> {
         Ok(_) => Some((view.server, c)),
         Err(e) => {
             eprintln!(
-                "note: can't sign in through the fleet server at {}: {e:#}",
+                "note: can't {to} through the fleet server at {}: {e:#}",
                 view.server
             );
             None

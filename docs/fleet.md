@@ -103,7 +103,9 @@ pool's host).
   `..` segment: a percent-encoded path is refused, at the relay and again at the server, so no
   encoding can reach anything else. On loopback the relay adds well under a millisecond per
   request.
-- **Who may use it.** The server route takes machine tokens only (views and admins are refused).
+- **Who may use it.** The server route takes machine tokens (views and admins are refused) and
+  [client keys](remote-access.md#client-keys-for-ci-and-scripts), for programs outside the fleet:
+  those reach `/v1/*` and the probe, not `/health`, and their answers don't name the account.
   The relay itself checks no key: it passes on the key Claude Code sends (`ANTHROPIC_AUTH_TOKEN`:
   the machine's own pool key from `agent join`, or the pool's `proxy_key` that `agent setup`
   wrote), and the pool checks it exactly as before, so a request without it is refused and the
@@ -257,7 +259,8 @@ code) for the app to scan, or paste the code. Sessions work with any view. Chat 
 the app need an `--admin` view and a server that runs inside `pooltime serve` with
 `[fleet] enabled = true` (above): they go through the server's pool passthrough
 (`/fleet/v1/pool/v1/messages`, `/fleet/v1/pool/v1/models`, `/fleet/v1/pool/api/v1/status`), which a
-standalone `pooltime server run` does not have. The journal records chat requests with the client
+standalone `pooltime server run` does not have. `pooltime keys` uses it too
+(`/fleet/v1/pool/api/v1/keys`). The journal records chat requests with the client
 `view:NAME`.
 
 ### 2. Each agent
@@ -803,8 +806,15 @@ started 3 times in all, and then left. A message still starts it.
 
 **Turned off** while some are still to come: they stay asleep, also when it is turned on again later.
 
-`pooltime agent doctor` on the machine says what came of the last restart (how many went on, how many were
-left and why) and names each session that should have gone on and did not, and `logs/fleet-agent.log` has a line for each session.
+**Where it shows.** The machines screen of `pooltime view` and the machines in the phone app have a line under
+the machine: `restarted 7h ago, down 7m · 5 of 5 sessions resumed · 8 others idle or done`. It counts those
+that had something to go on with, and goes after a day. A session that did not resume is named there, with what
+it was at, why it didn't, and what to do; the view says so above its list too, and the app in its title. That stays
+until it runs again or is removed, a week at most. After another restart only those that were given up are still
+named. While resuming is turned off nothing is shown.
+
+`pooltime agent doctor` on the machine says what came of the last restart (how many resumed, how many were
+left and why) and names each session that should have resumed and did not, and `logs/fleet-agent.log` has a line for each session.
 
 A one-shot kept in the project's `.claude/scheduled_tasks.json` (`durable`) that was missed is Claude
 Code's own to raise: it asks you whether to run it.
