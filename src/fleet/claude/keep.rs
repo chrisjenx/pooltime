@@ -53,6 +53,7 @@ fn edit() -> MutexGuard<'static, ()> {
 
 /// The pinned jobs in their order, without those pinned here.
 pub fn pinned_by_user(config_dir: &Path) -> Vec<String> {
+    let _one = edit();
     let mut all = pins::read(config_dir);
     all.retain(|job| !ours(config_dir, job));
     all
@@ -101,9 +102,10 @@ impl Kept {
                 }
                 continue;
             }
-            let pinned = || pins::read(config_dir).contains(&s.job_id);
+            // `None`: the file can't be read just now, which says nothing.
+            let pinned = || pins::read_sure(config_dir).map(|all| all.contains(&s.job_id));
             if mark.exists() {
-                if is_ours(&mark) && !pinned() {
+                if is_ours(&mark) && pinned() == Some(false) {
                     let _ = std::fs::write(&mark, TAKEN);
                 }
                 continue;
@@ -113,7 +115,7 @@ impl Kept {
             let written = state::read(config_dir, &s.job_id).and_then(|j| j.updated_at);
             let written = written.map(|at| Duration::from_millis(now_ms.saturating_sub(at)));
             let long = seen.elapsed().max(written.unwrap_or_default()) >= AFTER;
-            if long && !pinned() {
+            if long && pinned() == Some(false) {
                 pin(config_dir, &s.job_id, &mark);
             }
         }
@@ -257,6 +259,29 @@ mod tests {
         p.look(WAITS);
         assert_eq!(p.pins().0, NONE);
         p.look(Some(SessionStatus::Busy));
+        p.look(WAITS);
+        assert_eq!(p.pins().0, ["j1"]);
+    }
+
+    #[test]
+    fn a_pin_list_that_cannot_be_read_changes_nothing() {
+        let p = Profile::new(21);
+        let file = p.dir.path().join("jobs/pins.json");
+        p.look(WAITS);
+        let good = std::fs::read(&file).unwrap();
+        for bad in ["", "[\"j1", "{}"] {
+            std::fs::write(&file, bad).unwrap();
+            p.look(WAITS);
+            std::fs::write(&file, &good).unwrap();
+            assert_eq!(p.pins(), (vec!["j1".into()], vec![]), "{bad:?}");
+        }
+        p.look(None);
+        assert_eq!(p.pins().0, NONE);
+        // Not pinned on such a read either, but on the next.
+        std::fs::write(&file, "[").unwrap();
+        p.look(WAITS);
+        assert_eq!(std::fs::read(&file).unwrap(), b"[");
+        std::fs::write(&file, "[]").unwrap();
         p.look(WAITS);
         assert_eq!(p.pins().0, ["j1"]);
     }

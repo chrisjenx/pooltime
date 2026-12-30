@@ -15,16 +15,19 @@ fn path(config_dir: &Path) -> PathBuf {
 
 /// Pinned job ids in file order; empty when the file is absent or not an array of strings.
 pub fn read(config_dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(path(config_dir))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
-        .map(|v| {
-            v.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    read_sure(config_dir).unwrap_or_default()
+}
+
+/// Like [`read`], but `None` when the file is there and can't be read or understood.
+pub fn read_sure(config_dir: &Path) -> Option<Vec<String>> {
+    let text = match std::fs::read_to_string(path(config_dir)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let ids: Vec<Value> = serde_json::from_str(&text).ok()?;
+    let ids = ids.iter().filter_map(Value::as_str);
+    Some(ids.map(str::to_owned).collect())
 }
 
 /// Pin edits from this process run one at a time (the agent runs commands concurrently), and

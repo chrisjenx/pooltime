@@ -417,10 +417,10 @@ impl Watch {
         rows.is_some_and(|r| r.open == 0 && !r.done.is_empty())
     }
 
-    /// Whether a call like it has a result since, whichever that is.
+    /// Whether a call like it has a result since, whichever that is, or that can't be told.
     async fn any_done(&self) -> bool {
         let rows = self.rows().await;
-        rows.is_some_and(|r| !r.done.is_empty() || !r.lost.is_empty())
+        rows.is_none_or(|r| !r.done.is_empty() || !r.lost.is_empty())
     }
 
     async fn over(&self) -> bool {
