@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -86,6 +87,8 @@ class ForYou internal constructor(
     val wide: Boolean,
     /** Nothing needs its owner, so the composer is back. */
     val calm: Boolean,
+    /** How far the question shown was read. */
+    internal val reading: Reading,
 ) {
     var tab by tab
         private set
@@ -153,6 +156,12 @@ fun rememberForYou(ui: BoardUi, vm: BoardViewModel, chatFocus: ComposerFocus, di
     // A picture belongs to its question.
     val picture = key(questionKey(ui.current)) { rememberSaveable { mutableStateOf<Int?>(null) } }
     val past = key(dialog) { rememberSaveable { mutableStateOf<String?>(null) } }
+    // So is how far it was read, and it starts at its top.
+    val reading = key(questionKey(ui.current)) {
+        var seen by rememberSaveable { mutableStateOf(false) }
+        val scroll = rememberScrollState()
+        remember(scroll) { Reading(Pane(scroll), seen) { seen = true } }
+    }
     val focus = rememberComposerFocus()
     val wide = calculatePaneScaffoldDirective(currentWindowAdaptiveInfo()).maxHorizontalPartitions > 1
     // A question that comes while they type in the composer doesn't take it away.
@@ -165,7 +174,7 @@ fun rememberForYou(ui: BoardUi, vm: BoardViewModel, chatFocus: ComposerFocus, di
     LifecycleStartEffect(vm) {
         onStopOrDispose { if (!remade()) vm.leave() }
     }
-    val forYou = remember(vm, picture, past, focus, wide, calm) { ForYou(vm, tab, beside, picture, list, focus, past, wide, calm) }
+    val forYou = remember(vm, picture, past, focus, wide, calm, reading) { ForYou(vm, tab, beside, picture, list, focus, past, wide, calm, reading) }
     // One that needs nothing was opened from the calm list: back there first.
     BackPress(enabled = dialog != null && forYou.past && forYou.tab == BoardTab.ForYou) { forYou.toDialog() }
     BackPress(enabled = ui.info != null && forYou.tab == BoardTab.ForYou && ui.asks.isEmpty() && ui.current != null && ui.current?.stand != Stand.Unsent) { vm.select(null) }
@@ -232,10 +241,11 @@ private fun ListLead(ui: BoardUi, dialog: Boolean) {
 
 /**
  * For you on a narrow window: one question, or the list where the composer is back ([dialog]: with the
- * session's own question in it). [bars]: the screen's own, where a prompt is shown; they give way to it.
+ * session's own question in it). [answers]: null where the choices stand somewhere else. [bars]: the
+ * screen's own, where a prompt is shown; they give way to it.
  */
 @Composable
-fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, desk: PromptDesk?, typing: Boolean, dialog: Boolean, modifier: Modifier = Modifier, bars: @Composable () -> Unit = {}) {
+fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, desk: PromptDesk?, typing: Boolean, dialog: Boolean, answers: AnswerActions?, modifier: Modifier = Modifier, bars: @Composable () -> Unit = {}) {
     val now = rememberNow(counting(ui))
     Column(modifier.fillMaxSize()) {
         val item = ui.current
@@ -245,12 +255,21 @@ fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkH
             else -> {
                 val head = @Composable { if (!typing) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = forYou::step, onOpenSession = onOpenSession) }
                 if (desk != null) return@Column GiveWay(desk.ui.first?.id, CALL_LEAST, bars = bars, head = head) { PromptBody(desk, now) }
-                head()
-                QuestionBody(ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, Modifier.weight(1f))
+                val alone = alone(ui, item)
+                if (!alone) head()
+                Question(ui, vm, forYou, item, links, onOpenFile, onOpenSession, typing, answers, now.takeIf { alone }, Modifier.weight(1f))
             }
         }
     }
 }
+
+/** The question shown with its choices; [now] where the line that says who asks leads it. */
+@Composable
+private fun Question(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, item: BoardItem, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, typing: Boolean, answers: AnswerActions?, now: Long?, modifier: Modifier) = QuestionBody(
+    ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, forYou.reading, typing, modifier,
+    lead = now?.let { { AskerLine(ui, item, it, onOpenSession, room = 6.dp) } },
+    answers = answers?.let { a -> { q -> Choices(ui, item, q, a, forYou.focus, typing, forYou.reading, forYou.reading.pane) } },
+)
 
 /** The list beside the question on a wide window. */
 @Composable
@@ -275,16 +294,17 @@ fun QuestionsSheet(ui: BoardUi, forYou: ForYou) {
     }
 }
 
-/** The question picked in the list beside it, with its [answers] in the composer's place. */
+/** The question picked in the list beside it, with [bottom] in the composer's place. [answers]: null where the choices stand there too. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, desk: PromptDesk?, typing: Boolean, answers: @Composable () -> Unit) {
+fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, desk: PromptDesk?, typing: Boolean, answers: AnswerActions?, bottom: @Composable () -> Unit) {
     val item = ui.current
     val now = rememberNow(counting(ui))
+    val alone = item != null && alone(ui, item)
     Scaffold(
         modifier = Modifier.testTag(QUESTION_PANE),
         topBar = {
-            if (item != null) TopAppBar(
+            if (item != null && !alone) TopAppBar(
                 title = {
                     Column {
                         Text(if (item.stand == Stand.Asks) "Question ${placeOf(ui, item)}" else placeOf(ui, item), maxLines = 1)
@@ -295,12 +315,12 @@ fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHan
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
-        bottomBar = answers,
+        bottomBar = bottom,
     ) { pad ->
         when {
             !ui.loaded -> Box(Modifier.padding(pad))
             desk != null -> PromptBody(desk, now, Modifier.padding(pad))
-            item != null -> QuestionBody(ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, Modifier.padding(pad))
+            item != null -> Question(ui, vm, forYou, item, links, onOpenFile, onOpenSession, typing, answers, now.takeIf { alone }, Modifier.padding(pad))
         }
     }
 }

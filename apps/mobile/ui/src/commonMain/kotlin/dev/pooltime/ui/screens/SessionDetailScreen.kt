@@ -505,7 +505,7 @@ fun SessionDetailScreen(
         when {
             !board.loaded || s == null -> {}
             dialog || forYou.calm -> composerForYou(mod)
-            else -> AnswerArea(board, answerActions, forYou.focus, typing, mod, viewer = viewer, desk = boardDesk)
+            else -> AnswerArea(board, answerActions, forYou.focus, typing, mod, viewer = viewer, desk = boardDesk, choices = forYou.reading.takeIf { fill })
         }
     }
     val screen: @Composable (Boolean, SessionPart) -> Unit = { withComposer, part ->
@@ -678,7 +678,7 @@ fun SessionDetailScreen(
         SideEffect { under = covered }
         if (questions && s != null) {
             if (forYou.wide) QuestionsPane(board, boardVm, forYou, Modifier.padding(pad))
-            else QuestionScreen(board, boardVm, forYou, questionLinks, openPath, onOpenSession, boardDesk, typing, dialog, Modifier.padding(pad)) { if (givesWay) bars() }
+            else QuestionScreen(board, boardVm, forYou, questionLinks, openPath, onOpenSession, boardDesk, typing, dialog, answerActions.takeIf { withComposer }, Modifier.padding(pad)) { if (givesWay) bars() }
             return@Scaffold
         }
         if (s == null) {
@@ -733,7 +733,7 @@ fun SessionDetailScreen(
                 if (forYou.chatBeside || dialog) {
                     TabletopSplit(normal = { screen(true, SessionPart.Chat) }, top = { screen(false, SessionPart.Chat) }, bottom = { composerForYou(Modifier.fillMaxSize()) })
                 } else {
-                    val question: @Composable (Boolean) -> Unit = { QuestionPane(board, boardVm, forYou, questionLinks, openPath, onOpenSession, boardDesk, typing) { if (it) answersBox(false, false) } }
+                    val question: @Composable (Boolean) -> Unit = { QuestionPane(board, boardVm, forYou, questionLinks, openPath, onOpenSession, boardDesk, typing, answerActions.takeIf { _ -> it }) { if (it) answersBox(false, false) } }
                     TabletopSplit(normal = { question(true) }, top = { question(false) }, bottom = { answersBox(false, true) })
                 }
             },

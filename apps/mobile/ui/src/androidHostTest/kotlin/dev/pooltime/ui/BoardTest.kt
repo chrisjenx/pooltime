@@ -265,8 +265,11 @@ class BoardTest {
         rule.onNodeWithText("3 for you").assertIsDisplayed()
         rule.onNodeWithText("1 of 3").assertIsDisplayed()
         rule.onNodeWithText("2 pictures").assertIsDisplayed()
-        rule.onNodeWithText("shop’s pick").assertIsDisplayed()
+        // The reason is a tap away, which answers nothing.
+        rule.onNodeWithText("It is the one you liked, with the price higher up.").assertDoesNotExist()
+        rule.onNodeWithText("shop’s pick · why").performClick()
         rule.onNodeWithText("It is the one you liked, with the price higher up.").assertIsDisplayed()
+        rule.onNodeWithTag(HOLD_BAR).assertDoesNotExist()
         rule.onNodeWithText("What you said · in Shop: cards").assertIsDisplayed()
         rule.onAllNodesWithTag(COMPOSER_ACTIONS).fetchSemanticsNodes().let { assertTrue("the answers are in its place", it.isEmpty()) }
         shot("question-light")
@@ -406,7 +409,7 @@ class BoardTest {
             androidx.core.view.ViewCompat.dispatchApplyWindowInsets(a.window.decorView, ime)
         }
         rule.mainClock.advanceTimeBy(300)
-        rule.onNodeWithText("Later").assertDoesNotExist()
+        // A choice under a thumb that types is no answer.
         inside(HOLD_BAR, "Undo").assertIsDisplayed()
         shot("hold-typing-light")
         inside(HOLD_BAR, "Undo").performClick()
@@ -579,7 +582,8 @@ class BoardTest {
             option.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(out)
             assertTrue("all of it: $words", !out.single().hasVisualOverflow)
         }
-        rule.onNodeWithTag(OWN_WORDS).performScrollTo().assertIsDisplayed()
+        // Always in reach, without a scroll.
+        rule.onNodeWithTag(OWN_WORDS).assertIsDisplayed()
         shot("question-fs2-end")
     }
 
@@ -619,11 +623,11 @@ class BoardTest {
     fun unfoldedTheLastAnswerCanBeTakenBackToo() {
         server.with(cards)
         show()
-        shown("Question 1 of 1")
+        tagged(QUESTION_PANE)
         tap("Later")
         tagged(CALM)
         inside(HOLD_BAR, "Undo").performClick()
-        shown("Question 1 of 1")
+        shown("Build the cart card like this?")
         assertEquals(emptyList<String>(), replies)
     }
 
@@ -919,7 +923,7 @@ class BoardTest {
         server.with(q("Q1", "Is this fine? See [pictures.html]($asker/.scratch/show/pictures.html)", ""","from":{"name":"Shop: cards","session":"cards"}"""))
         elsewhere()
         show(ThemeMode.Dark)
-        shown("Question 1 of 1")
+        tagged(QUESTION_PANE)
         inside(QUESTION_LIST, "Is this fine? See pictures.html").assertIsDisplayed()
         // The file has the whole window, as the list and the question had.
         tapLink("Is this fine?", "pictures.html")
