@@ -540,7 +540,7 @@ and may change in a release.
     (`queue-operation`, `enqueue`), and the prompt stays, also words that approve or refuse the plan, while the
     service answers `ok`. The program has other values for `waitingFor` as well:
     `worker request`, `sandbox request`, `dialog open`.
-19. (2026-12-30, #617; the same with 2.1.353.) `ExitPlanMode` starts `PermissionRequest` hooks too, with `plan` and
+19. (2026-12-30, #617; an approval and a refusal with 2.1.353 too.) `ExitPlanMode` starts `PermissionRequest` hooks too, with `plan` and
     `planFilePath` in `tool_input` and `permission_mode: "plan"`. A bare `{"behavior": "allow"}` does nothing there:
     the plan stays open. With `updatedInput`, the call's own `tool_input` as it came, it is approved ("User has
     approved your plan. …"), and the session is back in the mode it was in before it planned (seen for `default`,
