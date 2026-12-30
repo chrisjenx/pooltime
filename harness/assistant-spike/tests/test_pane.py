@@ -58,8 +58,8 @@ class Pane(unittest.TestCase):
 
     def fill(self, stages):
         self.s.change("stages", lambda d: d.update(stages=stages) or [])
-        mid, _ = self.s.hear("search finds nothing in dutch, refunds, bigger buttons, 日本語 text, faster photos")
-        self.s.sort(mid, {"requests": [{"title": "Search finds nothing in Dutch", "words": "search finds nothing in dutch"},
+        mid, _ = self.s.hear("search finds nothing in caps, refunds, bigger buttons, 日本語 text, faster photos")
+        self.s.sort(mid, {"requests": [{"title": "Search finds nothing in caps", "words": "search finds nothing in caps"},
                                        {"title": "Refund flow", "words": "refunds"}, {"title": "Refund email", "words": "refunds", "parent": "R2"},
                                        {"title": "日本語 text that is long", "words": "日本語 text"}, {"title": "Faster photos", "words": "faster photos"}],
                           "left_out": [{"quote": "bigger buttons", "why": "you took it back"}]})
@@ -436,9 +436,9 @@ class Pane(unittest.TestCase):
         self.assertEqual(self.s.current()["id"], "Q3")
 
     def test_a_question_stands_there_as_it_was_written(self):
-        said = ("Almost there: one wrong setting. \"Denver\" arrives as \"Dnv\".\n\nOpen the rule and set these three fields:\n1. Method: Remove\n"
-                "2. Data Type: Anything (it seems to be on \"Regex matches\" now; the pattern field then disappears)\n3. Source, only this text: $user.geo.**\nThen Save Rule.\n\n\nDone?")
-        why = "It stays on the launch list, and the city stays half readable until you have changed it there."
+        said = ("Almost there: one wrong setting. \"Orange\" arrives as \"Orn\".\n\nOpen the rule and set these three fields:\n1. Action: Delete\n"
+                "2. Applies To: Any text (it seems to be on \"Only whole names\" now; the names field then disappears)\n3. Field, only this text: $cart.tag.**\nThen press Save.\n\n\nDone?")
+        why = "It stays on the open list, and the colour stays cut short until you have changed it there."
         self.s.ask(said, ["Changed it", "Not now"], who="rule", key="c:toolu_1:0", more={"told": [{"label": "Changed it", "description": ""}, {"label": "Not now", "description": why}]})
         for columns in (24, 34, 70, 100):
             seen = screen(self.s, columns)
@@ -447,13 +447,13 @@ class Pane(unittest.TestCase):
             whole = " ".join(text(seen).split()).replace(" 0m ", " ")  # its age stands beside the first row
             for words in (*said.split("\n"), why):
                 self.assertIn(" ".join(words.split()), whole)
-            for words in ("1. Method:", "2. Data", "3. Source", "Then Save", "Done?"):
+            for words in ("1. Action:", "2. Applies", "3. Field", "Then press", "Done?"):
                 self.assertTrue(any(r.startswith("    " + words) for r in rows), (words, rows))
             self.assertEqual([x["t"] for r in seen for x in r["p"] if x.get("b") and x["t"].startswith(("Almost", "Done", "1."))], ["Done?"])
         rows = text(screen(self.s, 70)).split("\n")
         self.assertEqual(rows[rows.index("    Done?") - 1], "")
-        self.assertTrue(rows[next(n for n, r in enumerate(rows) if "2. Data" in r) + 1].startswith("       now; "))
-        self.assertEqual([r.get("press") for r in screen(self.s, 70) if "launch list" in text([r])], [None])
+        self.assertTrue(rows[next(n for n, r in enumerate(rows) if "2. Applies" in r) + 1].startswith("       now; "))
+        self.assertEqual([r.get("press") for r in screen(self.s, 70) if "open list" in text([r])], [None])
 
     def test_a_question_taller_than_the_pane_opens_with_its_start_and_what_it_asks(self):
         text_of = "It is ready.\n\n" + "\n".join(f"{n}. Point {n}" for n in range(1, 31)) + "\n\nSend it?"
@@ -509,7 +509,7 @@ class Pane(unittest.TestCase):
 
     def test_setup(self):
         page = {"stages": COMPLEX, "wrong": ["ios: needs a sign-in"], "sessions": {"take": ["a", "b"], "leave": ["c"]},
-                "found": [{"words": "x " * 60, "who": "a"}] * 10, "looks": ["errors hourly"], "questions": ["Is land yours for all?", {"text": "Who releases?", "options": ["You", "The assistant"], "pick": 2, "why": "you said so"}], "approved": False}
+                "found": [{"words": "x " * 60, "who": "a"}] * 10, "looks": ["errors hourly"], "questions": ["Is blue fine for all?", {"text": "Who releases?", "options": ["You", "The assistant"], "pick": 2, "why": "you said so"}], "approved": False}
         self.s.change("proposed", lambda d: d.update(setup=page) or [])
         for columns in (24, 49, 78):
             lines = screen(self.s, columns)

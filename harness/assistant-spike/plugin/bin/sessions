@@ -4,7 +4,8 @@ sessions list              every session of the project, as last seen, and wheth
 sessions pictures NAME [WORD]   what it showed the owner, and what they said to it
 sessions look NAME FILE    a copy of one of those pictures you can open with Read
 sessions peek NAME         what it said last, its branch, what it hasn't pushed
-sessions safe-to-remove NAME"""
+sessions safe-to-remove NAME
+sessions mender            whom a fault of these tools goes to (`mender` in settings.json)"""
 import json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
@@ -151,6 +152,8 @@ def main():
             print("In its folder, not shown to the owner (made or used by it; look before you attach one with `asks show-with`: `sessions look NAME FILE`):")
             for p, at in there:
                 print(f"   {time.strftime('%d %b %H:%M', time.localtime(at))} {p}")
+    elif args == ["mender"]:
+        print(store.settings().get("mender") or "Nobody is named for that. Ask the owner, with `asks question`.")
     elif args[:1] == ["look"] and len(args) == 3:
         print(copy_of(store, args[1], args[2]))
     elif args[:1] == ["peek"] and len(args) == 2:

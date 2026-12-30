@@ -72,7 +72,7 @@ class Asks(unittest.TestCase):
             with open(self.s.path("drafts/run"), "w") as f:
                 f.write(words)
             return self.s.path("drafts/run")
-        for bare in ("The line for the check machines: did you run it?", "Run one line on your laptop?", "Will you paste it in Terminal?"):
+        for bare in ("The line for the test machines: did you run it?", "Run one line on your laptop?", "Will you paste it in Terminal?"):
             code, said = ask(bare)
             self.assertTrue(code, bare)
             self.assertIn("--command", said)
@@ -83,7 +83,7 @@ class Asks(unittest.TestCase):
         self.assertEqual([q["command"] for q in self.s.read("questions.json", [])], [{"text": "make fix", "on": "your laptop"}, {"text": "make fix", "on": "the mini", "since": self.s.read("questions.json", [])[0]["at"]}])
         subprocess.run([ASKS, "copied", "Q2"], env=env, check=True)
         self.assertTrue(self.s.read("questions.json", [])[1]["command"]["copied"])
-        for fine in ("Should the train line be blue?", "Merge the running total?", "Which command centre?"):
+        for fine in ("Should the header line be blue?", "Merge the running total?", "Which command palette?"):
             self.assertEqual(ask(fine)[0], 0, fine)
 
     def test_a_round_of_checks_asks_github_once(self):
@@ -172,11 +172,11 @@ esac
         self.assertIn("buttons\nbigger", m["text"])
 
     def test_sort_names_what_nothing_covers(self):
-        mid, _ = self.s.hear("make the button bigger. also fix the crash on the map. and thanks")
+        mid, _ = self.s.hear("make the button bigger. also fix the crash in the cart. and thanks")
         one = {"requests": [{"title": "Bigger button", "words": "make the button bigger"}]}
-        with self.assertRaisesRegex(Refused, "also fix the crash on the map"):
+        with self.assertRaisesRegex(Refused, "also fix the crash in the cart"):
             self.s.sort(mid, one)
-        one["requests"].append({"title": "Map crash", "words": "fix the crash on the map"})
+        one["requests"].append({"title": "Cart crash", "words": "fix the crash in the cart"})
         one["left_out"] = [{"quote": "thanks", "why": "thanks"}]
         self.assertEqual(len(self.s.sort(mid, one)), 2)
         mid, _ = self.s.hear("Search is slow. Add a dark mode. Fix the cart.")

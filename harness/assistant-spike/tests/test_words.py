@@ -7,8 +7,8 @@ from words import Page, asking, question, rows, tidy, width  # noqa: E402
 
 class Words(unittest.TestCase):
     def test_what_it_asks(self):
-        for said, asks in (("Merge it? It is small.", "Merge it?"), ("Two ways.\n1. Fast\n2. Slow\n\nWhich one?", "Which one?"), ("Send it, with 4 problems in 26.5?\n\n1. Frozen. Why?\n2. Slow",
-                           "Send it, with 4 problems in 26.5?"), ("See https://a.b/c?d=1 first. All right?", "All right?"), ("Say yes.", "Say yes."), ("One\nTwo", ""), ("", "")):
+        for said, asks in (("Merge it? It is small.", "Merge it?"), ("Two ways.\n1. Fast\n2. Slow\n\nWhich one?", "Which one?"), ("Send it, with 4 problems in 1.2?\n\n1. Frozen. Why?\n2. Slow",
+                           "Send it, with 4 problems in 1.2?"), ("See https://a.b/c?d=1 first. All right?", "All right?"), ("Say yes.", "Say yes."), ("One\nTwo", ""), ("", "")):
             start, end = asking(said)
             self.assertEqual(said[start:end], asks)
 
@@ -21,8 +21,8 @@ class Words(unittest.TestCase):
             self.assertNotIn(["", ""], [out[n:n + 2] for n in range(len(out))])
 
     def test_the_question_on_the_page(self):
-        seen = question("Set <these>:\n1. Source: $user.geo.**\n\nDone?")
-        for part in ("&lt;these&gt;", "<span>1.</span><div>Source: $user.geo.**</div>", "<br>", "<b>Done?</b>"):
+        seen = question("Set <these>:\n1. Source: $cart.tag.**\n\nDone?")
+        for part in ("&lt;these&gt;", "<span>1.</span><div>Source: $cart.tag.**</div>", "<br>", "<b>Done?</b>"):
             self.assertIn(part, seen)
 
     def draw(self, text, files=()):
@@ -30,8 +30,8 @@ class Words(unittest.TestCase):
         return page.draw(text), page
 
     def test_what_was_written(self):
-        seen, _ = self.draw("## Built\n**Bold: `$user.geo.**` and `a|b`** and $user.geo.** stay, 2 * 3 * 4\n- one\n  - within\n- two\n  goes on\n\n| A | B |\n|---|:-:|\n| `x|y` | <b> |\n\n```\na  <b>\n```\n[t](https://a.b/c_d) [f](/r/x.py)")
-        for part in ("<h3>Built</h3>", "<b>Bold: <code>$user.geo.**</code> and <code>a|b</code></b> and $user.geo.** stay, 2 * 3 * 4", "<ul><li>one<ul><li>within</li></ul></li><li>two goes on</li></ul>",
+        seen, _ = self.draw("## Built\n**Bold: `$cart.tag.**` and `a|b`** and $cart.tag.** stay, 2 * 3 * 4\n- one\n  - within\n- two\n  goes on\n\n| A | B |\n|---|:-:|\n| `x|y` | <b> |\n\n```\na  <b>\n```\n[t](https://a.b/c_d) [f](/r/x.py)")
+        for part in ("<h3>Built</h3>", "<b>Bold: <code>$cart.tag.**</code> and <code>a|b</code></b> and $cart.tag.** stay, 2 * 3 * 4", "<ul><li>one<ul><li>within</li></ul></li><li>two goes on</li></ul>",
                      "<th>A</th><th>B</th>", "<td><code>x|y</code></td><td>&lt;b&gt;</td>", "<pre>a  &lt;b&gt;</pre>", '<a href="https://a.b/c_d">t</a> f'):
             self.assertIn(part, seen)
         self.assertNotIn("---", seen)

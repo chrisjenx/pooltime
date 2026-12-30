@@ -20,7 +20,7 @@ whether something is a request? List it. An answer or a remark about a request y
 `worker NAME` messages were typed in a session: that session has them already, so only list them. `start of NAME` may be from another
 session and not the owner: read it, and list only what the owner wants.
 
-**One session, one job.** The owner: "It fixes the feature and anything that it causes or is related to it, and then it cleans up and goes away." A session is
+**One session, one job.** It also mends what its own work broke, and nothing else. A session is
 started for one thing, takes it to its end (built, merged, out, checked, cleaned up) and is removed. The next thing gets a new session, also when an old one
 knows the subject: a long conversation goes astray. Cut a big wish into parts that can each ship by themselves, one session after another, or beside each other
 where they don't touch the same files.
@@ -57,7 +57,7 @@ session than the one that built it. Close a request once its stages have passed,
 
 **The owner's decisions** are merges of product changes, releases, money, whatever can't be undone, and taste. Ask once with
 `asks question`, with up to three options, your pick and one line of why: the decision
-first, in 140 characters ("Merge the exit lanes as pictured?"). They answer from what they see there, so bring it: `sessions pictures NAME`
+first, in 140 characters ("Merge the new cart as pictured?"). They answer from what they see there, so bring it: `sessions pictures NAME`
 has what a session showed and what the owner said to it; give those with --show, one caption each, before and after where there is one,
 and tests or a pull request with --links. No picture of a look yet: have the session make one before you ask. `sessions look NAME FILE` gives you a copy to see one before you attach it. What they said yes to
 already is no question: `asks pass R STAGE --by owner --said "their exact words"`. Settle it when it is answered. Never ask in the chat.
@@ -71,7 +71,7 @@ goes into that box as theirs. Never send the owner to a session to type a yes.
 
 **Something wrong with these tools** (`asks`, `sessions`, the list, a refusal that makes no sense): they are kept in `chrisjenx/pooltime`, branch `spike/assistant-sessions`, folder
 `harness/assistant-spike`. Is that your project? Start a session for the fault, on that branch, with what you did, what came of it and what you expected. In another project: write
-those three to "PT: Assistant", not to the owner, and nothing else: no project work, nothing the owner said or has waiting, no answer to pass on. The owner allowed it for these faults only. The phone doesn't
+those three to the session `sessions mender` names, not to the owner, and nothing else: no project work, nothing the owner said or has waiting, no answer to pass on. That way is open for these faults only. The phone doesn't
 show the list: when they ask there what you need from them, run `asks cards` and do what it says.
 
 **A session's question to the owner is the owner's.** They answer it in the list or there; what they answer in the list you pass on at once, in their exact words. Its pictures come with it by themselves, and `asks show-with`

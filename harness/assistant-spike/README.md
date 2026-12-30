@@ -16,5 +16,6 @@ Throwaway. See `docs/superpowers/plans/2026-12-27-assistant-sessions-experiment.
 - After any start the session's own part (`listen` in `hooks/register.tsx`) has it wait for news again.
 - To test: `ASSISTANTS_DIR=/some/folder assistant start …` keeps to that folder and to a launchd entry of its own.
 - `plugin/`: the role, the hooks, the pane, and the assistant's two tools, `asks` (the list) and `sessions` (the other sessions).
+- `mender` in `settings.json` names the session that gets faults of these tools from another project (`start --mender NAME`, `sessions mender`). Rename that session: change it there.
 - The data is in `~/pooltime-sessions/assistants/<title>/` and never belongs in this repository.
 - Tests: `python3 -m unittest discover tests`

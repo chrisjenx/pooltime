@@ -210,7 +210,7 @@ def main():
     elif command == "question":
         items = []
         if len(plain[0]) > 140:
-            raise Refused("At most 140 characters, the decision first: \"Merge the exit lanes as pictured?\" What they need to know goes in --why and --show.")
+            raise Refused("At most 140 characters, the decision first: \"Merge the new cart as pictured?\" What they need to know goes in --why and --show.")
         if named.get("show"):
             plain.append(named["show"])
             items = file()

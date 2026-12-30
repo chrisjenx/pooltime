@@ -201,13 +201,13 @@ class Hooks(unittest.TestCase):
         send, begin = (lambda to: self.guard("SendMessage", to=to)), (lambda **g: self.guard("mcp__f__fleet_start", **{"prompt": f"Fix it.\nDone when: it is on main.\n{ONE_JOB}", **g}))
         for to in ("a", "a (m2)"):
             self.assertIsNone(send(to), to)
-        self.s.write("settings.json", {"project": "chrisjenx/pooltime"})
-        self.assertTrue(send("RV: Assistant"))  # one way only
-        self.assertTrue(send("PT: Assistant"))
-        self.s.write("settings.json", {"project": "o/shop", "maker": "tools"})
-        for to in ("PT: Assistant", "PT: Assistant [051a7e]"):  # a fault of these tools
+        self.s.write("settings.json", {"project": "chrisjenx/pooltime", "mender": "crew: Mender"})
+        self.assertTrue(send("lab: Assistant"))  # one way only
+        self.assertTrue(send("crew: Mender"))
+        self.s.write("settings.json", {"project": "o/shop", "maker": "tools", "mender": "crew: Mender"})
+        for to in ("crew: Mender", "crew: Mender [051a7e]"):  # a fault of these tools
             self.assertIsNone(send(to), to)
-        for to in ("tools", "someone else", "PT: Assistant x", "a [3fa9c1]", "uds:/tmp/x"):
+        for to in ("tools", "someone else", "crew: Mender x", "a [3fa9c1]", "uds:/tmp/x"):
             self.assertTrue(send(to), to)
         self.assertIsNone(begin(project="O/Shop", name="new", automated=True, model="sonnet"))
         reason = lambda line: f"Fix it.\nDone when: it is on main.\n{line}\n{ONE_JOB}"  # noqa: E731
@@ -332,10 +332,10 @@ class Hooks(unittest.TestCase):
         self.assertEqual(call(told[told.index("AskUserQuestion"):])["questions"][0]["header"], "2 of 3")
         told = cards.took(self.s, "Not now", hear.hear)
         self.assertNotIn("answered", told)
-        told = cards.took(self.s, "Homelab, short", hear.hear)
+        told = cards.took(self.s, "Table, short", hear.hear)
         self.assertIn("own words", told)
         self.assertIn("the last one", told)
-        self.assertEqual([(q["id"], q["answer"]) for q in self.s.read("questions.json", [])], [("Q1", "Graph (Recommended)"), ("Q2", None), ("Q3", "Homelab, short")])
+        self.assertEqual([(q["id"], q["answer"]) for q in self.s.read("questions.json", [])], [("Q1", "Graph (Recommended)"), ("Q2", None), ("Q3", "Table, short")])
         self.assertEqual(json.loads(json.dumps(self.s.asked()))[0]["id"], "Q2")
 
     def test_an_answer_to_a_dead_dialog_has_the_session_ask_again(self):

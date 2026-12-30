@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""assistant start PROJECT_FOLDER --title shop [--name "shop assistant"] [--machines a,b (only these: for a test)] [--backup MACHINE] [--tools mcp__x__Y,..] [--model M] [--since 2026-01-31T00:00:00Z]
+"""assistant start PROJECT_FOLDER --title shop [--name "shop assistant"] [--machines a,b (only these: for a test)] [--backup MACHINE] [--mender SESSION (gets the faults of these tools)] [--tools mcp__x__Y,..] [--model M] [--since 2026-01-31T00:00:00Z]
 assistant replace FOLDER | stop FOLDER | status          FOLDER: ~/pooltime-sessions/assistants/<title>
 assistant keep            one look at each: what is down is started again. launchd runs it once a minute (`keep on`, `keep off`)"""
 import contextlib, fcntl, json, os, plistlib, re, signal, subprocess, sys, time
@@ -136,7 +136,7 @@ def start(folder, named):
         "profile": re.sub("^" + re.escape(os.path.expanduser("~")) + "/", "~/", named.get("profile") or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"),
         "since": store.settings().get("since") or named.get("since") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "repo_root": named.get("root") or folder, "machines": [".", *filter(None, named.get("machines", "").split(","))], "only": "machines" in named,
         "backup_on": named.get("backup"), "backup": f"~/pooltime-sessions/assistants-copy/{title}" if named.get("backup") else None,
-        "tracker_tools": [t for t in named.get("tools", "").split(",") if t], "model": named.get("model"), "refuse": [t for t in named.get("refuse", "").split(",") if t], "watch_over": others, "on": True})
+        "tracker_tools": [t for t in named.get("tools", "").split(",") if t], "model": named.get("model"), "mender": named.get("mender") or store.settings().get("mender"), "refuse": [t for t in named.get("refuse", "").split(",") if t], "watch_over": others, "on": True})
     if named.get("backup"):
         store.write("copy.json", {"on": named["backup"]})
     for o in others:
