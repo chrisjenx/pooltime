@@ -1702,9 +1702,9 @@ mod tests {
             ..held("s1", "h0")
         })
         .unwrap();
-        // homelab: 4 sent, 1 undone, 1 wrong, 1 kept, 1 unreviewed
+        // example: 4 sent, 1 undone, 1 wrong, 1 kept, 1 unreviewed
         let sent = |fp: &str, kind, outcome| Item {
-            project: "o/homelab".into(),
+            project: "o/example".into(),
             kind,
             outcome,
             ..held("s2", fp)
@@ -1733,7 +1733,7 @@ mod tests {
                 ..Figures::default()
             }
         );
-        let lab = s.figures("default", "o/homelab", 0).unwrap();
+        let lab = s.figures("default", "o/example", 0).unwrap();
         assert_eq!(
             lab,
             Figures {

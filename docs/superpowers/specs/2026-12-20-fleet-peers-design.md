@@ -1,6 +1,7 @@
 # Cross-machine session messaging ("fleet peers")
 
 Status: approach A approved by the owner; spec reviewed by a builder check (resolutions folded in, see the end).
+Sleeping sessions, a non-goal here, are now listed and woken: `2026-12-24-wake-sleeping-sessions-design.md`.
 
 ## Intent
 
@@ -254,10 +255,9 @@ them mismatched-mode messages are held for review, as Claude Code does locally.
 - Trust: this is a new grant (dispatch was view-only). A machine opts out with
   `[peers] accept_starts = false` (reported; server refuses `fleet_start` to it).
 - Bounds (sessions can start sessions that start sessions): per calling machine at most 3 starts
-  per minute and 20 per hour (429 with a message Claude can read); at most 8 sessions started
-  through `fleet_start` running fleet-wide at once (the server remembers which session ids it
-  started this way; finished or stopped ones stop counting). Sessions started this way push like
-  any other.
+  per minute and 20 per hour (429 with a message Claude can read). How many run at once is not
+  limited (a cap of 8 fleet-wide was dropped later: it stopped sessions that hand out work).
+  Sessions started this way push like any other.
 
 ### Config
 
@@ -300,17 +300,17 @@ A fresh builder read the spec against the code. Its questions and the answers no
    push for peer-started turns, "needs input" still pushes). *My call.*
 2. Stand-in lifetime across agent restarts: die and respawn; fact 14 makes it safe. *Spiked.*
 3. Stopped sessions: not reachable (parity); only a 20 s wait for a restarting one. *Spiked.*
-4. `crossSessionInbound` in the default profile only: every machine's default profile is
-   `~/.claude-personal` (the laptop serves only that one), which the owner told us to set.
+4. `crossSessionInbound` in the machine's default profile only, the one profile the agent may set
+   it in.
 5. `peerFeatures`: `[]`. *Spiked.*
 6. Same session id on two machines: keyed on (machine, session); the local session wins.
-7. `fleet_start` bounds: rate limits plus an 8-session cap. *My call.*
+7. `fleet_start` bounds: rate limits; the 8-session cap was dropped later. *My call.*
 8. Ordering and timeouts: serialised per target; timeout notice says it may still arrive.
 
 ## Second builder check (2026-12-20)
 
-1. Trust: any machine token can now reach sessions elsewhere. Accepted by design (the owner asked
-   for exactly this); bounded by `[peers] inbound` / `accept_starts` per machine, the server's
+1. Trust: any machine token can now reach sessions elsewhere. Accepted by design (it is what the
+   feature is for); bounded by `[peers] inbound` / `accept_starts` per machine, the server's
    profile checks and rate limits, and documented in `docs/fleet.md`. *My call.*
 2. Agent restarts the server can't see: reports carry `peers_rev`; mismatch → resend.
 3. Races at the route: 30 s memory of recently seen sessions; sender retries once after a report.

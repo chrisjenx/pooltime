@@ -3835,11 +3835,11 @@ mod tests {
     async fn level_suggestion_is_logged_once_until_its_figures_grow() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet_in(d.path(), on());
-        level(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+        level(&state, "default", "o/example", Level::Shadow, Care::Normal);
         for _ in 0..15 {
             a(&state)
                 .store()
-                .insert_item(&matched_item("default", "o/homelab", Outcome::Matched))
+                .insert_item(&matched_item("default", "o/example", Outcome::Matched))
                 .unwrap();
         }
         report_default(
@@ -3847,7 +3847,7 @@ mod tests {
             vec![session(
                 "s1",
                 "default",
-                "o/homelab",
+                "o/example",
                 SessionState::Working,
                 None,
             )],
@@ -3865,7 +3865,7 @@ mod tests {
         run(&mut Supervisor::new(a(&state).clone()), &state).await;
         let found = suggestions(&state);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].project.as_deref(), Some("o/homelab"));
+        assert_eq!(found[0].project.as_deref(), Some("o/example"));
         assert!(found[0].text.contains("safe"), "{:?}", found[0].text);
         // A later day (a new loop) says nothing new.
         run(&mut Supervisor::new(a(&state).clone()), &state).await;
@@ -3874,7 +3874,7 @@ mod tests {
         for _ in 0..15 {
             a(&state)
                 .store()
-                .insert_item(&matched_item("default", "o/homelab", Outcome::Matched))
+                .insert_item(&matched_item("default", "o/example", Outcome::Matched))
                 .unwrap();
         }
         run(&mut Supervisor::new(a(&state).clone()), &state).await;
@@ -3890,7 +3890,7 @@ mod tests {
                 .store()
                 .insert_item(&Item {
                     created_at: now_ms() - 60_000,
-                    ..matched_item("default", "o/homelab", Outcome::Matched)
+                    ..matched_item("default", "o/example", Outcome::Matched)
                 })
                 .unwrap();
         }
@@ -3900,7 +3900,7 @@ mod tests {
             .set(
                 &Scope::Project {
                     profile: "default".into(),
-                    project: "o/homelab".into(),
+                    project: "o/example".into(),
                 },
                 &Setting {
                     level: Some(Level::Shadow),
@@ -3914,7 +3914,7 @@ mod tests {
             vec![session(
                 "s1",
                 "default",
-                "o/homelab",
+                "o/example",
                 SessionState::Working,
                 None,
             )],

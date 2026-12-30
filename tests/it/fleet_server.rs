@@ -2931,12 +2931,12 @@ async fn assistant_answers_a_stuck_session_at_safe_end_to_end() {
 
     let m = Machine::new(&[".claude-personal"]);
     m.pooled(".claude-personal");
-    let repo = m.repo("o/homelab");
+    let repo = m.repo("o/example");
     m.session(".claude-personal", "aaaa1111", "tidy-up", &repo, false);
     let cfg = m.join(&f, "mini", &[".claude-personal"]).await;
     let agent = crate::fleet_agent::spawn_agent_with(cfg, m.cli());
     let sid = session_id("aaaa1111");
-    listed_working(&f, &view, &sid, "o/homelab").await;
+    listed_working(&f, &view, &sid, "o/example").await;
 
     // The owner raises the project to safe; the assistant sees it there.
     let r = f
@@ -2944,7 +2944,7 @@ async fn assistant_answers_a_stuck_session_at_safe_end_to_end() {
             "PUT",
             "/fleet/v1/assistant/settings",
             Some(&view),
-            Some(json!({"profile": "claude-personal", "project": "o/homelab", "level": "safe"})),
+            Some(json!({"profile": "claude-personal", "project": "o/example", "level": "safe"})),
         )
         .await;
     assert_eq!(r.status(), 200);
@@ -3146,12 +3146,12 @@ async fn default_watch_never_runs_claude_p() {
 
     let m = Machine::new(&[".claude-personal"]);
     m.pooled(".claude-personal");
-    let repo = m.repo("o/homelab");
+    let repo = m.repo("o/example");
     m.session(".claude-personal", "aaaa1111", "tidy-up", &repo, false);
     let cfg = m.join(&f, "mini", &[".claude-personal"]).await;
     let agent = crate::fleet_agent::spawn_agent_with(cfg, m.cli());
     let sid = session_id("aaaa1111");
-    listed_working(&f, &view, &sid, "o/homelab").await;
+    listed_working(&f, &view, &sid, "o/example").await;
 
     // No settings: the project is at watch. The stall is listed with its own question and the
     // phone gets the generic push.

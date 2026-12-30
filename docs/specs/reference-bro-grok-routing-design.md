@@ -6,7 +6,7 @@
 
 ## Summary
 
-Add a third upstream provider, `xai`, to the pool so it can pool **SuperGrok / X Premium+ subscription accounts** and serve Grok models (starting with `grok-4.5`) the same way it already pools Claude Max (`anthropic`) and ChatGPT-subscription (`openai`/Codex) accounts. Motivation: Grok 4.5 is reportedly close to Opus quality but much faster, and the user has a Grok subscription rather than wanting a pay-per-token xAI API key.
+Add a third upstream provider, `xai`, to the pool so it can pool **SuperGrok / X Premium+ subscription accounts** and serve Grok models (starting with `grok-4.5`) the same way it already pools Claude Max (`anthropic`) and ChatGPT-subscription (`openai`/Codex) accounts. Motivation: Grok 4.5 is reportedly close to Opus quality but much faster, and a Grok subscription needs no pay-per-token xAI API key.
 
 The integration parallels the Codex work, but is simpler in one dimension and trickier in another:
 

@@ -482,7 +482,7 @@ mod tests {
 
     fn sess(state: SessionState, needs: Option<&str>) -> FleetSession {
         FleetSession {
-            machine: "homelab".into(),
+            machine: "example".into(),
             info: SessionInfo {
                 session_id: "s1".into(),
                 state,

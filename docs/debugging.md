@@ -14,7 +14,7 @@ pooltime doctor
 
 One line per check, `✓` fine, `!` worth a look, `✗` broken (exit 1), `i` information; each problem
 comes with the command that fixes it. It checks the service, what answers on the port, each
-connected profile (still pointing here, pins current, status line, MCP entry), each account's login
+connected profile (still pointing here, status line, MCP entry), each account's login
 state and expiry, the error rate per account over 24 h, upstream reachability, the latest release,
 clock skew, the notifier, file permissions and storage. `--no-version-check` (or
 `POOLTIME_NO_VERSION_CHECK=1`) skips the GitHub release lookup.
@@ -114,6 +114,9 @@ curl -s -X DELETE -H "Authorization: Bearer $key" http://127.0.0.1:3460/api/v1/d
 `POOLTIME_LOG` takes a `tracing` filter (default `info`), e.g. `POOLTIME_LOG=pooltime=debug pooltime serve`.
 Logs are JSON lines in `~/.pooltime/logs/pooltime.log.<date>`, rotated daily; see
 [Retention](retention.md).
+
+`pooltime view` writes nothing there. When it crashes or ends on an error, the terminal says why, and
+`~/.pooltime/logs/view.log` keeps it with the time and the version. That file is never pruned.
 
 ## Without a daemon
 

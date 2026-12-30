@@ -183,9 +183,8 @@ still 0600, but it calls plain `fsync(2)` instead of `F_FULLFSYNC`. Every other 
 
 ## Environment
 
-- Machine: Mac15,9 (MacBook Pro), Apple M3 Max, 16 cores, 128 GiB RAM, macOS 26.7.2 (25G332).
-  Other user processes were running, including the user's live bro on port 3456, which the
-  bench never touches.
+- Machine: an Apple silicon laptop with 16 cores, macOS 26. Other processes were running, including a
+  live bro on port 3456, which the bench never touches.
 - pooltime v1.0.0 runs: commit `243fa5c` plus the version bump, release profile.
 - pooltime: runs 1–2 at `src/` `e954da7` (bench code from commit `5d5d422`, run from the working
   tree just before that commit); runs 3–4 with the relaxed `mgmt.key` write (commit
@@ -234,8 +233,8 @@ still 0600, but it calls plain `fsync(2)` instead of `F_FULLFSYNC`. Every other 
 - Times are wall clock on a desktop with other work running; run-to-run spread is visible above
   (pooltime restart medians range from 9.4 to 17.3 ms). Both daemons were measured in the same runs.
 - RSS counts resident pages only (shared libraries included). bun's JIT and GC make bro's RSS
-  depend on history; bro was measured fresh, so a long-running bro is likely larger (the user's
-  live bro showed ~245 MiB in `ps` during these runs, under real traffic).
+  depend on history; bro was measured fresh, so a long-running bro is likely larger (one
+  under real traffic showed ~245 MiB in `ps`).
 - Cold start includes the harness's sandbox seeding (both daemons: a handful of small file
   writes), building a fresh `reqwest` client for the `/health` polls on every timed boot, and up
   to 5 ms of polling granularity. These costs are the same for both daemons. The one-off numbers
