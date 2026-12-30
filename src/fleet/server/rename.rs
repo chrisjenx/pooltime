@@ -76,6 +76,7 @@ impl FleetState {
     pub fn rename_machine(&self, old: &str, new: &str) -> Result<Vec<String>, RenameError> {
         {
             let mut moves = self.moves();
+            let mut removals = self.removals();
             // Its agent would report between the two, under a name the registry doesn't have.
             let mut registry = self.registry();
             // The other machine's agent knows it by its name until the move is done.
@@ -83,10 +84,13 @@ impl FleetState {
                 return Err(RenameError::Moving(old.into()));
             }
             self.auth.rename_machine(old, new)?;
-            registry.rename_machine(old, new, Instant::now());
+            registry.rename_machine(old, new);
             // Written again below, where a failure is told.
             let _ = moves.rename_machine(old, new);
+            let _ = removals.rename_machine(old, new);
             registry.set_moves(moves.overlay(std::time::SystemTime::now()));
+            // Last: whose session is whose goes by the moves.
+            registry.sweep_peers(Instant::now());
         }
         let mut left = self.follow_rename(old, new);
         for m in self.registry().shells_only_from(old) {
@@ -116,7 +120,7 @@ impl FleetState {
                         }
                         continue;
                     }
-                    self.registry().rename_machine(&old, &new, Instant::now());
+                    self.registry().rename_machine(&old, &new);
                     self.follow_rename(&old, &new);
                 }
             }
@@ -140,6 +144,8 @@ impl FleetState {
             let overlay = moves.overlay(std::time::SystemTime::now());
             self.registry().set_moves(overlay);
         }
+        let removals = self.removals().rename_machine(old, new);
+        did("removals.json", removals);
         if let Some(s) = &self.sync {
             did("sync.db", s.rename_machine(old, new));
         }
@@ -569,5 +575,17 @@ mod tests {
         drop(reg);
         assert!(st.complete("mac-1", &id, Default::default()));
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_session_removed_while_its_machine_was_away_is_still_removed_there() {
+        let d = tempfile::tempdir().unwrap();
+        let (st, _) = known(d.path());
+        let away = Instant::now() + std::time::Duration::from_secs(3600);
+        st.remove_unreachable("s-pin", away).unwrap().unwrap();
+        st.rename_machine("mini-1", "mac-1").unwrap();
+        let kept = std::fs::read_to_string(d.path().join("removals.json")).unwrap();
+        assert!(kept.contains("mac-1") && !kept.contains("mini-1"), "{kept}");
+        assert!(st.removals().ids().contains("s-pin"));
     }
 }

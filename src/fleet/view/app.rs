@@ -2841,7 +2841,9 @@ impl App {
             return Action::None;
         };
         self.armed = Some((vec![s.info.session_id.clone()], now));
-        if s.info.status.is_none() {
+        // Nothing to stop where nobody can be reached.
+        let away = s.offline_since.is_some() && self.can_remove_away();
+        if s.info.status.is_none() || away {
             return Action::None;
         }
         self.pending.stopped.insert(s.info.session_id.clone(), now);
@@ -3699,6 +3701,14 @@ impl App {
             .server_capabilities
             .iter()
             .any(|c| c == server_capability::HOME_FOLDER)
+    }
+
+    /// The fleet server removes sessions that can't be reached: an older one refuses.
+    pub fn can_remove_away(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::REMOVE_AWAY)
     }
 
     /// The fleet server moves sessions: an older one doesn't, and ctrl+g is hidden.

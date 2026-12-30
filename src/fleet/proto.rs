@@ -1793,6 +1793,9 @@ pub mod server_capability {
     pub const ATTACH: &str = "attach";
     /// Moves sessions between machines (`POST /fleet/v1/sessions/{id}/move`, `/fleet/v1/moves`).
     pub const MOVE: &str = "move";
+    /// Removes a session that can't be reached (`POST /fleet/v1/sessions/{id}/remove`): off the
+    /// list at once, and on its machine when that is back.
+    pub const REMOVE_AWAY: &str = "remove_away";
     /// Starts sessions with no project (a dispatch's `folder`): an older server ignores the
     /// field and fails to place the session.
     pub const HOME_FOLDER: &str = "home_folder";
@@ -5053,7 +5056,8 @@ pub struct CommandResult {
     /// [`Command::SetModel`]'s and [`Command::Respawn`]'s answer: a [`model_change`] value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_change: Option<String>,
-    /// [`Command::Tune`]'s answer: what came of earlier choices, in sentences for the caller.
+    /// [`Command::Tune`]'s answer: what came of earlier choices, in sentences for the caller. For
+    /// the removal of a session that can't be reached, what becomes of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// [`Command::MoveSurvey`]'s answer.

@@ -1195,8 +1195,9 @@ When a machine goes offline (it restarts, sleeps or loses the network), its sess
 list, under **Offline** at the bottom, as it last reported them: `mini-1 offline for 12m ·
 reconnects when it is back`. They don't count toward the header's totals. Opening one waits:
 the status line says so until the session opens by itself once its machine lists it again.
-`Esc`, opening or starting another session, or 10 minutes without the machine stop the wait. Replies, stop, remove, pin, rename and moves are refused with the machine's name
-rather than sent. In the view running on that machine itself, which is plainly on, only
+`Esc`, opening or starting another session, or 10 minutes without the machine stop the wait. Replies, stop, pin, rename and moves are refused with the machine's name
+rather than sent. Remove takes the session off the list at once, and the status line says that it
+is removed on its machine once that is back ([below](#removing-a-session-that-cant-be-reached)). In the view running on that machine itself, which is plainly on, only
 its agent is away: the top of the list says `this machine's agent is not connected · run pooltime agent
 doctor`, its rows `agent not connected for 12m`, and refusals name the agent. The phone app lists them the same way and marks the session's own screen.
 
@@ -1210,6 +1211,18 @@ comes back, and at least every 10 minutes. After a restart such a machine stays 
 saved sessions, until its agent sends a full report (within about 10 seconds of reconnecting),
 and nothing is sent to it before then. In the snapshot they are `offline_sessions`, each with
 `offline_since` (Unix ms), apart from `sessions`, so older views and apps simply don't show them.
+
+#### Removing a session that can't be reached
+
+`POST /fleet/v1/sessions/{id}/remove` (Remove in the view, `pooltime view remove`) also takes a session
+whose machine is offline, or one that a move has not started on its new machine yet; the snapshot's
+`server_capabilities` then has `remove_away`. The session leaves the list at once, and the answer's
+`note` says why it waits. The server keeps it in `removals.json` beside `fleet.db` and removes the
+session (`claude rm`) as soon as its machine lists it again. It is listed again instead when it
+went on in the meantime (its state is another, or it finished anew), when `claude rm` refuses
+(its worktree has commits on no remote; removing it again then says so), or when its machine only
+comes back after 30 days. `fleet_remove` does not do this: it only
+removes sessions on machines that are online.
 
 ### Opening a session
 
@@ -2488,7 +2501,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    pooltime's remove) or claims its row back; the owner gets one "Old copy kept" push (held like
    the others while you are at a view); and the server keeps the move's record for as long as the
    copy is there, with the session's newest move (which names the machine holding it, so a later
-   move on keeps its place). A move back to that machine is refused until it is gone. Once the job
+   move on keeps its place). The old copy never shows as the session: once that has run on its new
+   machine, it leaves the list when it is removed there. A move back to that machine is refused until it is gone. Once the job
    is removed by hand, the source's next report says so ("the session's old copy here was
    removed"), the marker goes, and the record is forgotten a week later like any other. The server
    also lets go of the copy when the source reports without that move any more (its agent's state

@@ -684,6 +684,7 @@ async fn report(
     state.bump();
     // Every report, even one listing none: a kept old copy no longer listed is gone.
     state.feed_moves(&p.name, moves);
+    state.settle_removals(&machine, Instant::now());
     state.sample_weights(&p.name);
     let automated = state.registry().automated_on(&p.name);
     // The report is recorded either way: an assistant answer that can't be made is left out.
@@ -1441,6 +1442,29 @@ async fn move_pin(
     })
 }
 
+/// The answer to the removal of a session that can't be reached: the server does it later.
+fn remove_later(
+    session_id: &str,
+    done: anyhow::Result<(String, String)>,
+) -> Result<CommandOutcome, ApiError> {
+    let (machine, note) = done.map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the removal couldn't be saved: {e:#}"),
+        )
+    })?;
+    Ok(CommandOutcome {
+        machine,
+        result: CommandResult {
+            ok: true,
+            session_id: Some(session_id.to_owned()),
+            note: Some(note),
+            ..CommandResult::default()
+        },
+        placement: None,
+    })
+}
+
 async fn session_action(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -1470,6 +1494,11 @@ async fn session_action(
     }
     if action == "news" {
         return see_news(&state, &session_id, &body).await.map(Json);
+    }
+    if action == "remove" {
+        if let Some(done) = state.remove_unreachable(&session_id, Instant::now()) {
+            return remove_later(&session_id, done).map(Json);
+        }
     }
     if action == "pin_order" {
         return move_pin(&state, &session_id, &body).await.map(Json);
