@@ -363,8 +363,6 @@ pub(super) fn remove(dir: &Path, id: &str) -> Vec<PathBuf> {
     };
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
-    // Kept past the move's end with an old copy whose cleanup gave up.
-    let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::source::CARRIED)));
     let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::target::TREE_JOURNAL)));
     // An older version's list of the home folders it carried.
     let _ = std::fs::remove_file(dir.join(format!("{id}.homes")));

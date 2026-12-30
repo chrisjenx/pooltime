@@ -1706,48 +1706,24 @@ async fn the_lock_of_the_stopped_session_does_not_keep_its_old_copy() {
     assert_eq!(lock::moving_to(&w.sid), None);
 }
 
-/// A process that still runs keeps the worktree, and the row says so first, naming the machine;
-/// the agent's next start cleans up once it is gone.
+/// A process that still runs keeps the worktree, and the row says so first, naming the machine.
 #[tokio::test]
-async fn a_kept_old_copy_is_cleaned_up_at_the_agents_next_start() {
+async fn a_worktree_a_process_still_uses_keeps_the_old_copy() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
-    let mut busy = std::process::Command::new("sleep")
-        .arg("600")
-        .spawn()
-        .unwrap();
-    lock_as_claude(&w, busy.id());
+    lock_as_claude(&w, std::process::id());
     w.uploaded().await;
     let id = w.move_id();
     source::finish(&w.src.ctx, &id).unwrap();
-    let kept = w.src.settle(&id).await;
-    // Still in use at another start: kept again.
-    resume(&w.src.ctx);
-    let again = w.src.settle(&id).await;
-    busy.kill().unwrap();
-    busy.wait().unwrap();
-    for rec in [kept, again] {
-        assert!(rec.kept && rec.step == MoveStep::Done);
-        let detail = rec.detail.unwrap();
-        assert!(
-            detail.starts_with(
-                "old copy kept on laptop: a running process uses its worktree (claude session feat"
-            ),
-            "{detail}"
-        );
-    }
-    assert!(w.folder.is_dir());
-    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
-
-    resume(&w.src.ctx);
     let rec = w.src.settle(&id).await;
-    assert_eq!(
-        (rec.step, rec.kept, rec.kept_job, rec.detail),
-        (MoveStep::Done, false, None, None)
+    assert!(rec.kept && w.folder.is_dir());
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.starts_with(
+            "old copy kept on laptop: a running process uses its worktree (claude session feat"
+        ),
+        "{detail}"
     );
-    assert!(!w.folder.exists());
-    assert!(!w.src.cfg.join("jobs").join(&w.job).exists());
-    assert!(!w.src.ctx.file(&id, source::CARRIED).exists());
-    assert_eq!(lock::moving_to(&w.sid), None);
+    lock::clear_moving(&w.sid);
 }
 
 /// A lock somebody set by hand keeps the worktree.

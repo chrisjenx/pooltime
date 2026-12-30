@@ -180,15 +180,6 @@ impl Moves {
             .collect()
     }
 
-    /// The moves whose cleanup gave up and whose old copy is still kept here.
-    pub fn kept(&self) -> Vec<String> {
-        self.lock()
-            .values()
-            .filter(|h| h.rec.kept)
-            .map(|h| h.rec.id.clone())
-            .collect()
-    }
-
     /// Let go of the old copies kept after a cleanup gave up whose job is gone now (the owner
     /// removed it): the session is no longer marked, and the report says the copy is gone from
     /// `machine`, this one.
@@ -602,8 +593,7 @@ impl MoveCtx {
 }
 
 /// Carry on the unfinished moves after the agent started: the source's own steps and cleanups,
-/// a target's resume and aborts; try the cleanups that gave up once more
-/// ([`source::retry_kept`]); and sweep the temporary branches of moves that are over
+/// a target's resume and aborts; and sweep the temporary branches of moves that are over
 /// ([`gitssh::sweep`]). A target cut off while unpacking can't carry on (the command
 /// with the pack's details is gone): it undoes what it made and fails, so the server aborts the
 /// move and the source runs the session again.
@@ -615,9 +605,6 @@ pub fn resume(ctx: &Arc<MoveCtx>) {
             let done = |id: &str| c.moves.get(id).is_none_or(|r| r.finished());
             gitssh::sweep(&c.state_dir, &done)
         });
-    }
-    for id in ctx.moves.kept() {
-        source::retry_kept(ctx, &id);
     }
     for rec in ctx.moves.unfinished() {
         match (rec.side, rec.step) {

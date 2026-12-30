@@ -883,7 +883,7 @@ fn restore_held_crons(rec: &mut AgentMove) {
 }
 
 /// The extension of what a move's gather left here (`<id>.carried`): read at the cleanup.
-pub(super) const CARRIED: &str = "carried";
+const CARRIED: &str = "carried";
 
 /// What the gather of the whole work tree left here ([`tree::Gathered`]).
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1513,18 +1513,6 @@ pub fn finish(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     }
 }
 
-/// Try the cleanup of move `id` again, which gave up and kept the session's old copy here: once
-/// for each start of the agent (a newer pooltime, or what was in the way is gone). It looks again
-/// at everything it would remove. Nothing to do once the owner removed the copy
-/// ([`super::Moves::sweep_kept`] says so).
-pub fn retry_kept(ctx: &Arc<MoveCtx>, id: &str) {
-    let there = |r: &AgentMove| r.kept && r.kept_job.as_deref().is_some_and(Path::is_dir);
-    if ctx.moves.get(id).is_some_and(|r| there(&r)) {
-        let (c, i) = (ctx.clone(), id.to_owned());
-        ctx.spawn(id, async move { finish_drive(&c, &i).await });
-    }
-}
-
 /// What the done source says: what the move left here, if anything.
 fn done_note(rec: &AgentMove) -> Option<String> {
     rec.warning.clone()
@@ -1539,9 +1527,6 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     };
     rec.step = MoveStep::CleaningUp;
     rec.error = None;
-    // Said again at the end, if this gives up (again).
-    rec.kept = false;
-    rec.kept_job = None;
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
@@ -1663,8 +1648,7 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         });
     }
     let _ = std::fs::remove_file(ctx.file(id, "pack"));
-    // A kept copy's next try needs the list.
-    if !rec.kept {
+    if rec.step == MoveStep::Done {
         let _ = std::fs::remove_file(ctx.file(id, CARRIED));
     }
     if let Err(e) = ctx.save(&mut rec) {
