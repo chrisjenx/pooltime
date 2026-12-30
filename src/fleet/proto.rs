@@ -1368,7 +1368,7 @@ pub struct MachineReport {
     /// The Claude Code profiles the agent serves, the default first. Empty from older agents.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<ProfileInfo>,
-    /// `heavy` (the default) or `light` (a laptop). `None` from older agents: heavy.
+    /// `heavy` (the default) or `light` (too little memory for builds). `None` from older agents: heavy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<MachineRole>,
     /// `local` (the machine the owner works at) or `remote`. `None` from older agents and

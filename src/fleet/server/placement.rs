@@ -571,7 +571,7 @@ fn explain(
 ///    goes to a light machine when there is no heavy one, however busy those are;
 /// 3. a machine under memory pressure only when every one is;
 /// 4. a light session ([`Work::Light`]) goes to a light machine while one has room (busy weight
-///    within capacity, no pressure);
+///    within capacity, no pressure), then to a heavy one with room;
 /// 5. a light project (weight 1 or less) takes 0.5 off a light machine with room;
 /// 6. a machine that has to clone the repo takes +0.1;
 /// 7. the lowest score wins; ties rotate. A winner over capacity still takes the session, with
@@ -717,8 +717,13 @@ fn choose_by_rules(
         })
         .collect();
     let with_room = |s: &Scored<'_>| light(s.c) && s.room;
-    if req.work == Work::Light && scored.iter().any(with_room) {
-        scored.retain(with_room);
+    if req.work == Work::Light {
+        if scored.iter().any(with_room) {
+            scored.retain(with_room);
+        } else if scored.iter().any(|s| s.room) {
+            // Full: elsewhere, also when its score is still the lowest.
+            scored.retain(|s| s.room);
+        }
     } else if !builds {
         for s in scored.iter_mut().filter(|s| with_room(s)) {
             s.score -= LIGHT_MACHINE_BONUS;
@@ -1338,6 +1343,14 @@ mod tests {
                 assert_eq!(on(&full, true).machine, "light-1", "one more fits");
                 run(&mut full, "pooltime", 1);
                 assert_eq!(on(&full, true).machine, "mini-a", "full");
+                // Also one that is otherwise quiet, next to a loaded mini with room.
+                full.load.load1 = Some(0.0);
+                full.load.mem_free = Some(0.9);
+                let mut loaded = mini();
+                loaded.load.load1 = Some(40.0);
+                let m = [("light-1", &full, true), ("mini-a", &loaded, true)];
+                let p = place_work(&m, repo, requested, Work::Light);
+                assert_eq!(p.machine, "mini-a", "full, but quiet");
 
                 let mut short = light.clone();
                 short.load.mem_pressure = Some(true);

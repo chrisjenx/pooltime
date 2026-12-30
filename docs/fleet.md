@@ -4704,7 +4704,7 @@ server's `config.toml`, by repo name or GitHub project:
 [fleet.weights]
 "mobile-app" = "heavy"            # 3
 "acme/route-planner" = "medium"      # 2 (a project without a weight is medium)
-pooltime = "light"                # 1; a number (above 0, at most 10) works too
+handbook = "light"                # 1; a number (above 0, at most 10) works too
 ```
 
 or with `pooltime server weights --set mobile-app=heavy` (`--clear NAME` removes one). A running
@@ -4737,7 +4737,7 @@ The lowest score wins, equal scores take turns, after these rules:
   candidate is.
 - **Light sessions** (automated ones, assistants, and those started as such) go to a
   [light machine](#a-light-machine) while one has room (busy weight within its capacity, no memory
-  pressure), whatever their project weighs.
+  pressure), whatever their project weighs, and then to another machine with room.
 - **Sessions that build** (of a medium or heavy project, or started as such) go to a `light`
   machine only when no `heavy` one can take them, however busy those are. This comes before the
   memory pressure rule.
@@ -4755,7 +4755,8 @@ There is no queue: when every machine is over capacity, the session still starts
 one, with a warning. A machine asked for (`@machine`, a machine picked in the app, or `Ctrl+O` for
 a repo it has) is always used when it is online, has the repo or can clone it, and can start sessions, with the same warning when it
 is over capacity or short of memory. `@remote` / `@local` keeps the machines at that location and
-applies the rules above among them (rule `location`).
+applies the rules above among them (rule `location`, or `light_preferred` for a light session on a
+light machine).
 
 **Why it went there.** Every placement says why, with the numbers it decided on:
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
@@ -4793,15 +4794,17 @@ pooltime agent mcp use on      # the fleet's MCP sign-ins: a light machine leave
 and restart its agent. For the fleet's [Bitwarden login](secrets.md), which a light machine doesn't
 take by default either, set `fleet_login = true` under `[secrets]` in its `agent.toml`.
 
-- **Set the capacity yourself.** Each light session counts 1 there, and only while it works. The
+- **Set the capacity yourself.** Each automated session and assistant counts 1 there, and only while it works or waits for
+  input. The
   capacity taken from the hardware is meant for builds and is 1 on a 16 GB machine, so it would
   be full at once. A session's process takes about 0.3 GB: 16 suits 16 GB.
 - **Which sessions are light:** those tagged [automated](#automated-sessions-fleet_tag), a project's
   assistant (a session whose live [board](#a-sessions-board) names sessions it looks after), and any
   started with `work: "light"` (`fleet_start`). An assistant has no board before it runs: start it
-  with `work: "light"`.
+  with `work: "light"`. That only picks the machine: a session that is neither tagged nor keeps a board
+  counts there as its project does once it runs.
 - **They go there while it has room.** When it is full, short of memory or down, they start on
-  another machine, by the usual rules. Those already running stay where they are; one on a machine
+  another machine; with every machine full, on the least bad one. Those already running stay where they are; one on a machine
   that went down is not started again elsewhere.
 - **A light session that has to build** does that on a building machine: it moves there
   (`fleet_move` with `work: "build"` and no `to`) or starts a session for it (`fleet_start` with

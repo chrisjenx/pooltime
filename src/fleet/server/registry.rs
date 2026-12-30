@@ -2597,6 +2597,27 @@ mod tests {
     }
 
     #[test]
+    fn running_light_sessions_take_little_of_a_light_machine() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut m = report(&["s1", "s2", "s3"]);
+        m.role = Some(crate::fleet::proto::MachineRole::Light);
+        for s in &mut m.sessions {
+            s.state = crate::fleet::proto::SessionState::Working;
+        }
+        r.report("light", m, t0);
+        let busy = |r: &mut Registry| {
+            let (at, light) = (Target::Machine("light"), placement::Work::Light);
+            let p = r.place_among("app", at, light, &["dispatch"], t0, &|_| true);
+            p.unwrap().busy
+        };
+        assert_eq!(busy(&mut r), 7.0, "three medium ones and the new one");
+        r.set_automated("s1", Some(Automated::default()));
+        r.set_automated("s2", Some(Automated::default()));
+        assert_eq!(busy(&mut r), 5.0);
+    }
+
+    #[test]
     fn automated_tagging_changes_the_snapshot_json() {
         let t0 = Instant::now();
         let mut r = Registry::new(Duration::from_secs(15));
