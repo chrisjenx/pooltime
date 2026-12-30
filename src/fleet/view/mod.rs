@@ -1183,15 +1183,12 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                     Vec::new()
                 };
                 if let Some(text) = error {
-                    for id in std::iter::once(&session_id).chain(&dropped) {
-                        app.change_failed(id);
-                    }
-                    app.set_status(text, true, now);
+                    let all = std::iter::once(&session_id).chain(&dropped);
+                    app.change_refused(all, text, now);
                 }
             }
             Msg::Failed { session_id, text } => {
-                app.change_failed(&session_id);
-                app.set_status(text, true, now);
+                app.change_refused([&session_id], text, now);
             }
             Msg::Dismissed {
                 session_id,

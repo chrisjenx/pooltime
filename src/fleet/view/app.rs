@@ -324,6 +324,45 @@ impl Awaited {
     }
 }
 
+/// Add the image at `path` to what is typed in `input`, whose images are `images`.
+fn put_image(input: &mut Input, images: &mut Vec<(u32, PathBuf)>, path: PathBuf) {
+    if input.is_empty() {
+        images.clear();
+    }
+    let id = images.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
+    images.push((id, path));
+    for c in format!("[Image #{id}] ").chars() {
+        input.insert(c);
+    }
+}
+
+/// The edit that `key` is, but for a character typed.
+pub(super) fn edit_op(key: KeyEvent) -> Option<fn(&mut Input)> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let word = ctrl || alt;
+    Some(match key.code {
+        KeyCode::Char('w') if ctrl => Input::delete_word_back,
+        KeyCode::Char('u') if ctrl => Input::delete_to_start,
+        KeyCode::Char('k') if ctrl => Input::delete_to_end,
+        KeyCode::Char('y') if ctrl => Input::yank,
+        KeyCode::Char('a') if ctrl => Input::home,
+        KeyCode::Char('e') if ctrl => Input::end,
+        KeyCode::Char('b') if alt => Input::word_left,
+        KeyCode::Char('f') if alt => Input::word_right,
+        KeyCode::Left if word => Input::word_left,
+        KeyCode::Right if word => Input::word_right,
+        KeyCode::Left => Input::left,
+        KeyCode::Right => Input::right,
+        KeyCode::Home => Input::home,
+        KeyCode::End => Input::end,
+        KeyCode::Backspace if word => Input::delete_word_back,
+        KeyCode::Backspace => Input::backspace,
+        KeyCode::Delete => Input::delete,
+        _ => return None,
+    })
+}
+
 /// Whether `at` was less than `window` before `now`.
 pub(super) fn within(at: Option<Instant>, now: Instant, window: Duration) -> bool {
     at.is_some_and(|at| now.duration_since(at) < window)
@@ -1679,7 +1718,11 @@ impl App {
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
         self.reply_left(now);
-        if self.reply_rest_paste(text, now) {
+        if self.reply_of_rest(now).is_some() {
+            match image_file(text) {
+                Some(path) => self.add_image(path, now),
+                None => self.reply_rest_paste(text, now),
+            }
             return Action::None;
         }
         if self.renaming.is_none() && self.ask_paste(text, now) {
@@ -1698,6 +1741,9 @@ impl App {
 
     /// Add the image at `path` to the prompt or reply being typed as `[Image #n]`.
     pub fn add_image(&mut self, path: PathBuf, now: Instant) {
+        if let Some((input, images)) = self.reply_of_rest(now) {
+            return put_image(input, images, path);
+        }
         if self.renaming.is_some() || self.finding {
             self.set_status("an image can only go in a prompt or a reply", true, now);
             return;
@@ -1711,14 +1757,7 @@ impl App {
         } else {
             (&mut self.input, &mut self.input_images)
         };
-        if input.is_empty() {
-            images.clear();
-        }
-        let id = images.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
-        images.push((id, path));
-        for c in format!("[Image #{id}] ").chars() {
-            input.insert(c);
-        }
+        put_image(input, images, path);
     }
 
     fn editing(&mut self) -> &mut Input {
@@ -1756,6 +1795,7 @@ impl App {
             .insert(s.info.session_id.clone(), (want, now));
         self.apply_pending(now);
         self.fix_selection();
+        self.reply_left(now);
         Action::Pin(s, want)
     }
 
@@ -1827,6 +1867,23 @@ impl App {
         self.reply_left(Instant::now());
     }
 
+    /// The fleet refused a change of these sessions, and why.
+    pub(super) fn change_refused<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a String>,
+        why: String,
+        now: Instant,
+    ) {
+        let before = self.reply_rest_on();
+        ids.into_iter().for_each(|id| self.change_failed(id));
+        // That may have moved the cursor off a reply being typed.
+        let text = match self.reply_rest_on() && !before {
+            true => format!("{why} · the reply you began is kept with its session"),
+            false => why,
+        };
+        self.set_status(text, true, now);
+    }
+
     fn toggle_collapse(&mut self) -> Action {
         if let Some(h) = self.selected_head() {
             if !self.collapsed.remove(&h.key) {
@@ -1840,6 +1897,9 @@ impl App {
     /// The mouse: hovering marks a row, the wheel moves the cursor, a click on a row opens it (or
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
+        if kind != MouseEventKind::Moved {
+            self.reply_rest_over();
+        }
         let action = self.mouse(kind, at, now);
         self.ask_sync();
         self.opened_other(&action);
@@ -2081,34 +2141,14 @@ impl App {
 
     /// Readline-style editing of the active field; `None` when `key` is not an edit.
     pub(super) fn edit_key(&mut self, key: KeyEvent) -> Option<Action> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let word = ctrl || alt;
-        let op: fn(&mut Input) = match key.code {
-            KeyCode::Char('w') if ctrl => Input::delete_word_back,
-            KeyCode::Char('u') if ctrl => Input::delete_to_start,
-            KeyCode::Char('k') if ctrl => Input::delete_to_end,
-            KeyCode::Char('y') if ctrl => Input::yank,
-            KeyCode::Char('a') if ctrl => Input::home,
-            KeyCode::Char('e') if ctrl => Input::end,
-            KeyCode::Char('b') if alt => Input::word_left,
-            KeyCode::Char('f') if alt => Input::word_right,
-            KeyCode::Left if word => Input::word_left,
-            KeyCode::Right if word => Input::word_right,
-            KeyCode::Left => Input::left,
-            KeyCode::Right => Input::right,
-            KeyCode::Home => Input::home,
-            KeyCode::End => Input::end,
-            KeyCode::Backspace if word => Input::delete_word_back,
-            KeyCode::Backspace => Input::backspace,
-            KeyCode::Delete => Input::delete,
-            KeyCode::Char(c) if !ctrl && !alt => {
-                self.editing().insert(c);
-                return Some(self.edited());
-            }
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match (key.code, edit_op(key)) {
+            (_, Some(op)) => op(self.editing()),
+            (KeyCode::Char(c), None) if plain => self.editing().insert(c),
             _ => return None,
-        };
-        op(self.editing());
+        }
         Some(self.edited())
     }
 

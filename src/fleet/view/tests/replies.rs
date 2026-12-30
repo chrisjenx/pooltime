@@ -274,14 +274,15 @@ fn whatever_moves_the_cursor_takes_no_reply_along() {
     let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
     let alt_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
     type Do<'a> = &'a dyn Fn(&mut App);
-    let ways: [(&str, Do, Do); 4] = [
+    let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let ways: [(&str, Do, Do); 5] = [
         (
             "a removal that is refused",
             &|a| {
                 a.handle_key(ctrl_x, Instant::now());
                 a.handle_key(ctrl_x, Instant::now());
             },
-            &|a| a.change_failed("cards"),
+            &|a| a.change_refused([&"cards".to_owned()], "no".into(), Instant::now()),
         ),
         ("a session that opens by itself", &|_| {}, &|a| {
             a.select(&RowId::Session("search".into()));
@@ -290,6 +291,17 @@ fn whatever_moves_the_cursor_takes_no_reply_along() {
         ("one that nobody told of", &|_| {}, &|a| {
             a.select(&RowId::Session("search".into()));
         }),
+        (
+            "a pin, with those folded",
+            &|a| {
+                let pinned = super::super::model::Group::Pinned;
+                a.collapsed
+                    .insert(super::super::model::GroupKey::State(pinned));
+            },
+            &|a| {
+                a.handle_key(ctrl_t, Instant::now());
+            },
+        ),
         (
             "a tag",
             &|a| {
@@ -313,7 +325,11 @@ fn whatever_moves_the_cursor_takes_no_reply_along() {
         types(&mut a, "!");
         assert_eq!(key(&mut a, KeyCode::Enter), Action::None, "{what}");
         assert!(!a.peek && a.input.is_empty(), "{what}");
-        assert!(a.status_now(Instant::now()).is_some(), "{what}");
+        let said = &a.status_now(Instant::now()).unwrap().text;
+        assert!(
+            said.contains("the reply you began is kept"),
+            "{what}: {said}"
+        );
         assert_eq!(a.replies_kept()[&of].text, "yes!", "{what}");
     }
 }
@@ -393,4 +409,73 @@ fn ctrl_y_brings_back_the_sessions_own() {
     key(&mut b, KeyCode::Char(' '));
     ctrl(&mut b, 'y');
     assert_eq!((on(&b), b.reply.text.as_str()), ("cards", "aaa"));
+}
+
+/// Edits and images go on in the reply whose box was closed, too; a click ends that.
+#[test]
+fn the_rest_of_a_reply_is_edited_as_ever() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let ctrl = |a: &mut App, c| {
+        let k = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        a.handle_key(k, Instant::now())
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let shot = dir.path().join("a.png");
+    std::fs::write(&shot, "x").unwrap();
+    let mut a = three();
+    types(&mut a, " yes do itt");
+    change(&mut a, |s| {
+        s.sessions.retain(|s| s.info.session_id != "cards")
+    });
+    ctrl(&mut a, 'w');
+    types(&mut a, "it now ");
+    a.paste(shot.to_str().unwrap(), Instant::now());
+    assert_eq!(ctrl(&mut a, 'v'), Action::PasteImage);
+    a.add_image("/b.png".into(), Instant::now());
+    let kept = a.replies_kept().remove("cards").unwrap();
+    assert_eq!(kept.text, "yes do it now [Image #1] [Image #2] ");
+    assert_eq!(kept.images, [(1, shot), (2, "/b.png".into())]);
+    assert!(!a.peek && a.input.is_empty());
+    let down = MouseEventKind::Down(MouseButton::Left);
+    a.handle_mouse(down, Pointer::Nothing, Instant::now());
+    types(&mut a, "new");
+    assert_eq!(a.input.text, "new");
+}
+
+#[test]
+fn ctrl_y_brings_back_the_right_image() {
+    let mut a = three();
+    for (id, image) in [("cards", "/a.png"), ("checkout", "/b.png")] {
+        go(&mut a, id);
+        key(&mut a, KeyCode::Char(' '));
+        a.add_image(image.into(), Instant::now());
+        key(&mut a, KeyCode::Esc);
+    }
+    go(&mut a, "search");
+    go(&mut a, "checkout");
+    key(&mut a, KeyCode::Char(' '));
+    let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    a.handle_key(y, Instant::now());
+    let kept = a.replies_kept().remove("checkout").unwrap();
+    assert_eq!(kept.text, "[Image #1] ");
+    assert_eq!(kept.images, [(1, "/b.png".into())]);
+}
+
+/// Two rows of one job, each with a reply: neither takes the other's place.
+#[test]
+fn a_reply_is_not_replaced_by_that_of_another_id() {
+    let mut a = three();
+    change(&mut a, |s| {
+        s.sessions[1].info.job_id = s.sessions[0].info.job_id.clone();
+    });
+    types(&mut a, " one");
+    go(&mut a, "checkout");
+    types(&mut a, "two");
+    go(&mut a, "search");
+    change(&mut a, |s| {
+        s.sessions.retain(|s| s.info.session_id != "cards")
+    });
+    let kept = a.replies_kept();
+    assert_eq!(kept["cards"].text, "one");
+    assert_eq!(kept["checkout"].text, "two");
 }
