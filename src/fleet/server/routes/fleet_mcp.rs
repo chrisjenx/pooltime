@@ -38,6 +38,7 @@ use crate::fleet::proto::{
 };
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::peers;
+use crate::fleet::server::placement::Work;
 use crate::fleet::server::FleetState;
 
 /// How long the pool may take to list its models.
@@ -90,7 +91,7 @@ async fn handle(
     };
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
     let result = match method {
-        "initialize" => initialize(&params),
+        "initialize" => initialize(&params, on_light_machine(&state, &caller)),
         "ping" => json!({}),
         "tools/list" => tools(),
         "tools/call" => {
@@ -131,7 +132,21 @@ async fn handle(
     Ok(Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response())
 }
 
-fn initialize(params: &Value) -> Value {
+/// Whether `caller` is a light machine: its sessions are told that they don't build there.
+fn on_light_machine(state: &FleetState, caller: &str) -> bool {
+    let reg = state.registry();
+    reg.report_of(caller).is_some_and(|r| {
+        super::super::placement::role(r) == crate::fleet::proto::MachineRole::Light
+    })
+}
+
+/// Added to the instructions of a session on a light machine.
+const ON_LIGHT: &str = " This session is on a light machine, with too little memory for builds: \
+    before you build, run tests or start an emulator, move to a building machine (fleet_move with \
+    `work: \"build\"` and no `to`) or start a session there for it (fleet_start with \
+    `work: \"build\"`).";
+
+fn initialize(params: &Value, light: bool) -> Value {
     let versions = crate::mcp::PROTOCOL_VERSIONS;
     let version = params["protocolVersion"]
         .as_str()
@@ -143,7 +158,11 @@ fn initialize(params: &Value) -> Value {
             "tools": { "listChanged": false },
         },
         "serverInfo": { "name": "pooltime-fleet", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "The pooltime fleet: fleet_machines lists the machines serving this \
+        "instructions": INSTRUCTIONS.to_owned() + if light { ON_LIGHT } else { "" },
+    })
+}
+
+const INSTRUCTIONS: &str = "The pooltime fleet: fleet_machines lists the machines serving this \
             Claude Code profile (role, load, whether they take starts); fleet_start starts a new \
             session in a project, where the user's setting says (a remote machine unless they \
             changed it) or on the machine you name. A started \
@@ -164,9 +183,7 @@ fn initialize(params: &Value) -> Value {
             question that another session's AskUserQuestion dialog has open, fleet_answer puts it \
             in that dialog; a SendMessage only waits behind it. Choose a started session's model \
             and effort for its job (fleet_start takes both), and step it down with fleet_tune once \
-            the hard part is over.",
-    })
-}
+            the hard part is over.";
 
 fn tools() -> Value {
     json!({ "tools": [
@@ -184,6 +201,7 @@ fn tools() -> Value {
                     "effort": { "type": "string", "enum": EFFORTS, "description": "How hard the model thinks (default: the profile's). Choose it for the job: lower for routine work, higher for hard problems" },
                     "folder": { "type": "boolean", "description": "Start with no project, in a new folder of the session's own (leave `project` out)" },
                     "automated": { "type": "boolean", "description": "Tag it automated (see fleet_tag): for a session you start on a schedule or for an outside event, not because the user asked for it" },
+                    "work": { "type": "string", "enum": WORKS, "description": "What it will do, for the machine picked: `build` when it will build, run tests or use an emulator (say so for an automated one too), `light` when it won't (an assistant, watching, passing on). Default: light for an automated session, else by its project" },
                     "started_by": { "type": "string", "description": "Your own session id ($CLAUDE_CODE_SESSION_ID): the new session is tagged automated when yours is" },
                 },
                 "required": ["prompt"],
@@ -214,6 +232,7 @@ fn tools() -> Value {
                     "to": { "type": "string", "description": "The machine to move to (see fleet_machines), or @remote / @local for any machine at that location. Leave it out to let the fleet pick the least loaded machine. An automated session goes only to a remote one" },
                     "session": { "type": "string", "description": "The session to move: its id, job id or exact name. This session's id is in $CLAUDE_CODE_SESSION_ID (run `echo $CLAUDE_CODE_SESSION_ID`)" },
                     "check": { "type": "boolean", "description": "Only check whether the move can go ahead (the repo, free disk, git and Claude Code on the target, the checkout here) and say what was found; nothing is moved and the turn goes on" },
+                    "work": { "type": "string", "enum": WORKS, "description": "What the session will do there, when `to` is left out or a location: `build` when it is about to build, run tests or use an emulator, `light` when it won't. Default: light for an automated session or an assistant, else by its project" },
                 },
                 "required": ["session"],
                 "additionalProperties": false,
@@ -303,6 +322,10 @@ async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
     }
+    let work = match work_arg(args) {
+        Ok(w) => w,
+        Err(e) => return tool_error(e),
+    };
     // Left out: the machine the fleet picks by load.
     let to = arg(args, "to").unwrap_or("");
     let Some(name) = arg(args, "session") else {
@@ -327,7 +350,7 @@ async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -
         );
     }
     if args.get("check").and_then(Value::as_bool) == Some(true) {
-        return match super::moves::start_move(state, &row.info.session_id, to, false, true) {
+        return match super::moves::start_move(state, &row.info.session_id, to, false, true, work) {
             Ok((id, _)) => match state.wait_check(&id).await {
                 Ok((rec, _guard)) => text(check_text(&shown, &rec), false),
                 Err(e) => tool_error(format!("can't check moving {shown}: {e}")),
@@ -335,10 +358,11 @@ async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -
             Err(e) => tool_error(format!("can't check moving {shown}: {}", e.1)),
         };
     }
-    let (id, to) = match super::moves::start_move(state, &row.info.session_id, to, false, false) {
-        Ok(started) => started,
-        Err(e) => return tool_error(format!("can't move {shown}: {}", e.1)),
-    };
+    let (id, to) =
+        match super::moves::start_move(state, &row.info.session_id, to, false, false, work) {
+            Ok(started) => started,
+            Err(e) => return tool_error(format!("can't move {shown}: {}", e.1)),
+        };
     // The check first: a session moving itself must hear when it can't, before it stops.
     // The guard is held until the reply is built: a caller gone before then aborts a move
     // still checking. After the check passed the start is sent and the move is on; the reply
@@ -478,6 +502,22 @@ fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 /// The placement target of an automated session: the user's own machine may go offline.
 pub(super) const REMOTE: &str = "@remote";
 
+/// The values `work` takes ([`Work`]).
+const WORKS: [&str; 2] = ["light", "build"];
+
+/// The `work` a tool was given, if any.
+fn work_arg(args: &Value) -> Result<Option<Work>, String> {
+    match args.get("work") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(w)) if w == "light" => Ok(Some(Work::Light)),
+        Some(Value::String(w)) if w == "build" => Ok(Some(Work::Build)),
+        Some(other) => Err(format!(
+            "`work` must be one of {}, not {other}",
+            WORKS.join(", ")
+        )),
+    }
+}
+
 /// The `effort` a tool was given, if any; anything but one of [`EFFORTS`] is refused.
 fn effort_arg(args: &Value) -> Result<Option<String>, String> {
     match args.get("effort") {
@@ -540,6 +580,10 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
     };
     let effort = match effort_arg(args) {
         Ok(e) => e,
+        Err(e) => return tool_error(e),
+    };
+    let work = match work_arg(args) {
+        Ok(w) => w,
         Err(e) => return tool_error(e),
     };
     let automated = args.get("automated").and_then(Value::as_bool) == Some(true)
@@ -615,6 +659,7 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         effort,
         profile: Some(profile.to_owned()),
         folder,
+        work,
         ..StartRequest::default()
     };
     let out = start_session(state, req, StartOrigin::Fleet { automated }).await;
@@ -2052,6 +2097,113 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn work_decides_between_a_light_and_a_building_machine() {
+        use crate::fleet::proto::MachineRole;
+        let light = |r: MachineReport| MachineReport {
+            role: Some(MachineRole::Light),
+            location: None,
+            ..r
+        };
+        let auto = json!({"automated": true});
+        for (args, light_up, on) in [
+            (auto.clone(), true, "light-1"),
+            (auto, false, "mini-1"),
+            (json!({"work": "light"}), true, "light-1"),
+            (json!({}), true, "mini-1"),
+            // Started by a light session, for a build.
+            (
+                json!({"started_by": "s-1111", "work": "build"}),
+                true,
+                "mini-1",
+            ),
+            (json!({"started_by": "s-1111"}), true, "light-1"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            let laptop = with_sessions(&state);
+            state.tag("s-1111", Some(Automated::default())).unwrap();
+            if light_up {
+                let r = light(own_machine());
+                state.registry().report("light-1", r, Instant::now());
+            }
+            let up: &[&str] = if light_up {
+                &["mini-1", "light-1"]
+            } else {
+                &["mini-1"]
+            };
+            let tasks: Vec<_> = up.iter().map(|m| answer(&state, m).0).collect();
+            let mut full = json!({"project": "acme/app", "prompt": "go"});
+            full.as_object_mut()
+                .unwrap()
+                .extend(args.as_object().unwrap().clone());
+            let r = call(&state, "personal", &laptop, full).await;
+            assert!(result_text(&r).contains(&format!("on {on}")), "{args}: {r}");
+            tasks.iter().for_each(|t| t.abort());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_light_session_moves_to_a_building_machine_to_build() {
+        use crate::fleet::proto::{MachineRole, SessionBoard};
+        // (tagged automated, an assistant, its `work`) and where it goes.
+        for (tagged, assistant, work, on) in [
+            (true, false, None, "light-2"),
+            (false, true, None, "light-2"),
+            (true, false, Some(Work::Build), "mini-2"),
+            (false, true, Some(Work::Build), "mini-2"),
+            (false, false, None, "mini-2"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            with_sessions(&state);
+            let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
+            s.cwd = "/Users/me/git/app".into();
+            s.board = assistant.then(|| SessionBoard {
+                live: true,
+                manages: vec!["s-2222".into()],
+                ..Default::default()
+            });
+            {
+                let mut reg = state.registry();
+                for (name, role) in [
+                    ("mini-1", MachineRole::Light),
+                    ("light-2", MachineRole::Light),
+                    ("mini-2", MachineRole::Heavy),
+                ] {
+                    let mut m = own_machine();
+                    m.location = None;
+                    m.role = Some(role);
+                    if name == "mini-1" {
+                        m.sessions = vec![s.clone()];
+                    }
+                    reg.report(name, m, Instant::now());
+                }
+            }
+            if tagged {
+                state.tag("s-1111", Some(Automated::default())).unwrap();
+            }
+            let to = super::super::moves::start_move(&state, "s-1111", "", false, false, work);
+            let to = to.map(|(_, to)| to).map_err(|e| e.1);
+            assert_eq!(to.as_deref(), Ok(on), "{tagged} {assistant} {work:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_session_on_a_light_machine_is_told_to_build_elsewhere() {
+        let told = |light| {
+            let r = initialize(&json!({}), light);
+            r["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("light machine")
+        };
+        assert!(told(true) && !told(false));
+        assert_eq!(work_arg(&json!({"work": "build"})), Ok(Some(Work::Build)));
+        assert_eq!(work_arg(&json!({})), Ok(None));
+        assert!(work_arg(&json!({"work": "heavy"})).is_err());
+    }
+
     /// The user's own machine, which can start and move sessions.
     fn own_machine() -> MachineReport {
         let caps = [
@@ -2156,7 +2308,7 @@ mod tests {
             reg.report("laptop", own_machine(), Instant::now());
         }
         let start = |to: &str| {
-            super::super::moves::start_move(&state, "s-1111", to, false, false)
+            super::super::moves::start_move(&state, "s-1111", to, false, false, None)
                 .map(|(_, to)| to)
                 .map_err(|e| e.1)
         };
@@ -2197,7 +2349,7 @@ mod tests {
         }
         state.tag("s-1111", Some(Automated::default())).unwrap();
         let start = |to: &str| {
-            super::super::moves::start_move(&state, "s-1111", to, false, false)
+            super::super::moves::start_move(&state, "s-1111", to, false, false, None)
                 .map(|(_, to)| to)
                 .map_err(|e| e.1)
         };
@@ -2219,7 +2371,7 @@ mod tests {
             reg.report("mini-1", m1, Instant::now());
             reg.report("laptop", own_machine(), Instant::now());
         }
-        let r = super::super::moves::start_move(&state, "s-1111", "", false, false);
+        let r = super::super::moves::start_move(&state, "s-1111", "", false, false, None);
         assert_eq!(r.map(|(_, to)| to).map_err(|e| e.1), Ok("laptop".into()));
     }
 
@@ -3740,8 +3892,9 @@ mod tests {
             reg.report("mini-2", m2, Instant::now());
         }
         // Nobody answers: the check runs until its caller goes away.
-        let (id, _) = super::super::moves::start_move(&state, "s-1111", "mini-2", false, false)
-            .unwrap_or_else(|e| panic!("{}", e.1));
+        let (id, _) =
+            super::super::moves::start_move(&state, "s-1111", "mini-2", false, false, None)
+                .unwrap_or_else(|e| panic!("{}", e.1));
         let waited =
             tokio::time::timeout(std::time::Duration::from_millis(200), state.wait_check(&id))
                 .await;
@@ -3758,8 +3911,9 @@ mod tests {
         assert!(state.registry().take_commands("mini-1").is_empty());
 
         // A wait that gives up says so, and aborts it too.
-        let (id, _) = super::super::moves::start_move(&state, "s-1111", "mini-2", false, false)
-            .unwrap_or_else(|e| panic!("{}", e.1));
+        let (id, _) =
+            super::super::moves::start_move(&state, "s-1111", "mini-2", false, false, None)
+                .unwrap_or_else(|e| panic!("{}", e.1));
         let Err(e) = state
             .wait_check_within(&id, std::time::Duration::from_millis(200))
             .await
@@ -3770,8 +3924,9 @@ mod tests {
         assert_eq!(state.moves().get(&id).unwrap().state, MoveStep::Aborted);
 
         // A check that passed: dropping its guard is too late, the move goes on.
-        let (id, _) = super::super::moves::start_move(&state, "s-1111", "mini-2", false, false)
-            .unwrap_or_else(|e| panic!("{}", e.1));
+        let (id, _) =
+            super::super::moves::start_move(&state, "s-1111", "mini-2", false, false, None)
+                .unwrap_or_else(|e| panic!("{}", e.1));
         let ev = |state: &Arc<FleetState>, ev| {
             state.move_event(&id, ev).unwrap();
         };
@@ -3824,8 +3979,9 @@ mod tests {
         // The usual 30 s tick: only the checks' own tick can end it in time.
         assert!(state.settings.move_timing.tick >= std::time::Duration::from_secs(30));
         state.start_move_ticks();
-        let (id, _) = super::super::moves::start_move(&state, "s-1111", "mini-2", false, false)
-            .unwrap_or_else(|e| panic!("{}", e.1));
+        let (id, _) =
+            super::super::moves::start_move(&state, "s-1111", "mini-2", false, false, None)
+                .unwrap_or_else(|e| panic!("{}", e.1));
         // The source went unanswered long ago, the target asked past its deadline.
         {
             let mut store = state.moves();
