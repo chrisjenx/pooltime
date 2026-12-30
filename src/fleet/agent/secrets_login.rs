@@ -179,8 +179,8 @@ pub fn settle(
     } else if !offered && st.state == "none" {
         // Not a fault: the owner may not have set one (yet). A machine with its own needs none.
         st.note = Some(
-            "to give it one: pooltime secrets share on a machine that has one, or pooltime \
-             secrets setup here"
+            "to give it one, run pooltime secrets share on a machine that has one, or pooltime \
+             secrets setup on this one"
                 .into(),
         );
     }

@@ -1646,13 +1646,13 @@ impl Engine {
                     .is_some_and(|r| scripts.contains(r));
                 if script {
                     problems.push(format!(
-                        "{} is only on {machine}, so a hook or the status line fails elsewhere: it seems to hold {kind} · take that out of the file and it syncs",
+                        "{}, which a hook or the status line runs, isn't sent from {machine} to the other machines: it seems to hold {kind} · take that out of the file to send it",
                         shown_path(&c.path)
                     ));
                     return false;
                 }
                 problems.push(format!(
-                    "{} is only on {machine}: it seems to hold {kind} · take that out of the file and it syncs",
+                    "{} isn't sent from {machine} to the other machines: it seems to hold {kind} · take that out of the file to send it",
                     shown_path(&c.path)
                 ));
                 return false;
@@ -1744,7 +1744,7 @@ impl Engine {
                 n => format!("{n} files"),
             };
             self.status.problems.push(format!(
-                "{files} deleted on {} are still on the other machines ({}) · delete them there too: {}",
+                "{files} deleted on {} are still on the other machines ({}) · if you meant to delete them everywhere: {}",
                 self.ctx.machine,
                 folders.join(", "),
                 self.confirm_command()
@@ -1909,6 +1909,11 @@ impl Engine {
 
     /// Save the state and finish the status of a pass.
     pub fn finish(&mut self, online: bool, error: Option<String>) {
+        // A person knows a file by `~`, and the home folder is the machine's own business.
+        let home = format!("{}/", self.ctx.home.display());
+        for p in &mut self.status.problems {
+            *p = p.replace(&home, "~/");
+        }
         self.status.online = online;
         self.status.error = error;
         if online {
@@ -2633,6 +2638,7 @@ fn root_of(path: &str) -> String {
 fn shown_path(path: &str) -> String {
     let (top, rest) = path.split_once('/').unwrap_or((path, ""));
     match top {
+        "config" if rest.is_empty() => "the profile's own files".to_owned(),
         "config" => rest.to_owned(),
         "mcp" => "MCP servers".to_owned(),
         "memory" | "repos" => {

@@ -1,7 +1,7 @@
 //! The machines screen: how busy each machine is, what its processor and memory go to, and its
 //! sessions, worktrees and recent cleanups.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -550,9 +550,9 @@ pub(super) fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'s
         .map(|m| m.name.chars().count())
         .max()
         .unwrap_or(0);
-    let mut said = HashSet::new();
+    let mut lost = lost_plugins(&app.snap.machines);
     for m in &app.snap.machines {
-        one_machine(app, m, (name_w, width), now_ms, &mut said, &mut out);
+        one_machine(app, m, (name_w, width), now_ms, &mut lost, &mut out);
         out.push(Line::raw(""));
     }
     out.pop();
@@ -626,13 +626,13 @@ fn update_text(u: &MachineUpdate) -> Option<(String, bool)> {
     }
 }
 
-/// `said`: the problems another machine above said already.
+/// `lost`: what is said once for the whole fleet, under the first machine it is about.
 fn one_machine(
     app: &App,
     m: &MachineInfo,
     (name_w, width): (usize, usize),
     now_ms: u64,
-    said: &mut HashSet<String>,
+    lost: &mut Option<String>,
     out: &mut Vec<Line<'static>>,
 ) {
     let (glyph, color) = if m.online {
@@ -740,7 +740,7 @@ fn one_machine(
         line.push_str(&format!(" · {scheduled} scheduled"));
     }
     out.push(Line::styled(line, grey()));
-    housekeeping(app, m, width, now_ms, said, out);
+    housekeeping(app, m, width, now_ms, lost, out);
     disk_lines(m, now_ms, width, out);
 }
 
@@ -750,7 +750,7 @@ fn housekeeping(
     m: &MachineInfo,
     width: usize,
     now_ms: u64,
-    said: &mut HashSet<String>,
+    lost: &mut Option<String>,
     out: &mut Vec<Line<'static>>,
 ) {
     let r = &m.resources;
@@ -790,7 +790,13 @@ fn housekeeping(
         ));
     }
     if let Some(sh) = &r.share {
-        share_lines(sh, width, said, out);
+        let local = app.local_machine() == Some(m.name.as_str());
+        share_lines(sh, local.then_some(&m.name), width, out);
+        if sh.online && !sh.lost_plugins.is_empty() {
+            if let Some(text) = lost.take() {
+                problem_lines(&text, &format!("{INDENT}  "), width, out);
+            }
+        }
     }
     if let Some(l) = &r.secrets_login {
         let (text, warn) = secrets_login_text(l);
@@ -913,11 +919,43 @@ pub(super) fn secrets_login_text(l: &crate::fleet::proto::SecretsLoginStatus) ->
 /// The most problems with the shared files said under one machine.
 const PROBLEMS_SHOWN: usize = 4;
 
-/// A machine's shared Claude files in a line, then what is wrong with them.
+/// The plugins that can't be installed on any machine, and the repos that want each.
+fn lost_plugins(machines: &[MachineInfo]) -> Option<String> {
+    let mut lost: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let shares = machines.iter().filter(|m| m.online);
+    let shares = shares.filter_map(|m| m.resources.share.as_ref().filter(|s| s.online));
+    for p in shares.flat_map(|s| &s.lost_plugins) {
+        let repos = lost.entry(&p.id).or_default();
+        repos.extend(p.repo.as_deref());
+    }
+    let what = match lost.len() {
+        0 => return None,
+        1 => "1 plugin can't be installed, as no machine knows its marketplace".to_owned(),
+        n => format!("{n} plugins can't be installed, as no machine knows their marketplaces"),
+    };
+    let each: Vec<String> = lost
+        .into_iter()
+        .map(|(id, repos)| match repos.is_empty() {
+            true => id.to_owned(),
+            false => {
+                let repos: Vec<&str> = repos.into_iter().collect();
+                format!("{id} (for {})", repos.join(", "))
+            }
+        })
+        .collect();
+    Some(format!(
+        "{what}: {} · add the marketplace to extraKnownMarketplaces in the profile's \
+         settings.json, or turn the plugin off in the project's .claude settings",
+        each.join(", ")
+    ))
+}
+
+/// A machine's shared Claude files in a line, then what is wrong with them. `local`: its name,
+/// when it is the one the view runs on.
 fn share_lines(
     sh: &crate::fleet::proto::ShareStatus,
+    local: Option<&String>,
     width: usize,
-    said: &mut HashSet<String>,
     out: &mut Vec<Line<'static>>,
 ) {
     if !sh.online {
@@ -949,18 +987,17 @@ fn share_lines(
     }
     let look = amber_if(!sh.conflicts.is_empty());
     out.push(Line::styled(format!("{INDENT}{text}"), look));
-    // What isn't about this machine alone, every machine reports in the same words.
-    let new: Vec<&String> = sh
-        .problems
-        .iter()
-        .filter(|p| said.insert(what_and_todo(p).0.to_owned()))
-        .collect();
     let under = format!("{INDENT}  ");
-    for p in new.iter().take(PROBLEMS_SHOWN) {
-        problem_lines(p, &under, width, out);
+    // A machine can't open a shell on itself through the fleet.
+    let ssh = local.map(|name| format!("pooltime ssh {name} -- "));
+    for p in sh.problems.iter().take(PROBLEMS_SHOWN) {
+        match &ssh {
+            Some(ssh) => problem_lines(&p.replace(ssh, ""), &under, width, out),
+            None => problem_lines(p, &under, width, out),
+        }
     }
-    if new.len() > PROBLEMS_SHOWN {
-        let more = new.len() - PROBLEMS_SHOWN;
+    if sh.problems.len() > PROBLEMS_SHOWN {
+        let more = sh.problems.len() - PROBLEMS_SHOWN;
         out.push(Line::styled(format!("{under}+ {more} more"), grey()));
     }
 }

@@ -2101,28 +2101,34 @@ fn with_share_problems(problems: [&[&str]; 3]) -> App {
 }
 
 #[test]
-fn a_problem_with_shared_files_is_said_whole_and_once() {
-    let gone = "53 files deleted on mini-1 are still on the other machines (app memory) · delete \
-                them there too: pooltime ssh mini-1 -- pooltime agent share --confirm-deletes";
-    let (a_, b_) = (
-        "the plugin voice can't be installed: no machine knows its marketplace acme · turn it off in app",
-        "the plugin voice can't be installed: no machine knows its marketplace acme · turn it off in web",
-    );
-    let a = with_share_problems([&[a_], &[gone, b_], &[b_]]);
+fn a_problem_with_shared_files_is_said_whole_under_its_machine() {
+    let gone = |on: &str| {
+        format!(
+            "53 files deleted on {on} are still on the other machines (app memory) · if you meant \
+             to delete them everywhere: pooltime ssh {on} -- pooltime agent share --confirm-deletes"
+        )
+    };
+    let (here, there, same) = (gone("laptop"), gone("mini-1"), "app MCP servers: not valid");
+    let a = with_share_problems([&[&here], &[&there, same], &[same]]);
     for width in [80, 100, 120, 200] {
         let page = machines_page(&a, width);
         let text = page.join("\n");
         assert!(!text.contains('…'), "{width}: {text}");
-        assert_eq!(text.matches("the plugin voice").count(), 1, "{text}");
-        assert_eq!(text.matches("53 files deleted").count(), 1, "{text}");
-        // The command is not cut or broken over two lines.
+        // Two machines may have the same problem; each says it.
+        assert_eq!(text.matches(same).count(), 2, "{text}");
+        // The command is whole on its line, and needs no shell on the machine the view is on.
         let command = "pooltime ssh mini-1 -- pooltime agent share --confirm-deletes";
         assert!(page.iter().any(|l| l.contains(command)), "{text}");
+        assert!(!text.contains("pooltime ssh laptop"), "{text}");
+        assert_eq!(
+            text.matches("pooltime agent share --confirm-deletes")
+                .count(),
+            2,
+            "{text}"
+        );
     }
-    // The heading says only what is so on every machine, and isn't amber for it.
     let page = machines_page(&a, 120);
-    let heads = page.iter().filter(|l| l.contains("claude files"));
-    for h in heads {
+    for h in page.iter().filter(|l| l.contains("claude files")) {
         assert_eq!(
             h,
             "    claude files shared via the fleet server · 551 files"
@@ -2132,6 +2138,38 @@ fn a_problem_with_shared_files_is_said_whole_and_once() {
     let many = ["a", "b", "c", "d", "e", "f"];
     let text = machines_page(&with_share_problems([&many, &[], &[]]), 100).join("\n");
     assert!(text.contains("      d\n      + 2 more"), "{text}");
+}
+
+#[test]
+fn a_plugin_no_machine_can_find_is_said_once_with_every_project_that_wants_it() {
+    use crate::fleet::proto::LostPlugin;
+    let mut a = with_share_problems([&[], &[], &[]]);
+    assert!(!machines_page(&a, 120).join("\n").contains("plugin"));
+    let mut snap = a.snap.clone();
+    let mut want = |machine: usize, id: &str, repo: Option<&str>| {
+        let share = snap.machines[machine].resources.share.as_mut().unwrap();
+        share.lost_plugins.push(LostPlugin {
+            id: id.into(),
+            repo: repo.map(str::to_owned),
+        });
+    };
+    want(1, "voice@acme", Some("web"));
+    want(2, "voice@acme", Some("app"));
+    want(2, "voice@acme", Some("web"));
+    want(2, "seo@acme", None);
+    a.set_snapshot(snap);
+    let page = machines_page(&a, 300);
+    let at: Vec<usize> = (0..page.len())
+        .filter(|i| page[*i].contains("can't be installed"))
+        .collect();
+    assert_eq!(at.len(), 1, "{page:?}");
+    assert!(page[at[0]].starts_with(
+        "      2 plugins can't be installed, as no machine knows their marketplaces: seo@acme, \
+         voice@acme (for app, web) · add the marketplace to"
+    ));
+    // Under the first machine that lacks one.
+    let machine = |name: &str| page.iter().position(|l| l.contains(name)).unwrap();
+    assert!(at[0] > machine("● mini-1") && at[0] < machine("● mini-2"));
 }
 
 #[test]

@@ -1061,7 +1061,7 @@ fn a_bundle_path_is_shown_as_a_person_knows_it() {
     for (path, shown) in [
         ("config/CLAUDE.md", "CLAUDE.md"),
         ("config/skills", "skills"),
-        ("config", ""),
+        ("config", "the profile's own files"),
         ("mcp/servers.json", "MCP servers"),
         ("memory/git__example.com__acme__my%5Fapp", "my_app memory"),
         (
@@ -1122,8 +1122,8 @@ fn many_deletions_or_an_emptied_folder_wait_for_a_confirmation() {
     assert_eq!(live(&f), before);
     assert!(
         problems.iter().any(|p| p
-            == "6 files deleted on laptop are still on the other machines (skills) · delete them \
-                there too: pooltime ssh laptop -- pooltime agent share --confirm-deletes"),
+            == "6 files deleted on laptop are still on the other machines (skills) · if you meant \
+                to delete them everywhere: pooltime ssh laptop -- pooltime agent share --confirm-deletes"),
         "{problems:?}"
     );
     // Confirmed: spread, and the confirmation is used up.
@@ -2007,8 +2007,9 @@ fn the_status_line_prior_and_the_scripts_it_and_hooks_run_reach_every_machine() 
     let problems = pass_loose(&f, &mut a);
     assert!(
         problems.len() == 1
-            && problems[0]
-                .starts_with("leaky.sh is only on laptop, so a hook or the status line fails"),
+            && problems[0].starts_with(
+                "leaky.sh, which a hook or the status line runs, isn't sent from laptop"
+            ),
         "{problems:?}"
     );
     let on_server = server_text(&f);

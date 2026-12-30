@@ -2173,9 +2173,9 @@ async fn share_loop(
                 };
                 install_missing_plugins(cli, &place, folders, &mut tried, &mut plugin_notes).await;
                 keep_own_plugin(cli, &mut tried).await;
-                st.problems.extend(unknown_markets(&plugin_notes));
+                st.lost_plugins = plugin_notes.values().cloned().collect();
             }
-            if let Some(st) = share_to_report(st, &cfg.machine, &mut sync_failing, Instant::now()) {
+            if let Some(st) = share_to_report(st, &mut sync_failing, Instant::now()) {
                 lock(tracker).set_share(st);
             }
         }
@@ -2264,10 +2264,16 @@ async fn sync_pass(
     let fail = |engine: &Arc<Mutex<super::sync::Engine>>, e: &anyhow::Error| {
         let why = if retry::refused(e).is_some_and(|r| r.status == reqwest::StatusCode::NOT_FOUND) {
             NO_CONFIG.to_owned()
+        } else if let Some(r) = retry::refused(e) {
+            format!("the fleet server answered {}", r.status.as_u16())
         } else {
-            format!("fleet server: {e:#}")
+            "the fleet server doesn't answer".to_owned()
         };
+        let raw = format!("{e:#}");
         let mut e = lock_any(engine);
+        if e.status.error.as_ref() != Some(&why) {
+            tracing::warn!("share: fleet server: {raw}");
+        }
         e.finish(false, Some(why));
         e.status.clone()
     };
@@ -2882,35 +2888,8 @@ struct PluginPlace<'a> {
     synced: Vec<PathBuf>,
 }
 
-/// The plugins no machine knows the marketplace of: `plugin@marketplace` and the repo that turns
-/// it on (`None`: the profile), by [`install_missing_plugins`]' own tag.
-type PluginNotes = std::collections::BTreeMap<String, (String, Option<String>)>;
-
-/// What the machines screen says of them, each plugin once. First the same words on every
-/// machine (the view says them once), then what to do.
-fn unknown_markets(notes: &PluginNotes) -> Vec<String> {
-    let mut plugins: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
-        Default::default();
-    for (id, repo) in notes.values() {
-        plugins.entry(id).or_default().extend(repo.as_deref());
-    }
-    plugins
-        .into_iter()
-        .map(|(id, repos)| {
-            let (plugin, market) = id.split_once('@').unwrap_or((id, ""));
-            let repos: Vec<&str> = repos.into_iter().collect();
-            let off = match repos.is_empty() {
-                true => String::new(),
-                false => format!(" in the .claude settings of {}", repos.join(", ")),
-            };
-            format!(
-                "the plugin {plugin} can't be installed: no machine knows its marketplace \
-                 {market} · add that to extraKnownMarketplaces in the profile's settings.json, \
-                 or turn the plugin off{off}"
-            )
-        })
-        .collect()
-}
+/// The plugins no machine knows the marketplace of, by [`install_missing_plugins`]' own tag.
+type PluginNotes = std::collections::BTreeMap<String, crate::fleet::proto::LostPlugin>;
 
 /// How long config sync may fail before the machines screen says so.
 const SYNC_TROUBLE_AFTER: Duration = Duration::from_secs(600);
@@ -2918,10 +2897,9 @@ const NO_CONFIG: &str = "the fleet server keeps no config: update pooltime on it
 
 /// What to report after a pass: `None` leaves the last status as it is. A pass that couldn't
 /// reach the server is over with the next one, 15 seconds later; `failing` keeps since when none
-/// got through. The error itself goes to the log.
+/// got through.
 fn share_to_report(
     mut st: crate::fleet::proto::ShareStatus,
-    machine: &str,
     failing: &mut Option<Instant>,
     now: Instant,
 ) -> Option<crate::fleet::proto::ShareStatus> {
@@ -2934,8 +2912,8 @@ fn share_to_report(
         return None;
     }
     st.error = Some(format!(
-        "not in step with the other machines, every try failed for over 10 minutes · find out \
-         why: pooltime ssh {machine} -- pooltime agent doctor"
+        "not in step with the other machines for over 10 minutes: {}; it keeps trying",
+        st.error.as_deref().unwrap_or("no try got through")
     ));
     Some(st)
 }
@@ -3003,6 +2981,18 @@ async fn install_missing_plugins(
             Some((scope, repo)) => format!("{id} ({scope} scope, {})", repo.display()),
         };
         still.insert(tag.clone());
+        let market = id
+            .split_once('@')
+            .map(|(_, m)| m.to_owned())
+            .unwrap_or_default();
+        // Found since: tried at once, and no longer said to be unknown.
+        if notes.contains_key(&tag)
+            && (super::sync::known_markets(&dir).contains(&market)
+                || super::sync::market_source(&dir, place.cache, &market).is_some())
+        {
+            notes.remove(&tag);
+            tried.remove(&tag);
+        }
         if tried
             .get(&tag)
             .is_some_and(|t| t.elapsed() < Duration::from_secs(3600))
@@ -3010,10 +3000,6 @@ async fn install_missing_plugins(
             continue;
         }
         tried.insert(tag.clone(), Instant::now());
-        let market = id
-            .split_once('@')
-            .map(|(_, m)| m.to_owned())
-            .unwrap_or_default();
         let repo = at.as_ref().map(|(_, r)| r.as_path());
         if !super::sync::known_markets(&dir).contains(&market) {
             match super::sync::market_source(&dir, place.cache, &market) {
@@ -3025,7 +3011,10 @@ async fn install_missing_plugins(
                 // while it stays missing.
                 None => {
                     let name = repo.and_then(Path::file_name);
-                    let note = (id.clone(), name.map(|n| n.to_string_lossy().into_owned()));
+                    let note = crate::fleet::proto::LostPlugin {
+                        id: id.clone(),
+                        repo: name.map(|n| n.to_string_lossy().into_owned()),
+                    };
                     if notes.insert(tag.clone(), note).is_none() {
                         tracing::warn!("share: plugin {tag}: no machine knows its marketplace");
                     }
@@ -5049,16 +5038,19 @@ mod tests {
             ..Default::default()
         };
         let (t0, mut failing) = (Instant::now(), None);
-        let raw = "fleet server: error sending request for url (https://fleet.example.com/x)";
+        let raw = "the fleet server answered 500";
         let mut at = |st: &ShareStatus, secs| {
             let now = t0 + Duration::from_secs(secs);
-            share_to_report(st.clone(), "mini-1", &mut failing, now)
+            share_to_report(st.clone(), &mut failing, now)
         };
         assert_eq!(at(&failed(raw), 0), None);
         assert_eq!(at(&failed(raw), 599), None);
         let told = at(&failed(raw), 600).unwrap().error.unwrap();
-        assert!(told.contains("pooltime ssh mini-1 -- pooltime agent doctor"));
-        assert!(!told.contains("http"), "{told}");
+        assert_eq!(
+            told,
+            "not in step with the other machines for over 10 minutes: the fleet server answered \
+             500; it keeps trying"
+        );
         // One that gets through starts the count again.
         assert_eq!(at(&fine, 615), Some(fine.clone()));
         assert_eq!(at(&failed(raw), 630), None);
@@ -5070,21 +5062,6 @@ mod tests {
             ..failed("share not mounted")
         };
         assert_eq!(at(&mounted, 660), Some(mounted.clone()));
-    }
-
-    #[test]
-    fn a_plugin_nobody_can_find_is_said_once_and_alike_on_every_machine() {
-        let notes = |repos: &[Option<&str>]| -> PluginNotes {
-            let note = |r: &Option<&str>| ("voice@acme".to_owned(), r.map(str::to_owned));
-            repos.iter().map(|r| (format!("{r:?}"), note(r))).collect()
-        };
-        let two = unknown_markets(&notes(&[Some("web"), Some("app"), None]));
-        assert_eq!(two.len(), 1, "{two:?}");
-        assert!(two[0].ends_with("turn the plugin off in the .claude settings of app, web"));
-        let one = unknown_markets(&notes(&[None]));
-        assert!(one[0].ends_with("turn the plugin off"), "{one:?}");
-        let what = |s: &str| s.split_once(" · ").unwrap().0.to_owned();
-        assert_eq!(what(&one[0]), what(&two[0]));
     }
 
     #[test]
