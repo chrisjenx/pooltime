@@ -28,6 +28,7 @@ pub mod peer_settings;
 pub mod peers;
 pub mod profiles;
 pub mod prompts;
+pub mod rename;
 pub mod replies;
 pub mod report;
 pub mod resources;
@@ -53,7 +54,7 @@ use anyhow::{bail, Context};
 use serde_json::Value;
 
 pub use config::AgentConfig;
-pub use runner::{run, run_launched};
+pub use runner::{run, run_launched, Ended};
 
 use super::join::redeem;
 use super::tls;

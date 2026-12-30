@@ -3827,6 +3827,10 @@ pub struct ReportAnswer {
     /// older servers, which ignore such a session's flag all the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automated: Vec<String>,
+    /// The machine's name: another than it reported once it was renamed, for its `agent.toml`.
+    /// Left out by older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// Which pooltime version a fleet's machines follow (`pooltime server update-policy`).
@@ -6819,6 +6823,7 @@ mod tests {
     #[test]
     fn report_answer_carries_machine_assistant() {
         let answer = ReportAnswer {
+            machine: Some("mini-1".into()),
             update: None,
             inference_relay: false,
             inference_relay_urls: Vec::new(),

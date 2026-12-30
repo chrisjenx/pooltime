@@ -468,12 +468,21 @@ async fn peer_command(
     })
 }
 
-/// Run until `shutdown` completes.
+/// Why the agent stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// It was told to.
+    Shutdown,
+    /// To start again under the machine's new name ([`super::rename`]).
+    Renamed,
+}
+
+/// Run until `shutdown` completes, or the agent has to start again.
 pub async fn run(
     cfg: AgentConfig,
     cli: ClaudeCli,
     shutdown: impl Future<Output = ()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Ended> {
     run_launched(cfg, cli, None, shutdown).await
 }
 
@@ -483,7 +492,7 @@ pub async fn run_launched(
     cli: ClaudeCli,
     launched: Option<Arc<super::launched::Launched>>,
     shutdown: impl Future<Output = ()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Ended> {
     let updates = Arc::new(super::update::Shared::launched_by(launched));
     // An update waits for the SSH connections in use.
     let link = Arc::new(Link::new(&cfg)?.with_shells(updates.shells().clone()));
@@ -605,8 +614,11 @@ pub async fn run_launched(
         prompts: cfg.prompts.answers.then(|| prompts_listed(&link)),
     };
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
+    let mut ended = Ended::Shutdown;
+    let state = state_dir(&cfg);
     tokio::select! {
         _ = shutdown => {}
+        _ = super::rename::taken_over(&cfg, &updates, &state) => ended = Ended::Renamed,
         _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone())) => {}
         _ = relay_task => {}
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
@@ -627,7 +639,7 @@ pub async fn run_launched(
         ) => {}
     }
     tracing::info!("agent stopped");
-    Ok(())
+    Ok(ended)
 }
 
 /// How often the profiles are looked at for pins an earlier pooltime wrote.
@@ -1284,7 +1296,10 @@ async fn report_loop(
                     let answer = post_report(link, &report).await;
                     updates.reported(answer.as_ref().map(|_| ()));
                     match answer {
-                        Ok((assistant, update, relays, automated)) => {
+                        Ok((assistant, update, relays, automated, name)) => {
+                            if let Some(name) = name {
+                                updates.name_heard(name);
+                            }
                             if let Some(ids) = automated {
                                 shell_checks.automated(ids);
                             }
@@ -3206,7 +3221,7 @@ async fn resource_loop(
 /// Post the report. The answer's assistant summary, when the server sends one (an older server,
 /// or the assistant being off, answers without a body, and a body that is not a summary counts as
 /// that too), the fleet's version target (none from an older server), whether the server relays
-/// inference, and the sessions it has tagged automated.
+/// inference, the sessions it has tagged automated, and what it calls this machine.
 async fn post_report(
     link: &Link,
     report: &MachineReport,
@@ -3215,6 +3230,7 @@ async fn post_report(
     super::update::Heard,
     Option<super::inference::Heard>,
     Option<Vec<String>>,
+    Option<String>,
 )> {
     let resp = link
         .send(
@@ -3232,6 +3248,7 @@ async fn post_report(
             super::update::Heard::Older,
             super::inference::answer_relays(status, &[]),
             Some(Vec::new()),
+            None,
         ));
     }
     // The report itself went through: a body that cannot be read is only "no summary", and says
@@ -3244,9 +3261,12 @@ async fn post_report(
                 heard,
                 super::inference::answer_relays(status, &body),
                 super::shell_waits::answer_automated(&body),
+                serde_json::from_slice::<crate::fleet::proto::ReportAnswer>(&body)
+                    .ok()
+                    .and_then(|a| a.machine),
             ))
         }
-        Err(_) => Ok((None, super::update::Heard::Unreadable, None, None)),
+        Err(_) => Ok((None, super::update::Heard::Unreadable, None, None, None)),
     }
 }
 

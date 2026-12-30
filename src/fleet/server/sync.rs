@@ -199,6 +199,27 @@ impl SyncStore {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Machine `old` is `new` now: its files, the secrets it gets and those it published.
+    pub fn rename_machine(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        super::rename::rename_rows(&tx, old, new)?;
+        for table in ["secrets", "secrets_login"] {
+            tx.execute(
+                &format!("UPDATE {table} SET source = ?2 WHERE source = ?1"),
+                [old, new],
+            )?;
+        }
+        tx.execute(
+            "UPDATE secrets
+             SET machines = trim(replace(',' || machines || ',', ',' || ?1 || ',', ',' || ?2 || ','), ',')
+             WHERE instr(',' || machines || ',', ',' || ?1 || ',') > 0",
+            [old, new],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Files of `profile` written after `since`, bodies included, oldest first: at most `limit`
     /// (0: [`PAGE_FILES`]) and about 16 MiB. With `more`, `seq` is the last file's and the
     /// rest comes from asking again since it.

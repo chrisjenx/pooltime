@@ -1268,6 +1268,32 @@ impl MoveStore {
             .collect()
     }
 
+    /// Whether a session is on its way to or from `machine`.
+    pub fn moving(&self, machine: &str) -> bool {
+        (self.moves.values()).any(|r| r.in_progress() && (r.from == machine || r.to == machine))
+    }
+
+    /// Machine `old` is `new` now, in every record.
+    pub fn rename_machine(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
+        let mut next = self.moves.clone();
+        let mut changed = false;
+        for r in next.values_mut() {
+            for name in [&mut r.from, &mut r.to]
+                .into_iter()
+                .chain(&mut r.not_checked)
+            {
+                if name == old {
+                    *name = new.to_owned();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.write(next)?;
+        }
+        Ok(())
+    }
+
     /// Moves not yet ended.
     pub fn active(&self) -> Vec<&MoveRecord> {
         self.moves.values().filter(|r| !r.ended()).collect()
@@ -1279,6 +1305,10 @@ impl MoveStore {
         let mut next = self.moves.clone();
         next.insert(rec.id.clone(), rec);
         retain(&mut next, now);
+        self.write(next)
+    }
+
+    fn write(&mut self, next: BTreeMap<String, MoveRecord>) -> anyhow::Result<()> {
         if let Some(path) = &self.path {
             if let Some(dir) = path.parent() {
                 crate::fleet::tls::create_private_dir(dir)?;

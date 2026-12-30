@@ -900,6 +900,44 @@ impl Registry {
         gone
     }
 
+    /// Machine `old` is `new` now: its sessions, queue and what waits for its answers go on.
+    pub fn rename_machine(&mut self, old: &str, new: &str, now: Instant) {
+        let renamed = |name: &mut String| {
+            if name == old {
+                *name = new.to_owned();
+            }
+        };
+        if let Some(mut e) = self.machines.remove(old) {
+            e.report.machine = new.to_owned();
+            self.machines.insert(new.to_owned(), e);
+        }
+        for p in self.pending.values_mut() {
+            renamed(&mut p.machine);
+        }
+        for (p, _) in self.placements.values_mut() {
+            renamed(&mut p.machine);
+        }
+        let label = crate::fleet::ssh::machine_label;
+        for s in self.ssh_sessions.values_mut() {
+            renamed(&mut s.machine);
+            if s.from == label(old) {
+                s.from = label(new);
+            }
+        }
+        self.recent.rename_machine(old, new);
+        self.version = self.version.wrapping_add(1);
+        self.sweep_peers(now);
+    }
+
+    /// The machines whose `[shell] allow_from` names machine `name`.
+    pub fn shells_only_from(&self, name: &str) -> Vec<String> {
+        self.machines
+            .iter()
+            .filter(|(_, e)| e.report.ssh_allow_from.iter().any(|a| a == name))
+            .map(|(m, _)| m.clone())
+            .collect()
+    }
+
     /// Bumped by every change a snapshot can show.
     pub fn version(&self) -> u64 {
         self.version

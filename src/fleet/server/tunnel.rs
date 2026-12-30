@@ -365,6 +365,19 @@ impl Tunnels {
         self.map.remove(id);
     }
 
+    /// Machine `old` is `new` now: what is open to it and from it stays open.
+    pub fn rename_machine(&mut self, old: &str, new: &str) {
+        use crate::fleet::ssh::machine_label;
+        for t in self.map.values_mut() {
+            if t.machine == old {
+                t.machine = new.to_owned();
+            }
+            if matches!(t.kind, Kind::Ssh) && t.view == machine_label(old) {
+                t.view = machine_label(new);
+            }
+        }
+    }
+
     /// Close every pairing (port tunnel, attach stream, SSH connection) whose machine or asker
     /// lost its token: unused grants go, connected ones are told to close. How many.
     pub fn close_revoked(&mut self, live: &LiveNames) -> usize {

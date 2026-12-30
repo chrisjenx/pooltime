@@ -1003,6 +1003,19 @@ impl Client {
             .await
     }
 
+    /// `POST /machines/{machine}/rename` (an admin view): what is left to do by hand.
+    pub async fn rename_machine(&self, machine: &str, to: &str) -> anyhow::Result<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Renamed {
+            left: Vec<String>,
+        }
+        let path = format!("/machines/{}/rename", crate::cli::client::seg(machine));
+        let r: Renamed = self
+            .write(reqwest::Method::POST, &path, Some(json!({ "to": to })))
+            .await?;
+        Ok(r.left)
+    }
+
     /// `POST /start-on`: where sessions that name no machine start from now on.
     pub async fn set_start_on(&self, on: crate::fleet::proto::StartOn) -> anyhow::Result<()> {
         let _: Value = self

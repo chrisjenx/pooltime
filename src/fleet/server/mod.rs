@@ -16,6 +16,7 @@ pub mod placement;
 pub mod push;
 pub mod registry;
 pub mod remote_update;
+pub mod rename;
 pub mod rollout;
 pub mod routes;
 pub mod ssh;
@@ -601,7 +602,7 @@ impl FleetState {
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
         registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
         registry.advertise(crate::fleet::proto::server_capability::PROMPT_ANSWERS);
-        Arc::new(FleetState {
+        let state = Arc::new(FleetState {
             rollout: Mutex::new(rollout),
             started: Instant::now(),
             remote_update,
@@ -633,7 +634,9 @@ impl FleetState {
             #[cfg(test)]
             peer_clock: Mutex::new(None),
             fleet_starts: Mutex::default(),
-        })
+        });
+        state.finish_renames();
+        state
     }
 
     /// The time the peer-send limiter reads: `now`, but in a test that holds the clock, that one.
