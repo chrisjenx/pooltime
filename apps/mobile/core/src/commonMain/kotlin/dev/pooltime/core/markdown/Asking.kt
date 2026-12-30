@@ -67,10 +67,11 @@ private fun sentences(text: String): List<IntRange> {
         val c = text[i++]
         if (c !in END) continue
         while (i < end && (text[i] in END || text[i] in CLOSERS)) i++
+        val bare = text[i - 1] in QUESTION
         var next = i
         while (next < end && text[next].isWhitespace()) next++
-        // The next begins with a space and no small letter.
-        val ends = c in WIDE_END || i == end || (next > i && !text[next].isLowerCase())
+        // The next begins with a space, and with no small letter but after a question mark ("Is it? iOS is").
+        val ends = c in WIDE_END || i == end || (next > i && (bare || !text[next].isLowerCase()))
         val word = text.substring(start, i).takeLastWhile { !it.isWhitespace() }.trimStart('(', '"', '\'')
         if (!ends || (c == '.' && i < end && word.lowercase() in SHORT)) continue
         out += start until i
@@ -88,11 +89,11 @@ private fun asks(text: String, r: IntRange): Boolean {
     val open = ArrayDeque<Char>()
     var before = ' '
     body.forEachIndexed { i, c ->
-        // One in a word is no quote.
+        // One in or after a word opens no quote (`5" wide`).
         val inWord = c == '\'' && body.getOrNull(i + 1)?.isLetterOrDigit() == true
         when {
             open.lastOrNull() == c && !inWord -> open.removeLast()
-            c == '"' || (c == '\'' && !before.isLetterOrDigit()) -> open.addLast(c)
+            (c == '"' || c == '\'') && !before.isLetterOrDigit() -> open.addLast(c)
             c == '„' -> open.addLast('“')
             c == '“' -> open.addLast('”')
             c == '‘' -> open.addLast('’')

@@ -165,7 +165,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
     // Under a picture the field shows once asked for: the picture needs the room.
     var writing by key(viewer) { rememberSaveable { mutableStateOf(!viewer) } }
     if (viewer && hidden) {
-        FoldedRow("${ui.name} is asking", q.text, "Show the answers") { hidden = false }
+        FoldedRow("${ui.name} is asking", withoutMarks(q.text), "Show the answers") { hidden = false }
         return
     }
     if (viewer && !typing) {

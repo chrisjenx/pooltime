@@ -1,5 +1,6 @@
 package dev.pooltime.core
 
+import dev.pooltime.core.board.BoardInfo
 import dev.pooltime.core.board.FileAt
 import dev.pooltime.core.board.questionFile
 import dev.pooltime.core.markdown.MdBlock
@@ -45,6 +46,9 @@ class AskingTest {
             "Run this?\n```\nwhat?\n```" to "Run this?",
             "Is it today's one? Fine." to "Is it today's one?",
             "See https://a.example/x?b=c now. Is it fine? Yes." to "Is it fine?",
+            "The 5\" card is done. Shall I merge it?" to "Shall I merge it?",
+            "It works. Shall I merge it? iOS is ready. Android too." to "Shall I merge it?",
+            "Say so. Is \"why?\" fine or not?" to "Is \"why?\" fine or not?",
             // The only one, whatever it ends in.
             "Pick a name" to "Pick a name",
         )) assertEquals(want, ask(text), text)
@@ -69,6 +73,13 @@ class AskingTest {
         assertEquals(FileAt("mini-2", "~/a.png", "asker"), questionFile("~/a.png", keeper, asker))
         // The keeper's own, beside the asker's work tree.
         assertEquals(FileAt("mini-1", "/home/user/git/shop/docs/a.png", "keeper"), questionFile("/home/user/git/shop/docs/a.png", keeper, asker))
+        assertEquals("mini-1", questionFile("/home/user/git/shop/docs/a.png", keeper, asker.copy(projectDir = keeper.cwd))?.machine)
+        // Beside its board.
+        val kept = keeper.copy(board = BoardInfo(path = "/home/user/.claude/jobs/k/tmp/board.json"))
+        assertEquals("mini-1", questionFile("/home/user/.claude/jobs/k/tmp/a.html", kept, asker)?.machine)
+        // The asker went into a folder of its work tree, or out of it.
+        assertEquals("mini-2", questionFile(its, keeper, asker.copy(cwd = asker.cwd + "/apps"))?.machine)
+        assertEquals("mini-2", questionFile(its, keeper, asker.copy(cwd = "/home/user"))?.machine)
         // Both in the same folder.
         assertEquals("mini-2", questionFile("/home/user/git/shop/a.png", keeper, asker.copy(cwd = keeper.cwd))?.machine)
         assertEquals(FileAt("mini-1", its, "keeper"), questionFile(its, keeper, null))
