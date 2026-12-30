@@ -3384,15 +3384,9 @@ async fn a_move_carries_nothing_from_outside_the_checkout() {
         assert!(super::pack::allowed(&p), "{}", p.display());
         let name = p.to_string_lossy();
         assert!(
-            ![
-                "app-state",
-                "app.env",
-                "MEMORY.md",
-                "house.md",
-                "notes.txt"
-            ]
-            .iter()
-            .any(|n| name.contains(n)),
+            !["app-state", "app.env", "MEMORY.md", "house.md", "notes.txt"]
+                .iter()
+                .any(|n| name.contains(n)),
             "{name}"
         );
     }

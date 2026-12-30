@@ -1394,9 +1394,7 @@ esac
             "{out}"
         );
         assert!(
-            out.contains(
-                "HAVE_IT (from ~/.app.env) is in Deploy already, with a different value"
-            ),
+            out.contains("HAVE_IT (from ~/.app.env) is in Deploy already, with a different value"),
             "{out}"
         );
         assert!(!out.contains("old") && !out.contains("\"x\""), "{out}");
