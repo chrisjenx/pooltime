@@ -978,6 +978,10 @@ pub(crate) struct StartRequest {
     /// `claude --bg --effort`; only machines listing [`capability::SESSION_MODEL`] take it.
     #[serde(default)]
     pub(crate) effort: Option<String>,
+    /// What it will do (`light` or `build`); absent: `light` for an automated one, else as its
+    /// project's weight says.
+    #[serde(default)]
+    pub(crate) work: Option<super::placement::Work>,
 }
 
 /// Who asks for a new session, which decides where it may go.
@@ -1064,6 +1068,10 @@ pub(crate) async fn start_session(
         super::placement::Target::Auto => state.registry().default_target(),
         named => named,
     };
+    let work = req.work.unwrap_or(match origin {
+        StartOrigin::Fleet { automated: true } => super::placement::Work::Light,
+        _ => super::placement::Work::ByProject,
+    });
     let named = matches!(target, super::placement::Target::Machine(_));
     let repo = if req.folder {
         super::placement::FOLDER
@@ -1107,7 +1115,7 @@ pub(crate) async fn start_session(
             let mut reg = state.registry();
             let now = Instant::now();
             let usable = |r: &MachineReport| allowed(r) && (failed.is_none() || has_repo(r));
-            let placed = match reg.place_among(repo, target, &needs, now, &usable) {
+            let placed = match reg.place_among(repo, target, work, &needs, now, &usable) {
                 Ok(p) => p,
                 Err(e) => return failed.ok_or_else(|| e.into()),
             };

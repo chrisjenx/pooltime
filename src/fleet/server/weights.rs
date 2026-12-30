@@ -281,8 +281,13 @@ pub fn project_key(
 }
 
 /// What `r`'s working sessions cost now: the machine's utilization (the larger of CPU load per
-/// core and memory used) times its capacity, split among them by their current weights.
-pub fn samples(weights: &Weights, r: &MachineReport) -> Vec<Sample> {
+/// core and memory used) times its capacity, split among them by their current weights. The light
+/// ones on a light machine (`is_light`) take their share, but say nothing of their projects.
+pub fn samples(
+    weights: &Weights,
+    r: &MachineReport,
+    is_light: &dyn Fn(&crate::fleet::proto::SessionInfo) -> bool,
+) -> Vec<Sample> {
     let active: Vec<_> = r
         .sessions
         .iter()
@@ -306,12 +311,15 @@ pub fn samples(weights: &Weights, r: &MachineReport) -> Vec<Sample> {
     let total_units = util * placement::capacity(r);
     let ws: Vec<f64> = active
         .iter()
-        .map(|s| placement::session_weight(weights, r, s))
+        .map(|s| placement::session_weight(weights, r, s, is_light(s)))
         .collect();
     let sum: f64 = ws.iter().sum();
     active
         .iter()
         .zip(ws)
+        .filter(|(s, _)| {
+            placement::role(r) != crate::fleet::proto::MachineRole::Light || !is_light(s)
+        })
         .filter_map(|(s, w)| {
             Some(Sample {
                 project: project_key(weights, r, s)?,
@@ -648,7 +656,7 @@ mod tests {
         let w = Weights::from([("app".into(), 3.0)]);
         // Load 6/12 (0.5) beats memory used (0.25): 6 units among a heavy and a medium session.
         let r = machine(6.0, 0.75, &[("s1", "app"), ("s2", "web")]);
-        let got = samples(&w, &r);
+        let got = samples(&w, &r, &|_| false);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].project, "app");
         assert!((got[0].cost - 3.6).abs() < 1e-9, "{got:?}");
@@ -659,12 +667,19 @@ mod tests {
         assert!((got[1].cost - 2.4).abs() < 1e-9);
         // Keyed as configured: by GitHub project.
         let w = Weights::from([("acme/web".into(), 1.0)]);
-        assert_eq!(samples(&w, &r)[1].project, "acme/web");
+        assert_eq!(samples(&w, &r, &|_| false)[1].project, "acme/web");
+        // A light session says nothing of its project on a light machine, where it doesn't build.
+        let light = |s: &SessionInfo| s.session_id == "s1";
+        assert_eq!(samples(&w, &r, &light).len(), 2);
+        let mut small = r.clone();
+        small.role = Some(crate::fleet::proto::MachineRole::Light);
+        let got = samples(&w, &small, &light);
+        assert_eq!((got.len(), got[0].session_id.as_str()), (1, "s2"));
         // Nothing working, or no load reading: no samples.
-        assert!(samples(&w, &machine(6.0, 0.5, &[])).is_empty());
+        assert!(samples(&w, &machine(6.0, 0.5, &[]), &|_| false).is_empty());
         let mut unknown = machine(6.0, 0.5, &[("s1", "app")]);
         unknown.load.load1 = None;
-        assert!(samples(&w, &unknown).is_empty());
+        assert!(samples(&w, &unknown, &|_| false).is_empty());
     }
 
     #[test]

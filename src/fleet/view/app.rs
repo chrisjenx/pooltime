@@ -20,7 +20,7 @@ use crate::fleet::proto::{
     Placement, SessionInfo, SessionState, Snapshot, StartOn,
 };
 use crate::fleet::server::placement::{
-    choose, default_target, parse_target, Candidate, PlacementError, Request, Target, Weights,
+    choose, default_target, parse_target, Candidate, PlacementError, Request, Target, Weights, Work,
 };
 use crate::fleet::server::registry::named;
 use crate::util::now_ms;
@@ -3582,6 +3582,8 @@ impl App {
                 repo,
                 requested,
                 weights: &Weights::new(),
+                work: Work::ByProject,
+                is_light: &|s| s.automated.is_some(),
                 round_robin: 0,
             },
         )
@@ -3799,7 +3801,7 @@ impl App {
     fn move_choices(&self, s: &FleetSession) -> Vec<MoveChoice> {
         use crate::fleet::proto::{effective_location, MachineLocation};
         use crate::fleet::server::placement::{
-            self as placement, choose, Candidate, Request, Target, Weights,
+            self as placement, choose, Candidate, Request, Target, Weights, Work,
         };
         let reports = self.machine_reports();
         // The repo as the server keys it for the move (its GitHub project, else its name).
@@ -3827,6 +3829,10 @@ impl App {
             .collect();
         // The view doesn't know the server's project weights: every project counts as medium.
         let weights = Weights::new();
+        let work = match s.info.automated {
+            Some(_) => Work::Light,
+            None => Work::ByProject,
+        };
         let place = |requested| {
             repo.as_deref().map(|repo| {
                 choose(
@@ -3835,6 +3841,8 @@ impl App {
                         repo,
                         requested,
                         weights: &weights,
+                        work,
+                        is_light: &|s| s.automated.is_some(),
                         round_robin: 0,
                     },
                 )

@@ -964,6 +964,13 @@ impl Registry {
         self.automated.get(session_id)
     }
 
+    /// Whether `s` (as its machine reported it) needs little of its machine: it is tagged
+    /// automated, or an assistant, whose live board names the sessions it looks after.
+    pub fn is_light(&self, s: &SessionInfo) -> bool {
+        let assistant = |b: &crate::fleet::proto::SessionBoard| b.live && !b.manages.is_empty();
+        self.automated.contains_key(&s.session_id) || s.board.as_ref().is_some_and(assistant)
+    }
+
     /// The sessions tagged automated that `machine` reported last.
     pub fn automated_on(&self, machine: &str) -> Vec<String> {
         let sessions = self.report_of(machine).map_or(&[][..], |r| &r.sessions);
@@ -1835,7 +1842,14 @@ impl Registry {
         needs: &str,
         now: Instant,
     ) -> Result<Placement, PlacementError> {
-        self.place_among(repo, requested, &[needs], now, &|_| true)
+        self.place_among(
+            repo,
+            requested,
+            placement::Work::ByProject,
+            &[needs],
+            now,
+            &|_| true,
+        )
     }
 
     /// [`Registry::place`] among the machines `allowed` passes only (a forced one too: one it
@@ -1844,6 +1858,7 @@ impl Registry {
         &mut self,
         repo: &str,
         requested: placement::Target<'_>,
+        work: placement::Work,
         needs: &[&str],
         now: Instant,
         allowed: &dyn Fn(&MachineReport) -> bool,
@@ -1879,6 +1894,8 @@ impl Registry {
                 repo,
                 requested,
                 weights: &self.weights,
+                work,
+                is_light: &|s| self.is_light(s),
                 round_robin: self.round_robin,
             },
         )?;
@@ -2765,6 +2782,46 @@ mod tests {
             r.snapshot(late).offline_sessions[0].info.automated,
             Some(tag)
         );
+    }
+
+    #[test]
+    fn automated_sessions_and_assistants_are_light() {
+        let mut r = Registry::new(Duration::from_secs(15));
+        let board = |live, manages: &[&str]| SessionInfo {
+            session_id: "s1".into(),
+            board: Some(crate::fleet::proto::SessionBoard {
+                live,
+                manages: manages.iter().map(|m| (*m).to_owned()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(r.is_light(&board(true, &["s2"])));
+        assert!(!r.is_light(&board(false, &["s2"])), "nobody keeps it now");
+        assert!(!r.is_light(&board(true, &[])), "it looks after nobody");
+        r.set_automated("s1", Some(Automated::default()));
+        assert!(r.is_light(&board(false, &[])));
+    }
+
+    #[test]
+    fn running_light_sessions_take_little_of_a_light_machine() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut m = report(&["s1", "s2", "s3"]);
+        m.role = Some(crate::fleet::proto::MachineRole::Light);
+        for s in &mut m.sessions {
+            s.state = crate::fleet::proto::SessionState::Working;
+        }
+        r.report("light", m, t0);
+        let busy = |r: &mut Registry| {
+            let (at, light) = (Target::Machine("light"), placement::Work::Light);
+            let p = r.place_among("app", at, light, &["dispatch"], t0, &|_| true);
+            p.unwrap().busy
+        };
+        assert_eq!(busy(&mut r), 7.0, "three medium ones and the new one");
+        r.set_automated("s1", Some(Automated::default()));
+        r.set_automated("s2", Some(Automated::default()));
+        assert_eq!(busy(&mut r), 5.0);
     }
 
     #[test]

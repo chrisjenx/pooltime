@@ -584,7 +584,7 @@ data class MachineInfo(
     @SerialName("pooltime_version") val pooltimeVersion: String? = null,
     /** The profiles its agent serves, the default first; empty from older agents and servers. */
     val profiles: List<ProfileInfo> = emptyList(),
-    /** `heavy` or `light` (placement keeps heavy projects off light machines); null from older agents. */
+    /** `heavy` or `light` (placement keeps sessions that build off light machines); null from older agents. */
     val role: String? = null,
     /** How many weighted sessions it takes before it counts as busy; null from older agents. */
     val capacity: Int? = null,
