@@ -5288,6 +5288,25 @@ simulators, worktrees, conversations, ...), including what it never deletes, and
 fleet server (`disk_use` in the machine's resources). The machines screen and the phone app show it
 while less than half of the disk is free.
 
+#### Cleanup times from the fleet server
+
+A machine that needs its disk back sooner than others, as it also runs CI, say, can get shorter times from the
+fleet server, without touching its `agent.toml`:
+
+```sh
+# on the fleet server's host
+pooltime server cleanup mini-a --set unclaimed_hours=1,worktree_idle_hours=4,build_output_hours=12,old_days=1
+pooltime server cleanup                      # every machine that has times set here
+pooltime server cleanup mini-a --clear all   # back to its agent.toml
+```
+
+They are `[fleet.machines."mini-a".cleanup]` in the server's `config.toml`, which a running server reads again.
+The agent takes them from the answer to its next report, within seconds, and its next pass uses them. They stand
+for the keys of the same name in its own `[cleanup]`, and hold while the server is away and over the agent's
+restarts (`~/.pooltime/fleet/cleanup-times.json`). Only these four can be set there, from 1 up: whether cleanup runs, and
+which cleaners, stays the machine's own setting. An agent older than this ignores them.
+`pooltime agent cleanup --dry-run` on the machine says which times the server set and what would go.
+
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
 2 minutes after a session moved to the machine or away from it (with 10 minutes between two passes),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of

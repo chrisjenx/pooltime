@@ -3831,6 +3831,89 @@ pub struct ReportAnswer {
     /// older servers, which ignore such a session's flag all the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automated: Vec<String>,
+    /// This machine's cleanup times, where the server sets any. Left out by older servers.
+    #[serde(default, skip_serializing_if = "CleanupTimes::is_empty")]
+    pub cleanup: CleanupTimes,
+}
+
+/// Cleanup times the fleet server sets for one machine (`[fleet.machines."NAME".cleanup]` in its
+/// `config.toml`). Each stands for the key of the same name in the machine's own `[cleanup]`;
+/// what isn't set here is as it is there. Only how long, never whether cleanup runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CleanupTimes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unclaimed_hours: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_idle_hours: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_output_hours: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_days: Option<u64>,
+}
+
+impl CleanupTimes {
+    pub const KEYS: [&'static str; 4] = [
+        "unclaimed_hours",
+        "worktree_idle_hours",
+        "build_output_hours",
+        "old_days",
+    ];
+    /// The longest time that can be set: a year, in hours.
+    pub const MAX: u64 = 365 * 24;
+
+    pub fn is_empty(&self) -> bool {
+        *self == CleanupTimes::default()
+    }
+
+    fn slot(&mut self, key: &str) -> Option<&mut Option<u64>> {
+        match key {
+            "unclaimed_hours" => Some(&mut self.unclaimed_hours),
+            "worktree_idle_hours" => Some(&mut self.worktree_idle_hours),
+            "build_output_hours" => Some(&mut self.build_output_hours),
+            "old_days" => Some(&mut self.old_days),
+            _ => None,
+        }
+    }
+
+    /// Set `key`, or with `None` leave it to the machine again.
+    pub fn set(&mut self, key: &str, value: Option<u64>) -> Result<(), String> {
+        if value.is_some_and(|v| !(1..=Self::MAX).contains(&v)) {
+            return Err(format!("{key} must be from 1 to {}", Self::MAX));
+        }
+        let slot = self
+            .slot(key)
+            .ok_or_else(|| format!("{key} can't be set here, only {}", Self::KEYS.join(", ")))?;
+        *slot = value;
+        Ok(())
+    }
+
+    /// The times that are set, by key.
+    pub fn list(mut self) -> Vec<(&'static str, u64)> {
+        let value = |k: &&'static str| Some((*k, (*self.slot(k)?)?));
+        Self::KEYS.iter().filter_map(value).collect()
+    }
+
+    /// Without what can't be meant: 0 would delete at once, a huge number never.
+    pub fn valid(mut self) -> CleanupTimes {
+        for key in Self::KEYS {
+            if let Some(slot) = self.slot(key) {
+                *slot = slot.filter(|v| (1..=Self::MAX).contains(v));
+            }
+        }
+        self
+    }
+}
+
+impl std::fmt::Display for CleanupTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let set: Vec<String> = self
+            .list()
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        f.write_str(&set.join(", "))
+    }
 }
 
 /// Which pooltime version a fleet's machines follow (`pooltime server update-policy`).
@@ -6862,6 +6945,7 @@ mod tests {
             inference_relay: false,
             inference_relay_urls: Vec::new(),
             automated: Vec::new(),
+            cleanup: CleanupTimes::default(),
             assistant: Some(MachineAssistant {
                 needs_you: BTreeMap::from([("claude-work".to_string(), 1)]),
                 paused: false,

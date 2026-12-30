@@ -85,6 +85,25 @@ pub enum ServerCmd {
         #[arg(long = "apply", value_name = "PROJECT")]
         apply: Vec<String>,
     },
+    /// List the cleanup times set here for single machines, or change MACHINE's: how long
+    /// worktrees, build output and caches stay, in place of the ones in its agent.toml. Its agent
+    /// uses a change within seconds, and keeps it while this server is away.
+    Cleanup {
+        /// The machine's name in the fleet.
+        machine: Option<String>,
+        /// Set a time: `unclaimed_hours`, `worktree_idle_hours`, `build_output_hours` or
+        /// `old_days`, from 1 up (several with commas, or repeat it).
+        #[arg(long = "set", value_name = "KEY=N", value_delimiter = ',', value_parser = parse_time, requires = "machine")]
+        set: Vec<(String, u64)>,
+        /// Leave a time to the machine's agent.toml again, or `all` of them.
+        #[arg(
+            long = "clear",
+            value_name = "KEY",
+            value_delimiter = ',',
+            requires = "machine"
+        )]
+        clear: Vec<String>,
+    },
     /// Send a test push notification to every device VIEW registered (`[fleet.push]`).
     PushTest { view: String },
     /// Secrets handed to every machine's agent, which puts them in its Claude Code settings'
@@ -406,6 +425,60 @@ fn parse_weight(s: &str) -> Result<(String, crate::config::ProjectWeight), Strin
     Ok((p.trim().to_owned(), crate::config::ProjectWeight::parse(w)?))
 }
 
+fn parse_time(s: &str) -> Result<(String, u64), String> {
+    let (key, n) = s.split_once('=').ok_or("expected KEY=N")?;
+    let key = key.trim();
+    let n = n
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("{n:?} is not a whole number"))?;
+    crate::fleet::proto::CleanupTimes::default().set(key, Some(n))?;
+    Ok((key.to_owned(), n))
+}
+
+/// `pooltime server cleanup`: change `[fleet.machines."MACHINE".cleanup]`, then list.
+fn cleanup_times(
+    paths: &Paths,
+    machine: Option<String>,
+    set: Vec<(String, u64)>,
+    clear: Vec<String>,
+) -> anyhow::Result<i32> {
+    use crate::fleet::proto::CleanupTimes;
+    let cleared = clear.iter().flat_map(|k| match k.as_str() {
+        "all" => CleanupTimes::KEYS.map(str::to_owned).to_vec(),
+        _ => vec![k.trim().to_owned()],
+    });
+    // What is cleared first, so `--clear all --set old_days=1` leaves just that one.
+    let changes: Vec<(String, Option<u64>)> = cleared
+        .map(|k| (k, None))
+        .chain(set.into_iter().map(|(k, v)| (k, Some(v))))
+        .collect();
+    if let (Some(m), false) = (&machine, changes.is_empty()) {
+        crate::fleet::server::machines::write_cleanup(paths, m, &changes)?;
+        if !open_auth(&paths.fleet_dir())?
+            .active_names(Role::Machine)?
+            .contains(m)
+        {
+            println!("note: no machine named {m} is in the fleet now (pooltime server tokens)");
+        }
+    }
+    let machines = crate::config::Config::load_file(paths)?.fleet.machines;
+    let all = machines.iter().map(|(name, m)| (name, m.cleanup.valid()));
+    let shown: Vec<_> = all
+        .filter(|(name, t)| !t.is_empty() && machine.as_ref().is_none_or(|m| m == *name))
+        .collect();
+    for (name, times) in &shown {
+        println!("{name}: {times}");
+    }
+    if shown.is_empty() {
+        match machine {
+            Some(m) => println!("{m}: as its agent.toml says"),
+            None => println!("no cleanup times set here (every machine's are its agent.toml's)"),
+        }
+    }
+    Ok(0)
+}
+
 /// `pooltime server weights`: change `[fleet.weights]`, then list.
 fn weights(
     paths: &Paths,
@@ -620,6 +693,11 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
         ServerCmd::Weights { set, clear, apply } => weights(paths, set, clear, apply),
+        ServerCmd::Cleanup {
+            machine,
+            set,
+            clear,
+        } => cleanup_times(paths, machine, set, clear),
         ServerCmd::PushTest { view } => {
             // The same file the fleet server reads (`push_cfg`), but a broken one is an error here.
             let cfg = crate::config::Config::load_file(paths)?.fleet.push;
@@ -1523,6 +1601,7 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             assistant: file.assistant,
             weights: file.weights,
             start_on: file.start_on,
+            machines: file.machines,
             mcp_adopt_refuse: file.mcp_adopt_refuse,
         },
     )?

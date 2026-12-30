@@ -2716,9 +2716,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 state_dir: Some(agent::runner::state_dir(&cfg)),
                 log: Some(log_path),
             };
+            let times = agent::cleanup::times::load(&agent::runner::state_dir(&cfg));
             let pass = agent::cleanup::run_once(
                 cfg.repos.clone(),
-                cfg.cleanup.clone(),
+                agent::cleanup::times::apply(&cfg.cleanup, &times),
                 &clis,
                 Default::default(),
                 dry_run,
@@ -2738,6 +2739,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             for line in agent::cleanup::describe(&pass, dry_run) {
                 println!("{line}");
+            }
+            if !times.is_empty() {
+                println!("(times set by the fleet server: {times})");
             }
             if !cfg.cleanup.enabled {
                 println!("(automatic cleanup is off: [cleanup] enabled = false in agent.toml)");

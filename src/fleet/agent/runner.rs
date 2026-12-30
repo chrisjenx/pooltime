@@ -540,6 +540,7 @@ pub async fn run_launched(
     );
     let resend = Arc::new(Notify::new());
     let tracker = Mutex::new(Tracker::default());
+    lock(&tracker).set_times(cleanup::times::load(&state_dir(&cfg)));
     let refs = Arc::new(ClientRefs::default());
     let ports = Arc::new(PortWatch::default());
     let ledger = Arc::new(Ledger::new(&state_dir(&cfg)));
@@ -1199,7 +1200,7 @@ async fn report_loop(
                         Duration::from_secs(cfg.cleanup.merged_settle_minutes.saturating_mul(60));
                     t.observe(&sessions, complete, SystemTime::now(), settle);
                     t.decorate(&mut sessions);
-                    let r = t.resources(&sessions, &cfg.cleanup, SystemTime::now());
+                    let r = t.resources(&sessions, &t.policy(&cfg.cleanup), SystemTime::now());
                     (r, t.profile_commands().clone())
                 };
                 let mut report = report::build(
@@ -1294,7 +1295,10 @@ async fn report_loop(
                     let answer = post_report(link, &report).await;
                     updates.reported(answer.as_ref().map(|_| ()));
                     match answer {
-                        Ok((assistant, update, relays, automated)) => {
+                        Ok((assistant, update, relays, automated, times)) => {
+                            if let Some(times) = times {
+                                take_times(tracker, &state_dir(cfg), times);
+                            }
                             if let Some(ids) = automated {
                                 shell_checks.automated(ids);
                             }
@@ -1341,6 +1345,20 @@ async fn report_loop(
                 tokio::time::sleep(WAKE_SETTLE.max(gap)).await;
             }
         }
+    }
+}
+
+/// Use the cleanup times the server sets for this machine, and keep them for when it is away.
+fn take_times(tracker: &Mutex<Tracker>, dir: &Path, times: crate::fleet::proto::CleanupTimes) {
+    if !lock(tracker).set_times(times) {
+        return;
+    }
+    match times.is_empty() {
+        true => tracing::info!("cleanup times: this machine's own"),
+        false => tracing::info!("cleanup times set by the fleet server: {times}"),
+    }
+    if let Err(e) = cleanup::times::save(dir, &times) {
+        tracing::warn!("cleanup times: {e:#}");
     }
 }
 
@@ -3033,14 +3051,9 @@ async fn resource_loop(
             if let Some(g) = &gh {
                 g.new_pass();
             }
-            let pass = cleanup::run_events(
-                cfg.repos.clone(),
-                cfg.cleanup.clone(),
-                &clis(),
-                evs,
-                opts.clone(),
-            )
-            .await;
+            let policy = lock(tracker).policy(&cfg.cleanup);
+            let pass =
+                cleanup::run_events(cfg.repos.clone(), policy, &clis(), evs, opts.clone()).await;
             for e in &pass.errors {
                 tracing::warn!("cleanup: {e}");
             }
@@ -3086,7 +3099,7 @@ async fn resource_loop(
                     .collect::<Vec<_>>(),
                 cfg.all_repos(),
             );
-            let (repos, policy) = (cfg.repos.clone(), cfg.cleanup.clone());
+            let (repos, policy) = (cfg.repos.clone(), lock(tracker).policy(&cfg.cleanup));
             let (roots, mut at) = (opts.roots.clone(), lock(tracker).session_folders());
             let served: Vec<PathBuf> = clis().iter().map(|c| c.resolved_config_dir()).collect();
             let home = home.clone();
@@ -3192,7 +3205,7 @@ async fn resource_loop(
                     .collect();
                 repos.sort();
                 repos.dedup();
-                let policy = cfg.cleanup.clone();
+                let policy = lock(tracker).policy(&cfg.cleanup);
                 let (tx, rx) = std::sync::mpsc::channel();
                 let started =
                     std::thread::Builder::new()
@@ -3220,9 +3233,10 @@ async fn resource_loop(
             if let Some(g) = &gh {
                 g.new_pass();
             }
+            let policy = lock(tracker).policy(&cfg.cleanup);
             let pass = cleanup::run_once(
                 cfg.repos.clone(),
-                cfg.cleanup.clone(),
+                policy,
                 &clis(),
                 sizes,
                 false,
@@ -3252,7 +3266,7 @@ async fn resource_loop(
 /// Post the report. The answer's assistant summary, when the server sends one (an older server,
 /// or the assistant being off, answers without a body, and a body that is not a summary counts as
 /// that too), the fleet's version target (none from an older server), whether the server relays
-/// inference, and the sessions it has tagged automated.
+/// inference, the sessions it has tagged automated, and this machine's cleanup times.
 async fn post_report(
     link: &Link,
     report: &MachineReport,
@@ -3261,6 +3275,7 @@ async fn post_report(
     super::update::Heard,
     Option<super::inference::Heard>,
     Option<Vec<String>>,
+    Option<crate::fleet::proto::CleanupTimes>,
 )> {
     let resp = link
         .send(
@@ -3278,6 +3293,7 @@ async fn post_report(
             super::update::Heard::Older,
             super::inference::answer_relays(status, &[]),
             Some(Vec::new()),
+            Some(Default::default()),
         ));
     }
     // The report itself went through: a body that cannot be read is only "no summary", and says
@@ -3290,9 +3306,10 @@ async fn post_report(
                 heard,
                 super::inference::answer_relays(status, &body),
                 super::shell_waits::answer_automated(&body),
+                super::status_cache::answer_cleanup(&body),
             ))
         }
-        Err(_) => Ok((None, super::update::Heard::Unreadable, None, None)),
+        Err(_) => Ok((None, super::update::Heard::Unreadable, None, None, None)),
     }
 }
 
@@ -5040,6 +5057,28 @@ mod tests {
 
     /// What the process cleaner and the machines screen go by: a terminal session is there though
     /// it isn't reported, every id a session had counts, and only a finished one is over.
+    #[test]
+    fn the_servers_cleanup_times_are_used_and_kept_until_it_takes_them_back() {
+        let d = tempfile::tempdir().unwrap();
+        let tracker = Mutex::new(Tracker::default());
+        let own = crate::fleet::agent::config::CleanupConfig::default();
+        let hears = |body: &[u8]| {
+            if let Some(times) = crate::fleet::agent::status_cache::answer_cleanup(body) {
+                take_times(&tracker, d.path(), times);
+            }
+            let policy = lock(&tracker).policy(&own);
+            let kept = cleanup::times::apply(&own, &cleanup::times::load(d.path()));
+            assert_eq!(policy, kept, "after a restart too");
+            (policy.unclaimed_hours, policy.old_days)
+        };
+        assert_eq!(hears(b"{}"), (3, 3));
+        assert_eq!(hears(br#"{"cleanup": {"unclaimed_hours": 1}}"#), (1, 3));
+        assert_eq!(hears(b"<html>"), (1, 3), "not an answer: nothing changes");
+        let zero = br#"{"cleanup": {"unclaimed_hours": 0, "old_days": 1}}"#;
+        assert_eq!(hears(zero), (3, 1), "0 is no time");
+        assert_eq!(hears(b"{}"), (3, 3));
+    }
+
     #[test]
     fn a_move_brings_the_next_cleanup_forward() {
         let min = |n: u64| Duration::from_secs(60 * n);

@@ -29,6 +29,7 @@ pub mod projects;
 pub mod prs;
 pub mod registry;
 pub mod temp;
+pub mod times;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -71,9 +72,20 @@ pub struct Tracker {
     events: events::Events,
     pending: Vec<events::Event>,
     disk_use: Vec<DiskUse>,
+    times: crate::fleet::proto::CleanupTimes,
 }
 
 impl Tracker {
+    /// The cleanup times the fleet server sets ([`times`]); whether they are other ones now.
+    pub fn set_times(&mut self, times: crate::fleet::proto::CleanupTimes) -> bool {
+        std::mem::replace(&mut self.times, times) != times
+    }
+
+    /// `own` with the times the fleet server sets.
+    pub fn policy(&self, own: &CleanupConfig) -> CleanupConfig {
+        times::apply(own, &self.times)
+    }
+
     /// Where no-project folders are, for [`Tracker::decorate`].
     pub fn set_sessions_root(&mut self, root: Option<PathBuf>) {
         self.sessions_root = root;
