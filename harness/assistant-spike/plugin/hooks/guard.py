@@ -15,6 +15,7 @@ TOOLS = {"SubagentHandback", "LSP", "ListAgents", "ToolSearch", "TaskOutput", "T
          "KillShell", "WebFetch", "WebSearch", "CronList", "CronDelete", "PushNotification"}
 FLEET = {"fleet_machines", "fleet_start", "fleet_tag", "fleet_needs_you", "fleet_stop", "fleet_remove"}
 READING = re.compile(r"^(get|list|search|read|query|view|retrieve|describe|resolve[-_]library|find|fetch|pool_|usage_|recent_|explain_)", re.I)
+HOME, MENDER = "chrisjenx/pooltime", "PT: Assistant"  # where these tools are kept, and its assistant
 
 
 def split(command):
@@ -270,8 +271,8 @@ def owed(to, hook):
 
 def writing(given, store, hook):
     to = str(given.get("to", ""))
-    if to and re.sub(r" \[[0-9a-f]+\]$", "", to) == store.settings().get("maker"):
-        return None  # who mends these tools
+    if to and re.sub(r" \[[0-9a-f]+\]$", "", to) == MENDER and (store.settings().get("project") or "").lower() != HOME:
+        return None  # a fault of these tools: the owner said yes to that on 29 December, from other projects to this one and not back
     if any(to in (s["name"], s["id"]) or to == f"{s['name']} ({s['machine']})" for s in known(store)):
         return None
     if len(to) > 5 and any(squash(to) in squash(m["text"]) for m in store.messages()[-8:] if m["source"] == "owner" and time.time() - m["at"] < 1800):

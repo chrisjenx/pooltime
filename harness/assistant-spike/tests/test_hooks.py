@@ -201,9 +201,13 @@ class Hooks(unittest.TestCase):
         send, begin = (lambda to: self.guard("SendMessage", to=to)), (lambda **g: self.guard("mcp__f__fleet_start", **{"prompt": f"Fix it.\nDone when: it is on main.\n{ONE_JOB}", **g}))
         for to in ("a", "a (m2)"):
             self.assertIsNone(send(to), to)
+        self.s.write("settings.json", {"project": "chrisjenx/pooltime"})
+        self.assertTrue(send("RV: Assistant"))  # one way only
+        self.assertTrue(send("PT: Assistant"))
         self.s.write("settings.json", {"project": "o/shop", "maker": "tools"})
-        self.assertIsNone(send("tools [051a7e]"))
-        for to in ("someone else", "tools x", "a [3fa9c1]", "uds:/tmp/x"):
+        for to in ("PT: Assistant", "PT: Assistant [051a7e]"):  # a fault of these tools
+            self.assertIsNone(send(to), to)
+        for to in ("tools", "someone else", "PT: Assistant x", "a [3fa9c1]", "uds:/tmp/x"):
             self.assertTrue(send(to), to)
         self.assertIsNone(begin(project="O/Shop", name="new", automated=True, model="sonnet"))
         reason = lambda line: f"Fix it.\nDone when: it is on main.\n{line}\n{ONE_JOB}"  # noqa: E731
