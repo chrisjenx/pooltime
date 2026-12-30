@@ -226,6 +226,19 @@ pub fn missed(
     missed
 }
 
+/// Whether a schedule that lives in the session itself is still to come after `now`: it runs only while the
+/// session does.
+pub fn to_come(transcript: &Path, now: u64) -> bool {
+    let made = made(transcript);
+    let comes = |c: &LiveCron| match c.id.as_ref().and_then(|id| made.get(id)) {
+        Some(m) if c.recurring => m.ends > now,
+        Some(m) => m.first > now,
+        None => c.recurring,
+    };
+    source::session_crons_in(transcript).iter().any(comes)
+        || own_wake(transcript).is_some_and(|(at, _)| at > now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

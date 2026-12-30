@@ -605,6 +605,21 @@ async fn what_happened_since_is_looked_at_right_before() {
     );
     assert!(m.seen(&a, &r).await.ended);
 
+    // Claude Code's own word of a lost command is nobody's.
+    let lost = asked("<task-notification>gone</task-notification>");
+    m.talked("aa000020", &[before.clone(), (up + 60_000, lost)]);
+    let seen = m.seen(&a, &r).await;
+    assert!(seen.text.contains("they have not"), "{}", seen.text);
+
+    // Nor is an older message of pooltime's that never went out.
+    m.talked("aa000020", std::slice::from_ref(&before));
+    m.job(
+        "aa000020",
+        json!({"state": "failed", "queuedPrompt": "[pooltime] mini-1 went down at noon"}),
+    );
+    let seen = m.seen(&a, &r).await;
+    assert!(seen.text.contains("they have not"), "{}", seen.text);
+
     // A message that waits for its next start is not sent again, whatever was thought of it.
     m.talked("aa000020", &[before]);
     let first = note::first_line("mini-1", r.down, r.up, true);
@@ -614,6 +629,29 @@ async fn what_happened_since_is_looked_at_right_before() {
     );
     r.heard = true;
     assert!(m.seen(&a, &r).await.told);
+}
+
+#[tokio::test]
+async fn an_answer_between_two_power_cuts_counts() {
+    for (then, want) in [(None, What::Turn), (Some(answered("done")), What::Finished)] {
+        let mut m = Machine::new(&["aa000026"]);
+        let (a, r, up) = waiting(&mut m, "aa000026").await;
+        drop(a);
+        m.edit("aa000026", |o| {
+            (o.up, o.down) = (r.up, r.down);
+            o.was.what = What::Question;
+        });
+        let mut rows = vec![
+            (r.down - 5_000, asked("go")),
+            (up + 60_000, asked("Blue, go ahead")),
+        ];
+        rows.extend(then.map(|t| (up + 90_000, t)));
+        m.talked("aa000026", &rows);
+        m.reboot();
+        let a = m.agent();
+        m.look(&a).await;
+        assert_eq!(m.of("aa000026").unwrap().was.what, want);
+    }
 }
 
 #[tokio::test]
@@ -636,6 +674,15 @@ async fn a_schedule_that_ran_is_not_missed() {
         "{}",
         seen.text
     );
+    // One that did other work since is started for it all the same.
+    let mut worked = rows.clone();
+    worked.push((r.up + 60_000, answered("done")));
+    m.talked("aa000021", &worked);
+    r.was.what = What::Turn;
+    let seen = m.seen(&a, &r).await;
+    assert!(seen.ended && seen.to_come);
+    r.was.what = What::Schedule;
+    m.talked("aa000021", &rows);
     // Started for it, and it ran until just now.
     r.armed = Some(now_ms());
     assert!(!m.seen(&a, &r).await.missed);

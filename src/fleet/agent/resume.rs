@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::profiles::{ProfileCli, ProfileSet};
+use crate::fleet::claude::transcript::is_task_notification;
 use crate::fleet::claude::{actions::REPLY_QUEUED, board, lock, state};
 use crate::fleet::proto::{SessionInfo, SessionState};
 use crate::util::now_ms;
@@ -794,6 +795,11 @@ impl Resumer {
             }
             _ => {}
         }
+        let (dir, job) = (p.dir.clone(), r.was.job.clone());
+        let kept = move || board::is_there(&dir, &job) && keeper_is_here();
+        if tokio::task::spawn_blocking(kept).await.ok()? {
+            return left(r, Reason::Kept);
+        }
         if !Path::new(&r.was.cwd).is_dir() {
             return left(r, Reason::FolderGone);
         }
@@ -827,7 +833,7 @@ impl Resumer {
             }
         }
         let to = row.started_at.filter(|_| running).unwrap_or_else(now_ms);
-        let seen = self.look_at(p, &r, to).await?;
+        let mut seen = self.look_at(p, &r, to).await?;
         if running && seen.brought_back {
             r.goes_on(Some(Reason::Already));
             return Some(r);
@@ -839,7 +845,11 @@ impl Resumer {
         }
         if !running && seen.ended {
             // Somebody started it meanwhile, and it came to its end.
-            return left(r, Reason::Finished);
+            if !seen.to_come {
+                return left(r, Reason::Finished);
+            }
+            r.was.what = What::Schedule;
+            seen = self.look_at(p, &r, to).await?;
         }
         if r.tries.len() >= TRIES {
             let detail = r.detail.take();
@@ -925,7 +935,7 @@ impl Resumer {
             let first = note::first_line(&machine, r.down, r.up, r.rebooted);
             // Waits for its next start, whether or not a start was thought to have brought it.
             let waits = queued(&dir, &r.was.job, &first);
-            let job = state::read(&dir, &r.was.job);
+            let theirs = !waits && queued_by_others(&dir, &r.was.job);
             let over = (transcript.as_deref()).is_some_and(|t| was::end_of(t).0 == was::End::Over);
             // With these its turn is over while there is more to come.
             let more = match r.was.what {
@@ -937,6 +947,7 @@ impl Resumer {
                 told: waits || (!r.heard && talk.said.contains(&first)),
                 brought_back: talk.said.contains(RESTARTED),
                 ended: talk.worked && over && !waits && !more,
+                to_come: transcript.as_deref().is_some_and(|t| due::to_come(t, to)),
                 missed: !missed.is_empty(),
                 text: note::text(&note::About {
                     machine: &machine,
@@ -944,7 +955,7 @@ impl Resumer {
                     up: r.up,
                     rebooted: r.rebooted,
                     again: r.heard,
-                    spoken: talk.spoken || job.is_some_and(|j| j.queued_prompt),
+                    spoken: talk.spoken || theirs,
                     what: r.was.what,
                     needs: r.was.needs.as_deref(),
                     lost: &lost,
@@ -966,6 +977,8 @@ struct Seen {
     brought_back: bool,
     /// It has worked since its machine is back, and that is over.
     ended: bool,
+    /// It has a schedule of its own that is still to come.
+    to_come: bool,
     missed: bool,
     text: String,
 }
@@ -974,6 +987,14 @@ struct Seen {
 fn queued(dir: &Path, job: &str, first: &str) -> bool {
     let file = dir.join("jobs").join(job).join("state.json");
     std::fs::read_to_string(file).is_ok_and(|q| q.contains(first))
+}
+
+/// Whether a message of somebody else waits for the job's next start.
+fn queued_by_others(dir: &Path, job: &str) -> bool {
+    let file = dir.join("jobs").join(job).join("state.json");
+    let v = read::<serde_json::Value>(&file).unwrap_or_default();
+    let text = v.get("queuedPrompt").and_then(|q| q.as_str());
+    text.is_some_and(|t| !t.is_empty() && !t.starts_with("[pooltime]"))
 }
 
 /// What a conversation says of the time around a restart.
@@ -1029,7 +1050,12 @@ fn talk(transcript: &Path, down: u64, up: u64) -> Talk {
             let model = row.pointer("/message/model").and_then(|m| m.as_str());
             talk.worked |= model != Some("<synthetic>");
         } else if !ours && !flag("isMeta") {
-            talk.spoken |= match row.pointer("/message/content") {
+            let content = row.pointer("/message/content");
+            let origin = row.pointer("/origin/kind").and_then(|o| o.as_str());
+            if content.is_some_and(|c| is_task_notification(origin, c)) {
+                continue;
+            }
+            talk.spoken |= match content {
                 Some(serde_json::Value::Array(all)) => all
                     .iter()
                     .any(|b| b["type"] == "text" || b["type"] == "image"),
@@ -1152,8 +1178,7 @@ fn find(
             continue;
         }
         let mut f = found(&r.session, &r.was, r.down, r.tries.clone());
-        // What it was at when it was cut off, not what a start without its message made of it.
-        f.was.what = r.was.what;
+        let now_at = std::mem::replace(&mut f.was.what, r.was.what);
         f.gave_up = gave_up;
         let dir = profiles.get(&r.was.profile).map(|p| p.dir.as_path());
         let first = note::first_line(now.machine, r.down, r.up, r.rebooted);
@@ -1162,7 +1187,18 @@ fn find(
             said.is_some_and(|t| talk(&t, r.down, r.up).said.contains(&first))
                 || queued(d, &r.was.job, &first)
         };
-        if dir.is_some_and(arrived) {
+        let told = dir.is_some_and(arrived);
+        let said = dir.and_then(|d| transcript_of(d, &r.was.job, &r.session));
+        let since = said.as_deref().map(|t| talk(t, r.down, r.up));
+        if let Some(t) = said.filter(|_| !told && since.is_some_and(|t| t.spoken || t.worked)) {
+            // Somebody else got it going in between: it is about what it was at then, and not, as after a
+            // start without its message, about what it was at before.
+            let answered = now_at.asks() && was::end_of(&t).0 == was::End::Model;
+            f.was.what = if answered { What::Turn } else { now_at };
+            f.was.needs = f.was.needs.filter(|_| f.was.what.asks());
+            f.down = f.down.max(before.at);
+        }
+        if told {
             // It has what was due until then.
             f.down = f.down.max(before.at);
         }
