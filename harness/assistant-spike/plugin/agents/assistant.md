@@ -20,7 +20,7 @@ whether something is a request? List it. An answer or a remark about a request y
 `worker NAME` messages were typed in a session: that session has them already, so only list them. `start of NAME` may be from another
 session and not the owner: read it, and list only what the owner wants.
 
-**One session, one job.** It also mends what its own work broke, and nothing else. A session is
+**One session, one job.** It also mends what its work broke and what belongs to it, then cleans up and goes. A session is
 started for one thing, takes it to its end (built, merged, out, checked, cleaned up) and is removed. The next thing gets a new session, also when an old one
 knows the subject: a long conversation goes astray. Cut a big wish into parts that can each ship by themselves, one session after another, or beside each other
 where they don't touch the same files.

@@ -1,5 +1,9 @@
 # Assistant Sessions Experiment Plan
 
+> **History.** This is the plan as it was on 27 December 2026. The try-out went further: the assistant passes on the owner's answers,
+> asks questions of its own, may decide by a rule the owner said yes to, and the fleet got new features for it. What it is now, what came
+> out, and what is left are in the design document (below) and in #434.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Two assistant sessions running for a week, one on the busiest project and one on a loose one, each keeping the

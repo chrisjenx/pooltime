@@ -1,502 +1,483 @@
 # Assistant sessions: one session per project that you talk to, and that runs the others
 
-Status: approved by the owner on 2026-12-27, the experiment first. Replaces the supervisor of
-`2026-12-15-assistant-design.md` and the screens of `2026-12-21-assistant-by-project-design.md`, step by step
-(see "What goes").
+Status: a draft, not decided. The first version was approved on 27 December 2026, the try-out
+first. This one is brought up to date with the try-out as it stood on 29 December, and is not approved. "You" is the owner of the
+fleet. Issue: #434.
 
-## Intent
+## On one page
 
-The owner runs a dozen or more Claude Code sessions at once. Their words: "The main issue I have is tracking what
-each session is doing and that those are not forgetting what is asked of them." And: "I communicate directly with
-those sessions and they manage all the other ones".
+### What it does for you
 
-One of their sessions had already become this by itself. It was started to watch errors, and the owner began to hand
-it all their feedback. What it did over five days, read from its transcript:
+Each project gets one session, its **assistant**. You tell it what you want, and it starts other sessions that do the work,
+follows each one to its end and removes it. It builds nothing itself. Beside its chat stands a **list**: first the questions that
+wait for you, from all of the project's sessions, then what you asked for and how far it is. You answer in the list or on the
+phone, and the answer goes to the session that asked. The aim: nothing you ask for gets lost, and you needn't open the other
+sessions to know where things are.
 
-- **Sorting worked.** A message with 12 separate requests became issues and was handed to four sessions in 3 minutes.
-- **Two of the 12 went silent**, and nothing told the owner.
-- **It wrote far too much**: about 6,300 words in one night, for 5 messages from the owner.
-- **Its conversation was compacted 12 times.** One question to the owner was asked twice, then lost.
-- **It also built things itself**, so it was busy when it was needed.
+### What the try-out showed
 
-So: keep the session that sorts and follows up, take its memory away from it, and show the owner a list instead of
-its prose.
+Two assistants have run on two projects since 27 December, on tools made to be thrown away.
+
+**Good**
+
+- Questions from all sessions stand in one place, with their pictures, and most can be answered there or on the phone.
+- Sessions get cleaned up: on 28 December neither project had a finished one left over.
+- It learns: it suggests from your past answers, and may decide only by a rule you said yes to. Whether a decision really fits the
+  rule is not checked by code yet.
+- Several parts were useful on their own and are in pooltime already, such as answering another session's question.
+
+**Bad**
+
+- **Getting an answer back to the session that asked was the hardest part.** Most of it works now, but by detours, and through the
+  assistant. A yes to a question that a session only wrote in its text, not in a question box, still can't arrive as yours, so you
+  may be asked twice.
+- The list moved while it was being used, so a press could land on something not read yet. That needed rules of its own.
+- Sessions collected job after job until the rule "one session, one job".
+- An assistant that stops stays down until somebody starts it. Both run on one machine: if that goes down, nobody is told. Their
+  lists live there too, with a copy on a second machine.
+
+**Not known yet:** whether every request got onto the list, how much less you read, what it costs, and whether a fresh assistant
+can carry on from the list alone. The last is still to be tried. For the others no figures are recorded.
+
+### What building it would take (proposed)
+
+Each part ships by itself and is of use before the next. Sizes compare the parts with each other; they are guesses.
+
+| | Part | What you get | Size |
+|---|---|---|---|
+| 1 | Answers straight from pooltime (#509) | your press reaches the session as yours, without the assistant in between | medium |
+| 2 | The list in pooltime | it outlives a session and a machine | large |
+| 3 | News from pooltime | pooltime itself tells the assistant what happened, and knows what each session is for | medium |
+| 4 | Starts again by itself (#576) | an assistant that is down comes back, on another machine if need be | medium |
+| 5 | Set-up for any project | one command and one page to approve; a third project | medium |
+| 6 | Screens | assistants on top of the session list, the work on the phone too | medium |
+| 7 | Permission prompts (#575) | the assistant allows the kinds of command you agreed to; counting them can start at any time | medium |
+
+**Proposed:** build it in this order if the fresh assistant carries on well, a count by hand finds no lost request and at least 9
+in 10 at the right stage, and you would rather keep it than go back. If you stop instead, the answers on the phone, Allow and Deny
+and the rest under "In pooltime already" stay; the assistants, their copy of the tools and their data go.
+
+### Still to be decided, by you
+
+1. Build it, let the try-out run on, or stop.
+2. May pooltime pass on a press of yours as your own next message, where a session asked without a dialog? (part 1)
+3. Releases, money and what can't be undone are yours. In the try-out you could still make a rule for them if you brought it up.
+   Keep that? Proposed: no, pooltime refuses it whatever the rule says. What a project's own instructions already allow, such as
+   pooltime's releases, stays as it is.
+4. Where does the list stand? The version you approved had a page of its own in `pooltime view`; the try-out has it beside the
+   chat. Proposed: it stays there, and you see pictures first. (part 6)
+5. May an assistant that is down start on another machine without asking you? Proposed: yes, and you hear only of a failure. (part
+   4)
+
+---
+
+The rest is for whoever builds it. These words say what a line is worth:
+
+- **Decided**: the owner decided it, on the day given.
+- **Try-out**: how it works there. It has been used, but nobody decided that the product has to do the same.
+- **Proposed**: not decided for the product, and not tried. Where it was in the version approved on 27 December, that is said.
 
 ## What the owner decided
 
-- One **assistant session** per project. They talk to it, and it manages the project's other sessions.
-- It **only delegates**: "it can lead only and has to delegate, no work".
-- It **runs the whole pipeline**: starts sessions freely, follows each through, then cleans up and removes them.
-- They should not need to see the other sessions: "they should fall under 'Auto' most of the time".
-- What sessions need goes **through the assistant**, so it can stop double work, start scheduled work, keep an eye on
-  performance and be proactive.
-- The **list of what they asked for, with its stages** is the screen they want. The stages must be **flexible**: one
-  project is very complex, another is loose. "As long as the agent can define/provide tooling to decide different
-  states", probably while the assistant is set up.
-- The **normal session list stays**. An assistant is opened from it. A second mode for assistants is fine, but no
-  hard commitment to an assistant-only flow.
-- Parts of today's Assistant that make no sense any more **may be thrown away**.
-- **Test first**: "we should probably test/experiment how far we can push the tooling". A list in the server and a
-  better-equipped hub session are done together, starting with an experiment.
-- **Agents are in charge**, "with us hinting/helping/showing/visualizing for them".
-- **Only assistant sessions are "shackled"**. The sessions that build and fix "should not worry/care about us": no extra
-  tools, no extra instructions.
-- "Don't overload information": show what helps to see and act, nothing more.
-- Still in force: two keys to answer, never three; a question comes with its picture and context; past answers and
-  guesses only shape suggestions; merges of product changes, releases, money and whatever can't be undone are the
-  owner's; profiles never mix.
+**27 December** (#434 and the first version of this document)
 
-## Two principles
+- One assistant session per project. The owner talks to it, and it runs the project's other sessions.
+- It only delegates. It starts sessions freely, follows each through, and removes them once their work is done and checked.
+- What sessions need goes through the assistant, so that it can stop double work, start scheduled work, watch how fast work gets
+  through, and look ahead.
+- The other sessions are normally out of sight, under Automated. They stay plain Claude Code, without extra tools or instructions.
+- The main screen is the list of what the owner asked for, with stages that each project defines for itself. The assistant
+  proposes them, with scripts to check them, when it is set up.
+- The normal session list stays, and an assistant is opened from it.
+- Agents decide, pooltime helps. It shows what helps to see and act, and nothing more.
+- Parts of the old Assistant that no longer fit are removed.
+- A try-out comes first.
+- Still in force from before: two keys to answer, never three; a question comes with its picture and context; past answers and
+  guesses only shape suggestions; merges of product changes, releases, money and whatever can't be undone are the owner's;
+  profiles never mix.
+- The phone screens for an assistant's questions, as drawn (#453).
 
-1. **Agents decide, pooltime helps.** pooltime remembers, shows, reminds and wakes. It says "this has been quiet for 5
-   hours" or "another session has this pull request", and the assistant decides what to do about it. Code only refuses
-   where something is the owner's (see "Questions and needs").
-2. **Workers don't know any of this exists.** A worker is plain Claude Code with a good first message, written as the owner
-   would write it. It gets no request ids, no reporting duty, no new tool, hook or rule. What pooltime needs to know it
-   reads from outside (state, dialogs, text, pull requests, commits), and the rest is the assistant's to find out by
-   reading or asking in plain words.
+**28 December**
 
-## Goals
+- **An assistant manages its automated sessions end to end**, and nobody has to watch or clear them by hand (#434).
+- **Each project agrees to that for itself**: the set-up page gets the point "It removes finished sessions, also ones you started"
+  (yes / only its own). Until the yes it removes only what it started (#434).
+- **One session, one job**, to its end, with what that job broke; the next thing gets a new session (#434).
+- The look of Allow and Deny. An assistant may answer a prompt by itself when that is safe (#462). The design for it, with its
+  three steps in order (#575).
+- Which prompts it may answer is no fixed set: it grows out of what each project's sessions ask for. What is never allowed is
+  fixed, and pooltime enforces it. "Needs you" is for a session that stands still, not for one that still works (#462).
+- In the pooltime project, one rule by which its assistant decides: finished screens that match the approved pictures but for
+  small differences are merged without a second look (#551, AGENTS.md "UI changes").
 
-- Nothing the owner asks for is lost, whatever happens to a session or to the assistant.
-- At a glance: what needs them, what is moving, what has gone quiet, what is really done.
-- They type in one place per project, and the work lands with the right session or a new one.
-- Setting up an assistant for a project is one action, and fits that project's own way of working.
+**28 and 29 December**, for the list (#434)
 
-## Non-goals
+- What the owner has open changes only by what they do.
+- New questions stack up closed, at the end.
+- A press never answers something they haven't had time to read.
+- The arrows go from choice to choice.
 
-- Email, chat and calendar triage.
-- One assistant over several projects. What spans projects is a roll-up made by the server.
-- The phone app's screens. They get the same data later; until then the app keeps its session screens.
-- A new issue tracker. The project's tracker keeps the details; the list holds what the owner asked and links to it.
-- Work profiles in the first phases. Nothing here may make them harder.
+**Also decided**, with no day noted in the issue: the old, server-side Assistant and its ctrl+n screen go (#482). And on 26
+December: a question can offer to have a session do a job that was meant for the owner (#428, not built).
 
-## Anti-goals
+**Asked for, not decided in detail:** that assistants restart by themselves (29 December, #576).
 
-It has failed, even if it works, when:
+## Principles, and when it has failed
 
-- the owner has to read the assistant's prose to know where things are;
-- a question waits because the assistant is busy, asleep or broken;
-- something shows as done because a session said so;
-- the owner finds out late that something was answered for them;
-- a loose project has to fill in stages it doesn't use;
-- a worker spends words or turns on pooltime's bookkeeping, or behaves differently because it is watched.
+1. **Agents decide, pooltime helps.** Code refuses only where something is the owner's.
+2. **The other sessions don't know that any of this exists.** They get a good first message, no numbers of the list and no duty to
+   report. The try-out bends this in three places (see "One session, one job").
 
-## Approaches considered
+It has failed, even if it works, when the owner has to read the assistant's prose to know where things are; a question waits
+because the assistant is busy, asleep or broken; something shows as done because a session said so; the owner finds out late that
+something was answered for them; or a loose project has to fill in stages it doesn't use.
 
-- **A. A list in the fleet server, with an assistant session working on it.** The server keeps the requests, the stages
-  and the questions, and wakes the session. A session that dies or compacts is replaced and reads the list. Costs the
-  most to build.
-- **B. Equip the existing kind of hub session with a plugin.** Quick to try, and the agent stays in charge. Alone it is
-  still a chat to read, and its memory is still its conversation.
-- **C. A chat with a live list beside it, as a Claude Code mod.** Feels native, but the chat may take over again. (Tried
-  since: a mod's pane does draw in an attached background session, see "Checked already". The experiment uses it.)
+Not part of this: email, chat and calendars; one assistant over several projects; a new issue tracker. Work profiles come later,
+and nothing here may make them harder.
 
-**Picked: A and B together, found out by trying.** B gives the role and the tools, A the memory and the page. How much
-of A must be code is what the experiment is for: beyond the memory and the wake-ups,
-each part of the server is built only once the assistant has shown that it can't do it well by itself.
+## How it works in the try-out
 
-The first design (2026-12-15) rejected a lone long-running "chief of staff" session because a session ends turns,
-compacts, hits API errors and gets stuck on permissions. That still holds, and is why memory, timers and questions
-are kept outside it here.
+The code is on `spike/assistant-sessions` under `harness/assistant-spike`: about 4,100 lines and 2,100 of tests. It is never
+merged.
 
-## The experiment
+```
+ you ── list beside the chat, or the phone ──► assistant ── starts, messages, removes ──► the other sessions
+                     ▲                            ▲                                              │
+                     └────── files in one folder ─┴────── collector (looks every minute) ◄───────┘
+```
 
-One week, two assistants: one on the project with the most sessions, one on a loose project with few. Throwaway: nothing
-of it ships as it is. The steps are in `docs/superpowers/plans/2026-12-27-assistant-sessions-experiment.md`.
+- **The assistant**: a background Claude Code session with a role file, hooks and two tools of its own, `asks` (the list) and
+  `sessions` (the others).
+- **The collector**: a separate process, one per project. Every minute it reads the state and the conversation of the project's
+  sessions on each machine, over pooltime's SSH, and writes down what is new. Every 10 minutes it runs the checks and copies the
+  folder to a second machine.
+- **Waking**: the assistant keeps one command waiting in the background, which ends when there is news. When that is missing at
+  the end of a turn, a hook sends it back once. Urgent news goes at once, the rest is gathered for 3 minutes, and that a session
+  went idle for 20.
+- **Its limits** are a hook that allows a short list of commands and tools. That guards against drift. It is not a wall: a check
+  script can do whatever a shell can.
 
-**What is built for it**
+### What the owner asks for
 
-- **The role**, as a plugin agent file with its limits. It may write only in its own folder in its worktree: the list, its
-  stages and its check scripts. The hook refuses any other write and any shell command outside a short list.
-- **The list**: a small command over one file there. Add a request with the owner's words, change its stage, note, close.
-- **Stages and checks**, which the assistant writes and tries itself, with what any session there may run.
-- **A collector** that wakes it, a process of its own: it reads the states of the project's sessions on every machine and says one line when one
-  asks something, finishes, fails, has been still for 4 hours, or the owner wrote in it. The assistant waits for it with
-  one background command, and a hook doesn't let a turn end without that. It outlives the assistant and says when that is down.
-- **The page as a pane** beside the assistant's chat, drawn from the list by a mod in the same plugin. The owner opens the
-  assistant from the session list and sees both.
+**Try-out**
 
-Nothing changes in the fleet server or in what is installed on the machines.
+- What the owner types is stored before the assistant reads it. The assistant turns it into **requests**, each with the owner's
+  exact words, and names what it left out and why. Code refuses while a part of the message is neither. A message still unsorted
+  after 10 minutes turns amber.
+- What they type in another session is read there and stored too. Long messages have to be sorted; short ones are a note.
+- A request has a title, the words, a stage, a line on how it stands, who has it, links, parts (one level) and a history. What the
+  assistant starts of its own accord is kept apart and folded.
+- **Stages** are the project's own, each in one of four groups: `waiting`, `moving`, `yours`, `done`. They can apply to some kinds
+  of request only.
+- **Checks** pass a stage. Four are built in: pull request merged, its checks passed, issue closed, in the newest release. Others
+  are scripts that the assistant writes. In the regular rounds a script runs only as it was when approved. The assistant can run
+  one before that, to try it, so the approval is no wall. One that fails, hangs or prints something else counts as `unknown`,
+  never as passed.
+- `●` is checked or the owner's own yes, `◐` a session said so. A session's word is refused where a check can tell. A stage in
+  `yours` passes only by words the owner really typed, or by their answer to a question about that request. Code checks that the
+  words exist, not that they were a yes, nor that typed words were about this request.
+- The assistant can close a request only when all its stages have passed, with a note on what was done and decided.
+- **Quiet**: no sign of life for 4 hours, also from its sessions, and nothing waits for the owner. The assistant hears of it, and
+  the row turns amber.
 
-**How it runs**
+### Answering
 
-- **Workers** are started with today's `fleet_start` and not tagged automated, so the owner still sees them in their list
-  for this week. That is the safety net: automated ones can't raise a flag and are removed after 30 minutes.
-- **Questions** reach the owner as today, from the worker. The assistant gets them too, and writes its suggestion and what
-  it would have joined or answered into the list. It answers none. So the week shows what the hold would have been worth.
-- **Today's Assistant** is set to `watch` for these projects: it keeps the question dialog and judges nothing.
-- **Merging, deploying, releasing** follow the project's own instructions, as they do now. The assistant gives a worker no
-  permission it doesn't have, and takes none away.
-- **The hub session** there now hands over its open requests, stops sorting, and goes back to watching errors. Its
-  transcript is the baseline: requests lost, words written per request, time until handed out.
-- **Clean-up**: the assistant removes the workers it started, by the rules under "Done, and cleaning up", and proposes the
-  others.
+**Try-out.** Three ways a session asks, and what happens to the answer:
 
-**What it must tell us**
-
-| Question | Look at | If it goes badly |
+| The session asks | On the list | The answer reaches it |
 |---|---|---|
-| Does it keep every request? | the owner's messages against the list, by hand | the server takes in and tracks messages (as below) |
-| Does it stay out of the work? | edits and builds it tried | stricter limits |
-| Can it write its own stages and checks? | how many were right at the first go | more built-in checks |
-| Do plain workers do? | what it had to ask them, and what it got wrong about them | the server reads more from outside, never a tool for workers |
-| Is it there when needed? | how long the owner and workers waited for it | questions bypass it sooner |
-| What does it cost? | words the owner read, share of the pool | fewer wake-ups, shorter turns |
-| Does it survive? | replace it mid-week with a fresh one that has only the list | a better hand-over note |
+| in a question dialog | by itself, as soon as the collector sees it | through `fleet_answer`, into that dialog, as the owner's |
+| in its text | when the assistant has judged that it is the owner's to decide | as a message from the assistant, with the question it answers |
+| for a permission | counted in red on top, with a link to the session | only from the owner, in the session, the view or the phone |
 
-**Go on** when no request was lost, at least 9 in 10 were at the right stage when looked at by hand, the owner read
-at most half of what they read before, and they would rather keep it than go back. **Change and run on** when one of
-these misses for a reason that is clear. **Stop** when it needed the owner to keep the list right.
+What a dialog needed, one by one:
 
-What the server certainly has to take over is the list, the owner's messages, the waking and the renewal, since all of
-these must outlive a machine. Everything else in phase 1 is open until the week has shown a need for it.
+- **A dialog goes as one.** With several questions in it, each answer is kept until all are given.
+- **A dialog that Claude Code hasn't written to the conversation** is read from the session's state, and is picked in the list
+  like any other from pooltime 1.81.0 (#565). With an older version the list only leads to the session.
+- **Two dialogs of one session** get their answers one after the other: pooltime takes one only for the dialog opened last.
+- **An answer that pooltime refuses** (another dialog is open, the machine doesn't reply) is kept and goes in at its turn. After
+  three refusals the question comes back to the owner.
+- **A dialog that died** with an update of pooltime is asked again: the session is stopped and told to ask the same once more, and
+  the kept answer goes in by itself. With other options the owner looks again. If it doesn't ask again within 15 minutes, it gets
+  the answer as a message. Nothing is stopped while something runs in the session; the answer waits. Since 1.80.0 this is only
+  needed for dialogs with several questions (#537).
+- **A question that is over** can be settled by the assistant, with a reason. Its dialog is closed by stopping the session, only
+  when none of its questions is open any more and nothing runs there.
+- **An answer not meant** can be taken back while it has gone nowhere. Else the session is told at once.
+- **A busy assistant** takes the answer later. The question folds at once, and shows again if the answer hasn't arrived after 15
+  minutes.
 
-After it, this document is corrected by what came out, and only then is the plan for the product written. The rest of
-this design is the best guess before the experiment.
+**What needs the owner's own yes** (to push, merge, build, spend, delete, …) has to be asked by the session in a dialog. Claude
+Code tells a session not to take another session's message for the user's approval, and that is right. The assistant asks the
+session to do so. A question that comes again brings the earlier answer as its suggestion, for one press.
 
-## The design
+**Code holds this back:** the assistant can send into a dialog only the owner's recorded answer to that very question, word for
+word, and only when no question of that dialog lacks one. An answer that goes as a message isn't checked: there the exact words
+are only asked of the assistant.
 
-### Parts
+**Proposed** (#509): when the owner presses an answer in the view, the app or the list, pooltime delivers it, not the assistant:
+into the dialog where there is one, else as the owner's own next message to that session, with the question it answers. Only a
+real press or typed words may do that, never a model's tool call. It needs a security review first: who may send as the owner, a
+question whose text the assistant wrote, a session that has gone on meanwhile, and profiles kept apart. Also wanted: a way to
+close a dialog as "no longer needed", clearly not as the owner's answer (#462).
+
+The first version let the assistant hold a question back for up to 2 minutes. That was never built: a question shows at once, and
+the suggestion is added when it comes.
+
+### The list
 
 ```
- you ── pooltime view ──► fleet server ──────────────► assistant session (one per project)
-         list, page        requests, stages, questions,   sorts, hands out, checks, suggests
-                           timers, wake-ups, schedules            │ starts, messages, removes
-                              ▲                                   ▼
-                              └──── state, dialogs, PRs ◄──── workers (listed under Automated)
+ shop                                            3 to answer · 9 open · 4 finished
+
+ 3 questions waiting for your answer
+
+   ? Build the card like this?                                                 2h
+     ▣ See 2 pictures, and what was said
+   1 Yes  ✦ my pick
+   2 No, change this…
+   3 ✎ In my own words
+     ✦ It has less to read, as you asked for the last one.
+     asked by Shop: cards ↗
+
+   ? Which line for the empty cart?                         in Shop: copy      20m
+   ? What did the script print?                                                 5m
+
+ What you asked for
+
+ building  2
+   Coupon stacking         tests are running                                    1d
+   Refund flow             3 of 7                                               2d
+
+ ▸ Finished  4   latest: Address step
+ ▸ The assistant's own jobs 4
+ ▸ Sessions 9
+ ▸ my pick was yours 8 of 10 times · 1 rule
 ```
 
-- **Server:** the only memory. It takes in what the owner writes, keeps requests and questions, runs the stage checks
-  on agents, and wakes or replaces the assistant.
-- **Assistant session:** a normal background Claude Code session on a remote machine, with a role from the pooltime
-  plugin and tools on the fleet MCP server.
-- **Worker:** any session the assistant started or took on. It is listed under Automated.
+(A made-up project.)
 
-### Requests
+**Decided:** the four rules of 28 and 29 December above. **Try-out**, how they are kept:
 
-A **request** is one thing the owner asked for.
+- **A fixed order.** A question keeps its place. What comes and goes by itself, such as a session at a permission prompt, stands
+  under the questions and is only counted on top.
+- **Nothing opens or closes under their hands.** An answer of theirs opens the next question. One that ends without them keeps its
+  rows for 10 minutes and says how it ended; only then the next one takes its place, unless another stands open.
+- **No press by accident.** An answer goes out at one press only while the list is in use and what stands there has been there for
+  1.5 seconds. Any other press only marks it: `press again`. A double press counts once, and Enter is for the choice the owner was
+  on.
+- **Own words** are always the last choice.
+- **A page for each question**: its pictures with captions, what the owner said to them before, what the session wrote, the
+  options and links. A question that speaks of pictures and has none is reported to the assistant.
+- **Commands to copy**: what the owner is to run stands there whole, with the machine it is for and a button that copies it.
+  Limits: 900 characters, 10 lines, nothing hidden. A question that asks to run something and has no command is refused.
+- A question of the assistant's own has at most 140 characters, the decision first. It is to offer at most three choices and one
+  line of why. A session's dialog comes as the session wrote it.
+- `not watching` or `assistant down` on top, in red, when that is so.
 
-| Field | What it holds |
+**Left:** a question that can't be picked in the list and becomes answerable while it is open still moves its choices up two rows
+(#434).
+
+### Suggestions, decisions and rules
+
+**Decided** (27 December): past answers only shape suggestions, and what can't be undone is the owner's. **Try-out:**
+
+- Every question has a sort (look, wording, merge, …). How often the suggestion was the owner's answer is counted for each sort.
+- After three right ones in a row the assistant is told that it may propose a **rule** in one sentence. It is asked not to for
+  merges to a product, releases, money or what can't be undone, unless the owner brought it up, and to propose at most two a day.
+- Only the owner's yes makes it a rule. Then the assistant may decide by it. Each decision is listed with the rule, the owner can
+  take back each one, and can end a rule.
+- **Weak spot:** code checks only that the rule exists. That a decision fits it, and the limits on proposing, are only asked of
+  the assistant.
+
+**In the version approved on 27 December, not tried:**
+
+- A yes to a rule, a stage, a script or a schedule is given in the view, not in a session (#349). In the try-out it is a press in
+  the assistant's own session. Proposed besides: with the owner's own login, so in the app too.
+- A switch for each project, "Suggests" or "Answers by your rules", off at first. Proposed: it goes. Without a rule the assistant
+  decides nothing, and each rule needs its own yes.
+- The server checks each answer that is given by a rule. Proposed besides: it refuses one for a release, money or what can't be
+  undone, but for what the project's own instructions already allow.
+
+### One session, one job
+
+**Decided** (28 December). **Try-out:**
+
+- A start is refused unless its prompt has a `Done when: …` line and a fixed paragraph: only this job and what it breaks, anything
+  else into an issue, then clean up and stop. That the line can be checked is asked of the assistant.
+- The list refuses a second job for a session, unless it is a part of its first, or the owner asked for it in that session. What
+  runs on a schedule is left out. A message that hands a session more work is not stopped by code.
+- The assistant hears when a session opens a pull request that isn't its job's, has its conversation compacted, or works on after
+  its job is over. Every three hours it sees what each session is for beside what it does.
+- Sessions that the owner started and steers stay theirs and get no new jobs.
+
+**Model and effort (try-out).** Both are chosen for each start, and one without is refused (the effort behind a setting). Small
+work and waiting get the smaller model at medium effort, real work the larger one at medium, high effort is rare. When the hard
+part is over, the session is stepped down while it runs (`fleet_tune`). What the owner picked for a session stays.
+
+**Where this bends "plain Claude Code".** The first message has the fixed paragraph. It also tells the session to say when it
+waits for something outside, since pooltime removes an automated session 30 minutes after its turn ended. And a session may be
+told to ask in a dialog.
+
+**Proposed:** a session's job, its pull requests and how often it was compacted are kept by the server, so that a view can show
+them. pooltime then also knows what a session waits for, and the session needn't say so.
+
+### Cleaning up
+
+**Decided** (28 December): end to end, and each project agrees for itself. **Try-out:**
+
+- A session goes when its own part is finished, not when the request is: what is left to a release or a deploy, the checks see
+  without it.
+- Code says whether it is safe: all committed and pushed, no stash of its branch, no file that git ignores but build output and
+  scratch folders (those go too, and the scratch folders are named), nothing running, no question open, no stage that still needs
+  it, and no word from the owner there for 4 hours. The answer holds for 2 minutes.
+- Its worktree goes with it. A session that ran in the project's own folder goes alone.
+- pooltime tells a project's assistant about abandoned worktrees (#523). The assistant is asked to throw away nothing that is
+  saved nowhere else without the owner's yes; code doesn't check that.
+- Both projects of the try-out have the yes for removing all finished sessions.
+
+**Missing:** the point on the set-up page. It has to be there before a third project gets an assistant.
+
+### What an assistant has on its list asks once
+
+In pooltime since 1.77.0 (#473, for #454). The list is published as a **board** (`board.json`, #457), which names exactly the
+waits it stands for. Those sessions don't show under Needs input, push or remind a second time; the assistant shows there once,
+with its number of questions. Always shown: a permission prompt, a flag that the board doesn't name, and everything again once the
+board hasn't been written for 10 minutes. The assistant raises no flag for what is on its list.
+
+### Permission prompts
+
+- **For the owner: out** since 1.80.0, as Allow and Deny in `pooltime view` and in the app (#503, #504, part of #462). It is a
+  setting of each machine. The phone shows the prompts of an assistant's sessions first. The agreed look had the buttons in the
+  assistant's list too; that isn't built, and the list only links to the session.
+- **By the assistant: not built.** The owner approved the design on 28 December, in this order: count which kinds come up and what
+  the owner answers; a security review; then real screens to the owner, the offers and the answers. Until then the server refuses
+  every session (#575).
+
+In short, that design: a yes needs pooltime's fixed rules, the owner's yes to that kind of command in that project, and the
+assistant's judgement. The assistant can say `allow` or leave it to the owner, never deny. Deleting, sending, secrets, installs
+and what leaves the worktree are never a kind. A yes to a kind given inside a session is never taken. All of it is in #575.
+
+### The phone
+
+**In pooltime** (#464, #478, from 1.77.0): an assistant opens on **For you**, one question at a time with its pictures, own words,
+and a few seconds to take an answer back. Its chat is one tap away. It reads the same board as the server, so any session can use
+it. **Try-out:** in an assistant's chat, `ask me` brings the questions as dialogs, one by one.
+
+**Left** (#453): the field for own words looks like the message field of a chat; the way to the chat is hidden while typing; with
+a question open there is no field to write to the assistant. Later: the list of work, a chat without the steps, a push for each
+question.
+
+### Starting again
+
+**Try-out**, what happens today (#576):
+
+- The collector is started again by the assistant when it has been silent for 5 minutes.
+- The assistant's own session is not. The other project's assistant notices and tells the owner. With one assistant only, or when
+  their machine is down (both are on the same one), nobody notices.
+- A changed role or a new hook counts only after a restart by hand. Changed scripts count at once.
+- What happens after a reboot was never tried.
+- A long conversation isn't replaced by itself either. There is a command for it, with a note of at most 300 words; it is
+  still to be tried.
+
+**Proposed** (#576): pooltime starts an assistant that is down, with its conversation, on another machine if its own is gone, and
+the owner hears of it only when that didn't work. After a start it waits for news by itself. A new version of its role reaches it
+at a quiet moment, never in a turn or with a dialog open. Tried once with a real reboot. And as in the first version: a fresh
+assistant takes over from the list after a compaction or a long day, instead of one conversation that goes on for ever.
+
+## What the try-out was to tell
+
+| Question | What came out by 29 December |
 |---|---|
-| words | the owner's own words, quoted, and the message they are from |
-| title | a few words, written by the assistant |
-| stage | where it is, by the project's stages |
-| who | the worker that has it, now and before |
-| links | issue, ticket, pull requests |
-| parent | another request, one level: a big piece of work shows as `3 of 7` |
-| history | dated lines: handed to whom, asked, answered (by whom, on what), changed on the way and why, closing note |
+| Does it keep every request? | Not counted. Code makes it say what became of each part of a message |
+| Does it stay out of the work? | The hook refuses edits, builds and tests. How often it tried isn't recorded |
+| Can it write its own stages and checks? | It proposes them and the owner approves. How many checks were right at the first go isn't recorded |
+| Do plain sessions do? | Nearly: three small additions (see "One session, one job") |
+| Is it there when needed? | Questions from dialogs reach the list without it. Answers wait while it is busy, and it doesn't restart |
+| What does it cost? | Not measured |
+| Does it survive? | Still to be tried |
 
-What the assistant starts of its own accord (an error it found, a slow build) is a request too, marked **its own**. It
-is folded on the page and never counts as something the owner asked.
+The first version set the bar for going on: no request lost, at least 9 in 10 at the right stage when looked at by hand, the owner
+reads at most half of what they read before, and would rather keep it than go back. **Proposed:** the first two are counted by
+hand before the decision, and the words too if there is something to compare them with, from the private data, with only the
+numbers in #434.
 
-**Nothing the owner writes is lost.** The server stores the message before the assistant sees it. That covers the
-line on the assistant's page and the assistant's own chat (a prompt hook in the plugin reports it, in assistants only).
+More that it taught:
 
-What the owner types in a **worker** is read from its transcript, from outside. Lines that pooltime or another session
-delivered are left out, by the record the server keeps of them. The assistant gets it as a note, not as a message to
-sort: most of it is "yes, go on". It makes a request of what is one.
+- **It leans on files that Claude Code doesn't promise to keep as they are**: conversations and session states. Some dialogs were
+  missing from the conversation, words that pooltime had typed looked like the owner's, and an automatic summary looked like a
+  question. The product should read them in one place, where pooltime does already.
+- **What stood in the chat or in an earlier question was not seen.** So each question carries all it needs: pictures, command,
+  what was said before.
+- **Checks can use up GitHub's hourly limit.** A round now asks for each thing once, and keeps for a week what can't change any
+  more.
+- **A plugin and plain files go far.** What they can't do: outlive a machine, deliver as the owner, restart themselves.
 
-1. A new message is **unsorted**. The assistant splits it with a tool that takes, for each request, a quote from the
-   message. Code checks that each quote is in it.
-2. It must also say what it left out and why ("praise", "answered at once"). The page shows that under the message.
-3. A message still unsorted after 10 minutes shows amber, whatever the assistant is doing.
+### In pooltime already
 
-There is no confirm step. The owner sees the sorted list and can press `x` on a row for "not what I meant", with words.
+Made for the try-out or because of it, and of use without an assistant:
 
-### Stages
-
-Each project has its own **stages**, an ordered list. The assistant proposes them during set-up, and the owner
-approves them.
-
-| Part of a stage | Meaning |
+| What | Since |
 |---|---|
-| name | a short word the project already uses: `spec`, `QA`, `main`, `live` |
-| group | one of four that pooltime understands: `waiting`, `moving`, `yours`, `done` |
-| check | how pooltime finds out that a request has passed it |
-| quiet after | how long a request may sit here without a sign of life |
-| applies to | optional: which kinds of request have it (`app`, `server`, `docs`) |
+| A link to a session opens it (#437) | 1.73.0 |
+| `fleet_answer`: the owner's answer into another session's dialog (#445) | 1.74.0 |
+| Model and effort for a started session (#470), and for a running one (#475) | 1.75.0, 1.77.0 |
+| Boards (#457), and no second "needs you" for what is on one (#473) | 1.76.0, 1.77.0 |
+| Questions on the phone (#464, #478) | 1.77.0, 1.78.0 |
+| Abandoned worktrees told to the project's assistant (#523) | 1.79.0 |
+| Open questions survive an update (#537); Allow and Deny (#503, #504) | 1.80.0 |
+| Questions that aren't in the conversation (#565) | 1.81.0 |
 
-**Checks**, from the simplest up:
+## The parts, one by one (proposed)
 
-1. **Built in:** pull request opened, merged, its checks passed, a label; issue closed or in a named state; a commit
-   contained in a tag, a release or the last successful run of a workflow; the pooltime version on a machine.
-2. **A script** that the assistant writes and tests during set-up, for what only this project knows ("is this commit on the
-   live server?"). It gets the request's links as JSON and answers `passed`, `not yet` or `unknown`, with one line of
-   proof and an optional link. Limits: 30 seconds, no output but that answer, and it must only read.
-3. **Told by a session**, where nothing can be checked, or only a session has the sign-in.
+The two assistants go on with today's tools until the part that replaces each of them is out.
 
-The page draws the difference: `●` checked by pooltime, `◐` a session said so, `○` not yet, `·` doesn't apply.
-`unknown` shows as not yet, with why in the row's details.
+1. **Answers straight from pooltime** (#509). For every board, so also for the phone. With it a way to close a dialog as no longer
+   needed. Security review first. *Done when* an answer pressed while the assistant is busy or down reaches the session as the
+   owner's, and the session doesn't ask again.
+2. **The list in pooltime.** The owner's messages, requests, stages, checks, questions, rules and history on the fleet server, for
+   each profile and project; the tools of the try-out become tools of the fleet, for assistants only. Checks run on a machine that
+   has the project, and only as approved, so the screen for the yes comes with this part: what is proposed, from which session, in
+   its exact words (#349), drawn and approved before it is built. Both lists of the try-out are taken over. A profile that keeps
+   no text can't have an assistant yet. *Done when* the machine of an assistant can be lost and nothing of its list is.
+3. **News from pooltime.** The server knows most of it already: states, dialogs, prompts, boards. It adds each session's job, pull
+   requests and compactions, and wakes the assistant. *Done when* the collector is gone.
+4. **Starts again by itself** (#576), and is replaced by a fresh one when its conversation gets long. Needs 2 and 3. *Done when* a
+   real reboot and a lost machine have been tried.
+5. **Set-up for any project.** Role, hooks and limits ship with the pooltime plugin; one command starts an assistant. It reads the
+   project, tries its stages on finished work and shows one page to approve: stages and what came out wrong, sessions to take on,
+   open requests found, looks worth doing now and then, at most three questions, and the point about removing finished sessions.
+   Until the yes it starts nothing. *Done when* a third project runs on it.
+6. **Screens**, each drawn and approved before it is built. Assistants in a group of their own on top of the session list; a
+   session's job on its row; the list of work on the phone, and the three points of #453.
+7. **Permission prompts** (#575), in the order the owner approved. Counting needs none of the other parts.
 
-- A stage in the group `yours` is passed by the owner's own answer to its question, and is then `●`.
-- A stage that only a session can tell counts when a session other than the one that built it says so. It stays `◐`.
-- A request is **done** when every stage that applies is passed in one of these ways, or the owner says so.
+Later, each with a design of its own: schedules kept by pooltime instead of by a session; findings and slow builds as the
+assistant's own requests; "Have a session run it" (#428, approved, to be fitted to the list as it is now); work profiles.
 
-Two examples:
-
-```
- loose    asked → on main → released
- complex  idea → spec* → ticket → building → QA → review → land* → release branch → backend · android · ios · web
-```
-
-(`*`: group `yours`, so a request there is under "For you". The last four are side by side: each applies or not.)
-
-- A project may have **no stages at all**. Then there are two: `asked` and `done`, and done means its pull request is
-  merged, or the owner or a second session said so.
-- More than 3 stages don't fit as dots on a row. Then the row names the current stage in words, with a mark for how it is
-  known, and dots only for where the work goes out. The details show them all.
-- **Changing them later** goes the same way: the assistant proposes, the owner approves. Requests keep their place by
-  stage name, and one whose stage is gone goes to the nearest earlier one.
-- Stages and scripts are kept on the fleet server, per profile and project, not in the repo: repos may be public or shared.
-  Scripts run on a machine that serves the profile, in a checkout of the project, with what a session there has.
-  The server runs only the exact text the owner approved (by its hash); a changed script stops until approved. While it is
-  being written, the assistant tries it in its own session, like any command a session runs. That a script only reads is
-  asked of it and shown to the owner, not enforced.
-- A project is one repository, as in the rest of pooltime. The key is an id of its own, not the repository's name, so
-  that several repositories can become one project later. A request may link to any repository.
-
-### Who has it, and double work
-
-- The assistant hands out with one tool: `assign` a request to a session, or to a new one. The tool answers with
-  other open requests and sessions that share its issue, pull request or worktree branch. The assistant decides what to do
-  about it.
-- A new worker gets a first message like one of the owner's: their words, the issue, what is already decided. It runs on a
-  remote machine.
-- **Clashes** between workers (two deploys, merges that cancel each other's builds) are the assistant's to order, by plain
-  messages, as the hub session does now. pooltime helps by showing it what is deploying and merging. What that doesn't
-  solve belongs in the project's own tooling (a merge queue, one release note file per change), and the assistant can suggest it.
-
-### Questions and needs
-
-Everything a worker needs of the owner (a dialog, a question in its text, a flag) is caught by the server, as now.
-
-1. The server records it and tells the assistant at once.
-2. The assistant may **hold it for up to 2 minutes**: to join it with the same question from another worker, to ask the
-   worker for a missing picture, or to add its suggestion.
-3. Then it shows, with or without that. When the assistant is in a turn, asleep past its wake-up or failing, it
-   shows at once and the suggestion is added when it comes.
-4. The phone push goes when it shows, not before.
-
-The question dialog, its links and pictures, the two keys and the 5 seconds with `u` stay as they are.
-
-**What the assistant may answer.** Each project has one switch, off at first:
-
-| Setting | A question to the owner |
-|---|---|
-| **Suggests** (default) | always goes to the owner, with the assistant's pick |
-| **Answers by your rules** | the assistant may answer when a standing rule of the owner's, word for word in the rules file, covers it. All else goes to the owner |
-
-- Held in code, not in the prompt: an answer goes through a tool that the server checks (the rule is there, the
-  keyword screen, the hard limits, nothing that can't be undone), as `act.rs` does today. While a worker has an open
-  question for the owner, the plugin's hook refuses a message from the assistant to that worker, and names the tool.
-- `Answered for you 2` is on the page whenever it isn't zero, with the rule, and `u` tells the worker to undo it.
-- Work matters are the assistant's own: order, who does what, "rebase first", "this is a duplicate". Each such message
-  is in the request's history.
-- **Not held by code:** a worker can ask the assistant in a message and get an opinion back. The role says that what is
-  the owner's goes to the owner, and the history shows what was said.
-
-### Following up, and gone quiet
-
-The server notices, so nobody has to remember:
-
-- A request with no sign of life for its stage's `quiet after` (default 4 hours; no commit, no message, no change of
-  stage, worker not in a turn) goes **quiet**. The assistant is woken once to look into it.
-- Still quiet an hour later, it shows amber to the owner. No push.
-- A worker that stops with its request open (crash, restart, dead shell, failed checks) wakes the assistant at once.
-
-### Done, and cleaning up
-
-A worker is removed when all of these hold, checked by code:
-
-- its requests are done, or have moved to another session;
-- it has no open question and nothing running or scheduled;
-- its worktree has no commits that are on no remote, and no uncommitted work;
-- the assistant has read what it did and written the closing note into the history: what was done, what was decided and
-  why, what was left out. The worker isn't asked to write one.
-
-Its worktree and local branch go with it. One that waits for the owner's look at a design sleeps and stays. A request
-done stays on the page until the owner has seen it, then moves to `Done before`, where "why did it do that?" is
-answered from the history, also when the worker is long gone.
-
-### Workers in the lists
-
-Workers take the place Automated sessions have today, with three rules changed for them:
-
-| Automated today | A worker |
-|---|---|
-| can raise no flag, isn't looked at | its questions and flags go the way above |
-| removed 30 minutes after it finished | removed by "Done, and cleaning up" |
-| remote machines only | the same |
-
-`o` on a request opens its worker. While the owner writes there it is **theirs**: it moves out of Automated, the
-assistant sends it nothing and doesn't remove it, and what they write reaches the assistant as a note. It goes
-back when they press `t`, or after 2 hours without a word from them.
-
-### Screens
-
-**The session list stays as it is.** Assistants get a group of their own at the top; a project without one looks as today.
-
-```
-  Assistants
-❯ ◆ shop           2 for you · 1 quiet                                   mini-1   2m
-  ◆ homelab        nothing for you                                       mini-2   9m
-
-  Working
-  ✻ try new parser ...                                                   laptop   1m
-
-  ▸ Automated 12
-```
-
-- `enter` or `→` on an assistant opens its **page**. `←` goes back.
-- What a project with an assistant needs is counted on its line, not listed again under Needs input.
-- `ctrl+n` switches between the session list and the **Assistants mode**: the same assistants, each with what it needs of you
-  open under it. Switching is remembered. Everything is reachable from either.
-
-**The page** is what the owner liked (drawing 4), on the project's own stages:
-
-```
- shop                                                       2 for you · 5 open · 2 done
- ─────────────────────────────────────────────────────────────────────────────────────
- For you
- ❯ Empty-cart copy: which line?                checkout-copy · 2 pictures            2h
-   Deploy before or after the sale?            assistant                            20m
-
- Asked by you                                                  main  live  phone
-   Coupon stacking                             in review · #91   ○     ○     ·      1d
-   Bigger buttons in the app                   next build · #88  ●     ·     ○      7h
-   Search finds nothing in Dutch               quiet since it was handed over       9h
-   Refund flow                                 3 of 7                               2d
-
- Done and checked
-   Address step                                live 9:12 PM      ●     ●     ·      1h
-
- ▸ Its own 4   ▸ Automated 6   ▸ Done before 31
- ─────────────────────────────────────────────────────────────────────────────────────
- ❯ tell the assistant
-```
-
-- `enter` answers (the question dialog opens in place), `o` opens the worker, `x` "not what I meant" or "not needed",
-  `n` nudges, `?` shows a request's history and all its stages, `c` opens the assistant's own chat.
-- What the owner types goes to the assistant. Images, skills and `@` work as in every other input.
-- The assistant's replies don't show as chat. A sorted message shows as its requests; a real answer to a question of
-  the owner's shows as one block, until they press a key. More is in the chat.
-- Quiet rows are amber, and first among "Asked by you". Nothing else gets a colour but done.
-
-### The assistant session
-
-- **Role:** an agent file in the pooltime plugin (`agents/assistant.md`), the same for every project. The server starts it
-  with `--agent`, on a remote machine, named `<project> assistant`, never tagged automated.
-- **Limits:** no `Edit`, `Write` or `NotebookEdit`. Shell for reading only. Since a plugin agent's own hooks are ignored,
-  the plugin's shared `PreToolUse` hook enforces this for sessions the server knows as assistants: it allows a short list of
-  read-only commands and refuses the rest. Read-only subagents are allowed.
-- **Project part:** stages, rules, schedules and settings come from the server when it starts and through its tools.
-- **Tools** (fleet MCP server, for assistants only): sort a message; list, read and change requests; assign; note;
-  suggest an answer; answer by rule; propose stages, a script or a schedule; close out a worker.
-- **Kept alive by the server:** exactly one per profile and project. It is woken by a batch of events (at most once
-  a minute, at once for the owner's words or a question), not by a timer. When it dies, its machine goes away, or it
-  fails three times in a row, a new one starts elsewhere.
-- **Renewed, not compacted:** after its context has been compacted once, or when idle after a day's work, the server starts a
-  fresh one with the list and a hand-over note of at most 300 words, and ends the old one.
-- **Written words:** its role asks for no reports. What it says goes into fields with a length limit.
-- **Budget:** counted per project in the pool's usage. When accounts run low it holds back its own requests first, then
-  schedules, never the owner's.
-
-### Scheduled and proactive work
-
-- A **schedule** is kept by the server (what, when, which project). When due, the server starts a worker for it, or
-  wakes the assistant if it is only a look. It doesn't depend on an open session.
-- The set-up proposes some, off until the owner ticks them: errors, abandoned pull requests, slow or flaky builds,
-  dependencies.
-- A finding becomes a request of its own (`Its own`), or nothing. "Nothing new" is never written anywhere.
-- It may start on a finding by itself when the owner's rules allow that kind ("fix bugs you find"). Otherwise it is one
-  suggestion under For you, at most three open at a time.
-- **Performance** means how fast work gets through: build times, waiting pull requests, work done twice, quiet
-  requests. It is one of the schedules.
-
-### Setting one up
-
-`/assistant` on the new-session line in a project, or `a` on a project in the Folder screen. Then:
-
-1. The server starts the session. It reads the repo's docs, the tracker, the last 20 merged pull requests and the
-   running sessions. It asks nothing that these answer.
-2. It tries its stages and scripts on five pieces of finished work, and fixes what comes out wrong.
-3. It shows **one page** to approve: the stages with that try-out, the sessions it would take on, open requests it found
-   in them, the schedules it suggests, and at most three questions.
-4. The owner changes what they like, in their own words, and approves with `enter`.
-
-Before that it changes nothing: no session is taken on and no work is started. For a loose project the page may be
-three lines.
-
-### Rules, trust and profiles
-
-- The rules file per profile and project stays, with its hard limits.
-- Rules, stages, scripts, schedules and the "answers" switch change only with the owner's yes in the view. A session
-  can propose, never set (this settles #349 for all of them).
-- Everything here is kept per profile. A profile that keeps no text (`store_text` off) can't have an assistant yet: requests
-  are the owner's words. Later project.
+**How we know that it works**, a week after part 5: every request in the owner's messages is on the list (read by hand); none was
+quiet for over 5 hours unseen; nothing was `●` that wasn't so; no question took over 2 minutes longer to reach the owner than
+without an assistant; the owner reads at most a fifth of the words for each request that they read before.
 
 ## What goes
 
-About 90,000 lines are today's Assistant, tests included. In the new design:
+**Decided** (#482): the server-side Assistant and its ctrl+n screen. They have been off for good since 1.77.0 (#483); what is left
+is their code, in four steps that depend on none of the parts above. So the second mode on `ctrl+n` that the first version drew is
+gone too: assistants are found in the session list.
 
-| Stays, moved under requests | Goes |
-|---|---|
-| catching questions, dialogs and flags; which question an answer closes | the judge runs per stall, and `compare` |
-| links and pictures of a question | five levels and three cares, replaced by one switch |
-| the question dialog, held answers, `u` | figures, raise suggestions, `k` / `w` |
-| answering a dialog from outside | "where each project stands" summaries |
-| rules file, hard limits, keyword screen, record of what pooltime sent | To check, Your jobs, the projects screen, the card |
-| pushes, budgets | asking the session first (the assistant does that) |
+- First moved out, since other things use them: answering a dialog, looking at a session, the record of what pooltime sent, and
+  some pieces of the view. The list is in #482. After each step `fleet_answer`, the phone's answers and Allow and Deny are tried.
+- `events = ["held"]` in a config keeps parsing.
+- The rules files are the owner's words: they are asked before those are deleted.
+- The approved web and phone designs of 15 December stay when the old documents go.
+- **Lost without an assistant:** a question in the text of a finished or still working session is listed by nobody. A project
+  without an assistant session has only its sessions' own rows.
 
-Issues #326, #324, #360, #364, #400 and #419 close or get rewritten, each with a line why.
-
-Old and new run side by side only per project: with an assistant, the old Assistant leaves that project alone. The
-old one is removed in phase 4, not kept as a fallback. A project without an assistant session then shows its sessions
-under Needs input in the list, with the same question dialog.
-
-## Phases
-
-Each is used before the next, and the experiment may change all that follow it.
-
-0. **The experiment**, above.
-1. **List and assistant, one project.** Requests, sorting, `assign`, built-in and script checks, set-up, page, group in
-   the list, questions through the assistant (Suggests only), renewal. On the project of the experiment.
-2. **Workers out of sight.** Under Automated, closing notes, checked removal, quiet, "theirs" while the owner drives.
-   Then the loosest project.
-3. **Ahead of the owner.** Schedules, findings, performance, and "Answers by your rules". Then the most complex project.
-4. **Removal** of what goes, once the first two projects have run on assistants for a week.
-5. The phone app gets its own design on the same data.
-
-## How we know it works
-
-Checked on the first project after a week, against the hub session's own record:
-
-- every request in the owner's messages is on the list (read by hand, 100%);
-- none was quiet for over 5 hours without showing amber;
-- no row was `●` for something that wasn't so;
-- the owner reads at most a fifth of the words, per request, that they read before;
-- no question took more than 2 minutes longer to reach them.
+If the owner decides against assistant sessions, the branch, the copy of the plugin and the data are removed, and #575, #576 and
+#509 are closed or rewritten for what is left.
 
 ## Left to the builder
 
-Table layouts, tool names and shapes, how events are batched, the exact read-only command list (start strict), how a machine
-is picked for scripts, wording, and how today's code is split up to keep the left column of "What goes".
-
-Calls made here by the designer, open to correction: the 2-minute hold, 10 minutes unsorted, 4 hours quiet, 2 hours to
-give a worker back, renewing after one compaction, scripts kept on the server.
-
-## Checked already
-
-With a throwaway session (Claude Code 2.1.358, a plugin loaded for that session only):
-
-- **A plugin's agent file works for a background session.** It kept its role and had no edit tools at the start, after a
-  message from another session, and after being stopped and woken again.
-- **The plugin's shared hook knows an assistant** by the `agent_type` it is given, and stopped each write through the shell.
-- **The prompt hook tells other sessions' messages apart**: they come in a tag of their own.
-- **A mod's pane shows beside the chat** of a background session opened with `claude attach`, at 175 and at 120 columns, and
-  follows a file that changes within seconds. It opens by itself only from 144 columns; below that it must be asked for
-  once.
-
-**Not checked:** that the hook also fires for what the owner types in an attached session, whether the role survives a
-compaction, and how long a session stays awake with only the watcher running. The experiment's first day covers these.
+Tool names and shapes, table layouts, how news is gathered, where checks run, the exact list of commands an assistant may use, and
+the wording. The numbers above (4 hours quiet, 10 minutes unsorted, 1.5 seconds before a press counts, …) are the try-out's,
+chosen by whoever built it, and open to correction.
