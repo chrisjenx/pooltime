@@ -368,7 +368,7 @@ fn a_running_gradle_no_longer_keeps_its_build_cache_over_the_cap() {
     assert!(!old.exists() && new.exists(), "a day's builds stay");
 }
 
-fn git(dir: &Path, args: &[&str]) {
+pub fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -392,7 +392,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// `home`/app with a worktree beside it for each of `names`.
-fn repo_with(home: &Path, names: &[&str]) -> PathBuf {
+pub fn repo_with(home: &Path, names: &[&str]) -> PathBuf {
     let repo = home.join("app");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q"]);

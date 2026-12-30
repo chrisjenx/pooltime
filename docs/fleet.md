@@ -515,6 +515,7 @@ merged_settle_minutes = 30        # a finished session whose PR merged loses its
 gh = true                         # ask gh whether a PR merged at exactly the worktree's HEAD
 interval_minutes = 30             # how often the cleanup runs
 build_output = true               # delete target/ and build/ of merged, clean, idle worktrees
+build_output_hours = 0            # ... of the others too, once nothing wrote to them this long (0: off)
 builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Safe worktree auto-clean)
 keep_free_percent = 50            # with less of the disk free, old builds and caches go (0: off)
 old_days = 3                      # ... once nothing wrote to them this long (at least 1)
@@ -5129,6 +5130,14 @@ no git checkout anywhere inside, and nothing written in the last hour. Just befo
 the agent lists sessions and processes again and re-reads git; any doubt keeps the folders. Its
 sources stay until the worktree's own rule removes it.
 
+With `build_output_hours` set (0, the default, leaves this off), such folders also go from a worktree whose
+work hasn't landed, or that has changes, once nothing wrote to anything in them for that many hours. A session
+that only sits there doesn't keep them, even one that waits for you, as Claude Code's own processes stay in a
+worktree for days: it builds again when it goes on. They stay while any other program works in the worktree or
+names it, a file in them is open, a session that works there wrote to its conversation in the last 3 hours, the
+worktree is locked by hand (a lock that names no process), or any of that can't be told. The folder is first
+renamed into the worktree's own git folder, so a session that goes on meanwhile finds all of its build or none.
+
 **Caches:** the entries of a cache folder that were written to least recently (by the newest time
 inside each, a few levels deep) go while it is over its cap (never `/`, the home folder or a parent
 of it, never through a symlink). A cache is left alone for the pass while the tool that fills it
@@ -5189,6 +5198,7 @@ fleet server (`disk_use` in the machine's resources). The machines screen and th
 while less than half of the disk is free.
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
+2 minutes after a session moved to the machine or away from it (with 10 minutes between two passes),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of
 the volume). `[cleanup] enabled = false` turns it off. To see what it would do, or to run it once
 now:
