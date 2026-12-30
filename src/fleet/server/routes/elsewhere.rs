@@ -66,7 +66,13 @@ fn holds(folder: &str, path: &str) -> bool {
     !home && under(folder, path)
 }
 
-/// How closely `s` is tied to `path`: the length of its folder that holds it, the most for its own
+/// How deep a folder is, whatever the home folder it is in is called on that machine.
+fn depth(folder: &str) -> usize {
+    let folder = folder.trim_end_matches('/');
+    in_home(folder).unwrap_or(folder).len()
+}
+
+/// How closely `s` is tied to `path`: the [`depth`] of its folder that holds it, the most for its own
 /// job folder; `None` when it has nothing to do with it.
 fn closeness(s: &FleetSession, path: &str) -> Option<usize> {
     let job = &s.info.job_id;
@@ -76,7 +82,7 @@ fn closeness(s: &FleetSession, path: &str) -> Option<usize> {
     [&s.info.cwd, &s.info.project_dir]
         .into_iter()
         .filter(|f| holds(f, path))
-        .map(|f| f.trim_end_matches('/').len())
+        .map(|f| depth(f))
         .max()
 }
 
@@ -105,7 +111,7 @@ fn places(snap: &Snapshot, asked: &str, path: &str) -> Vec<Place> {
         .filter_map(|s| closeness(s, path))
         .max()
         // In a worktree that no session there works in, its checkout says nothing.
-        .filter(|own| worktree(path).is_none_or(|w| *own >= w.len()));
+        .filter(|own| worktree(path).is_none_or(|w| *own >= depth(w)));
     let mut found: Vec<(usize, Place)> = snap
         .sessions
         .iter()
@@ -154,6 +160,8 @@ pub(super) async fn read(
     let mut silent: Vec<String> = Vec::new();
     let mut refused = None;
     let mut asking: FuturesUnordered<_> = FuturesUnordered::new();
+    // The places that have not answered yet.
+    let mut open = std::collections::BTreeSet::new();
     for (at, p) in places(&state.snapshot(), asked, path)
         .into_iter()
         .enumerate()
@@ -168,6 +176,7 @@ pub(super) async fn read(
             offset: span.0,
             len: span.1,
         };
+        open.insert(at);
         asking.push(async move {
             let got = state.call(&p.machine, command, wait).await;
             (at, p, got)
@@ -177,6 +186,7 @@ pub(super) async fn read(
     let mut best: Option<(usize, Found)> = None;
     let mut until = tokio::time::Instant::now() + wait + GRACE;
     while let Ok(Some((at, p, got))) = tokio::time::timeout_at(until, asking.next()).await {
+        open.remove(&at);
         let machine = p.machine;
         match got {
             // Another file of that name is not the one that was meant.
@@ -195,9 +205,6 @@ pub(super) async fn read(
                         },
                     ));
                 }
-                if at == 0 {
-                    break;
-                }
             }
             Ok(r) => match r.error.filter(|e| !r.ok && !e.starts_with("no file ")) {
                 Some(e) => {
@@ -209,6 +216,12 @@ pub(super) async fn read(
                 silent.push(format!("{machine}, which may have it, did not answer"));
             }
             Err(CallError::Enqueue(e)) => silent.push(format!("{machine} may have it, but {e}")),
+        }
+        // Only a likelier one is worth waiting for.
+        if let Some((b, _)) = &best {
+            if open.first().is_none_or(|next| next > b) {
+                break;
+            }
         }
     }
     if let Some((_, found)) = best {
@@ -309,6 +322,15 @@ mod tests {
             names(&snap, &format!("{wt}home/.scratch/1.png")),
             Vec::<String>::new()
         );
+        // Nor does a longer name of the home folder make it a closer one.
+        let long = Snapshot {
+            sessions: vec![
+                session("mini-1", "asked", "/home/me/git/app", ""),
+                session("mini-2", "same", "/Users/longname/git/app", ""),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(names(&long, "~/git/app/report.png"), Vec::<String>::new());
         // Another session's worktree, and one that a subagent made.
         assert_eq!(
             names(&snap, &format!("{wt}bridge/.scratch/1.png")),
