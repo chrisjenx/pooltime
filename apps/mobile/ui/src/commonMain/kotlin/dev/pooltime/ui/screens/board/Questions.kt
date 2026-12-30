@@ -18,7 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -36,6 +36,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -227,31 +230,51 @@ private fun StepButton(icon: ImageVector, label: String, enabled: Boolean, onCli
     ) { Icon(icon, label, Modifier.padding(horizontal = 9.dp, vertical = 7.dp).size(22.dp)) }
 }
 
-/** Everything there is to know before answering: the question in full, its pictures, detail and what was said. */
+/** The question shown is all there is on the list: nothing to count, and nowhere to step to. */
+internal fun alone(ui: BoardUi, item: BoardItem): Boolean = ui.items.size == 1 && ui.unread == 0 && item.stand == Stand.Asks
+
+/**
+ * Everything there is to know before answering, in one scroll: the question in full, its pictures,
+ * detail and what was said, then its choices ([answers]; null where they stand somewhere else). [lead]:
+ * who asks, where no bar over it says so.
+ */
 @Composable
-fun QuestionBody(
+internal fun QuestionBody(
     ui: BoardUi,
     item: BoardItem,
     links: LinkHandler,
     picture: (BoardQuestion, BoardPicture) -> StateFlow<PictureState>,
     onPicture: (Int) -> Unit,
     onOpenFile: (String) -> Unit,
+    reading: Reading,
     modifier: Modifier = Modifier,
-    padding: PaddingValues = PaddingValues(),
+    lead: (@Composable () -> Unit)? = null,
+    answers: (@Composable (BoardQuestion) -> Unit)? = null,
 ) {
     // Another question starts at its top; a new list or a fold keeps the place.
     key(questionKey(item)) {
         val q = item.question
+        val scroll = reading.pane.scroll
+        // The keyboard takes from the end of what shows: what stood over it still does.
+        LaunchedEffect(scroll) {
+            var was = 0
+            snapshotFlow { scroll.viewportSize }.collect { now ->
+                if (was != 0 && now != 0) scroll.scrollBy((was - now).toFloat())
+                was = now
+            }
+        }
+        Column(modifier.fillMaxSize().then(reading.pane.modifier()).verticalScroll(scroll).testTag(QUESTION)) {
         Column(
-            modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal = Spacing.edge).padding(top = Spacing.xs, bottom = Spacing.l).testTag(QUESTION),
-            verticalArrangement = Arrangement.spacedBy(Spacing.m),
+            Modifier.padding(horizontal = Spacing.edge).padding(top = if (lead == null) Spacing.xs else 0.dp, bottom = Spacing.s),
+            verticalArrangement = Arrangement.spacedBy(Spacing.s),
         ) {
+            lead?.invoke()
             if (item.stand == Stand.Asks && q?.prepared == false) {
                 Text(standLine(item.copy(answer = null), ui.name, 0).orEmpty(), style = MaterialTheme.typography.labelLarge, color = LocalStatusColors.current.needsInput)
             }
             // A prompt's is a session's name, not markdown.
             if (item.prompt != null) Text(item.asked, style = MaterialTheme.typography.titleMedium)
-            else QuestionText(item.asked, links, style = MaterialTheme.typography.bodyLarge.copy(fontSize = MaterialTheme.typography.bodyLarge.fontSize * 1.06f, color = MaterialTheme.colorScheme.onSurface))
+            else QuestionText(item.asked, links, Modifier.onGloballyPositioned(reading::placed), style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 23.sp, letterSpacing = 0.2.sp, color = MaterialTheme.colorScheme.onSurface))
             if (q == null) return@Column
             if (q.pictures.isNotEmpty()) {
                 Column {
@@ -277,6 +300,8 @@ fun QuestionBody(
                     modifier = Modifier.clip(MaterialTheme.shapes.extraSmall).clickable { onOpenFile(page) }.padding(vertical = Spacing.m),
                 )
             }
+        }
+            if (q != null && item.stand == Stand.Asks) answers?.invoke(q)
         }
     }
 }

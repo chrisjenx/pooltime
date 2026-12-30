@@ -384,20 +384,24 @@ options, pictures, detail and what you said before. Its row then says "3 questio
 what it is doing (the Sessions badge counts the session once), and it opens on **For you**;
 **Chat**, one tap away, is the session as always. A session without a board looks as before.
 
-- One question at a time, with **‹ ›** for its neighbours and **1 of 7** for the whole list, where
+- One question at a time, with **‹ ›** for its neighbours and **1 of 7** for the whole list (neither with
+  only one), where
   each question says what there is to look at ("6 pictures", "12 tickets"). Questions another
   session asks by itself come last and say so.
 - A question's text is markdown, as in the chat, with only the sentence that asks in bold. A tap on a link in
   it or in its detail opens the page or the file. A file is looked for on the machine of the session
   that asks, or on the one of the session that keeps the board when it is in that one's own folder.
-- The answers stand where the message field is: the session's pick as the filled button with its
-  reason, the other options, and **In my own words**, whose text is kept per question. An option that
-  sends anything but its label or number says what it sends.
+- The choices follow the question in the same scroll, as numbered rows with what each means in grey. The
+  session's pick has its number filled, and **why** under it opens the reason. An option that sends
+  anything but its label or number says what it sends. **In my own words** stands where the message field
+  is, always in reach, and its text is kept per question.
 - One tap answers. The next question shows at once, and for 5 seconds a bar says "“Yes” goes to shop
   in 4 s" with **Undo**. Answering the next one, or leaving the questions, sends it at once; leaving the
   app too, which stays connected for up to 9 seconds for that. What can't go by then goes when you
   open the app again, and the questions say so. For half a second after a question came to stand
-  there by itself, taps on its answers don't count: they were meant for what stood there before.
+  there by itself, taps on its answers don't count: they were meant for what stood there before. Nor do
+  they while a choice moves on screen and for a moment after. A tap on a choice that was cut, or before
+  the end of the question was on screen, shows the rest instead, and one while you type closes the keyboard.
 - An answer is a message to the session and goes [as every message
   does](#messages-the-session-doesnt-show-yet): kept on the phone until the session has it. Then its
   question says "shop has “Yes” since 17:00" until a newer list comes without the question, and
