@@ -484,6 +484,9 @@ A session that looks after others (`manages` in its board) has their prompts fir
 oldest first, one per session, and they count there. The app answers them itself, as you, and not through that
 session. A session listed there is one of the same profile, whether the board is still kept or not.
 
+Where the window is low or the text large, the flag, the news and the tabs over a prompt give way, so that some of the
+command always shows. On **For you** a pull down brings them back; over a session's own prompt they scroll, and **Hide** folds the prompt.
+
 Where a prompt can't be answered from the phone, the same place says so, with the way to the session.
 
 What a call says is only in the app's memory, while a screen that shows it is open (also with the app in the

@@ -60,6 +60,8 @@ import dev.pooltime.ui.components.floats
 import dev.pooltime.ui.components.rememberComposerFocus
 import dev.pooltime.ui.components.rememberResizableSplit
 import dev.pooltime.ui.platform.rememberBeingRemade
+import dev.pooltime.ui.screens.prompt.CALL_LEAST
+import dev.pooltime.ui.screens.prompt.GiveWay
 import dev.pooltime.ui.screens.prompt.PromptBody
 import dev.pooltime.ui.screens.prompt.PromptDesk
 import dev.pooltime.ui.theme.LocalStatusColors
@@ -228,9 +230,12 @@ private fun ListLead(ui: BoardUi, dialog: Boolean) {
     )
 }
 
-/** For you on a narrow window: one question, or the list where the composer is back ([dialog]: with the session's own question in it). */
+/**
+ * For you on a narrow window: one question, or the list where the composer is back ([dialog]: with the
+ * session's own question in it). [bars]: the screen's own, where a prompt is shown; they give way to it.
+ */
 @Composable
-fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, desk: PromptDesk?, typing: Boolean, dialog: Boolean, modifier: Modifier = Modifier) {
+fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, desk: PromptDesk?, typing: Boolean, dialog: Boolean, modifier: Modifier = Modifier, bars: @Composable () -> Unit = {}) {
     val now = rememberNow(counting(ui))
     Column(modifier.fillMaxSize()) {
         val item = ui.current
@@ -238,9 +243,10 @@ fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkH
             !ui.loaded -> NoListYet(ui, vm::reload)
             dialog || forYou.calm || item == null -> QuestionList(ui, now, null, forYou::select, forYou::showChat, barShown = true, header = { ListLead(ui, dialog) })
             else -> {
-                if (!typing) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = forYou::step, onOpenSession = onOpenSession)
-                if (desk != null) PromptBody(desk, now, Modifier.weight(1f))
-                else QuestionBody(ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, Modifier.weight(1f))
+                val head = @Composable { if (!typing) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = forYou::step, onOpenSession = onOpenSession) }
+                if (desk != null) return@Column GiveWay(desk.ui.first?.id, CALL_LEAST, bars = bars, head = head) { PromptBody(desk, now) }
+                head()
+                QuestionBody(ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, Modifier.weight(1f))
             }
         }
     }
