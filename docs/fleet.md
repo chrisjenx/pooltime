@@ -574,6 +574,33 @@ path = "~/Library/Caches/some-tool"
 max_gb = 20
 ```
 
+#### Renaming a machine
+
+From an admin view, while the machine goes on working:
+
+```sh
+pooltime fleet rename-machine mini-1 studio-1
+```
+
+- **What stays:** its sessions with their conversations, pins, order, tags, flags and schedules, its
+  token and pool key, and the settings in its `agent.toml`, the [secrets](#secrets-for-mcp-servers) meant for it and what it may adopt,
+  and the [cleanup times the server sets for it](#cleanup-times-from-the-fleet-server)
+  (if it has none, any already set for the new name count).
+- **What happens:** the server uses the new name at once. The agent reads it in the answer to its next
+  report, writes it into `agent.toml` and restarts when no command, move or SSH connection would be
+  cut off (6 hours later at the latest). Until then it goes by the old name, which the server still
+  takes, and so does an agent too old to know of renaming, or one that is offline now.
+- **Refused** while a session moves to or from it, and for a name another machine has.
+- **By hand:** the command names the machines whose [`[shell] allow_from`](#ssh-to-any-fleet-machine)
+  has the old name; change it there. `pooltime ssh` and `NAME.pooltime` take only the new name from then
+  on, also in scripts and `~/.ssh/config` entries of your own; the host key stays. A session open in a
+  view may have to be opened again. The phone app asks again whether the machine's HTML pages may run
+  scripts.
+- The machine's own hostname is not pooltime's: it neither reads nor changes it.
+- **With the [Ansible role](fleet-rollout.md)**, rename first. Change the inventory once `pooltime agent
+  doctor` on the machine says `agent.toml: machine` with the new name, and don't run the playbook on it in
+  between: with a name `agent.toml` doesn't have it joins the machine anew.
+
 ### 3. A view
 
 ```sh
@@ -7440,7 +7467,7 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
 - **Join codes and tokens.** A join code is single-use and expires after 10 minutes. Joining
   exchanges it for a bearer token. The server stores codes and tokens only as SHA-256 hashes in
   `fleet.db` and compares them in constant time. Agents and views keep their token in `agent.toml`
-  or `view.toml`, mode 0600. `pooltime server revoke NAME` takes a token away on the next request.
+  or `view.toml`, mode 0600. [Renaming a machine](#renaming-a-machine) keeps its token. `pooltime server revoke NAME` takes a token away on the next request.
 - **Roles.**
   - `machine` (an agent): report its sessions, take commands.
   - `view`: list sessions and machines, follow live updates, start, stop, remove, pin, rename,

@@ -1291,6 +1291,23 @@ impl MoveStore {
             .collect()
     }
 
+    /// Whether a session is on its way to or from `machine`.
+    pub fn moving(&self, machine: &str) -> bool {
+        (self.moves.values()).any(|r| r.in_progress() && (r.from == machine || r.to == machine))
+    }
+
+    /// Machine `old` is `new` now, in every record. Written each time, so a run after one that
+    /// couldn't write does.
+    pub fn rename_machine(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
+        for r in self.moves.values_mut() {
+            let names = [&mut r.from, &mut r.to].into_iter();
+            for name in names.chain(&mut r.not_checked).filter(|n| *n == old) {
+                *name = new.to_owned();
+            }
+        }
+        self.write(self.moves.clone())
+    }
+
     /// Moves not yet ended.
     pub fn active(&self) -> Vec<&MoveRecord> {
         self.moves.values().filter(|r| !r.ended()).collect()
@@ -1302,6 +1319,10 @@ impl MoveStore {
         let mut next = self.moves.clone();
         next.insert(rec.id.clone(), rec);
         retain(&mut next, now);
+        self.write(next)
+    }
+
+    fn write(&mut self, next: BTreeMap<String, MoveRecord>) -> anyhow::Result<()> {
         if let Some(path) = &self.path {
             if let Some(dir) = path.parent() {
                 crate::fleet::tls::create_private_dir(dir)?;
@@ -1730,16 +1751,19 @@ impl FleetState {
         }
     }
 
-    /// Let go of the old copies kept on machines that left the fleet (`live`: the machines that
-    /// still have a token).
-    pub(super) fn forget_kept_on_gone(self: &Arc<Self>, live: &std::collections::HashSet<String>) {
-        let gone: Vec<String> = self
-            .moves()
-            .moves
-            .values()
-            .filter(|r| r.kept && !live.contains(&r.from))
-            .map(|r| r.id.clone())
-            .collect();
+    /// Let go of the old copies kept on machines that left the fleet.
+    pub(super) fn forget_kept_on_gone(self: &Arc<Self>) {
+        let gone: Vec<String> = {
+            let moves = self.moves();
+            // Read with the moves held: a rename changes both at once.
+            let Ok(live) = self.auth.active_names(super::auth::Role::Machine) else {
+                return;
+            };
+            (moves.moves.values())
+                .filter(|r| r.kept && !live.contains(&r.from))
+                .map(|r| r.id.clone())
+                .collect()
+        };
         for id in gone {
             self.move_event(&id, MoveEvent::KeptGone);
         }

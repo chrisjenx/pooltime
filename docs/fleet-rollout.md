@@ -435,7 +435,8 @@ rm ~/.pooltime/fleet/agent.toml ~/.pooltime/fleet/agent-server.pem
   `ANTHROPIC_AUTH_TOKEN` from the mini's `settings.json` (or rotate the pool's key).
 - Remove pooltime itself only when no pool service runs there (`pooltime service status`):
   `brew uninstall pooltime`.
-- To move a mini to a new name, revoke the old name and join under the new one.
+- Only its name is to change? Don't revoke it: [rename it](fleet.md#renaming-a-machine), and its
+  sessions stay.
 
 Ansible: `ansible-playbook revoke.yml -l mini-1.example.lan -e pooltime_revoke_confirm=true`
 (add `-e pooltime_revoke_clear_claude_env=true` and `-e pooltime_revoke_uninstall=true` as

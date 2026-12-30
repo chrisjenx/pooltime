@@ -181,6 +181,41 @@ fn edit_start_on(text: &str, on: StartOn) -> anyhow::Result<String> {
     Ok(doc.to_string())
 }
 
+/// Machine `old` is `new` now: its settings (`[fleet.machines.<name>]`) in `paths`'
+/// `config.toml` go with it. Whether there were any.
+pub fn rename_machine(paths: &crate::config::Paths, old: &str, new: &str) -> anyhow::Result<bool> {
+    let text = match std::fs::read_to_string(&paths.config) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", paths.config.display())),
+    };
+    if edit_rename(&text, old, new)?.is_none() {
+        return Ok(false);
+    }
+    rewrite(paths, |text| {
+        Ok(edit_rename(text, old, new)?.unwrap_or_else(|| text.to_owned()))
+    })?;
+    Ok(true)
+}
+
+/// `text` with `old`'s table under `[fleet.machines]` called `new`; `None` when it has none.
+/// It replaces what a machine that had the name `new` before left there.
+fn edit_rename(text: &str, old: &str, new: &str) -> anyhow::Result<Option<String>> {
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    let Some(machines) = doc
+        .get_mut("fleet")
+        .and_then(|f| f.get_mut("machines"))
+        .and_then(|m| m.as_table_like_mut())
+    else {
+        return Ok(None);
+    };
+    let Some(its) = machines.remove(old) else {
+        return Ok(None);
+    };
+    machines.insert(new, its);
+    Ok(Some(doc.to_string()))
+}
+
 /// Replace `paths`' `config.toml` with `edit` of its text, when the result is a valid config.
 pub(super) fn rewrite(
     paths: &crate::config::Paths,

@@ -125,6 +125,7 @@ pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/fleet/v1/join", post(join))
         .route("/fleet/v1/machines/join-code", post(machine_join_code))
+        .route("/fleet/v1/machines/{machine}/rename", post(machine_rename))
         .route("/fleet/v1/report", post(report))
         .route("/fleet/v1/whoami", get(whoami))
         .route("/fleet/v1/update", get(update_status).post(update_now))
@@ -395,6 +396,38 @@ fn code_target<'a>(
     Ok((url, CodeTrust::Pinned(t.fingerprint.as_str())))
 }
 
+#[derive(Deserialize)]
+struct MachineRenameRequest {
+    to: String,
+}
+
+/// `POST /fleet/v1/machines/{machine}/rename` (admin): call the machine something else
+/// ([`super::rename`]). Answers what is left to do by hand.
+async fn machine_rename(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(machine): Path<String>,
+    Json(req): Json<MachineRenameRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use super::rename::RenameError;
+    let p = admin_view(&state, &headers)?;
+    let (s, old, new) = (state.clone(), machine.clone(), req.to.clone());
+    let left = tokio::task::spawn_blocking(move || s.rename_machine(&old, &new))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| {
+            let status = match e {
+                RenameError::Unknown(_) => StatusCode::NOT_FOUND,
+                RenameError::Bad(_) => StatusCode::BAD_REQUEST,
+                RenameError::Taken(_) | RenameError::Moving(_) => StatusCode::CONFLICT,
+                RenameError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            ApiError::new(status, e.to_string())
+        })?;
+    tracing::info!(admin = %p.name, machine = %machine, to = %req.to, "fleet audit: machine renamed");
+    Ok(Json(json!({ "machine": req.to, "left": left })))
+}
+
 /// `POST /fleet/v1/machines/join-code` (admin): a single-use machine join code, as
 /// `pooltime server add-machine NAME` prints, valid for the usual 10 minutes, with the machine's
 /// setup options kept for its setup script, and the one-liner that runs that script. Rate
@@ -630,7 +663,8 @@ async fn report(
     Json(report): Json<MachineReport>,
 ) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
-    if report.machine != p.name {
+    // One just renamed reports under its old name until its agent has read the new one below.
+    if report.machine != p.name && !state.auth.was_named(&p.name, &report.machine) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             format!(
@@ -666,6 +700,7 @@ async fn report(
     };
     answer.automated = automated;
     answer.cleanup = state.cleanup_times(&machine);
+    answer.machine = Some(machine.clone());
     answer.update = Some(state.fleet_update_for(&machine));
     (answer.inference_relay, answer.inference_relay_urls) = state.inference_relay();
     Ok(Json(answer).into_response())

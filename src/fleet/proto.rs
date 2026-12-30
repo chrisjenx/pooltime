@@ -3831,6 +3831,10 @@ pub struct ReportAnswer {
     /// older servers, which ignore such a session's flag all the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automated: Vec<String>,
+    /// The machine's name: another than it reported once it was renamed, for its `agent.toml`.
+    /// Left out by older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     /// The cleanup times the server sets for this machine, empty when none. Left out by older
     /// servers and by one that can't read its config: the machine then keeps what it last heard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6951,6 +6955,7 @@ mod tests {
     #[test]
     fn report_answer_carries_machine_assistant() {
         let answer = ReportAnswer {
+            machine: Some("mini-1".into()),
             update: None,
             inference_relay: false,
             inference_relay_urls: Vec::new(),

@@ -449,6 +449,31 @@ impl Rollout {
         }
     }
 
+    pub fn rename_machine(&mut self, old: &str, new: &str) {
+        let s = &mut self.state;
+        let turn = s.turn.as_mut().map(|t| &mut t.machine);
+        let stopped = s.stopped.as_mut().map(|t| &mut t.machine);
+        for name in [turn, stopped].into_iter().flatten() {
+            if name == old {
+                *name = new.to_owned();
+            }
+        }
+        if let Some(p) = s.passed.remove(old) {
+            s.passed.insert(new.to_owned(), p);
+        }
+        if let Some(n) = s.tries.remove(old) {
+            s.tries.insert(new.to_owned(), n);
+        }
+        if s.gave_up.remove(old) {
+            s.gave_up.insert(new.to_owned());
+        }
+        s.told = std::mem::take(&mut s.told)
+            .into_iter()
+            .map(|(m, v)| (if m == old { new.to_owned() } else { m }, v))
+            .collect();
+        self.save();
+    }
+
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let write = serde_json::to_vec_pretty(&self.state)

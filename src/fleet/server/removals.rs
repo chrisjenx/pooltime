@@ -82,6 +82,25 @@ impl RemovalStore {
         self.all.keys().cloned().collect()
     }
 
+    /// Machine `old` is `new` now: what is to be removed there still is. Written each time, so a
+    /// run after one that couldn't write does.
+    pub fn rename_machine(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
+        for r in self.all.values_mut().filter(|r| r.machine == old) {
+            r.machine = new.to_owned();
+        }
+        self.write(&self.all)
+    }
+
+    fn write(&self, all: &BTreeMap<String, Removal>) -> anyhow::Result<()> {
+        if let Some(path) = &self.path {
+            if let Some(dir) = path.parent() {
+                crate::fleet::tls::create_private_dir(dir)?;
+            }
+            crate::fsutil::atomic_write(path, &serde_json::to_vec_pretty(all)?, 0o600)?;
+        }
+        Ok(())
+    }
+
     /// Set (or with `None` forget) `id`'s removal, written down before it counts.
     fn set(&mut self, id: &str, r: Option<Removal>) -> anyhow::Result<()> {
         let mut next = self.all.clone();
@@ -89,12 +108,7 @@ impl RemovalStore {
             Some(r) => next.insert(id.to_owned(), r),
             None => next.remove(id),
         };
-        if let Some(path) = &self.path {
-            if let Some(dir) = path.parent() {
-                crate::fleet::tls::create_private_dir(dir)?;
-            }
-            crate::fsutil::atomic_write(path, &serde_json::to_vec_pretty(&next)?, 0o600)?;
-        }
+        self.write(&next)?;
         self.all = next;
         self.sent.remove(id);
         Ok(())

@@ -36,6 +36,15 @@ pub enum FleetCmd {
     /// still on an older one). A busy session is restarted when its work ends. Machines do this
     /// for idle sessions by themselves; this is for sooner. Any joined view may.
     Respawn(RespawnArgs),
+    /// Call a joined machine something else. Its sessions, their pins, tags and schedules, its
+    /// settings and its sign-in stay; nothing runs on the machine by hand. Refused while a
+    /// session moves to or from it. Needs a joined admin view.
+    RenameMachine {
+        /// The machine's name now.
+        machine: String,
+        /// Its new one.
+        name: String,
+    },
     /// Which kinds of permission prompts came up in each project, how often, and how often you
     /// allowed or denied them from a view. Counted are the tool, bare words and option names,
     /// never a value. Any joined view may.
@@ -276,6 +285,7 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
         FleetCmd::Update(args) => update(paths, args).await,
         FleetCmd::Move(args) => move_session(paths, args).await,
         FleetCmd::Respawn(args) => respawn(paths, args).await,
+        FleetCmd::RenameMachine { machine, name } => rename_machine(paths, &machine, &name).await,
         FleetCmd::Prompts(args) => prompts(paths, args).await,
         FleetCmd::Onboard(args) => {
             let cfg = ViewConfig::load(&paths.fleet_dir())?;
@@ -627,6 +637,37 @@ fn unchecked(snap: &Snapshot) -> Vec<&str> {
     };
     let unknown = snap.machines.iter().filter(|m| !known(m));
     unknown.map(|m| m.name.as_str()).collect()
+}
+
+async fn rename_machine(paths: &Paths, machine: &str, name: &str) -> anyhow::Result<i32> {
+    let cfg = ViewConfig::load(&paths.fleet_dir())?;
+    let client = Client::new(&cfg)?;
+    let left = match client.rename_machine(machine, name).await {
+        Ok(left) => left,
+        Err(e) => {
+            let why = refusal(&e);
+            match refused(&e).map(|r| r.status.as_u16()) {
+                // A server that knows the route names the machine it doesn't know.
+                Some(404) if !why.contains(machine) => println!(
+                    "the fleet server can't rename a machine yet: update it first (`pooltime fleet update`)"
+                ),
+                Some(403) => println!(
+                    "this view ({}) isn't an admin of the fleet server: there, `pooltime server promote {}`",
+                    cfg.name, cfg.name
+                ),
+                _ => println!("not renamed: {why}"),
+            }
+            return Ok(1);
+        }
+    };
+    println!(
+        "{machine} is {name} now, for the whole fleet. Its agent takes the name over by itself and \
+         restarts at a quiet moment; sessions keep running."
+    );
+    for l in left {
+        println!("- {l}");
+    }
+    Ok(0)
 }
 
 async fn respawn(paths: &Paths, args: RespawnArgs) -> anyhow::Result<i32> {

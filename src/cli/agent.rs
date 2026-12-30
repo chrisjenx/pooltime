@@ -2362,7 +2362,15 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let cfg = AgentConfig::load(&dir)?;
             let _instance = agent::instance::acquire(&dir)?;
             let cli = cfg.claude_cli();
-            agent::run(cfg, cli, shutdown_signal()).await?;
+            if agent::run(cfg, cli, shutdown_signal()).await? == agent::Ended::Renamed {
+                use std::os::unix::process::CommandExt;
+                crate::fleet::attach::host::hang_up_children();
+                // Run by hand, nobody would start it again.
+                let e = std::process::Command::new(crate::fsutil::current_bin()?)
+                    .args(std::env::args_os().skip(1))
+                    .exec();
+                return Err(e).context("starting the agent again");
+            }
             Ok(0)
         }
         AgentCmd::Set {
@@ -2966,7 +2974,9 @@ async fn run_launched(
             }
         }
     };
+    // Whatever it ended for, the launcher starts it again unless it is stopping itself.
     agent::run_launched(cfg, cli, Some(launched), ends).await?;
+    crate::fleet::attach::host::hang_up_children();
     Ok(0)
 }
 
