@@ -612,18 +612,18 @@ mod tests {
 
     #[test]
     fn repo_paths_become_a_marker_and_come_back_for_each_clone() {
-        let lap = Path::new("/Users/me/git/personal/app");
-        let text = "see /Users/me/git/personal/app/src and ~/git/personal/app/docs, not /Users/me/git/personal/app2 or /Users/me/other";
+        let lap = Path::new("/Users/me/git/app");
+        let text = "see /Users/me/git/app/src and ~/git/app/docs, not /Users/me/git/app2 or /Users/me/other";
         let shared = mark_repo(text, lap, "/Users/me");
         assert_eq!(
             shared,
-            "see @@POOLTIME_REPO@@/src and @@POOLTIME_REPO@@/docs, not @@POOLTIME_HOME@@/git/personal/app2 or @@POOLTIME_HOME@@/other"
+            "see @@POOLTIME_REPO@@/src and @@POOLTIME_REPO@@/docs, not @@POOLTIME_HOME@@/git/app2 or @@POOLTIME_HOME@@/other"
         );
         let mini = Path::new("/home/runner/src/app");
         let local = unmark_repo(&shared, mini, "/home/runner", true);
         assert_eq!(
             local,
-            "see ~/src/app/src and ~/src/app/docs, not /home/runner/git/personal/app2 or /home/runner/other"
+            "see ~/src/app/src and ~/src/app/docs, not /home/runner/git/app2 or /home/runner/other"
         );
         // Stable: reading it back gives the same shared text.
         assert_eq!(mark_repo(&local, mini, "/home/runner"), shared);

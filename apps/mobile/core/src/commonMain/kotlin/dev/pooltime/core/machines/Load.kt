@@ -22,11 +22,11 @@ private val DAEMONS = setOf("gradle daemon", "kotlin daemon")
 /** What a session has no use for once it is done. */
 private val DISPOSABLE = setOf("emulator", SIMULATOR, "headless chrome", "gradle tests")
 
-/** One of a machine's meters: its processor or its memory. */
+/** One of a machine's meters: its processor, its memory or its disk. */
 data class Meter(
     /** `72%` */
     val share: String,
-    /** `13.1 of 18 cores`, `41 of 48 GB`; null when only the share is known. */
+    /** `97% · 17.4 of 18 cores`, `83% · 40 of 48 GB`, `61 GB free of 994 GB`; null when only the share is known. */
     val amount: String?,
     /** 0 to 1. */
     val used: Float,
@@ -34,16 +34,16 @@ data class Meter(
     val high: Boolean,
 )
 
-/** Null when the machine is offline or doesn't say. */
+/** Null when the machine is offline, too old to say, or has not measured yet. */
 fun cpuMeter(m: MachineInfo): Meter? {
     val cores = m.load.cores.takeIf { m.online && it > 0 } ?: return null
     val waiting = m.load.load1?.let { it > cores } == true
-    val used = m.load.usage?.takeIf { it.secs > 0 }?.cores
-    // An older agent only counts what runs and waits.
-    val share = ((used ?: m.load.load1 ?: return null) / cores).coerceIn(0.0, 1.0)
-    val amount = "${tenthsText(share * cores)} of $cores cores"
+    val usage = m.load.usage?.takeIf { it.secs > 0 } ?: return null
+    val share = (usage.cores / cores).coerceIn(0.0, 1.0)
+    val percent = "${(share * 100).roundToInt()}%"
+    val amount = "$percent · ${tenthsText(share * cores)} of $cores cores"
     return Meter(
-        share = "${(share * 100).roundToInt()}%",
+        share = percent,
         amount = if (waiting) "$amount, more waiting" else amount,
         used = share.toFloat(),
         high = share >= BUSY || waiting,
@@ -53,13 +53,24 @@ fun cpuMeter(m: MachineInfo): Meter? {
 /** Null when the machine is offline or doesn't say. */
 fun memoryMeter(m: MachineInfo): Meter? {
     val used = 1 - (m.load.memFree?.takeIf { m.online } ?: return null).coerceIn(0.0, 1.0)
+    val percent = "${(used * 100).roundToInt()}%"
     return Meter(
-        share = "${(used * 100).roundToInt()}%",
-        amount = m.resources.memTotalBytes?.takeIf { it > 0 }?.let { "${gb(it * used)} of ${gb(it.toDouble())} GB" },
+        share = percent,
+        amount = m.resources.memTotalBytes?.takeIf { it > 0 }?.let { "$percent · ${gb(it * used)} of ${gb(it.toDouble())} GB" },
         used = used.toFloat(),
         high = m.load.memPressure == true || used >= MEM_FULL,
     )
 }
+
+/** The disk's, from what [diskView] says. Null when the machine is offline or doesn't say. */
+fun diskMeter(m: MachineInfo): Meter? = diskView(m)?.let { Meter("${it.usedPercent}%", it.free, it.used, it.low) }
+
+/** Why a machine needs a look, a word or two each, the lasting ones first. */
+fun strains(m: MachineInfo): List<String> = listOfNotNull(
+    "disk low".takeIf { diskView(m)?.low == true },
+    "memory low".takeIf { memoryMeter(m)?.high == true },
+    "CPU busy".takeIf { cpuMeter(m)?.high == true },
+)
 
 private fun gb(bytes: Double): Long = (bytes / (1L shl 30)).roundToLong()
 
@@ -108,6 +119,23 @@ fun usageView(m: MachineInfo, sessions: List<FleetSession>): UsageView? {
     )
 }
 
+/** `Top CPU: Gradle daemon ×4, 9.2 cores`, for a machine whose processor or memory is under strain. */
+fun topUse(m: MachineInfo, sessions: List<FleetSession>): String? {
+    if (cpuMeter(m)?.high != true && memoryMeter(m)?.high != true) return null
+    val usage = usageView(m, sessions) ?: return null
+    val top = usage.rows.firstOrNull() ?: return null
+    val (name, much) = if (usage.byMemory) "memory" to memoryText(top.memBytes) else "CPU" to coresText(top.cores)
+    return "Top $name: ${top.what}, ${much.replace(' ', NBSP)}"
+}
+
+/** Why an online machine has no [usageView]. */
+fun noUsage(m: MachineInfo): String? = when {
+    !m.online || m.load.cores == 0 -> null
+    m.load.usage == null -> "Update pooltime on this machine to see what uses it."
+    m.load.usage.secs == 0 -> "Measuring what uses it…"
+    else -> null
+}
+
 /** The memory in use that no row holds; 0 when that is not known. */
 private fun restOfMemory(m: MachineInfo, rows: List<UsageRow>): Long {
     val total = m.resources.memTotalBytes ?: return 0
@@ -120,6 +148,8 @@ private fun tenths(cores: Double): Long = (cores * 10).roundToLong()
 
 /** `9.2 cores` */
 fun coresText(cores: Double): String = "${tenthsText(cores)} cores"
+
+fun memoryText(bytes: Long): String = diskSize(bytes)
 
 private fun tenthsText(cores: Double): String = tenths(cores).let { "${it / 10}.${it % 10}" }
 

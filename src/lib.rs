@@ -4,6 +4,7 @@ pub mod background;
 pub mod brew;
 pub mod claude_code;
 pub mod cli;
+pub mod client_keys;
 pub mod compress;
 pub mod config;
 pub mod dnswatch;

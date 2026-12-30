@@ -4,7 +4,7 @@
 //!
 //! | Route | Answer |
 //! |---|---|
-//! | `GET /api/v1/requests?errors_only=true&limit=N` | newest first; `limit` default 50, max 500 |
+//! | `GET /api/v1/requests?errors_only=true&client=C&limit=N` | newest first; `client`: only that one's (a machine, `key:NAME`); `limit` default 50, max 500 |
 //! | `GET /api/v1/requests/{id}` | `{request, attempts}`, 404 when unknown |
 //! | `GET /api/v1/timeline?account=&limit=` | account state transitions, newest first |
 //! | `GET /api/v1/stats` | per-account error rate and attempt latency p50/p95 over 24 h, storage |
@@ -85,11 +85,13 @@ pub(crate) async fn requests(State(app): State<Arc<AppState>>, Query(q): Params)
         (Ok(e), Ok(l)) => (e, l),
         (Err(r), _) | (_, Err(r)) => return r,
     };
+    let client = q.get("client").filter(|s| !s.is_empty()).cloned();
     if let Some(f) = fixture(&app, "requests") {
         let rows: Vec<Value> = f
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|r| client.as_deref().is_none_or(|c| r["client"] == c))
             .filter(|r| {
                 !errors_only
                     || !matches!(
@@ -103,7 +105,8 @@ pub(crate) async fn requests(State(app): State<Arc<AppState>>, Query(q): Params)
         return ok(json!({ "errors_only": errors_only, "limit": limit, "requests": rows }));
     }
     let a = app.clone();
-    match blocking(move || a.store.read(|c| journal::list(c, errors_only, limit))).await {
+    let read = move |c: &_| journal::list(c, errors_only, client.as_deref(), limit);
+    match blocking(move || a.store.read(read)).await {
         Ok(Ok(rows)) => {
             let rows: Vec<Value> = rows
                 .into_iter()

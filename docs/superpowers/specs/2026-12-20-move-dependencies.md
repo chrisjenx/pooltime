@@ -8,10 +8,9 @@ Status: built. Extends `2026-12-19-session-move-design.md`; secrets per
 
 ## Why
 
-The owner, 2026-12-20: "When I call pooltime move, I shouldn't have to ask it. The agent shouldn't
-have to know. Everything should move over for it without it asking or knowing. It should just work
-without any additional interactions." A moved session had to ask for a manual handover: copying a
-state folder and keys by hand.
+A move must carry everything the session needs, with no question to the owner and nothing for the
+agent to know or do. Before this, a moved session had to ask for a manual handover: copying a state
+folder and keys by hand.
 
 The case that must work: a session in a repo's main checkout depends on
 
@@ -19,7 +18,7 @@ The case that must work: a session in a repo's main checkout depends on
   MB), used through shell commands that name its paths;
 - in it, a 64-byte signing key (mode 600) that the repo's own tool reads, so the transcript never
   shows it being read;
-- three keys of a shared env file in home (`~/.<infra>.env`, many unrelated keys) that its commands
+- a few keys of a shared env file in home (`~/.shared.env`, many unrelated keys) that its commands
   `source` or read;
 - its project memory (`projects/<slug>/memory/`) and the profile's `rules/`;
 - a built tool at a repo-relative path (git-ignored build output), and a JDK, python3 and rsync.

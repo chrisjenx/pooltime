@@ -241,8 +241,8 @@ pooltime agent set --repo app=/Users/me/git/app --repo-root /Users/me/git --ssh 
 
 - `--repo` and `--repo-root` replace their lists; give all of them each time.
 - `--role heavy` (the default) marks a mini as the place for heavy projects; `--capacity auto`
-  (the default) derives how much work it carries from its cores and memory: an 18-core 64 GB mini
-  carries 12 weight units (a heavy project is 3, a medium one 2, a light one 1). Give a number to
+  (the default) derives how much work it carries from its cores and memory: a 12-core 48 GB mini
+  carries 8 weight units (a heavy project is 3, a medium one 2, a light one 1). Give a number to
   set it yourself. A machine with too little memory for builds gets `--role light` and a capacity
   of its own: see [A light machine](fleet.md#a-light-machine). In
   Ansible: `pooltime_role` and `pooltime_capacity`. See

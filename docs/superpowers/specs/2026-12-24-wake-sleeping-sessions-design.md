@@ -1,8 +1,8 @@
 # Waking sleeping sessions with SendMessage
 
-Status: the owner chose the direction on 2026-12-24 ("ideally if ListAgents matches what we see in
-pooltime view ... then it can message them to wake them ... less tooling for agents to know is
-best. would need to test if this works first"). The test passed (below).
+Status: direction decided on 2026-12-24: `ListAgents` shows the same sessions as `pooltime view`,
+and a message to a sleeping one wakes it, so agents need no extra tool. It depended on a test, which
+passed (below).
 
 ## Intent
 

@@ -19,8 +19,8 @@ private const val CLEANED_KEPT = 20
 
 /** A machine's disk, as its card says it. The view's machines screen reads the same (`view/machines.rs`). */
 data class DiskView(
-    /** `46% free` */
-    val share: String,
+    /** Adds up to a hundred with the free share, which never reads as a limit it is just under. */
+    val usedPercent: Int,
     /** `453 GB free of 994 GB` */
     val free: String,
     /** 0 to 1. */
@@ -40,7 +40,7 @@ fun diskView(m: MachineInfo): DiskView? {
     val share = (free.toDouble() / total).coerceIn(0.0, 1.0)
     val uses = m.resources.diskUse.filter { it.bytes > 0 }.takeIf { share < HALF }.orEmpty()
     return DiskView(
-        share = "${percent(share)}% free",
+        usedPercent = 100 - percent(share),
         free = "${diskSize(free)} free of ${diskSize(total)}",
         used = (1 - share).toFloat(),
         low = share < LOW,
@@ -49,9 +49,13 @@ fun diskView(m: MachineInfo): DiskView? {
     )
 }
 
-/** Disks that need a look first, then as they came, offline ones last. */
+/** Those that need a look first (one under strain, a session that did not resume), then as they came, offline ones last. */
 fun byNeed(machines: List<MachineInfo>): List<MachineInfo> =
-    machines.sortedBy { if (!it.online) 2 else if (diskView(it)?.low == true) 0 else 1 }
+    machines.sortedBy { if (!it.online) 2 else if (strains(it).isNotEmpty() || it.restart.failures() > 0) 0 else 1 }
+
+/** What the title line adds about machines that need a look; null: nothing. */
+fun needLook(machines: List<MachineInfo>): String? =
+    listOfNotNull(notResumed(machines), lowDisks(machines)).joinToString(" · ").ifEmpty { null }
 
 /** What the title line adds about disks that need a look: `mini-4 disk low`, `2 disks low`. */
 fun lowDisks(machines: List<MachineInfo>): String? {
@@ -75,7 +79,7 @@ fun cleanedLine(cleaned: List<Cleanup>, nowMs: Long): String? {
 }
 
 /** A line never breaks between a name and its size. */
-private const val NBSP = '\u00A0'
+internal const val NBSP = '\u00A0'
 
 private fun names(uses: List<DiskUse>): String? =
     uses.sortedByDescending { it.bytes }.joinToString(" · ") { it.name + NBSP + diskSize(it.bytes).replace(' ', NBSP) }.ifEmpty { null }

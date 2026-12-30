@@ -69,6 +69,8 @@ data class SessionsUi(
     val machinesTotal: Int = 0,
     /** Every machine, for the machines sheet. */
     val machines: List<MachineInfo> = emptyList(),
+    /** The sessions of every profile, whatever is searched for: what the sheet names as using a machine. */
+    val allSessions: List<FleetSession> = emptyList(),
     /** Showing the device's cached snapshot until the server answers. */
     val cached: Boolean = false,
     /** Unix ms of the snapshot shown (for measuring push-to-screen latency). */
@@ -152,6 +154,7 @@ class SessionsViewModel(
             machinesOnline = snap?.machines?.count { it.online } ?: 0,
             machinesTotal = snap?.machines?.size ?: 0,
             machines = snap?.machines.orEmpty(),
+            allSessions = all?.sessions.orEmpty(),
             cached = s.cached,
             updatedAt = s.updatedAt,
             profiles = profiles,

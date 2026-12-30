@@ -19,9 +19,9 @@ first-class choice:
   started under the personal profile, it shows that one (and the pool line, since that profile
   uses the pool).
 - The phone has no direnv, so it gets a profile switcher.
-- Work sessions are managed exactly like personal ones (start, reply, stop, rewind), through the
-  same fleet server and phone. The owner decided this explicitly (work content may pass through
-  their own fleet server and phone).
+- Sessions of every profile are managed the same way (start, reply, stop, rewind), through the same
+  fleet server and phone. This is a deliberate decision: the content of every served profile passes
+  through the owner's fleet server and phone.
 
 ## Goals
 

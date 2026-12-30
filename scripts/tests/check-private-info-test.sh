@@ -83,6 +83,27 @@ PRIVATE_TERMS='# only a comment' "$check" --require-terms --allow-file "$allow" 
     status=$?
 [ "$status" = 2 ] || fail "--require-terms with only comments: exit $status, want 2"
 
+# 5b. In documents, the owner quoted word for word is reported; an `owner:` field is not.
+cat >quotes.md <<'EOF'
+Owner: "make the buttons bigger please"
+The owner, 2026-01-02: “keep it simple and fast”
+The owner's request: "no more of that thing"
+**The owner:** "keep the icons as they are"
+The owner wants "something with less to read"
+The user said "do it like the first one"
+owner: "acme"
+Decided: "Yes" comes first. The owner said yes: build it as drawn.
+user: "fix the login bug in the app"
+Shown to the user: "Sign in again to continue"
+Machine owner: "not signed in to the pool"
+The user said "yes"
+EOF
+status=0
+"$check" --allow-file "$allow" quotes.md >out 2>err || status=$?
+[ "$status" = 1 ] || fail "quotes.md: exit $status, want 1"
+printf 'quotes.md:%s: the owner quoted word for word (quote)\n' 1 2 3 4 5 6 >want
+diff -u want out >&2 || fail "quotes.md: findings differ"
+
 # 6. --staged and --base check added lines only, with their new line numbers.
 git init -q repo
 cd repo

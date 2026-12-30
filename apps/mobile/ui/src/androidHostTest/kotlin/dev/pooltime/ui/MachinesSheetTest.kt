@@ -4,27 +4,42 @@ import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.test.espresso.Espresso
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.notify.AppForeground
 import dev.pooltime.core.proto.Cleanup
 import dev.pooltime.core.proto.DiskUse
+import dev.pooltime.core.proto.Load
 import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.NotResumed
 import dev.pooltime.core.proto.Resources
+import dev.pooltime.core.proto.RestartResult
+import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.Usage
+import dev.pooltime.core.proto.UsageGroup
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.ui.screens.MACHINES_LINK
 import dev.pooltime.ui.screens.MACHINES_SHEET
 import dev.pooltime.ui.screens.PROFILE_CHIP
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Rule
 import org.junit.Test
@@ -114,12 +129,16 @@ class MachinesSheetTest {
         rule.onNodeWithText("Live · 2/2 machines").assertIsDisplayed()
         rule.onAllNodesWithTag(MACHINES_SHEET).assertCountEquals(0)
         open("half")
-        rule.onNodeWithText("46% free").assertIsDisplayed()
+        rule.onNodeWithText("54%", useUnmergedTree = true).assertIsDisplayed()
+        rule.onAllNodesWithText("pooltime clears").assertCountEquals(0)
+        detail("mini-1")
         rule.onNodeWithText("453 GB free of 994 GB").assertIsDisplayed()
         rule.onNodeWithText("Gradle\u00A0129\u00A0GB · Worktrees\u00A0126\u00A0GB · Xcode builds\u00A05\u00A0GB").assertIsDisplayed()
         // The one with half its disk free has no lists.
-        rule.onNodeWithText("52% free").performScrollTo().assertIsDisplayed()
-        rule.onAllNodesWithText("pooltime clears").assertCountEquals(1)
+        rule.onNodeWithContentDescription("All machines").performClick()
+        detail("mini-3")
+        rule.onNodeWithText("520 GB free of 994 GB").assertIsDisplayed()
+        rule.onAllNodesWithText("What takes the disk").assertCountEquals(0)
     }
 
     @Test
@@ -128,8 +147,130 @@ class MachinesSheetTest {
         captureScreenRoboImage("build/outputs/roborazzi/machines/low-title.png")
         titleIsWhole("Live · 2/3 machines · mini-4 disk low")
         open("low")
-        rule.onAllNodesWithText("disk low").assertCountEquals(1)
+        rule.onAllNodesWithText("disk low", useUnmergedTree = true).assertCountEquals(1)
         rule.onNodeWithText("offline").performScrollTo().assertIsDisplayed()
+    }
+
+    private fun detail(name: String, picture: String? = null) {
+        rule.onNode(hasText(name) and hasClickAction()).performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("All machines").assertIsDisplayed()
+        if (picture != null) captureScreenRoboImage("build/outputs/roborazzi/machines/$picture.png")
+    }
+
+    private fun use(kind: String, cores: Double, gbs: Double, session: String? = null, tree: String? = null, name: String? = null, left: Boolean = false, procs: Int = 1) =
+        UsageGroup(kind = kind, detail = name, project = "app", worktree = tree, session = session, cores = cores, memBytes = (gbs * gb).toLong(), procs = procs, leftBehind = left)
+
+    private fun MachineInfo.using(cores: Double, load: Double, free: Double, vararg groups: UsageGroup) = copy(
+        load = Load(cores = 18, load1 = load, memFree = free, usage = Usage(cores, 60, 0.8, groups.toList())),
+        resources = resources.copy(memTotalBytes = 48 * gb),
+    )
+
+    private val claude = (1..12).map { use("claude", 0.1, 0.5, "c$it") }.toTypedArray()
+
+    /** Four machines: one short of memory and disk, one with a busy processor, a calm one that restarted, and one away. */
+    private fun four(): Pair<List<MachineInfo>, Snapshot> {
+        val fleet = FakeFleet.snapshot().let { f ->
+            val (a, b) = f.sessions
+            f.copy(sessions = listOf(
+                a.copy(machine = "mini-2", sessionId = "s1", name = "Checkout: pay by card", state = SessionState.Working),
+                b.copy(machine = "mini-2", sessionId = "s2", name = "Fix the login screen", state = SessionState.Working),
+                b.copy(machine = "mini-2", sessionId = "s3", name = "Map tiles offline", state = SessionState.Done, status = null, activity = null),
+            ))
+        }
+        val busy = free.copy(name = "mini-2").using(
+            17.4, 46.0, 0.17, *claude,
+            use("gradle daemon", 4.1, 6.2, "s1", "pay-by-card", procs = 2), use("gradle daemon", 2.6, 4.8, "s2", "login"),
+            use("emulator", 2.9, 5.1, "s3", "map-tiles", "Pixel_9"), use("headless chrome", 0.6, 1.2, "gone", "old-search", left = true), use("adb", 0.1, 0.1),
+        )
+        val short = low.using(5.2, 5.0, 0.07, *claude, use("ios simulator", 1.4, 11.0, name = "iPhone 17"), use("kotlin daemon", 0.9, 7.5, procs = 3))
+        val calm = restarted(half.using(3.1, 3.0, 0.66, *claude), 420, 5)
+        return listOf(away, calm, busy, short) to fleet
+    }
+
+    @Test
+    fun a_machine_under_strain_stands_out_and_says_what_uses_it() {
+        val (machines, fleet) = four()
+        show(machines, ThemeMode.Dark, fleet)
+        open("usage")
+        // All four on one screen, those under strain first.
+        val tops = listOf("mini-2", "mini-4", "mini-1", "laptop").map { rule.onNodeWithText(it, useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot().top }
+        assertEquals(tops.sorted(), tops)
+        rule.onNodeWithText("CPU busy", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("memory low", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Top CPU: Gradle daemon ×3, 6.7\u00A0cores", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Top memory: iOS simulator iPhone 17, 11\u00A0GB", useUnmergedTree = true).assertIsDisplayed()
+        detail("mini-4", "usage-memory")
+        rule.onNodeWithText("What uses memory and CPU").assertIsDisplayed()
+        // Back goes to the list, not out of the sheet.
+        Espresso.pressBack()
+        rule.waitForIdle()
+        rule.onNodeWithText("Machines").assertIsDisplayed()
+        detail("mini-2", "usage-cpu")
+        rule.onNodeWithText("97% · 17.4 of 18 cores, more waiting").assertIsDisplayed()
+        rule.onNodeWithText("its session is done, still running", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("left behind: its session is gone", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        rule.onNode(hasText("Fix the login screen") and hasClickAction() and hasAnyAncestor(hasTestTag(MACHINES_SHEET))).performScrollTo().performClick()
+        rule.waitUntil("the sheet to go", 10_000) { rule.onAllNodesWithTag(MACHINES_SHEET).fetchSemanticsNodes().isEmpty() }
+        // Its page, and not the list any more.
+        rule.onAllNodesWithText("Fix the login screen").onFirst().assertIsDisplayed()
+        rule.onAllNodesWithText("Map tiles offline").assertCountEquals(0)
+    }
+
+    @Test
+    @Config(fontScale = 1.8f)
+    fun usage_at_a_large_font() {
+        val (machines, fleet) = four()
+        show(machines, ThemeMode.Light, fleet)
+        open("usage-large-font")
+        rule.onNodeWithText("mini-2", useUnmergedTree = true).assertIsDisplayed()
+        detail("mini-2", "usage-large-font-detail")
+        rule.onNodeWithText("83% · 40 of 48 GB").performScrollTo().assertIsDisplayed()
+    }
+
+    private fun restarted(m: MachineInfo, minutes: Long, resumed: Int, toCome: Int = 0, vararg failed: NotResumed) =
+        m.copy(restart = RestartResult(at = nowMs() - minutes * 60_000L, rebooted = true, downMs = 7 * 60_000L, others = 8, resumed = resumed, toCome = toCome, failed = failed.toList()))
+
+    private val ended = NotResumed("a4-0000-0000-0000-000000000000", "Fix the login flow", "in a turn", "started 3 times, ended each time", "message it to try again")
+    private val folderGone = NotResumed("a8-0000-0000-0000-000000000000", "Spike: open a worktree's files without a round trip", "at a question", "its folder is gone", "remove it")
+
+    @Test
+    fun a_restart_that_went_well_is_one_quiet_line() {
+        show(listOf(restarted(half, 420, 5), restarted(free, 1, 2, 3)), ThemeMode.Dark)
+        rule.onNodeWithText("Live · 2/2 machines").assertIsDisplayed()
+        open("restart-well")
+        rule.onNodeWithText("Restarted 7h ago, down 7m · 5 of 5 sessions resumed · 8 others idle or done").assertIsDisplayed()
+        rule.onNodeWithText("Restarted 1m ago, down 7m · 2 of 5 sessions resumed, 3 to come · 8 others idle or done").performScrollTo().assertIsDisplayed()
+    }
+
+    /** A machine that says nothing of its disk has the line too. */
+    @Test
+    fun what_did_not_resume_is_named_and_opens() {
+        val gone = NotResumed("b1-0000-0000-0000-000000000000", "In another profile", "in a turn", "its profile is not on this machine any more")
+        show(listOf(free, restarted(half.copy(resources = Resources()), 420, 3, 0, ended, folderGone, gone)), ThemeMode.Dark)
+        captureScreenRoboImage("build/outputs/roborazzi/machines/restart-trouble-title.png")
+        titleIsWhole("Live · 2/2 machines · 3 sessions did not resume")
+        open("restart-trouble")
+        rule.onNodeWithText("Restarted 7h ago, down 7m · 3 of 6 sessions resumed · 3 did not · 8 others idle or done").assertIsDisplayed()
+        rule.onNodeWithText("Was in a turn. Started 3 times, ended each time. Message it to try again.", useUnmergedTree = true).assertIsDisplayed()
+        // Its session is not listed: there is nothing to open.
+        val label = rule.onNodeWithText(gone.name).fetchSemanticsNode().config[SemanticsActions.OnClick].label
+        assertEquals("only its card takes a tap", "Show what uses it", label)
+        rule.onNodeWithText(ended.name).performClick()
+        rule.waitUntil("the sheet to go", 10_000) { rule.onAllNodesWithTag(MACHINES_SHEET).fetchSemanticsNodes().isEmpty() }
+        rule.onNodeWithText("Live · 2/2 machines · 3 sessions did not resume").assertDoesNotExist()
+        // Its page, under the name the fleet has for that id, and not the list any more.
+        rule.onAllNodesWithText("Investigate why the dashboard", substring = true).onFirst().assertIsDisplayed()
+        rule.onAllNodesWithText("Release notes").assertCountEquals(0)
+    }
+
+    @Test
+    @Config(fontScale = 1.8f)
+    fun what_did_not_resume_at_a_large_font() {
+        show(listOf(low, restarted(half, 420, 3, 0, ended, folderGone)), ThemeMode.Light)
+        captureScreenRoboImage("build/outputs/roborazzi/machines/restart-large-font-title.png")
+        titleIsWhole("Live · 2/2 machines · 2 sessions did not resume · mini-4 disk low")
+        open("restart-large-font")
     }
 
     /** The system's font size, so that the sheet's own window has it too. */
@@ -140,8 +281,8 @@ class MachinesSheetTest {
         captureScreenRoboImage("build/outputs/roborazzi/machines/large-font-title.png")
         titleIsWhole("Live · 2/2 machines · mini-4 disk low")
         open("large-font")
-        rule.onNodeWithText("6% free").assertIsDisplayed()
-        rule.onNodeWithText("mini-4").assertIsDisplayed()
+        rule.onNodeWithText("94%", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("mini-4", useUnmergedTree = true).assertIsDisplayed()
     }
 
     /** The profile chip takes part of the title's room. */

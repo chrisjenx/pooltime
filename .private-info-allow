@@ -4,7 +4,7 @@
 #   skip <check|all> <path-glob> a check that does not apply to matching files
 #
 # Checks: ip, home (the name after /Users/ or /home/), email-local (before the @), email-domain
-# (the domain or a parent of it), mac, jwt, entropy. In globs `*` matches anything, `/` too.
+# (the domain or a parent of it), mac, jwt, entropy, quote. In globs `*` matches anything, `/` too.
 # Private terms (`term`) cannot be allowed or skipped here. For a one-off, end the line with
 # `pooltime-allow-private: <reason>` instead of adding an entry.
 

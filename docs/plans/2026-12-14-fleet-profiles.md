@@ -228,7 +228,7 @@
 
 - [ ] **Step 1: Failing tests**: `chip_opens_sheet_and_switching_filters_the_list`; `rows_tagged_only_in_all_with_several_profiles`; `new_session_picker_defaults_to_filter`.
 - [ ] **Step 2: Run** `./gradlew :ui:testAndroidHostTest` → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
-- [ ] **Step 5:** Verify in a throwaway emulator against a scratch fleet server with `fake_agent.py` sessions in two profiles (never emulator-5556/5562 or a real device); screenshots light/dark.
+- [ ] **Step 5:** Verify in a throwaway emulator against a scratch fleet server with `fake_agent.py` sessions in two profiles (never an emulator another session uses, or a real device); screenshots light/dark.
 - [ ] **Step 6: Commit** `feat(app): profile switcher, row tags and new-session picker`.
 
 ## Suggested PRs
