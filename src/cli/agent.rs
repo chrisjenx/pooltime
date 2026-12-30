@@ -2731,6 +2731,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "dry_run": dry_run,
+                        "times_from_server": times,
                         "decisions": pass.decisions,
                         "errors": pass.errors,
                     }))?

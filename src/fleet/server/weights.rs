@@ -70,7 +70,7 @@ pub struct WeightsFile {
     seen: Option<SystemTime>,
     weights: Weights,
     start_on: StartOn,
-    machines: Machines,
+    machines: Option<Machines>,
 }
 
 impl WeightsFile {
@@ -84,19 +84,20 @@ impl WeightsFile {
             seen,
             weights,
             start_on: StartOn::default(),
-            machines: Machines::new(),
+            machines: None,
         }
     }
 
-    /// With `machines` as `[fleet.machines]` until the file changes.
-    pub fn with_machines(mut self, machines: Machines) -> WeightsFile {
+    /// With `machines` as `[fleet.machines]` until the file changes (`None`: it can't be read).
+    pub fn with_machines(mut self, machines: Option<Machines>) -> WeightsFile {
         self.machines = machines;
         self
     }
 
-    /// `[fleet.machines]` as [`WeightsFile::current`] last saw it.
-    pub fn machines(&self) -> &Machines {
-        &self.machines
+    /// `[fleet.machines]` as [`WeightsFile::current`] last saw it; `None` when it never could be
+    /// read.
+    pub fn machines(&self) -> Option<&Machines> {
+        self.machines.as_ref()
     }
 
     /// With `on` as `start_on` until the file changes.
@@ -131,10 +132,14 @@ impl WeightsFile {
             Err(e) => Err(e.into()),
         };
         match read {
-            Ok((w, on, m)) if w != self.weights || on != self.start_on || m != self.machines => {
+            Ok((w, on, m))
+                if w != self.weights
+                    || on != self.start_on
+                    || Some(&m) != self.machines.as_ref() =>
+            {
                 self.weights = w;
                 self.start_on = on;
-                self.machines = m;
+                self.machines = Some(m);
                 (&self.weights, true)
             }
             Ok(_) => (&self.weights, false),

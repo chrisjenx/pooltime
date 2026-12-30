@@ -14,7 +14,8 @@ pub fn write_cleanup(
     machine: &str,
     changes: &[(String, Option<u64>)],
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(!machine.trim().is_empty(), "name a machine");
+    let machine = machine.trim();
+    anyhow::ensure!(!machine.is_empty(), "name a machine");
     // Every change is checked before any is written.
     let mut check = CleanupTimes::default();
     for (key, value) in changes {
@@ -60,17 +61,20 @@ fn edit_cleanup(
             }
         }
     }
-    // What holds nothing any more goes too.
-    if times.is_empty() {
-        one.remove("cleanup");
-    }
-    if one.is_empty() {
-        machines.remove(machine);
-    }
-    if machines.is_empty() {
-        fleet.remove("machines");
-    }
+    // What holds nothing any more goes too, unless a comment stands above it.
+    drop_empty(one, "cleanup");
+    drop_empty(machines, machine);
+    drop_empty(fleet, "machines");
     Ok(doc.to_string())
+}
+
+fn drop_empty(t: &mut dyn toml_edit::TableLike, name: &str) {
+    let Some(item) = t.get(name) else { return };
+    let empty = item.as_table_like().is_some_and(|t| t.is_empty());
+    let above = item.as_table().and_then(|t| t.decor().prefix());
+    if empty && !above.is_some_and(|p| p.as_str().is_none_or(|p| p.contains('#'))) {
+        t.remove(name);
+    }
 }
 
 #[cfg(test)]
@@ -138,9 +142,24 @@ mod tests {
         assert!(write_cleanup(&paths, " ", &[set("old_days", 1)]).is_err());
         assert!(!paths.config.exists());
         // Written by hand: what can't be meant is left to the machine.
-        let zero = "[fleet.machines.mini.cleanup]\nunclaimed_hours = 0\nold_days = 2\n";
-        std::fs::write(&paths.config, zero).unwrap();
+        // One that is too long is the longest there is, not the machine's own shorter one.
+        let odd = "[fleet.machines.mini.cleanup]\nunclaimed_hours = 0\nold_days = 100000\n";
+        std::fs::write(&paths.config, odd).unwrap();
         let t = times(&paths, "mini").unwrap().valid();
-        assert_eq!(t.to_string(), "old_days=2");
+        assert_eq!(t.to_string(), "old_days=8760");
+        // Off is a setting for this one.
+        write_cleanup(&paths, " mini ", &[set("build_output_hours", 0)]).unwrap();
+        let t = times(&paths, "mini").unwrap().valid();
+        assert_eq!(t.build_output_hours, Some(0));
+    }
+
+    #[test]
+    fn comments_above_a_section_outlast_it() {
+        let text = "[fleet]\nport = 1\n\n# later:\n# [fleet.push]\n\
+                    [fleet.machines.mini.cleanup]\nold_days = 1\n";
+        let left = edit_cleanup(text, "mini", &[("old_days".into(), None)]).unwrap();
+        assert!(left.contains("# later:\n# [fleet.push]\n"), "{left}");
+        assert!(!left.contains("old_days"));
+        assert!(toml::from_str::<Config>(&left).is_ok());
     }
 }

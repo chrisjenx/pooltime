@@ -841,7 +841,8 @@ async fn a_machine_hears_the_cleanup_times_the_config_sets_for_it() {
         let v: Value = r.await.json().await.unwrap();
         v.get("cleanup").cloned()
     };
-    assert_eq!(heard(&one, "mini-1").await, None);
+    let none = Some(json!({}));
+    assert_eq!(heard(&one, "mini-1").await, none);
     let set = [
         ("unclaimed_hours".to_owned(), Some(1)),
         ("build_output_hours".to_owned(), Some(12)),
@@ -851,10 +852,10 @@ async fn a_machine_hears_the_cleanup_times_the_config_sets_for_it() {
         heard(&one, "mini-1").await,
         Some(json!({"unclaimed_hours": 1, "build_output_hours": 12}))
     );
-    assert_eq!(heard(&two, "mini-2").await, None);
+    assert_eq!(heard(&two, "mini-2").await, none);
     let clear = set.map(|(k, _)| (k, None));
     write_cleanup(&paths, "mini-1", &clear).unwrap();
-    assert_eq!(heard(&one, "mini-1").await, None);
+    assert_eq!(heard(&one, "mini-1").await, none);
 }
 
 /// `[fleet] start_on`: remote unless set, for every start that names no machine.

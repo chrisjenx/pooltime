@@ -539,8 +539,7 @@ pub async fn run_launched(
         RELAY_REBIND,
     );
     let resend = Arc::new(Notify::new());
-    let tracker = Mutex::new(Tracker::default());
-    lock(&tracker).set_times(cleanup::times::load(&state_dir(&cfg)));
+    let tracker = new_tracker(&state_dir(&cfg));
     let refs = Arc::new(ClientRefs::default());
     let ports = Arc::new(PortWatch::default());
     let ledger = Arc::new(Ledger::new(&state_dir(&cfg)));
@@ -1350,16 +1349,25 @@ async fn report_loop(
 
 /// Use the cleanup times the server sets for this machine, and keep them for when it is away.
 fn take_times(tracker: &Mutex<Tracker>, dir: &Path, times: crate::fleet::proto::CleanupTimes) {
-    if !lock(tracker).set_times(times) {
-        return;
+    if lock(tracker).set_times(times) {
+        match times.is_empty() {
+            true => tracing::info!("cleanup times: this machine's own"),
+            false => tracing::info!("cleanup times set by the fleet server: {times}"),
+        }
     }
-    match times.is_empty() {
-        true => tracing::info!("cleanup times: this machine's own"),
-        false => tracing::info!("cleanup times set by the fleet server: {times}"),
+    // Compared with the file, so one that couldn't be written is tried again.
+    if cleanup::times::load(dir) != times {
+        if let Err(e) = cleanup::times::save(dir, &times) {
+            tracing::warn!("cleanup times: {e:#}");
+        }
     }
-    if let Err(e) = cleanup::times::save(dir, &times) {
-        tracing::warn!("cleanup times: {e:#}");
-    }
+}
+
+/// A tracker with the cleanup times the fleet server last set.
+fn new_tracker(state_dir: &Path) -> Mutex<Tracker> {
+    let mut t = Tracker::default();
+    t.set_times(cleanup::times::load(state_dir));
+    Mutex::new(t)
 }
 
 /// Asks the server which prompts of this machine it lists for the owner's views.
@@ -3293,7 +3301,7 @@ async fn post_report(
             super::update::Heard::Older,
             super::inference::answer_relays(status, &[]),
             Some(Vec::new()),
-            Some(Default::default()),
+            None,
         ));
     }
     // The report itself went through: a body that cannot be read is only "no summary", and says
@@ -5055,28 +5063,27 @@ mod tests {
     use super::*;
     use super::{parse_version, start_dir};
 
-    /// What the process cleaner and the machines screen go by: a terminal session is there though
-    /// it isn't reported, every id a session had counts, and only a finished one is over.
     #[test]
     fn the_servers_cleanup_times_are_used_and_kept_until_it_takes_them_back() {
         let d = tempfile::tempdir().unwrap();
-        let tracker = Mutex::new(Tracker::default());
+        let tracker = new_tracker(d.path());
         let own = crate::fleet::agent::config::CleanupConfig::default();
         let hears = |body: &[u8]| {
             if let Some(times) = crate::fleet::agent::status_cache::answer_cleanup(body) {
                 take_times(&tracker, d.path(), times);
             }
             let policy = lock(&tracker).policy(&own);
-            let kept = cleanup::times::apply(&own, &cleanup::times::load(d.path()));
-            assert_eq!(policy, kept, "after a restart too");
+            let restarted = lock(&new_tracker(d.path())).policy(&own);
+            assert_eq!(policy, restarted, "after a restart too");
             (policy.unclaimed_hours, policy.old_days)
         };
         assert_eq!(hears(b"{}"), (3, 3));
         assert_eq!(hears(br#"{"cleanup": {"unclaimed_hours": 1}}"#), (1, 3));
         assert_eq!(hears(b"<html>"), (1, 3), "not an answer: nothing changes");
+        assert_eq!(hears(b"{}"), (1, 3), "the server can't tell");
         let zero = br#"{"cleanup": {"unclaimed_hours": 0, "old_days": 1}}"#;
         assert_eq!(hears(zero), (3, 1), "0 is no time");
-        assert_eq!(hears(b"{}"), (3, 3));
+        assert_eq!(hears(br#"{"cleanup": {}}"#), (3, 3));
     }
 
     #[test]
@@ -5091,6 +5098,8 @@ mod tests {
         assert_eq!(after_move(now + min(26), Some(last), now), now + min(6));
     }
 
+    /// What the process cleaner and the machines screen go by: a terminal session is there though
+    /// it isn't reported, every id a session had counts, and only a finished one is over.
     #[test]
     fn every_session_is_known_with_its_folder_and_end() {
         let listed = |id: &str, terminal| Listed {

@@ -3831,9 +3831,10 @@ pub struct ReportAnswer {
     /// older servers, which ignore such a session's flag all the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automated: Vec<String>,
-    /// This machine's cleanup times, where the server sets any. Left out by older servers.
-    #[serde(default, skip_serializing_if = "CleanupTimes::is_empty")]
-    pub cleanup: CleanupTimes,
+    /// The cleanup times the server sets for this machine, empty when none. Left out by older
+    /// servers and by one that can't read its config: the machine then keeps what it last heard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<CleanupTimes>,
 }
 
 /// Cleanup times the fleet server sets for one machine (`[fleet.machines."NAME".cleanup]` in its
@@ -3876,14 +3877,21 @@ impl CleanupTimes {
         }
     }
 
+    /// The least `key` can be: 0 turns the build output rule off, and would delete at once for
+    /// the others.
+    fn least(key: &str) -> u64 {
+        u64::from(key != "build_output_hours")
+    }
+
     /// Set `key`, or with `None` leave it to the machine again.
     pub fn set(&mut self, key: &str, value: Option<u64>) -> Result<(), String> {
-        if value.is_some_and(|v| !(1..=Self::MAX).contains(&v)) {
-            return Err(format!("{key} must be from 1 to {}", Self::MAX));
-        }
         let slot = self
             .slot(key)
             .ok_or_else(|| format!("{key} can't be set here, only {}", Self::KEYS.join(", ")))?;
+        let least = Self::least(key);
+        if value.is_some_and(|v| !(least..=Self::MAX).contains(&v)) {
+            return Err(format!("{key} must be from {least} to {}", Self::MAX));
+        }
         *slot = value;
         Ok(())
     }
@@ -3894,11 +3902,13 @@ impl CleanupTimes {
         Self::KEYS.iter().filter_map(value).collect()
     }
 
-    /// Without what can't be meant: 0 would delete at once, a huge number never.
+    /// As they count: one that is too small isn't set, and [`CleanupTimes::MAX`] is the most.
     pub fn valid(mut self) -> CleanupTimes {
         for key in Self::KEYS {
             if let Some(slot) = self.slot(key) {
-                *slot = slot.filter(|v| (1..=Self::MAX).contains(v));
+                *slot = slot
+                    .filter(|v| *v >= Self::least(key))
+                    .map(|v| v.min(Self::MAX));
             }
         }
         self
@@ -6945,7 +6955,7 @@ mod tests {
             inference_relay: false,
             inference_relay_urls: Vec::new(),
             automated: Vec::new(),
-            cleanup: CleanupTimes::default(),
+            cleanup: Some(CleanupTimes::default()),
             assistant: Some(MachineAssistant {
                 needs_you: BTreeMap::from([("claude-work".to_string(), 1)]),
                 paused: false,
