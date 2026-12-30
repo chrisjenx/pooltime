@@ -107,7 +107,8 @@ pub fn cannot_update(method: &Method) -> Option<String> {
 /// sudo).
 fn needs_root(dir: &Path) -> String {
     let restart = if cfg!(target_os = "macos") {
-        "launchctl kickstart -k gui/$(id -u)/dev.pooltime.fleet-server"
+        "launchctl bootout gui/$(id -u)/dev.pooltime.fleet-server; sleep 3; launchctl bootstrap \
+         gui/$(id -u) ~/Library/LaunchAgents/dev.pooltime.fleet-server.plist"
     } else {
         "systemctl --user restart pooltime-fleet-server"
     };

@@ -138,6 +138,32 @@ impl Refs {
         out
     }
 
+    /// The HTML pages this transcript names in `dir` or a folder at most `depth` below it
+    /// (absolute, folded), directly or relative to one of `cwds`, with how far below `dir` each
+    /// one's folder is.
+    pub fn pages_under(&self, dir: &Path, depth: usize, cwds: &[PathBuf]) -> Vec<(usize, PathBuf)> {
+        let below = |d: &Path| {
+            d.strip_prefix(dir)
+                .ok()
+                .map(|r| r.components().count())
+                .filter(|n| *n <= depth)
+        };
+        let mut out: Vec<(usize, PathBuf)> = Vec::new();
+        for (d, pages) in &self.pages {
+            if let Some(n) = below(d) {
+                out.extend(pages.iter().map(|p| (n, p.clone())));
+            }
+        }
+        for c in cwds {
+            for (rel, pages) in &self.relative_pages {
+                if let Some(n) = below(&c.join(rel)) {
+                    out.extend(pages.iter().map(|p| (n, c.join(p))));
+                }
+            }
+        }
+        out
+    }
+
     fn add_line(&mut self, line: &[u8], home: Option<&Path>) {
         each_ref(line, home, &mut |raw, at, from_text| {
             self.add(raw, at, from_text)
@@ -397,24 +423,7 @@ fn mentions_ending_in(path: &Path, rel: &str, home: Option<&Path>, tail: u64) ->
     }
     let mut out: Vec<PathBuf> = Vec::new();
     for line in lines.into_iter().rev() {
-        let mut row: Vec<PathBuf> = Vec::new();
-        each_ref(line, home, &mut |raw, at, _| {
-            let r = clean(raw.trim());
-            if r.is_empty() || r.len() > MAX_PATH || r.contains('\0') {
-                return;
-            }
-            let abs = if r.starts_with('/') {
-                fold(Path::new(&r))
-            } else if let (Some(rest), Some(h)) = (r.strip_prefix("~/"), at.home) {
-                fold(&h.join(rest))
-            } else {
-                return;
-            };
-            if abs.ends_with(rel) && abs != rel {
-                row.push(abs);
-            }
-        });
-        for abs in row.into_iter().rev() {
+        for abs in row_mentions(line, rel, home).into_iter().rev() {
             if !out.contains(&abs) {
                 out.push(abs);
                 if out.len() >= MAX_MENTIONS {
@@ -424,6 +433,76 @@ fn mentions_ending_in(path: &Path, rel: &str, home: Option<&Path>, tail: u64) ->
         }
     }
     out
+}
+
+/// [`mentions_ending`] over the whole transcript, however long: a session of many hours names a
+/// file in full once and only by its name later. The file is read a row at a time, and only rows
+/// that hold the file's name are parsed.
+pub fn mentions_ending_anywhere(path: &Path, rel: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    let rel = Path::new(rel);
+    let Some(name) = rel.file_name().filter(|_| !rel.is_absolute()) else {
+        return Vec::new();
+    };
+    // The longest part of the name written the same however the row writes it (JSON escapes, a
+    // space as `%20` or `\ `).
+    let name = name.to_string_lossy();
+    let part = name
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .max_by_key(|p| p.len())
+        .unwrap_or("");
+    if part.is_empty() {
+        return Vec::new();
+    }
+    let finder = memchr::memmem::Finder::new(part);
+    let Ok(f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut reader = BufReader::with_capacity(1 << 20, f);
+    // Oldest first, each where it was named last.
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(n) if n > 0 && line.last() == Some(&b'\n') => {}
+            _ => break,
+        }
+        if finder.find(&line).is_none() {
+            continue;
+        }
+        for abs in row_mentions(&line, rel, home) {
+            out.retain(|p| *p != abs);
+            out.push(abs);
+            if out.len() > MAX_MENTIONS {
+                out.remove(0);
+            }
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// The absolute (or `~/…`, expanded) paths one transcript row names that end with `rel`, folded,
+/// in the order it names them.
+fn row_mentions(line: &[u8], rel: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut row: Vec<PathBuf> = Vec::new();
+    each_ref(line, home, &mut |raw, at, _| {
+        let r = clean(raw.trim());
+        if r.is_empty() || r.len() > MAX_PATH || r.contains('\0') {
+            return;
+        }
+        let abs = if r.starts_with('/') {
+            fold(Path::new(&r))
+        } else if let (Some(rest), Some(h)) = (r.strip_prefix("~/"), at.home) {
+            fold(&h.join(rest))
+        } else {
+            return;
+        };
+        if abs.ends_with(rel) && abs != rel {
+            row.push(abs);
+        }
+    });
+    row
 }
 
 /// What a row's relative and `~/` references are resolved against.
@@ -718,6 +797,17 @@ impl SessionRefs {
             .collect();
         SessionRefs { files, cwds }
     }
+
+    /// With the files `paths` (as written, `~/…` allowed) named too, as a tool call names one:
+    /// what the session's board shows ([`super::board::named`]).
+    pub fn naming(mut self, paths: &[String], home: Option<&Path>) -> SessionRefs {
+        let mut refs = Refs::default();
+        for p in paths {
+            refs.add(p, &Base { cwd: None, home }, false);
+        }
+        self.files.push(Arc::new(Mutex::new(refs)));
+        self
+    }
 }
 
 impl crate::fleet::agent::files::Referenced for SessionRefs {
@@ -730,6 +820,7 @@ impl crate::fleet::agent::files::Referenced for SessionRefs {
     }
 
     fn pages_in(&self, dir: &Path) -> Vec<PathBuf> {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut out: Vec<PathBuf> = Vec::new();
         for r in &self.files {
             for p in r
@@ -737,9 +828,34 @@ impl crate::fleet::agent::files::Referenced for SessionRefs {
                 .unwrap_or_else(|e| e.into_inner())
                 .pages_in(dir, &self.cwds)
             {
-                if !out.contains(&p) {
+                if seen.insert(p.clone()) {
                     out.push(p);
                 }
+            }
+        }
+        out
+    }
+
+    fn pages_under(&self, dir: &Path, depth: usize, max: usize) -> Vec<PathBuf> {
+        let mut all: Vec<(usize, PathBuf)> = Vec::new();
+        for r in &self.files {
+            all.extend(
+                r.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pages_under(dir, depth, &self.cwds),
+            );
+        }
+        // Nearest first, then by folder, each folder's pages in the order they were named, so the
+        // same pages are looked into each time.
+        all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.parent().cmp(&b.1.parent())));
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut out: Vec<PathBuf> = Vec::new();
+        for (_, p) in all {
+            if out.len() >= max {
+                break;
+            }
+            if seen.insert(p.clone()) {
+                out.push(p);
             }
         }
         out
@@ -938,12 +1054,40 @@ mod tests {
         .map(PathBuf::from)
         .collect();
         assert_eq!(got, want);
+        assert_eq!(mentions_ending_anywhere(&t, "out/p.html", home), want);
         // Only the tail is read; a row cut by its start is not.
         let tail = (body.len() - body.find('\n').unwrap() - 1) as u64;
         assert_eq!(mentions_ending_in(&t, "out/p.html", home, tail), want[..2]);
         assert_eq!(
             mentions_ending_in(&t, "out/p.html", home, tail - 1),
             Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn mentions_anywhere_take_escaped_names_and_the_newest_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("s.jsonl");
+        let mut body = text_row("user", "/w", "open /Users/me/a/my%20shot.png");
+        body += &text_row("user", "/w", "and '/Users/me/b/my shot.png'");
+        for n in 0..MAX_MENTIONS + 4 {
+            body += &text_row("user", "/w", &format!("/Users/me/{n}/p.html"));
+        }
+        body += &text_row("user", "/w", "again /Users/me/9/p.html");
+        std::fs::write(&t, &body).unwrap();
+        assert_eq!(
+            mentions_ending_anywhere(&t, "my shot.png", None),
+            [
+                PathBuf::from("/Users/me/b/my shot.png"),
+                PathBuf::from("/Users/me/a/my shot.png")
+            ]
+        );
+        let got = mentions_ending_anywhere(&t, "p.html", None);
+        assert_eq!(got.len(), MAX_MENTIONS);
+        assert_eq!(got[0], Path::new("/Users/me/9/p.html"));
+        assert_eq!(
+            got[1],
+            PathBuf::from(format!("/Users/me/{}/p.html", MAX_MENTIONS + 3))
         );
     }
 

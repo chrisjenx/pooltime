@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.proto.Placement
+import dev.pooltime.core.proto.effectiveLocation
 import dev.pooltime.core.repo.ProfileFilterStore
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.sessions.ProfileOption
@@ -16,12 +17,17 @@ import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.drafts.insertOnOwnLine
 import dev.pooltime.core.drafts.removeOwnLine
+import dev.pooltime.core.sessions.NO_PROJECT
 import dev.pooltime.core.sessions.NewSessionRequest
+import dev.pooltime.core.sessions.canStartWithoutProject
+import dev.pooltime.core.sessions.defaultLocation
+import dev.pooltime.core.sessions.noProjectError
 import dev.pooltime.core.sessions.RepoChoice
 import dev.pooltime.core.sessions.Targets
 import dev.pooltime.core.sessions.locationChoices
 import dev.pooltime.core.sessions.locationTarget
 import dev.pooltime.core.sessions.repoChoices
+import dev.pooltime.core.model.newSessionModelSupported
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,7 +53,10 @@ data class MachineChoice(val name: String, val online: Boolean, val canDispatch:
 
 data class NewSessionUi(
     val prompt: String = "",
-    /** A repo picked in the list (`project` or name); `@repo` in the prompt wins over it. */
+    /**
+     * A repo picked in the list (`project` or name), or [NO_PROJECT] for a new folder of the
+     * session's own; `@repo` in the prompt wins over it.
+     */
     val repo: String? = null,
     val subdir: String = "",
     /** A machine's name, `@remote` / `@local` for any machine there, or null to let the server place it. */
@@ -55,19 +64,34 @@ data class NewSessionUi(
     val name: String = "",
     val images: List<PastedImage> = emptyList(),
     val repos: List<RepoChoice> = emptyList(),
+    /** Whether to offer "No project": an online machine matching [machine] can start one. */
+    val noProject: Boolean = false,
     val machines: List<MachineChoice> = emptyList(),
     /** `@remote` / `@local`, offered while the online machines are at both locations. */
     val locations: List<String> = emptyList(),
+    /** `@remote` / `@local`: where a session with no [machine] starts; null for any machine. */
+    val defaultPlace: String? = null,
+    /** No machine at [defaultPlace] is online, so it starts on another. */
+    val defaultOffline: Boolean = false,
     /** A profile picked in the form; null follows the list's filter. */
     val pickedProfile: String? = null,
     /** The profiles the session can start in; the picker shows when there are two or more. */
     val profiles: List<ProfileOption> = emptyList(),
     /** The profile it will start in (the pick, else the filter's, else the machine's default). */
     val profile: String? = null,
+    /** The model picked (`sonnet`), or null for the profile's default. Not remembered between starts. */
+    val model: String? = null,
+    /** The effort picked (`low`), or null for the profile's default. */
+    val effort: String? = null,
+    /** The server and a machine it may start on take a model and effort: the pickers show. */
+    val canPickModel: Boolean = false,
     val sending: Boolean = false,
     val error: String? = null,
 ) {
     val canSend: Boolean get() = prompt.isNotBlank() && !sending
+
+    /** "No project" is picked: no repo, no folder in it. */
+    val folder: Boolean get() = repo == NO_PROJECT
 }
 
 class NewSessionViewModel(
@@ -98,11 +122,15 @@ class NewSessionViewModel(
         val target = snap?.let { dispatchTarget(it, l.machine, filter, l.pickedProfile) }
         l.copy(
             repos = snap?.let { repoChoices(it, l.machine) }.orEmpty(),
+            noProject = snap?.let { canStartWithoutProject(it, l.machine) } ?: false,
             machines = snap?.machines?.map { MachineChoice(it.name, it.online, Capability.DISPATCH in it.capabilities) }.orEmpty(),
             locations = snap?.let(::locationChoices)?.map(::locationTarget).orEmpty(),
+            defaultPlace = snap?.let(::defaultLocation)?.let(::locationTarget),
+            defaultOffline = snap != null && defaultLocation(snap)?.let { l -> snap.machines.none { it.online && it.effectiveLocation == l } } == true,
             profiles = options,
             // Nothing named: the agent starts it in its default.
             profile = target?.profile ?: options.firstOrNull { it.default }?.id ?: options.firstOrNull()?.id,
+            canPickModel = newSessionModelSupported(snap, l.machine),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, NewSessionUi())
 
@@ -110,11 +138,18 @@ class NewSessionViewModel(
         local.update { it.copy(prompt = t, error = null) }
         saveDraft()
     }
+    /** A repo's target, or [NO_PROJECT]. */
     fun setRepo(r: String?) = local.update { it.copy(repo = r, error = null) }
     fun setSubdir(t: String) = local.update { it.copy(subdir = t) }
     fun setMachine(m: String?) = local.update { it.copy(machine = m, error = null) }
     fun setName(t: String) = local.update { it.copy(name = t) }
     fun setProfile(id: String?) = local.update { it.copy(pickedProfile = id, error = null) }
+
+    /** A model alias to start on, or null for the profile's default. */
+    fun setModel(model: String?) = local.update { it.copy(model = model, error = null) }
+
+    /** An effort level to start with, or null for the profile's default. */
+    fun setEffort(effort: String?) = local.update { it.copy(effort = effort, error = null) }
 
     fun addImage(ext: String, base64: String) {
         local.update {
@@ -134,13 +169,25 @@ class NewSessionViewModel(
         val l = local.value
         val snap = repo.state.value.snapshot ?: return Result.failure(IllegalStateException("not connected yet"))
         val req = NewSessionRequest.parse(l.prompt, Targets.of(snap))
-        val repoName = req.repo ?: l.repo ?: repoChoices(snap, req.machine ?: l.machine).singleOrNull()?.target
-            ?: return Result.failure(IllegalStateException("pick a repo"))
-        val subdir = req.subdir ?: l.subdir.trim().trim('/').ifEmpty { null }
+        val machine = req.machine ?: l.machine
+        // `@home` in the prompt, else "No project" picked unless the prompt names a repo.
+        val folder = req.folder || (req.repo == null && l.folder)
+        if (folder) noProjectError(snap, machine)?.let { return Result.failure(IllegalStateException(it)) }
+        val repoName = when {
+            folder -> ""
+            else -> req.repo ?: l.repo ?: repoChoices(snap, machine).singleOrNull()?.target
+                ?: return Result.failure(IllegalStateException("pick a repo"))
+        }
+        val subdir = if (folder) null else req.subdir ?: l.subdir.trim().trim('/').ifEmpty { null }
         if (req.prompt.isBlank()) return Result.failure(IllegalStateException("write a prompt"))
         val name = l.name.trim().ifEmpty { req.name() }
-        val target = dispatchTarget(snap, req.machine ?: l.machine, profileFilter.current(), l.pickedProfile)
-        return Result.success(Resolved(repoName, subdir, target.machine, name, req.prompt, target.profile))
+        val target = dispatchTarget(snap, machine, profileFilter.current(), l.pickedProfile)
+        // A pick only where it can be taken (the pickers hide otherwise; `@machine` in the prompt may name an older one).
+        val picked = l.model != null || l.effort != null
+        if (picked && !newSessionModelSupported(snap, target.machine)) {
+            return Result.failure(IllegalStateException("${target.machine ?: "no online machine"} can't start on a chosen model or effort (update its pooltime)"))
+        }
+        return Result.success(Resolved(repoName, subdir, target.machine, name, req.prompt, target.profile, folder, l.model, l.effort))
     }
 
     data class Resolved(
@@ -151,6 +198,11 @@ class NewSessionViewModel(
         val prompt: String,
         /** Named only where the server and the machine's agent both take a profile. */
         val profile: String? = null,
+        /** No project: [repo] is empty and [subdir] null. */
+        val folder: Boolean = false,
+        /** The model and effort to start on; null for the profile's. */
+        val model: String? = null,
+        val effort: String? = null,
     )
 
     fun start() {
@@ -162,7 +214,7 @@ class NewSessionViewModel(
         local.update { it.copy(sending = true, error = null) }
         viewModelScope.launch {
             try {
-                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images, r.profile)
+                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images, r.profile, r.folder, r.model, r.effort)
                 local.value = NewSessionUi()
                 drafts.clear(DraftKeys.NEW_SESSION)
                 _started.tryEmit(Started(out.machine, out.result.sessionId, out.placement))

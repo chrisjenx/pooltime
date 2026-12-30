@@ -16,8 +16,8 @@ use serde_json::{Map, Value};
 
 use super::safe_write::read_top_key;
 use super::scrub::{
-    context_is_managed, is_pin_value, own_pin_keys, AUTO_COMPACT_KEY, BRO_MARKER_KEY, CONTEXT_KEY,
-    MARKER_KEY,
+    context_is_managed, derived_pin_keys, is_pin_value, own_pin_keys, release_pins,
+    AUTO_COMPACT_KEY, BRO_MARKER_KEY, CONTEXT_KEY, MARKER_KEY, PIN_KEYS,
 };
 use super::snapshot::{self, Snapshot, SnapshotState};
 use super::{patch_json, Profile};
@@ -28,7 +28,8 @@ const BASE_URL_KEY: &str = "ANTHROPIC_BASE_URL";
 const AUTH_TOKEN_KEY: &str = "ANTHROPIC_AUTH_TOKEN";
 
 /// Every `env` key pooltime manages (INV §6): the connection pair, the context
-/// fallback and its marker, the pin keys, and the retired auto-compact window.
+/// fallback and its marker, the model pin keys (no longer written; an earlier
+/// version's pins are removed), and the retired auto-compact window.
 /// bro's own marker (`BRO_POOL_MANAGED_MAX_CONTEXT_TOKENS`) is additionally
 /// treated as managed for snapshot/cleanup, but is never written.
 pub const MANAGED_KEYS: &[&str] = &[
@@ -56,29 +57,12 @@ fn cleanup_keys() -> impl Iterator<Item = &'static str> {
     MANAGED_KEYS.iter().copied().chain([BRO_MARKER_KEY])
 }
 
-/// One model pin: `ANTHROPIC_DEFAULT_<FAMILY>_MODEL{,_NAME,_DESCRIPTION}`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Pin {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-}
-
-/// Catalog-derived pins. Only Sonnet and Haiku are ever written: a Fable pin
-/// would add a second picker row, and a user-set Fable pin is left alone.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Pins {
-    pub sonnet: Option<Pin>,
-    pub haiku: Option<Pin>,
-}
-
 /// The full `env` mutation, in one place so apply and any dry-run report agree.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EnvBlock {
     pub base_url: String,
     /// The proxy key or a placeholder. A credential: never logged (see `Debug`).
     pub auth_token: String,
-    pub pins: Pins,
     /// `Some(n)` writes `CLAUDE_CODE_MAX_CONTEXT_TOKENS=n` plus the marker that
     /// proves it is ours; `None` (or 0) writes neither.
     pub max_context: Option<u32>,
@@ -89,20 +73,9 @@ impl std::fmt::Debug for EnvBlock {
         f.debug_struct("EnvBlock")
             .field("base_url", &self.base_url)
             .field("auth_token", &"<redacted>")
-            .field("pins", &self.pins)
             .field("max_context", &self.max_context)
             .finish()
     }
-}
-
-fn set_pin(env: &mut Map<String, Value>, family: &str, pin: &Pin) {
-    let base = format!("ANTHROPIC_DEFAULT_{family}_MODEL");
-    env.insert(base.clone(), Value::String(pin.id.clone()));
-    env.insert(format!("{base}_NAME"), Value::String(pin.name.clone()));
-    env.insert(
-        format!("{base}_DESCRIPTION"),
-        Value::String(pin.description.clone()),
-    );
 }
 
 /// The `env` object of a settings file: `None` when absent, an error (never a
@@ -179,8 +152,10 @@ fn apply_once(
     // Snapshot first (see the module docs). It is re-read on every pass so a
     // concurrent apply that wrote it first is respected (snapshot once, only
     // backfill missing keys), and derived from this pass's fresh env.
+    let mut snapshot_known = true;
     let prior = match snapshot::read(snap_path) {
         SnapshotState::Unreadable => {
+            snapshot_known = false;
             tracing::warn!(
                 path = %snap_path.display(),
                 "snapshot is unreadable and was left untouched; this override cannot be \
@@ -210,7 +185,12 @@ fn apply_once(
     };
 
     let mut next = env;
-    for k in cleanup_keys() {
+    // Without the snapshot the user's own earlier pins are unknown: ours stay until it is fixed.
+    if snapshot_known {
+        let ours = own_pin_keys(&next);
+        release_pins(&mut next, &ours, &prior);
+    }
+    for k in cleanup_keys().filter(|k| !PIN_KEYS.contains(k)) {
         match prior.get(k) {
             Some(Value::Null) => {
                 next.remove(k);
@@ -226,12 +206,6 @@ fn apply_once(
         AUTH_TOKEN_KEY.into(),
         Value::String(block.auth_token.clone()),
     );
-    if let Some(pin) = &block.pins.sonnet {
-        set_pin(&mut next, "SONNET", pin);
-    }
-    if let Some(pin) = &block.pins.haiku {
-        set_pin(&mut next, "HAIKU", pin);
-    }
     if let Some(n) = block.max_context.filter(|n| *n > 0) {
         next.insert(CONTEXT_KEY.into(), Value::String(n.to_string()));
         next.insert(MARKER_KEY.into(), Value::String(n.to_string()));
@@ -246,7 +220,27 @@ fn apply_once(
     Ok(true)
 }
 
-/// Undo [`apply`]: restore prior values (`null` -> delete the key), remove
+/// Remove the Sonnet and Haiku pins an earlier pooltime wrote into `p`'s settings, giving back the
+/// user's own from the snapshot, and change nothing else. For profiles no pool daemon keeps in
+/// sync (the fleet agent's): [`apply`] cleans up the others.
+pub fn drop_old_pins(p: &Profile, snaps: &Paths) -> anyhow::Result<WriteOutcome> {
+    let prior = match snapshot::read(&snapshot::snapshot_path(snaps, p)) {
+        SnapshotState::Present(s) => s.prior,
+        SnapshotState::Absent => Map::new(),
+        // It may hold a pin of the user's to give back: leave everything until it is fixed.
+        SnapshotState::Unreadable => return Ok(WriteOutcome::Unchanged),
+    };
+    patch_json(&p.settings_json, |settings| match settings.get_mut("env") {
+        Some(Value::Object(env)) => {
+            let ours = derived_pin_keys(env);
+            release_pins(env, &ours, &prior)
+        }
+        _ => false,
+    })
+}
+
+/// Undo [`apply`]: restore prior values (`null` -> delete the key; a model pin
+/// only where ours is still in place, see [`release_pins`]), remove
 /// managed keys that have no prior entry when they are recognisably ours, drop
 /// `env` if it ends up empty, then delete the snapshot.
 ///
@@ -295,11 +289,12 @@ fn clear_once(
 ) -> anyhow::Result<bool> {
     let original = env_of(settings)?;
     let mut env = original.clone().unwrap_or_default();
-    // Decide "recognisably ours" against the untouched block (Haiku keys depend
-    // on a sibling, the context value on its marker).
+    // Decide "recognisably ours" against the untouched block (the context value
+    // depends on its marker).
     let ctx_ours = context_is_managed(&env);
-    let own_pins = own_pin_keys(&env);
-    for k in cleanup_keys() {
+    let ours = own_pin_keys(&env);
+    release_pins(&mut env, &ours, prior);
+    for k in cleanup_keys().filter(|k| !PIN_KEYS.contains(k)) {
         match prior.get(k) {
             Some(Value::Null) => {
                 env.remove(k);
@@ -311,8 +306,7 @@ fn clear_once(
                 let ours = match k {
                     BASE_URL_KEY | AUTH_TOKEN_KEY | MARKER_KEY | BRO_MARKER_KEY => true,
                     CONTEXT_KEY => ctx_ours,
-                    AUTO_COMPACT_KEY => false,
-                    _ => own_pins.contains(&k),
+                    _ => false,
                 };
                 if ours {
                     env.remove(k);
@@ -352,7 +346,6 @@ pub fn is_connected(p: &Profile, snaps: &Paths) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claude_code::scrub::PIN_KEYS;
 
     #[test]
     fn managed_keys_cover_every_pin_key_and_both_markers() {
@@ -371,7 +364,6 @@ mod tests {
         let b = EnvBlock {
             base_url: "http://127.0.0.1:3460".into(),
             auth_token: "sk-secret".into(),
-            pins: Pins::default(),
             max_context: None,
         };
         assert!(!format!("{b:?}").contains("sk-secret"));

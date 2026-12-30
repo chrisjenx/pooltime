@@ -50,6 +50,12 @@ struct Fake {
     refresh_delay: Mutex<Duration>,
     /// Run when a refresh is granted (to break the broker's store meanwhile).
     on_refresh: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Every token request's form.
+    forms: Mutex<Vec<std::collections::HashMap<String, String>>>,
+    /// Refuse a refresh as Slack does: HTTP 200, `{"ok": false, "error": …}`.
+    slack_errors: Mutex<bool>,
+    /// The redirect of every client registered.
+    registered: Mutex<Vec<String>>,
 }
 
 type F = Arc<Fake>;
@@ -88,9 +94,14 @@ async fn as_meta(State(f): State<F>) -> Response {
     .into_response()
 }
 
-async fn register(body: Bytes) -> Response {
+async fn register(State(f): State<F>, body: Bytes) -> Response {
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["redirect_uris"][0], format!("{PUBLIC}{CALLBACK_PATH}"));
+    let redirect = v["redirect_uris"][0].as_str().unwrap().to_owned();
+    assert!(
+        redirect == format!("{PUBLIC}{CALLBACK_PATH}") || redirect.starts_with("http://localhost:"),
+        "{redirect}"
+    );
+    f.registered.lock().unwrap().push(redirect);
     assert_eq!(v["token_endpoint_auth_method"], "none");
     (
         StatusCode::CREATED,
@@ -109,6 +120,7 @@ fn form(body: &[u8]) -> std::collections::HashMap<String, String> {
 
 async fn token(State(f): State<F>, body: Bytes) -> Response {
     let q = form(&body);
+    f.forms.lock().unwrap().push(q.clone());
     assert_eq!(q["client_id"], "cid-1");
     let base = f.base.lock().unwrap().clone();
     assert_eq!(q["resource"], format!("{base}/mcp"));
@@ -130,6 +142,10 @@ async fn token(State(f): State<F>, body: Bytes) -> Response {
             let wait = *f.refresh_delay.lock().unwrap();
             tokio::time::sleep(wait).await;
             if q["refresh_token"] != *f.refresh.lock().unwrap() {
+                if *f.slack_errors.lock().unwrap() {
+                    return axum::Json(json!({"ok": false, "error": "invalid_refresh_token"}))
+                        .into_response();
+                }
                 return (
                     StatusCode::BAD_REQUEST,
                     axum::Json(json!({"error": "invalid_grant", "error_description": "rotated"})),
@@ -261,6 +277,11 @@ fn token_for(auth: &FleetAuth, role: Role, name: &str) -> String {
 }
 
 fn fleet() -> Fx {
+    fleet_with(false)
+}
+
+/// `sync`: with config sync's store too (secret adopters live there).
+fn fleet_with(sync: bool) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
     let machine = token_for(&auth, Role::Machine, "mini-1");
@@ -270,6 +291,7 @@ fn fleet() -> Fx {
         auth,
         Settings {
             mcp_dir: Some(dir.path().to_path_buf()),
+            sync_dir: sync.then(|| dir.path().to_path_buf()),
             join: Some(JoinTarget {
                 url: PUBLIC.into(),
                 system: true,
@@ -859,21 +881,35 @@ async fn a_refresh_whose_caller_goes_away_still_stores_the_rotated_token() {
     *f.refresh_delay.lock().unwrap() = Duration::from_millis(400);
     tokio::time::sleep(Duration::from_millis(700)).await;
     let b = fx.state.mcp.as_ref().unwrap();
-    // The caller gives up while the token endpoint is still answering.
-    let gone = tokio::time::timeout(
-        Duration::from_millis(100),
-        b.access_token("claude-personal", "linear", None),
-    )
-    .await;
-    assert!(gone.is_err(), "dropped mid-refresh");
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    // The caller gives up while the token endpoint is still answering: once it was asked, so
+    // however slowly the refresh began, it is under way.
+    let asked = || {
+        let forms = f.forms.lock().unwrap();
+        forms.iter().any(|q| q["grant_type"] == "refresh_token")
+    };
+    tokio::select! {
+        got = b.access_token("claude-personal", "linear", None) => {
+            panic!("answered before the caller went away: {}", got.is_ok())
+        }
+        () = async {
+            while !asked() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } => {}
+    }
+    let stored = || {
+        let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+        g.refresh_token
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while stored().as_deref() != Some("RT-SECRET-1") {
+        assert!(
+            std::time::Instant::now() < until,
+            "the rotated refresh token was not stored"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
-    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
-    assert_eq!(
-        g.refresh_token.as_deref(),
-        Some("RT-SECRET-1"),
-        "the rotated refresh token was stored"
-    );
     // And the next request uses it without another refresh.
     assert_eq!(fx.proxy_post(1).await.status(), 200);
     assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
@@ -1457,6 +1493,179 @@ async fn only_an_admin_or_an_allowed_machine_adopts_a_new_name() {
         .unwrap());
 }
 
+impl Fx {
+    /// `machine` reports serving `profiles`.
+    fn serves(&self, machine: &str, profiles: &[&str]) {
+        use crate::fleet::proto::{MachineReport, ProfileInfo};
+        self.state.registry().report(
+            machine,
+            MachineReport {
+                profiles: profiles
+                    .iter()
+                    .map(|p| ProfileInfo {
+                        id: (*p).into(),
+                        ..ProfileInfo::default()
+                    })
+                    .collect(),
+                ..MachineReport::default()
+            },
+            std::time::Instant::now(),
+        );
+    }
+
+    async fn adopt_to(&self, token: &str, f: &Fake, profile: &str) -> Response {
+        let base = f.base.lock().unwrap().clone();
+        let body = json!({
+            "url": format!("{base}/mcp"),
+            "client_id": "cid-1",
+            "refresh_token": f.refresh.lock().unwrap().clone(),
+            "issuer": format!("{base}/as"),
+        });
+        self.state
+            .mcp
+            .as_ref()
+            .unwrap()
+            .loopback_for_machines
+            .store(true, Ordering::SeqCst);
+        self.call(
+            "POST",
+            &format!("/fleet/v1/mcp-broker/{profile}/linear/adopt"),
+            Some(token),
+            true,
+            &[],
+            Some(body),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn the_machine_the_owner_signs_in_on_adds_a_new_name_of_a_profile_it_serves() {
+    // A plugin's server signed in to on the laptop for the first time: the broker lacks the
+    // name. The owner named the laptop as where it signs in (`server secret allow-adopt`), so
+    // no `server mcp allow-adopt` is needed for a profile it serves; any other machine, another
+    // profile and the work profile are still refused.
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet_with(true);
+    fx.serves("mini-1", &["claude-personal", "claude-work"]);
+    let sync = fx.state.sync.as_ref().unwrap();
+    assert!(sync.allow_secret_adopter("phone", true, 1).unwrap());
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 403, "mini-1 isn't the sign-in machine");
+    let msg = String::from_utf8_lossy(&text(r).await).into_owned();
+    assert!(msg.contains("secret allow-adopt mini-1"), "{msg}");
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 0);
+    assert!(sync.allow_secret_adopter("mini-1", true, 2).unwrap());
+    // Not a profile it serves (another account's, say): refused.
+    assert_eq!(
+        fx.adopt_to(&fx.machine, &f, "claude-other").await.status(),
+        403
+    );
+    // The work profile: refused for any machine, even one allowed for it explicitly.
+    let b = fx.state.mcp.as_ref().unwrap();
+    b.store
+        .allow_adopter("mini-1", Some("claude-work"), true)
+        .unwrap();
+    let r = fx.adopt_to(&fx.machine, &f, "claude-work").await;
+    assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("work profile"));
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 0, "nothing was tried");
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["outcome"], "adopted");
+    assert!(!b.store.may_adopt("mini-1", "claude-personal").unwrap());
+    let l = b.store.list(None, true).unwrap();
+    assert_eq!(l[0].adopted_from.as_deref(), Some("mini-1"));
+    // Taken back: a new name is refused again.
+    assert!(sync.allow_secret_adopter("mini-1", false, 3).unwrap());
+    assert!(b.store.remove("claude-personal", "linear").unwrap());
+    *f.refresh.lock().unwrap() = "RT-LAPTOP-2".into();
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": "RT-LAPTOP-2"}))
+        .await;
+    assert_eq!(r.status(), 403);
+}
+
+#[tokio::test]
+async fn a_machine_can_ask_whether_the_broker_took_its_sign_in_without_handing_it_over() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    let check = |hash: String| {
+        fx.call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/adopt-check",
+            Some(&fx.machine),
+            true,
+            &[],
+            Some(json!({ "token_hash": hash })),
+        )
+    };
+    let hash = crate::fleet::sync::sha256_hex(b"RT-LAPTOP");
+    let r = check(hash.clone()).await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["outcome"], "not-taken");
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 200);
+    assert!(r
+        .headers()
+        .contains_key(crate::fleet::proto::ADOPT_ANSWER_HEADER));
+    let a: Value = serde_json::from_slice(&text(check(hash).await).await).unwrap();
+    assert_eq!(a["outcome"], "adopted-before");
+    let other = crate::fleet::sync::sha256_hex(b"RT-OTHER");
+    let a: Value = serde_json::from_slice(&text(check(other).await).await).unwrap();
+    assert_eq!(a["outcome"], "not-taken");
+    assert_eq!(
+        f.refreshes.load(Ordering::SeqCst),
+        1,
+        "asking refreshes nothing"
+    );
+    // A refusal carries the header too (so a machine knows it isn't a proxy's 5xx).
+    let r = fx.adopt(&fx.view, &f, json!({})).await;
+    assert!(r
+        .headers()
+        .contains_key(crate::fleet::proto::ADOPT_ANSWER_HEADER));
+}
+
+#[tokio::test]
+async fn profiles_the_owner_lists_as_refused_are_never_adopted_into() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let dir = tempfile::tempdir().unwrap();
+    let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+    let machine = token_for(&auth, Role::Machine, "mini-1");
+    let state = FleetState::new(
+        auth,
+        Settings {
+            mcp_dir: Some(dir.path().to_path_buf()),
+            adopt_refused_profiles: vec!["claude-client".into()],
+            ..Settings::default()
+        },
+    );
+    let fx = Fx {
+        _dir: dir,
+        router: crate::fleet::server::router(state.clone()),
+        state,
+        machine: machine.clone(),
+        view: String::new(),
+        admin: String::new(),
+    };
+    fx.state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .allow_adopter("mini-1", Some("claude-client"), true)
+        .unwrap();
+    let r = fx.adopt_to(&machine, &f, "claude-client").await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn a_refused_or_mismatched_adoption_stores_nothing() {
     let f = fake_upstream().await;
@@ -1837,4 +2046,597 @@ fn an_adoption_a_stopped_server_left_halfway_is_undone_at_the_next_start() {
         "a finished one is kept"
     );
     assert!(b.store.unfinished_adoptions().unwrap().is_empty());
+}
+
+// --- Localhost callbacks (a plugin's public client, e.g. Slack's) -----------------------------
+
+impl Fx {
+    /// Start a sign-in with a pre-registered public client and a localhost callback, as
+    /// `pooltime agent mcp login` does for a plugin's server.
+    async fn start_local(&self, token: &str, f: &Fake, name: &str) -> Response {
+        self.call(
+            "POST",
+            &format!("/fleet/v1/mcp-broker/claude-personal/{name}/login"),
+            Some(token),
+            true,
+            &[],
+            Some(json!({
+                "url": format!("{}/mcp", f.base.lock().unwrap()),
+                "client_id": "cid-1",
+                "callback_port": 3118,
+            })),
+        )
+        .await
+    }
+
+    async fn finish(&self, token: &str, body: Value) -> Response {
+        self.call(
+            "POST",
+            "/fleet/v1/mcp-broker/finish",
+            Some(token),
+            true,
+            &[],
+            Some(body),
+        )
+        .await
+    }
+}
+
+#[test]
+fn a_localhost_redirect_is_the_one_claude_code_registers_and_a_pasted_address_is_read() {
+    assert_eq!(local_redirect_uri(3118), "http://localhost:3118/callback");
+    let p = parse_callback("http://localhost:3118/callback?code=c-1&state=s-1").unwrap();
+    assert_eq!(
+        (p.state.as_str(), p.code.as_deref(), p.error.as_deref()),
+        ("s-1", Some("c-1"), None)
+    );
+    assert!(
+        !format!("{p:?}").contains("c-1"),
+        "the code is never in Debug"
+    );
+    let p = parse_callback("state=s-2&error=access_denied").unwrap();
+    assert_eq!(p.error.as_deref(), Some("access_denied"));
+    assert!(parse_callback("http://localhost:3118/callback").is_err());
+    assert!(parse_callback("http://localhost:3118/callback?code=c").is_err());
+}
+
+#[tokio::test]
+async fn a_sign_in_with_a_plugin_client_and_a_localhost_callback_is_relayed_and_refreshed_without_a_secret(
+) {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    // A port of 0 is no port.
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/login",
+            Some(&fx.admin),
+            true,
+            &[],
+            Some(json!({
+                "url": format!("{}/mcp", f.base.lock().unwrap()),
+                "client_id": "cid-1",
+                "callback_port": 0,
+            })),
+        )
+        .await;
+    assert_eq!(r.status(), 400);
+    // No registration (the fake's would refuse this redirect): the plugin's client id.
+    let r = fx.start_local(&fx.admin, &f, "linear").await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["redirect_uri"], "http://localhost:3118/callback");
+    let link = reqwest::Url::parse(a["authorize_url"].as_str().unwrap()).unwrap();
+    let q: std::collections::HashMap<_, _> = link.query_pairs().into_owned().collect();
+    assert_eq!(q["redirect_uri"], "http://localhost:3118/callback");
+    assert_eq!(q["client_id"], "cid-1");
+    assert_eq!(q["code_challenge_method"], "S256");
+    *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+    let state = q["state"].clone();
+
+    // The relay takes a machine or admin token, and a state it issued.
+    let r = fx
+        .finish(&fx.view, json!({"state": state, "code": "code-1"}))
+        .await;
+    assert_eq!(r.status(), 403);
+    let r = fx
+        .finish(&fx.machine, json!({"state": "made-up", "code": "code-1"}))
+        .await;
+    assert_eq!(r.status(), 200);
+    let v: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(v["outcome"], "unknown-state");
+    let r = fx
+        .finish(&fx.machine, json!({"state": state, "code": "code-1"}))
+        .await;
+    assert_eq!(r.status(), 200);
+    let v: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(v["outcome"], "signed-in");
+    assert_eq!(v["name"], "linear");
+    assert_eq!(v["profile"], "claude-personal");
+    // Used once.
+    let r = fx
+        .finish(&fx.machine, json!({"state": state, "code": "code-1"}))
+        .await;
+    let v: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(v["outcome"], "unknown-state");
+
+    // The code went with the localhost redirect, as a public client: no secret.
+    let exchange = f.forms.lock().unwrap()[0].clone();
+    assert_eq!(exchange["grant_type"], "authorization_code");
+    assert_eq!(exchange["redirect_uri"], "http://localhost:3118/callback");
+    assert!(!exchange.contains_key("client_secret"));
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.client.auth_method, "none");
+    assert_eq!(g.client.client_secret, None);
+
+    // A refresh: the client id alone.
+    let mut g = g;
+    g.expires_ms = 1;
+    b.store.save(&g).unwrap();
+    assert_eq!(fx.proxy_post(1).await.status(), 200);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    let refresh = f.forms.lock().unwrap().last().unwrap().clone();
+    assert_eq!(refresh["grant_type"], "refresh_token");
+    assert_eq!(refresh["client_id"], "cid-1");
+    assert!(!refresh.contains_key("client_secret"));
+
+    // Slack refuses a refresh with a 200 and `ok: false`: a new sign-in, not a passing error.
+    *f.slack_errors.lock().unwrap() = true;
+    *f.refresh.lock().unwrap() = "something else".into();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    g.expires_ms = 1;
+    b.store.save(&g).unwrap();
+    assert_eq!(fx.proxy_post(2).await.status(), 503);
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.status, Status::NeedsLogin);
+    assert_eq!(g.error.as_deref(), Some("invalid_refresh_token"));
+}
+
+#[tokio::test]
+async fn a_pending_localhost_sign_in_keeps_its_redirect_and_finishes_from_a_pasted_address() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    let req = McpLoginRequest {
+        url: format!("{}/mcp", f.base.lock().unwrap()),
+        client_id: Some("cid-1".into()),
+        callback_port: Some(3118),
+        ..McpLoginRequest::default()
+    };
+    // The redirect must be the port's.
+    assert!(start_login(
+        b,
+        "claude-personal",
+        "linear",
+        &req,
+        &redirect_uri(PUBLIC),
+        None
+    )
+    .await
+    .is_err());
+    let (link, _) = start_login(
+        b,
+        "claude-personal",
+        "linear",
+        &req,
+        &local_redirect_uri(3118),
+        None,
+    )
+    .await
+    .unwrap();
+    let q: std::collections::HashMap<_, _> = reqwest::Url::parse(&link)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+    // What `pooltime server mcp finish` reads: the address the browser ended on.
+    let pasted = format!(
+        "http://localhost:3118/callback?code=code-1&state={}",
+        q["state"]
+    );
+    let p = parse_callback(&pasted).unwrap();
+    // The pending sign-in holds the localhost redirect (peeked at, then put back).
+    let pending = b
+        .store
+        .take_pending(&p.state, crate::util::now_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.redirect_uri, "http://localhost:3118/callback");
+    assert_eq!(pending.client.auth_method, "none");
+    b.store
+        .put_pending(&p.state, &pending, crate::util::now_ms())
+        .unwrap();
+    assert_eq!(
+        finish_login(b, &p.state, p.code.as_deref(), p.error.as_deref()).await,
+        Callback::SignedIn {
+            profile: "claude-personal".into(),
+            name: "linear".into(),
+            repo: String::new(),
+        }
+    );
+    assert_eq!(
+        f.forms.lock().unwrap()[0]["redirect_uri"],
+        "http://localhost:3118/callback"
+    );
+}
+
+#[tokio::test]
+async fn a_machine_adds_a_name_by_signing_in_only_with_the_owners_grant() {
+    let f = fake_upstream().await;
+    let fx = fleet_with(true);
+    let b = fx.state.mcp.as_ref().unwrap();
+    // The fake upstream is on loopback, which only admins may name outside tests.
+    b.loopback_for_machines.store(true, Ordering::SeqCst);
+    let r = fx.start_local(&fx.machine, &f, "slack").await;
+    assert_eq!(r.status(), 403);
+    let msg = String::from_utf8_lossy(&text(r).await).into_owned();
+    assert!(msg.contains("allow-adopt mini-1"), "{msg}");
+    // The machine the owner signs in on, for a profile it serves.
+    fx.serves("mini-1", &["claude-personal"]);
+    let sync = fx.state.sync.as_ref().unwrap();
+    assert!(sync.allow_secret_adopter("mini-1", true, 1).unwrap());
+    assert_eq!(fx.start_local(&fx.machine, &f, "slack").await.status(), 200);
+    // Never the work profile: not even for a machine that serves it and is allowed it by name.
+    fx.serves("mini-1", &["claude-personal", "claude-work"]);
+    b.store
+        .allow_adopter("mini-1", Some("claude-work"), true)
+        .unwrap();
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-work/slack/login",
+            Some(&fx.machine),
+            true,
+            &[],
+            Some(json!({"url": format!("{}/mcp", f.base.lock().unwrap()), "client_id": "cid-1", "callback_port": 3118})),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("work profile"));
+    // Nor (outside tests) a private address.
+    b.loopback_for_machines.store(false, Ordering::SeqCst);
+    let r = fx.start_local(&fx.machine, &f, "slack").await;
+    assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("private address"));
+}
+
+#[tokio::test]
+async fn same_named_servers_of_two_repos_sign_in_refresh_and_proxy_apart() {
+    // Two repos' own `sentry` (another org, another account each), signed in from the laptop
+    // with a localhost callback and a dynamically registered client: two sign-ins, each bound
+    // to its repo, refreshed and proxied apart.
+    let (fa, fb) = (fake_upstream().await, fake_upstream().await);
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    let (ra, rb) = (
+        "git__example.com__acme__app-a",
+        "git__example.com__acme__app-b",
+    );
+    for (f, repo, port) in [(&fa, ra, 4101u16), (&fb, rb, 4102u16)] {
+        let r = fx
+            .call(
+                "POST",
+                "/fleet/v1/mcp-broker/claude-personal/sentry/login",
+                Some(&fx.admin),
+                true,
+                &[],
+                Some(json!({
+                    "url": format!("{}/mcp", f.base.lock().unwrap()),
+                    "repo": repo,
+                    "callback_port": port,
+                })),
+            )
+            .await;
+        assert_eq!(r.status(), 200);
+        let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+        let local = format!("http://localhost:{port}/callback");
+        assert_eq!(a["redirect_uri"], local.as_str());
+        // Registered dynamically with the localhost redirect, as Claude Code does.
+        assert_eq!(*f.registered.lock().unwrap(), vec![local.clone()]);
+        let link = reqwest::Url::parse(a["authorize_url"].as_str().unwrap()).unwrap();
+        let q: std::collections::HashMap<_, _> = link.query_pairs().into_owned().collect();
+        assert_eq!(q["redirect_uri"], local);
+        *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+        let r = fx
+            .finish(&fx.machine, json!({"state": q["state"], "code": "code-1"}))
+            .await;
+        let v: Value = serde_json::from_slice(&text(r).await).unwrap();
+        assert_eq!(v["outcome"], "signed-in");
+        assert_eq!(v["name"], "sentry");
+        assert_eq!(v["repo"], repo);
+        assert_eq!(f.forms.lock().unwrap()[0]["redirect_uri"], local);
+    }
+    let ga = b
+        .store
+        .grant_at("claude-personal", "sentry", ra)
+        .unwrap()
+        .unwrap();
+    let gb = b
+        .store
+        .grant_at("claude-personal", "sentry", rb)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ga.url, format!("{}/mcp", fa.base.lock().unwrap()));
+    assert_eq!(gb.url, format!("{}/mcp", fb.base.lock().unwrap()));
+    assert!(
+        b.store
+            .grant("claude-personal", "sentry")
+            .unwrap()
+            .is_none(),
+        "no sign-in for every repo"
+    );
+    let rows = b.store.list(Some("claude-personal"), true).unwrap();
+    let mut repos: Vec<_> = rows.iter().map(|r| r.repo.clone()).collect();
+    repos.sort();
+    assert_eq!(repos, vec![Some(ra.to_owned()), Some(rb.to_owned())]);
+
+    let proxy = |repo: &'static str| {
+        let fx = &fx;
+        async move {
+            fx.call(
+                "POST",
+                &format!("/fleet/v1/mcp/claude-personal/sentry/repo/{repo}"),
+                Some(&fx.machine),
+                false,
+                &[("accept", "application/json, text/event-stream")],
+                Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+            )
+            .await
+            .status()
+        }
+    };
+    assert_eq!(proxy(ra).await, 200);
+    assert_eq!(fa.seen_auth.lock().unwrap().len(), 1);
+    assert!(
+        fb.seen_auth.lock().unwrap().is_empty(),
+        "app-a's goes to its own org only"
+    );
+    assert_eq!(proxy(rb).await, 200);
+    assert_eq!(fb.seen_auth.lock().unwrap().len(), 1);
+    // The unbound name isn't signed in.
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp/claude-personal/sentry",
+            Some(&fx.machine),
+            false,
+            &[],
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+        )
+        .await;
+    assert_eq!(r.status(), 404);
+
+    // app-a's token expires: only it is refreshed, at its own server; app-b's stays as it was.
+    let mut ga = ga;
+    ga.expires_ms = 1;
+    b.store.save(&ga).unwrap();
+    assert_eq!(proxy(ra).await, 200);
+    assert_eq!(fa.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(fb.refreshes.load(Ordering::SeqCst), 0);
+    let ga2 = b
+        .store
+        .grant_at("claude-personal", "sentry", ra)
+        .unwrap()
+        .unwrap();
+    let gb2 = b
+        .store
+        .grant_at("claude-personal", "sentry", rb)
+        .unwrap()
+        .unwrap();
+    assert_ne!(ga2.refresh_token, ga.refresh_token);
+    assert_eq!(gb2.refresh_token, gb.refresh_token);
+    assert_eq!(gb2.updated_ms, gb.updated_ms);
+}
+
+#[tokio::test]
+async fn a_machine_signs_a_repos_name_in_again_without_a_grant_but_adds_one_only_with_it() {
+    let f = fake_upstream().await;
+    let fx = fleet_with(true);
+    let b = fx.state.mcp.as_ref().unwrap();
+    b.loopback_for_machines.store(true, Ordering::SeqCst);
+    let url = format!("{}/mcp", f.base.lock().unwrap());
+    let start = |repo: &'static str| {
+        let (fx, url) = (&fx, url.clone());
+        async move {
+            fx.call(
+                "POST",
+                "/fleet/v1/mcp-broker/claude-personal/sentry/login",
+                Some(&fx.machine),
+                true,
+                &[],
+                Some(json!({"url": url, "repo": repo, "callback_port": 4101})),
+            )
+            .await
+            .status()
+        }
+    };
+    // Not brokered for app-a: a new name, refused without the grant.
+    assert_eq!(start("git__example.com__acme__app-a").await, 403);
+    // Brokered for app-b (signed in by the owner, now refused upstream): signed in again.
+    let mut g = Grant {
+        profile: "claude-personal".into(),
+        name: "sentry".into(),
+        repo: "git__example.com__acme__app-b".into(),
+        url: url.clone(),
+        client: Client {
+            client_id: "cid-1".into(),
+            client_secret: None,
+            auth_method: "none".into(),
+            token_endpoint: format!("{}/as/token", f.base.lock().unwrap()),
+            resource: url.clone(),
+            scope: None,
+        },
+        access_token: "old".into(),
+        refresh_token: None,
+        expires_ms: 0,
+        status: Status::NeedsLogin,
+        error: Some("invalid_grant".into()),
+        updated_ms: 1,
+    };
+    b.store.save(&g).unwrap();
+    assert_eq!(start("git__example.com__acme__app-b").await, 200);
+    // That doesn't let it add app-a's.
+    assert_eq!(start("git__example.com__acme__app-a").await, 403);
+    g.repo = String::new();
+    b.store.save(&g).unwrap();
+    assert_eq!(
+        start("git__example.com__acme__app-a").await,
+        403,
+        "the unbound name doesn't stand for a repo's"
+    );
+    // A work profile's name is never signed in again by a machine, even at its own URL and for
+    // a machine that serves the profile and is allowed it by name: as adopt.
+    fx.serves("mini-1", &["claude-personal", "claude-work"]);
+    b.store
+        .allow_adopter("mini-1", Some("claude-work"), true)
+        .unwrap();
+    g.profile = "claude-work".into();
+    b.store.save(&g).unwrap();
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-work/sentry/login",
+            Some(&fx.machine),
+            true,
+            &[],
+            Some(json!({"url": url, "callback_port": 4101})),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("work profile"));
+    // The owner still may.
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-work/sentry/login",
+            Some(&fx.admin),
+            true,
+            &[],
+            Some(json!({"url": url, "callback_port": 4101})),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn a_sign_in_replaces_only_the_url_its_start_was_decided_on() {
+    // A sign-in started while the name pointed at A (as the route saw it) doesn't complete once
+    // the owner pointed it at B, even if B was stored before discovery finished.
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    let url = format!("{}/mcp", f.base.lock().unwrap());
+    let req = McpLoginRequest {
+        url: url.clone(),
+        client_id: Some("cid-1".into()),
+        callback_port: Some(3118),
+        ..McpLoginRequest::default()
+    };
+    // The name already points at B when start_login runs, but the caller decided on A.
+    let mut g = Grant {
+        profile: "claude-personal".into(),
+        name: "linear".into(),
+        repo: String::new(),
+        url: "https://b.example/mcp".into(),
+        client: Client {
+            client_id: "c".into(),
+            client_secret: None,
+            auth_method: "none".into(),
+            token_endpoint: "https://b.example/token".into(),
+            resource: "https://b.example/mcp".into(),
+            scope: None,
+        },
+        access_token: "x".into(),
+        refresh_token: None,
+        expires_ms: 0,
+        status: Status::Ok,
+        error: None,
+        updated_ms: 1,
+    };
+    b.store.save(&g).unwrap();
+    let (link, _) = start_login(
+        b,
+        "claude-personal",
+        "linear",
+        &req,
+        &local_redirect_uri(3118),
+        Some(url.clone()),
+    )
+    .await
+    .unwrap();
+    let q: std::collections::HashMap<_, _> = reqwest::Url::parse(&link)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+    match finish_login(b, &q["state"], Some("code-1"), None).await {
+        Callback::Failed(why) => assert!(why.contains("changed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.url, "https://b.example/mcp", "B stays");
+}
+
+#[tokio::test]
+async fn slack_style_errors_are_refusals_but_a_rate_limit() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    fx.sign_in(&f).await;
+    let l: Value = serde_json::from_slice(
+        &text(
+            fx.call(
+                "GET",
+                "/fleet/v1/mcp-broker",
+                Some(&fx.machine),
+                true,
+                &[],
+                None,
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(l["local_callbacks"], true, "the capability is listed");
+    let net = b.net_for(&format!("{}/mcp", f.base.lock().unwrap()));
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    // A token endpoint answering 200 with ok:false.
+    let app = Router::new().route(
+        "/token",
+        post(|body: Bytes| async move {
+            let q = form(&body);
+            axum::Json(json!({"ok": false, "error": q["refresh_token"].clone()})).into_response()
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = format!("http://127.0.0.1:{}/token", l.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let mut client = g.client.clone();
+    client.token_endpoint = ep;
+    for (code, refused) in [
+        ("invalid_refresh_token", true),
+        ("token_revoked", true),
+        ("some_new_error", true),
+        ("ratelimited", false),
+        ("internal_error", false),
+    ] {
+        let r = token_request(
+            net,
+            &client,
+            vec![
+                ("grant_type", "refresh_token".to_owned()),
+                ("refresh_token", code.to_owned()),
+            ],
+        )
+        .await;
+        match r {
+            Err(OAuthError::Refused(c)) => assert!(refused && c == code, "{code}"),
+            Err(OAuthError::Other(_)) => assert!(!refused, "{code}"),
+            _ => panic!("{code}"),
+        }
+    }
 }

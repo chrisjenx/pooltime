@@ -184,7 +184,8 @@ class AttachmentTagsTest {
         }
         val store = CredentialStore(MemoryStore()).apply { save(creds) }
         val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
-        return SessionDetailViewModel("s1", SessionsRepository(conn, backgroundScope), conn, drafts, compute = StandardTestDispatcher(testScheduler), uploads = uploads)
+        val repo = SessionsRepository(conn, backgroundScope)
+        return SessionDetailViewModel("s1", repo, conn, drafts, compute = StandardTestDispatcher(testScheduler), outbox = liveOutbox(repo, backgroundScope), uploads = uploads)
     }
 
     @Test

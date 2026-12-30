@@ -20,7 +20,7 @@
 # them and relies on HTTPS and the checksum. A signature that is checked and doesn't match stops
 # the install. pooltime itself checks both signatures on every update it installs.
 #
-# Never uses sudo. Supports macOS and Linux on arm64/aarch64 and x86_64.
+# Never uses sudo. Supports macOS on Apple silicon, and Linux on arm64/aarch64 and x86_64.
 set -eu
 
 REPO="chrisjenx/pooltime"
@@ -101,6 +101,9 @@ detect_target() {
     if [ "$os" = Darwin ] && [ "$arch" = x86_64 ] &&
         [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
         arch=aarch64
+    fi
+    if [ "$os" = Darwin ] && [ "$arch" = x86_64 ]; then
+        die "Intel Macs aren't supported: releases are built for Apple silicon only. Build from source with: cargo install --locked --git https://github.com/chrisjenx/pooltime pooltime"
     fi
     case "$os" in
         Darwin) echo "${arch}-apple-darwin" ;;

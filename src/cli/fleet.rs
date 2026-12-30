@@ -7,13 +7,13 @@ use clap::{Args, Subcommand};
 
 use crate::config::Paths;
 use crate::fleet::onboard::{self, FleetApi, Outcome, Plan, SetupScript, Ssh};
-use crate::fleet::proto::{FleetSession, MachineInfo, Snapshot};
+use crate::fleet::proto::{FleetSession, MachineInfo, PromptCount, Snapshot};
 use crate::fleet::retry::refused;
 use crate::fleet::server::moves::MoveRecord;
 use crate::fleet::setup::{self, SetupOptions};
 use crate::fleet::tls::Trust;
 use crate::fleet::view::client::{Client, ViewConfig};
-use crate::fleet::view::model::step_words;
+use crate::fleet::view::model::{respawn_words, step_words};
 
 #[derive(Debug, Subcommand)]
 pub enum FleetCmd {
@@ -32,6 +32,43 @@ pub enum FleetCmd {
     /// follow the move until it is done (or `--abort` one before it is committed). Any joined
     /// view may.
     Move(MoveArgs),
+    /// Restart a session on its machine's installed Claude Code (or, with `--all`, every session
+    /// still on an older one). A busy session is restarted when its work ends. Machines do this
+    /// for idle sessions by themselves; this is for sooner. Any joined view may.
+    Respawn(RespawnArgs),
+    /// Call a joined machine something else. Its sessions, their pins, tags and schedules, its
+    /// settings and its sign-in stay; nothing runs on the machine by hand. Refused while a
+    /// session moves to or from it. Needs a joined admin view.
+    RenameMachine {
+        /// The machine's name now.
+        machine: String,
+        /// Its new one.
+        name: String,
+    },
+    /// Which kinds of permission prompts came up in each project, how often, and how often you
+    /// allowed or denied them from a view. Counted are the tool, bare words and option names,
+    /// never a value. Any joined view may.
+    Prompts(PromptsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PromptsArgs {
+    /// Only this project, as the list names it (`owner/repo`), and what is in folders of it.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// As JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RespawnArgs {
+    /// The session: its id, the start of its id, or its name.
+    #[arg(required_unless_present = "all")]
+    pub session: Option<String>,
+    /// Every running session on an older Claude Code than its machine has installed.
+    #[arg(long, conflicts_with = "session")]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]
@@ -40,7 +77,8 @@ pub struct MoveArgs {
     /// id (`m` and 16 hex digits), for a move whose session row is gone (its source offline).
     pub session: String,
     /// Where to: a machine's name, `@remote` or `@local` (the least loaded machine there).
-    #[arg(required_unless_present = "abort", conflicts_with = "abort")]
+    /// Left out: the machine the fleet picks by load, as for a new session.
+    #[arg(conflicts_with = "abort")]
     pub to: Option<String>,
     /// Skip the wind-down: stop whatever is running now, with no handover. Also lets a
     /// machine with an older Claude Code take it.
@@ -49,6 +87,11 @@ pub struct MoveArgs {
     /// Give up the session's move instead (until it is committed); it stays where it was.
     #[arg(long)]
     pub abort: bool,
+    /// Only check whether the move can go ahead (the checkout here; the repo, where the session
+    /// would go, free disk, git and Claude Code there) and print what was found. Nothing is
+    /// moved; exits non-zero when the move couldn't go ahead.
+    #[arg(long, conflicts_with = "abort")]
+    pub check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -92,8 +135,9 @@ pub struct OnboardArgs {
     /// Claude settings, memory and MCP servers through the fleet server).
     #[arg(long)]
     pub no_share: bool,
-    /// Leave secrets delivery off (by default every machine but a `light` one gets the fleet
-    /// server's secrets in the profile it serves).
+    /// Leave the fleet's secrets off, without asking: its Bitwarden login (`fleet_login = false`
+    /// in agent.toml) and its secrets in the profile the machine serves. By default setup on a
+    /// Mac asks.
     #[arg(long)]
     pub no_secrets: bool,
     /// Check, and print the setup script that would run (without its join code); change
@@ -104,6 +148,61 @@ pub struct OnboardArgs {
     /// system trust this view's).
     #[arg(long, value_name = "URL")]
     pub server_url: Option<String>,
+}
+
+async fn prompts(paths: &Paths, args: PromptsArgs) -> anyhow::Result<i32> {
+    let client = Client::new(&ViewConfig::load(&paths.fleet_dir())?)?;
+    let mut all = client
+        .prompt_counts()
+        .await
+        .map_err(|e| match refused(&e) {
+            Some(r) if r.status.as_u16() == 404 => {
+                anyhow::anyhow!(
+                    "the fleet server is too old to count permission prompts: update it"
+                )
+            }
+            _ => e,
+        })?;
+    if let Some(p) = &args.project {
+        let (p, below) = (p.to_lowercase(), format!("{}/", p.to_lowercase()));
+        let its = |of: &str| of == p || of.starts_with(&below);
+        all.counts.retain(|c| its(&c.project.to_lowercase()));
+    }
+    match args.json {
+        true => println!("{}", serde_json::to_string_pretty(&all)?),
+        false => print!("{}", prompts_text(&all.counts)),
+    }
+    Ok(0)
+}
+
+/// The counts as they are printed, by project.
+fn prompts_text(all: &[PromptCount]) -> String {
+    if all.is_empty() {
+        return "No permission prompt was counted yet.\n".into();
+    }
+    let mut out = String::new();
+    let mut project = None;
+    for c in all {
+        if project != Some(&c.project) {
+            let gap = if project.is_some() { "\n" } else { "" };
+            out += &format!("{gap}{}\n  asked  allowed  denied\n", c.project);
+            project = Some(&c.project);
+        }
+        let words = c.kind.words.join(if c.kind.several() { "; " } else { " " });
+        let what = format!("{} {words}", c.kind.tool);
+        out += &format!(
+            "  {:>5}  {:>7}  {:>6}  {}\n",
+            c.asked,
+            c.allowed,
+            c.denied,
+            what.trim_end()
+        );
+        if !c.kind.why.is_empty() {
+            let why: Vec<_> = c.kind.why.iter().map(|w| w.says()).collect();
+            out += &format!("{:26}no kind: {}\n", "", why.join(", "));
+        }
+    }
+    out + "\nAllowed and denied are answers from a view. The rest was answered in the session, or not at all.\n"
 }
 
 /// The machine name `target` suggests: its host, up to the first dot (an IP address whole).
@@ -185,6 +284,9 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
     match cmd {
         FleetCmd::Update(args) => update(paths, args).await,
         FleetCmd::Move(args) => move_session(paths, args).await,
+        FleetCmd::Respawn(args) => respawn(paths, args).await,
+        FleetCmd::RenameMachine { machine, name } => rename_machine(paths, &machine, &name).await,
+        FleetCmd::Prompts(args) => prompts(paths, args).await,
         FleetCmd::Onboard(args) => {
             let cfg = ViewConfig::load(&paths.fleet_dir())?;
             let system = cfg.trust == Trust::System;
@@ -244,6 +346,12 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
                 Outcome::Done => {
                     if !plan.dry_run {
                         println!("\n{} is onboarded.", plan.name);
+                        // This machine's ~/.ssh/config and profiles are left alone: only an
+                        // explicit `pooltime ssh setup` here changes them.
+                        println!(
+                            "To ssh to it from here: pooltime ssh setup (adds an Include line to \
+                             ~/.ssh/config and the classifier rules to the profiles served here)"
+                        );
                     }
                     0
                 }
@@ -273,13 +381,8 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
     let client = Client::new(&cfg)?;
     // The machines to follow: those listed now (the list is empty for a while after the
     // server restarts).
-    let mut names: Vec<String> = client
-        .snapshot()
-        .await?
-        .machines
-        .into_iter()
-        .map(|m| m.name)
-        .collect();
+    let before = client.snapshot().await?;
+    let mut names: Vec<String> = before.machines.iter().map(|m| m.name.clone()).collect();
     names.sort();
     let answer = match client.update_fleet(args.check).await {
         Ok(a) => a,
@@ -319,6 +422,11 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
             indented(answer.reason.as_deref().unwrap_or(""))
         ),
     };
+    let server_moves = matches!(action, "updating" | "restarting");
+    let asked = args.check || answer.nudge_ms.is_some();
+    let cut = Watch::new(Vec::new(), answer.nudge_ms.unwrap_or(0), server_moves)
+        .ssh_cut(&answer, &before)
+        .filter(|_| asked);
     if args.check {
         println!(
             "{said}{}",
@@ -329,19 +437,34 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
             }
         );
         println!("machines: {}", names.join(", "));
+        if let Some(cut) = cut {
+            println!("{cut} (would)");
+        }
         return Ok(0);
     }
     println!("{said}");
-    let server_moves = matches!(action, "updating" | "restarting");
     let Some(since) = answer.nudge_ms else {
         return Ok(1);
     };
-    println!("every machine's agent was asked to update now");
+    println!(
+        "{}",
+        if answer.rollout.is_some() {
+            "machines update now, one at a time"
+        } else {
+            "every machine's agent was asked to update now"
+        }
+    );
+    if let Some(cut) = cut {
+        println!("{cut}");
+    }
     if args.no_wait {
         return Ok(0);
     }
     let mut watch = Watch::new(names, since, server_moves);
-    let started = Instant::now();
+    let online = before.machines.iter().filter(|m| m.online);
+    watch.online = online.map(|m| m.name.clone()).collect();
+    let mut moved = Instant::now();
+    let mut progress = super::fleet_update::Progress::default();
     let mut last_ok = Instant::now();
     let mut shown: BTreeMap<String, String> = BTreeMap::new();
     let mut said_down = false;
@@ -379,22 +502,42 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
         };
         let server = watch.server(&st);
         match &server {
-            Server::Waiting(l) | Server::Done(l) | Server::Failed(l) => show("", l),
+            Server::Waiting(l) | Server::Done(l) | Server::Failed(l) => {
+                show("", l);
+            }
         }
         let goal = watch.agents_target(&st);
-        let machines = watch.machines(goal.as_ref(), &snap.machines, Instant::now());
+        let machines = watch.machines(
+            goal.as_ref(),
+            &snap.machines,
+            st.rollout.as_ref(),
+            Instant::now(),
+        );
         for (name, m) in &machines {
             show(name, m.line());
         }
         let server_done = !matches!(server, Server::Waiting(_));
+        let line = match &server {
+            Server::Waiting(l) | Server::Done(l) | Server::Failed(l) => l.as_str(),
+        };
+        if progress.seen(machines.iter().map(|(_, m)| m.line()).chain([line])) {
+            moved = Instant::now();
+        }
         let all = machines.iter().all(|(_, m)| m.finished());
         if server_done && all {
             let machine_failed = machines
                 .iter()
                 .any(|(_, m)| matches!(m, Machine::Failed(_)));
             let failed = machine_failed || matches!(server, Server::Failed(_));
+            // Machines that follow the server stop at the version it still runs.
+            let held = goal.is_some()
+                && goal
+                    != st
+                        .target
+                        .as_deref()
+                        .and_then(crate::version::Version::parse);
             let end = match (&server, machine_failed) {
-                (Server::Failed(_), false) if !watch.server_moves => format!(
+                (Server::Failed(_), false) if held => format!(
                     "machines are on the server's {}; the server needs the fix above to go further",
                     st.running
                 ),
@@ -402,15 +545,28 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
                 _ => "the fleet is up to date".to_owned(),
             };
             println!("{end}");
+            let next = st
+                .rollout
+                .as_ref()
+                .and_then(crate::cli::fleet_update::what_next);
+            if let Some(next) = next.filter(|_| machine_failed) {
+                println!("{next}");
+            }
             return Ok(i32::from(failed));
         }
-        if started.elapsed() >= GIVE_UP {
-            println!("\nstill not there after {GIVE_UP:?}:");
+        if moved.elapsed() >= GIVE_UP {
+            println!(
+                "\nno machine has got further for {} minutes:",
+                GIVE_UP.as_secs() / 60
+            );
             for (_, m) in machines.iter().filter(|(_, m)| !m.finished()) {
                 println!("  {}", m.line());
             }
             if let Server::Waiting(l) = &server {
                 println!("  {l}");
+            }
+            if st.rollout.as_ref().is_some_and(|r| r.stopped.is_none()) {
+                println!("the server goes on with them by itself");
             }
             return Ok(1);
         }
@@ -427,7 +583,9 @@ const MOVE_UNREACHABLE_FOR: Duration = Duration::from_secs(120);
 fn pick_session<'a>(snap: &'a Snapshot, arg: &str) -> anyhow::Result<&'a FleetSession> {
     let arg = arg.trim();
     anyhow::ensure!(!arg.is_empty(), "give a session id or name");
-    if let Some(s) = snap.sessions.iter().find(|s| s.info.session_id == arg) {
+    if let Some(s) =
+        crate::fleet::server::registry::named(&snap.sessions, &snap.offline_sessions, arg)
+    {
         return Ok(s);
     }
     // Sessions so named, then those whose id starts with it: one of either, or the choice.
@@ -462,6 +620,95 @@ fn pick_session<'a>(snap: &'a Snapshot, arg: &str) -> anyhow::Result<&'a FleetSe
     }
 }
 
+/// The sessions `--all` respawns: those that run an older Claude Code than their machine has.
+fn outdated(snap: &Snapshot) -> Vec<&FleetSession> {
+    let old = |s: &&FleetSession| {
+        s.offline_since.is_none() && s.info.claude.as_ref().is_some_and(|c| c.update.is_some())
+    };
+    snap.sessions.iter().filter(old).collect()
+}
+
+/// The machines whose sessions' versions `--all` can't tell: offline, on a pooltime that doesn't
+/// report them, or with a Claude Code whose version isn't known now.
+fn unchecked(snap: &Snapshot) -> Vec<&str> {
+    let known = |m: &&MachineInfo| {
+        let reports = |c: &String| c == crate::fleet::proto::capability::RESPAWN;
+        m.online && m.cc_version.is_some() && m.capabilities.iter().any(reports)
+    };
+    let unknown = snap.machines.iter().filter(|m| !known(m));
+    unknown.map(|m| m.name.as_str()).collect()
+}
+
+async fn rename_machine(paths: &Paths, machine: &str, name: &str) -> anyhow::Result<i32> {
+    let cfg = ViewConfig::load(&paths.fleet_dir())?;
+    let client = Client::new(&cfg)?;
+    let left = match client.rename_machine(machine, name).await {
+        Ok(left) => left,
+        Err(e) => {
+            let why = refusal(&e);
+            match refused(&e).map(|r| r.status.as_u16()) {
+                // A server that knows the route names the machine it doesn't know.
+                Some(404) if !why.contains(machine) => println!(
+                    "the fleet server can't rename a machine yet: update it first (`pooltime fleet update`)"
+                ),
+                Some(403) => println!(
+                    "this view ({}) isn't an admin of the fleet server: there, `pooltime server promote {}`",
+                    cfg.name, cfg.name
+                ),
+                _ => println!("not renamed: {why}"),
+            }
+            return Ok(1);
+        }
+    };
+    println!(
+        "{machine} is {name} now, for the whole fleet. Its agent takes the name over by itself and \
+         restarts at a quiet moment; sessions keep running."
+    );
+    for l in left {
+        println!("- {l}");
+    }
+    Ok(0)
+}
+
+async fn respawn(paths: &Paths, args: RespawnArgs) -> anyhow::Result<i32> {
+    use crate::fleet::proto::server_capability;
+    let client = Client::new(&ViewConfig::load(&paths.fleet_dir())?)?;
+    let snap = client.snapshot().await?;
+    anyhow::ensure!(
+        snap.server_capabilities
+            .iter()
+            .any(|c| c == server_capability::RESPAWN),
+        "the fleet server can't respawn sessions: update pooltime there"
+    );
+    let targets = match &args.session {
+        Some(s) => vec![pick_session(&snap, s)?],
+        None => outdated(&snap),
+    };
+    let unknown = unchecked(&snap);
+    if args.all && !unknown.is_empty() {
+        println!(
+            "not checked (offline, an older pooltime, or its Claude Code version is unknown): {}",
+            unknown.join(", ")
+        );
+    }
+    if targets.is_empty() {
+        println!("no session is known to run an older Claude Code than its machine has");
+        return Ok(0);
+    }
+    let mut code = 0;
+    for s in targets {
+        let (name, on) = (&s.info.name, &s.machine);
+        match client.session_action(&s.info.session_id, "respawn").await {
+            Ok((_, r)) => println!("{name} on {on}: {}", respawn_words(&r)),
+            Err(e) => {
+                println!("{name} on {on}: can't respawn: {}", refusal(&e));
+                code = 1;
+            }
+        }
+    }
+    Ok(code)
+}
+
 /// A move's progress line: its step, then its detail and error when it has them.
 fn move_line(rec: &MoveRecord) -> String {
     let mut line = step_words(rec.state);
@@ -475,6 +722,25 @@ fn move_line(rec: &MoveRecord) -> String {
 /// What the server said when it refused, else the error.
 fn refusal(e: &anyhow::Error) -> String {
     refused(e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
+}
+
+/// What `pooltime fleet move` says when it gave up on a move's check and could not cancel it
+/// (`e`): an older fleet server has no `cancel-check` (`404`), so the move was not cancelled and
+/// may still start.
+fn give_up_failed(name: &str, waited: u64, move_id: &str, e: &anyhow::Error) -> String {
+    if refused(e).is_some_and(|r| r.status == reqwest::StatusCode::NOT_FOUND) {
+        format!(
+            "the move of {name} is still checking after {waited} s, and the fleet server is too \
+             old to cancel only a check: the move was not cancelled and may still start; abort \
+             it with pooltime fleet move --abort {move_id}"
+        )
+    } else {
+        format!(
+            "the move of {name} is still checking after {waited} s and could not be aborted \
+             ({}); it may still start; abort it with pooltime fleet move --abort {move_id}",
+            refusal(e)
+        )
+    }
 }
 
 /// `pooltime fleet move`.
@@ -531,6 +797,30 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
         });
     }
     let to = args.to.unwrap_or_default();
+    if args.check {
+        if !snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::MOVE_CHECK)
+        {
+            println!(
+                "can't check moving {name}: the fleet server needs a newer pooltime (update the \
+                 fleet)"
+            );
+            return Ok(1);
+        }
+        return Ok(match client.check_move(&sid, &to, args.force).await {
+            Ok(rec) => {
+                let (text, code) = check_report(&name, &rec);
+                println!("{text}");
+                code
+            }
+            Err(e) => {
+                println!("can't check moving {name}: {}", refusal(&e));
+                1
+            }
+        });
+    }
     let accepted = match client.move_session(&sid, &to, args.force).await {
         Ok(a) => a,
         Err(e) => {
@@ -538,6 +828,59 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
             return Ok(1);
         }
     };
+    // The check first (when the target can): the move has started only once it passed.
+    let check_until = Instant::now() + crate::fleet::server::moves::CHECK_WAIT;
+    let checked = loop {
+        match client.get_move(&accepted.move_id).await {
+            Ok(r) if r.state == MoveStep::Checking => {
+                if Instant::now() >= check_until {
+                    // Given up: it must not go on unchecked behind our back. Only a move still
+                    // checking is aborted; a check that ended meanwhile is followed as it went.
+                    let waited = crate::fleet::server::moves::CHECK_WAIT.as_secs();
+                    match client.cancel_check(&accepted.move_id).await {
+                        Ok(r) if r.state == MoveStep::Aborted => {
+                            println!(
+                                "the move of {name} was still checking after {waited} s; \
+                                 aborted it while checking (nothing was moved)"
+                            );
+                            return Ok(1);
+                        }
+                        Ok(r) => {
+                            if !r.ended() {
+                                println!(
+                                    "the check of {name}'s move ended as it was given up: the \
+                                     move is going"
+                                );
+                            }
+                            break Some(r);
+                        }
+                        Err(e) => {
+                            println!("{}", give_up_failed(&name, waited, &accepted.move_id, &e));
+                            return Ok(1);
+                        }
+                    }
+                }
+            }
+            Ok(r) => break Some(r),
+            Err(e) if refused(&e).is_some_and(|r| definite(r.status)) => {
+                println!("can't follow the move of {name}: {}", refusal(&e));
+                return Ok(1);
+            }
+            // Not reachable now: the loop below keeps asking.
+            Err(_) => break None,
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    if let Some(rec) = checked.as_ref().filter(|r| r.check) {
+        let (text, _) = check_report(name.as_str(), rec);
+        // The report's last line is the dry run's verdict: a real move says its own.
+        let lines: Vec<&str> = text.lines().collect();
+        println!("{}", lines[..lines.len() - 1].join("\n"));
+        if rec.ended() {
+            println!("the move of {name} {}", step_words(rec.state));
+            return Ok(1);
+        }
+    }
     println!(
         "moving {name} from {} to {} (move {}); ctrl+c stops following, not the move",
         s.machine, accepted.to, accepted.move_id
@@ -581,9 +924,58 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
         };
         if let Some((text, code)) = follow_end(&name, &rec, took_over) {
             println!("{text}");
+            if code == 0 {
+                left_behind(&rec).iter().for_each(|l| println!("{l}"));
+            }
             return Ok(code);
         }
     }
+}
+
+/// What a finished move left on its source, a line each: names and why, never content.
+fn left_behind(rec: &MoveRecord) -> Vec<String> {
+    if rec.skipped.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!("left on {}, not moved:", rec.from)];
+    lines.extend(
+        rec.skipped
+            .iter()
+            .map(|s| format!("  {}  ({})", s.path, s.why)),
+    );
+    lines
+}
+
+/// What `pooltime fleet move --check` prints of a check's record `rec`, and its exit code: 0 when
+/// the move could go ahead.
+fn check_report(name: &str, rec: &MoveRecord) -> (String, i32) {
+    use crate::fleet::proto::MoveStep;
+    let done = rec.state == MoveStep::Done;
+    let ok = done && rec.not_checked.is_empty();
+    let mut lines = vec![format!(
+        "checked moving {name} from {} to {}:",
+        rec.from, rec.to
+    )];
+    for f in &rec.findings {
+        let mark = if f.blocking { "blocks" } else { "ok    " };
+        lines.push(format!("  {mark}  {}", f.text));
+    }
+    // An error the findings don't say (a machine that didn't answer).
+    if !done && rec.findings.iter().all(|f| !f.blocking) {
+        let why = rec.error.as_deref().unwrap_or("the check did not finish");
+        lines.push(format!("  blocks  {why}"));
+    }
+    lines.push(if ok {
+        format!("{name} can move to {}; nothing was moved", rec.to)
+    } else if done {
+        format!(
+            "{name} was not fully checked ({} did not answer); nothing was moved",
+            rec.not_checked.join(" and ")
+        )
+    } else {
+        format!("{name} can't move to {} now; nothing was moved", rec.to)
+    });
+    (lines.join("\n"), if ok { 0 } else { 1 })
 }
 
 /// How long `pooltime fleet move` waits for the source's cleanup once the target runs the
@@ -625,6 +1017,32 @@ fn follow_end(name: &str, rec: &MoveRecord, took_over: Duration) -> Option<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn giving_up_on_an_older_server_says_the_move_was_not_cancelled() {
+        let refusal = |status: u16| -> anyhow::Error {
+            crate::fleet::retry::Refused {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                retry_after: None,
+                message: "no".into(),
+                code: None,
+            }
+            .into()
+        };
+        let old = give_up_failed("fix-login", 95, "m0123456789abcdef", &refusal(404));
+        assert!(
+            old.contains(
+                "too old to cancel only a check: the move was not cancelled and may \
+                          still start"
+            ) && old.ends_with("pooltime fleet move --abort m0123456789abcdef"),
+            "{old}"
+        );
+        let other = give_up_failed("fix-login", 95, "m0123456789abcdef", &refusal(500));
+        assert!(
+            other.contains("could not be aborted (no); it may still start"),
+            "{other}"
+        );
+    }
 
     #[test]
     fn the_profile_defaults_to_this_shells_at_the_same_place_in_the_machines_home() {
@@ -708,6 +1126,16 @@ mod tests {
             "abc123"
         );
         assert!(id(" ").is_err());
+        // Another id it goes by (`$CLAUDE_CODE_SESSION_ID` after a `/clear`) names it, but never
+        // before the session whose own id it is.
+        snap2.sessions[0].info.other_ids = vec!["fff000".into(), "abd456".into()];
+        let id = |arg| pick_session(&snap2, arg).map(|s| s.info.session_id.clone());
+        assert_eq!(id("fff000").unwrap(), "abc123");
+        assert_eq!(id("abd456").unwrap(), "abd456");
+        // Nor when that one is offline: another session is not taken for it.
+        let mut snap3 = snap2.clone();
+        snap3.offline_sessions = vec![snap3.sessions.remove(1)];
+        assert!(pick_session(&snap3, "abd456").is_err());
     }
 
     #[test]
@@ -734,6 +1162,76 @@ mod tests {
         rec.detail = None;
         rec.error = Some("the pack is too big".into());
         assert_eq!(move_line(&rec), "aborted · the pack is too big");
+        assert!(left_behind(&rec).is_empty());
+        rec.skipped = vec![crate::fleet::proto::Skipped {
+            path: "server.pem".into(),
+            bytes: 3,
+            why: "a secret: never copied".into(),
+        }];
+        assert_eq!(
+            left_behind(&rec),
+            [
+                "left on laptop, not moved:",
+                "  server.pem  (a secret: never copied)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_check_prints_its_findings_and_exits_non_zero_when_blocked() {
+        use crate::fleet::proto::{CheckFinding, CheckKind, MoveStep};
+        let mut rec = MoveRecord::new(
+            "m0123456789abcdef".into(),
+            "s1".into(),
+            "laptop".into(),
+            "mini-1".into(),
+            false,
+            "fix".into(),
+            None,
+            None,
+            None,
+            std::time::SystemTime::now(),
+        );
+        rec.state = MoveStep::Done;
+        rec.findings = vec![CheckFinding::note(
+            CheckKind::Destination,
+            "a new worktree .claude/worktrees/fix",
+        )];
+        let (text, code) = check_report("fix", &rec);
+        assert_eq!(code, 0);
+        // A machine that didn't answer: done, but never a pass.
+        let mut unchecked = rec.clone();
+        unchecked.not_checked = vec!["mini-1".into()];
+        let (t, c) = check_report("fix", &unchecked);
+        assert_eq!(c, 1);
+        assert!(
+            t.ends_with("fix was not fully checked (mini-1 did not answer); nothing was moved"),
+            "{t}"
+        );
+        assert_eq!(
+            text,
+            "checked moving fix from laptop to mini-1:\n  ok      a new worktree \
+             .claude/worktrees/fix\nfix can move to mini-1; nothing was moved"
+        );
+        rec.state = MoveStep::Failed;
+        rec.findings
+            .push(CheckFinding::block(CheckKind::Git, "mini-1 has git 2.25.1"));
+        let (text, code) = check_report("fix", &rec);
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("\n  blocks  mini-1 has git 2.25.1\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("fix can't move to mini-1 now; nothing was moved"));
+        // Failed without a blocking finding (a machine that didn't answer): the error.
+        rec.findings.clear();
+        rec.error = Some("machine mini-1 did not answer the move's check within 60 s".into());
+        let (text, code) = check_report("fix", &rec);
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("  blocks  machine mini-1 did not answer"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -803,5 +1301,80 @@ mod tests {
         assert_eq!(default_name("me@mini-1.example.lan"), "mini-1");
         assert_eq!(default_name("mini-2"), "mini-2");
         assert_eq!(default_name("me@10.0.0.5"), "10.0.0.5");
+    }
+
+    #[test]
+    fn respawn_all_takes_outdated_sessions_and_names_the_machines_it_cannot_check() {
+        use crate::fleet::proto::{capability, ClaudeInfo, SessionInfo};
+        let machine = |name: &str, online, caps: &[&str]| MachineInfo {
+            name: name.into(),
+            online,
+            cc_version: Some("2.1.400".into()),
+            capabilities: caps.iter().map(|c| (*c).to_owned()).collect(),
+            ..Default::default()
+        };
+        let session = |id: &str, update: Option<&str>| FleetSession {
+            machine: "a".into(),
+            info: SessionInfo {
+                session_id: id.into(),
+                claude: Some(ClaudeInfo {
+                    version: "2.1.399".into(),
+                    update: update.map(str::to_owned),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            placement: Default::default(),
+            offline_since: Default::default(),
+        };
+        let snap = Snapshot {
+            machines: vec![
+                machine("a", true, &[capability::RESPAWN]),
+                machine("old", true, &[capability::STOP]),
+                machine("off", false, &[capability::RESPAWN]),
+            ],
+            sessions: vec![session("s1", Some("2.1.400")), session("s2", None)],
+            ..Default::default()
+        };
+        let ids: Vec<&str> = outdated(&snap)
+            .iter()
+            .map(|s| s.info.session_id.as_str())
+            .collect();
+        assert_eq!(ids, ["s1"]);
+        assert_eq!(unchecked(&snap), ["old", "off"]);
+    }
+
+    #[test]
+    fn counts_of_prompts_are_listed_by_project_with_why_one_is_no_kind() {
+        use crate::fleet::prompt_kind::{Kind, Why};
+        let count = |project: &str, words: &[&str], why: &[Why], asked| PromptCount {
+            project: project.into(),
+            kind: Kind {
+                tool: "Bash".into(),
+                words: words.iter().map(|w| (*w).to_owned()).collect(),
+                why: why.iter().copied().collect(),
+            },
+            asked,
+            allowed: 2,
+            ..Default::default()
+        };
+        let several = [Why::SeveralCommands, Why::ShellExpansion];
+        let text = prompts_text(&[
+            count("acme/books", &["make", "check"], &[], 3),
+            count("acme/shop", &["cd", "git status", "for"], &several, 12),
+        ]);
+        let want = "acme/books
+  asked  allowed  denied
+      3        2       0  Bash make check
+
+acme/shop
+  asked  allowed  denied
+     12        2       0  Bash cd; git status; for
+                          no kind: more than one command, the shell fills something in ($ or `)
+
+Allowed and denied are answers from a view. The rest was answered in the session, or not at all.
+";
+        assert_eq!(text, want);
+        assert_eq!(prompts_text(&[]), "No permission prompt was counted yet.\n");
     }
 }

@@ -182,6 +182,15 @@ pub fn wanted(peers: &super::config::PeersConfig, profile: &str, os: &str) -> bo
     peers.enabled && peers.inbound && os == "macos" && peers.wants_profile(profile)
 }
 
+/// Whether sessions of the profile take messages from a sender in any permission mode. In one that
+/// doesn't, a message can be held until its owner accepts it.
+pub fn accepts(settings: &Path) -> bool {
+    matches!(
+        crate::claude_code::read_top_key_checked(settings, LOCAL_KEY),
+        Ok(Some(v)) if is_accept(&v)
+    )
+}
+
 /// The `agent doctor` line for the key (read only): what the settings hold and what the agent
 /// will do.
 pub fn describe(settings: &Path) -> String {

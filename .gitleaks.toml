@@ -31,6 +31,11 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "The masking tests' made-up password, alone or after a made-up user"
+regexTarget = "secret"
+regexes = ['''^([a-z]+:|\$KEY:)?hunter2x$''']
+
+[[allowlists]]
 description = "Code that names PEM markers to parse or redact them, not a key"
 condition = "AND"
 regexTarget = "line"
@@ -44,17 +49,24 @@ paths = [
 ]
 
 [[allowlists]]
+description = "Move tests: a PEM header with the one-character body `x`, to prove a key file stays home"
+regexTarget = "line"
+regexes = [
+    '''put\(&top, "server\.pem", "-----BEGIN PRIVATE KEY-----\\nx\\n"\);''',
+]
+
+[[allowlists]]
 description = "Dashboard test fixture: project and session keys are made-up hash prefixes"
 paths = [
     '''(^|/)tests/support/fixtures/dashboard\.json$''',
 ]
 
-# pooltime's own fleet and view keys (`ptk_`/`ptf_` + 64 hex digits).
+# pooltime's own fleet, view and client keys (`ptk_`/`ptf_`/`ptc_` + 64 hex digits).
 [[rules]]
 id = "pooltime-key"
-description = "pooltime fleet or view key"
-regex = '''\bpt[kf]_[0-9a-f]{64}\b'''
-keywords = ["ptk_", "ptf_"]
+description = "pooltime fleet, view or client key"
+regex = '''\bpt[kfc]_[0-9a-f]{64}\b'''
+keywords = ["ptk_", "ptf_", "ptc_"]
 
 [[rules.allowlists]]
 description = "The private-info check's test fixture"
@@ -63,4 +75,4 @@ paths = ['''(^|/)scripts/tests/private-info/''']
 [[rules.allowlists]]
 description = "Made-up keys that are mostly zeros (test fixtures)"
 regexTarget = "match"
-regexes = ['''pt[kf]_0{16}''']
+regexes = ['''pt[kfc]_0{16}''']

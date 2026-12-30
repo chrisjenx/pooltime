@@ -481,16 +481,19 @@ fn service_line(sup: Option<&SupervisorState>, supervised: Option<bool>) -> Stri
 /// `pooltime update`.
 /// This binary (canonical path) and how it was installed.
 pub fn this_install() -> anyhow::Result<(PathBuf, Method)> {
-    let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .context("locating the pooltime binary")?;
+    let exe = crate::fsutil::command_bin().context("locating the pooltime binary")?;
+    let method = install_method(&exe);
+    Ok((exe, method))
+}
+
+/// How the binary at `exe` (canonical path) was installed.
+pub fn install_method(exe: &Path) -> Method {
     let cargo_bin = std::env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| crate::config::home_dir().map(|h| h.join(".cargo")))
         .map(|c| c.join("bin"));
-    let method = detect(&exe, cargo_bin.as_deref(), &dir_writable);
-    Ok((exe, method))
+    detect(exe, cargo_bin.as_deref(), &dir_writable)
 }
 
 /// The latest release's tag (`v1.2.3`), from `POOLTIME_RELEASES_API` or GitHub.
@@ -593,19 +596,36 @@ impl Sys for RealSys {
     }
 
     async fn brew_upgrade(&self, brew: &Path) -> anyhow::Result<()> {
-        let brew = if brew.exists() {
+        let program = if brew.exists() {
             brew.to_path_buf()
         } else {
             PathBuf::from("brew")
         };
-        let st = tokio::process::Command::new(&brew)
+        if let (Some(prefix), Some(mine)) = (
+            crate::brew::prefix_of(brew),
+            Version::parse(env!("CARGO_PKG_VERSION")),
+        ) {
+            crate::brew::prune(&prefix, &mine);
+        }
+        let st = tokio::process::Command::new(&program)
             .args(["upgrade", FORMULA])
+            .envs(crate::brew::KEEP_OLD.iter().copied())
             .stdin(std::process::Stdio::null())
             .status()
             .await
-            .with_context(|| format!("running {}", brew.display()))?;
+            .with_context(|| format!("running {}", program.display()))?;
         if !st.success() {
-            return Err(anyhow!("`brew upgrade {FORMULA}` failed ({st})"));
+            let bin = brew.with_file_name("pooltime");
+            let back = tokio::task::spawn_blocking(move || crate::brew::relink_now(&bin)).await?;
+            let back = match back {
+                Ok(crate::brew::Relinked::To(v)) => format!("; pooltime {v} was linked back"),
+                Ok(crate::brew::Relinked::Fine) => String::new(),
+                Ok(crate::brew::Relinked::Busy) => {
+                    "; the `pooltime` command is gone while another brew runs".into()
+                }
+                Err(e) => format!("; the `pooltime` command is gone: {e:#}"),
+            };
+            return Err(anyhow!("`brew upgrade {FORMULA}` failed ({st}){back}"));
         }
         Ok(())
     }

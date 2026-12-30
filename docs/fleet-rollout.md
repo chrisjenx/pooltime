@@ -7,9 +7,8 @@ work, by hand and with the Ansible playbooks in [`deploy/ansible/`](../deploy/an
 `mini-1`, `fleet.example.lan`, `me` and `/Users/me` are placeholders.
 
 > **Fleet mode needs pooltime 1.5.0 or later** (the first release with it). Check with
-> `pooltime agent --help` after installing. Until that release is out, build from source
-> (`pooltime_install_method: cargo` in Ansible, or `cargo install`, see [Install](install.md));
-> source builds never update themselves.
+> `pooltime agent --help` after installing. A source build (`pooltime_install_method: cargo` in
+> Ansible, or `cargo install`, see [Install](install.md)) never updates itself.
 
 ## One command
 
@@ -43,7 +42,11 @@ same on macOS and Linux and safe to re-run. It:
 2. installs pooltime (with Homebrew if it is there, else the release tarball, checksum verified,
    into `~/.local/bin`) and Claude Code if missing; when either went into `~/.local/bin` it puts
    that on `PATH` for new shells, once (`~/.zprofile` for zsh, else `~/.profile`), and the
-   commands it prints are absolute paths, so they work before a new shell does;
+   commands it prints are absolute paths, so they work before a new shell does. On a Mac it then
+   asks `Let this Mac use the fleet's secrets? [y/N]`: yes brings the fleet's
+   [Bitwarden login](secrets.md) (and `bw`), so that `pooltime secrets` works there; no leaves the
+   secrets of step 4 off too. It asks once; with no terminal they stay off, and the next run on one
+   asks;
 3. joins the fleet as `mini-1` (skipped when already joined under that name, and then the code it
    carried is dropped on the server, so it can't join another machine as `mini-1`);
 4. sets the profile (`~/.claude-personal` unless `--profile`), role, capacity, the `claude` path,
@@ -55,7 +58,8 @@ same on macOS and Linux and safe to re-run. It:
    put into that profile (`pooltime agent share --secrets-profile <profile id>`). A machine already
    syncing, through the server or a folder, or already taking secrets into a profile, is left as it
    is. `--no-share` / `--no-secrets` on `add-machine` or `fleet onboard` (or the variables below)
-   leave either off. Each is decided once per machine (a marker beside `agent.toml` records it):
+   leave either off; `--no-secrets` also keeps the fleet server's Bitwarden login off the machine
+   (`fleet_login = false` under `[secrets]` in `agent.toml`, see [Deploy keys](secrets.md)). Each is decided once per machine (a marker beside `agent.toml` records it):
    running the script again never turns on what was left off, or turned off since; only when it
    couldn't (an older pooltime, a failure) does a later run try again, and a machine joining
    afresh (no `agent.toml`) is asked again;
@@ -76,7 +80,8 @@ Settings for the script go before `sh` in the one-liner (`… | POOLTIME_SETUP_Y
 | `POOLTIME_SETUP_NO_SERVICE=1` | skip the service step: no `sudo` at all; install it later with `pooltime agent service install --headless` |
 | `POOLTIME_SETUP_NO_BREW=1` | never use Homebrew, even when it is there: pooltime goes into `~/.local/bin` (a shared machine whose Homebrew is someone else's) |
 | `POOLTIME_SETUP_NO_SHARE=1` | leave config sync off (step 4); turn it on later with `pooltime agent share --server --join` |
-| `POOLTIME_SETUP_NO_SECRETS=1` | leave secrets delivery off (step 4); turn it on later with `pooltime agent share --secrets-profile <profile id>` |
+| `POOLTIME_SETUP_NO_SECRETS=1` | leave the fleet's secrets off without asking (step 2); turn them on later with `pooltime agent set --fleet-login on` and `pooltime agent share --secrets-profile <profile id>` |
+| `POOLTIME_SETUP_SECRETS=1` | let the Mac use the fleet's secrets without asking (step 2) |
 
 The URL holds the join secret: fetching it does not use the code up, joining does. Once the code is
 used, revoked or expired the URL answers a bare 404. The script never prints the code or any key.
@@ -236,11 +241,10 @@ pooltime agent set --repo app=/Users/me/git/app --repo-root /Users/me/git --ssh 
 
 - `--repo` and `--repo-root` replace their lists; give all of them each time.
 - `--role heavy` (the default) marks a mini as the place for heavy projects; `--capacity auto`
-  (the default) derives how much work it carries from its cores and memory: an 18-core 64 GB mini
-  carries 12 weight units (a heavy project is 3, a medium one 2, a light one 1). Give a number to
-  set it yourself. On the laptop that also runs sessions, run
-  `pooltime agent set --role light`: it then takes light projects while it has room and no heavy
-  ones while a mini has room (its derived capacity is halved: 5 on a 16-core 128 GB laptop). In
+  (the default) derives how much work it carries from its cores and memory: a 12-core 48 GB mini
+  carries 8 weight units (a heavy project is 3, a medium one 2, a light one 1). Give a number to
+  set it yourself. A machine with too little memory for builds gets `--role light` and a capacity
+  of its own: see [A light machine](fleet.md#a-light-machine). In
   Ansible: `pooltime_role` and `pooltime_capacity`. See
   [Placement](fleet.md#placement-and-resources), and set the projects' weights on the server
   (`pooltime server weights --set mobile-app=heavy`).
@@ -294,7 +298,8 @@ how to finish, unless `--yes` lets it run `sudo -n`, which works only where `sud
 password.) The agent then starts at boot with nobody logged in, restarts when it exits and logs
 to `~/.pooltime/logs/fleet-agent.log`. `sudo launchctl print system/dev.pooltime.fleet-agent`
 shows the job's state, and `pooltime agent doctor` checks the service is installed and running.
-Only one `pooltime agent run` runs per `POOLTIME_HOME` (it holds `fleet/agent.lock`): a second one
+The service starts `pooltime agent launch`, which runs the agent and goes back to the version before
+when a new one doesn't work (docs/fleet.md, "When a new version doesn't work"). Only one agent runs per `POOLTIME_HOME` (it holds `fleet/agent.lock`): a second one
 refuses with the first one's pid, and `agent doctor` warns when it sees more than one.
 
 - The service keeps the `PATH` of the shell that ran the install, so run it from a shell where
@@ -303,7 +308,7 @@ refuses with the first one's pid, and `agent doctor` warns when it sees more tha
 - **Rerun the install** (and the root steps) after the pooltime binary moves (e.g. switching
   install method) or `PATH` should change. Homebrew upgrades keep the same path, and the agent
   restarts itself onto updates.
-- **Restart onto changed settings:** `sudo launchctl kickstart -k system/dev.pooltime.fleet-agent`.
+- **Restart onto changed settings:** `sudo launchctl bootout system/dev.pooltime.fleet-agent; sleep 3; sudo launchctl bootstrap system /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist`.
 - **Remove:** `pooltime agent service uninstall` (through `sudo`; `--print` prints the steps).
 - **A machine someone is always logged in to** can use the login-session service instead:
   `pooltime agent service install` (no sudo; runs only while that user is logged in).
@@ -331,8 +336,8 @@ pooltime statusline --wrap <profile-id> </dev/null   # ends with `pool N/M · re
 
 `<profile-id>` is `default` for `~/.claude`, else the config dir's name without its dot
 (`claude-personal`). `remote pool ?` that never clears means the probe is not writing
-`run/remote-health.json`; `pool down` means the profile is not recorded as pointed at a remote
-pool (re-run `pooltime agent setup`). `verify.yml` does both checks.
+`run/remote-health.json`; `pool down` means the profile's `settings.json` names no pool
+(re-run `pooltime agent setup`), or names this machine's own pool and that isn't running. `verify.yml` does both checks.
 
 ## 8. Claude config and MCP sign-ins
 
@@ -357,6 +362,10 @@ they keep working with the laptop off.
    pooltime agent credentials adopt --auto on     # on the laptop
    pooltime server secret list                    # on the server: adopted from laptop (gh)
    ```
+
+   The same grant lets the laptop move its MCP sign-ins (Slack, Linear, a repo's Sentry…) to the
+   broker, with sessions running: `pooltime agent mcp adopt --auto on` on the laptop
+   ([Moving this machine's sign-ins to the broker](fleet.md#moving-this-machines-sign-ins-to-the-broker)).
 
    A `GITHUB_PERSONAL_ACCESS_TOKEN` set by hand earlier stays as it is (an admin's value wins):
    `pooltime server secret rm GITHUB_PERSONAL_ACCESS_TOKEN` first to have the laptop's take over.
@@ -403,7 +412,7 @@ The pooltime MCP server stays on the laptop (it answers on loopback only).
   self-update`, see [Updates](fleet.md#updates)); the minis follow.
 - **Now, everywhere:** `ansible-playbook install.yml service.yml -e pooltime_upgrade=true
   -e pooltime_service_reinstall=true -K`, or on each mini `pooltime update --yes`, then
-  `sudo launchctl kickstart -k system/dev.pooltime.fleet-agent` to restart the agent onto the new
+  `sudo launchctl bootout system/dev.pooltime.fleet-agent; sleep 3; sudo launchctl bootstrap system /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist` to restart the agent onto the new
   binary.
 - **Hold a version:** pin it on the server (`pooltime server update-policy --target 1.28.0`): the
   agents go to the pin (back to it, where they can), and `pooltime server self-update` goes up to
@@ -431,7 +440,8 @@ rm ~/.pooltime/fleet/agent.toml ~/.pooltime/fleet/agent-server.pem
   `ANTHROPIC_AUTH_TOKEN` from the mini's `settings.json` (or rotate the pool's key).
 - Remove pooltime itself only when no pool service runs there (`pooltime service status`):
   `brew uninstall pooltime`.
-- To move a mini to a new name, revoke the old name and join under the new one.
+- Only its name is to change? Don't revoke it: [rename it](fleet.md#renaming-a-machine), and its
+  sessions stay.
 
 Ansible: `ansible-playbook revoke.yml -l mini-1.example.lan -e pooltime_revoke_confirm=true`
 (add `-e pooltime_revoke_clear_claude_env=true` and `-e pooltime_revoke_uninstall=true` as

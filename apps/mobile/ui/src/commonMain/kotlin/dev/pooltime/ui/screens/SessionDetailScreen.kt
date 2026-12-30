@@ -1,10 +1,27 @@
 package dev.pooltime.ui.screens
 
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
+import dev.pooltime.core.board.FileAt
+import dev.pooltime.core.board.questionFile
+import dev.pooltime.core.outbox.Why
+import dev.pooltime.core.outbox.Delivery
+import dev.pooltime.core.outbox.stuck
+import dev.pooltime.core.outbox.HeldBy
+import dev.pooltime.core.transcript.Item
+import dev.pooltime.ui.screens.transcript.KeptActions
+import dev.pooltime.ui.screens.transcript.KeptBubble
+import dev.pooltime.ui.screens.transcript.KeptMessages
+import dev.pooltime.ui.screens.transcript.LocalKeptActions
 import dev.pooltime.ui.screens.transcript.BackgroundBar
 import dev.pooltime.ui.screens.transcript.BackgroundSheetContent
 import dev.pooltime.core.util.webLink
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,6 +29,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.Dp
+import dev.pooltime.ui.components.floats
+import dev.pooltime.ui.components.windowShare
+import dev.pooltime.ui.screens.prompt.LocalBarRoom
+import dev.pooltime.ui.screens.prompt.PROMPT_LEAST
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,6 +72,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,19 +87,46 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.prompt.PromptStep
+import dev.pooltime.core.prompt.Prompts
+import dev.pooltime.core.prompt.SessionPrompts
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.sessions.prsOf
 import dev.pooltime.core.sessions.rowAge
 import dev.pooltime.core.sessions.startDir
 import dev.pooltime.core.sessions.stateLabel
+import dev.pooltime.core.sessions.question
+import dev.pooltime.core.sessions.withLine
+import dev.pooltime.core.sessions.withSpoken
 import dev.pooltime.core.sessions.tilde
 import dev.pooltime.core.util.nowMs
+import dev.pooltime.core.vm.BoardUi
+import dev.pooltime.core.vm.BoardViewModel
 import dev.pooltime.core.vm.SessionDetailUi
 import dev.pooltime.core.vm.SessionDetailViewModel
+import dev.pooltime.core.vm.withChoice
 import dev.pooltime.ui.components.FILE_LINK
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.platform.rememberImagePicker
 import dev.pooltime.ui.platform.rememberFilePicker
+import dev.pooltime.ui.screens.board.AnswerArea
+import dev.pooltime.ui.screens.board.BoardAgeLine
+import dev.pooltime.ui.screens.board.BoardPanes
+import dev.pooltime.ui.screens.board.BoardTab
+import dev.pooltime.ui.screens.board.BoardTabs
+import dev.pooltime.ui.screens.board.NewsBars
+import dev.pooltime.ui.screens.board.PicturesOr
+import dev.pooltime.ui.screens.board.QuestionPane
+import dev.pooltime.ui.screens.board.QuestionScreen
+import dev.pooltime.ui.screens.board.QuestionsPane
+import dev.pooltime.ui.screens.board.QuestionsSheet
+import dev.pooltime.ui.screens.board.rememberAnswerActions
+import dev.pooltime.ui.screens.board.rememberForYou
+import dev.pooltime.ui.screens.board.rememberNow
+import dev.pooltime.ui.screens.prompt.PromptDesk
+import dev.pooltime.ui.screens.prompt.PromptPanel
+import dev.pooltime.ui.screens.prompt.TakenBar
+import androidx.compose.runtime.DisposableEffect
 import dev.pooltime.ui.screens.transcript.Composer
 import dev.pooltime.ui.screens.transcript.AttachmentDialog
 import dev.pooltime.ui.screens.transcript.AskOrReply
@@ -78,6 +136,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import dev.pooltime.core.sessions.profileLabelOf
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -85,12 +144,20 @@ import dev.pooltime.ui.components.CenteredMessage
 import dev.pooltime.ui.components.TabletopSplit
 import dev.pooltime.ui.components.imeVisible
 import dev.pooltime.ui.components.Gap
+import dev.pooltime.ui.components.DismissedFlag
+import dev.pooltime.ui.components.FleetLinkBanner
 import dev.pooltime.ui.components.LinkBanner
+import dev.pooltime.ui.components.NeedsYouBar
 import dev.pooltime.ui.components.OfflineBanner
 import dev.pooltime.core.sessions.offlineMessage
 import androidx.compose.ui.platform.testTag
 import dev.pooltime.ui.components.Pill
 import dev.pooltime.ui.components.SectionLabel
+import dev.pooltime.core.model.ModelControl
+import dev.pooltime.core.model.readout
+import dev.pooltime.ui.screens.transcript.ModelButton
+import dev.pooltime.ui.screens.transcript.ModelDetailLines
+import dev.pooltime.ui.screens.transcript.ModelSheetContent
 import dev.pooltime.ui.components.StateGlyph
 import dev.pooltime.ui.components.prColor
 import dev.pooltime.ui.components.rememberHaptics
@@ -113,7 +180,11 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import dev.pooltime.core.rewind.RewindAvailability
 import dev.pooltime.core.rewind.RewindSheet
+import dev.pooltime.core.repo.openNews
 import dev.pooltime.ui.components.BackPress
+import dev.pooltime.ui.components.LocalNewsReader
+import dev.pooltime.ui.components.NewsOnScreen
+import dev.pooltime.ui.components.NewsStrip
 import dev.pooltime.core.rewind.rewindAvailability
 import dev.pooltime.ui.screens.transcript.LocalPromptActions
 import dev.pooltime.ui.screens.transcript.PromptActions
@@ -121,6 +192,13 @@ import dev.pooltime.ui.screens.transcript.RewindDoneBanner
 import dev.pooltime.ui.screens.transcript.RewindErrorDialog
 import dev.pooltime.ui.screens.transcript.RewindProgress
 import dev.pooltime.ui.screens.transcript.RewindSheetContent
+
+/** What of a session a screen shows: all of it, or on a wide window with a board one of the two sides. */
+private enum class SessionPart { Whole, Questions, Chat }
+
+/** `Stands still 12m`, while [p] says that its session does and since when. */
+private fun standsStill(p: SessionPrompts, now: Long): String? =
+    p.first?.takeIf { p.stands && it.step != PromptStep.Over && it.prompt.askedAt > 0 }?.let { "Stands still ${age(now, it.prompt.askedAt)}" }
 
 /** Test tag: the banner of a session whose machine is offline. */
 const val OFFLINE_BANNER = "offline-banner"
@@ -130,8 +208,9 @@ const val OFFLINE_BANNER = "offline-banner"
 fun SessionDetailScreen(
     sessionId: String,
     onBack: () -> Unit,
-    onOpenFile: (machine: String, path: String) -> Unit,
+    onOpenFile: (machine: String, path: String, session: String) -> Unit,
     onOpenPort: (machine: String, port: Int) -> Unit = { _, _ -> },
+    onOpenSession: (sessionId: String) -> Unit = {},
 ) {
     val vm: SessionDetailViewModel = koinViewModel(key = sessionId) { parametersOf(sessionId) }
     val ui by vm.ui.collectAsStateWithLifecycle()
@@ -144,10 +223,28 @@ fun SessionDetailScreen(
     var info by remember { mutableStateOf(false) }
     var background by remember { mutableStateOf(false) }
     var pickMove by remember { mutableStateOf(false) }
+    var modelSheet by remember { mutableStateOf(false) }
     val rewind by vm.rewind.ui.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
+    LaunchedEffect(vm) {
+        vm.undo.collect { u ->
+            // Its time runs from now: not behind another message.
+            snackbar.currentSnackbarData?.dismiss()
+            launch { if (snackbar.showSnackbar(u.said, actionLabel = "Undo", duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) u.undo() }
+        }
+    }
     LaunchedEffect(vm) { vm.closed.collect { onBack() } }
+    val copied = rememberCoroutineScope()
+    // Raised by a kept message's line that waits for the question: opens its card.
+    var unfold by remember { mutableStateOf(0) }
+    val asks = transcript.question != null
+    val keptActions = remember(vm, asks) {
+        KeptActions(vm::sendAgain, vm::editKept, vm::deleteKept, onQuestion = if (asks) ({ unfold++ }) else null, onHold = haptics::confirm) { copied.launch { snackbar.showSnackbar("Copied") } }
+    }
+    val kept = remember(transcript.items) { transcript.items.mapNotNull { (it as? Item.UserText)?.kept } }
+    val dismissed by vm.dismissed.collectAsStateWithLifecycle()
+    DismissedFlag(dismissed, vm.refusedDismissals, snackbar, onUndo = vm::undoDismiss, onLeave = vm::sendDismissed)
     // The live transcript follows the screen: paused in the background or under another screen.
     // No "waiting" notification for the session on screen.
     val waiting = org.koin.compose.koinInject<dev.pooltime.core.notify.WaitingNotifications>()
@@ -161,29 +258,80 @@ fun SessionDetailScreen(
     }
     val uri = LocalUriHandler.current
     val s = ui.session
+    // What it told its owner that they have not read, unless the conversation on screen says it (null: not known yet).
+    val held = LocalNewsReader.current?.held?.collectAsStateWithLifecycle()?.value.orEmpty()
+    val news = s?.let { openNews(it, held) }
+    var newsInView by remember(news?.at) { mutableStateOf<Boolean?>(null) }
+    if (s != null && news != null) NewsOnScreen(s.sessionId, news.at, whole = newsInView == true)
     // Its machine is offline (or back, reconnecting): shown, nothing sent, live again by itself.
     val offline = ui.offline
     val offlineText = offline?.let { offlineMessage(it, nowMs()) }
     val focus = rememberComposerFocus()
     val scope = rememberCoroutineScope()
+    // The questions it keeps for its owner, when it has a board: they come first, its chat is beside.
+    val boardVm: BoardViewModel = koinViewModel(key = "board:$sessionId") { parametersOf(sessionId) }
+    val board by boardVm.ui.collectAsStateWithLifecycle()
+    // The permission prompts it stands still at, before anything else it asks.
+    val promptStore = org.koin.compose.koinInject<Prompts>()
+    val own = s?.sessionId ?: sessionId
+    val standing by remember(promptStore, own) { promptStore.of(own) }.collectAsStateWithLifecycle()
+    DisposableEffect(promptStore, own) {
+        promptStore.watch(own)
+        onDispose { promptStore.unwatch(own) }
+    }
+    // What the sessions it looks after ask is in memory while this screen shows, not while it is under another.
+    DisposableEffect(boardVm) {
+        boardVm.screenShown()
+        onDispose { boardVm.screenLeft() }
+    }
+    val putInChat = { words: String ->
+        vm.setReply(withChoice(ui.reply, words))
+        vm.saveNow()
+    }
+    val desk = s?.takeIf { standing.any }?.let { PromptDesk(promptStore, it, standing, startDir(it), haptics, onOpenSession = null, putInChat = putInChat) }
+    val promptFocus = rememberComposerFocus()
+    // One that comes while they type in the composer doesn't take it away.
+    val promptFold = rememberSaveable(standing.first?.id) { mutableStateOf(focus.focused) }
+    // What its panel needs of the window: the bars over it share the rest.
+    var promptNeeds by remember { mutableStateOf(PROMPT_LEAST) }
+    var takenHeight by remember { mutableIntStateOf(0) }
+    val promptOpen = standing.first?.let { it.step != PromptStep.Over } == true && !promptFold.value
+    val forYou = rememberForYou(board, boardVm, focus, dialog = standing.first?.id ?: transcript.question?.id ?: transcript.plan?.id)
+    val hasBoard = board.info != null
+    // Its own open question takes the place of the board's, unless they are writing there or opened one.
+    val asking = transcript.question != null || transcript.plan != null || standing.any
+    val dialog = asking && !forYou.focus.focused && !forYou.past
+    // It went by itself from over a question of the board: a tap on its answers was not for that one.
+    val stood = remember(boardVm) { booleanArrayOf(false) }
+    SideEffect {
+        if (stood[0] && !asking) boardVm.uncovered()
+        stood[0] = dialog
+    }
     // A file reference opens on the session's machine: absolute, `~/…` (the machine's home) or
     // relative to the session's folder.
-    val links = remember(s?.machine, s?.cwd, s?.projectDir) {
-        LinkHandler { t ->
-            if (t.startsWith(FILE_LINK)) {
-                val machine = s?.machine ?: return@LinkHandler
-                val path = resolveFilePath(t.removePrefix(FILE_LINK), s.cwd.ifEmpty { s.projectDir })
-                if (path == null) {
-                    scope.launch { snackbar.showSnackbar("Can't tell which folder ${t.removePrefix(FILE_LINK)} is in") }
-                    return@LinkHandler
-                }
-                // The composer lets go of the focus, so coming back never raises the keyboard by itself.
-                focus.leave()
-                onOpenFile(machine, path)
-            } else {
-                webLink(t)?.let { runCatching { uri.openUri(it) } }
+    fun linksTo(find: (ref: String) -> FileAt?) = LinkHandler { t ->
+        if (t.startsWith(FILE_LINK)) {
+            if (s == null) return@LinkHandler
+            val file = find(t.removePrefix(FILE_LINK))
+            if (file == null) {
+                scope.launch { snackbar.showSnackbar("Can't tell which folder ${t.removePrefix(FILE_LINK)} is in") }
+                return@LinkHandler
             }
+            // The composer lets go of the focus, so coming back never raises the keyboard by itself.
+            focus.leave()
+            forYou.focus.leave()
+            onOpenFile(file.machine, file.path, file.session)
+        } else {
+            webLink(t)?.let { runCatching { uri.openUri(it) } }
         }
+    }
+    val links = remember(s?.machine, s?.cwd, s?.projectDir) {
+        linksTo { ref -> s?.let { its -> resolveFilePath(ref, its.cwd.ifEmpty { its.projectDir })?.let { FileAt(its.machine, it, sessionId) } } }
+    }
+    // One in a question that another session asks is on that one's machine.
+    val asker = board.asker
+    val questionLinks = remember(links, s?.board?.path, asker?.sessionId, asker?.machine, asker?.cwd, asker?.projectDir) {
+        if (asker == null) links else linksTo { ref -> s?.let { questionFile(ref, it, asker) } }
     }
     fun fieldValue(): TextFieldValue {
         val len = ui.reply.length
@@ -236,7 +384,7 @@ fun SessionDetailScreen(
                 onOpen = if (machine != null && path != null) {
                     {
                         openTag = null
-                        resolveFilePath(path, s.cwd.ifEmpty { s.projectDir })?.let { onOpenFile(machine, it) }
+                        resolveFilePath(path, s.cwd.ifEmpty { s.projectDir })?.let { onOpenFile(machine, it, sessionId) }
                     }
                 } else null,
                 onDismiss = { openTag = null },
@@ -254,19 +402,30 @@ fun SessionDetailScreen(
             // An open question or plan takes the composer's place; folding it brings the field back.
             AskOrReply(
                 question = transcript.question,
+                onlyInSession = transcript.onlyInSession,
+                takesNoText = transcript.takesNoText,
                 plan = transcript.plan,
                 busy = ui.busy,
                 onLink = links,
-                onAnswer = { haptics.confirm(); vm.answer(it) },
+                onAnswer = { text, answers -> haptics.confirm(); vm.answer(text, answers) },
                 startFolded = focus.focused,
-                onReplyInChat = { if (canReply && !ui.gone && offline == null) focus.request() },
+                onReplyInChat = { if (canReply && !ui.gone) focus.request() },
                 // Kept by the session, not the screen: opening another session and back keeps them.
                 savedPicks = vm::questionDraft,
                 onPicks = { vm.saveQuestion(it.callId, it.picks, it.page) },
+                unfold = unfold,
+                promptOpen = promptOpen,
+                prompt = {
+                    // The answer just taken stands over whatever comes next.
+                    Column(Modifier.heightIn(max = LocalBarRoom.current)) {
+                        Box(Modifier.onSizeChanged { takenHeight = it.height }) { TakenBar(s, standing, named = false) }
+                        if (desk != null) PromptPanel(desk, promptFocus, rememberNow(false), promptFold) { promptNeeds = it }
+                    }
+                },
                 noCard = {
                     BackgroundBar(transcript.background, transcript.live) { focus.leave(); background = true }
                     if (transcript.choices.isNotEmpty()) {
-                        ChoiceChips(transcript.choices, enabled = canReply && !ui.gone && offline == null) { haptics.tap(); vm.useChoice(it) }
+                        ChoiceChips(transcript.choices, enabled = canReply && !ui.gone) { haptics.tap(); vm.useChoice(it) }
                     }
                 },
             ) { showField, top ->
@@ -283,23 +442,33 @@ fun SessionDetailScreen(
                     attachments = ui.attachments,
                     onAttachment = { focus.leave(); openTag = it },
                     sendBlocked = ui.sendBlocked,
-                    busy = ui.busy,
-                    enabled = canReply && !ui.gone && offline == null,
+                    busy = false,
+                    // Also while its machine is away: what is sent then waits here for it.
+                    enabled = canReply && !ui.gone,
                     hint = when {
                         ui.gone -> "This session is no longer in the fleet"
-                        offline != null && offline.reconnecting -> "Reconnecting to ${offline.machine}…"
-                        offline != null -> "${offline.machine} is offline"
+                        offline != null -> "Message · sends when ${offline.machine} is back"
                         !canReply -> "This machine's agent can't take replies (update pooltime there)"
+                        transcript.takesNoText -> "Message · sends once the question is answered"
                         transcript.question != null -> "Message (the question above is still open)"
+                        // Answered from here already: what is typed now is another message.
+                        kept.any { ((it.delivery as? Delivery.Held)?.by as? HeldBy.Approval)?.here == true } -> "Message · read once you allow or deny"
+                        kept.any { (it.delivery as? Delivery.Held)?.by is HeldBy.Approval } -> "Message · read after the approval in a terminal"
+                        kept.any { it.answer && !it.delivery.stuck } -> "Message, / for commands, @ for files"
                         s.state == SessionState.Blocked -> "Answer ${s.name}…"
                         else -> "Message, / for commands, @ for files"
                     },
                     onSend = {
-                        if (transcript.question != null) {
+                        // One that takes no message as its answer holds it back.
+                        if (transcript.question != null && !transcript.takesNoText) {
                             confirmSend = true
                         } else {
                             haptics.confirm()
+                            // An Undo of an edit is over with it.
+                            snackbar.currentSnackbarData?.dismiss()
                             vm.sendReply()
+                            // Where what was sent shows.
+                            if (hasBoard) forYou.showChat()
                         }
                     },
                     focus = focus,
@@ -307,26 +476,122 @@ fun SessionDetailScreen(
                     modifier = mod,
                     top = top,
                     showField = showField,
+                    extra = {
+                        (ui.model as? ModelControl.Shown)?.let { c ->
+                            ModelButton(c, onClick = { modelSheet = true })
+                        }
+                    },
                 )
             }
         }
     }
-    val screen: @Composable (Boolean) -> Unit = { withComposer ->
+    val answerActions = rememberAnswerActions(boardVm, forYou, haptics, putInChat)
+    // What a session that this one looks after stands still at, when that is what For you shows.
+    val boardDesk = board.current?.prompt?.let { p -> PromptDesk(promptStore, p.session, p.prompts, s?.let(::startDir).orEmpty(), haptics, onOpenSession = { onOpenSession(p.session.sessionId) }, putInChat = null) }
+    val openPath: (String) -> Unit = { links.open(FILE_LINK + it) }
+    // The composer where For you has it: what became of the answers stands over it.
+    val composerForYou: @Composable (Modifier) -> Unit = { mod ->
+        Column(mod) {
+            if (forYou.tab == BoardTab.ForYou) {
+                board.taken?.let { TakenBar(it.session, it.prompts, named = true) }
+                NewsBars(board, answerActions, heldOnly = typing)
+            }
+            composerBox(Modifier)
+        }
+    }
+    // In the composer's place on For you: the answers to the question shown.
+    val answersBox: @Composable (Boolean, Boolean) -> Unit = { viewer, fill ->
+        val mod = if (fill) Modifier.fillMaxSize() else Modifier
+        when {
+            !board.loaded || s == null -> {}
+            dialog || forYou.calm -> composerForYou(mod)
+            else -> AnswerArea(board, answerActions, forYou.focus, typing, mod, viewer = viewer, desk = boardDesk)
+        }
+    }
+    val screen: @Composable (Boolean, SessionPart) -> Unit = { withComposer, part ->
+    val questions = part == SessionPart.Questions
+    // This bar is the session's only one: on a wide window over the questions too.
+    val whole = !questions || forYou.wide
+    // A prompt is open under these bars, and needs the room.
+    val overPrompt = promptOpen || (questions && boardDesk != null)
+    // On For you they are over what it asks and give way there; over the panel of the session's own they scroll.
+    val givesWay = questions && !forYou.wide && boardDesk?.ui?.first?.let { it.step != PromptStep.Over } == true && s != null && board.loaded && !dialog && !forYou.calm
+    val overPanel = promptOpen && withComposer && (part == SessionPart.Whole || (questions && !forYou.wide && dialog))
+    val density = LocalDensity.current
+    // How far down the bars at the top go, and where what is at the bottom begins (in the window).
+    var top by remember { mutableIntStateOf(0) }
+    var title by remember { mutableIntStateOf(0) }
+    var end by remember { mutableFloatStateOf(0f) }
+    var under by remember { mutableFloatStateOf(0f) }
+    val nav = WindowInsets.navigationBars.getBottom(density)
+    val room = (windowShare(1f, max = Dp.Infinity) - with(density) { (top + nav).toDp() }).coerceAtLeast(PROMPT_LEAST)
+    val barsMost = if (overPanel) (windowShare(1f, max = Dp.Infinity) - with(density) { (title + nav + takenHeight).toDp() } - promptNeeds).coerceAtLeast(0.dp) else Dp.Infinity
+    // Under the title: what there is to know, and the tabs.
+    val bars: @Composable () -> Unit = {
+        // What it needs you to do: also while it works, or its machine is away.
+        if (!typing && !ui.gone) s?.needsYou?.let { f ->
+            NeedsYouBar(f, overCard = transcript.question != null || transcript.plan != null || overPrompt, onDismiss = {
+                haptics.tap()
+                vm.dismissFlag()
+            })
+        }
+        // Offline says so itself; the transcript is not followed meanwhile.
+        if (offlineText != null) {
+            OfflineBanner(offlineText, Modifier.testTag(OFFLINE_BANNER))
+        } else if (questions) {
+            FleetLinkBanner()
+        } else if (!typing) {
+            LinkBanner(if (transcript.unsupported) ui.link else transcript.link) { if (!transcript.unsupported) vm.retryTranscript() }
+        }
+        // The ports its processes listen on, opened in the in-app browser through the fleet.
+        if (!typing && whole && s != null && ui.tunnels) {
+            PortsRow(s.ports, ui.anyPort, onOpen = { onOpenPort(s.machine, it) }, Modifier.padding(bottom = Spacing.xs))
+        }
+        // Its news waits for the conversation, which may have it in view.
+        val conversation = !questions && !transcript.unsupported && (transcript.loaded && transcript.items.isNotEmpty() || !transcript.loaded && transcript.loadError == null && offline == null)
+        if (!typing && s != null && news != null && newsInView != true && !(conversation && newsInView == null)) NewsStrip(s.sessionId, news, overPrompt = overPrompt, clear = end - under)
+        // A move runs for minutes: where it is, under the bar.
+        if (!typing) s?.moving?.let { MoveBanner(it) }
+        // A rewind runs for minutes: a line under the bar, and the session stays usable.
+        if (whole) rewind.running?.let { RewindProgress(it) }
+            ?: rewind.done?.let { d ->
+                RewindDoneBanner(d, onCopy = { ref ->
+                    clipboard.setText(AnnotatedString(ref))
+                    scope.launch { snackbar.showSnackbar("Copied the safety ref") }
+                }, onUsePrompt = vm.rewind::useRewoundPrompt, onDismiss = vm.rewind::dismissDone)
+            }
+        if (hasBoard && !typing) {
+            BoardTabs(board, forYou.tab, { if (it == BoardTab.Chat) forYou.showChat() else forYou.showQuestions() })
+            if (questions) BoardAgeLine(board, boardVm::reload)
+        }
+    }
     Scaffold(
+        modifier = Modifier.onGloballyPositioned { end = it.boundsInWindow().bottom },
         topBar = {
-            Column {
+            Column(Modifier.onSizeChanged { top = it.height }) bar@{
+                if (part == SessionPart.Chat) {
+                    // Beside the questions, whose bar has the session.
+                    TopAppBar(
+                        title = { Text("Chat") },
+                        expandedHeight = barHeight(lines = 1, compact = typing),
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                    )
+                    if (offline == null && !typing && ui.link == dev.pooltime.core.repo.Link.Live) LinkBanner(transcript.link) { vm.retryTranscript() }
+                    return@bar
+                }
                 TopAppBar(
+                    modifier = Modifier.onSizeChanged { title = it.height },
                     title = {
                         // The session's colour beside its name, as the list's bar shows it.
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (s != null) dev.pooltime.ui.components.SessionColorMark(s, Modifier.padding(end = Spacing.s), height = if (typing) 20.dp else 32.dp)
                             Column {
-                                Text(s?.name ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(s?.name ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 // Compact while typing (D52): one line, a lower bar, no banner.
                                 if (s != null && !typing) {
                                     Text(
                                         listOfNotNull(
-                                            offline?.let { if (it.reconnecting) "Reconnecting…" else "Offline" } ?: stateLabel(s),
+                                            offline?.let { if (it.reconnecting) "Reconnecting…" else "Offline" } ?: standsStill(standing, nowMs()) ?: stateLabel(s),
                                             s.machine,
                                             profileLabelOf(s, emptyList()),
                                             tilde(startDir(s)),
@@ -398,60 +663,101 @@ fun SessionDetailScreen(
                     expandedHeight = barHeight(lines = if (typing || s == null) 1 else 2, compact = typing),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
-                // Offline says so itself; the transcript is not followed meanwhile.
-                if (offlineText != null) {
-                    OfflineBanner(offlineText, Modifier.testTag(OFFLINE_BANNER))
-                } else if (!typing) {
-                    LinkBanner(if (transcript.unsupported) ui.link else transcript.link) {}
-                }
-                // The ports its processes listen on, opened in the in-app browser through the fleet.
-                if (!typing && s != null && ui.tunnels) {
-                    PortsRow(s.ports, ui.anyPort, onOpen = { onOpenPort(s.machine, it) }, Modifier.padding(bottom = Spacing.xs))
-                }
-                // A move runs for minutes: where it is, under the bar.
-                if (!typing) s?.moving?.let { MoveBanner(it) }
-                // A rewind runs for minutes: a line under the bar, and the session stays usable.
-                rewind.running?.let { RewindProgress(it) }
-                    ?: rewind.done?.let { d ->
-                        RewindDoneBanner(d, onCopy = { ref ->
-                            clipboard.setText(AnnotatedString(ref))
-                            scope.launch { snackbar.showSnackbar("Copied the safety ref") }
-                        }, onUsePrompt = vm.rewind::useRewoundPrompt, onDismiss = vm.rewind::dismissDone)
-                    }
+                if (overPanel) Column(Modifier.heightIn(max = barsMost).verticalScroll(rememberScrollState())) { bars() } else if (!givesWay) bars()
             }
         },
-        snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = { if (withComposer) composerBox(Modifier) },
+        // Side by side, one for both panes ([BoardPanes]).
+        snackbarHost = { if (!(hasBoard && forYou.wide)) SnackbarHost(snackbar, Modifier.floats()) },
+        bottomBar = { if (withComposer) CompositionLocalProvider(LocalBarRoom provides room) { if (questions) answersBox(false, false) else if (part == SessionPart.Chat) composerForYou(Modifier) else Column {
+            // What became of an answer is said also once the board is gone.
+            if (!hasBoard && board.notice != null) NewsBars(BoardUi(name = board.name, notice = board.notice), answerActions, heldOnly = typing)
+            composerBox(Modifier)
+        } } },
     ) { pad ->
+        val covered = with(density) { pad.calculateBottomPadding().toPx() }
+        SideEffect { under = covered }
+        if (questions && s != null) {
+            if (forYou.wide) QuestionsPane(board, boardVm, forYou, Modifier.padding(pad))
+            else QuestionScreen(board, boardVm, forYou, questionLinks, openPath, onOpenSession, boardDesk, typing, dialog, Modifier.padding(pad)) { if (givesWay) bars() }
+            return@Scaffold
+        }
         if (s == null) {
-            CenteredMessage(if (ui.gone) "Session gone" else "Loading…", if (ui.gone) "It was removed or its machine went offline." else null, loading = !ui.gone)
+            // A message refused because the session is gone knows it before the list does.
+            val removed = kept.any { it.delivery == Delivery.Refused(Why.Gone) }
+            val gone = ui.gone || removed
+            CompositionLocalProvider(LocalKeptActions provides keptActions) {
+                KeptMessages(transcript.items, links, Modifier.padding(pad)) {
+                    CenteredMessage(if (gone) "Session gone" else "Loading…", when {
+                        removed -> "This session was removed. What you sent it is below."
+                        gone -> "It was removed or its machine went offline."
+                        else -> null
+                    }, loading = !gone)
+                }
+            }
             return@Scaffold
         }
         if (offlineText != null && !transcript.loaded) {
             // No copy of the conversation on this device: the banner says why, and it loads once live.
-            Column(Modifier.padding(pad).fillMaxSize()) {
-                CenteredMessage(if (offline != null && offline.reconnecting) "Reconnecting…" else "Offline", "The conversation loads once ${s.machine} is back.")
+            CompositionLocalProvider(LocalKeptActions provides keptActions) {
+                KeptMessages(transcript.items, links, Modifier.padding(pad)) {
+                    CenteredMessage(if (offline != null && offline.reconnecting) "Reconnecting…" else "Offline", "The conversation loads once ${s.machine} is back.")
+                }
             }
             return@Scaffold
         }
         if (transcript.unsupported) {
             // An agent without transcripts: the peek, as before.
             Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-                SessionInfo(s, ui)
+                // The bar above has the flag.
+                SessionInfo(s, ui, flagCard = false, onOpenSession)
                 Gap(12)
+                CompositionLocalProvider(LocalKeptActions provides keptActions) {
+                    transcript.items.filterIsInstance<Item.UserText>().forEach { i -> i.kept?.let { KeptBubble(i, it, links) } }
+                }
                 Text("Update pooltime on ${s.machine} to read this session's conversation here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             return@Scaffold
         }
-        CompositionLocalProvider(LocalPromptActions provides promptActions) {
-            TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize(), onRetryOlder = vm::retryOlder)
+        CompositionLocalProvider(LocalPromptActions provides promptActions, LocalKeptActions provides keptActions) {
+            TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize(), onRetryOlder = vm::retryOlder, onRetry = vm::retryTranscript, news = news, onNewsInView = { newsInView = it })
         }
     }
     }
-    TabletopSplit(normal = { screen(true) }, top = { screen(false) }, bottom = { composerBox(Modifier.fillMaxSize()) })
+    when {
+        !hasBoard -> TabletopSplit(normal = { screen(true, SessionPart.Whole) }, top = { screen(false, SessionPart.Whole) }, bottom = { composerBox(Modifier.fillMaxSize()) })
+        forYou.wide -> BoardPanes(
+            snackbar,
+            list = { PicturesOr(board, boardVm, forYou, openPath, onOpenSession, answers = null) { screen(false, SessionPart.Questions) } },
+            detail = {
+                // Its own question shows with the conversation it comes from.
+                if (forYou.chatBeside || dialog) {
+                    TabletopSplit(normal = { screen(true, SessionPart.Chat) }, top = { screen(false, SessionPart.Chat) }, bottom = { composerForYou(Modifier.fillMaxSize()) })
+                } else {
+                    val question: @Composable (Boolean) -> Unit = { QuestionPane(board, boardVm, forYou, questionLinks, openPath, onOpenSession, boardDesk, typing) { if (it) answersBox(false, false) } }
+                    TabletopSplit(normal = { question(true) }, top = { question(false) }, bottom = { answersBox(false, true) })
+                }
+            },
+        )
+        else -> {
+            val part = if (forYou.tab == BoardTab.Chat) SessionPart.Whole else SessionPart.Questions
+            PicturesOr(board, boardVm, forYou, openPath, onOpenSession, answers = { answersBox(true, false) }) {
+                TabletopSplit(
+                    normal = { screen(true, part) },
+                    top = { screen(false, part) },
+                    bottom = { if (part == SessionPart.Questions) answersBox(false, true) else composerBox(Modifier.fillMaxSize()) },
+                )
+            }
+        }
+    }
+    if (forYou.listOpen && hasBoard && !forYou.wide && board.items.isNotEmpty()) QuestionsSheet(board, forYou)
     if (info && s != null) {
         ModalBottomSheet(onDismissRequest = { info = false }) {
-            Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) { SessionInfo(s, ui) }
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+                SessionInfo(s, ui) {
+                    info = false
+                    onOpenSession(it)
+                }
+            }
         }
     }
     if (pickMove && s != null) {
@@ -460,6 +766,17 @@ fun SessionDetailScreen(
                 pickMove = false
                 haptics.confirm()
                 vm.move(to)
+            }
+        }
+    }
+    val modelControl = ui.model as? ModelControl.Shown
+    if (modelSheet && modelControl != null) {
+        ModalBottomSheet(onDismissRequest = { modelSheet = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            ModelSheetContent(modelControl) { model, effort ->
+                // Closes at once; the button shows the change going.
+                modelSheet = false
+                haptics.confirm()
+                vm.changeModel(model, effort)
             }
         }
     }
@@ -541,17 +858,13 @@ fun SessionDetailScreen(
 
 /** The peek: state, the question it waits on, what it does, PRs, and where it runs. */
 @Composable
-private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
+private fun SessionInfo(s: FleetSession, ui: SessionDetailUi, flagCard: Boolean = true, onOpenSession: (String) -> Unit) {
     Header(s)
+    if (flagCard) s.needsYou?.let { WaitCard("Needs you", it.what, stateColor(s)) }
     if (s.state == SessionState.Blocked) {
-        Gap(16)
-        Card(colors = CardDefaults.cardColors(containerColor = stateColor(s).copy(alpha = 0.12f))) {
-            Column(Modifier.padding(16.dp).fillMaxWidth()) {
-                Text("Waiting for you", style = MaterialTheme.typography.labelLarge, color = stateColor(s), fontWeight = FontWeight.SemiBold)
-                Gap(6)
-                Text(s.needs ?: s.waitingFor ?: "This session needs input.", style = MaterialTheme.typography.bodyLarge)
-            }
-        }
+        // Where another session has the question, that is the one to open.
+        val open = s.with?.session?.takeIf { it.isNotBlank() }?.let { { onOpenSession(it) } }
+        WaitCard(withLine(s) ?: "Waiting for you", question(s) ?: s.waitingFor ?: "This session needs input.", stateColor(s), withSpoken(s), open)
     }
     s.detail?.takeIf { it.isNotBlank() && it != s.needs }?.let {
         Gap(20)
@@ -588,18 +901,29 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
             }
         }
     }
+    s.modelInfo?.let { info ->
+        Gap(20)
+        SectionLabel("Model")
+        Gap(6)
+        ModelDetailLines(readout(s, info)) { label, value -> Detail(label, value) }
+    }
     Gap(20)
     SectionLabel("Details")
     Gap(6)
     Detail("Machine", s.machine + (ui.machine?.let { if (it.online) "" else " (offline)" } ?: ""))
     profileLabelOf(s, emptyList())?.let { Detail("Claude profile", it) }
-    Detail("Folder", tilde(startDir(s)))
+    // A session with no project runs in a folder of its own: its size, once measured.
+    Detail("Folder", tilde(startDir(s)) + (s.folderBytes?.let { " · " + sizeOf(it) } ?: ""))
     if (s.cwd != startDir(s)) Detail("Runs in", tilde(s.cwd))
     s.worktreeBranch?.let { Detail("Branch", it) }
     s.movedFrom?.let { Detail("Moved from", it) }
     if (s.project.isNotEmpty()) Detail("Project", s.project)
     Detail("Session", s.sessionId, mono = true)
     // Why the server put it there (sessions it placed lately; older servers say nothing).
+    // What the agent's cleanup did to its folder after it finished.
+    s.cleaned?.takeIf { it.isNotBlank() }?.let {
+        Text("Cleaned up: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = Spacing.xs))
+    }
     s.placement?.summary?.takeIf { it.isNotBlank() }?.let { Detail("Placed", it) }
     s.placement?.warning?.takeIf { it.isNotBlank() }?.let {
         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = Spacing.xs))
@@ -611,6 +935,22 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+/** What a session waits on its owner for. One that opens another session looks as every link does. */
+@Composable
+private fun WaitCard(title: String, text: String, color: Color, spoken: String? = null, onOpen: (() -> Unit)? = null) {
+    Gap(16)
+    Card(
+        modifier = if (onOpen != null) Modifier.clip(CardDefaults.shape).clickable(onClickLabel = "Open the session", onClick = onOpen) else Modifier,
+        colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.12f)),
+    ) {
+        Column(Modifier.padding(16.dp).fillMaxWidth()) {
+            Text(title, Modifier.semantics { if (spoken != null) contentDescription = spoken }, style = MaterialTheme.typography.labelLarge, color = if (onOpen != null) MaterialTheme.colorScheme.primary else color, fontWeight = FontWeight.SemiBold)
+            Gap(6)
+            Text(text, style = MaterialTheme.typography.bodyLarge)
+        }
     }
 }
 

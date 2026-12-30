@@ -2,11 +2,15 @@ package dev.pooltime.core
 
 import dev.pooltime.core.fixtures.Fixtures
 import dev.pooltime.core.proto.ActivityKind
+import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.ErrorBody
+import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.JoinCode
 import dev.pooltime.core.proto.JoinResponse
+import dev.pooltime.core.proto.NeedsYou
+import dev.pooltime.core.proto.SessionNews
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
@@ -15,6 +19,8 @@ import dev.pooltime.core.vm.Started
 import dev.pooltime.core.vm.suggestionText
 import dev.pooltime.core.vm.weightLine
 import dev.pooltime.core.sessions.Group
+import dev.pooltime.core.sessions.counts
+import dev.pooltime.core.sessions.flagLine
 import dev.pooltime.core.sessions.groupOf
 import dev.pooltime.core.sessions.OfflineMark
 import dev.pooltime.core.sessions.offlineMark
@@ -34,9 +40,22 @@ class ProtocolFixturesTest {
     private val snap = FleetJson.decodeFromString(Snapshot.serializer(), Fixtures.snapshotJson)
 
     @Test
+    fun snapshotUpdateProblem() {
+        val p = snap.updateProblem!!
+        assertEquals("mini-1: update to 1.71.0 failed", p.title)
+        assertTrue(p.body.startsWith("1 other machine waits. Run pooltime fleet update"), p.body)
+        assertEquals("1.71.0", p.version)
+        assertTrue(!p.offline)
+    }
+
+    @Test
     fun snapshotMachines() {
         assertEquals(listOf("mini-1", "mini-2"), snap.machines.map { it.name })
         val m = snap.machines[0]
+        val restart = m.restart!!
+        assertEquals(listOf(3, 0, 8), listOf(restart.resumed, restart.toCome, restart.others))
+        assertEquals(420_000L, restart.downMs)
+        assertEquals("remove it", restart.failed.single().next)
         assertTrue(m.online)
         assertTrue(m.repos.any { it.project == "example/app" })
         assertTrue(m.repos.any { it.project == null })
@@ -71,12 +90,54 @@ class ProtocolFixturesTest {
     fun snapshotGroupsLikeTheTerminalView() {
         val secs = sections(snap)
         assertEquals(
-            listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled, Group.Offline),
+            listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled, Group.Automated, Group.Offline),
             secs.map { it.group },
         )
         assertEquals(snap.sessions.size + snap.offlineSessions.size, secs.sumOf { it.sessions.size })
         assertTrue(secs[0].sessions.all { groupOf(it) == Group.Pinned })
         assertTrue(snap.sessions.all { prsOf(it).size >= it.prs.size })
+    }
+
+    @Test
+    fun snapshotAutomatedTagParses() {
+        val tagged = snap.sessions.single { it.automated != null }
+        assertEquals("feedback item", tagged.name)
+        assertEquals("chat", tagged.automated?.waitingOn)
+        assertEquals(null, tagged.automated?.kept)
+    }
+
+    @Test
+    fun snapshotFlagsParse() {
+        val flagged = snap.sessions.filter { it.needsYou != null }
+        assertEquals(listOf("device tests", "mock review"), flagged.map { it.name })
+        assertEquals(NeedsYou("Plug in your iPhone", blocked = false, FlagSource.Agent, since = 1796048576760), flagged[0].needsYou)
+        assertEquals(NeedsYou("Send feedback on the cart mock", blocked = true, FlagSource.Shell, "b1", since = 1796071376760), flagged[1].needsYou)
+        assertEquals("Plug in your iPhone · still working", flagLine(flagged[0], true)?.let { it.text + it.tail })
+        assertTrue(flagged.all { groupOf(it) == Group.NeedsInput })
+    }
+
+    @Test
+    fun snapshotNewsParses() {
+        val told = snap.sessions.filter { it.news != null }.associate { it.name to it.news }
+        assertEquals(
+            mapOf(
+                "add dark mode" to SessionNews("Dark mode is on your phone", at = 1796073416760000, seen = true),
+                "fan out review" to SessionNews("The first half is reviewed · Two findings so far", at = 1796073656760000),
+            ),
+            told,
+        )
+        assertEquals(1, counts(snap).news)
+    }
+
+    @Test
+    fun snapshotHomeFolderSizeAndCleanup() {
+        assertTrue(Capability.HOME_FOLDER in snap.machines[0].capabilities)
+        assertTrue(Capability.HOME_FOLDER !in snap.machines[1].capabilities)
+        assertEquals(50331648L, snap.sessions.single { it.name == "rename utils" }.folderBytes)
+        assertEquals("worktree removed (PR #42 merged)", snap.sessions.single { it.name == "add dark mode" }.cleaned)
+        // Neither on other sessions, nor from older servers.
+        assertTrue(snap.sessions.count { it.folderBytes != null } == 1)
+        assertTrue(snap.sessions.count { it.cleaned != null } == 1)
     }
 
     @Test

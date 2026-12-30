@@ -579,7 +579,7 @@ pub fn parse_repo_value(v: &str) -> Option<(Option<String>, String)> {
     Some((machine, repo))
 }
 
-/// "Start a job…": prompt, repo (`any machine` entries, then `machine · repo` per machine),
+/// "Start a job…": prompt, repo (`the fleet picks` entries, then `machine · repo` per machine),
 /// model and an optional name. `channel` is where the confirmation goes.
 pub fn launch_modal(repos: &[Repo], models: &[String], channel: &str) -> Value {
     let opt = |label: &str, value: String| json!({"text": plain(label, 75), "value": value});
@@ -599,10 +599,10 @@ pub fn launch_modal(repos: &[Repo], models: &[String], channel: &str) -> Value {
         let any: Vec<Value> = names
             .iter()
             .take(100)
-            .map(|n| opt(&format!("{n} · any machine"), repo_value(None, n)))
+            .map(|n| opt(&format!("{n} · the fleet picks"), repo_value(None, n)))
             .collect();
         first = any.first().cloned();
-        groups.push(json!({"label": plain("Any machine", 75), "options": any}));
+        groups.push(json!({"label": plain("The fleet picks the machine", 75), "options": any}));
     }
     for (machine, rs) in by_machine.iter().take(99) {
         let mut rs = rs.clone();
@@ -701,6 +701,7 @@ mod tests {
                 .map(|l| QuestionOption {
                     label: l.to_string(),
                     description: None,
+                    preview: None,
                 })
                 .collect(),
         }
@@ -712,6 +713,7 @@ mod tests {
             machine: "mini-1".into(),
             question: Some(OpenQuestion {
                 tool_use_id: "tu1".into(),
+                at: None,
                 questions,
             }),
             transcript: true,
@@ -785,10 +787,12 @@ mod tests {
                 QuestionOption {
                     label: "A".into(),
                     description: Some("the first".into()),
+                    preview: None,
                 },
                 QuestionOption {
                     label: "B (Recommended)".into(),
                     description: None,
+                    preview: None,
                 },
             ],
             ..q("Which way?", "Approach", false, &[])
@@ -1040,10 +1044,12 @@ mod tests {
                 QuestionOption {
                     label: long.into(),
                     description: Some("Also a long description that would never fit inside Slack's seventy-five character option limit".into()),
+                    preview: None,
                 },
                 QuestionOption {
                     label: "B".into(),
                     description: None,
+                    preview: None,
                 },
             ],
             ..q("Which way?", "H", false, &[])

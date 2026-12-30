@@ -1,13 +1,17 @@
 //! `pooltime agent doctor`: is this machine ready to run the fleet's sessions? One line per check
-//! (`✓` fine, `!` worth a look, `✗` broken), like `pooltime doctor`.
+//! (`✓` fine, `!` worth a look, `✗` broken, `i` for information), like `pooltime doctor`.
 
+use crate::fleet::launcher::{
+    adopt,
+    slots::{self, Slots},
+};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
 
-use super::config::AgentConfig;
+use super::config::{AgentConfig, OwnWorktrees};
 use super::trust;
 use crate::claude_code::Profile;
 use crate::fleet::proto::{FleetUpdate, MachineUpdate, PROTOCOL_VERSION, VERSION_HEADER};
@@ -20,6 +24,8 @@ pub enum Mark {
     Ok,
     Warn,
     Fail,
+    /// For information only: something not set up that is optional.
+    Info,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,13 +35,13 @@ pub struct Check {
 }
 
 impl Check {
-    fn ok(text: impl Into<String>) -> Check {
+    pub(in crate::fleet::agent) fn ok(text: impl Into<String>) -> Check {
         Check {
             mark: Mark::Ok,
             text: text.into(),
         }
     }
-    fn warn(text: impl Into<String>) -> Check {
+    pub(in crate::fleet::agent) fn warn(text: impl Into<String>) -> Check {
         Check {
             mark: Mark::Warn,
             text: text.into(),
@@ -55,6 +61,7 @@ impl std::fmt::Display for Check {
             Mark::Ok => "✓",
             Mark::Warn => "!",
             Mark::Fail => "✗",
+            Mark::Info => "i",
         };
         write!(f, "{mark} {}", self.text)
     }
@@ -66,10 +73,84 @@ pub struct Report {
 }
 
 impl Report {
+    /// What two checks say in the same words, once.
+    pub fn once(&mut self) {
+        let mut said = std::collections::HashSet::new();
+        self.lines.retain(|c| said.insert(c.text.clone()));
+    }
+
     /// Any `✗`.
     pub fn failed(&self) -> bool {
         self.lines.iter().any(|c| c.mark == Mark::Fail)
     }
+}
+
+/// Where the prompt to enter a worktree of the same project is answered here (`[prompts]`).
+pub fn check_own_worktrees(on: &OwnWorktrees) -> Check {
+    let what = "entering a worktree of the same project";
+    let asks = format!("{what}: asks you when Claude Code does");
+    let known = |p: &&String| crate::fleet::proto::valid_github_project(p);
+    let (of, odd) = match on {
+        OwnWorktrees::Unknown(v) => {
+            return Check::warn(format!(
+                "{asks} ([prompts] own_worktrees is {v}: it takes true, false or a list of \
+                 \"owner/repo\")"
+            ))
+        }
+        on if on.is_off() => {
+            return Check {
+                mark: Mark::Info,
+                text: format!("{asks} ([prompts] own_worktrees is off)"),
+            }
+        }
+        OwnWorktrees::All(_) => ("every project on this machine".to_owned(), vec![]),
+        OwnWorktrees::Of(projects) => {
+            let (good, odd): (Vec<_>, Vec<_>) = projects.iter().partition(known);
+            let good: Vec<&str> = good.into_iter().map(String::as_str).collect();
+            (good.join(", "), odd)
+        }
+    };
+    let odd = (!odd.is_empty()).then(|| {
+        format!(
+            "[prompts] own_worktrees has {odd:?}, which can't be listed and covers nothing: it takes \
+             \"owner/repo\", and no name that starts with a dot"
+        )
+    });
+    if let (true, Some(odd)) = (of.is_empty(), &odd) {
+        return Check::warn(format!("{asks} ({odd})"));
+    }
+    let yes = format!(
+        "{what}: yes without asking you in {of}, also one with somebody else's pull request, whose \
+         CLAUDE.md, settings and hooks are then loaded ([prompts] own_worktrees)"
+    );
+    match odd {
+        Some(odd) => Check::warn(format!("{yes}; {odd}")),
+        None => Check::ok(yes),
+    }
+}
+
+/// Whether a view can allow or deny a permission prompt of a session here (`[prompts] answers`).
+pub fn check_prompt_answers(on: bool) -> Check {
+    if on {
+        Check::ok(
+            "permission prompts: a view can allow or deny them ([prompts] answers is on; an agent \
+             started with it off needs a restart)",
+        )
+    } else {
+        Check {
+            mark: Mark::Info,
+            text: "permission prompts: answered in the session only ([prompts] answers is off)"
+                .into(),
+        }
+    }
+}
+
+/// The checks of `[prompts]`, in the order `run` says them.
+pub fn check_prompts(cfg: &AgentConfig) -> Vec<Check> {
+    vec![
+        check_own_worktrees(&cfg.prompts.own_worktrees),
+        check_prompt_answers(cfg.prompts.answers),
+    ]
 }
 
 /// Every check, the network ones included (the fleet server, the inference endpoint).
@@ -121,7 +202,16 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     ) {
         lines.push(c);
     }
+    lines.extend(check_shell_waits(cfg, &cc, &home).await);
     lines.extend(check_repos(cfg, &dirs, &home));
+    lines.extend(check_prompts(cfg));
+    {
+        use super::resume::comes_back;
+        let start = tokio::task::spawn_blocking(comes_back::look).await;
+        let state = super::runner::state_dir(cfg);
+        lines.extend(comes_back::sessions(cfg.resume.enabled, &state));
+        lines.extend(comes_back::check(start.unwrap_or_default(), cfg.location));
+    }
     let default_dir = dirs
         .first()
         .cloned()
@@ -165,6 +255,30 @@ pub async fn run(cfg: &AgentConfig) -> Report {
         }
     }
     Report { lines }
+}
+
+/// The profiles in which no waiting shell can be checked ([`super::shell_waits`]) for how this
+/// machine is set up, and why. Nothing when all is well.
+async fn check_shell_waits(
+    cfg: &AgentConfig,
+    base: &crate::fleet::claude::ClaudeCli,
+    home: &Path,
+) -> Vec<Check> {
+    // A set that can't be made stops the agent itself, which says why.
+    let Ok(set) = super::profiles::ProfileSet::new(cfg, base, home) else {
+        return Vec::new();
+    };
+    let work = super::model_run::work_dir(&super::runner::state_dir(cfg));
+    let mut out = Vec::new();
+    for p in set.all().iter().filter(|p| p.dir.is_dir()) {
+        if let Err(e) = super::model_run::ready(&p.cli, &work).await {
+            out.push(Check::warn(format!(
+                "can't tell in profile {} whether a waiting shell needs you: {e:#}",
+                p.id
+            )));
+        }
+    }
+    out
 }
 
 /// Claude memory folders whose project folder is gone (a moved repo): names and file counts.
@@ -241,6 +355,23 @@ async fn whoami(cfg: &AgentConfig) -> Result<Whoami, Check> {
     ))
 }
 
+/// This machine's update to `version` failed: said the same whether the server or the launcher
+/// tells of it, and then only once ([`Report::once`]).
+fn check_failed_update(version: &str, current: &str, why: &str) -> Check {
+    let why = crate::fleet::proto::update_cause(version, why);
+    Check::warn(format!(
+        "update to {version} failed here, still on {current}: {why}; run pooltime fleet update to \
+         try again"
+    ))
+}
+
+/// The version and why, when what the server says this machine waits for is its own failure.
+fn own_failure(waits: Option<&str>) -> Option<(&str, &str)> {
+    waits?
+        .strip_prefix(crate::fleet::server::rollout::OWN_FAILURE)?
+        .split_once(" failed: ")
+}
+
 /// This machine's pooltime against the fleet's version: auto-update on or off, behind or not,
 /// why it can't update, and the last attempt.
 pub fn check_pooltime_update(
@@ -267,8 +398,11 @@ pub fn check_pooltime_update(
         .unwrap_or_default();
     let (target, pinned, policy) = match target_of(fleet) {
         Some(Target::Version { version, pinned }) => {
+            let servers = |f: &FleetUpdate| f.version.as_ref() == Some(&f.server_version);
             let policy = if pinned {
                 "pinned"
+            } else if !fleet.is_some_and(servers) {
+                "the newest release"
             } else {
                 "the server's version"
             };
@@ -280,7 +414,9 @@ pub fn check_pooltime_update(
         Some(Target::Latest) => (None, false, "the newest release"),
         None => (None, false, "a policy this agent doesn't know"),
     };
+    let waits = fleet.and_then(|f| f.waits.as_deref());
     let fleet_words = match &target {
+        _ if waits.is_some() => format!("waits to update: {}", waits.unwrap_or_default()),
         Some(t) => format!("fleet: {t}, {policy}"),
         None => format!("fleet: {policy}"),
     };
@@ -298,6 +434,11 @@ pub fn check_pooltime_update(
         why: "could not locate the binary".into(),
     };
     match plan(method.unwrap_or(&unknown), &current, &target, pinned) {
+        // This machine's own update is what failed.
+        Plan::Current if own_failure(waits).is_some() => {
+            let (version, why) = own_failure(waits).unwrap_or_default();
+            check_failed_update(version, &current.to_string(), why)
+        }
         Plan::Current => Check::ok(format!(
             "pooltime {current} ({fleet_words}); auto-update on{last_words}"
         )),
@@ -557,6 +698,20 @@ pub fn local_checks(paths: &crate::config::Paths) -> Vec<Check> {
         Ok(s) => check_service(&s, &log),
         Err(e) => Check::warn(format!("agent service: couldn't tell ({e:#})")),
     }];
+    let fleet = paths.fleet_dir();
+    if let Ok(service::Status::Installed { at, .. }) = service::status(&job, paths) {
+        let on = std::fs::read_to_string(&at).is_ok_and(|d| {
+            d.contains(&*service::xml(
+                &slots::launcher_bin(&fleet).to_string_lossy(),
+            ))
+        });
+        lines.extend(check_launcher(
+            on,
+            at.starts_with("/Library/LaunchDaemons"),
+            &Slots::load(&fleet).unwrap_or_default(),
+            adopt::Failed::load(&fleet).as_ref(),
+        ));
+    }
     let ps = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=", "-o", "args="])
         .output();
@@ -565,13 +720,82 @@ pub fn local_checks(paths: &crate::config::Paths) -> Vec<Check> {
             lines.push(c);
         }
     }
+    if let Ok((exe, method @ crate::cli::update::Method::Homebrew { .. })) =
+        crate::cli::update::this_install()
+    {
+        let bin = crate::cli::update::installed_bin(&method, &exe);
+        let stuck = crate::brew::stuck(&crate::brew::ps(), crate::brew::STUCK_AFTER);
+        lines.extend(check_homebrew(&bin, bin.exists(), &stuck));
+    }
     lines
+}
+
+/// Whether the launcher runs the service (`on`), so that a failed update goes back by itself, and
+/// what went back.
+fn check_launcher(
+    on: bool,
+    headless: bool,
+    slots: &Slots,
+    failed: Option<&adopt::Failed>,
+) -> Vec<Check> {
+    if !on {
+        let install = match headless {
+            true => "pooltime agent service install --headless",
+            false => "pooltime agent service install",
+        };
+        let why = match (failed, headless) {
+            (Some(f), _) => format!("moving to it failed ({})", f.why),
+            (None, true) => {
+                "a headless daemon needs root for it, and not over `pooltime ssh`".into()
+            }
+            (None, false) => "the agent moves to it by itself soon".into(),
+        };
+        return vec![Check::warn(format!(
+            "an update that fails can't go back by itself: the service doesn't use the launcher \
+             yet; {why}: {install}"
+        ))];
+    }
+    let mut lines = vec![Check::ok(match (&slots.trial, &slots.previous) {
+        (Some(t), _) => format!("launcher: {t} is on trial, {} waits", slots.current),
+        (None, Some(p)) => format!(
+            "launcher: {} runs, {p} is kept to go back to",
+            slots.current
+        ),
+        (None, None) => format!("launcher: {} runs", slots.current),
+    })];
+    lines.extend(
+        slots
+            .refused
+            .iter()
+            .map(|(v, why)| check_failed_update(v, &slots.current, why)),
+    );
+    lines
+}
+
+/// A Homebrew upgrade that hangs, and a command it took away: `None` when neither.
+pub fn check_homebrew(bin: &Path, there: bool, stuck: &[u32]) -> Option<Check> {
+    let pids: Vec<String> = stuck.iter().map(u32::to_string).collect();
+    let end = format!("kill -9 {}", pids.join(" "));
+    match (there, stuck.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some(Check::warn(format!(
+            "a Homebrew upgrade of pooltime is stuck: {end}"
+        ))),
+        (false, true) => Some(Check::fail(format!(
+            "{} is missing (a Homebrew upgrade that didn't finish): brew link pooltime",
+            bin.display()
+        ))),
+        (false, false) => Some(Check::fail(format!(
+            "{} is missing and the Homebrew upgrade that took it is stuck: {end}; brew link pooltime",
+            bin.display()
+        ))),
+    }
 }
 
 /// The service check: installed and running is fine; installed but stopped is broken; not
 /// installed is worth a look (the agent may run in a terminal on purpose).
 pub fn check_service(status: &crate::fleet::service::Status, log: &Path) -> Check {
-    use crate::fleet::service::Status;
+    use crate::fleet::service::{Status, Trouble};
     match status {
         Status::NotInstalled => Check::warn(
             "agent service not installed: nothing runs the agent after a restart (pooltime agent service install --headless)",
@@ -583,10 +807,29 @@ pub fn check_service(status: &crate::fleet::service::Status, log: &Path) -> Chec
         } => Check::ok(format!("agent service running ({kind})")),
         Status::Installed {
             kind,
+            trouble: Some(t),
+            ..
+        } => Check::fail(match t {
+            Trouble::Refused => format!(
+                "launchd refuses to start the agent service ({kind}): it still expects the binary \
+                 an update replaced (EX_CONFIG): pooltime agent restart"
+            ),
+            Trouble::Missing(p) => format!(
+                "the agent service ({kind}) can't start: {} is missing (with Homebrew: brew link \
+                 pooltime; else reinstall pooltime)",
+                p.display()
+            ),
+            Trouble::CantStart => format!(
+                "launchd can't start the agent service ({kind}, EX_CONFIG): pooltime agent restart"
+            ),
+        }),
+        Status::Installed {
+            kind,
             at,
             running: Some(false),
+            ..
         } => Check::fail(format!(
-            "agent service installed ({kind}, {}) but not running: see {}",
+            "agent service installed ({kind}, {}) but not running: pooltime agent restart, or see {}",
             at.display(),
             log.display()
         )),
@@ -598,7 +841,8 @@ pub fn check_service(status: &crate::fleet::service::Status, log: &Path) -> Chec
     }
 }
 
-/// The pids of `pooltime agent run` processes in `ps -A -o pid= -o args=` output.
+/// The pids of the agents in `ps -A -o pid= -o args=` output: `pooltime agent run` processes, and
+/// launchers in place of those they run (two during an update).
 pub fn agent_processes(ps: &str) -> Vec<u32> {
     ps.lines()
         .filter_map(|l| {
@@ -606,8 +850,14 @@ pub fn agent_processes(ps: &str) -> Vec<u32> {
             let pid = words.next()?.parse().ok()?;
             let prog = words.next()?;
             let is_pooltime = prog.rsplit('/').next() == Some("pooltime");
-            (is_pooltime && words.next() == Some("agent") && words.next() == Some("run"))
-                .then_some(pid)
+            let agent = is_pooltime
+                && words.next() == Some("agent")
+                && match words.next() {
+                    Some("launch") => true,
+                    Some("run") => !words.any(|w| w == "--control-fd"),
+                    _ => false,
+                };
+            agent.then_some(pid)
         })
         .collect()
 }
@@ -627,6 +877,86 @@ pub fn check_processes(pids: &[u32]) -> Option<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::agent::profiles::fake::FakeProfiles;
+
+    #[test]
+    fn it_says_where_a_worktree_is_entered_without_asking() {
+        let of = |p: &[&str]| OwnWorktrees::Of(p.iter().map(|p| (*p).into()).collect());
+        for (on, mark, says) in [
+            (OwnWorktrees::default(), Mark::Info, "asks you"),
+            (of(&[]), Mark::Info, "asks you"),
+            (true.into(), Mark::Ok, "in every project on this machine"),
+            (of(&["acme/app", "acme/x"]), Mark::Ok, "in acme/app, acme/x"),
+            (
+                of(&["acme/app", "app"]),
+                Mark::Warn,
+                "you in acme/app, also",
+            ),
+            (of(&["acme/app", "app"]), Mark::Warn, "has [\"app\"]"),
+            (of(&["app"]), Mark::Warn, "asks you"),
+            (of(&["acme/.github"]), Mark::Warn, "can't be listed"),
+            (
+                OwnWorktrees::Unknown("acme/app".into()),
+                Mark::Warn,
+                "asks you",
+            ),
+            (
+                OwnWorktrees::Unknown("acme/app".into()),
+                Mark::Warn,
+                "is \"acme/app\"",
+            ),
+        ] {
+            let c = check_own_worktrees(&on);
+            assert_eq!(c.mark, mark, "{on:?}");
+            assert!(c.text.contains(says), "{on:?}: {}", c.text);
+            let named = c.text.contains("somebody else's pull request");
+            assert_eq!(
+                named,
+                on.covers(|| Some("github.com/acme/app".into())),
+                "{on:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_answers_are_said_on_or_off() {
+        let on = check_prompt_answers(true);
+        assert_eq!(on.mark, Mark::Ok);
+        assert!(on.text.contains("[prompts] answers is on"), "{}", on.text);
+        assert!(on.text.contains("needs a restart"), "{}", on.text);
+        let off = check_prompt_answers(false);
+        assert_eq!(off.mark, Mark::Info);
+        assert!(off.text.contains("answers is off"), "{}", off.text);
+    }
+
+    #[test]
+    fn the_prompts_of_the_config_are_both_checked() {
+        let mut cfg = AgentConfig::new(
+            "https://fleet.example".into(),
+            "t".into(),
+            "mini".into(),
+            "cert.pem".into(),
+        );
+        let says = |cfg: &AgentConfig| {
+            check_prompts(cfg)
+                .iter()
+                .map(|c| c.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let off = says(&cfg);
+        assert!(
+            off.contains("own_worktrees is off") && off.contains("answers is off"),
+            "{off}"
+        );
+        cfg.prompts.own_worktrees = crate::fleet::agent::config::OwnWorktrees::All(true);
+        cfg.prompts.answers = true;
+        let on = says(&cfg);
+        assert!(
+            on.contains("every project") && on.contains("answers is on"),
+            "{on}"
+        );
+    }
 
     #[test]
     fn the_service_and_extra_agents_are_checked() {
@@ -637,8 +967,24 @@ mod tests {
             kind: "headless launchd daemon",
             at: "/Library/LaunchDaemons/dev.pooltime.fleet-agent.plist".into(),
             running,
+            trouble: None,
         };
         assert_eq!(check_service(&installed(Some(true)), log).mark, Mark::Ok);
+        let refused = check_service(
+            &Status::Installed {
+                kind: "login-session launchd agent",
+                at: "/x.plist".into(),
+                running: Some(false),
+                trouble: Some(crate::fleet::service::Trouble::Refused),
+            },
+            log,
+        );
+        assert_eq!(refused.mark, Mark::Fail);
+        assert!(refused.text.contains("EX_CONFIG"), "{refused}");
+        assert!(
+            refused.text.ends_with("pooltime agent restart"),
+            "{refused}"
+        );
         let stopped = check_service(&installed(Some(false)), log);
         assert_eq!(stopped.mark, Mark::Fail);
         assert!(stopped.text.contains("fleet-agent.log"), "{}", stopped.text);
@@ -646,10 +992,51 @@ mod tests {
 
         let ps = "  101 /opt/homebrew/bin/pooltime agent run\n  102 pooltime agent doctor\n  103 /Users/me/.local/bin/pooltime agent run\n  104 vim pooltime agent run\n  105 /bin/sh -c pooltime agent run\n";
         assert_eq!(agent_processes(ps), vec![101, 103]);
+        let ps = "  1 /f/launcher/pooltime agent launch --command /x/pooltime\n  2 /f/slots/1.70.0/pooltime agent run --control-fd 7\n  3 /f/slots/1.71.0/pooltime agent run --control-fd 9\n";
+        assert_eq!(agent_processes(ps), vec![1]);
         assert_eq!(check_processes(&[101]), None);
         let two = check_processes(&[101, 103]).unwrap();
         assert_eq!(two.mark, Mark::Warn);
         assert!(two.text.contains("101, 103"), "{}", two.text);
+    }
+
+    #[test]
+    fn the_launcher_and_what_it_refused_are_told() {
+        let mut slots = Slots {
+            current: "1.70.0".into(),
+            previous: Some("1.69.0".into()),
+            ..Default::default()
+        };
+        let one = check_launcher(true, false, &slots, None);
+        assert_eq!((one.len(), one[0].mark), (1, Mark::Ok));
+        slots.refused.insert("1.71.0".into(), "it exited".into());
+        let two = check_launcher(true, false, &slots, None);
+        assert_eq!(two[1].mark, Mark::Warn);
+        // As the server's side of it says it, so that it shows once.
+        let why = "1.71.0 did not work here: it exited; still on 1.70.0";
+        assert_eq!(two[1], check_failed_update("1.71.0", "1.70.0", why));
+        let root = check_launcher(false, true, &Slots::default(), None);
+        assert!(root[0].text.ends_with("install --headless"), "{}", root[0]);
+        let failed = adopt::Failed {
+            version: "1.70.0".into(),
+            why: "no report".into(),
+        };
+        let f = check_launcher(false, false, &Slots::default(), Some(&failed));
+        assert!(f[0].text.contains("no report"), "{}", f[0]);
+    }
+
+    #[test]
+    fn a_stuck_upgrade_and_a_missing_command_name_their_fix() {
+        let bin = Path::new("/opt/homebrew/bin/pooltime");
+        assert_eq!(check_homebrew(bin, true, &[]), None);
+        let c = check_homebrew(bin, true, &[7, 8]).unwrap();
+        assert_eq!(c.mark, Mark::Warn);
+        assert!(c.text.ends_with("kill -9 7 8"), "{c}");
+        let c = check_homebrew(bin, false, &[]).unwrap();
+        assert_eq!(c.mark, Mark::Fail);
+        assert!(c.text.ends_with(": brew link pooltime"), "{c}");
+        let c = check_homebrew(bin, false, &[7]).unwrap();
+        assert!(c.text.ends_with("kill -9 7; brew link pooltime"), "{c}");
     }
 
     fn exe(dir: &Path, name: &str) -> PathBuf {
@@ -709,6 +1096,30 @@ mod tests {
             inference_settings(&f),
             Some(("http://pool.example.lan:3460".into(), "k".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_says_why_no_waiting_shell_can_be_checked() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        let (mut cfg, home) = (f.cfg(), f.home());
+        assert_eq!(check_shell_waits(&cfg, &f.base(), &home).await, []);
+        std::fs::write(f.dir(1).join("settings.json"), "{SECRET").unwrap();
+        let said = check_shell_waits(&cfg, &f.base(), &home).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].mark, Mark::Warn);
+        assert!(said[0].text.contains("claude-b") && said[0].text.contains("settings.json"));
+        assert!(!said[0].text.contains("SECRET"));
+        assert!(!said[0].text.contains("Assistant"), "{said:?}");
+
+        // Told the folder, but the script picks its own.
+        cfg.claude_profiles.clear();
+        cfg.claude = vec![f.pinning_wrapper(0)];
+        cfg.claude_config_dir = Some(f.dir(0));
+        let mut base = f.base();
+        base.argv = cfg.claude.clone();
+        let said = check_shell_waits(&cfg, &base, &home).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].text.contains("CLAUDE_CONFIG_DIR"), "{said:?}");
     }
 
     #[test]
@@ -887,6 +1298,24 @@ mod tests {
             c.text.contains("last update: failed: checksum mismatch ("),
             "{c}"
         );
+        let waits = FleetUpdate {
+            waits: Some("mini updates first".into()),
+            ..fleet(&own)
+        };
+        let c = check_pooltime_update(true, Some(&script), Some(&waits), None);
+        assert_eq!(c.mark, Mark::Ok);
+        assert!(
+            c.text.contains("(waits to update: mini updates first)"),
+            "{c}"
+        );
+        let failed = FleetUpdate {
+            waits: Some("its update to 9.9.9 failed: no".into()),
+            ..fleet(&own)
+        };
+        let c = check_pooltime_update(true, Some(&script), Some(&failed), None);
+        assert_eq!(c.mark, Mark::Warn);
+        let says = format!("update to 9.9.9 failed here, still on {own}: no; run pooltime fleet");
+        assert!(c.text.starts_with(&says), "{c}");
         let c = check_pooltime_update(false, Some(&script), Some(&fleet(&own)), None);
         assert_eq!(c.mark, Mark::Warn);
         assert!(c.text.contains("auto-update off"), "{c}");

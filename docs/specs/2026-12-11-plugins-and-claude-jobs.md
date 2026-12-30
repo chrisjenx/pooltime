@@ -9,9 +9,9 @@ here changes single mode or fleet mode unless a plugin is enabled.
 1. A **plugin system**: integrations (Slack, a pager, a dashboard, a bot) live outside pooltime's
    core, written in any language, and see every Claude Code session on every fleet machine through
    one small, versioned, documented protocol.
-2. **Claude Jobs** (a standalone Slack notifier the owner used before: Slack DMs for Claude Code jobs that wait on
-   you) rebuilt as the first plugin, using only that public protocol, and covering every machine
-   and Claude config dir of a fleet instead of one.
+2. **Claude Jobs** (a standalone Slack notifier: Slack DMs for Claude Code jobs that wait on you)
+   rebuilt as the first plugin, using only that public protocol, and covering every machine and Claude
+   config dir of a fleet instead of one.
 
 **The plugin system belongs to pooltime, not to Slack.** It is a generic extension point: the host
 API is fleet events, session queries and actions, pool data, per-plugin config, secrets and state.

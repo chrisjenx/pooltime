@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import dev.pooltime.core.markdown.MdBlock
 import dev.pooltime.core.markdown.Span
 import dev.pooltime.core.markdown.Tok
+import dev.pooltime.core.markdown.asking
 import dev.pooltime.core.markdown.highlight
 import dev.pooltime.core.markdown.parseMarkdown
 import dev.pooltime.core.transcript.codeSpanPath
@@ -85,13 +86,23 @@ const val FILE_LINK = "file:"
 val LocalParsedMarkdown = compositionLocalOf<Map<String, List<MdBlock>>> { emptyMap() }
 
 @Composable
-fun MarkdownText(text: String, onLink: LinkHandler, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyLarge) {
+fun MarkdownText(text: String, onLink: LinkHandler, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyLarge) = MarkdownText(text, onLink, modifier, style, asks = false)
+
+/** A question's text: as any markdown, with the sentence that asks in bold. */
+@Composable
+fun QuestionText(text: String, onLink: LinkHandler, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyLarge) = MarkdownText(text, onLink, modifier, style, asks = true)
+
+@Composable
+private fun MarkdownText(text: String, onLink: LinkHandler, modifier: Modifier, style: TextStyle, asks: Boolean) {
     val pre = LocalParsedMarkdown.current[text]
-    val parts = remember(text, pre) { groupTables(pre ?: parseMarkdown(text)) }
+    val (parts, ask) = remember(text, pre, asks) {
+        val blocks = pre ?: parseMarkdown(text)
+        groupTables(blocks) to if (asks) asking(blocks)?.let { blocks[it.block] to it.range } else null
+    }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
         for (p in parts) {
             when (p) {
-                is MdPart.One -> Block(p.block, onLink, style)
+                is MdPart.One -> Block(p.block, onLink, style, bold = ask?.takeIf { it.first === p.block }?.second)
                 is MdPart.Table -> Table(p.rows, onLink)
             }
         }
@@ -212,7 +223,7 @@ private class HeaderRule {
 }
 
 @Composable
-private fun Block(b: MdBlock, onLink: LinkHandler, style: TextStyle) {
+private fun Block(b: MdBlock, onLink: LinkHandler, style: TextStyle, bold: IntRange? = null) {
     val linkColor = MaterialTheme.colorScheme.primary
     val codeBg = MaterialTheme.colorScheme.surfaceContainerHighest
     when (b) {
@@ -225,7 +236,7 @@ private fun Block(b: MdBlock, onLink: LinkHandler, style: TextStyle) {
             },
             fontWeight = FontWeight.SemiBold,
         )
-        is MdBlock.Paragraph -> Text(remember(b, onLink, linkColor, codeBg) { inline(b.text, onLink, linkColor, codeBg) }, style = style)
+        is MdBlock.Paragraph -> Text(remember(b, onLink, linkColor, codeBg, bold) { emboldened(inline(b.text, onLink, linkColor, codeBg), bold) }, style = style)
         is MdBlock.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
             // The bar runs the quote's full height.
             Box(Modifier.width(3.dp).fillMaxHeight().padding(vertical = Spacing.xxs).background(MaterialTheme.colorScheme.outlineVariant))
@@ -241,13 +252,20 @@ private fun Block(b: MdBlock, onLink: LinkHandler, style: TextStyle) {
             }
             // A minimum, not a fixed width: "10." at a large font scale must not wrap.
             Text(bullet, style = style, maxLines = 1, softWrap = false, modifier = Modifier.widthIn(min = if (b.ordered) 26.dp else 18.dp).padding(end = Spacing.xs))
-            Text(remember(b, onLink, linkColor, codeBg) { inline(b.text, onLink, linkColor, codeBg) }, style = style)
+            Text(remember(b, onLink, linkColor, codeBg, bold) { emboldened(inline(b.text, onLink, linkColor, codeBg), bold) }, style = style)
         }
         is MdBlock.TableRow -> Table(listOf(b), onLink) // runs are grouped by MarkdownText
         is MdBlock.Code -> CodeBlock(b.code, b.lang)
         MdBlock.Rule -> HorizontalDivider()
     }
 }
+
+/** [text] with [range] of it in bold. */
+private fun emboldened(text: AnnotatedString, range: IntRange?): AnnotatedString =
+    if (range == null) text else buildAnnotatedString {
+        append(text)
+        addStyle(SpanStyle(fontWeight = FontWeight.SemiBold), range.first, range.last + 1)
+    }
 
 /** Inline spans as styled text; links and absolute file paths are tappable. */
 fun inline(spans: List<Span>, onLink: LinkHandler, linkColor: Color, codeBg: Color): AnnotatedString = buildAnnotatedString {

@@ -45,21 +45,44 @@ pub(crate) fn ensure_callsites_stay_enabled() {
     });
 }
 
-/// Retry `f` until it returns `Some`, for up to 10 s, and return its last result.
+/// Whether the calling test, `name` (its path in this crate), has this process for itself. If not,
+/// it is run again in one of its own, and must pass there: `if !alone("a::tests::b") { return; }`.
 ///
-/// For tests that check a `flock` is free again after they drop it. Tests share one process and
-/// some spawn children through fork + exec (any `pre_exec`): a child forked while the lock is
-/// held shares the lock's open file description until its `exec` closes the descriptor (it is
-/// `O_CLOEXEC`), so for those few milliseconds (longer under load) the lock still looks held.
-pub(crate) fn once_forked_children_exec<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match f() {
-            Some(v) => return Some(v),
-            None if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            None => return None,
-        }
+/// For tests in which something must see a pipe close. Under `cargo test` the tests share one
+/// process, and on macOS, where a pipe is made and marked close-on-exec in two steps, a child
+/// another test starts in between keeps a copy of its end for as long as it lives.
+pub(crate) fn alone(name: &str) -> bool {
+    const ALONE: &str = "POOLTIME_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some_and(|n| n == name) {
+        return true;
     }
+    // To a file: a pipe of this process could be held open just the same.
+    let said = tempfile::NamedTempFile::new().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(ALONE, name)
+        .stdin(std::process::Stdio::null())
+        .stdout(said.as_file().try_clone().unwrap())
+        .stderr(said.as_file().try_clone().unwrap())
+        .status()
+        .unwrap();
+    let said = String::from_utf8_lossy(&std::fs::read(said.path()).unwrap()).into_owned();
+    assert!(
+        status.success() && said.contains("1 passed"),
+        "{name} in a process of its own: {status}\n{said}"
+    );
+    false
+}
+
+/// How long the calling thread has run on a processor so far. What it waits for, and what else the
+/// machine does meanwhile, doesn't count.
+pub(crate) fn worked() -> std::time::Duration {
+    let mut at = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: writes to the one timespec it is given.
+    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut at) };
+    assert_eq!(r, 0);
+    std::time::Duration::new(at.tv_sec as u64, at.tv_nsec as u32)
 }

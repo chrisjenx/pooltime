@@ -1,0 +1,14 @@
+-- v5 -> v6: messages sent to a session stay on the device until its conversation shows them.
+CREATE TABLE outbox (
+    id TEXT NOT NULL PRIMARY KEY,
+    session TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    message TEXT NOT NULL
+);
+CREATE TABLE outbox_image (
+    message TEXT NOT NULL,
+    id INTEGER NOT NULL,
+    ext TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (message, id)
+);

@@ -18,7 +18,7 @@
 //! (the next `/v1/models` listing and request see them). Discovered rows are **runtime-only**:
 //! `models.toml` is never written by discovery and its save skips them, so the boot run re-adds
 //! them after a restart (a mapping that targets one is inert until then). [`refresh_codex_catalog`]
-//! then re-syncs connected Claude Code profiles so their pins / context hints follow.
+//! then re-syncs connected Claude Code profiles so their context hints follow.
 //!
 //! Runs at boot (after providers are registered), every [`CATALOG_REFRESH_EVERY`], and on
 //! `POST /api/v1/models/refresh` (`pooltime models refresh`). Every account failing is an error;

@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use pooltime::accounts::{AccountMeta, Registry};
-use pooltime::claude_code::{apply, is_connected, profile_of, EnvBlock, Pins};
+use pooltime::claude_code::{apply, is_connected, profile_of, EnvBlock};
 use pooltime::config::{Config, Paths, ProfileRef};
 use pooltime::providers::ProviderId;
 use serde_json::{json, Value};
@@ -410,7 +410,6 @@ fn connect_offline(m: &Machine) -> PathBuf {
     let block = EnvBlock {
         base_url: format!("http://127.0.0.1:{}", m.port),
         auth_token: "k".into(),
-        pins: Pins::default(),
         max_context: None,
     };
     apply(&profile_of(&r), &block, &paths).unwrap();

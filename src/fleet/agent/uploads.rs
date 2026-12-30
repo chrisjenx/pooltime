@@ -4,10 +4,8 @@
 //! git checkout the folder is listed in the repo's local `.git/info/exclude` (never committed);
 //! files older than [`KEEP`] are deleted whenever another arrives.
 //!
-//! Files fetched from another machine (`fleet_fetch`) arrive the same way into
-//! `<folder>/.pooltime-fetched/` ([`Incoming::begin_in`]), excluded from git too but kept. The
-//! file is never written through a link: the folder must be a plain one, and the name is taken
-//! with a hard link that fails on anything there, a planted symlink included.
+//! The file is never written through a link: the folder must be a plain one, and the name is
+//! taken with a hard link that fails on anything there, a planted symlink included.
 
 use std::fs::File;
 use std::io::Write;
@@ -178,13 +176,9 @@ impl Incoming {
 
     /// Get `folder/<sub>` (a plain folder name) ready for a file of `size` bytes: made if
     /// missing (never through a link: one there is refused), excluded from git, and for
-    /// [`DIR`] old uploads deleted.
-    pub fn begin_in(
-        folder: &Path,
-        sub: &str,
-        size: u64,
-        now: SystemTime,
-    ) -> anyhow::Result<Incoming> {
+    /// [`DIR`] old uploads deleted. Other folders are for the tests' sake (they once took
+    /// `fleet_fetch`'s files) and keep what arrives.
+    fn begin_in(folder: &Path, sub: &str, size: u64, now: SystemTime) -> anyhow::Result<Incoming> {
         if !folder.is_dir() {
             bail!("the session's folder {} is not there", folder.display());
         }

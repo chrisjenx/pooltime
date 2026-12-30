@@ -1,0 +1,605 @@
+//! Replies against real Claude Code (#451), sent as the phone app sends them: an answer reaches the
+//! session's open question while a subagent's permission prompt stands in front of it, and a reply
+//! sent again under its `send_id` arrives once. And answers that another session passes on
+//! (`fleet_answer`): after the agent restarted, and with no hook beside the question.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::rig::{self, Machine, Rig, Setup};
+use super::{gate, worktree};
+use crate::support::fake_anthropic::{Recorded, Reply};
+use crate::support::procs;
+
+/// What the owner's first message holds, and what the subagent is told.
+const BEGIN: &str = "BEGIN-WITH-A-SUBAGENT";
+const SUBTASK: &str = "SUBTASK-TOUCH-A-FILE";
+const DIALOG: &str = "toolu_question";
+const QUESTION: &str = "Which color?";
+
+/// Sessions of `m`'s profile ask before they run a command, and a hook notes when they do
+/// ([`prompted`]). With `question_hook` the hook the pooltime plugin runs beside a question is there
+/// too, with this build and for `m`'s agent.
+fn ask_first(m: &Machine, question_hook: bool) {
+    let file = m.config.join("settings.json");
+    let mut v: Value = serde_json::from_str(&rig::read(&file)).unwrap();
+    let home = m.fleet.parent().unwrap().display();
+    let hook = |matcher: &str, command: String| {
+        json!({"matcher": matcher, "hooks": [
+            {"type": "command", "command": command, "timeout": 600}]})
+    };
+    let mut hooks = vec![hook("Bash", format!("touch '{home}/prompted'; exit 0"))];
+    if question_hook {
+        let bin = procs::with_pooltime(&m.fleet.with_file_name("bin"));
+        let env = format!(
+            "export POOLTIME_HOME='{home}' PATH='{}':\"$PATH\"",
+            bin.display()
+        );
+        hooks.push(hook(
+            "AskUserQuestion",
+            format!("{env}; {}", procs::question_hook()),
+        ));
+    }
+    v["permissions"] = json!({"defaultMode": "default"});
+    // As in the plugin: with this one an open question is in the transcript.
+    let open = hook("AskUserQuestion", "exit 0".to_owned());
+    v["hooks"] = json!({ "PermissionRequest": hooks, "PreToolUse": [open] });
+    std::fs::write(&file, v.to_string()).unwrap();
+}
+
+/// Beside every permission prompt of `m`'s profile, the hook the pooltime plugin runs there, with this
+/// build and for `m`'s agent. After [`ask_first`].
+fn prompt_hook(m: &Machine) {
+    let file = m.config.join("settings.json");
+    let mut v: Value = serde_json::from_str(&rig::read(&file)).unwrap();
+    let home = m.fleet.parent().unwrap().display();
+    let bin = procs::with_pooltime(&m.fleet.with_file_name("bin"));
+    let command = format!(
+        "export POOLTIME_HOME='{home}' PATH='{}':\"$PATH\"; {}",
+        bin.display(),
+        procs::prompt_hook()
+    );
+    let all = v["hooks"]["PermissionRequest"].as_array_mut().unwrap();
+    all.push(
+        json!({"matcher": "^(?!AskUserQuestion$|ExitPlanMode$)", "hooks": [
+        {"type": "command", "command": command, "timeout": 600}]}),
+    );
+    std::fs::write(&file, v.to_string()).unwrap();
+}
+
+/// The file that is there once a session of `m` has asked for a yes to a command.
+fn prompted(m: &Machine) -> PathBuf {
+    m.fleet.with_file_name("prompted")
+}
+
+/// Wait for `file` (within a model's answer, which is made off the async workers' way), for as long
+/// as a session may take.
+fn wait_for(file: &Path) {
+    tokio::task::block_in_place(|| {
+        let until = Instant::now() + rig::SESSION_WAIT;
+        while !file.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
+/// Everything the user's messages of a request hold as text (no tool results).
+fn user_text(body: &Value) -> String {
+    let messages = body["messages"].as_array().into_iter().flatten();
+    let texts = messages
+        .filter(|m| m["role"] == "user")
+        .flat_map(|m| match &m["content"] {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(b) => b
+                .iter()
+                .filter_map(|b| b["text"].as_str().map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        });
+    texts.collect::<Vec<_>>().join("\n")
+}
+
+fn has_tool(body: &Value, name: &str) -> bool {
+    let tools = body["tools"].as_array();
+    tools.is_some_and(|t| t.iter().any(|t| t["name"] == name))
+}
+
+/// What the session asks its owner.
+fn question() -> Value {
+    json!({"questions": [{"question": QUESTION, "header": "Color", "multiSelect": false,
+        "options": [{"label": "Red", "description": "Warm"},
+                    {"label": "Blue", "description": "Cold"}]}]})
+}
+
+/// The scripted model: the session starts a subagent, which wants to run a command that needs a yes,
+/// and asks its question once that prompt is open (`prompted`), behind it. "ok" to anything else.
+fn model(r: &Recorded, prompted: &Path) -> Reply {
+    let body = r.json();
+    let stream = body["stream"].as_bool().unwrap_or(false);
+    let (said, all) = (user_text(&body), body["messages"].to_string());
+    if said.contains(SUBTASK) && has_tool(&body, "Bash") && !all.contains("toolu_touch") {
+        let input = json!({"command": "touch made-by-the-subagent", "description": "Make a file"});
+        return rig::tool_call("toolu_touch", "Bash", &input, stream);
+    }
+    if said.contains(BEGIN) && !said.contains(SUBTASK) && has_tool(&body, "AskUserQuestion") {
+        if !all.contains("toolu_agent") {
+            let input = json!({"description": "Make a file", "prompt": SUBTASK,
+                               "subagent_type": "general-purpose", "run_in_background": true});
+            return rig::tool_call("toolu_agent", "Agent", &input, stream);
+        }
+        if !all.contains(DIALOG) {
+            wait_for(prompted);
+            return rig::tool_call(DIALOG, "AskUserQuestion", &question(), stream)
+                .delay_headers(Duration::from_secs(2));
+        }
+    }
+    rig::answer("ok", stream)
+}
+
+/// The result the session gave the model for its question.
+fn answered(rig: &Rig) -> Option<String> {
+    let asked = rig.fake.requests_to("/v1/messages");
+    asked.iter().find_map(|r| {
+        let body = r.json();
+        let messages = body["messages"].as_array()?;
+        let mut blocks = messages
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten();
+        let of = |b: &&Value| b["type"] == "tool_result" && b["tool_use_id"] == DIALOG;
+        blocks.find(of).map(|b| b["content"].to_string())
+    })
+}
+
+async fn reply(rig: &Rig, sid: &str, body: Value) -> (u16, Value) {
+    let path = format!("/fleet/v1/sessions/{sid}/reply");
+    let r = rig
+        .view
+        .req("POST", &path)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let code = r.status().as_u16();
+    let out = r.json().await.unwrap_or(Value::Null);
+    (code, out)
+}
+
+/// How often `text` was given to the session as its user's own message.
+fn typed(transcript: &Path, text: &str) -> usize {
+    let t = rig::read(transcript);
+    let rows = t
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    rows.filter(|r| r["type"] == "user" && r["message"].to_string().contains(text))
+        .count()
+}
+
+/// A session with a question open and, in front of it, its subagent's permission prompt. With
+/// `question_hook`, the hook beside the question waits for its answer.
+async fn at_a_prompt(rig: &Rig, question_hook: bool) -> rig::Session {
+    let s = rig.start_session(&worktree(rig, "ask")).await;
+    let (code, out) = reply(rig, &s.sid, json!({ "text": BEGIN })).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+    rig.wait(
+        "the subagent's prompt beside the question",
+        rig::SESSION_WAIT,
+        async |r| {
+            let t = rig::read(&r.laptop.transcript(&s.sid)?);
+            (t.contains(DIALOG) && prompted(&r.laptop).exists()).then_some(())
+        },
+    )
+    .await;
+    if question_hook {
+        rig.wait("the hook beside it", rig::SESSION_WAIT, async |r| {
+            let snap = r.view.snapshot().await?;
+            let its = snap.sessions.iter().find(|x| x.info.session_id == s.sid)?;
+            (its.info.dialog_hook.as_deref() == Some(DIALOG)).then_some(())
+        })
+        .await;
+    } else {
+        // Let the question open behind it.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    assert!(!s.folder.join("made-by-the-subagent").exists());
+    assert_eq!(answered(rig), None);
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_an_answer_gets_past_a_permission_prompt_once() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let file = prompted(&rig.laptop);
+    rig.fake
+        .route("/v1/messages", move |r: &Recorded, _| model(r, &file));
+    ask_first(&rig.laptop, true);
+    let s = at_a_prompt(&rig, true).await;
+
+    let mut body = json!({"text": "Blue", "send_id": "answer-1", "dialog": DIALOG,
+                          "answers": [{"question": QUESTION, "picked": ["Blue"]}]});
+    let (code, out) = reply(&rig, &s.sid, body.clone()).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+    let got = rig
+        .wait(
+            "the answer to reach the question",
+            rig::SESSION_WAIT,
+            async |r| answered(r),
+        )
+        .await;
+    assert!(got.contains("Blue"), "{got}");
+    // The prompt in front was left alone.
+    assert!(!s.folder.join("made-by-the-subagent").exists());
+
+    // Sent again, as after a connection that broke: taken, and nothing more reaches the session.
+    body["tried_ms_ago"] = json!(3000);
+    let (code, out) = reply(&rig, &s.sid, body).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let t = rig.laptop.transcript(&s.sid).unwrap();
+    assert_eq!(typed(&t, "Blue"), 1, "only the question's result");
+    // Nor does a copy wait for later: what a session has queued goes in its transcript.
+    assert!(!rig::read(&t).contains("\"content\":\"Blue\""));
+}
+
+/// With no hook beside the question the same answer would go to the background service, and the prompt
+/// is in front (#451, #602).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_without_the_hook_no_answer_goes_to_the_prompt() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let file = prompted(&rig.laptop);
+    rig.fake
+        .route("/v1/messages", move |r: &Recorded, _| model(r, &file));
+    ask_first(&rig.laptop, false);
+    let s = at_a_prompt(&rig, false).await;
+    refuses(&rig, &s.sid, "Blue").await;
+    assert_eq!(answered(&rig), None);
+    assert!(!s.folder.join("made-by-the-subagent").exists());
+}
+
+/// `text` is not sent to the session, which stands at a permission prompt: Claude Code has nothing of it.
+async fn refuses(rig: &Rig, sid: &str, text: &str) {
+    let (code, out) = reply(rig, sid, json!({ "text": text })).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(false)), "{out}");
+    let why = out["result"]["error"].to_string();
+    assert!(why.contains("permission prompt"), "{out}");
+    let (code, out) = reply(rig, sid, json!({"text": text, "send_id": "r-1"})).await;
+    assert_eq!((code, &out["code"]), (409, &json!("try_again")), "{out}");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let t = rig::read(&rig.laptop.transcript(sid).unwrap());
+    assert!(!t.contains(&format!("\"content\":\"{text}\"")), "{t}");
+}
+
+/// The scripted model: "RUN-IT" has the session run a command that needs a yes, "PLAN-IT" show a plan.
+fn asks_or_plans(r: &Recorded) -> Reply {
+    let body = r.json();
+    let stream = body["stream"].as_bool().unwrap_or(false);
+    let (said, all) = (user_text(&body), body["messages"].to_string());
+    let call = |id: &str, name: &str, input: Value| rig::tool_call(id, name, &input, stream);
+    if said.contains("RUN-IT") && !all.contains("toolu_run") {
+        return call(
+            "toolu_run",
+            "Bash",
+            json!({"command": "touch ran", "description": "Run"}),
+        );
+    }
+    if said.contains("PLAN-IT") && !all.contains("toolu_plan") {
+        if !all.contains("toolu_enter") {
+            return call("toolu_enter", "EnterPlanMode", json!({}));
+        }
+        if !all.contains("toolu_write") {
+            // Claude Code names the plan's file.
+            let at = all.find("/plans/").expect("a plan's file");
+            let ends = |c: char| c.is_whitespace() || matches!(c, '`' | '"');
+            let from = all[..at].rfind(ends).unwrap() + 1;
+            let file = &all[from..at + all[at..].find(".md").unwrap() + 3];
+            let input = json!({"file_path": file, "content": "1. Do it."});
+            return call("toolu_write", "Write", input);
+        }
+        return call("toolu_plan", "ExitPlanMode", json!({}));
+    }
+    rig::answer("ok", stream)
+}
+
+/// No words go to a permission prompt (#602), nor to a plan but those that name it: Claude Code says of
+/// both that they are one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_no_words_go_to_a_permission_prompt() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    rig.fake
+        .route("/v1/messages", |r: &Recorded, _| asks_or_plans(r));
+    ask_first(&rig.laptop, false);
+    for (name, says, needs) in [
+        ("run", "RUN-IT", "approve Bash"),
+        ("plan", "PLAN-IT", "approve plan"),
+    ] {
+        let s = rig.start_session(&worktree(&rig, name)).await;
+        let (code, out) = reply(&rig, &s.sid, json!({ "text": says })).await;
+        assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        rig.wait("the prompt", rig::SESSION_WAIT, async |r| {
+            let job = r.laptop.job(&s.sid);
+            job["needs"].as_str()?.starts_with(needs).then_some(())
+        })
+        .await;
+        refuses(&rig, &s.sid, "yes").await;
+        assert!(!s.folder.join("ran").exists());
+        if name == "plan" {
+            let named = json!({"text": "Yes, go ahead.", "dialog": "toolu_plan"});
+            let (code, out) = reply(&rig, &s.sid, named).await;
+            assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        }
+    }
+}
+
+/// The answer of `fleet_answer` from a session on the laptop: whether it failed, and its words.
+async fn pass_on(rig: &Rig, sid: &str, answers: Value) -> (bool, String) {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "fleet_answer",
+        "arguments": {"session": sid, "dialog": DIALOG, "answers": answers}}});
+    let r = rig.mcp(&call).await;
+    let text = r["result"]["content"][0]["text"].as_str();
+    let text = text.unwrap_or_else(|| panic!("{r}")).to_owned();
+    (r["result"]["isError"] == true, text)
+}
+
+/// A session at its open question, with nothing in front of it.
+async fn at_a_question(rig: &Rig, question_hook: bool) -> rig::Session {
+    ask_first(&rig.laptop, question_hook);
+    asks(rig, "ask", question_hook).await
+}
+
+/// [`at_a_question`] in the worktree `name`, once the profile is set up.
+async fn asks(rig: &Rig, name: &str, question_hook: bool) -> rig::Session {
+    rig.fake.route("/v1/messages", |r: &Recorded, _| {
+        let body = r.json();
+        let stream = body["stream"].as_bool().unwrap_or(false);
+        let asks = user_text(&body).contains(BEGIN) && has_tool(&body, "AskUserQuestion");
+        if asks && !body["messages"].to_string().contains(DIALOG) {
+            return rig::tool_call(DIALOG, "AskUserQuestion", &question(), stream);
+        }
+        rig::answer("ok", stream)
+    });
+    let s = rig.start_session(&worktree(rig, name)).await;
+    let (code, out) = reply(rig, &s.sid, json!({ "text": BEGIN })).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+    rig.wait("the question", rig::SESSION_WAIT, async |r| {
+        let snap = r.view.snapshot().await?;
+        let its = snap.sessions.iter().find(|x| x.info.session_id == s.sid)?;
+        let hook = its.info.dialog_hook.is_some();
+        (its.info.dialog.as_deref() == Some(DIALOG) && hook == question_hook).then_some(())
+    })
+    .await;
+    s
+}
+
+/// An update restarts the agent while the question is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_question_is_answered_after_the_agent_restarted() {
+    let Some(_one) = gate().await else { return };
+    let mut rig = Rig::new(Setup::default()).await;
+    let s = at_a_question(&rig, true).await;
+    rig.laptop.stop();
+    // Longer than the hook looks for another one.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    rig.laptop.start();
+    let hooks = |log: &str| log.matches("a hook waits beside a dialog").count();
+    rig.wait("the hook to come back", rig::SESSION_WAIT, async |r| {
+        (hooks(&rig::read(&r.laptop.log)) == 2).then_some(())
+    })
+    .await;
+    let blue = json!([{"question": QUESTION, "picked": ["Blue"], "note": "a dark one"}]);
+    let (failed, said) = pass_on(&rig, &s.sid, blue).await;
+    assert!(!failed && said.contains("took the answer"), "{said}");
+    let got = rig
+        .wait("the answer", rig::SESSION_WAIT, async |r| answered(r))
+        .await;
+    assert!(got.contains("Blue") && got.contains("a dark one"), "{got}");
+    let t = rig.laptop.transcript(&s.sid).unwrap();
+    assert_eq!(typed(&t, "Blue"), 1, "only the question's result");
+}
+
+/// The scripted model: "OWN" has the session run a command that needs a yes, and "SUB" a subagent of
+/// its. Each run is a line in the file `ran`.
+fn runs_a_command(r: &Recorded) -> Reply {
+    let body = r.json();
+    let stream = body["stream"].as_bool().unwrap_or(false);
+    let (said, all) = (user_text(&body), body["messages"].to_string());
+    let run = |id: &str| {
+        let input = json!({"command": "echo once >> ran", "description": "Write a line"});
+        rig::tool_call(id, "Bash", &input, stream)
+    };
+    let bash = has_tool(&body, "Bash");
+    if bash && said.contains(SUBTASK) && !all.contains("toolu_sub_ran") {
+        return run("toolu_sub_ran");
+    }
+    if bash && said.contains("RUN-IT-YOURSELF") && !all.contains("toolu_own_ran") {
+        return run("toolu_own_ran");
+    }
+    let sub = said.contains("HAVE-IT-RUN") && has_tool(&body, "Agent");
+    if sub && !all.contains("toolu_agent") {
+        let input = json!({"description": "Write a line", "prompt": SUBTASK,
+                           "subagent_type": "general-purpose", "run_in_background": true});
+        return rig::tool_call("toolu_agent", "Agent", &input, stream);
+    }
+    rig::answer("ok", stream)
+}
+
+/// The permission prompts of the session that take an answer from a view.
+async fn prompts(rig: &Rig, sid: &str) -> Option<Vec<Value>> {
+    let path = format!("/fleet/v1/sessions/{sid}/prompt");
+    let r = rig.view.req("GET", &path).send().await.ok()?;
+    let all: Value = r.json().await.ok()?;
+    let all = all["prompts"].as_array()?.clone();
+    (!all.is_empty()).then_some(all)
+}
+
+/// An update restarts the agent while a permission prompt is open: one that the session shows, and a
+/// subagent's, which nothing shows but the views.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_permission_prompt_is_allowed_after_the_agent_restarted() {
+    let Some(_one) = gate().await else { return };
+    let mut rig = Rig::new(Setup::default()).await;
+    rig.fake
+        .route("/v1/messages", |r: &Recorded, _| runs_a_command(r));
+    ask_first(&rig.laptop, false);
+    prompt_hook(&rig.laptop);
+    rig.laptop.stop();
+    rig.laptop.answers_prompts();
+    rig.laptop.start();
+    for (name, says) in [("own", "RUN-IT-YOURSELF"), ("subagent", "HAVE-IT-RUN")] {
+        let s = rig.start_session(&worktree(&rig, name)).await;
+        let (code, out) = reply(&rig, &s.sid, json!({ "text": says })).await;
+        assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        let before = rig
+            .wait("the prompt", rig::SESSION_WAIT, async |r| {
+                prompts(r, &s.sid).await
+            })
+            .await;
+        rig.laptop.stop();
+        // As long as an agent takes to hand over to the next.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        rig.laptop.start();
+        let hooks = |log: &str| {
+            log.matches("a hook came back beside a permission prompt")
+                .count()
+        };
+        let came = if name == "own" { 1 } else { 2 };
+        rig.wait("the hook to come back", rig::SESSION_WAIT, async |r| {
+            (hooks(&rig::read(&r.laptop.log)) == came).then_some(())
+        })
+        .await;
+        let now = rig
+            .wait("the prompt again", rig::SESSION_WAIT, async |r| {
+                prompts(r, &s.sid).await
+            })
+            .await;
+        assert_eq!(now, before, "{name}: the same one");
+        let ran = s.folder.join("ran");
+        assert!(!ran.exists(), "{name}");
+
+        let path = format!("/fleet/v1/sessions/{}/prompt", s.sid);
+        let yes = json!({"id": now[0]["id"], "digest": now[0]["digest"], "decision": "allow"});
+        let allow = async || {
+            let r = rig.view.req("POST", &path).json(&yes).send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        };
+        let (code, said) = allow().await;
+        assert_eq!(code, 200, "{name}: {said}");
+        rig.wait("the command to run", rig::SESSION_WAIT, async |_| {
+            ran.exists().then_some(())
+        })
+        .await;
+        let (code, said) = allow().await;
+        assert_eq!(code, 409, "{name}: {said}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(rig::read(&ran), "once\n", "{name}");
+    }
+}
+
+/// The processes of `m`'s hooks beside a question, by their ids: the plugin's shell and pooltime.
+fn hooks_of(m: &Machine) -> Vec<String> {
+    let home = m.fleet.parent().unwrap().display().to_string();
+    let out =
+        procs::output(std::process::Command::new("ps").args(["-axwwo", "pid=,ppid=,command="]));
+    let all = String::from_utf8_lossy(&out.stdout).into_owned();
+    let rows: Vec<Vec<&str>> = (all.lines())
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let shells = rows
+        .iter()
+        .filter(|r| r.join(" ").contains(&home) && r.contains(&"dialog-hook"));
+    let shells: Vec<&str> = shells.map(|r| r[0]).collect();
+    let its = |r: &&Vec<&str>| shells.contains(&r[0]) || shells.contains(&r[1]);
+    rows.iter().filter(its).map(|r| r[0].to_owned()).collect()
+}
+
+/// However the session ends, nothing goes on waiting for its answer. With no agent, which would let a
+/// hook go once the session is back with another beside the same question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_the_hook_of_a_session_that_is_gone_ends() {
+    let Some(_one) = gate().await else { return };
+    let mut rig = Rig::new(Setup::default()).await;
+    ask_first(&rig.laptop, true);
+    for how in ["stopped", "killed"] {
+        let s = asks(&rig, how, true).await;
+        let row = rig.laptop.row(&s.sid).await.unwrap().unwrap();
+        let pid = row["pid"].to_string();
+        rig.laptop.stop();
+        let hooks = hooks_of(&rig.laptop);
+        assert!(hooks.len() >= 2, "{hooks:?}");
+        match how {
+            "killed" => {
+                procs::output(std::process::Command::new("kill").args(["-9", &pid]));
+            }
+            _ => rig.laptop.cli.stop_session(&s.sid).await.unwrap(),
+        }
+        rig.wait("its hook to end", rig::SESSION_WAIT, async |r| {
+            let now = hooks_of(&r.laptop);
+            (!now.iter().any(|h| hooks.contains(h))).then_some(())
+        })
+        .await;
+        rig.laptop.start();
+    }
+}
+
+/// No hook waits: the question's one text, and never a message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_an_answer_passed_on_needs_no_hook_for_one_question() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let s = at_a_question(&rig, false).await;
+    let blue = json!([{"question": QUESTION, "picked": ["Blue"], "note": "a dark one"}]);
+    let (failed, said) = pass_on(&rig, &s.sid, blue).await;
+    assert!(!failed && said.contains("took the answer"), "{said}");
+    let got = rig
+        .wait("the answer", rig::SESSION_WAIT, async |r| answered(r))
+        .await;
+    assert!(got.contains("Blue") && got.contains("a dark one"), "{got}");
+    let t = rig.laptop.transcript(&s.sid).unwrap();
+    assert_eq!(typed(&t, "Blue"), 1, "only the question's result");
+}
+
+/// Something stands in front of the question: Claude Code would keep the text for later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_an_answer_passed_on_never_waits_behind_a_prompt() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let file = prompted(&rig.laptop);
+    rig.fake
+        .route("/v1/messages", move |r: &Recorded, _| model(r, &file));
+    ask_first(&rig.laptop, false);
+    let s = at_a_prompt(&rig, false).await;
+    let blue = json!([{"question": QUESTION, "picked": ["Blue"]}]);
+    let (failed, said) = pass_on(&rig, &s.sid, blue).await;
+    assert!(failed && said.ends_with("Nothing was sent."), "{said}");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(answered(&rig), None);
+    let t = rig::read(&rig.laptop.transcript(&s.sid).unwrap());
+    assert!(!t.contains("\"content\":\"Blue\""), "it was queued");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_message_sent_again_arrives_once() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let s = rig.start_session(&worktree(&rig, "once")).await;
+    let text = "The message that is sent three times";
+    let mut body = json!({"text": text, "send_id": "message-1"});
+    for ago in [None, Some(2000), Some(25_000)] {
+        if let Some(ago) = ago {
+            body["tried_ms_ago"] = json!(ago);
+        }
+        let (code, out) = reply(&rig, &s.sid, body.clone()).await;
+        assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        rig.wait("the message to arrive", rig::SESSION_WAIT, async |r| {
+            (typed(&r.laptop.transcript(&s.sid)?, text) > 0).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+    assert_eq!(typed(&rig.laptop.transcript(&s.sid).unwrap(), text), 1);
+}

@@ -4,10 +4,7 @@ Recorded for plan Task 2. Spec reference: design spec §16 "Sequencing inside M1
 later tasks should build from the values below, and where a value is marked **pending** the dependent task must make it
 configurable and not hard-code an assumption.
 
-Nothing in this document is a token, secret or credential. The OAuth `client_id` is a public client identifier, and the
-S2 fingerprints are truncated hashes of refresh tokens (16 hex chars of SHA-256), not tokens.
-Account names (`acct-a` ...) and fingerprints (`fp-a-1` ...) are placeholders; the same placeholder always
-stands for the same real account or value within this document.
+Nothing in this document is a token, secret or credential. The OAuth `client_id` is a public client identifier.
 
 ---
 
@@ -248,32 +245,19 @@ account sets disjoint (spec §16 already requires disjointness; this spike only 
 - Read-only fingerprinting by the controller (not this task), no credential file was read by the implementer. For each
   `~/.claude-max-pool/accounts/*/.credentials.json`: record `sha256(refreshToken)` truncated to 16 hex chars, plus the file
   mtime. The script was `python3 -I <job tmp>/s2.py` (re-run it unchanged to re-check; it never prints a token).
-- Re-check at or after **2026-11-07T23:15** (about 6 h later), or earlier if bro's next refresh has bumped an mtime.
+- Re-check about 6 h later, or earlier if bro's next refresh has bumped an mtime.
 - Interpretation rules:
   - mtime advanced and fingerprint changed → refresh token **rotates**.
   - mtime advanced and fingerprint identical → **no rotation** (bro rewrites the file with `refresh_token ?? current` on every
     refresh: `pool/src/upstream/oauth-token.ts`, `mgr.updateOAuthCreds`, so an advanced mtime proves a write happened).
-  - mtime not advanced → no information for that account (compare only accounts whose mtime advanced). The accounts whose
-    mtime is old (`acct-a` 2026-11-01, `acct-d` 2026-10-25) look dormant or dead and are not
-    usable as evidence.
+  - mtime not advanced → no information for that account (compare only accounts whose mtime advanced). Accounts
+    whose mtime is days old look dormant or dead and are not usable as evidence.
 
-### Baseline (captured 2026-11-07T17:15:14 local)
+### Baseline
 
-| account | sha256(refreshToken)[:16] | credentials mtime (local) |
-|---|---|---|
-| acct-a | `fp-a-1` | 2026-11-01T05:40:27 |
-| acct-b | `fp-b-1` | 2026-11-07T12:31:22 |
-| acct-c | `fp-c-1` | 2026-11-07T12:32:23 |
-| acct-d | `fp-d-1` | 2026-10-25T16:01:37 |
-| acct-e | `fp-e-1` | 2026-11-07T12:36:23 |
-| acct-f | `fp-f-1` | 2026-11-07T12:39:23 |
-| acct-g | `fp-g-1` | 2026-11-07T11:25:24 |
-| acct-h | `fp-h-1` | 2026-11-07T12:27:23 |
-
-Observation: six accounts were rewritten between 11:25 and 12:39 today (11:25, 12:27, 12:31, 12:32, 12:36, 12:39),
-consistent with bro refreshing each account when its access token neared expiry; their next refresh should land roughly one
-access-token lifetime later (plausibly after the recheck time; if no mtime has advanced by 23:15, wait longer rather than
-refresh anything by hand).
+For each account of a running bro pool, the script recorded a truncated `sha256(refreshToken)` and the mtime of its credentials
+file. The files are rewritten as each access token nears its expiry, so the next refresh lands about one access-token lifetime
+later.
 
 ### Static evidence from the Claude Code 2.1.319 binary (inconclusive on its own, strongly suggestive)
 
@@ -296,20 +280,9 @@ refresh anything by hand).
 
 ### Conclusion
 
-**Confirmed: Anthropic rotates the refresh token on every refresh.** Re-check at 2026-11-07T23:17:33 (same script):
-
-| account | sha256(refreshToken)[:16] | credentials mtime (local) | vs baseline |
-|---|---|---|---|
-| acct-a | `fp-a-1` | 2026-11-01T05:40:27 | unchanged (dormant, no evidence) |
-| acct-b | `fp-b-2` | 2026-11-07T20:26:23 | **rotated** |
-| acct-c | `fp-c-1` | 2026-11-07T12:32:23 | unchanged (not refreshed since baseline) |
-| acct-d | `fp-d-1` | 2026-10-25T16:01:37 | unchanged (dormant, no evidence) |
-| acct-e | `fp-e-2` | 2026-11-07T20:31:24 | **rotated** |
-| acct-f | `fp-f-2` | 2026-11-07T20:35:27 | **rotated** |
-| acct-g | `fp-g-2` | 2026-11-07T19:22:27 | **rotated** |
-| acct-h | `fp-h-2` | 2026-11-07T20:23:27 | **rotated** |
-
-Every account whose mtime advanced (5 of 5) has a new fingerprint; no account was rewritten with the same token. The
+**Confirmed: Anthropic rotates the refresh token on every refresh.** Re-check about 6 hours later (same
+script): every account whose mtime had advanced had a new fingerprint, and none was rewritten with the same token. Accounts
+whose mtime had not advanced had not been refreshed and prove nothing. The
 writes landed ~7h56m–7h58m after the previous ones (an ~8 h access-token lifetime, refreshed on use). Refresh tokens are
 single-use. Design consequences (all already implemented or required):
 
@@ -329,8 +302,6 @@ single-use. Design consequences (all already implemented or required):
 - **Import task(s) (bro import) and shadow-run tasks:** disjoint account sets, no shared refresh chain; document that
   imported accounts are moved, not mirrored.
 - **Credential store task(s):** atomic write ordering as above.
-- **Re-check (Task 2 follow-up, controller):** re-run the S2 script at or after 2026-11-07T23:15, fill in the "after" table,
-  update the conclusion line above, and amend this doc.
 
 ---
 
@@ -393,3 +364,192 @@ profile off when it sees a peer protocol other than 1 or a version older than 2.
     full feature set, no other line types arrived during a session's life.
 16. A stand-in whose `cwd` doesn't exist locally (and `peerFeatures: []`) is listed and takes
     `SendMessage`.
+
+Sleeping sessions, checked against Claude Code 2.1.358 (2026-12-24), same setup:
+
+17. A stand-in for a stopped job of the same config dir is listed and takes `SendMessage`. With the
+    job's own `jobId` in its entry, `claude agents` shows its pid on the job and `claude respawn`
+    kills it; with the job's own `sessionId`, `claude respawn` refuses ("This conversation is
+    already open in another running Claude session"). With ids of its own, neither happens.
+18. After `claude respawn` of a stopped job, a peer line written to the new process's socket is
+    delivered (0.4 s after the send) to the session with its conversation, as fact 13 says.
+19. An entry whose `status` Claude Code doesn't know (`asleep`) is listed without a state and is
+    messageable.
+
+## Changing a running session's model and effort: Claude Code 2.1.358 (2026-12-27)
+
+For `fleet_tune` (docs/fleet.md, "Model and effort"): can a plugin's `turn.step` hook send a
+session's requests on another model and effort, with no restart? Yes. Checked with background
+sessions on a throwaway `CLAUDE_CONFIG_DIR`, reading the model and effort of each request in the
+transcripts. The hook is `plugins/pooltime/hooks/tune.js`; it reads a file in the job's folder
+(`$CLAUDE_JOB_DIR`) at each step.
+
+1. `next({ ...e, model, effort })` changes the next request, also in the middle of a turn. Aliases
+   work, so do ids with `[1m]`. `respawnFlags`, `/model` and the profile's settings keep what they
+   had.
+2. **An effort changes only with a turn's first request.** On the requests after tool results the
+   effort the turn began with stays in force, whatever the hook asks for and also when the model
+   changes there (as the types say of models that take an effort per message: all three tried). A
+   row added with `$.session.append` doesn't help.
+3. Subagents' steps carry `agentId`; left alone, they ran on the model they were given. One given no
+   model runs on the session's own, not on the tuned one.
+4. A background shell ran on through every change. The file, and with it the choice, holds after
+   `claude respawn` (same job folder) and `/clear`.
+5. Thinking blocks of one model in a conversation that goes on with another are no problem: one turn
+   went Sonnet, Haiku, Opus between its tool calls. The first request on another model reads the
+   conversation without its cache; back on the earlier one, its cache was still used.
+6. When the hook throws, the request goes out as Claude Code made it. When it takes too long, the
+   same after 40 s; when it hangs its worker, after 20 s, and it is off until the session's process
+   restarts.
+7. **A model that can't answer ends the turn**: one that doesn't exist, and one whose window the
+   conversation outgrew. The step's result then has `stopReason: null` and nothing but `engine`
+   chunks came. Calling `next(e)` again from the hook gets the answer from the session's own model,
+   and the error isn't recorded when its chunks weren't passed on (a conversation of 317k tokens,
+   tuned to a model of 200k).
+8. **Compaction knows nothing of the hook.** The window it goes by is that of the model Claude Code
+   takes for the session's own (`$.session.usage({ breakdown })` names it), so a conversation can
+   outgrow a smaller tuned model without being compacted. That model writes the summary too.
+9. Claude Code's own fallback (`--fallback-model`) is a step of its own whose `e.model` differs from
+   `$.session.model()`.
+10. **`$CLAUDE_JOB_DIR` doesn't say whose process it is**: a `claude -p` in a session's Bash has it
+    too. Claude Code's record of the process does (`sessions/<pid>.json` in the config folder, there
+    at `session.start`): `jobId` names the job, and is missing for such a `claude -p`.
+    `sh -c 'echo $PPID'` from the hook gives the pid, the one that `claude agents` lists.
+11. What the owner picks: `/model`, `/effort` and their pickers print `Set model to …`, `Set effort
+    level to …`, `Effort level set to auto` or `Effort set to auto for this session` through the
+    `session.append` door `command`, also when the pick is what the session had. The row is a `user` one,
+    or a `system` one while a turn runs or a dialog is open. Without a pick they print something else
+    (`Kept model as …`, `Usage: …`, `… not found`). `classic.PostModelSwitch` fires only when the
+    model differs. The pick is in `respawnFlags` right after; `auto` and `default` take the flag out.
+12. An installed plugin's hooks module loads in background sessions (`modules` in `hooks.json`),
+    behind a switch Anthropic can turn off (`tengu_plugin_hooks_modules` in the debug log). So the
+    hook leaves its pid in the job's folder, and the agent refuses a session whose process didn't.
+13. Claude Code 2.0.76, which has no function hooks, loads the plugin as before: its four shell hooks
+    and its skills, no error. 2.1.353 loads the module too.
+14. **A session without `--model` in its `respawnFlags` can wake up on the tuned model as its own.**
+    Claude Code takes the model of the transcript's last answer: `$.session.model()` at
+    `session.start` is then the tuned one, from the second wake after the tune, and calling `next(e)`
+    again goes to the same dead model. Seen with an endpoint of our own and an API key; not in six
+    wakes through the pool. So the hook writes down what the session had before, and the models it was
+    set to, ahead of the first tuned request: a session that wakes up on one of those, with no flag
+    that names it, goes on with what it had before.
+    Checked: tuned asleep, two wakes, then the model dead for two wakes: each time the session's own
+    model answered, the tune ended after the second, and the next wake was on its own model again.
+    With `model` in the profile's settings, Claude Code puts `--model` into the flags by itself; a
+    session that had none still runs on its last answer's model at that wake, on the flag's at the next.
+15. `claude --bg --resume <id>` starts the job in a folder that is there already and leaves the files
+    in it, so a move can bring the tune's files before the process starts.
+16. **`default` is no model for the hook**: `next({ ...e, model: "default" })` sends the word as it is.
+    As a flag it works: a start or `claude respawn` with `--model default` turns it into
+    `--launch-model-request default --model <id>`, Claude Code's default, passing over the profile's
+    `model` setting. Taking the flag out does not give the default: the session wakes up on its last
+    answer's model. After `/model default` in the session, `$.session.model()` is the resolved one, and
+    the flag is gone.
+17. **What the hook costs.** Loading any hooks module, an empty one too: 15 MB more memory in `claude -p`,
+    35 MB in a background session. A `turn.step` hook: about 0.1 ms of CPU for each streamed piece
+    (3000 pieces: 250 ms, against 70 ms without), also when it only passes the stream on, throws or
+    returns at once. It must be an async generator (a function that returns `next(e)` isn't loaded),
+    and `on` works only in `register` and during `session.start`. So the hook asks for `turn.step` at
+    `session.start`, and only in a process that is a job's own: other processes pay nothing per piece.
+    A job pays it always, else a running session couldn't be tuned.
+
+## The PermissionRequest hook: Claude Code 2.1.358 (2026-12-27)
+
+Recorded for answers to permission prompts (`docs/fleet.md`, "Entering a worktree without asking" and "Allow and Deny
+from a view"). Checked on macOS with `claude --bg` sessions of a small model in a scratch repository, with a sandbox
+`CLAUDE_CONFIG_DIR` and test plugins loaded with `--plugin-dir`, never a live profile. These are Claude Code internals
+and may change in a release.
+
+1. The input has `session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode` (`default` for manual, `auto`),
+   `effort`, `model`, `context_window`, `hook_event_name`, `tool_name` and `tool_input` (the whole call, `description`
+   included). Most calls have `permission_suggestions` too (`EnterWorktree` had none).
+2. A subagent's hook has the same, with the session's own `session_id` and `transcript_path`, and `agent_id` and
+   `agent_type` beside them. `cwd` is the folder of whoever asks. The subagent's own rows are in
+   `<transcript without .jsonl>/subagents/agent-<agent_id>.jsonl`.
+3. There is no `tool_use_id`, and nothing of the reason that the prompt shows ("permission-root relocation to … that
+   this session can't confirm as its own"). `prompt_id` is the user's message, the same for every prompt of a turn.
+4. A hook's output goes to the prompt it was started for. `{"behavior": "allow"}` alone is enough for `EnterWorktree`
+   and `Bash`, for a subagent in auto mode too, and after a wait of 50 s.
+5. `EnterWorktree` asks for a worktree nested in another one (`.claude/worktrees/a/.claude/worktrees/b`) when the
+   session was started neither in `a` nor in the main checkout, and for one outside `.claude/worktrees/`. It doesn't
+   ask for one right in the project's `.claude/worktrees/`, nor for one nested in the session's own.
+6. While the hook of the session's own call waits, the prompt is there and usable. The hook hears nothing when it is
+   answered there: no signal, and its input stays as it was.
+7. **While the hooks of a background subagent's call wait, the prompt is not shown.** The session is `busy` all the
+   time, and `claude agents` lists it as `working`. The prompt comes up as soon as the hooks are done with no decision.
+8. Stopping such a subagent ends its waiting hook with SIGTERM.
+9. Two calls that ask at once each start their hooks (two `WebFetch` in one message, two subagents), and the prompts
+   come one after the other (`1 of 2`). Two `Bash` calls in one message asked one by one.
+10. `sessions/<pid>.json` has `status: "waiting"` and `waitingFor: "permission prompt"` while a prompt is shown, also
+    between two of them, and `busy` right after the last answer.
+11. The same file has `unwatched: true` while nobody has the session open. The field is gone within a second of
+    `claude attach`, and of opening it from `claude agents`, which runs no `attach`; the list alone changes nothing.
+12. The call's row is in the transcript while its prompt is open only sometimes (seen for `Bash` and `WebFetch`, not
+    for `Write` or two `Bash` calls at once). A `PreToolUse` hook for the tool makes sure of it (see the note on
+    question dialogs in `docs/fleet.md`).
+13. The matcher is a JavaScript regular expression once it has other characters than letters, digits, `_` and `|`:
+    `^(?!AskUserQuestion$|ExitPlanMode$)` leaves those two out.
+14. Of two hooks beside one prompt the first yes counts, at once: with one that allows an `EnterWorktree` and another
+    that sleeps 40 s, the worktree was entered within 2 s, for the session's own call and for a subagent's. The second
+    hook isn't stopped. It runs to its end, and nobody waits for it.
+15. After a No at the terminal the session is `idle` within 0.1 s, or `busy` when words go with it, as after a Yes. The
+    refused row ("The user doesn't want to proceed with this tool use. …") is in the transcript 0.1 s later still. After a Yes there
+    is no row until the call is done.
+16. A session that enters a worktree of another folder has its transcript moved there, to
+    `projects/<that folder>/<session>.jsonl`, within 0.1 s of the Yes and before the call's result, which comes 0.1 s later.
+    The old file is gone. After a No it stays where it was.
+17. With two prompts open at once (two calls of a read-only MCP tool in one message) a hook's Allow of the first can't
+    be told from none until that call has its result: the second prompt is shown at once, `sessions/<pid>.json` doesn't
+    change at all (`waiting`, the same times), and the calls' own rows may come at any time, also when only the second
+    was answered and the first still stands. A No at the terminal, in the same moment too, ends both: `idle` within
+    0.1 s, both rows refused 0.1 s later. `Bash` and `Write` in one message ask one after the other, the
+    second when the first is done, so an Allow of the first shows as `busy`.
+
+18. (2026-12-30, with the end-to-end tests' scripted model.) `waitingFor` is `input needed` at a question dialog and
+    `permission prompt` at a plan too, where the job's `needs` is `approve plan` (`approve Bash: …` at a prompt).
+    Words sent through the background service answer the question. At a prompt and at a plan this version queues them
+    (`queue-operation`, `enqueue`), and the prompt stays. The program has other values for `waitingFor` as well:
+    `worker request`, `sandbox request`, `dialog open`.
+
+## When Claude Code ends a waiting session's process: 2.1.358 (2026-12-29)
+
+Recorded for #605: an answer to a question dialog was refused an hour after it opened. From the background service's
+log (`<config>/daemon.log`) and the transcripts of one busy machine, and a sandbox `CLAUDE_CONFIG_DIR` with background
+sessions of a small model. These are Claude Code internals and may change in a release.
+
+1. The service ends the process of a session that did nothing for 60 minutes: `bg retire <job>: settled, idle 61m` for a
+   finished one, `idle-prompt` for one that asked something in its text. The session wakes up with its next message.
+2. Its documentation says that one at a permission prompt or a dialog is left alone. In the sandbox that held: a dialog
+   and a permission prompt, in a new session and in one that had finished a turn before, were all there after 67 minutes.
+3. **It doesn't always hold.** Of the dialogs on that machine that were open for over an hour, two of more than
+   twenty were ended after 60 and 61 minutes, as `idle-prompt`. What those two had in common isn't known.
+4. The dialog doesn't come back. The transcript still has the call as open, the job's file still says `needs`, and
+   `claude agents --json --all` lists the job with no `pid` and no `status`; the service answers a reply with `ENOJOB`. The
+   next message starts the session with that call as `[Tool call interrupted: the session ended before …]`.
+5. A pinned session (`jobs/pins.json`, read while the service runs) is left alone: of two finished ones, the one with
+   the pin was there after 67 minutes, the other was ended after 61. Of four that asked something in their text, the two
+   with a pin were there after 69 minutes, the other two were ended after 61 as `idle-prompt`.
+
+## What a power cut leaves of Claude Code's sessions: 2.1.358 (2026-12-30)
+
+Recorded for #613, in temporary profiles with a fake model: background sessions in a turn, with a background command,
+at a dialog, with schedules, finished and stopped; then every process of the profile killed at once. Also the agent's
+log of a machine that was shut down and came back. These are Claude Code internals and may change in a release.
+
+1. Nothing comes back by itself: no process, no request. `claude agents --json --all` lists every session that had a
+   process as `failed`, also one that had finished, and starts nothing.
+2. `jobs/<id>/state.json` stays as it was at that moment (`tempo`, `needs`, `inFlight`). As soon as the service starts
+   again, for any one session, it writes `failed` into the file of every job whose process is gone and clears `needs` and
+   `inFlight` (`bg adopt: adopted=0 respawned=0 dead=7` in `daemon.log`).
+3. When the processes are asked to end first (SIGTERM, as in a shutdown), a session at a dialog also clears its `needs`
+   and `blocked` before it goes, and all remove their `sessions/<pid>.json`. The rest is as in 2.
+4. `claude respawn` brings the conversation back and no turn. With a `queuedPrompt` in the job's file that is sent, also by
+   the respawn that starts the service. A call that was cut off is in the conversation as `[Tool call interrupted: …
+   its outcome is unknown …]`, a background command as a notification that it didn't finish.
+5. Session crons and a `ScheduleWakeup` whose time is still to come are armed again by the respawn and fire on time. One
+   whose time passed is dropped without a word; a recurring one goes on with its next slot. A durable one-shot
+   that was missed is raised by Claude Code in a turn of its own, which asks the user first; a durable recurring one isn't.
+6. With the service alive, a session whose process is killed is started again by it within half a minute, and with a turn
+   when it was in one or at a dialog: `Continue from where you left off. Note: this session was automatically restarted
+   after its process exited unexpectedly …`.
+7. After the boot the agent was up within 14 s, and names resolved 25 s later.

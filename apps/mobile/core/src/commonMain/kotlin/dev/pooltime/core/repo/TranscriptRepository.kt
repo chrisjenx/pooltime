@@ -30,6 +30,11 @@ data class TranscriptState(
     /** Where older history ends; null once the start is loaded. */
     val before: Long? = null,
     val loaded: Boolean = false,
+    /**
+     * Why nothing is shown yet: the first page failed, or did not come within the load timeout.
+     * Shown with Retry instead of the spinner (attempts go on meanwhile); cleared by a page.
+     */
+    val loadError: String? = null,
     val loadingOlder: Boolean = false,
     /** The last older page failed: no more are asked for until [TranscriptRepository.retryOlder]. */
     val olderError: String? = null,
@@ -61,6 +66,8 @@ class TranscriptRepository(
     private val scope: CoroutineScope,
     private val backoffMin: Duration = 1.seconds,
     private val backoffMax: Duration = 15.seconds,
+    /** How long the first page may take before the spinner gives way to an error with Retry. */
+    private val loadTimeout: Duration = 30.seconds,
     private val clock: () -> Long = ::nowMs,
     private val log: (String) -> Unit = {},
     private val cache: TranscriptCache? = null,
@@ -88,11 +95,45 @@ class TranscriptRepository(
         if (job?.isActive == true || _state.value.unsupported) return
         startedAt = clock()
         log("transcript $sessionId: open")
+        launchFollow()
+    }
+
+    /** Follow from scratch, watching that the first page comes within [loadTimeout]. */
+    private fun launchFollow() {
         job = scope.launch {
             if (!_state.value.loaded) showCached()
-            follow()
+            val watch = launch {
+                delay(loadTimeout)
+                _state.update {
+                    if (it.loaded || it.loadError != null) it
+                    else it.copy(loadError = "The conversation didn't load in ${loadTimeout.inWholeSeconds} s" + (linkReason(it.link)?.let { r -> ": $r" } ?: "."))
+                }
+            }
+            try {
+                follow()
+            } finally {
+                watch.cancel()
+            }
         }
     }
+
+    /**
+     * Retry now, after the first page failed or did not come: ask again at once from the last
+     * position (the attempts already going on may be waiting out a backoff).
+     */
+    fun retry() {
+        if (_state.value.unsupported) return
+        log("transcript $sessionId: retry")
+        job?.cancel()
+        _state.update { it.copy(loadError = null) }
+        launchFollow()
+    }
+
+    private fun linkReason(link: Link): String? = when (link) {
+        is Link.Reconnecting -> link.error?.message
+        is Link.Failed -> link.error.message
+        else -> null
+    }?.takeIf { it.isNotBlank() }
 
     /**
      * Follow again from the last position, if following now and the stream is not live: after a
@@ -185,7 +226,7 @@ class TranscriptRepository(
                             if (!resumed) seen.clear()
                             _state.update {
                                 val base = if (resumed) it else it.copy(entries = emptyList(), subagents = emptyMap(), before = p.before, generation = it.generation + 1, olderError = null)
-                                merge(base, p.entries).copy(loaded = true, cached = false, link = Link.Live)
+                                merge(base, p.entries).copy(loaded = true, cached = false, link = Link.Live, loadError = null)
                             }
                             after = p.after
                             if (!resumed) log("transcript $sessionId: history (${p.entries.size} entries) after ${clock() - startedAt} ms")
@@ -206,6 +247,11 @@ class TranscriptRepository(
                 error = e
             } catch (e: Exception) {
                 error = FleetApi.mapNetworkError(e)
+            }
+            // Nothing shown yet: say why rather than spin (the attempts go on, and Retry asks at once).
+            if (error != null && !_state.value.loaded && !error.machineOffline()) {
+                val why = error.message?.takeIf { it.isNotBlank() } ?: "the server didn't answer"
+                _state.update { if (it.loaded) it else it.copy(loadError = "Couldn't load the conversation: $why") }
             }
             // The session's machine is offline: it comes back with it, so keep trying (slowly).
             if (error != null && error.machineOffline()) {

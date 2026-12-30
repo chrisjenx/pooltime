@@ -224,7 +224,7 @@ pub fn profiles_json(profiles: &[Profile], outcomes: &[(String, WriteOutcome)]) 
 /// The binary the status line wrapper names: this daemon's own, by its stable path
 /// ([`crate::service::stable_bin`]: Homebrew's `<prefix>/bin/pooltime`, not the versioned keg).
 pub(super) fn statusline_bin() -> Option<PathBuf> {
-    let bin = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let bin = crate::fsutil::current_bin().ok()?;
     Some(crate::service::stable_bin(&bin))
 }
 
@@ -356,8 +356,8 @@ pub(super) async fn profiles_disconnect(
 }
 
 /// Re-fetch the live Claude catalog now (bypassing the listing cache) and run Codex catalog
-/// discovery (runtime rows, applied live), independently of each other, then re-derive the pins
-/// of every connected profile.
+/// discovery (runtime rows, applied live), independently of each other, then re-sync the
+/// context hints and Fable rows of every connected profile.
 ///
 /// A failed Claude fetch keeps the last good list for the listing (`models` is what `/v1/models`
 /// serves) and is reported as a classified `live_error` with `live: 0`. The Codex outcome is

@@ -32,10 +32,19 @@ pub enum ToChild {
         machine: String,
         remote: PeerEntry,
         template: EntryTemplate,
+        /// Whether the shown name ends in ` (<machine>)`; an agent that doesn't say means yes.
+        #[serde(default = "yes")]
+        suffix: bool,
+        /// It stands for a sleeping session of this machine, under ids of its own
+        /// ([`super::entry::alias_id`]).
+        #[serde(default)]
+        alias: bool,
     },
     Update {
         name: String,
         status: String,
+        #[serde(default = "yes")]
+        suffix: bool,
     },
     Deliver {
         id: u64,
@@ -43,6 +52,10 @@ pub enum ToChild {
         line: String,
     },
     Stop {},
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Child to agent, one JSON object per line.
@@ -126,7 +139,7 @@ async fn read_inbound(stream: UnixStream) -> Option<String> {
 }
 
 /// Connect to a local session's socket, write `line` and a newline, close.
-async fn deliver(socket: &Path, line: &str) -> anyhow::Result<()> {
+pub(crate) async fn deliver(socket: &Path, line: &str) -> anyhow::Result<()> {
     let work = async {
         let mut s = UnixStream::connect(socket).await?;
         let mut bytes = Vec::with_capacity(line.len() + 1);
@@ -173,7 +186,7 @@ pub(crate) async fn run_as<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send
 ) -> anyhow::Result<()> {
     // The first non-blank line is `init`. EOF before it: nothing was published.
     let mut line = Vec::new();
-    let (machine, remote, template) = loop {
+    let (machine, remote, template, suffix, alias) = loop {
         line.clear();
         if input.read_until(b'\n', &mut line).await? == 0 {
             return Ok(());
@@ -186,7 +199,9 @@ pub(crate) async fn run_as<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send
                 machine,
                 remote,
                 template,
-            } => break (machine, remote, template),
+                suffix,
+                alias,
+            } => break (machine, remote, template, suffix, alias),
             ToChild::Stop {} => return Ok(()),
             _ => bail!("the first line must be init"),
         }
@@ -213,6 +228,8 @@ pub(crate) async fn run_as<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send
         machine,
         remote,
         template,
+        suffix,
+        alias,
     };
     let now = now_ms();
     let (mut name_since, mut status_since) = (now, now);
@@ -250,10 +267,11 @@ pub(crate) async fn run_as<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send
                 line.clear();
                 match parsed {
                     Ok(ToChild::Stop {}) => break,
-                    Ok(ToChild::Update { name, status }) => {
+                    Ok(ToChild::Update { name, status, suffix }) => {
                         let now = now_ms();
                         let was = stand.display_name();
                         stand.remote.name = name;
+                        stand.suffix = suffix;
                         if stand.display_name() != was {
                             name_since = now;
                         }
@@ -453,6 +471,8 @@ mod tests {
                 machine: "mini-1".into(),
                 remote: remote(),
                 template: EntryTemplate::default(),
+                suffix: true,
+                alias: false,
             },
         )
         .await;
@@ -486,8 +506,10 @@ mod tests {
             u,
             ToChild::Update {
                 name: "a".into(),
-                status: "busy".into()
-            }
+                status: "busy".into(),
+                suffix: true,
+            },
+            "an agent that doesn't say keeps the machine in the name"
         );
         let d = serde_json::to_string(&FromChild::Delivered {
             id: 3,
@@ -657,6 +679,7 @@ mod tests {
             &ToChild::Update {
                 name: "fix ci".into(),
                 status: "busy".into(),
+                suffix: true,
             },
         )
         .await;
@@ -680,6 +703,7 @@ mod tests {
             &ToChild::Update {
                 name: "ship it".into(),
                 status: "busy".into(),
+                suffix: true,
             },
         )
         .await;

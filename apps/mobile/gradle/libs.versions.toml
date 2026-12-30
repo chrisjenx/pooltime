@@ -43,8 +43,11 @@ roborazzi = "1.81.0"
 # The androidx Compose that Compose Multiplatform 1.13 resolves to on Android.
 androidx-compose-test = "1.13.0"
 junit = "4.13.2"
+# Not used directly: media3 and others bring an older one with a security advisory (androidApp).
+guava = "33.7.2-android"
 
 [libraries]
+guava = { module = "com.google.guava:guava", version.ref = "guava" }
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }

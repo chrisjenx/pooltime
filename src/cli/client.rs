@@ -10,6 +10,10 @@
 //! (`remote-pool.toml`, [`crate::remote_admin`]), they call that pool with its remote admin
 //! key. A command that changes something calls [`Client::check_manage`] before it asks anything,
 //! and every refusal says how to fix it ([`manage_hint`]).
+//!
+//! A sign-in ([`find_for_signin`]) also reaches the pool in the fleet server, when this machine's
+//! Claude Code uses that pool and there is an admin view of the server here. `pooltime keys`
+//! ([`find_for_keys`]) does with the admin view alone, unless Claude Code uses another pool here.
 
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
@@ -19,7 +23,9 @@ use anyhow::{anyhow, bail, Context};
 use serde_json::Value;
 
 use crate::config::{Config, Paths};
+use crate::fleet::agent::config::AgentConfig;
 use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::view::client::ViewConfig;
 use crate::server::health::{probe, probe_addr, Probe};
 use crate::server::mgmt::mgmt_key_path;
 
@@ -146,14 +152,137 @@ pub async fn require(paths: &Paths) -> anyhow::Result<Client> {
         .ok_or_else(|| anyhow!(not_running_hint(paths)))
 }
 
+/// What a command does at the fleet server's pool, when this machine's Claude Code or its view
+/// leads there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThereFor {
+    SignIn,
+    Keys,
+}
+
+/// The pool an account is signed in to: [`find_managed`]'s, unless this machine can't manage that
+/// one (or there is none) and its Claude Code uses the pool in the fleet server, which an admin
+/// view here can sign accounts in to. `None` when there is no pool at all; a pool here that
+/// refuses this machine's key is an error that says what to do.
+pub async fn find_for_signin(paths: &Paths) -> anyhow::Result<Option<Client>> {
+    find_here_or_in_fleet(paths, ThereFor::SignIn).await
+}
+
+/// The pool whose client keys `pooltime keys` manages: [`find_managed`]'s, unless this machine
+/// can't manage that one (or there is none) and an admin view here manages the fleet server's.
+pub async fn find_for_keys(paths: &Paths) -> anyhow::Result<Client> {
+    find_here_or_in_fleet(paths, ThereFor::Keys)
+        .await?
+        .ok_or_else(|| anyhow!(not_running_hint(paths)))
+}
+
+async fn find_here_or_in_fleet(paths: &Paths, to: ThereFor) -> anyhow::Result<Option<Client>> {
+    let found = find_managed(paths).await?;
+    if let Some(c) = &found {
+        // A remote pool was set up by hand: never another one in its place. Nor on a hiccup.
+        if c.is_remote() || c.local_key_check().await != KeyCheck::Refused {
+            return Ok(found);
+        }
+    }
+    if let Some((server, c)) = fleet_pool(paths, to).await {
+        match to {
+            ThereFor::SignIn => eprintln!(
+                "note: Claude Code here uses the pool in the fleet server at {server}: signing in \
+                 there, as `pooltime view login` does"
+            ),
+            ThereFor::Keys => {
+                eprintln!("note: these are the keys of the pool in the fleet server at {server}")
+            }
+        }
+        return Ok(Some(c));
+    }
+    if let Some(c) = &found {
+        c.check_manage().await?;
+    }
+    Ok(found)
+}
+
+/// Whether the pool at `url` is reached on this machine: on loopback, or where `own_pool` (which may
+/// be bound to one of its network addresses) is.
+fn on_this_machine(url: &str, own_pool: &str) -> bool {
+    url.trim_end_matches('/') == own_pool.trim_end_matches('/')
+        || reqwest::Url::parse(url).is_ok_and(|u| is_loopback(&u))
+}
+
+/// The pool in the fleet server and that server's URL, when the view may manage it (it is an
+/// admin's, and the server runs inside the pool). Says why when only that fails.
+///
+/// To sign in, it must be certain that this machine's profiles use that pool: every one connected
+/// to a pool, here or elsewhere, points at the agent's relay now, and the agent and the view are on
+/// the same server. For the keys the view is enough, unless a profile uses a pool on this machine
+/// (one that is down now, say) or the relay to another fleet server, whose keys may be the ones
+/// meant.
+async fn fleet_pool(paths: &Paths, to: ThereFor) -> Option<(String, Client)> {
+    let dir = paths.fleet_dir();
+    let view = ViewConfig::load(&dir).ok()?;
+    let agent = AgentConfig::load(&dir).ok();
+    let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
+    let relay = agent.as_ref().map(|a| a.inference.relay_url());
+    let on_relay = |u: &str| relay.as_deref().is_some_and(|r| same(u, r));
+    // Where each profile points now: a record, or an entry in `config.toml`, can be left over
+    // from before the profile moved to or from a pool here.
+    let cfg = Config::load(paths).ok()?;
+    let own_pool = crate::claude_code::pool_base_url(&cfg);
+    let own = cfg.profiles;
+    let recorded = crate::claude_code::remote::records(paths);
+    let urls: Vec<Option<String>> = (own.iter().map(|p| &p.settings_dir))
+        .chain(recorded.iter().map(|r| &r.settings_dir))
+        .map(|dir| crate::claude_code::remote::pool_url(dir))
+        .collect();
+    let same_server = agent.is_some_and(|a| same(&a.server, &view.server));
+    match to {
+        ThereFor::SignIn => {
+            let all = urls.iter().all(|u| u.as_deref().is_some_and(on_relay));
+            if recorded.is_empty() || !all || !same_server {
+                return None;
+            }
+        }
+        ThereFor::Keys => {
+            // The relay to another fleet server is another pool too.
+            let here = |u: &&String| !(same_server && on_relay(u)) && on_this_machine(u, &own_pool);
+            if let Some(u) = urls.iter().flatten().find(here) {
+                eprintln!(
+                    "note: not using the pool in the fleet server at {}: Claude Code here uses \
+                     another one, at {u}",
+                    view.server
+                );
+                return None;
+            }
+        }
+    }
+    let c = super::view::pool_client(&view).ok()?;
+    let status = tokio::time::timeout(Duration::from_secs(10), c.get("/api/v1/status"))
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("no answer within 10 s")));
+    match status {
+        Ok(_) => Some((view.server, c)),
+        Err(e) => {
+            eprintln!(
+                "note: can't {} through the fleet server at {}: {e:#}",
+                match to {
+                    ThereFor::SignIn => "sign in",
+                    ThereFor::Keys => "manage client keys",
+                },
+                view.server
+            );
+            None
+        }
+    }
+}
+
 /// What to say when no pool can be managed from here: start one, or, when this machine's Claude
 /// Code profiles use a pool on another machine, how to manage that one.
 pub fn not_running_hint(paths: &Paths) -> String {
     match remote_pool_in_use(paths) {
         Some(url) => format!(
-            "no pool runs on this machine; your Claude Code profiles use the pool at {url}. \
-             {}",
-            setup_remote_hint(&url)
+            "no pool runs on this machine; your Claude Code profiles use {}. {}",
+            pool_words(&url),
+            setup_remote_hint(paths, &url)
         ),
         None => START_HINT.to_string(),
     }
@@ -167,23 +296,67 @@ pub fn remote_pool_in_use(paths: &Paths) -> Option<String> {
         .next()
 }
 
+/// Whether `url` is on this machine's loopback: for a pool elsewhere, a relay or tunnel to it.
+pub fn is_loopback(url: &reqwest::Url) -> bool {
+    let h = url.host_str().unwrap_or("");
+    let h = h.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Stands for the pool's machine in a command, when its name is not known here.
+const POOL_HOST: &str = "<pool-host>";
+
+/// The host of the pool at `url`, to reach it by SSH; `None` when `url` doesn't say (it is a
+/// relay or tunnel on this machine).
+fn pool_host(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    (!is_loopback(&u))
+        .then(|| u.host_str().map(str::to_string))
+        .flatten()
+}
+
+/// The pool on another machine that profiles here use at `url`, in words.
+pub fn pool_words(url: &str) -> String {
+    match pool_host(url) {
+        Some(_) => format!("the pool at {url}"),
+        None => format!("a pool on another machine (through {url} here)"),
+    }
+}
+
 /// The command that hands this machine the remote admin key of the pool at `url` (fetched over
-/// SSH, never shown on screen).
+/// SSH, never shown on screen). A loopback `url` never stands for the pool's machine: this
+/// machine's relay to it takes no management calls.
 pub fn use_remote_cmd(url: &str) -> String {
-    let host = reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_else(|| "<pool-host>".into());
-    format!("pooltime pool use-remote {url} --ssh {host}")
+    match pool_host(url) {
+        Some(host) => format!("pooltime pool use-remote {url} --ssh {host}"),
+        None => format!("pooltime pool use-remote http://{POOL_HOST}:3460 --ssh {POOL_HOST}"),
+    }
 }
 
 /// How to set up managing the pool at `url` from this machine.
-pub fn setup_remote_hint(url: &str) -> String {
+pub fn setup_remote_hint(paths: &Paths, url: &str) -> String {
     format!(
-        "To manage it from here, run `pooltime remote-admin enable` on that machine, then here: \
+        "{}To manage it from here, run `pooltime remote-admin enable` on that machine, then here: \
          `{}` (see docs/remote-access.md)",
+        view_login_hint(paths),
         use_remote_cmd(url)
     )
+}
+
+/// How to sign accounts in when the pool runs in the fleet server this machine has a view of
+/// (a sentence and a space); empty without a view.
+fn view_login_hint(paths: &Paths) -> String {
+    match ViewConfig::load(&paths.fleet_dir()) {
+        Ok(v) => format!(
+            "If that pool runs in your fleet server, `pooltime view login NAME` signs an account \
+             in (a new name makes a Claude account). It needs an admin view: if this one isn't \
+             yet, run `pooltime server promote {}` on the server. ",
+            v.name
+        ),
+        Err(_) => String::new(),
+    }
 }
 
 /// What to say when the pool refused this machine's credential (see [`Client::check_manage`]).
@@ -192,29 +365,33 @@ pub fn manage_hint(c: &Client, paths: Option<&Paths>) -> String {
         return format!(
             "the pool at {url} refused this machine's remote admin key: it was rotated or \
              disabled there, or this machine's address is not in its allow list. Run `pooltime \
-             remote-admin status` on that machine, then set the key up here again: `{}`",
-            use_remote_cmd(url)
+             remote-admin status` on that machine, then set the key up here again: `pooltime pool \
+             use-remote {url} --ssh {}`",
+            pool_host(url).as_deref().unwrap_or(POOL_HOST)
         );
     }
     if c.is_fleet() {
         return "the fleet server refused this view's admin token".to_string();
     }
-    if let Some(url) = paths.and_then(remote_pool_in_use) {
+    if let Some((paths, url)) = paths.and_then(|p| Some((p, remote_pool_in_use(p)?))) {
         return format!(
             "the pool answering at {} does not take this machine's management key: it is not \
-             this machine's pool (a relay or tunnel to the pool at {url}?). {}",
+             this machine's pool, but maybe a relay or tunnel to another. Your Claude Code \
+             profiles use {}. {}",
             c.addr,
-            setup_remote_hint(&url)
+            pool_words(&url),
+            setup_remote_hint(paths, &url)
         );
     }
     format!(
         "the pool at {} refused this machine's management key ({}): is it running with this \
-         POOLTIME_HOME? If it runs on another machine, set up remote management: run `pooltime \
+         POOLTIME_HOME? {}If it runs on another machine, set up remote management: run `pooltime \
          remote-admin enable` there, then here `pooltime pool use-remote URL --ssh HOST`",
         c.addr,
         paths
             .map(|p| mgmt_key_path(p).display().to_string())
-            .unwrap_or_else(|| "run/mgmt.key".into())
+            .unwrap_or_else(|| "run/mgmt.key".into()),
+        paths.map(view_login_hint).unwrap_or_default()
     )
 }
 
@@ -257,6 +434,12 @@ impl Client {
         self.remote_url().is_some()
     }
 
+    /// Whether the pool is reached somewhere else than on this machine: a remote pool, or the
+    /// fleet server's.
+    pub fn is_elsewhere(&self) -> bool {
+        self.via.is_some()
+    }
+
     /// The remote pool's URL, for a pool on another machine.
     fn remote_url(&self) -> Option<&str> {
         self.via
@@ -293,7 +476,7 @@ impl Client {
     /// The pool this client acts on, for questions: "this machine's pool (127.0.0.1:3460)" or
     /// "the pool at http://pool-host:3460".
     pub fn target(&self) -> String {
-        if self.via.is_some() {
+        if self.is_elsewhere() {
             format!("the pool at {}", self.label())
         } else {
             format!("this machine's pool ({})", self.label())
@@ -420,7 +603,7 @@ impl Client {
             return Ok(Some(v));
         }
         self.refused(status)?;
-        match v["error"]["message"].as_str() {
+        match error_text(&v) {
             Some(m) => bail!("{m}"),
             None => bail!("pooltime answered HTTP {status}"),
         }
@@ -463,7 +646,7 @@ impl Client {
         if auth {
             self.refused(status)?;
         }
-        match v["error"]["message"].as_str() {
+        match error_text(&v) {
             Some(m) => bail!("{m}"),
             None => bail!("pooltime answered HTTP {status}"),
         }
@@ -479,6 +662,13 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// What a refusal says: the pool's `{"error": {"message": …}}` or the fleet server's
+/// `{"error": …}`.
+fn error_text(v: &Value) -> Option<&str> {
+    let e = &v["error"];
+    e["message"].as_str().or_else(|| e.as_str())
 }
 
 /// Percent-encode one path segment (account ids are `[a-z0-9_-]`, but never trust input).
@@ -529,10 +719,15 @@ fn headless_with(set: impl Fn(&str) -> bool) -> bool {
     set("SSH_TTY") || (cfg!(target_os = "linux") && !set("DISPLAY") && !set("WAYLAND_DISPLAY"))
 }
 
+/// Whether [`open_browser`] may open one here.
+pub fn may_open_browser() -> bool {
+    !std::env::var_os(NO_BROWSER_ENV).is_some_and(|v| !v.is_empty() && v != "0") && !headless()
+}
+
 /// Open `url` with `open` (macOS) / `xdg-open` (Linux). Returns whether a browser was launched;
 /// never when `POOLTIME_NO_BROWSER` is set or the session is [`headless`].
 pub fn open_browser(url: &str) -> bool {
-    if std::env::var_os(NO_BROWSER_ENV).is_some_and(|v| !v.is_empty() && v != "0") || headless() {
+    if !may_open_browser() {
         return false;
     }
     let opener = if cfg!(target_os = "macos") {
@@ -554,6 +749,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pool_here_is_known_by_loopback_or_its_own_address() {
+        let own = "http://192.0.2.7:3460";
+        for url in [
+            "http://127.0.0.1:3460",
+            "http://localhost:9",
+            "http://192.0.2.7:3460/",
+        ] {
+            assert!(on_this_machine(url, own), "{url}");
+        }
+        for url in [
+            "http://192.0.2.8:3460",
+            "https://gateway.example.com",
+            "junk",
+        ] {
+            assert!(!on_this_machine(url, own), "{url}");
+        }
+    }
+
+    #[test]
     fn headless_rule() {
         let env = |vars: &'static [&'static str]| move |k: &str| vars.contains(&k);
         assert!(headless_with(env(&["SSH_TTY", "DISPLAY"])));
@@ -561,6 +775,35 @@ mod tests {
         assert!(!headless_with(env(&["WAYLAND_DISPLAY"])));
         // Linux without a display server is headless; macOS always has a browser.
         assert_eq!(headless_with(env(&[])), cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn a_loopback_url_never_names_the_pools_machine() {
+        assert_eq!(
+            use_remote_cmd("http://mini-1:3460"),
+            "pooltime pool use-remote http://mini-1:3460 --ssh mini-1"
+        );
+        assert_eq!(
+            pool_words("http://mini-1:3460"),
+            "the pool at http://mini-1:3460"
+        );
+        for url in [
+            "http://127.0.0.1:3466",
+            "http://localhost:3466",
+            "http://[::1]:3466",
+        ] {
+            assert_eq!(
+                use_remote_cmd(url),
+                "pooltime pool use-remote http://<pool-host>:3460 --ssh <pool-host>"
+            );
+            assert!(pool_words(url).starts_with("a pool on another machine"));
+            // A remote pool managed through a tunnel keeps its URL; its machine is not this one.
+            let hint = manage_hint(&Client::remote(url, "k".into()).unwrap(), None);
+            assert!(
+                hint.contains(&format!("use-remote {url} --ssh <pool-host>`")),
+                "{hint}"
+            );
+        }
     }
 
     #[test]

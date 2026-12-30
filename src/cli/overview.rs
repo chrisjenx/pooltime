@@ -221,12 +221,7 @@ pub fn describe_route(r: &Route, local_port: u16) -> String {
         Route::Direct => "own login".into(),
         Route::Pool(url) => {
             let local = reqwest::Url::parse(url).is_ok_and(|u| {
-                let h = u.host_str().unwrap_or("");
-                let h = h.trim_start_matches('[').trim_end_matches(']');
-                let loopback = h.eq_ignore_ascii_case("localhost")
-                    || h.parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback());
-                loopback && u.port_or_known_default() == Some(local_port)
+                client::is_loopback(&u) && u.port_or_known_default() == Some(local_port)
             });
             if local {
                 "this machine's pool".into()

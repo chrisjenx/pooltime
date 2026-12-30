@@ -18,10 +18,20 @@ pub enum Control {
         /// ignored.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         colorterm: Option<String>,
+        /// The view's `TERM_PROGRAM` and `TERM_PROGRAM_VERSION`, when plain ([`plain_word`]):
+        /// Claude Code tells Shift+Enter from Enter only in a terminal it knows by name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        term_program: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        term_program_version: Option<String>,
     },
     /// View to agent: the view's terminal was resized.
     Size { cols: u16, rows: u16 },
-    /// Agent to view: the session's process ended with this code.
+    /// Agent to view: `claude attach` ended by itself with this code (its session ended, or it
+    /// was left), so the view goes back to its list. Never sent for one the agent hung up
+    /// (before it restarts, say): that stream just closes, and the view opens the session again
+    /// as after any lost link. An older agent did send one then; a view takes a code saying a
+    /// hangup or kill signal ended it (129, 137, 143) as a lost link too.
     Exit { code: i32 },
     /// Either way: the stream cannot go on, for this reason.
     Error { message: String },
@@ -39,18 +49,20 @@ impl Control {
     }
 }
 
-/// The terminal type the peer's `TERM` is passed on as when it is plain
-/// (`[A-Za-z0-9._+-]`, at most 64), else `xterm-256color`.
+/// The terminal type the peer's `TERM` is passed on as when it is plain ([`plain_word`]), else
+/// `xterm-256color`.
 pub fn plain_term(t: &str) -> &str {
+    plain_word(t).unwrap_or("xterm-256color")
+}
+
+/// `t` when it is plain (`[A-Za-z0-9._+-]`, 1 to 64): a value from the peer's environment
+/// that may be passed on into a child's.
+pub fn plain_word(t: &str) -> Option<&str> {
     let plain = !t.is_empty()
         && t.len() <= 64
         && t.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
-    if plain {
-        t
-    } else {
-        "xterm-256color"
-    }
+    plain.then_some(t)
 }
 
 /// Whether `s` is a session id as Claude Code makes them (`[A-Za-z0-9-]`, 1 to 64): it ends up
@@ -71,6 +83,8 @@ mod tests {
             rows: 30,
             term: "xterm-256color".into(),
             colorterm: None,
+            term_program: None,
+            term_program_version: None,
         };
         assert_eq!(
             start.to_text(),
@@ -82,12 +96,28 @@ mod tests {
             rows: 30,
             term: "xterm-256color".into(),
             colorterm: Some("truecolor".into()),
+            term_program: None,
+            term_program_version: None,
         };
         assert_eq!(
             truecolor.to_text(),
             r#"{"t":"start","session":"abc-1","cols":100,"rows":30,"term":"xterm-256color","colorterm":"truecolor"}"#
         );
         assert_eq!(Control::parse(&truecolor.to_text()), Some(truecolor));
+        let named = Control::Start {
+            session: "abc-1".into(),
+            cols: 100,
+            rows: 30,
+            term: "xterm-256color".into(),
+            colorterm: None,
+            term_program: Some("iTerm.app".into()),
+            term_program_version: Some("3.7.9".into()),
+        };
+        assert_eq!(
+            named.to_text(),
+            r#"{"t":"start","session":"abc-1","cols":100,"rows":30,"term":"xterm-256color","term_program":"iTerm.app","term_program_version":"3.7.9"}"#
+        );
+        assert_eq!(Control::parse(&named.to_text()), Some(named));
         assert_eq!(
             Control::Size { cols: 80, rows: 24 }.to_text(),
             r#"{"t":"size","cols":80,"rows":24}"#
@@ -132,6 +162,14 @@ mod tests {
         assert_eq!(plain_term(""), "xterm-256color");
         assert_eq!(plain_term(&"a".repeat(64)), "a".repeat(64));
         assert_eq!(plain_term(&"a".repeat(65)), "xterm-256color");
+        assert_eq!(plain_word("iTerm.app"), Some("iTerm.app"));
+        assert_eq!(
+            plain_word("20240203-110809-5046fc22"),
+            Some("20240203-110809-5046fc22")
+        );
+        for bad in ["", "a b", "x;rm", "\x1b[c", &"a".repeat(65)] {
+            assert_eq!(plain_word(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

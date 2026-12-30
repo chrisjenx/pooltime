@@ -6,8 +6,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use pooltime::claude_code::{
-    apply, clear, is_connected, scrub_legacy_pins, scrub_managed_context, snapshot_path, EnvBlock,
-    Pin, Pins, Profile, MANAGED_KEYS,
+    apply, clear, drop_old_pins, is_connected, scrub_legacy_pins, scrub_managed_context,
+    snapshot_path, EnvBlock, Profile, MANAGED_KEYS,
 };
 use pooltime::config::Paths;
 use pooltime::fsutil::WriteOutcome;
@@ -77,7 +77,6 @@ fn block() -> EnvBlock {
     EnvBlock {
         base_url: URL.into(),
         auth_token: TOKEN.into(),
-        pins: Pins::default(),
         max_context: None,
     }
 }
@@ -87,30 +86,6 @@ fn with_ctx(n: u32) -> EnvBlock {
         max_context: Some(n),
         ..block()
     }
-}
-
-fn pin(id: &str, name: &str, desc: &str) -> Pin {
-    Pin {
-        id: id.into(),
-        name: name.into(),
-        description: desc.into(),
-    }
-}
-
-fn haiku_pin() -> Pin {
-    pin(
-        "claude-haiku-5-5",
-        "Haiku",
-        "Haiku 5.5 · Fastest for quick answers",
-    )
-}
-
-fn sonnet_pin() -> Pin {
-    pin(
-        "claude-sonnet-5[1m]",
-        "Sonnet",
-        "Sonnet 5 with 1M context · Efficient for routine tasks",
-    )
 }
 
 fn map(v: Value) -> Map<String, Value> {
@@ -453,6 +428,7 @@ fn clear_removes_recognisable_pin_without_prior_entry() {
         json!({"env": {
             "ANTHROPIC_BASE_URL": URL,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-6[1m]",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION": "Sonnet 6 with 1M context · Efficient for routine tasks",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
         }}),
     );
@@ -562,37 +538,6 @@ fn apply_twice_keeps_the_original_snapshot() {
 
 // ---- pins ----
 
-/// bro `apply writes the derived Haiku pin over a user pin; clear restores the user`.
-#[test]
-fn apply_writes_haiku_pin_over_user_pin_and_clear_restores_user() {
-    let f = Fix::new();
-    let p = f.with_settings(
-        ".claude",
-        json!({"env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5"}}),
-    );
-    let b = EnvBlock {
-        pins: Pins {
-            haiku: Some(haiku_pin()),
-            sonnet: None,
-        },
-        ..block()
-    };
-    apply(&p, &b, &f.snaps).unwrap();
-    let e = env(&p);
-    assert_eq!(e["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-haiku-5-5");
-    assert_eq!(e["ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"], "Haiku");
-    assert_eq!(
-        e["ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION"],
-        "Haiku 5.5 · Fastest for quick answers"
-    );
-    assert!(e.get("ANTHROPIC_DEFAULT_SONNET_MODEL").is_none());
-    clear(&p, &f.snaps).unwrap();
-    assert_eq!(
-        settings(&p),
-        json!({"env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5"}})
-    );
-}
-
 /// bro `apply does not snapshot bro's Haiku pin when no state file survived`, and the
 /// brief's `own_pins_never_snapshotted`.
 #[test]
@@ -659,38 +604,165 @@ fn own_context_value_never_snapshotted() {
     );
 }
 
-/// bro `apply writes the derived Sonnet pin; an apply without one removes it; clear restores the user`.
+/// No model is pinned, so a pin the user set themselves stays in force while connected.
 #[test]
-fn sonnet_pin_applied_removed_by_pinless_apply_and_restored_by_clear() {
+fn a_users_own_pin_stays_in_force() {
+    let f = Fix::new();
+    let own = json!({"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6", "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5"});
+    let p = f.with_settings(".claude", json!({"env": own}));
+    apply(&p, &block(), &f.snaps).unwrap();
+    let e = env(&p);
+    assert_eq!(e["ANTHROPIC_DEFAULT_SONNET_MODEL"], "claude-sonnet-4-6");
+    assert_eq!(e["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-haiku-4-5");
+    clear(&p, &f.snaps).unwrap();
+    assert_eq!(settings(&p), json!({"env": own}));
+}
+
+/// A pin set, changed or removed after connecting is the user's decision: re-applying (every
+/// minute) and disconnecting both leave it, even in the shape ours had.
+#[test]
+fn a_pin_changed_after_connecting_is_kept() {
     let f = Fix::new();
     let p = f.with_settings(
         ".claude",
-        json!({"env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6"}}),
+        json!({"env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5"}}),
     );
-    let b = EnvBlock {
-        pins: Pins {
-            sonnet: Some(sonnet_pin()),
-            haiku: None,
-        },
-        ..block()
-    };
-    apply(&p, &b, &f.snaps).unwrap();
+    apply(&p, &block(), &f.snaps).unwrap();
+    let mut s = settings(&p);
+    s["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] = json!("claude-sonnet-5-5[1m]");
+    s["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ANTHROPIC_DEFAULT_HAIKU_MODEL");
+    fs::write(&p.settings_json, s.to_string()).unwrap();
     assert_eq!(
-        env(&p)["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-        "claude-sonnet-5[1m]"
+        apply(&p, &block(), &f.snaps).unwrap(),
+        WriteOutcome::Unchanged
     );
-    assert_eq!(env(&p)["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"], "Sonnet");
-    apply(&p, &block(), &f.snaps).unwrap(); // catalog unreachable this time
-    assert_eq!(
-        env(&p)["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-        "claude-sonnet-4-6"
-    );
-    assert!(env(&p).get("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME").is_none());
     clear(&p, &f.snaps).unwrap();
     assert_eq!(
         settings(&p),
-        json!({"env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6"}})
+        json!({"env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]"}})
     );
+}
+
+/// The agent serves profiles that may never have been connected: whatever is not exactly a
+/// Sonnet or Haiku pin of pooltime's is the user's.
+#[test]
+fn drop_old_pins_leaves_everything_else() {
+    let f = Fix::new();
+    for own in [
+        json!({"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5[1m]", "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "Opus"}),
+        json!({"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-2[1m]"}),
+        json!({"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5[1m]", "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "Sonnet"}),
+        // The model edited under our description.
+        json!({
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": "Haiku 5.5 · Fastest for quick answers",
+        }),
+    ] {
+        let p = f.with_settings(".claude", json!({"env": own}));
+        assert_eq!(
+            drop_old_pins(&p, &f.snaps).unwrap(),
+            WriteOutcome::Unchanged,
+            "{own}"
+        );
+        assert_eq!(env(&p), own);
+    }
+    // A dated id is still the model our description names.
+    let dated = json!({"env": {
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5-20251001",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": "Haiku 4.5 · Fastest for quick answers",
+    }});
+    // With an unreadable snapshot nothing goes: it may hold the user's own.
+    let p = f.with_settings(".claude", dated.clone());
+    let snap = snapshot_path(&f.snaps, &p);
+    fs::create_dir_all(snap.parent().unwrap()).unwrap();
+    fs::write(&snap, "{broken").unwrap();
+    assert_eq!(
+        drop_old_pins(&p, &f.snaps).unwrap(),
+        WriteOutcome::Unchanged
+    );
+    assert_eq!(settings(&p), dated);
+    fs::remove_file(&snap).unwrap();
+    assert_eq!(drop_old_pins(&p, &f.snaps).unwrap(), WriteOutcome::Written);
+    assert_eq!(env(&p), json!({}));
+}
+
+/// A pin of the user's that an earlier pooltime wrote its own over comes back.
+#[test]
+fn drop_old_pins_gives_back_the_users_own() {
+    let f = Fix::new();
+    let p = f.with_settings(
+        ".claude",
+        json!({"env": {
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": "Haiku 5.5 · Fastest for quick answers",
+        }}),
+    );
+    f.write_snap(
+        &p,
+        json!({"managed": true, "prior": {
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": null,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": null,
+        }}),
+    );
+    assert_eq!(drop_old_pins(&p, &f.snaps).unwrap(), WriteOutcome::Written);
+    assert_eq!(
+        env(&p),
+        json!({"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5"})
+    );
+}
+
+/// The fleet agent's clean-up of a profile an earlier pooltime pinned: the pins go, the rest of
+/// the block (the relay URL, the key, the user's own values) stays.
+#[test]
+fn drop_old_pins_removes_only_pooltimes_own() {
+    let f = Fix::new();
+    let p = f.with_settings(
+        ".claude",
+        json!({"model": "opus", "env": {
+            "ANTHROPIC_BASE_URL": URL,
+            "ANTHROPIC_AUTH_TOKEN": TOKEN,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "Sonnet",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION": "Sonnet 5.5 with 1M context · Efficient for routine tasks",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": "Haiku 5.5 · Fastest for quick answers",
+        }}),
+    );
+    assert_eq!(drop_old_pins(&p, &f.snaps).unwrap(), WriteOutcome::Written);
+    assert_eq!(
+        settings(&p),
+        json!({"model": "opus", "env": {"ANTHROPIC_BASE_URL": URL, "ANTHROPIC_AUTH_TOKEN": TOKEN}})
+    );
+    assert_eq!(
+        drop_old_pins(&p, &f.snaps).unwrap(),
+        WriteOutcome::Unchanged
+    );
+
+    // A pin without our description beside it is the user's, even in the shape ours had.
+    let own = json!({"env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]"}});
+    let q = f.with_settings(".claude-own", own.clone());
+    assert_eq!(
+        drop_old_pins(&q, &f.snaps).unwrap(),
+        WriteOutcome::Unchanged
+    );
+    assert_eq!(settings(&q), own);
+
+    // A profile without settings gets none.
+    let r = f.with_settings(".claude-none", json!({}));
+    fs::remove_file(&r.settings_json).unwrap();
+    assert_eq!(
+        drop_old_pins(&r, &f.snaps).unwrap(),
+        WriteOutcome::Unchanged
+    );
+    assert!(!r.settings_json.exists());
 }
 
 /// bro `a future derived Sonnet pin is recognised as bro's when no snapshot survived`.
