@@ -1681,6 +1681,15 @@ the app's file viewer shows it in its title and subtitle and resolves the page's
 from it, and `pooltime view` redirects its link there. With nothing found the answer is `no file
 named NAME in FOLDER or mentioned in this session`.
 
+**A file of a session on another machine.** Sessions repeat each other's paths: an assistant shows
+you another session's question with its links, while the picture lies on the machine that session
+runs on. When the machine asked has no such file, the server looks for that exact path on the other
+machines where a session's folder (or its job folder) holds it, the closest folder first, under
+each machine's own rules above. The answer names the machine it came from in an
+`x-pooltime-machine` header (percent-encoded), which the app shows in the file's subtitle. A file
+that is nowhere answers `no file on MACHINE or MACHINE at PATH`, with every machine it was looked
+for on, and names one that may have it but is offline or did not answer.
+
 **Shared hidden folders.** Some tools keep their work files (mocks, compare pages, reports) in a
 hidden folder in your home, such as `~/.mytool`. List it in `share_hidden` (`agent.toml`:
 `share_hidden = ["~/.mytool"]`, or `pooltime agent set --share-hidden ~/.mytool`, repeatable,

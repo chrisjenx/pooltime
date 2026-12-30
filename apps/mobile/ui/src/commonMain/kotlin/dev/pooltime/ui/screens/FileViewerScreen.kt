@@ -96,6 +96,8 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
     val ui by vm.ui.collectAsStateWithLifecycle()
     // Where the file really is: the agent may find a name the session wrote in another folder.
     val shown by vm.shownPath.collectAsStateWithLifecycle()
+    // And on which machine: another session's file may be on another one.
+    val on by vm.shownMachine.collectAsStateWithLifecycle()
     val scripts by vm.scripts.collectAsStateWithLifecycle()
     val uri = LocalUriHandler.current
     val handoff = rememberFileHandoff()
@@ -135,7 +137,7 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { BarTitle(basename(shown), "$machine · $shown") },
+                title = { BarTitle(basename(shown), "$on · $shown") },
                 expandedHeight = barHeight(),
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
                 actions = {
@@ -161,7 +163,7 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                                 )
                                 if (!scripts) {
                                     DropdownMenuItem(
-                                        text = { Text("Always run scripts on $machine", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        text = { Text("Always run scripts on $on", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                         onClick = {
                                             menu = false
                                             vm.alwaysRunScripts()
@@ -181,8 +183,8 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
         Box(Modifier.scaffoldTopAndSides(pad).fillMaxSize()) {
             when (val u = ui) {
                 FileUi.Loading -> CenteredMessage("Loading…", null, loading = true)
-                is FileUi.Failed -> CenteredMessage("Couldn't open the file", u.message, "Try again", vm::load)
-                is FileUi.TooBig -> TooBigFile(u, machine)
+                is FileUi.Failed -> CenteredMessage(if (u.missing) "File not found" else "Couldn't open the file", u.message, "Try again", vm::load)
+                is FileUi.TooBig -> TooBigFile(u, on)
                 is FileUi.Loaded -> when {
                     (u.kind == FileKind.Html || u.kind == FileKind.Svg) && source -> TextFile(u, shown, links, bottom)
                     u.kind == FileKind.Image -> ImageFile(u, shown, bottom) { handoff(basename(shown), u.bytes, mimeOf(shown), true) }
@@ -199,7 +201,7 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                         Column(Modifier.fillMaxSize()) {
                             if (u.missing > 0) {
                                 Text(
-                                    "${u.missing} file(s) the page uses could not be fetched from $machine",
+                                    "${u.missing} file(s) the page uses could not be fetched from $on",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xs),
@@ -227,7 +229,7 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                     }
                     (u.kind == FileKind.Design || u.kind == FileKind.Binary) && asText -> TextFile(u, shown, links, bottom)
                     u.kind == FileKind.Design || u.kind == FileKind.Binary -> OtherFile(
-                        u, shown, machine,
+                        u, shown, on,
                         canText = remember(u) { looksLikeText(u.bytes) },
                         onText = { asText = true },
                         onOpenWith = { handoff(basename(shown), u.bytes, mimeOf(shown), true) },
