@@ -60,8 +60,8 @@ pub struct AgentConfig {
     /// unset; any other value is an explicit capacity ([`AgentConfig::capacity_for`]).
     #[serde(default = "default_max_sessions")]
     pub max_sessions: u32,
-    /// `heavy` (the default: a desktop or mini) or `light` (a laptop: placement keeps heavy
-    /// projects off it while a heavy machine has room).
+    /// `heavy` (the default: a desktop or mini) or `light` (too little memory for builds:
+    /// placement sends light sessions there and keeps those that build off it).
     #[serde(default, skip_serializing_if = "is_heavy")]
     pub role: crate::fleet::proto::MachineRole,
     /// `local` (the machine the owner works at: a laptop) or `remote`. Unset is not written and

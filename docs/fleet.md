@@ -299,7 +299,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (name the folder it uses with `--claude-config-dir` too) |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
-| `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
+| `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (one with too little memory for builds). [Light sessions](#a-light-machine) go to a light machine while it has room; sessions that build stay off it. See [Placement](#placement-and-resources) |
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
 | `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
@@ -4735,12 +4735,13 @@ The lowest score wins, equal scores take turns, after these rules:
 - **Memory pressure:** a machine under memory pressure (macOS' memory pressure level is warn or
   critical; Linux PSI `/proc/pressure/memory` `some avg10` over 10) is skipped unless every
   candidate is.
-- **Heavy projects** (weight 3 or more) skip `light` machines while a `heavy` machine has room
-  (busy weight within its capacity, no memory pressure). With none, light machines compete with
-  +0.5.
-- **Light projects** (weight 1 or less) take 0.5 off a `light` machine that has room, so the laptop
-  takes short, light work while it can; a mini still wins when the laptop is full or short of memory.
-- **Medium projects:** the least loaded machine.
+- **Light sessions** (automated ones, assistants, and those started as such) go to a
+  [light machine](#a-light-machine) while one has room (busy weight within its capacity, no memory
+  pressure), whatever their project weighs.
+- **Sessions that build** (of a medium or heavy project, or started as such) go to a `light`
+  machine only when no `heavy` one can take them, however busy those are. This comes before the
+  memory pressure rule.
+- **Light projects** (weight 1 or less) take 0.5 off a `light` machine that has room.
 
 **A machine doesn't need the repo.** Every online machine that can clone it (from the GitHub project
 another machine's copy comes from; a project no machine has is only cloned on a machine or location
@@ -4758,8 +4759,8 @@ applies the rules above among them (rule `location`).
 
 **Why it went there.** Every placement says why, with the numbers it decided on:
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
-least loaded remote (or local) machine for `@remote` / `@local`, heavy project kept off the light
-machines, light project on a light machine, all busy: least bad, all short of memory: least bad,
+least loaded remote (or local) machine for `@remote` / `@local`, kept off the light
+machines, light session on a light machine, all busy: least bad, all short of memory: least bad,
 asked for, the only machine that can take it, no remote (or local) machine can take it). The view's status
 line shows it after a start, the phone app after a start and in the session's details, and the
 dispatch answer carries it (`placement`), as do rows of sessions the server placed lately.
@@ -4778,6 +4779,37 @@ pooltime server weights --apply web         # take the suggestion for web
 
 The phone app lists them under Settings → Project weights, with Apply for an admin view (it
 writes `[fleet.weights]` in the server's `config.toml`, the one in its `POOLTIME_HOME`).
+
+### A light machine
+
+A machine with little memory (a 16 GB Mac, say) can carry many sessions that watch, pass work on or
+run on a schedule, but no builds. Give it the role `light`, on the machine:
+
+```sh
+pooltime agent set --role light --location remote --capacity 16
+pooltime agent mcp use on      # the fleet's MCP sign-ins: a light machine leaves them out by default
+```
+
+and restart its agent. For the fleet's [Bitwarden login](secrets.md), which a light machine doesn't
+take by default either, set `fleet_login = true` under `[secrets]` in its `agent.toml`.
+
+- **Set the capacity yourself.** Each light session counts 1 there, and only while it works. The
+  capacity taken from the hardware is meant for builds and is 1 on a 16 GB machine, so it would
+  be full at once. A session's process takes about 0.3 GB: 16 suits 16 GB.
+- **Which sessions are light:** those tagged [automated](#automated-sessions-fleet_tag), a project's
+  assistant (a session whose live [board](#a-sessions-board) names sessions it looks after), and any
+  started with `work: "light"` (`fleet_start`). An assistant has no board before it runs: start it
+  with `work: "light"`.
+- **They go there while it has room.** When it is full, short of memory or down, they start on
+  another machine, by the usual rules. Those already running stay where they are; one on a machine
+  that went down is not started again elsewhere.
+- **A light session that has to build** does that on a building machine: it moves there
+  (`fleet_move` with `work: "build"` and no `to`) or starts a session for it (`fleet_start` with
+  `work: "build"`, which also goes for an automated session that will build from the start).
+  Sessions on a light machine are told so in the fleet tools' instructions.
+- **Nothing is refused.** A session you send there by name starts there, and one that builds does
+  too when no building machine is up. A [light project](#placement-and-resources) (weight 1) still
+  prefers it: give a small project that compiles the weight `medium`.
 
 ### What uses a machine
 
@@ -6748,7 +6780,8 @@ a call to one answers with that pointer.
   new, different or separate session you mean this, and that a subagent, subworker or background
   agent is one inside the session you are talking to. `prompt` is required, and `project` or `folder: true`; `name`,
   `machine`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`), `automated` and
-  `started_by` are optional (the last two: [Automated sessions](#automated-sessions-fleet_tag)).
+  `started_by` are optional (the last two: [Automated sessions](#automated-sessions-fleet_tag)), and so is
+  `work`, `light` or `build`, for the machine picked ([A light machine](#a-light-machine)).
   Without `model` or `effort` the session runs on the profile's. `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
@@ -6854,8 +6887,9 @@ The caller hears one of these:
 
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 
-- `fleet_move { to, session }`: moves a session in the same profile to `to` (a machine,
-  `@remote` or `@local`; left out, the machine the fleet picks by load), exactly as
+- `fleet_move { to, session, work }`: moves a session in the same profile to `to` (a machine,
+  `@remote` or `@local`; left out, the machine the fleet picks by load, and by `work`, `light` or `build`:
+  [A light machine](#a-light-machine)), exactly as
   `pooltime fleet move` without `--force`
   ([Moving a session](#moving-a-session)). `session` is its id (or another it goes by), job id or
   exact name; a session moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when

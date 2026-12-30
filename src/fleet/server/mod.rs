@@ -668,7 +668,7 @@ impl FleetState {
             let w = reg.weights().clone();
             let samples = reg
                 .report_of(machine)
-                .map(|r| weights::samples(&w, r))
+                .map(|r| weights::samples(&w, r, &|s| reg.is_light(s)))
                 .unwrap_or_default();
             (samples, w)
         };

@@ -373,9 +373,9 @@ pub struct UsageGroup {
     pub warning: Option<String>,
 }
 
-/// What a machine is for: placement keeps heavy projects off `light` machines (a laptop) while
-/// a `heavy` one (a desktop or mini) has room, and prefers a `light` one with room for light
-/// projects. An older agent, or an unknown role, is `heavy`.
+/// What a machine is for: placement keeps sessions that build off `light` machines (little memory)
+/// while a `heavy` one (a desktop or mini) can take them, and sends light sessions and projects
+/// to a `light` one with room. An older agent, or an unknown role, is `heavy`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineRole {
@@ -1472,7 +1472,8 @@ pub struct Placement {
     /// there anyway (every machine was busy, or it was asked for).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// The project's weight (heavy 3, medium 2, light 1).
+    /// The project's weight (heavy 3, medium 2, light 1); at most 1 for a light session on a
+    /// light machine.
     pub weight: f64,
     /// The machine's busy weight with this session: its working sessions, its placements not
     /// yet reported, and this one.
@@ -1496,9 +1497,9 @@ pub mod placement_rule {
     pub const ONLY_CHOICE: &str = "only_choice";
     /// The lowest score.
     pub const LEAST_LOADED: &str = "least_loaded";
-    /// A heavy project, with the light machines (a laptop) skipped while a heavy one has room.
+    /// A session that builds, with the light machines skipped for a heavy one.
     pub const KEPT_OFF_LIGHT: &str = "kept_off_light";
-    /// A light project on a light machine with room.
+    /// A light session or project on a light machine with room.
     pub const LIGHT_PREFERRED: &str = "light_preferred";
     /// Every machine was over capacity: the least bad one.
     pub const ALL_BUSY: &str = "all_busy";

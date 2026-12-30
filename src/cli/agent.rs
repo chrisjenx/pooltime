@@ -144,9 +144,9 @@ pub enum AgentCmd {
         /// `""` clears it.
         #[arg(long = "project-color", value_name = "PROJECT=COLOR")]
         project_colors: Vec<String>,
-        /// What this machine is for: `heavy` (the default: a desktop or mini) or `light` (a
-        /// laptop: heavy projects go elsewhere while a heavy machine has room, light ones
-        /// prefer it).
+        /// What this machine is for: `heavy` (the default: a desktop or mini) or `light` (too
+        /// little memory for builds: sessions that build go elsewhere, automated ones and
+        /// assistants go there while it has room; give it a `--capacity` of its own).
         #[arg(long, value_name = "ROLE", value_parser = parse_role)]
         role: Option<crate::fleet::proto::MachineRole>,
         /// Where this machine sits: `local` (the one you work at: a laptop) or `remote` (one
