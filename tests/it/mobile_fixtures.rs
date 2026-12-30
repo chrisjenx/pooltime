@@ -647,7 +647,7 @@ fn pool_fixtures() {
     let burn = status["analytics"]["burn"].clone();
     assert!(burn.is_object(), "{burn}");
     let obj = status.as_object_mut().unwrap();
-    for key in ["journal", "analytics", "profiles", "storage"] {
+    for key in ["journal", "analytics", "keys", "profiles", "storage"] {
         assert!(
             obj.shift_remove(key).is_some(),
             "dashboard.json has no {key}"

@@ -77,7 +77,8 @@ pub struct RequestRow {
     /// Hash of the working directory the body named (usage attribution; not in API answers).
     #[serde(skip)]
     pub cwd_hash: Option<String>,
-    /// The fleet machine that sent it (by its own proxy key); none for other clients.
+    /// Who sent it, by its key: a fleet machine, `view:NAME`, or `key:NAME` for a client key; none
+    /// for the pool's shared key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
 }
@@ -212,14 +213,15 @@ fn request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestRow> {
     })
 }
 
-/// The newest `limit` requests (newest first), optionally errors only.
+/// The newest `limit` requests (newest first), optionally errors only, optionally one client's.
 pub fn list(
     conn: &Connection,
     errors_only: bool,
+    client: Option<&str>,
     limit: u32,
 ) -> anyhow::Result<Vec<RequestSummary>> {
-    let filter = if errors_only {
-        format!("WHERE r.outcome NOT IN {NOT_ERRORS}")
+    let errors = if errors_only {
+        format!("AND r.outcome NOT IN {NOT_ERRORS}")
     } else {
         String::new()
     };
@@ -227,10 +229,11 @@ pub fn list(
         "SELECT {REQUEST_COLS},
             (SELECT count(*) FROM journal_attempts a WHERE a.request_id = r.id),
             (SELECT a.account FROM journal_attempts a WHERE a.request_id = r.id ORDER BY a.n DESC LIMIT 1)
-         FROM journal_requests r {filter} ORDER BY r.ts DESC, r.rowid DESC LIMIT ?1"
+         FROM journal_requests r WHERE (?2 IS NULL OR r.client = ?2) {errors}
+         ORDER BY r.ts DESC, r.rowid DESC LIMIT ?1"
     );
     let mut st = conn.prepare(&sql)?;
-    let rows = st.query_map([limit], |row| {
+    let rows = st.query_map(rusqlite::params![limit, client], |row| {
         Ok(RequestSummary {
             request: request_row(row)?,
             attempts: row.get(17)?,
@@ -366,6 +369,60 @@ pub fn top_models(conn: &Connection, since: i64, limit: u32) -> anyhow::Result<V
             .map_err(Into::into)
     })
     .collect()
+}
+
+/// What one client's requests came to over a window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ClientTotals {
+    pub requests: i64,
+    /// Requests whose outcome is neither `completed` nor `client_cancelled`.
+    pub errors: i64,
+    /// Input, output, cache read and cache write tokens.
+    pub tokens: i64,
+}
+
+/// One client's use of the pool, from what the journal still holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientUsage {
+    /// Unix seconds of its newest request.
+    pub last_seen: Option<i64>,
+    /// One per window asked for, in order.
+    pub windows: Vec<ClientTotals>,
+}
+
+/// How `client` used the pool since each of `windows` (unix seconds), and when it last did, counting
+/// only requests from `from` on.
+pub fn client_usage(
+    conn: &Connection,
+    client: &str,
+    from: i64,
+    windows: &[i64],
+) -> anyhow::Result<ClientUsage> {
+    let last_seen = conn.query_row(
+        "SELECT max(ts) FROM journal_requests WHERE client = ?1 AND ts >= ?2",
+        rusqlite::params![client, from],
+        |r| r.get(0),
+    )?;
+    let mut st = conn.prepare(&format!(
+        "SELECT count(*),
+                coalesce(sum(outcome NOT IN {NOT_ERRORS}), 0),
+                coalesce(sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)
+                             + coalesce(cache_read, 0) + coalesce(cache_write, 0)), 0)
+         FROM journal_requests WHERE client = ?1 AND ts >= ?2"
+    ))?;
+    let windows = windows
+        .iter()
+        .map(|since| {
+            st.query_row(rusqlite::params![client, from.max(*since)], |r| {
+                Ok(ClientTotals {
+                    requests: r.get(0)?,
+                    errors: r.get(1)?,
+                    tokens: r.get(2)?,
+                })
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(ClientUsage { last_seen, windows })
 }
 
 /// Number of journal requests.
