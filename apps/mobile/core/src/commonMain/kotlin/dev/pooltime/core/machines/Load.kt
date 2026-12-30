@@ -4,7 +4,7 @@ import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.UsageGroup
 import dev.pooltime.core.sessions.Group
-import dev.pooltime.core.sessions.workGroup
+import dev.pooltime.core.sessions.stateGroup
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -37,23 +37,33 @@ data class Meter(
 /** Null when the machine is offline, too old to say, or has not measured yet. */
 fun cpuMeter(m: MachineInfo): Meter? {
     val cores = m.load.cores.takeIf { m.online && it > 0 } ?: return null
-    val waiting = m.load.load1?.let { it > cores } == true
     val usage = m.load.usage?.takeIf { it.secs > 0 } ?: return null
     val share = (usage.cores / cores).coerceIn(0.0, 1.0)
-    val percent = "${(share * 100).roundToInt()}%"
-    val amount = "$percent · ${tenthsText(share * cores)} of $cores cores"
+    val percent = percent(share, BUSY)
+    // With cores to spare the load says something else holds it up, a slow disk say.
+    val more = overload(m)?.let { if (share >= BUSY) ", more waiting" else " · load $it" }.orEmpty()
     return Meter(
         share = percent,
-        amount = if (waiting) "$amount, more waiting" else amount,
+        amount = "$percent · ${tenthsText(share * cores)} of $cores cores$more",
         used = share.toFloat(),
-        high = share >= BUSY || waiting,
+        high = share >= BUSY,
     )
+}
+
+/** What runs and waits, when that is more than the machine has cores; from agents that measure no use too. */
+private fun overload(m: MachineInfo): Int? =
+    m.load.load1?.takeIf { m.online && m.load.cores > 0 && it > m.load.cores }?.roundToInt()
+
+/** Just under a limit never reads as the limit. */
+private fun percent(share: Double, limit: Double): String {
+    val near = (share * 100).roundToInt()
+    return "${if (share < limit) near.coerceAtMost((limit * 100).roundToInt() - 1) else near}%"
 }
 
 /** Null when the machine is offline or doesn't say. */
 fun memoryMeter(m: MachineInfo): Meter? {
     val used = 1 - (m.load.memFree?.takeIf { m.online } ?: return null).coerceIn(0.0, 1.0)
-    val percent = "${(used * 100).roundToInt()}%"
+    val percent = percent(used, MEM_FULL)
     return Meter(
         share = percent,
         amount = m.resources.memTotalBytes?.takeIf { it > 0 }?.let { "$percent · ${gb(it * used)} of ${gb(it.toDouble())} GB" },
@@ -69,7 +79,7 @@ fun diskMeter(m: MachineInfo): Meter? = diskView(m)?.let { Meter("${it.usedPerce
 fun strains(m: MachineInfo): List<String> = listOfNotNull(
     "disk low".takeIf { diskView(m)?.low == true },
     "memory low".takeIf { memoryMeter(m)?.high == true },
-    "CPU busy".takeIf { cpuMeter(m)?.high == true },
+    if (cpuMeter(m)?.high == true) "CPU busy" else overload(m)?.let { "high load" },
 )
 
 private fun gb(bytes: Double): Long = (bytes / (1L shl 30)).roundToLong()
@@ -84,8 +94,8 @@ data class UsageRow(
     val sessions: List<FleetSession>,
     val cores: Double,
     val memBytes: Long,
-    /** Why it needs a look: wasteful, or nobody needs it any more. */
-    val note: String?,
+    /** Why it needs a look: wasteful, nobody needs it any more. */
+    val notes: List<String> = emptyList(),
 )
 
 data class UsageView(
@@ -108,32 +118,39 @@ fun usageView(m: MachineInfo, sessions: List<FleetSession>): UsageView? {
     val second: (UsageRow) -> Long = { if (byMemory) tenths(it.cores) else it.memBytes shr 27 }
     val rows = usage.groups.groupBy(::key).values.map { row(it, here) }
         .sortedWith(compareByDescending(first).thenByDescending(second).thenBy { it.what })
-    val (shown, small) = rows.partition { it.note != null || it.cores >= SHOWN_CORES || it.memBytes >= SHOWN_MEM }
+    val (shown, small) = rows.partition { it.notes.isNotEmpty() || it.cores >= SHOWN_CORES || it.memBytes >= SHOWN_MEM }
     return UsageView(
         rows = shown,
         small = small.takeIf { it.isNotEmpty() }?.let {
-            UsageRow("${it.size} smaller", null, emptyList(), it.sumOf(UsageRow::cores), it.sumOf(UsageRow::memBytes), null)
+            UsageRow("${it.size} smaller", null, emptyList(), it.sumOf(UsageRow::cores), it.sumOf(UsageRow::memBytes))
         },
-        rest = UsageRow("System and the rest", null, emptyList(), usage.otherCores, restOfMemory(m, rows), null),
+        rest = UsageRow("System and the rest", null, emptyList(), usage.otherCores, restOfMemory(m, rows)),
         byMemory = byMemory,
     )
 }
 
 /** `Top CPU: Gradle daemon ×4, 9.2 cores`, for a machine whose processor or memory is under strain. */
 fun topUse(m: MachineInfo, sessions: List<FleetSession>): String? {
-    if (cpuMeter(m)?.high != true && memoryMeter(m)?.high != true) return null
+    if (cpuMeter(m)?.high != true && overload(m) == null && memoryMeter(m)?.high != true) return null
     val usage = usageView(m, sessions) ?: return null
-    val top = usage.rows.firstOrNull() ?: return null
-    val (name, much) = if (usage.byMemory) "memory" to memoryText(top.memBytes) else "CPU" to coresText(top.cores)
-    return "Top $name: ${top.what}, ${much.replace(' ', NBSP)}"
+    val top = usage.rows.firstOrNull()
+    if (usage.byMemory) return top?.let { "Top memory: ${it.what}, ${memoryText(it.memBytes).replace(' ', NBSP)}" }
+    // The system is what keeps it busy when it takes more than all the rest together. Not said of
+    // memory, of which it always holds a good part.
+    val known = (usage.rows + listOfNotNull(usage.small)).sumOf { it.cores }
+    val most = if (usage.rest.cores > known) usage.rest else top ?: return null
+    return "Top CPU: ${most.what}, ${coresText(most.cores).replace(' ', NBSP)}"
 }
 
 /** Why an online machine has no [usageView]. */
-fun noUsage(m: MachineInfo): String? = when {
-    !m.online || m.load.cores == 0 -> null
-    m.load.usage == null -> "Update pooltime on this machine to see what uses it."
-    m.load.usage.secs == 0 -> "Measuring what uses it…"
-    else -> null
+fun noUsage(m: MachineInfo): String? {
+    val why = when {
+        !m.online || m.load.cores == 0 -> return null
+        m.load.usage == null -> "Update pooltime on this machine to see what uses it."
+        m.load.usage.secs == 0 -> "Measuring what uses it…"
+        else -> return null
+    }
+    return overload(m)?.let { "Load $it on ${m.load.cores} cores. $why" } ?: why
 }
 
 /** The memory in use that no row holds; 0 when that is not known. */
@@ -171,25 +188,30 @@ private fun row(gs: List<UsageGroup>, here: List<FleetSession>): UsageRow {
     }
     val ids = if (g.kind == "claude") emptyList() else gs.flatMap { listOfNotNull(it.session) + it.sharedWith }.distinct()
     // One still at work names it.
-    val users = ids.mapNotNull { id -> here.find { it.sessionId == id || id in it.otherIds } }.distinct().sortedBy(::done)
+    val found = ids.map { id -> here.find { it.sessionId == id || id in it.otherIds } }
+    val users = found.filterNotNull().distinct().sortedBy(::done)
     // Whoever isn't listed, or started it without saying so, may still want it.
-    val unneeded = g.kind in DISPOSABLE && g.session != null && users.size == ids.size && users.all(::done)
+    val unneeded = g.kind in DISPOSABLE && g.session != null && found.all { it != null && done(it) }
     return UsageRow(
         what = name(g) + if (count > 1) " ×$count" else "",
         place = place(gs),
         sessions = users,
         cores = gs.sumOf { it.cores },
         memBytes = gs.sumOf { it.memBytes },
-        note = g.warning ?: when {
-            g.leftBehind -> "left behind: its session is gone"
-            !unneeded -> null
-            users.size > 1 -> "its ${users.size} sessions are done, still running"
-            else -> "its session is done, still running"
-        },
+        notes = listOfNotNull(
+            gs.firstNotNullOfOrNull { it.warning },
+            when {
+                g.leftBehind -> "left behind: its session is gone"
+                !unneeded -> null
+                users.size > 1 -> "its ${users.size} sessions are done, still running"
+                else -> "its session is done, still running"
+            },
+        ),
     )
 }
 
-private fun done(s: FleetSession): Boolean = workGroup(s) == Group.Completed
+/** One that asks its owner something, to look at the emulator say, is not. */
+private fun done(s: FleetSession): Boolean = stateGroup(s) == Group.Completed
 
 private fun name(g: UsageGroup): String {
     val kind = when (g.kind) {

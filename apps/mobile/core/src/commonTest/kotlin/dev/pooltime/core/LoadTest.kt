@@ -11,6 +11,7 @@ import dev.pooltime.core.machines.usageView
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Load
 import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.Resources
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Usage
@@ -55,8 +56,13 @@ class LoadTest {
     fun whatCountsAsStrain() {
         assertFalse(cpuMeter(machine(cores = 8.4))!!.high)
         assertTrue(cpuMeter(machine(cores = 8.5))!!.high)
-        assertTrue(cpuMeter(machine(load = 10.1))!!.high)
-        assertEquals("40% · 4.0 of 10 cores, more waiting", cpuMeter(machine(load = 10.1))!!.amount)
+        assertEquals("90% · 9.0 of 10 cores, more waiting", cpuMeter(machine(cores = 9.0, load = 30.0))!!.amount)
+        // Cores to spare, and still more to run than cores: the load needs a look, the processor doesn't.
+        assertFalse(cpuMeter(machine(load = 30.0))!!.high)
+        assertEquals("40% · 4.0 of 10 cores · load 30", cpuMeter(machine(load = 30.0))!!.amount)
+        assertEquals(listOf("high load"), strains(machine(load = 30.0)))
+        // Just under a limit never reads as the limit.
+        assertEquals(listOf("84%", "89%"), machine(cores = 8.46, free = 0.104).let { listOf(cpuMeter(it)!!.share, memoryMeter(it)!!.share) })
         assertFalse(memoryMeter(machine(free = 0.11))!!.high)
         assertTrue(memoryMeter(machine(free = 0.09))!!.high)
         assertTrue(memoryMeter(machine(pressure = true))!!.high)
@@ -84,6 +90,10 @@ class LoadTest {
         }
         assertEquals("Update pooltime on this machine to see what uses it.", noUsage(old))
         assertEquals("Measuring what uses it…", noUsage(fresh))
+        // The load is known without it.
+        val loaded = old.copy(load = old.load.copy(load1 = 46.0))
+        assertEquals(listOf("high load"), strains(loaded))
+        assertEquals("Load 46 on 10 cores. Update pooltime on this machine to see what uses it.", noUsage(loaded))
         assertNull(noUsage(machine()))
         assertNull(noUsage(MachineInfo("bare", online = true)))
     }
@@ -117,12 +127,22 @@ class LoadTest {
     }
 
     @Test
+    fun theSystemIsNamedWhenItTakesMoreThanAllTheRest() {
+        val m = machine(group("node", 0.6), cores = 9.5).let { it.copy(load = it.load.copy(usage = it.load.usage!!.copy(otherCores = 8.9))) }
+        assertEquals("Top CPU: System and the rest, 8.9\u00A0cores", topUse(m, emptyList()))
+    }
+
+    @Test
     fun saysWhatNobodyNeedsAnyMore() {
         val emulator = group("emulator", 2.0, 3, "a").copy(detail = "Pixel_9")
-        fun note(g: UsageGroup, vararg s: FleetSession) = rows(machine(g), *s).single().note
+        fun note(g: UsageGroup, vararg s: FleetSession) = rows(machine(g), *s).single().notes.joinToString(" / ").ifEmpty { null }
         assertEquals("Emulator Pixel_9", rows(machine(emulator)).single().what)
         assertEquals("its session is done, still running", note(emulator, session("a", SessionState.Done)))
         assertNull(note(emulator, session("a")))
+        // Done, but it asked its owner for a look.
+        assertNull(note(emulator, session("a", SessionState.Done).copy(needsYou = NeedsYou(what = "Look at the start screen"))))
+        // Two ids of one session.
+        assertEquals("its session is done, still running", note(emulator.copy(sharedWith = listOf("old")), session("a", SessionState.Done).copy(otherIds = listOf("old"))))
         // Its session is not listed: it may still want it.
         assertNull(note(emulator))
         assertNull(note(emulator.copy(sharedWith = listOf("b")), session("a", SessionState.Done)))
@@ -131,6 +151,7 @@ class LoadTest {
         assertNull(note(group("gradle daemon", session = "a"), session("a", SessionState.Done)))
         // However small.
         assertEquals("left behind: its session is gone", note(emulator.copy(cores = 0.0, memBytes = 0, leftBehind = true)))
+        assertEquals("draws on the CPU / left behind: its session is gone", note(emulator.copy(warning = "draws on the CPU", leftBehind = true)))
         assertEquals("draws on the CPU", note(emulator.copy(warning = "draws on the CPU"), session("a")))
     }
 
