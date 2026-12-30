@@ -1466,7 +1466,12 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
   the way Claude Code's peek box does. With nothing typed, `Enter` or `→` opens the session.
   A reply you began stays with its session: go to another one and it is there again when you come
   back (`Esc` takes it away, `Ctrl+Y` brings it back). It is never sent to a session at a permission
-  prompt, where it could count as the answer: `Enter` then says so, and keeps it.
+  prompt, where it could count as the answer: `Enter` then says so, and keeps it. The session's machine
+  looks once more right before the words go in, for a prompt that came up meanwhile.
+  A reply that could not be delivered is back in its session's box, with its images and before what you
+  typed there since. While that box is open the line under it says why, until you send the reply or
+  take it away. If nobody knows whether it arrived (no answer in time), it says that instead: look
+  before you send it again. Quitting the view prints the replies that were not delivered.
   If the list changes under you and the cursor lands on another session, the box closes and what you
   go on typing still goes in the reply you began, until you pause.
   The reply completes as that session's own prompt would: `/` as its first word lists the slash
@@ -1746,6 +1751,14 @@ open in front of it, such as a subagent's permission prompt: Claude Code then qu
 behind the question, which goes on waiting. Slash commands, replies to a dialog of several questions
 and those with no hook to take them go through the background service, as before.
 
+**Not into a permission prompt.** What goes through the background service could count as the answer to a
+permission prompt. So the machine looks right before every try (Claude Code's `sessions/<pid>.json`, the
+job's file, and the hooks that [wait beside prompts](#allow-and-deny-from-a-view)), and sends nothing while
+one is open, or when it can't tell: `409`, `code: "try_again"` for a reply with a `send_id`, else `ok: false`
+with the reason. `pooltime view reply` ends with that error. The only words let through are those that name
+the plan that waits to be approved. A prompt that comes up within the few milliseconds after that look can't
+be seen.
+
 - `dialog` is the id of the dialog the reply is for: a question's, or a plan's that waits to be
   approved. When another one is open by now, or none, nothing is sent: `409`, `code: "moved_on"`. No hook
   waits beside a plan, so a reply to one goes through the background service.
@@ -1785,7 +1798,7 @@ Where both the server (`server_capabilities`) and the session's machine (`capabi
 
 | Answer | What it means for a reply with a `send_id` |
 |---|---|
-| `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a move, a rewind, a machine that is away |
+| `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a permission prompt, a move, a rewind, a machine that is away |
 | `409`, `code: "refused"` (`413` for a request over 64 MB) | not delivered, and the same again would be refused again: an image of a kind that isn't taken, broken or too large |
 | `409`, any other | not delivered, and it won't be |
 | `504` | nobody knows yet whether the session has it: send it again with the same id. Also in place of `try_again` for one with `tried_ms_ago` that its machine can't look for now |

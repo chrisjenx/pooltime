@@ -20,19 +20,36 @@ pub fn dir() -> PathBuf {
 
 /// `text` with a `[Image: source: <path>]` for each image, saved under `dir`.
 pub fn attach(dir: &Path, text: &str, images: &[PastedImage]) -> anyhow::Result<String> {
+    attach_saved(dir, text, images).map(|(text, _)| text)
+}
+
+/// [`attach`], with the files it made, for [`drop_saved`].
+pub fn attach_saved(
+    dir: &Path,
+    text: &str,
+    images: &[PastedImage],
+) -> anyhow::Result<(String, Vec<PathBuf>)> {
     if images.is_empty() {
-        return Ok(text.to_owned());
+        return Ok((text.to_owned(), Vec::new()));
     }
     make_private(dir)?;
     let mut written = Vec::new();
     let saved = save_all(dir, text, images, &mut written);
-    if saved.is_err() {
-        // None goes without the others.
-        for path in written {
-            let _ = std::fs::remove_file(path);
+    match saved {
+        Ok(text) => Ok((text, written)),
+        Err(e) => {
+            // None goes without the others.
+            drop_saved(&written);
+            Err(e)
         }
     }
-    saved
+}
+
+/// Remove images that went nowhere.
+pub fn drop_saved(files: &[PathBuf]) {
+    for path in files {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn save_all(

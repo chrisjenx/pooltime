@@ -8,6 +8,7 @@ pub mod actions;
 pub mod activity;
 pub mod api_stall;
 pub mod arrived;
+pub mod at_prompt;
 pub mod board;
 pub mod chain;
 pub mod commands;

@@ -81,6 +81,23 @@ impl Input {
         }
     }
 
+    /// Put `text` on lines of its own at byte `at`, which is the start or the end of what was put there
+    /// before. The cursor stays where it is in what was typed.
+    pub fn put_line(&mut self, at: usize, text: &str) {
+        let rest = &self.text[at..];
+        let lead = if at > 0 { "\n" } else { "" };
+        let tail = match rest.is_empty() || rest.starts_with('\n') {
+            true => "",
+            false => "\n",
+        };
+        let new = format!("{lead}{text}{tail}");
+        let before = self.text[..at].chars().count();
+        self.text.insert_str(at, &new);
+        if self.cursor >= before {
+            self.cursor += new.chars().count();
+        }
+    }
+
     /// Remove characters `from..to`, remembering them (unless there were none).
     fn kill(&mut self, from: usize, to: usize) {
         if from >= to {
