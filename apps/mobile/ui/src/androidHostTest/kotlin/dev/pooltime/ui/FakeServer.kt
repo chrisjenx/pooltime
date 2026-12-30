@@ -54,6 +54,9 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     /** The files on its machines, by path. */
     val files = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
 
+    /** The files asked for: `machine path session`. */
+    val filesRead = CopyOnWriteArrayList<String>()
+
     /** What sessions stand still at, by session id: the `prompts` of the server's answer. */
     val prompts = java.util.concurrent.ConcurrentHashMap<String, String>()
 
@@ -104,7 +107,7 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
                 respond(ByteChannel().also { it.event("history", FleetJson.encodeToString(TranscriptPage.serializer(), page)) }, HttpStatusCode.OK, stream)
             }
             path.endsWith("/sessions") -> respond(snapshot.json(), HttpStatusCode.OK, json)
-            "/files/" in path -> files[req.url.parameters["path"]]?.let { respond(it, HttpStatusCode.OK) }
+            "/files/" in path -> files[req.url.parameters["path"].also { filesRead += "${path.substringAfter("/files/")} $it ${req.url.parameters["session"]}" }]?.let { respond(it, HttpStatusCode.OK) }
                 ?: respond("""{"error":"no such file"}""", HttpStatusCode.NotFound, json)
             path.endsWith("/prompt") && req.method == HttpMethod.Get ->
                 respond("""{"prompts":[${prompts[path.split('/').let { it[it.size - 2] }].orEmpty()}]}""", HttpStatusCode.OK, json)

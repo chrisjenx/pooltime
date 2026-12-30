@@ -114,6 +114,7 @@ import androidx.compose.foundation.layout.RowScope
 import dev.pooltime.ui.components.FullScreenEditor
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
+import dev.pooltime.ui.components.QuestionText
 import dev.pooltime.ui.platform.DictateButton
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Spacing
@@ -257,10 +258,10 @@ fun QuestionCard(
             Column(
                 Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 6.dp).selectableGroup(),
             ) {
-                MarkdownText(
+                QuestionText(
                     q.question, onLink,
                     Modifier.padding(horizontal = 10.dp).padding(bottom = 4.dp).testTag(QUESTION_TEXT),
-                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface),
+                    style = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                 )
                 if (q.multiSelect) {
                     Text("Choose any", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 10.dp).padding(bottom = 2.dp))

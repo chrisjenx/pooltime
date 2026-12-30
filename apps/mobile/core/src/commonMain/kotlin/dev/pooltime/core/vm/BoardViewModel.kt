@@ -23,6 +23,7 @@ import dev.pooltime.core.board.readsWhen
 import dev.pooltime.core.prompt.PromptStep
 import dev.pooltime.core.prompt.Prompts
 import dev.pooltime.core.prompt.SessionPrompts
+import dev.pooltime.core.markdown.withoutMarks
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.Link
@@ -106,6 +107,8 @@ data class BoardUi(
     val unread: Int = 0,
     /** The sessions the fleet lists: an asker among them is a link. */
     val sessions: Set<String> = emptySet(),
+    /** The session that asks [current], when the fleet lists it: what the question links to is on its machine. */
+    val asker: FleetSession? = null,
     val machine: String = "",
     /** The last answer to a permission prompt that a session took, for a while. */
     val taken: PromptAt? = null,
@@ -271,7 +274,7 @@ class BoardViewModel(
         if (noticeOf?.let(next::open) != null) notice = null
         gone?.takeIf { left == null && answers.of(key).value.notices.none { n -> n.question == it.id } }?.let {
             noticeOf = it.id
-            notice = "No longer asked: ${it.asked}"
+            notice = "No longer asked: ${withoutMarks(it.asked)}"
         }
         if (shown != null && now.none { it.id == shown.id }) selected = left?.id ?: after(shown.id, order)
     }
@@ -339,6 +342,7 @@ class BoardViewModel(
             notice = answers.of(key).value.notices.firstOrNull()?.let(::noticeLine) ?: notice,
             unread = board?.unread?.size ?: 0,
             sessions = snap?.let(::listed).orEmpty().mapTo(HashSet()) { it.sessionId },
+            asker = current?.question?.from?.session?.takeIf { it.isNotBlank() }?.let { id -> snap?.let(::listed).orEmpty().let { all -> all.firstOrNull { it.sessionId == id } ?: all.firstOrNull { it.jobId == id || id in it.otherIds } } },
             machine = session?.machine.orEmpty(),
             taken = snap?.let(::listed).orEmpty().filter { it.sessionId in managed }
                 .mapNotNull { s -> prompts?.of(s.sessionId)?.value?.takeIf { it.taken != null }?.let { PromptAt(s, it) } }.maxByOrNull { it.prompts.taken!!.at },

@@ -2,6 +2,8 @@ package dev.pooltime.ui.screens
 
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarResult
+import dev.pooltime.core.board.FileAt
+import dev.pooltime.core.board.questionFile
 import dev.pooltime.core.outbox.Why
 import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.outbox.stuck
@@ -206,7 +208,7 @@ const val OFFLINE_BANNER = "offline-banner"
 fun SessionDetailScreen(
     sessionId: String,
     onBack: () -> Unit,
-    onOpenFile: (machine: String, path: String) -> Unit,
+    onOpenFile: (machine: String, path: String, session: String) -> Unit,
     onOpenPort: (machine: String, port: Int) -> Unit = { _, _ -> },
     onOpenSession: (sessionId: String) -> Unit = {},
 ) {
@@ -307,23 +309,29 @@ fun SessionDetailScreen(
     }
     // A file reference opens on the session's machine: absolute, `~/…` (the machine's home) or
     // relative to the session's folder.
-    val links = remember(s?.machine, s?.cwd, s?.projectDir) {
-        LinkHandler { t ->
-            if (t.startsWith(FILE_LINK)) {
-                val machine = s?.machine ?: return@LinkHandler
-                val path = resolveFilePath(t.removePrefix(FILE_LINK), s.cwd.ifEmpty { s.projectDir })
-                if (path == null) {
-                    scope.launch { snackbar.showSnackbar("Can't tell which folder ${t.removePrefix(FILE_LINK)} is in") }
-                    return@LinkHandler
-                }
-                // The composer lets go of the focus, so coming back never raises the keyboard by itself.
-                focus.leave()
-                forYou.focus.leave()
-                onOpenFile(machine, path)
-            } else {
-                webLink(t)?.let { runCatching { uri.openUri(it) } }
+    fun linksTo(find: (ref: String) -> FileAt?) = LinkHandler { t ->
+        if (t.startsWith(FILE_LINK)) {
+            if (s == null) return@LinkHandler
+            val file = find(t.removePrefix(FILE_LINK))
+            if (file == null) {
+                scope.launch { snackbar.showSnackbar("Can't tell which folder ${t.removePrefix(FILE_LINK)} is in") }
+                return@LinkHandler
             }
+            // The composer lets go of the focus, so coming back never raises the keyboard by itself.
+            focus.leave()
+            forYou.focus.leave()
+            onOpenFile(file.machine, file.path, file.session)
+        } else {
+            webLink(t)?.let { runCatching { uri.openUri(it) } }
         }
+    }
+    val links = remember(s?.machine, s?.cwd, s?.projectDir) {
+        linksTo { ref -> s?.let { its -> resolveFilePath(ref, its.cwd.ifEmpty { its.projectDir })?.let { FileAt(its.machine, it, sessionId) } } }
+    }
+    // One in a question that another session asks is on that one's machine.
+    val asker = board.asker
+    val questionLinks = remember(links, s?.board?.path, asker?.sessionId, asker?.machine, asker?.cwd, asker?.projectDir) {
+        if (asker == null) links else linksTo { ref -> s?.let { questionFile(ref, it, asker) } }
     }
     fun fieldValue(): TextFieldValue {
         val len = ui.reply.length
@@ -376,7 +384,7 @@ fun SessionDetailScreen(
                 onOpen = if (machine != null && path != null) {
                     {
                         openTag = null
-                        resolveFilePath(path, s.cwd.ifEmpty { s.projectDir })?.let { onOpenFile(machine, it) }
+                        resolveFilePath(path, s.cwd.ifEmpty { s.projectDir })?.let { onOpenFile(machine, it, sessionId) }
                     }
                 } else null,
                 onDismiss = { openTag = null },
@@ -670,7 +678,7 @@ fun SessionDetailScreen(
         SideEffect { under = covered }
         if (questions && s != null) {
             if (forYou.wide) QuestionsPane(board, boardVm, forYou, Modifier.padding(pad))
-            else QuestionScreen(board, boardVm, forYou, links, openPath, onOpenSession, boardDesk, typing, dialog, Modifier.padding(pad)) { if (givesWay) bars() }
+            else QuestionScreen(board, boardVm, forYou, questionLinks, openPath, onOpenSession, boardDesk, typing, dialog, Modifier.padding(pad)) { if (givesWay) bars() }
             return@Scaffold
         }
         if (s == null) {
@@ -725,7 +733,7 @@ fun SessionDetailScreen(
                 if (forYou.chatBeside || dialog) {
                     TabletopSplit(normal = { screen(true, SessionPart.Chat) }, top = { screen(false, SessionPart.Chat) }, bottom = { composerForYou(Modifier.fillMaxSize()) })
                 } else {
-                    val question: @Composable (Boolean) -> Unit = { QuestionPane(board, boardVm, forYou, links, openPath, onOpenSession, boardDesk, typing) { if (it) answersBox(false, false) } }
+                    val question: @Composable (Boolean) -> Unit = { QuestionPane(board, boardVm, forYou, questionLinks, openPath, onOpenSession, boardDesk, typing) { if (it) answersBox(false, false) } }
                     TabletopSplit(normal = { question(true) }, top = { question(false) }, bottom = { answersBox(false, true) })
                 }
             },

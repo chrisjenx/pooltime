@@ -79,6 +79,7 @@ import dev.pooltime.core.board.Unsent
 import dev.pooltime.core.board.quoted
 import dev.pooltime.core.board.slow
 import dev.pooltime.core.board.standLine
+import dev.pooltime.core.markdown.withoutMarks
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.vm.BoardItem
 import dev.pooltime.core.vm.BoardUi
@@ -164,7 +165,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
     // Under a picture the field shows once asked for: the picture needs the room.
     var writing by key(viewer) { rememberSaveable { mutableStateOf(!viewer) } }
     if (viewer && hidden) {
-        FoldedRow("${ui.name} is asking", q.text, "Show the answers") { hidden = false }
+        FoldedRow("${ui.name} is asking", withoutMarks(q.text), "Show the answers") { hidden = false }
         return
     }
     if (viewer && !typing) {
@@ -196,7 +197,7 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
         verticalArrangement = Arrangement.spacedBy(Spacing.s),
     ) {
         if (viewer && !typing) {
-            Text(q.text, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = Spacing.xxs))
+            Text(remember(q) { withoutMarks(q.text) }, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = Spacing.xxs))
         }
         if (given != null) {
             // It came back, or is asked for still: why, and the same answer again. Nothing typed is gone.

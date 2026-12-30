@@ -10,8 +10,14 @@ sealed interface Route {
 
     @Serializable data class Session(val id: String) : Route
 
-    /** A file on [machine], opened from [session]'s transcript (empty when not known): the agent also opens what that session names. */
-    @Serializable data class File(val machine: String, val path: String, val session: String = "") : Route
+    /**
+     * A file on [machine], opened from [session]'s transcript (empty when not known): the agent also
+     * opens what that session names. [over]: the session on screen, where that is another one.
+     */
+    @Serializable data class File(val machine: String, val path: String, val session: String = "", val over: String = "") : Route {
+        /** The session it was opened over. */
+        val from: String get() = over.ifEmpty { session }
+    }
 
     /** [machine]'s [port] in the in-app browser, through port tunnels, opened from [session]. */
     @Serializable data class Browser(val machine: String, val session: String, val port: Int) : Route

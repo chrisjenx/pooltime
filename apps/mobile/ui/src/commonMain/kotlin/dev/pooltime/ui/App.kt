@@ -311,15 +311,15 @@ private fun Main() {
             SessionDetailScreen(
                 r.id,
                 onBack = ::back,
-                onOpenFile = { machine, path -> go(Route.File(machine, path, r.id)) },
+                onOpenFile = { machine, path, session -> go(Route.File(machine, path, session, over = if (session == r.id) "" else r.id)) },
                 onOpenPort = { machine, port -> go(Route.Browser(machine, r.id, port)) },
                 onOpenSession = { nav = nav.openSessionFrom(it) },
             )
         }
         // Full screen: a page wants the whole width.
         entry<Route.Browser> { r -> BrowserScreen(r.machine, r.session, r.port, onBack = ::back) }
-        entry<Route.File>(metadata = { r -> if (r.session in boards) emptyMap() else Panes.file }) { r ->
-            FileViewerScreen(r.machine, r.path, r.session, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it, r.session)) })
+        entry<Route.File>(metadata = { r -> if (r.from in boards) emptyMap() else Panes.file }) { r ->
+            FileViewerScreen(r.machine, r.path, r.session, onBack = ::back, onOpenFile = { go(r.copy(path = it)) })
         }
         entry<Route.NewSession> {
             NewSessionScreen(onClose = ::back, onStarted = { started ->
