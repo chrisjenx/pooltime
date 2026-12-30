@@ -93,7 +93,7 @@ mod tests {
     use serde_json::{json, Value};
 
     const URL: &str = "http://127.0.0.1:3460";
-    const NEWEST: &str = "Piping a key's value";
+    const NEWEST: &str = "pooltime agent set --fleet-login";
 
     fn edit(dir: &Path, f: impl FnOnce(&mut Value)) {
         let file = dir.join("settings.json");
@@ -104,8 +104,8 @@ mod tests {
 
     fn drop_newest(dir: &Path) {
         edit(dir, |v| {
-            let l = v["autoMode"]["allow"].as_array_mut().unwrap();
-            l.retain(|r| !r.as_str().unwrap().starts_with(NEWEST));
+            let l = v["autoMode"]["soft_deny"].as_array_mut().unwrap();
+            l.retain(|r| !r.as_str().unwrap().contains(NEWEST));
         });
     }
 

@@ -1,5 +1,8 @@
 package dev.pooltime.ui.components
 
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -65,7 +68,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.PrTone
-import dev.pooltime.core.sessions.processAlive
+import dev.pooltime.core.sessions.exited
 import dev.pooltime.core.sessions.pulses
 import dev.pooltime.ui.platform.reduceMotion
 import androidx.compose.ui.draw.drawBehind
@@ -130,8 +133,7 @@ fun StateGlyph(s: FleetSession, modifier: Modifier = Modifier, size: Int = 12) {
     // Working now (a turn, or work it started): a ring grows out of the dot and fades, like a ping,
     // so a running session stands out in the list. Still for idle, scheduled, waiting and finished.
     val live = pulses(s) && !reduceMotion()
-    val exited = !processAlive(s) && stateGroup(s) != Group.NeedsInput
-    val fill = if (exited) color.copy(alpha = 0.35f) else color
+    val fill = if (exited(s)) color.copy(alpha = 0.35f) else color
     if (!live) {
         Box(modifier.size(size.dp).clip(CircleShape).background(fill).semantics { stateDescription = "still" })
         return
@@ -234,6 +236,9 @@ fun CenteredMessage(
     action: String? = null,
     onAction: (() -> Unit)? = null,
     loading: Boolean = false,
+    /** A second, quieter thing to do. */
+    other: String? = null,
+    onOther: (() -> Unit)? = null,
 ) {
     // Scrolls when the space is short (landscape with the keyboard up, large fonts), centred otherwise.
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -257,6 +262,7 @@ fun CenteredMessage(
                 Spacer(Modifier.height(Spacing.xl))
                 Button(onClick = onAction) { Text(action) }
             }
+            if (other != null && onOther != null) TextButton(onClick = onOther) { Text(other) }
         }
     }
 }
@@ -287,15 +293,18 @@ const val UPDATE_BAR = "update-bar"
  */
 @Composable
 fun UpdateBar(p: UpdateProblem, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
-    val color = LocalStatusColors.current.needsInput
-    val said = @Composable { m: Modifier ->
-        Column(m) {
-            Text(p.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-            Text(p.body, style = MaterialTheme.typography.bodySmall)
-        }
+    ActionBar(LocalStatusColors.current.needsInput, modifier.testTag(UPDATE_BAR), action = "Dismiss", onAction = onDismiss) {
+        Text(p.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        Text(p.body, style = MaterialTheme.typography.bodySmall)
     }
-    val dismiss = @Composable { m: Modifier -> TextButton(onClick = onDismiss, m) { Text("Dismiss", maxLines = 1) } }
-    Surface(color = color.copy(alpha = 0.12f), contentColor = color, modifier = modifier.fillMaxWidth().testTag(UPDATE_BAR)) {
+}
+
+/** A bar over a list, in [color], with one button: beside the text, or under it where a large font leaves few words to a line. */
+@Composable
+fun ActionBar(color: Color, modifier: Modifier = Modifier, action: String, onAction: () -> Unit, text: @Composable () -> Unit) {
+    val said = @Composable { m: Modifier -> Column(m) { text() } }
+    val dismiss = @Composable { m: Modifier -> TextButton(onClick = onAction, m) { Text(action, maxLines = 1) } }
+    Surface(color = color.copy(alpha = 0.12f), contentColor = color, modifier = modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.padding(start = Spacing.edge, end = Spacing.xs).padding(vertical = Spacing.xs)) {
             if (maxWidth / LocalDensity.current.fontScale < 260.dp) {
                 Column {
@@ -315,6 +324,9 @@ fun UpdateBar(p: UpdateProblem, onDismiss: () -> Unit, modifier: Modifier = Modi
 /** Test tags: the bar of a session with a flag, and its text (as a row's in the list). */
 const val NEEDS_YOU_BAR = "needs-you-bar"
 const val FLAG_TEXT = "flag-text"
+
+/** The line of a row that says which session has its question. */
+const val WITH_TEXT = "with-text"
 
 /**
  * What the session needs its owner to do, in full, under the title: the words of the push that was
@@ -462,7 +474,7 @@ fun DetailPlaceholder(text: String) {
 }
 
 /**
- * The height of a top app bar whose title has [lines] lines (a title and a subtitle): Material's
+ * The height of a top app bar whose title has [lines] lines (a title and its subtitle's): Material's
  * 64 dp (48 dp when [compact], while typing, D52) or what the text needs plus a margin, whichever is
  * taller. Material's bar grows to fit a taller title on its own, but then the lines touch its edges
  * and the content below; this keeps a margin at large font scales.
@@ -471,7 +483,7 @@ fun DetailPlaceholder(text: String) {
 fun barHeight(lines: Int = 2, compact: Boolean = false): Dp {
     val t = MaterialTheme.typography
     val need = with(LocalDensity.current) {
-        lineHeightDp(t.titleLarge) + (if (lines > 1) lineHeightDp(t.labelMedium) + Spacing.xs else 0.dp)
+        lineHeightDp(t.titleLarge) + (if (lines > 1) lineHeightDp(t.labelMedium) * (lines - 1) + Spacing.xs else 0.dp)
     } + Spacing.l
     val base = if (compact) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight
     return max(base, need)
@@ -485,16 +497,32 @@ private fun Density.lineHeightDp(style: TextStyle): Dp = style.fontSize.toDp() *
 
 /** A top bar title with an optional one-line subtitle; both ellipsize rather than wrap. */
 @Composable
-fun BarTitle(title: String, subtitle: String? = null, subtitleColor: Color = Color.Unspecified) {
+fun BarTitle(title: String, subtitle: String? = null, subtitleColor: Color = Color.Unspecified) =
+    BarTitle(title, AnnotatedString(subtitle.orEmpty()), subtitleColor)
+
+/** The same with a styled subtitle of up to [subtitleLines] lines, and dots under the [underlined] part of it: it can be tapped. */
+@Composable
+fun BarTitle(title: String, subtitle: AnnotatedString, subtitleColor: Color = Color.Unspecified, underlined: IntRange? = null, subtitleLines: Int = 1) {
+    val color = if (subtitleColor == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else subtitleColor
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     Column {
         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (!subtitle.isNullOrEmpty()) {
+        if (subtitle.isNotEmpty()) {
             Text(
                 subtitle,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (subtitleColor == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else subtitleColor,
-                maxLines = 1,
+                color = color,
+                maxLines = subtitleLines,
                 overflow = TextOverflow.Ellipsis,
+                onTextLayout = { layout = it },
+                modifier = Modifier.drawBehind {
+                    val l = layout ?: return@drawBehind
+                    val part = underlined?.takeIf { it.last < l.layoutInput.text.length && l.getLineForOffset(it.last) == 0 } ?: return@drawBehind
+                    val end = l.getBoundingBox(part.last).right.coerceAtMost(size.width)
+                    val y = l.getLineBaseline(0) + 3.dp.toPx()
+                    val dot = 1.dp.toPx()
+                    drawLine(color, Offset(l.getBoundingBox(part.first).left, y), Offset(end, y), dot, pathEffect = PathEffect.dashPathEffect(floatArrayOf(dot, 2 * dot)))
+                },
             )
         }
     }

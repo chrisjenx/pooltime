@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 
 use crate::config::Paths;
 use crate::fleet::onboard::{self, FleetApi, Outcome, Plan, SetupScript, Ssh};
-use crate::fleet::proto::{FleetSession, MachineInfo, Snapshot};
+use crate::fleet::proto::{FleetSession, MachineInfo, PromptCount, Snapshot};
 use crate::fleet::retry::refused;
 use crate::fleet::server::moves::MoveRecord;
 use crate::fleet::setup::{self, SetupOptions};
@@ -36,6 +36,29 @@ pub enum FleetCmd {
     /// still on an older one). A busy session is restarted when its work ends. Machines do this
     /// for idle sessions by themselves; this is for sooner. Any joined view may.
     Respawn(RespawnArgs),
+    /// Call a joined machine something else. Its sessions, their pins, tags and schedules, its
+    /// settings and its sign-in stay; nothing runs on the machine by hand. Refused while a
+    /// session moves to or from it. Needs a joined admin view.
+    RenameMachine {
+        /// The machine's name now.
+        machine: String,
+        /// Its new one.
+        name: String,
+    },
+    /// Which kinds of permission prompts came up in each project, how often, and how often you
+    /// allowed or denied them from a view. Counted are the tool, bare words and option names,
+    /// never a value. Any joined view may.
+    Prompts(PromptsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PromptsArgs {
+    /// Only this project, as the list names it (`owner/repo`), and what is in folders of it.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// As JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -112,9 +135,9 @@ pub struct OnboardArgs {
     /// Claude settings, memory and MCP servers through the fleet server).
     #[arg(long)]
     pub no_share: bool,
-    /// Leave secrets delivery off (by default every machine but a `light` one gets the fleet
-    /// server's secrets in the profile it serves), and the fleet server's Bitwarden login with
-    /// it (`fleet_login = false` in agent.toml).
+    /// Leave the fleet's secrets off, without asking: its Bitwarden login (`fleet_login = false`
+    /// in agent.toml) and its secrets in the profile the machine serves. By default setup on a
+    /// Mac asks.
     #[arg(long)]
     pub no_secrets: bool,
     /// Check, and print the setup script that would run (without its join code); change
@@ -125,6 +148,61 @@ pub struct OnboardArgs {
     /// system trust this view's).
     #[arg(long, value_name = "URL")]
     pub server_url: Option<String>,
+}
+
+async fn prompts(paths: &Paths, args: PromptsArgs) -> anyhow::Result<i32> {
+    let client = Client::new(&ViewConfig::load(&paths.fleet_dir())?)?;
+    let mut all = client
+        .prompt_counts()
+        .await
+        .map_err(|e| match refused(&e) {
+            Some(r) if r.status.as_u16() == 404 => {
+                anyhow::anyhow!(
+                    "the fleet server is too old to count permission prompts: update it"
+                )
+            }
+            _ => e,
+        })?;
+    if let Some(p) = &args.project {
+        let (p, below) = (p.to_lowercase(), format!("{}/", p.to_lowercase()));
+        let its = |of: &str| of == p || of.starts_with(&below);
+        all.counts.retain(|c| its(&c.project.to_lowercase()));
+    }
+    match args.json {
+        true => println!("{}", serde_json::to_string_pretty(&all)?),
+        false => print!("{}", prompts_text(&all.counts)),
+    }
+    Ok(0)
+}
+
+/// The counts as they are printed, by project.
+fn prompts_text(all: &[PromptCount]) -> String {
+    if all.is_empty() {
+        return "No permission prompt was counted yet.\n".into();
+    }
+    let mut out = String::new();
+    let mut project = None;
+    for c in all {
+        if project != Some(&c.project) {
+            let gap = if project.is_some() { "\n" } else { "" };
+            out += &format!("{gap}{}\n  asked  allowed  denied\n", c.project);
+            project = Some(&c.project);
+        }
+        let words = c.kind.words.join(if c.kind.several() { "; " } else { " " });
+        let what = format!("{} {words}", c.kind.tool);
+        out += &format!(
+            "  {:>5}  {:>7}  {:>6}  {}\n",
+            c.asked,
+            c.allowed,
+            c.denied,
+            what.trim_end()
+        );
+        if !c.kind.why.is_empty() {
+            let why: Vec<_> = c.kind.why.iter().map(|w| w.says()).collect();
+            out += &format!("{:26}no kind: {}\n", "", why.join(", "));
+        }
+    }
+    out + "\nAllowed and denied are answers from a view. The rest was answered in the session, or not at all.\n"
 }
 
 /// The machine name `target` suggests: its host, up to the first dot (an IP address whole).
@@ -207,6 +285,8 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
         FleetCmd::Update(args) => update(paths, args).await,
         FleetCmd::Move(args) => move_session(paths, args).await,
         FleetCmd::Respawn(args) => respawn(paths, args).await,
+        FleetCmd::RenameMachine { machine, name } => rename_machine(paths, &machine, &name).await,
+        FleetCmd::Prompts(args) => prompts(paths, args).await,
         FleetCmd::Onboard(args) => {
             let cfg = ViewConfig::load(&paths.fleet_dir())?;
             let system = cfg.trust == Trust::System;
@@ -557,6 +637,37 @@ fn unchecked(snap: &Snapshot) -> Vec<&str> {
     };
     let unknown = snap.machines.iter().filter(|m| !known(m));
     unknown.map(|m| m.name.as_str()).collect()
+}
+
+async fn rename_machine(paths: &Paths, machine: &str, name: &str) -> anyhow::Result<i32> {
+    let cfg = ViewConfig::load(&paths.fleet_dir())?;
+    let client = Client::new(&cfg)?;
+    let left = match client.rename_machine(machine, name).await {
+        Ok(left) => left,
+        Err(e) => {
+            let why = refusal(&e);
+            match refused(&e).map(|r| r.status.as_u16()) {
+                // A server that knows the route names the machine it doesn't know.
+                Some(404) if !why.contains(machine) => println!(
+                    "the fleet server can't rename a machine yet: update it first (`pooltime fleet update`)"
+                ),
+                Some(403) => println!(
+                    "this view ({}) isn't an admin of the fleet server: there, `pooltime server promote {}`",
+                    cfg.name, cfg.name
+                ),
+                _ => println!("not renamed: {why}"),
+            }
+            return Ok(1);
+        }
+    };
+    println!(
+        "{machine} is {name} now, for the whole fleet. Its agent takes the name over by itself and \
+         restarts at a quiet moment; sessions keep running."
+    );
+    for l in left {
+        println!("- {l}");
+    }
+    Ok(0)
 }
 
 async fn respawn(paths: &Paths, args: RespawnArgs) -> anyhow::Result<i32> {
@@ -1231,5 +1342,39 @@ mod tests {
             .collect();
         assert_eq!(ids, ["s1"]);
         assert_eq!(unchecked(&snap), ["old", "off"]);
+    }
+
+    #[test]
+    fn counts_of_prompts_are_listed_by_project_with_why_one_is_no_kind() {
+        use crate::fleet::prompt_kind::{Kind, Why};
+        let count = |project: &str, words: &[&str], why: &[Why], asked| PromptCount {
+            project: project.into(),
+            kind: Kind {
+                tool: "Bash".into(),
+                words: words.iter().map(|w| (*w).to_owned()).collect(),
+                why: why.iter().copied().collect(),
+            },
+            asked,
+            allowed: 2,
+            ..Default::default()
+        };
+        let several = [Why::SeveralCommands, Why::ShellExpansion];
+        let text = prompts_text(&[
+            count("acme/books", &["make", "check"], &[], 3),
+            count("acme/shop", &["cd", "git status", "for"], &several, 12),
+        ]);
+        let want = "acme/books
+  asked  allowed  denied
+      3        2       0  Bash make check
+
+acme/shop
+  asked  allowed  denied
+     12        2       0  Bash cd; git status; for
+                          no kind: more than one command, the shell fills something in ($ or `)
+
+Allowed and denied are answers from a view. The rest was answered in the session, or not at all.
+";
+        assert_eq!(text, want);
+        assert_eq!(prompts_text(&[]), "No permission prompt was counted yet.\n");
     }
 }

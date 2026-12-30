@@ -246,6 +246,8 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
         anyhow::bail!("that is not a session id");
     }
     let session = profiles.canonical(&start.session).await;
+    // Whoever opens it is to see what it asks.
+    profiles.prompts().let_go(&session, true);
     refuse_moving(&[&start.session, &session])?;
     let (info, p) = profiles.session(&session).await?;
     // A view may name it by its job; the move marks it by its session id.
@@ -590,10 +592,7 @@ mod tests {
     /// of taking it for the machine's refusal.
     #[tokio::test]
     async fn a_failed_dial_back_is_not_a_refusal() {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = crate::test_ports::reserve();
         let dialer = Dialer::new(
             &format!("https://127.0.0.1:{port}"),
             crate::fleet::tls::Trust::System,
@@ -726,6 +725,33 @@ mod tests {
         assert_eq!(p.id, "claude-a");
         let e = set.session("cccc3333").await.unwrap_err();
         assert!(e.to_string().contains("unknown session"), "{e}");
+    }
+
+    /// Whoever opens the session is to see what a subagent of it asks, which a hook hides. One that it
+    /// shows anyway stays answerable from a view.
+    #[tokio::test]
+    async fn a_view_that_opens_a_session_gets_its_hidden_prompts() {
+        let fp = FakeProfiles::new(&[".claude-a"]);
+        let cwd = fp.root().to_string_lossy().into_owned();
+        let sid = "a77ac411-0000-0000-0000-000000000001";
+        fp.sessions(0, &[("a77ac411", sid, &cwd)]);
+        let set = fp.set();
+        for (session, unseen) in [(sid, true), (sid, false), ("another", true)] {
+            set.prompts().hold(session, unseen);
+        }
+        let start = Start {
+            session: sid.into(),
+            cols: 80,
+            rows: 24,
+            view: ViewTerm {
+                term: "xterm".into(),
+                ..ViewTerm::default()
+            },
+        };
+        let open = spawn(&set, &start).await;
+        assert!(open.is_ok(), "{:?}", open.err());
+        assert_eq!(set.prompts().list(sid).len(), 1);
+        assert_eq!(set.prompts().list("another").len(), 1);
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ mod connect;
 mod fable_cache;
 pub mod mcp;
 pub mod mcp_oauth;
-mod pins;
+pub(crate) mod pins;
 mod profile;
 pub mod remote;
 pub mod repo_statusline;

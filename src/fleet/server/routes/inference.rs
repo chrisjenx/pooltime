@@ -2,7 +2,9 @@
 //! ([`crate::fleet::agent::inference`]) over the fleet server's TLS, made on the pool's own router
 //! in-process, or, for a standalone `pooltime server run`, sent to the pool on its own host over
 //! loopback (or to a pool over https: never plain HTTP across the network; see
-//! [`crate::fleet::server::local_pool`]). Only machine tokens pass. The pool sees the request as Claude Code sent it: the
+//! [`crate::fleet::server::local_pool`]). Only machine tokens pass, and client keys
+//! ([`crate::client_keys`]): a program outside the fleet that presents a live one, as Claude Code
+//! sends any API key, reaches the same paths, and the pool names the key in the journal. The pool sees the request as Claude Code sent it: the
 //! key Claude Code presented (the machine's own pool key) goes back into `Authorization`, so the
 //! pool's own key check names the machine in the journal exactly as for a direct call. Bodies
 //! stream both ways; dropping the response (the agent's caller went away) drops the pool's
@@ -15,8 +17,10 @@ use axum::routing::any;
 use axum::Router;
 
 use super::{authorize, ApiError, Shared};
+use crate::client_keys;
 use crate::fleet::proto::{ACKS_HEADER, CLIENT_AUTH_HEADER, INFERENCE_PATH, VERSION_HEADER};
 use crate::fleet::server::auth::Role;
+use crate::server::auth::{client_key_refused, presented_client_key};
 
 pub(super) fn routes() -> Router<Shared> {
     // The pool reads and limits the body itself (64 MiB, compressed bodies inflated): no
@@ -75,7 +79,20 @@ async fn relay(
     Path(rest): Path<String>,
     req: Request,
 ) -> Result<Response, ApiError> {
-    authorize(&state, req.headers(), Role::Machine)?;
+    // A machine's own token first: its Claude Code may present a client key of its own.
+    let client_key = match authorize(&state, req.headers(), Role::Machine) {
+        Ok(_) => None,
+        Err(refused) => {
+            let Some(key) = presented_client_key(req.headers()).map(str::to_owned) else {
+                return Err(refused);
+            };
+            let home = state.settings.keys_home.as_deref();
+            if home.and_then(|h| client_keys::owner(h, &key)).is_none() {
+                return Ok(client_key_refused());
+            }
+            Some(key)
+        }
+    };
     let in_process = state.pool.get();
     if in_process.is_none() && state.settings.local_pool.is_none() {
         return Err(ApiError::new(
@@ -104,7 +121,9 @@ async fn relay(
         .strip_prefix(INFERENCE_PATH)
         .and_then(|p| p.strip_prefix('/'))
         .unwrap_or_default();
-    if raw != rest || !relay_allowed(req.method(), &rest) {
+    // The pool's health (its accounts, version) is for machines.
+    let open = relay_allowed(req.method(), &rest) && !(client_key.is_some() && rest == "health");
+    if raw != rest || !open {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             format!("{} /{raw} is not relayed to the pool", req.method()),
@@ -113,15 +132,25 @@ async fn relay(
     let query_str = req.uri().query().map(str::to_owned);
     let (parts, body) = req.into_parts();
     let mut headers = parts.headers;
-    // The fleet's own headers stay here.
+    // The fleet's own headers stay here. A client key goes on alone, for the pool to check again.
     headers.remove(header::AUTHORIZATION);
+    let client_auth = headers.remove(CLIENT_AUTH_HEADER);
+    match client_key {
+        Some(key) => {
+            let key = HeaderValue::from_str(&key)
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "bad key"))?;
+            headers.insert("x-api-key", key);
+        }
+        None => {
+            if let Some(client) = client_auth {
+                headers.insert(header::AUTHORIZATION, client);
+            }
+        }
+    }
     headers.remove(VERSION_HEADER);
     headers.remove(ACKS_HEADER);
     headers.remove(header::ORIGIN);
     headers.remove(header::HOST);
-    if let Some(client) = headers.remove(CLIENT_AUTH_HEADER) {
-        headers.insert(header::AUTHORIZATION, client);
-    }
     let mut resp = match in_process {
         Some(pool) => {
             // A fresh request: this route's extensions (its path parameters) must not reach the
@@ -681,9 +710,7 @@ mod tests {
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         // The pool gone: a 502 the relay turns into Claude Code's retryable error.
         task.abort();
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_url = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
+        let closed_url = format!("http://127.0.0.1:{}", crate::test_ports::reserve());
         let (_d2, gone) = {
             let dir = tempfile::tempdir().unwrap();
             let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();

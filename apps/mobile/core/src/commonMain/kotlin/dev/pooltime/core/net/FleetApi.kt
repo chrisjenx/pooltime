@@ -1,6 +1,7 @@
 package dev.pooltime.core.net
 
 import io.ktor.http.fromHttpToGmtDate
+import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.ErrorBody
 import dev.pooltime.core.proto.FleetJson
@@ -11,6 +12,9 @@ import dev.pooltime.core.proto.MoveRequest
 import dev.pooltime.core.proto.MoveStarted
 import dev.pooltime.core.proto.PROTOCOL_VERSION
 import dev.pooltime.core.proto.PastedImage
+import dev.pooltime.core.proto.PermissionPrompt
+import dev.pooltime.core.proto.PromptAnswer
+import dev.pooltime.core.proto.PromptList
 import dev.pooltime.core.proto.RewindOutcome
 import dev.pooltime.core.proto.RewindPoints
 import dev.pooltime.core.proto.RewindRequest
@@ -56,6 +60,7 @@ import io.ktor.utils.io.readUTF8Line
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -65,8 +70,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** A file from a machine, and where it really is when the agent found it elsewhere than asked. */
-class FetchedFile(val bytes: ByteArray, val at: String?)
+/**
+ * A file from a machine, and where it really is when the agent found it elsewhere than asked. When
+ * only another machine had it, [machine] and the [session] there that it was read for.
+ */
+class FetchedFile(val bytes: ByteArray, val at: String?, val machine: String? = null, val session: String? = null)
 
 /** The fleet server's HTTP API as a view uses it (`src/fleet/view/client.rs`). */
 class FleetApi(
@@ -213,7 +221,7 @@ class FleetApi(
 
     /**
      * [file], and where the file really is when the agent found it elsewhere than [path] (a name in
-     * the session's folder that the session wrote in another one); older servers never say.
+     * the session's folder that the session wrote in another one, or on another machine); older servers never say.
      */
     suspend fun fileAt(machine: String, path: String, session: String = ""): FetchedFile = call {
         var tries = 0
@@ -230,8 +238,8 @@ class FleetApi(
             kotlinx.coroutines.delay(wait)
         }
         val ok = checked(resp)
-        val at = ok.headers[FILE_PATH_HEADER]?.let { runCatching { it.decodeURLPart() }.getOrNull() }?.takeIf { it.isNotBlank() }
-        FetchedFile(ok.readRawBytes(), at)
+        fun said(header: String) = ok.headers[header]?.let { runCatching { it.decodeURLPart() }.getOrNull() }?.takeIf { it.isNotBlank() }
+        FetchedFile(ok.readRawBytes(), said(FILE_PATH_HEADER), said(FILE_MACHINE_HEADER), said(FILE_SESSION_HEADER))
     }
 
     suspend fun dispatch(
@@ -277,17 +285,67 @@ class FleetApi(
             put("since", since)
         }.toString())
 
+    /** The owner saw the session's news ([dev.pooltime.core.proto.SessionNews]), up to the one told at [at]. */
+    suspend fun seeNews(sessionId: String, at: Long): CommandOutcome =
+        command("/sessions/${seg(sessionId)}/news", buildJsonObject { put("seen", at) }.toString())
+
     suspend fun rename(sessionId: String, name: String): CommandOutcome {
         require(name.isNotBlank()) { "a session name cannot be empty" }
         return command("/sessions/${seg(sessionId)}/rename", buildJsonObject { put("name", name.trim()) }.toString())
     }
 
-    suspend fun reply(sessionId: String, text: String, images: List<PastedImage> = emptyList()): CommandOutcome {
+    /**
+     * Send [text] as the session's next message. With [sendId], a server and machine that list
+     * [dev.pooltime.core.proto.Capability.REPLY_ONCE] deliver it once however often it is sent;
+     * [triedMsAgo] says how long ago it was first tried. [dialog] and [answers]: the open question
+     * it is for, and the answer to each of its questions ([text] is what older ones go by).
+     */
+    suspend fun reply(
+        sessionId: String,
+        text: String,
+        images: List<PastedImage> = emptyList(),
+        sendId: String? = null,
+        triedMsAgo: Long? = null,
+        dialog: String? = null,
+        answers: List<DialogAnswer>? = null,
+    ): CommandOutcome {
         require(text.isNotBlank()) { "a reply cannot be empty" }
         return command(
             "/sessions/${seg(sessionId)}/reply",
-            FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images)),
+            FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images, sendId, triedMsAgo, dialog, answers)),
         )
+    }
+
+    /**
+     * The permission prompts of the session that can be answered from here, the oldest first. No error
+     * of this says anything of what they ask.
+     */
+    suspend fun prompts(sessionId: String): List<PermissionPrompt> = call {
+        val resp = http.request {
+            fleet(HttpMethod.Get, "/sessions/${seg(sessionId)}/prompt")
+            timeout { requestTimeoutMillis = PROMPT_TIMEOUT }
+        }
+        decodeQuietly(checked(resp).bodyAsText(), PromptList.serializer()).prompts
+    }
+
+    /**
+     * Allow or deny (with [words], if any) exactly the prompt [id] with this [digest]. Returns only
+     * once the session took it; sent at most once, and when it fails without an answer the session
+     * may have it all the same. It isn't tried for long where there is no connection: it must not
+     * arrive when its owner has put the phone away.
+     */
+    suspend fun answerPrompt(sessionId: String, id: String, digest: String, allow: Boolean, words: String? = null) = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/sessions/${seg(sessionId)}/prompt")
+            timeout {
+                requestTimeoutMillis = COMMAND_TIMEOUT
+                connectTimeoutMillis = PROMPT_CONNECT_TIMEOUT
+            }
+            contentType(ContentType.Application.Json)
+            setBody(FleetJson.encodeToString(PromptAnswer.serializer(), PromptAnswer(id, digest, if (allow) "allow" else "deny", words.takeIf { !allow })))
+        }
+        // Anything but a plain yes is no yes.
+        if (!decodeQuietly(checked(resp).bodyAsText(), PromptTaken.serializer()).ok) throw ApiError.DecodeQuietly()
     }
 
     /**
@@ -606,7 +664,7 @@ class FleetApi(
 
     private suspend fun checked(resp: HttpResponse): HttpResponse {
         if (resp.status.isSuccess()) return resp
-        throw statusError(resp.status.value, errorText(resp))
+        throw statusError(resp.status.value, errorText(resp), errorCode(resp))
     }
 
     companion object {
@@ -624,11 +682,19 @@ class FleetApi(
          */
         const val REWIND_TIMEOUT = 10 * 60_000L
         const val SNAPSHOT_TIMEOUT = 15_000L
+
+        /** What a session asks is read on its machine: longer than an answer from the server itself. */
+        const val PROMPT_TIMEOUT = 30_000L
+        const val PROMPT_CONNECT_TIMEOUT = 5_000L
         const val EVENTS_IDLE_TIMEOUT = 45_000L
         const val STREAM_IDLE_TIMEOUT = 120_000L
         const val FILE_RETRIES = 3
         /** On a file, where the agent really found it when not where asked (percent-encoded). */
         const val FILE_PATH_HEADER = "x-pooltime-path"
+
+        /** On a file, the machine it came from when the one asked doesn't have it (percent-encoded). */
+        const val FILE_MACHINE_HEADER = "x-pooltime-machine"
+        const val FILE_SESSION_HEADER = "x-pooltime-session"
         const val TUNNEL_PING = 20_000L
 
         /** The websocket URL of an `https://` (or `http://`) one. */
@@ -680,17 +746,27 @@ class FleetApi(
             return parsed ?: anthropic ?: text.take(200).ifBlank { "HTTP ${resp.status.value}" }
         }
 
-        internal fun statusError(status: Int, msg: String): ApiError = when (status) {
+        /** The error's `code`, which stays the same whatever its text says. */
+        private suspend fun errorCode(resp: HttpResponse): String? =
+            runCatching { FleetJson.decodeFromString(ErrorBody.serializer(), resp.bodyAsText()).code }.getOrNull()
+
+        internal fun statusError(status: Int, msg: String, code: String? = null): ApiError = when (status) {
             401 -> ApiError.Unauthorized(msg)
             403 -> ApiError.Forbidden(msg)
             426 -> ApiError.VersionMismatch(msg)
-            else -> ApiError.Server(status, msg)
+            else -> ApiError.Server(status, msg, code)
         }
 
         internal fun <T> decode(text: String, s: kotlinx.serialization.KSerializer<T>): T = try {
             FleetJson.decodeFromString(s, text)
         } catch (e: Exception) {
             throw ApiError.Decode(e)
+        }
+
+        private fun <T> decodeQuietly(text: String, s: kotlinx.serialization.KSerializer<T>): T = try {
+            FleetJson.decodeFromString(s, text)
+        } catch (_: Exception) {
+            throw ApiError.DecodeQuietly()
         }
 
         fun mapNetworkError(e: Throwable): ApiError {
@@ -702,6 +778,9 @@ class FleetApi(
         }
     }
 }
+
+@Serializable
+private class PromptTaken(val ok: Boolean = false)
 
 @Serializable
 private data class JoinRequest(val code: String)
@@ -726,7 +805,15 @@ private data class DispatchRequest(
 )
 
 @Serializable
-private data class ReplyRequest(val text: String, val images: List<PastedImage>)
+private data class ReplyRequest(
+    val text: String,
+    val images: List<PastedImage>,
+    // Left out when null; older servers ignore them.
+    @SerialName("send_id") val sendId: String? = null,
+    @SerialName("tried_ms_ago") val triedMsAgo: Long? = null,
+    val dialog: String? = null,
+    val answers: List<DialogAnswer>? = null,
+)
 
 sealed interface TranscriptEvent {
     data class History(val page: TranscriptPage) : TranscriptEvent

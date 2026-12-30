@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Decisions kept, newest last.
-pub const MAX_DECISIONS: usize = 2_000;
+/// Decisions kept of each cleaner, newest last: a busy one must not push out another's.
+pub const MAX_DECISIONS: usize = 1_000;
 /// Pass summaries kept.
 pub const MAX_PASSES: usize = 500;
 /// Nothing older than this is kept.
@@ -179,15 +179,30 @@ impl Log {
         self.trim(now);
     }
 
-    /// Drop entries older than [`MAX_AGE_MS`], then the oldest beyond the count limits.
+    /// Drop entries older than [`MAX_AGE_MS`], then the oldest beyond the count limits. An older
+    /// pooltime wrote a line for each entry of a cache; those count like any other.
     pub fn trim(&mut self, now: u64) {
         let cutoff = now.saturating_sub(MAX_AGE_MS);
         self.decisions.retain(|d| d.at >= cutoff);
         self.passes.retain(|p| p.at >= cutoff);
         self.decisions.sort_by_key(|d| d.at);
         self.passes.sort_by_key(|p| p.at);
-        let extra = self.decisions.len().saturating_sub(MAX_DECISIONS);
-        self.decisions.drain(..extra);
+        let mut extra: BTreeMap<String, usize> = BTreeMap::new();
+        for d in &self.decisions {
+            *extra.entry(d.cleaner.clone()).or_default() += 1;
+        }
+        extra.retain(|_, n| {
+            *n = n.saturating_sub(MAX_DECISIONS);
+            *n > 0
+        });
+        // The oldest come first.
+        self.decisions.retain(|d| match extra.get_mut(&d.cleaner) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        });
         let extra = self.passes.len().saturating_sub(MAX_PASSES);
         self.passes.drain(..extra);
     }
@@ -359,6 +374,23 @@ mod tests {
             NOW - 10_000 + 5,
             "the oldest went first"
         );
+    }
+
+    #[test]
+    fn a_busy_cleaner_pushes_out_no_other_ones_lines() {
+        let mut log = Log::default();
+        let removed = d(NOW - 20 * 24 * 3600 * 1000, Action::Removed, "merged");
+        let cache = |i: u64| Decision {
+            cleaner: "caches".into(),
+            ..d(NOW - 10_000 + i, Action::Removed, "cache over 20 GB")
+        };
+        let mut all = vec![removed.clone()];
+        all.extend((0..3 * MAX_DECISIONS as u64).map(cache));
+        log.add(&all, PassSummary::of(NOW, false, None, &[]), NOW);
+        assert_eq!(log.decisions[0], removed);
+        assert_eq!(log.decisions.len(), MAX_DECISIONS + 1);
+        let newest = NOW - 10_000 + 3 * MAX_DECISIONS as u64 - 1;
+        assert_eq!(log.decisions.last().unwrap().at, newest);
     }
 
     #[test]

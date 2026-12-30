@@ -14,9 +14,11 @@ One Rust binary. `pooltime serve` is a tokio/axum daemon on `127.0.0.1:3460` tha
 | `GET /` | embedded dashboard (`web/`, compiled in) |
 | `POST /mcp` | MCP server (Streamable HTTP, its own token) |
 
-Every other CLI command is a thin client of the management API, except a few that work on files
-with no daemon (`logs`, `disconnect`, `statusline`, `import bro`, `doctor`, `secrets`, sign-in when
-no daemon runs).
+The CLI commands that show or change a running pool (`status`, `accounts`, `models`, `open`, bare
+`pooltime`, ...) are thin clients of the management API. Others are not: they work on files, the
+background service, releases or the fleet (`logs`, `disconnect`, `statusline`, `import bro`,
+`doctor`, `secrets`, `service`, `update`, `plugin`, `server`, `agent`, `view`, `fleet`, `ssh`,
+sign-in when no daemon runs).
 
 ## Module map (`src/`)
 
@@ -46,10 +48,14 @@ no daemon runs).
 | `fsutil.rs` | atomic writes, guarded read-modify-write, flock |
 | `logging.rs` | tracing setup, log pruning, request ids, header redaction, debug mode |
 | `errors.rs` | classified failure kinds (never upstream text) |
+| `fleet/` | fleet mode: `server/` (registry, placement, routes), `agent/` (the machine's side: reports, commands, moves, cleanup), `view/` (the `pooltime view` screen), `claude/` (reading and driving Claude Code), `proto.rs` (what they say to each other), `ssh/` and `tunnel/`; see [Fleet mode](fleet.md) |
 
 Outside `src/`: `web/` (dashboard), `harness/` (differential harness against bro; see
 [harness report](harness-report.md)), `tests/it/` (integration tests in one binary, in-process
-fake upstreams in `tests/support/`), `packaging/homebrew/`, `install.sh`.
+fake upstreams in `tests/support/`), `crates/` (the plugin protocol, the Slack plugin, release
+signing), `apps/mobile/` (the [phone app](mobile.md)), `plugins/` (pooltime's Claude Code plugin),
+`deploy/ansible/` ([fleet rollout](fleet-rollout.md)), `scripts/`, `packaging/homebrew/`,
+`install.sh`.
 
 ## Request flow (`POST /v1/messages`)
 
@@ -108,7 +114,7 @@ line each: worker `ready <version>` / `released` / `lingering`, supervisor `acti
    Drained, with every write on disk, it stays (`lingering`, for up to 12 hours) while its fleet
    server still carries ssh connections or port tunnels: spliced sockets of that process, which
    its exit would cut. It holds no fleet state by then (`Hosted::linger`), so the loops
-   that act for the fleet (moves, push, the assistant) never run twice. The supervisor kills a draining worker after 12 minutes, a
+   that act for the fleet (moves, push) never run twice. The supervisor kills a draining worker after 12 minutes, a
    lingering one after 12 hours more; a supervisor older than `lingering` ignores the line and
    keeps to the 12 minutes. `stop` ends it at once.
 4. On `released` (or after 10 s) the new worker gets `active`: it reloads account state from the

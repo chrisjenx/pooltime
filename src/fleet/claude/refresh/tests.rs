@@ -151,6 +151,26 @@ esac
         panic!("never happened: {:?}", self.pass(installed, idle).await);
     }
 
+    /// Passes until a session was respawned and its trial started; when that was. A session is
+    /// seen on the new version a moment before its trial starts, and on a slow machine a pass may
+    /// already end the trial: so none runs once a respawn is under way (it holds the slot until
+    /// its trial is there).
+    async fn on_trial(&self) -> u64 {
+        let dir = self.path("cfg");
+        let started = || auto().trials.get(&dir).map(|t| t.since);
+        for _ in 0..4000 {
+            let none_under_way = Slot::take().is_some();
+            if let Some(since) = started() {
+                return since;
+            }
+            if none_under_way {
+                self.pass(NOW, IDLE).await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no trial started");
+    }
+
     /// Passes for longer than a trial takes.
     async fn settle(&self, idle: Option<Duration>) {
         for _ in 0..12 {
@@ -332,14 +352,14 @@ async fn a_broken_release_stops_at_the_first_session() {
 #[tokio::test]
 async fn a_session_stopped_or_moved_during_its_trial_stops_nothing() {
     let f = Fake::with(12, 1);
-    f.until(NOW, IDLE, |i| i[0].version == NOW).await;
+    f.on_trial().await;
     f.cli().stop(&f.s[0].1).await.unwrap();
     f.row(0, "done", "idle", false);
     f.settle(IDLE).await;
     assert!(!auto().halted.contains_key(&f.path("cfg")));
 
     let f = Fake::with(13, 1);
-    f.until(NOW, IDLE, |i| i[0].version == NOW).await;
+    f.on_trial().await;
     super::super::lock::set_moving(f.sid(), "mini-2");
     f.row(0, "done", "idle", false);
     f.settle(IDLE).await;
@@ -356,15 +376,7 @@ async fn a_session_stopped_or_moved_during_its_trial_stops_nothing() {
 async fn the_next_session_waits_until_the_first_proved_good() {
     let f = Fake::with(9, 2);
     let new = |i: &[ClaudeInfo]| i.iter().filter(|c| c.version == NOW).count();
-    f.until(NOW, IDLE, |i| new(i) == 1).await;
-    // Its trial starts when its respawn ends, a moment after it is seen on the new version.
-    let dir = f.path("cfg");
-    let ended = loop {
-        if let Some(t) = auto().trials.get(&dir) {
-            break t.since;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    };
+    let ended = f.on_trial().await;
     f.until(NOW, IDLE, |i| new(i) == 2).await;
     assert!(crate::util::now_ms() - ended >= SETTLE_MS);
     assert_eq!(f.calls(), 2);

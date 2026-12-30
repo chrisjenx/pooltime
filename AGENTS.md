@@ -12,13 +12,16 @@ one local Anthropic-compatible endpoint for Claude Code. It replaces the pool in
 ```sh
 cargo build                                   # debug binary at target/debug/pooltime
 cargo test                                    # unit + integration tests (also the harness crate's unit tests)
+cargo nextest run                             # the same as CI runs them: a process per test, so none disturbs another
 cargo test --test it proxy_anthropic::        # one integration-test module (tests/it/proxy_anthropic.rs)
+claude plugin test plugins/pooltime           # the plugin's hooks module (needs Claude Code)
 cargo build --profile debugging               # full debug info for a debugger (dev builds keep line tables only)
 cargo run -q -p pooltime --bin pooltime -- --help
 ```
 
-Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib + bin) and
-`harness/`.
+Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib + bin),
+`harness/` and, under `crates/`, `pooltime-plugin` (the plugin protocol), `pooltime-plugin-slack` and
+`pooltime-release-sign`.
 
 ## Gates (all green before every commit)
 
@@ -26,23 +29,45 @@ Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib 
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-scripts/check-docs.sh                         # runs ```sh run doc blocks, checks every documented subcommand exists
+scripts/check-docs.sh                         # doc blocks tagged `sh run`, subcommands, links and anchors, config keys
 scripts/check-private-info.sh --staged        # no private IPs, home paths, emails, keys or private terms in added lines
 ```
 
-When you change proxy, streaming, routing or account-state behaviour, also run the differential
-harness against bro (needs `bun` and a bro-cli checkout; not part of CI), see `harness/README.md`:
+When you change proxy, streaming, routing or account-state behaviour and have a copy of the bro-cli
+branch that `harness/README.md` names (it is no longer public), also run the differential harness
+against bro (needs `bun`; not part of CI). Without that copy, say in the PR that it was not run:
 
 ```sh
 cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 ```
 
-When you change the Assistant's judge (its prompt, schema, seeded rules, stall detector or send
-rules), measure it with `scripts/assistant-backtest/` (see its README; needs the owner's transcripts
-and uses the subscription, so not part of CI).
+CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on Linux (arm64 and
+x86_64). macOS runs clippy, the docs check and the tests, for a pull request only some of them (next
+section).
 
-CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on macOS and Linux
-(arm64 and x86_64).
+### macOS in CI
+
+GitHub runs at most five macOS jobs at a time for the whole account, so they run only where they
+can find something:
+
+- **Open a pull request as a draft, mark it ready when the work is done, and merge once its checks
+  are green.** The Claude Code compat test (`claude-compat.yml`, only for changes to the parts it
+  tests) runs on Linux for a draft, and on macOS too once the pull request is ready. Going from
+  draft to ready starts it, so don't merge in the same step: a skipped macOS run looks like a
+  missing check, not a red one.
+- Changes that can't matter on macOS (docs, the phone app, a release's version bump) run the Rust
+  checks on Linux only; `scripts/ci-needs-macos.sh` has the list, and everything not on it runs on
+  macOS too.
+- For a pull request, macOS leaves out the tests of parts that are the same on every system (the
+  view's screens, push and the API translation, among others); Linux runs them. The
+  list is `profile.ci-macos` in `.config/nextest.toml`. Clippy leaves out the test code there. On
+  `main`, macOS runs every test and lints everything, so what only macOS shows in those parts comes
+  up there, before the release.
+- On `main`, a macOS check that still waits gives way to a newer merge's, and shows as cancelled;
+  the newer one tests both. Before merging the release pull request, see that the macOS check of the
+  newest commit on `main` that has one is green (a release or docs commit has none), and that the
+  last daily compat run passed. If that newest one shows as cancelled, re-run it: an older commit's
+  re-run can take its place in the queue.
 
 ### Leak check (this repository is public)
 
@@ -81,6 +106,8 @@ See [docs/architecture.md](docs/architecture.md) for the module map and request 
   alerts, account choice, model table.
 - `src/claude_code/`: Claude Code profile connect/disconnect, pins, status line, MCP registration.
 - `src/store/`: SQLite journal, timeline, usage history, retention.
+- `src/client_keys.rs`: named, inference-only keys for programs outside the fleet (`pooltime keys`,
+  the dashboard's Keys view), taken by `/v1/*` and by the fleet server's inference relay.
 - `src/fleet/launcher/`: what the agent's service starts; two versions side by side, a trial, and
   going back. `state.rs` decides (pure), its lines (`proto.rs`) must stay compatible: a launcher
   outlives many releases.
@@ -99,7 +126,7 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 
 ## Invariants (do not break)
 
-- Platforms: macOS arm64/x86_64, Linux x86_64/arm64 (musl release builds). No Windows code paths.
+- Platforms: macOS arm64 (no Intel Mac build), Linux x86_64/arm64 (musl release builds). No Windows code paths.
 - Binary/command `pooltime`. Data dir `~/.pooltime` (override `POOLTIME_HOME`), mode 0700;
   credentials, DB and config 0600.
 - Env overrides use the `POOLTIME_` prefix only; generic `PORT`/`HOST` are ignored.
@@ -150,15 +177,25 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 - Header-less 429 from Anthropic is passed through (`x-pool-upstream-rejected: 1`): no bench,
   no failover, no cross-provider hop.
 - Management API and MCP are local-key protected; `Host`/`Origin` must be `127.0.0.1:<port>` or
-  `localhost:<port>`; no CORS. The MCP token is never the management key. `/v1/*` refuses any
+  `localhost:<port>`, except for an `/api/*` call with no `Origin` that carries the remote admin key from an
+  allowed source; no CORS. The MCP token is never the management key. `/v1/*` refuses any
   `Origin` and (on a loopback bind) a non-loopback `Host`; the proxy key `connect` generates is
   enforced at once.
 - Import is read-only on bro's files and Keychain items.
 - Tests: `cargo test`; **no network** (fake upstreams on `127.0.0.1:0`, wiremock); tempdirs only,
   never the real `$HOME`, `~/.claude*`, `~/.bro` or `~/.claude-max-pool`.
-- Integration tests share one process: add a file as a `mod` in `tests/it/main.rs`; never mutate
-  the process environment (`std::env::set_var`), pass env to child `Command`s instead; spawn
-  children and pick free ports only through `tests/support/procs.rs`.
+- Integration tests share one process under `cargo test`: add a file as a `mod` in
+  `tests/it/main.rs`; never mutate the process environment (`std::env::set_var`), pass env to child
+  `Command`s instead.
+- Tests that don't fail now and then on a busy machine:
+  - A port nothing listens on comes from `procs::free_port()` (`crate::test_ports::reserve()` in
+    unit tests), never from a `bind("127.0.0.1:0")` that is closed: another test gets that one.
+  - Wait for what happens, not for a time: a child that waits for a file the test writes, a poll
+    until the state is there. Never assert that something took less than so many seconds.
+  - A test that needs a pipe to be seen closing runs in a process of its own
+    (`crate::test_support::alone`): on macOS another test's child can hold a copy of its end.
+  - No short marker (`xyz`, `r1`) in "does not contain" checks on text with random names or ids.
+  - Many cases that mostly wait run at once.
 - Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`,
   `~/.claude-*`) or bro's state while developing or testing; set `HOME`/`POOLTIME_HOME` to a temp
   dir for any manual run of `connect`, `setup` or `import`.
@@ -170,7 +207,7 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 
 ## UI changes
 
-For anything the user sees: the terminal view, the phone app, the Assistant.
+For anything the user sees: the terminal view, the phone app.
 
 1. **Before designing**, read [docs/ux-rules.md](docs/ux-rules.md) and look at the current screen.
 2. **Design first.** Role-play the user, draw every state (empty, long text, many items, failure, small and large
@@ -185,7 +222,18 @@ For anything the user sees: the terminal view, the phone app, the Assistant.
    `ux:check-missed` as well when the reviewer in step 4 had not found it. A look
    that brings no feedback is the signal: the owner keeps checking until the record is close to perfect, and only
    they decide when that stops.
+   One exception, which the owner decided: when the built screens match the pictures they approved but for small
+   differences, the project's assistant decides that it merges without another look. The session shows the
+   assistant the built pictures beside the approved ones and names every difference; the owner hears of them on
+   the assistant's list. Label it `ux:assistant`, not `ux:no-feedback`: the owner has not looked. Anything larger,
+   anything they never saw a picture of, or a project without an assistant: they look.
 6. **Feedback given twice becomes a test**, written as a table over every case, not only the one reported.
+
+## Finished sessions
+
+A session that has finished its work keeps what should last (pushed, merged, noted in the issue),
+then removes itself with its worktree and branch. This holds for pooltime only, so it
+stays out of the rules pooltime shares with every project (`src/fleet/agent/share.rs`).
 
 ## What sessions are told (keep it current)
 
@@ -201,13 +249,20 @@ it is read by every session, in every project.
 | Fleet MCP instructions and tool descriptions | `src/fleet/server/routes/fleet_mcp.rs` |
 | Pool MCP instructions | `src/mcp/mod.rs` |
 | Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
+| Notices of the fleet server (abandoned worktrees, idle sessions) | `about_worktrees`, `about_idle`, `src/fleet/server/notices.rs` |
 | Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) |
+| After a restart of the machine | `text`, `src/fleet/agent/resume/note.rs` |
 
 Installed copies of the fleet rule and the guard rules are upgraded only from texts pooltime
 knows: a test pins each current text and fails when it changes, saying where the old one goes
 (`FLEET_RULE_PAST`, or the rule's `old` list).
 
 ## Releasing
+
+A merged change to pooltime is released and installed without asking the owner again, unless it is
+a breaking change. "Again" means after their look at a visible change, or the assistant's decision in its
+place ("UI changes", step 5), which still comes before the merge. An update that could take the pool down
+while the owner is away still waits for them.
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please)
 (`release-please-config.json`, `.release-please-manifest.json`); nobody edits versions or
@@ -248,7 +303,7 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
   (the PEM `pooltime-release-sign keygen` writes, holding both private keys) and fails without it,
   because pooltime refuses unsigned releases. The public halves are in `packaging/release-keys/`,
   built into the binary and copied into `install.sh` (a test keeps them identical). The owner
-  keeps the private PEM in Bitwarden. Rotating the keys takes two releases: machines only trust
+  keeps the private PEM outside GitHub. Rotating the keys takes two releases: machines only trust
   the keys their installed binary carries, so first ship a release that has the new public keys
   but is still signed with the old secret, let the fleet update to it, and only then switch the
   secret to the new keys. The tap job checks the published signatures before it updates the
@@ -272,6 +327,7 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
 
 User docs live in `README.md`, `llms.txt` and `docs/*.md`. They must describe what the code does:
 every command must exist in `pooltime <cmd> --help` (checked by `scripts/check-docs.sh`; flags
-are checked by hand against `--help`), every config key must match `src/config.rs`.
+are checked by hand against `--help`), every config key must match `src/config.rs` (the script checks that each is named
+in `docs/configuration.md`, and that relative links and anchors resolve).
 Tag a ```sh block `run` only if it is offline-safe (no network, browser, service install or real
 home); `scripts/check-docs.sh` executes those blocks against a temp home.

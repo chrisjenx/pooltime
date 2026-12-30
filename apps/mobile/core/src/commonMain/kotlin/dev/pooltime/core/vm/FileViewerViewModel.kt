@@ -31,7 +31,10 @@ import kotlin.time.Duration.Companion.seconds
 
 sealed interface FileUi {
     data object Loading : FileUi
-    data class Failed(val message: String) : FileUi
+    data class Failed(val message: String) : FileUi {
+        /** There is no such file, on any machine it was looked for: not a failure to reach it. */
+        val missing: Boolean get() = message.startsWith("no file ")
+    }
 
     /** The file is over the fleet agent's cap: nothing to retry. */
     data class TooBig(val tooLarge: TooLarge) : FileUi
@@ -92,12 +95,19 @@ class FileViewerViewModel(
     private val _shownPath = MutableStateFlow(path)
     val shownPath: StateFlow<String> = _shownPath.asStateFlow()
 
+    /** The machine the file came from: [machine], unless only another one has it. */
+    private val _shownMachine = MutableStateFlow(machine)
+    val shownMachine: StateFlow<String> = _shownMachine.asStateFlow()
+
     /**
      * An HTML page's scripts run: off by default, on from the start for a machine whose pages
      * always run them. Nothing is ever loaded from the network either way.
      */
     private val _scripts = MutableStateFlow(settings?.scriptsAlways(machine) == true)
     val scripts: StateFlow<Boolean> = _scripts.asStateFlow()
+
+    /** Whether the page's scripts run was chosen for this page. */
+    private var asked = false
 
     /** Copies being played, released when their player goes or with the view model. */
     private val playing = mutableListOf<MediaFile>()
@@ -107,6 +117,7 @@ class FileViewerViewModel(
     }
 
     fun setScripts(on: Boolean) {
+        asked = true
         if (_scripts.value == on) return
         _scripts.value = on
         if (fileKind(_shownPath.value) == FileKind.Html) load()
@@ -114,7 +125,7 @@ class FileViewerViewModel(
 
     /** "Always for <machine>": this machine's pages run their scripts from now on, this one too. */
     fun alwaysRunScripts() {
-        settings?.setScriptsAlways(machine, true)
+        settings?.setScriptsAlways(_shownMachine.value, true)
         setScripts(true)
     }
 
@@ -161,6 +172,10 @@ class FileViewerViewModel(
                 val bytes = fetched.bytes
                 val real = fetched.at ?: path
                 _shownPath.value = real
+                val home = fetched.machine ?: machine
+                _shownMachine.value = home
+                // "Always run scripts" was said of one machine's pages, not of what others send.
+                if (home != machine && !asked) _scripts.value = settings?.scriptsAlways(home) == true
                 var kind = fileKind(real)
                 var ext = mediaExt(real)
                 if (kind == FileKind.Text && !withContext(Dispatchers.Default) { looksLikeText(bytes) }) {
@@ -173,7 +188,9 @@ class FileViewerViewModel(
                     FileKind.Html -> {
                         val text = withContext(Dispatchers.Default) { bytes.decodeToString() }
                         val r = HtmlAssets.inline(text, real, _scripts.value) { p ->
-                            runCatching { api.file(machine, p, session) }.getOrNull()
+                            // Only from the page's own machine: another one's file of that path is not
+                            // the page's, and its scripts would run as if it were.
+                            runCatching { api.fileAt(home, p, fetched.session ?: session) }.getOrNull()?.takeIf { it.machine == null }?.bytes
                         }
                         FileUi.Loaded(kind, bytes, r.html, r.missing.size, usesScripts = withContext(Dispatchers.Default) { pageUsesScripts(text) })
                     }

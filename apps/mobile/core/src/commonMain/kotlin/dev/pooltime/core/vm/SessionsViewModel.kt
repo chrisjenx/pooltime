@@ -4,6 +4,10 @@ import dev.pooltime.core.model.modelPill
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.pooltime.core.outbox.KeptNote
+import dev.pooltime.core.outbox.Outbox
+import dev.pooltime.core.outbox.keptNotes
+import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.repo.Dismissals
@@ -63,6 +67,8 @@ data class SessionsUi(
     val refreshing: Boolean = false,
     val machinesOnline: Int = 0,
     val machinesTotal: Int = 0,
+    /** Every machine, for the machines sheet. */
+    val machines: List<MachineInfo> = emptyList(),
     /** Showing the device's cached snapshot until the server answers. */
     val cached: Boolean = false,
     /** Unix ms of the snapshot shown (for measuring push-to-screen latency). */
@@ -101,7 +107,12 @@ class SessionsViewModel(
     private val repo: SessionsRepository,
     private val profileFilter: ProfileFilterStore,
     private val updateNotice: UpdateNoticeStore,
+    outbox: Outbox? = null,
 ) : ViewModel() {
+    /** What each session's row says of messages sent to it that this device still keeps. */
+    val kept: StateFlow<Map<String, KeptNote>> = (outbox?.messages ?: MutableStateFlow(emptyList()))
+        .map(::keptNotes).stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
     private val prefs = MutableStateFlow(ListPrefs())
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
@@ -140,6 +151,7 @@ class SessionsViewModel(
             refreshing = p.refreshing,
             machinesOnline = snap?.machines?.count { it.online } ?: 0,
             machinesTotal = snap?.machines?.size ?: 0,
+            machines = snap?.machines.orEmpty(),
             cached = s.cached,
             updatedAt = s.updatedAt,
             profiles = profiles,

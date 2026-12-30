@@ -331,7 +331,8 @@ pub struct Peek {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_said: Option<OwnerWords>,
     /// When its messages were written that went straight into a dialog, with nothing between, which
-    /// is open or had every question answered, and whose question reads as that dialog's own (Unix
+    /// is open or had every question answered, and whose question reads as that dialog's own; and of
+    /// those whose question a later dialog had answered while an older one waits on (Unix
     /// milliseconds).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked_in_dialog: Vec<u64>,
@@ -390,11 +391,6 @@ pub struct OwnerWords {
     pub text: String,
     /// When (Unix milliseconds).
     pub at: u64,
-    /// Each line of all of it that says something, as a short hash under the salt the server asked
-    /// with: whether it is a message that was sent there is told by these. Empty where nobody asked
-    /// for them, so a view never has any.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub lines: Vec<String>,
 }
 
 /// A message in which a session asks its owner something.
@@ -860,7 +856,6 @@ mod tests {
             owner_said: Some(OwnerWords {
                 text: "go on".into(),
                 at: 1,
-                lines: vec!["0a1b2c3d4e5f6071".into()],
             }),
             asked_in_dialog: Vec::new(),
             folder: Some("~/shop".into()),

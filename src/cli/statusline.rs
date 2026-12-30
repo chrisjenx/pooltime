@@ -55,12 +55,7 @@ pub fn run(paths: &Paths, wrap: Option<String>, project: bool) -> i32 {
             }
         }
         None => {
-            let mut s = segment_for(
-                paths,
-                DEFAULT_PROFILE,
-                &dir_of_profile(DEFAULT_PROFILE),
-                None,
-            );
+            let mut s = pool_segment(paths, &dir_of_profile(DEFAULT_PROFILE));
             s.push('\n');
             s.into_bytes()
         }
@@ -68,12 +63,11 @@ pub fn run(paths: &Paths, wrap: Option<String>, project: bool) -> i32 {
             let mut stdin = Vec::new();
             let _ = std::io::stdin().read_to_end(&mut stdin);
             let prior = prior_statusline(paths, &id);
-            let session = session_id(&stdin);
             let paths = paths.clone();
             wrap_with(
                 &stdin,
                 &prior,
-                move || segment_for(&paths, &id, &dir_of_profile(&id), session.as_deref()),
+                move || pool_segment(&paths, &dir_of_profile(&id)),
                 BUDGET,
                 ORIGINAL_TIMEOUT,
             )
@@ -87,14 +81,6 @@ pub fn run(paths: &Paths, wrap: Option<String>, project: bool) -> i32 {
 
 /// The profile a bare `pooltime statusline` speaks for.
 const DEFAULT_PROFILE: &str = "default";
-/// Between the pool segment and the assistant's clause.
-const CLAUSE_SEP: &str = " │ ";
-
-/// Claude Code's `session_id` from its stdin JSON; `None` when there is none or it is not JSON.
-fn session_id(stdin: &[u8]) -> Option<String> {
-    let v: Value = serde_json::from_slice(stdin).ok()?;
-    v.get("session_id")?.as_str().map(str::to_string)
-}
 
 /// The settings folder of profile `id`: the one Claude Code runs this line for
 /// (`$CLAUDE_CONFIG_DIR`, else `~/.claude`) when it is that profile's, else the one of that name
@@ -157,24 +143,6 @@ fn pool_segment(paths: &Paths, dir: &Path) -> String {
         &url,
         OffsetDateTime::now_utc().unix_timestamp(),
     )
-}
-
-/// What this status line adds: the pool segment of `profile` (its settings in `dir`), then
-/// (` │ `) the assistant's clause for it and `session_id` when there is one. The clause reads one
-/// small file; a missing, stale or unreadable one is no clause, never an error.
-fn segment_for(paths: &Paths, profile: &str, dir: &Path, session_id: Option<&str>) -> String {
-    let mut out = pool_segment(paths, dir);
-    let clause = crate::fleet::agent::status_cache::clause(
-        &paths.fleet_dir(),
-        profile,
-        session_id,
-        OffsetDateTime::now_utc(),
-    );
-    if let Some(c) = clause {
-        out.push_str(CLAUSE_SEP);
-        out.push_str(&c);
-    }
-    out
 }
 
 /// The profile's original `statusLine` from its snapshot, else the one fleet config sync brought
@@ -270,12 +238,11 @@ pub fn project_line(
             .and_then(|c| run_original(c, stdin, original_timeout, &envs))
             .unwrap_or_default();
     }
-    let session = session_id(stdin);
-    let (paths, id, dir) = (paths.clone(), profile.id, profile.settings_dir);
+    let (paths, dir) = (paths.clone(), profile.settings_dir);
     wrap_inner(
         stdin,
         &inner,
-        move || segment_for(&paths, &id, &dir, session.as_deref()),
+        move || pool_segment(&paths, &dir),
         budget,
         original_timeout,
         &envs,
@@ -521,8 +488,8 @@ mod tests {
         assert!(gone(), "grandchild still running");
     }
 
-    /// Paths under a temp home with a fresh pool cache and, optionally, an assistant cache.
-    fn home_with(assistant: Option<&crate::fleet::proto::MachineAssistant>) -> tempfile::TempDir {
+    /// Paths under a temp home with a fresh pool cache and, optionally, the file the removed Assistant left.
+    fn home_with(old_assistant: bool) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
         let now = OffsetDateTime::now_utc();
@@ -539,58 +506,36 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        if assistant.is_some() {
+        if old_assistant {
             std::fs::create_dir_all(paths.fleet_dir()).unwrap();
-            crate::fleet::agent::status_cache::write(&paths.fleet_dir(), assistant, now).unwrap();
+            let left = json!({
+                "written_at": now.unix_timestamp(),
+                "needs_you": {"default": 1},
+                "paused": false,
+                "sessions": {"s1": {"level": "shadow", "care": "strict"}},
+            });
+            let file = paths.fleet_dir().join("assistant-status.json");
+            std::fs::write(file, left.to_string()).unwrap();
         }
         dir
     }
 
-    fn one_needs_you() -> crate::fleet::proto::MachineAssistant {
-        use crate::config::{Care, Level};
-        use crate::fleet::proto::{MachineAssistant, SessionSetting};
-        MachineAssistant {
-            needs_you: [("default".to_string(), 1)].into(),
-            paused: false,
-            sessions: [(
-                "s1".to_string(),
-                SessionSetting {
-                    level: Level::Shadow,
-                    care: Care::Strict,
-                },
-            )]
-            .into(),
-        }
-    }
-
+    /// A file the removed Assistant left (or an older agent still writes) adds nothing.
     #[test]
-    fn wrapped_status_line_gets_the_clause_after_the_pool_segment() {
-        let dir = home_with(Some(&one_needs_you()));
+    fn what_the_old_assistant_left_is_not_shown() {
+        let dir = home_with(true);
         let paths = Paths::under(dir.path());
         let stdin = br#"{"session_id":"s1","model":"x"}"#;
-        let session = session_id(stdin);
-        assert_eq!(session.as_deref(), Some("s1"));
         let out = wrap_with(
             stdin,
             &cmd("cat"),
-            move || {
-                segment_for(
-                    &paths,
-                    "default",
-                    Path::new("/nonexistent"),
-                    session.as_deref(),
-                )
-            },
+            move || pool_segment(&paths, Path::new("/nonexistent")),
             SEGMENT_READY,
             ORIGINAL_TIMEOUT,
         );
-        let out = String::from_utf8(out).unwrap();
-        let plain = out
-            .replace("\u{1b}[38;2;255;193;7m", "")
-            .replace("\u{1b}[0m", "");
         assert_eq!(
-            plain,
-            "{\"session_id\":\"s1\",\"model\":\"x\"} · pool 6/8 · 7d 59% used │ ✻ 1 needs you · shadow · strict"
+            String::from_utf8(out).unwrap(),
+            "{\"session_id\":\"s1\",\"model\":\"x\"} · pool 6/8 · 7d 59% used"
         );
     }
 
@@ -598,7 +543,7 @@ mod tests {
     /// (what once made a healthy pool read `pool down`) changes nothing.
     #[test]
     fn the_pool_is_the_one_the_profiles_settings_name() {
-        let dir = home_with(None);
+        let dir = home_with(false);
         let paths = Paths::under(dir.path());
         let profile = dir.path().join(".claude-personal");
         std::fs::create_dir_all(&profile).unwrap();
@@ -650,66 +595,6 @@ mod tests {
     }
 
     #[test]
-    fn no_cache_or_a_corrupt_one_leaves_the_line_as_it_was() {
-        let dir = home_with(None);
-        let paths = Paths::under(dir.path());
-        let before = segment_for(&paths, "default", Path::new("/nonexistent"), Some("s1"));
-        assert_eq!(before, "pool 6/8 · 7d 59% used");
-        // A file full of garbage adds nothing, prints nothing about itself.
-        std::fs::create_dir_all(paths.fleet_dir()).unwrap();
-        let file = crate::fleet::agent::status_cache::path(&paths.fleet_dir());
-        for bytes in [&b"{"[..], b"\xff\xfe", b"{\"written_at\":1}"] {
-            std::fs::write(&file, bytes).unwrap();
-            assert_eq!(
-                segment_for(&paths, "default", Path::new("/nonexistent"), Some("s1")),
-                before
-            );
-        }
-    }
-
-    #[test]
-    fn bare_statusline_speaks_for_the_default_profile_and_work_for_its_own() {
-        let mut a = one_needs_you();
-        a.needs_you.insert("claude-work".into(), 4);
-        let dir = home_with(Some(&a));
-        let paths = Paths::under(dir.path());
-        let strip = |s: String| {
-            s.replace("\u{1b}[38;2;255;193;7m", "")
-                .replace("\u{1b}[0m", "")
-        };
-        assert_eq!(
-            strip(segment_for(
-                &paths,
-                DEFAULT_PROFILE,
-                Path::new("/nonexistent"),
-                None
-            )),
-            "pool 6/8 · 7d 59% used │ ✻ 1 needs you"
-        );
-        assert_eq!(
-            strip(segment_for(
-                &paths,
-                "claude-work",
-                Path::new("/nonexistent"),
-                Some("s1")
-            )),
-            "pool 6/8 · 7d 59% used │ ✻ 4 need you · shadow · strict"
-        );
-    }
-
-    #[test]
-    fn session_id_comes_from_the_stdin_json() {
-        assert_eq!(
-            session_id(br#"{"session_id":"abc"}"#).as_deref(),
-            Some("abc")
-        );
-        assert_eq!(session_id(br#"{"session_id":3}"#), None);
-        assert_eq!(session_id(br#"{}"#), None);
-        assert_eq!(session_id(b"not json"), None);
-        assert_eq!(session_id(b""), None);
-    }
-
-    #[test]
     fn missing_snapshot_is_no_prior() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
@@ -753,7 +638,7 @@ mod tests {
     /// fresh pool cache, and a repo whose tracked settings run its own status line script, which
     /// reads `$CLAUDE_PROJECT_DIR` and the stdin.
     fn project_place(pooled: bool) -> (tempfile::TempDir, Paths, Place) {
-        let dir = home_with(None);
+        let dir = home_with(false);
         let paths = Paths::under(dir.path());
         let home = dir.path().to_path_buf();
         let config_dir = home.join(".claude-personal");

@@ -131,8 +131,8 @@ pub struct Links {
 struct LinksInner {
     how: How,
     slots: Mutex<Slots>,
-    /// The pages of the view's own ([`Links::page`]), the newest last.
-    pages: Mutex<Vec<(u64, String)>>,
+    /// When a browser last asked for a file.
+    served: Mutex<Option<Instant>>,
     /// How many listeners were started (the tests count them).
     #[cfg(test)]
     listens: std::sync::atomic::AtomicUsize,
@@ -193,11 +193,6 @@ pub fn serve(client: Client) -> std::io::Result<Links> {
     Ok(Links::with(How::Serve { client, rt }))
 }
 
-/// Where a session's base has the view's own pages: no absolute path of a machine is so called.
-const PAGE: &str = "~pooltime-page/";
-/// How many of those are kept.
-const MAX_PAGES: usize = 32;
-
 /// Most bytes asked of a machine at once, for a part of a file a browser asked for
 /// (under the agent's own cap per part).
 const PART: u64 = 4 << 20;
@@ -208,7 +203,7 @@ impl Links {
             inner: Arc::new(LinksInner {
                 how,
                 slots: Mutex::new(Slots::default()),
-                pages: Mutex::default(),
+                served: Mutex::default(),
                 #[cfg(test)]
                 listens: Default::default(),
             }),
@@ -221,6 +216,16 @@ impl Links {
         Links::with(How::Fixed(prefix.to_owned()))
     }
 
+    /// Whether a page or file from here may still be open in the browser: one was asked for in the
+    /// last [`GRACE`].
+    pub(super) fn in_use(&self, now: Instant) -> bool {
+        super::app::within(
+            *self.inner.served.lock().unwrap_or_else(|e| e.into_inner()),
+            now,
+            GRACE,
+        )
+    }
+
     /// Where a remote `session`'s files on `machine` link to, its relative paths joined to
     /// `cwd`; none when its listener could not start.
     pub fn target(&self, machine: &str, session: &str, cwd: &str) -> Option<Target> {
@@ -230,23 +235,6 @@ impl Links {
         })
     }
 
-    /// Serve a page of the view's own among `session`'s files, which it shows: `html` makes it
-    /// from their links' base. Its address; none when the listener could not start.
-    pub fn page(
-        &self,
-        machine: &str,
-        session: &str,
-        html: impl FnOnce(&str) -> String,
-    ) -> Option<String> {
-        let base = self.base(machine, session)?;
-        let mut pages = self.inner.pages.lock().ok()?;
-        let n = pages.last().map_or(1, |(n, _)| n + 1);
-        pages.push((n, html(&base)));
-        let old = pages.len().saturating_sub(MAX_PAGES);
-        pages.drain(..old);
-        Some(format!("{base}/{PAGE}{n}"))
-    }
-
     /// The links' base for `session` (`-` for none) on `machine`,
     /// `http://127.0.0.1:<port>/<token>/<machine>/<session>`, starting its listener the first
     /// time. A link is the base and an absolute path (or `/~/…` for the machine's home).
@@ -254,7 +242,7 @@ impl Links {
         self.base_at(machine, session, Instant::now())
     }
 
-    fn base_at(&self, machine: &str, session: &str, now: Instant) -> Option<String> {
+    pub(super) fn base_at(&self, machine: &str, session: &str, now: Instant) -> Option<String> {
         let key = (machine.to_owned(), session_seg(session).to_owned());
         let mut slots = self.inner.slots.lock().ok()?;
         slots.tick += 1;
@@ -323,6 +311,16 @@ impl Links {
         });
     }
 
+    /// `session` was listed on `machine` until now: its listener, if any, has [`GRACE`] from here.
+    pub fn left(&self, machine: &str, session: &str, now: Instant) {
+        let key = (machine.to_owned(), session_seg(session).to_owned());
+        if let Ok(mut slots) = self.inner.slots.lock() {
+            if let Some(Slot::Live { seen, .. }) = slots.map.get_mut(&key) {
+                *seen = now;
+            }
+        }
+    }
+
     /// Start a listener for `session` on `machine`: its links' base, and what stops it.
     fn open(
         &self,
@@ -348,7 +346,7 @@ impl Links {
 
     /// The bases of the listeners open now.
     #[cfg(test)]
-    fn open_bases(&self) -> Vec<String> {
+    pub(super) fn open_bases(&self) -> Vec<String> {
         let slots = self.inner.slots.lock().unwrap();
         let mut bases: Vec<String> = slots
             .map
@@ -366,6 +364,7 @@ impl Links {
 impl LinksInner {
     /// `session`'s listener on `machine` was just used: it is the most recently used, and seen.
     fn touch(&self, machine: &str, session: &str, now: Instant) {
+        *self.served.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         let Ok(mut slots) = self.slots.lock() else {
             return;
         };
@@ -620,27 +619,6 @@ async fn fetch(
     // A page in use keeps its listener open.
     if let Some(links) = origin.links.upgrade() {
         links.touch(&machine, &session, Instant::now());
-        if let Some(n) = path.strip_prefix(PAGE) {
-            let pages = links.pages.lock();
-            let page = pages.ok().and_then(|p| {
-                let own = p.iter().find(|(k, _)| n.parse() == Ok(*k));
-                own.map(|(_, html)| html.clone())
-            });
-            return match page {
-                Some(html) => (
-                    file_headers("text/html; charset=utf-8"),
-                    // Only the session's files are shown in it, and nothing runs.
-                    [(
-                        header::CONTENT_SECURITY_POLICY,
-                        "default-src 'none'; img-src 'self'; frame-src 'self'; \
-                         style-src 'unsafe-inline'",
-                    )],
-                    html,
-                )
-                    .into_response(),
-                None => StatusCode::NOT_FOUND.into_response(),
-            };
-        }
     }
     // The first page opened here clears what an earlier listener on this port (an earlier view
     // run, or a closed session's) left in the browser's storage for it. Cookies are per host,
@@ -1555,6 +1533,22 @@ mod tests {
         assert!(!is_source(content_type("a.svg", b"x")));
     }
 
+    /// The view may not look at the lists for hours, while a session is open: one whose session was
+    /// listed all along still has its grace period from when it left.
+    #[test]
+    fn a_listener_has_its_grace_period_after_lists_nobody_looked_at() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
+        let t0 = Instant::now();
+        l.base_at("mini", "s-1", t0).unwrap();
+        l.base_at("mini", "s-2", t0).unwrap();
+        let late = t0 + GRACE * 9;
+        l.left("mini", "s-1", late);
+        l.keep([], [], late);
+        assert_eq!(l.open_bases(), ["http://127.0.0.1:9/t/mini/s-1"]);
+        l.keep([], [], late + GRACE);
+        assert_eq!(l.open_bases(), [""; 0]);
+    }
+
     /// A session's listener stays while its session is in the snapshot, and closes [`GRACE`]
     /// after it left; a machine's links outside a session stay while the machine is listed.
     #[test]
@@ -1643,9 +1637,7 @@ mod tests {
     async fn a_listener_takes_a_free_port_and_never_a_taken_one() {
         let rt = tokio::runtime::Handle::current();
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let free_port = free.local_addr().unwrap().port();
-        drop(free);
+        let free_port = crate::test_ports::reserve();
         let mut picks = vec![free_port, taken.local_addr().unwrap().port()];
         // A port held on every address. Only on Linux: on macOS a listener on a non-loopback
         // address can raise the firewall's "accept incoming connections?" dialog.
@@ -1698,7 +1690,9 @@ mod tests {
         for i in 0..MAX_ORIGINS {
             l.base_at("mini", &format!("s-{i}"), t0).unwrap();
         }
+        assert!(!l.in_use(t0), "made, not opened");
         l.inner.touch("mini", "s-0", t0 + GRACE);
+        assert!(l.in_use(t0 + GRACE) && !l.in_use(t0 + GRACE * 2));
         l.keep([], [], t0 + GRACE);
         assert_eq!(
             l.open_bases(),

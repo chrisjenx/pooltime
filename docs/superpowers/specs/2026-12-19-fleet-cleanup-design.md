@@ -119,7 +119,7 @@ are `[[cleanup.caches]]` / `[[cleanup.paths]]` entries or opt-in **presets** (`p
 ### Log and visibility
 
 - Every candidate, kept or removed, gets a `Decision {at, cleaner, path, bytes, action, why}`;
-  removals and failures go to `<POOLTIME_HOME>/fleet/cleanup-log.json` (bounded: 2,000 entries or
+  removals and failures go to `<POOLTIME_HOME>/fleet/cleanup-log.json` (bounded: 1,000 entries of a cleaner or
   30 days, rewritten atomically after each pass), kept decisions only to the dry-run output.
 - `pooltime agent cleanup [--dry-run] [--json] [--log]`: run now, preview, or print the log.
 - `Resources` gains `cleanup: CleanupStatus {mode, tier, last_pass_at, freed_24h, freed_7d,
@@ -417,8 +417,8 @@ real `$HOME`, `~/.claude*` or a real process other than its own children.
 
 ## Log format (fixed in Part 1, used by every later part)
 
-`<POOLTIME_HOME>/fleet/cleanup-log.json`, rewritten atomically after each pass, bounded to 2,000
-decisions and 30 days (oldest dropped first):
+`<POOLTIME_HOME>/fleet/cleanup-log.json`, rewritten atomically after each pass, bounded to 1,000
+decisions of each cleaner and 30 days (oldest dropped first):
 
 ```json
 {

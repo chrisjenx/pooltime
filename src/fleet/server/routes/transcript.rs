@@ -103,21 +103,6 @@ async fn page(state: &Shared, machine: &str, command: Command) -> Result<Transcr
     Ok(ok_result(out.result)?.transcript.unwrap_or_default())
 }
 
-/// Tag the lines of `page` the assistant sent (when it is on); a store that fails leaves the
-/// page as it was.
-async fn tag_sent(state: &Shared, session_id: &str, page: &mut TranscriptPage) {
-    let Some(a) = state.assistant.clone() else {
-        return;
-    };
-    let sid = session_id.to_owned();
-    let sent = tokio::task::spawn_blocking(move || a.store().sent_replies(&sid)).await;
-    match sent {
-        Ok(Ok(sent)) => crate::fleet::server::assistant::sent::tag(&mut page.entries, &sent),
-        Ok(Err(e)) => tracing::warn!(error = %e, "transcript page: the assistant's store failed"),
-        Err(_) => {}
-    }
-}
-
 /// `GET /fleet/v1/sessions/{id}/{transcript|transcript_page|files|rewind-points}`.
 pub async fn session_get(
     State(state): State<Shared>,
@@ -130,7 +115,7 @@ pub async fn session_get(
     match action.as_str() {
         "transcript" => stream(state, session_id, machine, q).await,
         "transcript_page" => {
-            let mut p = page(
+            let p = page(
                 &state,
                 &machine,
                 Command::Transcript {
@@ -143,7 +128,6 @@ pub async fn session_get(
                 },
             )
             .await?;
-            tag_sent(&state, &session_id, &mut p).await;
             Ok(Json(p).into_response())
         }
         "files" => {

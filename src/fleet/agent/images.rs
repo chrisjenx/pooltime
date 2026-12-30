@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use base64::Engine;
 
-use crate::fleet::proto::PastedImage;
+use crate::fleet::proto::{PastedImage, IMAGE_REFUSED};
 
 /// Largest image taken (a full-screen Retina screenshot is a few MB).
 pub const MAX_IMAGE: usize = 25 << 20;
@@ -20,19 +20,36 @@ pub fn dir() -> PathBuf {
 
 /// `text` with a `[Image: source: <path>]` for each image, saved under `dir`.
 pub fn attach(dir: &Path, text: &str, images: &[PastedImage]) -> anyhow::Result<String> {
+    attach_saved(dir, text, images).map(|(text, _)| text)
+}
+
+/// [`attach`], with the files it made, for [`drop_saved`].
+pub fn attach_saved(
+    dir: &Path,
+    text: &str,
+    images: &[PastedImage],
+) -> anyhow::Result<(String, Vec<PathBuf>)> {
     if images.is_empty() {
-        return Ok(text.to_owned());
+        return Ok((text.to_owned(), Vec::new()));
     }
     make_private(dir)?;
     let mut written = Vec::new();
     let saved = save_all(dir, text, images, &mut written);
-    if saved.is_err() {
-        // None goes without the others.
-        for path in written {
-            let _ = std::fs::remove_file(path);
+    match saved {
+        Ok(text) => Ok((text, written)),
+        Err(e) => {
+            // None goes without the others.
+            drop_saved(&written);
+            Err(e)
         }
     }
-    saved
+}
+
+/// Remove images that went nowhere.
+pub fn drop_saved(files: &[PathBuf]) {
+    for path in files {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn save_all(
@@ -46,15 +63,19 @@ fn save_all(
         let ext = img.ext.to_ascii_lowercase();
         if !EXTS.contains(&ext.as_str()) {
             bail!(
-                "image #{} is a .{ext}; only png, jpg, gif and webp are taken",
+                "{IMAGE_REFUSED}: image #{} is a .{ext}; only png, jpg, gif and webp are taken",
                 img.id
             );
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(img.data.as_bytes())
-            .with_context(|| format!("image #{} is not base64", img.id))?;
+            .with_context(|| format!("{IMAGE_REFUSED}: image #{} is not base64", img.id))?;
         if bytes.len() > MAX_IMAGE {
-            bail!("image #{} is over {} MB", img.id, MAX_IMAGE >> 20);
+            bail!(
+                "{IMAGE_REFUSED}: image #{} is over {} MB",
+                img.id,
+                MAX_IMAGE >> 20
+            );
         }
         let name = format!("{}-{}.{ext}", crate::util::random_hex(8), img.id);
         let path = dir.join(name);

@@ -33,8 +33,10 @@ import com.github.takahirom.roborazzi.captureRoboImage
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.proto.Compaction
-import dev.pooltime.core.transcript.PendingReply
-import dev.pooltime.core.transcript.pendingItems
+import dev.pooltime.core.outbox.Delivery
+import dev.pooltime.core.outbox.HeldBy
+import dev.pooltime.core.transcript.Item
+import dev.pooltime.core.transcript.KeptUi
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.core.transcript.buildItems
@@ -89,7 +91,7 @@ class TranscriptRowsTest {
     fun theQuestionIsMarkdownWithTappableFileLinksAndASubmitInView() {
         val opened = ArrayList<String>()
         var sent: String? = null
-        show { Box(Modifier.width(411.dp)) { QuestionCard(askCall(), busy = false, onLink = { opened += it }) { sent = it } } }
+        show { Box(Modifier.width(411.dp)) { QuestionCard(askCall(), busy = false, onLink = { opened += it }) { it, _ -> sent = it } } }
         // Inline code shows without its backticks.
         rule.onAllNodesWithText("`next`", substring = true).assertCountEquals(0)
         // Links in the descriptions open through the file opener.
@@ -204,7 +206,7 @@ class TranscriptRowsTest {
     }
 
     @Test
-    fun queuedMessagesAndPendingRepliesSayQueued() {
+    fun queuedMessagesAndKeptOnesSayWhereTheyAre() {
         val items = buildItems(
             listOf(
                 entry("user", 0, text("Tidy up the settings screen")),
@@ -213,15 +215,15 @@ class TranscriptRowsTest {
                 TranscriptEntry(offset = 50, uuid = "q1", at = at(3), role = "user", origin = "human", queued = true, blocks = listOf(text("Also rename the tab to Preferences"))),
                 entry("assistant", 4, text("Renaming it too.")),
             ),
-        ) + pendingItems(listOf(PendingReply(1, "And bump the version", 0, 0, emptySet())))
+        ) + Item.UserText("pending:1", "And bump the version", 0, null, pending = true, kept = KeptUi("1", Delivery.Held(HeldBy.Work)))
         val ui = TranscriptUi(items = items, rows = groupTools(items), loaded = true, working = true, live = true)
         show { Box(Modifier.fillMaxSize()) { TranscriptList(ui, LinkHandler { }, {}, {}, Modifier.fillMaxSize()) } }
         rule.onNodeWithText("Also rename the tab to Preferences").assertIsDisplayed()
         rule.onNodeWithText("queued").assertIsDisplayed()
         rule.onNodeWithText("And bump the version").assertIsDisplayed()
-        rule.onNodeWithText("queued · waiting for Claude").assertIsDisplayed()
-        // Only the prompt that started the turn is unmarked.
-        rule.onAllNodesWithText("queued", substring = true).assertCountEquals(2)
+        rule.onNodeWithText("Sent · Claude reads it at its next step").assertIsDisplayed()
+        // Only the one handed over mid-turn is marked so.
+        rule.onAllNodesWithText("queued", substring = true).assertCountEquals(1)
         shot("queued")
     }
 

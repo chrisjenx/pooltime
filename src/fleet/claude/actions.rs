@@ -5,8 +5,9 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
+use super::at_prompt::Guard;
 use super::jobfiles::valid_job_id;
-use super::reply::{Delivery, ForDialog, Words};
+use super::reply::{Delivery, ForDialog, Target, Words};
 use super::ClaudeCli;
 
 /// How the error of a reply begins that is with the session, which did not start: it goes when that
@@ -404,7 +405,8 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let dir = self.resolved_config_dir();
-        tokio::task::spawn_blocking(move || super::pins::set(&dir, &job_id, pinned)).await??;
+        tokio::task::spawn_blocking(move || super::keep::set_by_user(&dir, &job_id, pinned))
+            .await??;
         Ok(())
     }
 
@@ -434,7 +436,7 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let dir = self.resolved_config_dir();
-        tokio::task::spawn_blocking(move || super::pins::move_to(&dir, &job_id, to as usize))
+        tokio::task::spawn_blocking(move || super::keep::move_to(&dir, &job_id, to as usize))
             .await??;
         Ok(())
     }
@@ -443,7 +445,7 @@ impl ClaudeCli {
     /// service like the agents view's peek reply. A session that is not running (or a service
     /// that is down) gets the text queued as its next prompt and is restarted to deliver it.
     pub async fn reply_session(&self, session_id: &str, text: &str) -> Result<()> {
-        self.reply_session_within(session_id, text, None, REPLY_DEADLINE)
+        self.reply_session_within(session_id, text, None, false, REPLY_DEADLINE)
             .await
     }
 
@@ -456,7 +458,27 @@ impl ClaudeCli {
         text: &str,
         dialog: Option<&str>,
     ) -> Result<()> {
-        self.reply_session_within(session_id, text, dialog, REPLY_DEADLINE)
+        self.reply_session_within(
+            session_id,
+            text,
+            dialog.map(Into::into),
+            false,
+            REPLY_DEADLINE,
+        )
+        .await
+    }
+
+    /// The owner's words, of whose [`REPLY_DEADLINE`] some is gone already: as
+    /// [`Self::reply_to_dialog`], and refused with [`AT_PROMPT`](crate::fleet::proto::AT_PROMPT) while
+    /// a permission prompt is open there.
+    pub(crate) async fn reply_with(
+        &self,
+        session_id: &str,
+        text: &str,
+        dialog: Option<Target<'_>>,
+        left: std::time::Duration,
+    ) -> Result<()> {
+        self.reply_session_within(session_id, text, dialog, true, left)
             .await
     }
 
@@ -467,7 +489,8 @@ impl ClaudeCli {
         &self,
         session_id: &str,
         text: &str,
-        dialog: Option<&str>,
+        dialog: Option<Target<'_>>,
+        guarded: bool,
         budget: std::time::Duration,
     ) -> Result<()> {
         if text.trim().is_empty() {
@@ -476,7 +499,12 @@ impl ClaudeCli {
         let started = tokio::time::Instant::now();
         let mut timing = ReplyTiming::default();
         let res = self
-            .reply_timed(session_id, (text, dialog), started + budget, &mut timing)
+            .reply_timed(
+                session_id,
+                (text, dialog, guarded),
+                started + budget,
+                &mut timing,
+            )
             .await;
         let ms = |d: Option<std::time::Duration>| {
             d.map_or_else(|| "-".to_owned(), |d| d.as_millis().to_string())
@@ -498,7 +526,7 @@ impl ClaudeCli {
     async fn reply_timed(
         &self,
         session_id: &str,
-        (text, dialog): (&str, Option<&str>),
+        (text, dialog, guarded): (&str, Option<Target<'_>>, bool),
         deadline: tokio::time::Instant,
         timing: &mut ReplyTiming,
     ) -> Result<()> {
@@ -537,11 +565,18 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let step = tokio::time::Instant::now();
-        let mut only = dialog.map(|id| ForDialog {
+        let mut only = dialog.map(|to| ForDialog {
             config_dir: dir.clone(),
             session_id: session_id.to_owned(),
             job_id: job_id.clone(),
-            id: id.to_owned(),
+            id: to.id.to_owned(),
+            or_nowhere: to.or_nowhere,
+        });
+        let mut guard = guarded.then(|| Guard {
+            config_dir: dir.clone(),
+            session_id: session_id.to_owned(),
+            job_id: job_id.clone(),
+            dialog: dialog.map(|to| to.id.to_owned()),
         });
         let mut delivery = self
             .deliver(
@@ -550,6 +585,7 @@ impl ClaudeCli {
                 Words {
                     text,
                     only: only.as_ref(),
+                    guard: guard.as_ref(),
                 },
                 deadline,
                 &mut timing.trace,
@@ -565,6 +601,9 @@ impl ClaudeCli {
                 if let Some(d) = &mut only {
                     d.job_id.clone_from(&job_id);
                 }
+                if let Some(g) = &mut guard {
+                    g.job_id.clone_from(&job_id);
+                }
                 delivery = self
                     .deliver(
                         &dir,
@@ -572,6 +611,7 @@ impl ClaudeCli {
                         Words {
                             text,
                             only: only.as_ref(),
+                            guard: guard.as_ref(),
                         },
                         deadline,
                         &mut timing.trace,
@@ -588,10 +628,22 @@ impl ClaudeCli {
             }
             Delivery::Failed(e) => bail!("could not send the reply: {e}"),
             Delivery::MovedOn => bail!(crate::fleet::proto::MOVED_ON),
+            Delivery::AtPrompt => bail!(crate::fleet::proto::AT_PROMPT),
+            Delivery::NotRunning | Delivery::Unreachable(_)
+                if dialog.is_some_and(|to| to.or_nowhere) =>
+            {
+                bail!("the session does not run")
+            }
             missed @ (Delivery::NotRunning | Delivery::Unreachable(_)) => {
                 if let Some(d) = &only {
                     if !d.open().await {
                         bail!(crate::fleet::proto::MOVED_ON);
+                    }
+                }
+                // It may have started meanwhile.
+                if let Some(g) = &guard {
+                    if !self.guard_clear(g).await {
+                        bail!(crate::fleet::proto::AT_PROMPT);
                     }
                 }
                 timing.path = "restart";
@@ -650,7 +702,7 @@ impl ClaudeCli {
             res
         });
         match tokio::time::timeout(wait, restart).await {
-            Ok(done) => done?.map_err(|e| {
+            Ok(done) => done.map_err(Into::into).flatten().map_err(|e| {
                 anyhow::anyhow!(
                     "{REPLY_QUEUED} but the session did not restart ({e:#}); it is sent when the \
                      session next starts"

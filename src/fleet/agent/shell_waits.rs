@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use super::files::{expand_tilde, privacy_folder, sensitive};
-use super::judge::{self, compare_args, fenced, new_fence, newest, run_claude, Guard};
+use super::model_run::{self, fenced, new_fence, newest, run_args, run_claude, Guard};
 use super::profiles::ProfileSet;
 use crate::fleet::claude::peek::{last_said, redact};
 use crate::fleet::claude::state::{Background, Shell};
@@ -136,7 +136,7 @@ impl Checker {
         let saved = std::fs::read(&file).unwrap_or_default();
         Checker(Arc::new(Inner {
             file,
-            work_dir: judge::work_dir(state_dir),
+            work_dir: model_run::work_dir(state_dir),
             guard,
             wake,
             state: Mutex::new(State {
@@ -803,7 +803,7 @@ fn prompt_fenced(case: &Case, fence: &str) -> String {
 fn args(case: &Case) -> anyhow::Result<Vec<String>> {
     let schema = serde_json::to_string(&schema())?;
     let prompt = prompt_fenced(case, &new_fence());
-    Ok(compare_args(&schema, Some(MODEL), &prompt))
+    Ok(run_args(&schema, MODEL, &prompt))
 }
 
 #[cfg(test)]

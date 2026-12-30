@@ -24,7 +24,9 @@ Only the `POOLTIME_` prefix is read; generic `PORT`/`HOST` are ignored.
 | `POOLTIME_LOG` | log filter, `tracing` syntax (default `info`) |
 | `POOLTIME_NO_BROWSER` | `1`: never launch a browser; print the URL |
 | `POOLTIME_NO_VERSION_CHECK` | `1`: `doctor` skips the GitHub release lookup |
-| `POOLTIME_RELEASES_API` | where `doctor` looks up the latest release (tests) |
+| `POOLTIME_RELEASES_API` | where `doctor` and `update` look up the latest release (tests, mirrors) |
+| `POOLTIME_RELEASE_BASE` | base URL that release files are downloaded from, by `install.sh`, `update` and fleet agents updating themselves (mirrors; default GitHub) |
+| `POOLTIME_EXPORT_PASSPHRASE` | passphrase for `accounts export` and `import`, when no `--passphrase-file` is given ([Accounts](accounts.md)) |
 | `POOLTIME_FIXTURE_STATE` | dev only: serve dashboard reads from a JSON fixture ([Dashboard](dashboard.md)) |
 
 The background service sets only `POOLTIME_HOME`; put anything else it needs in `config.toml`.
@@ -106,6 +108,10 @@ The fleet server inside the daemon. See [Fleet mode](fleet.md#running-the-server
 | `advertise` | `[]` | hosts or IPs machines reach the server by; go into its certificate. Empty keeps the last list |
 | `inference_url` | (none) | this pool's own inference URL on the network. Set: each joining machine gets its own proxy key and its Claude Code is pointed here; its agent then relays that inference through the fleet server over TLS ([fleet.md](fleet.md#inference-over-the-fleet-servers-tls)), so only machines outside the fleet need to reach this URL |
 | `start_on` | `"remote"` | where a new session that names no machine starts: `remote`, `local` or `any` ([fleet.md](fleet.md#where-new-sessions-start)). Set it with `pooltime view start-on`; a running server re-reads it |
+| `pool_mcp` | `"read"` | which of this pool's MCP tools machines get through the fleet server: `"read"` (the read-only ones), `"full"` (also `set_weight`) or `false`; `"off"` and `true` mean `false` and `"read"` ([fleet.md](fleet.md#the-pools-mcp-server-on-every-machine)) |
+| `weights` | none | `[fleet.weights]`: what a session of each project costs a machine, by repo name or GitHub `owner/repo`: `"heavy"` (3), `"medium"` (2, also a project not listed), `"light"` (1) or a number above 0 and at most 10. A running server re-reads it ([fleet.md](fleet.md#placement-and-resources)) |
+| `machines` | none | `[fleet.machines."NAME".cleanup]`: cleanup times for one machine, in place of the ones in its `agent.toml`: `unclaimed_hours`, `worktree_idle_hours`, `build_output_hours`, `old_days`. Set them with `pooltime server cleanup`; a running server re-reads them ([fleet.md](fleet.md#cleanup-times-from-the-fleet-server)) |
+| `mcp_adopt_refuse` | `[]` | profile ids that no machine may hand MCP sign-ins of to the broker, besides `claude-work`, which is always refused |
 
 ### `[fleet.push]`
 
@@ -121,6 +127,7 @@ Push notifications to the phone app through your own Firebase project. See
 | `min_interval` | `60s` | at most one push per device, session and event this often: it delays flags and news, and drops repeated questions |
 | `idle_after` | `5m` | hold pushes while you used a pooltime view less than this long ago; `"0s"` never holds ([push.md](push.md)) |
 | `android` | (none) | table with the Firebase Android app's `app_id`, `api_key`, `project_id`, `sender_id`, served to views |
+| `endpoint` | Google's FCM API | where pushes are sent; only tests change it |
 
 ## `[plugins]`
 

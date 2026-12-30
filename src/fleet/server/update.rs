@@ -243,6 +243,17 @@ impl VersionBook {
             return;
         }
         self.machines.insert(machine.to_owned(), next);
+        self.save();
+    }
+
+    pub fn rename_machine(&mut self, old: &str, new: &str) {
+        if let Some(v) = self.machines.remove(old) {
+            self.machines.insert(new.to_owned(), v);
+            self.save();
+        }
+    }
+
+    fn save(&self) {
         let Some(path) = &self.path else { return };
         let write = serde_json::to_vec_pretty(&self.machines)
             .map_err(anyhow::Error::from)

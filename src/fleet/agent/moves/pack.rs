@@ -121,6 +121,9 @@ pub struct Extra {
     /// The other ids the session goes by, for the target to find it by too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_ids: Vec<String>,
+    /// What `fleet_tune` set for the session, over its own `model` and `effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tune: Option<crate::fleet::claude::tune::Carried>,
     /// Only from an older source: what it carried from outside the checkout. Never sent; kept so
     /// the target refuses home folders ([`OlderDeps`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]

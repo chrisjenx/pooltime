@@ -2,7 +2,8 @@
 //! remote, the build output (untracked, git-ignored `target/` and `build/` folders) of merged
 //! worktrees, caches over their size cap (configured ones and the usual build caches), the
 //! folders of sessions with no project once they are done with them, and old leftovers in the
-//! system's temporary folders ([`temp`]). Nothing else is ever deleted.
+//! system's temporary folders ([`temp`]), and the conversations of sessions that are gone, their
+//! text kept ([`conversations`]). Nothing else is ever deleted.
 //!
 //! Since Part 1 of the cleanup design (`docs/superpowers/specs/2026-12-19-fleet-cleanup-design.md`):
 //! every cleaner has a mode ([`registry`]), every deletion asks the shared fail-closed
@@ -10,15 +11,25 @@
 //! a squash merge counts through `gh` ([`prs`]), session events queue a pass at once
 //! ([`events`]), and every pass is logged ([`log`]).
 
+pub mod claims;
+pub mod conversations;
 pub mod events;
 pub mod folders;
+pub mod headroom;
+pub mod idle_builds;
+/// What ended builds left behind.
+pub mod leftovers;
 pub mod live;
 pub mod log;
 pub mod open_files;
+#[cfg(any(target_os = "linux", test))]
+mod proc_fs;
 pub mod processes;
+pub mod projects;
 pub mod prs;
 pub mod registry;
 pub mod temp;
+pub mod times;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -30,7 +41,7 @@ use super::config::{CacheConfig, CleanupConfig, CleanupMode};
 use super::resources::{dir_size, disk_usage, mem_total};
 use super::worktrees::{self, keep_reasons, removal_reason, Worktree};
 use crate::fleet::claude::ClaudeCli;
-use crate::fleet::proto::{Cleanup, Resources, SessionInfo, WorktreeInfo};
+use crate::fleet::proto::{Cleanup, DiskUse, Resources, SessionInfo, WorktreeInfo};
 use crate::util::human_bytes;
 
 /// Removals kept for the report, newest first.
@@ -42,6 +53,9 @@ const MAX_NOTES: usize = 200;
 /// What the agent last learned about its worktrees and what it removed; read on every report.
 #[derive(Default)]
 pub struct Tracker {
+    session_folders: Vec<PathBuf>,
+    /// As the last cleanup pass found them; `None`: each counts as claimed.
+    claims: Option<claims::Claims>,
     commands: Vec<crate::fleet::proto::CommandInfo>,
     share: Option<crate::fleet::proto::ShareStatus>,
     secrets_login: Option<crate::fleet::proto::SecretsLoginStatus>,
@@ -57,9 +71,21 @@ pub struct Tracker {
     notes: VecDeque<(String, String)>,
     events: events::Events,
     pending: Vec<events::Event>,
+    disk_use: Vec<DiskUse>,
+    times: crate::fleet::proto::CleanupTimes,
 }
 
 impl Tracker {
+    /// The cleanup times the fleet server sets ([`times`]); whether they are other ones now.
+    pub fn set_times(&mut self, times: crate::fleet::proto::CleanupTimes) -> bool {
+        std::mem::replace(&mut self.times, times) != times
+    }
+
+    /// `own` with the times the fleet server sets.
+    pub fn policy(&self, own: &CleanupConfig) -> CleanupConfig {
+        times::apply(own, &self.times)
+    }
+
     /// Where no-project folders are, for [`Tracker::decorate`].
     pub fn set_sessions_root(&mut self, root: Option<PathBuf>) {
         self.sessions_root = root;
@@ -67,6 +93,11 @@ impl Tracker {
 
     pub fn sessions_root(&self) -> Option<PathBuf> {
         self.sessions_root.clone()
+    }
+
+    /// What takes the disk's space ([`headroom::measure`]).
+    pub fn set_disk_use(&mut self, uses: Vec<DiskUse>) {
+        self.disk_use = uses;
     }
 
     pub fn set_folder_sizes(&mut self, sizes: HashMap<PathBuf, u64>) {
@@ -93,8 +124,14 @@ impl Tracker {
         now: SystemTime,
         settle: Duration,
     ) {
+        self.session_folders = sessions.iter().map(|s| PathBuf::from(&s.cwd)).collect();
         let ev = self.events.observe(sessions, complete, now, settle);
         self.pending.extend(ev);
+    }
+
+    /// Where the sessions of the last listing work.
+    pub fn session_folders(&self) -> Vec<PathBuf> {
+        self.session_folders.clone()
     }
 
     pub fn take_events(&mut self) -> Vec<events::Event> {
@@ -143,7 +180,14 @@ impl Tracker {
         &self.profile_commands
     }
 
-    pub fn set_worktrees(&mut self, wts: Vec<Worktree>) {
+    pub fn set_claims(&mut self, c: Option<claims::Claims>) {
+        self.claims = c;
+    }
+
+    pub fn set_worktrees(&mut self, mut wts: Vec<Worktree>) {
+        for w in &mut wts {
+            mark_claimed(w, self.claims.as_ref());
+        }
         self.sizes.retain(|p, _| wts.iter().any(|w| &w.path == p));
         self.worktrees = wts;
         self.scanned = true;
@@ -186,7 +230,17 @@ impl Tracker {
             .map(|w| {
                 let in_use = w.contains_any(&cwds);
                 let idle = w.idle(now);
+                let abandoned = worktrees::abandoned(w, in_use, now);
+                let left = !abandoned.is_empty();
                 WorktreeInfo {
+                    project: left
+                        .then(|| crate::fleet::claude::prs::origin_cached(w.repo_path.to_str()?))
+                        .flatten(),
+                    changed_at: w.changed().filter(|_| left).and_then(|t| {
+                        let since = t.duration_since(UNIX_EPOCH).ok()?;
+                        u64::try_from(since.as_millis()).ok()
+                    }),
+                    abandoned,
                     repo: w.repo.clone(),
                     path: w.path.to_string_lossy().into_owned(),
                     branch: w.branch.clone(),
@@ -208,6 +262,7 @@ impl Tracker {
                 .sum()
         });
         Resources {
+            disk_use: self.disk_use.clone(),
             disk_free_bytes: disk.map(|d| d.0),
             disk_total_bytes: disk.map(|d| d.1),
             mem_total_bytes: mem_total(),
@@ -250,6 +305,36 @@ pub fn scan(repos: &BTreeMap<String, String>) -> Vec<Worktree> {
     out
 }
 
+/// The linked worktrees of `more` ([`projects::find`]), checkouts outside the list: what lies
+/// outside a `.claude/worktrees/` is marked [`Worktree::by_hand`].
+pub fn scan_more(more: &[(String, PathBuf)]) -> Vec<Worktree> {
+    let mut out = Vec::new();
+    for (name, path) in more {
+        match worktrees::discover(name, path) {
+            Ok(wts) => out.extend(wts.into_iter().map(|w| Worktree {
+                by_hand: !worktrees::made_by_claude(&w.path),
+                ..w
+            })),
+            Err(e) => tracing::debug!(repo = %name, "worktree scan failed: {e:#}"),
+        }
+    }
+    out
+}
+
+/// The worktrees a pass judges: the listed repos', and with `[cleanup] every_repo` those of
+/// `more` too.
+pub fn scan_all(
+    repos: &BTreeMap<String, String>,
+    more: &[(String, PathBuf)],
+    policy: &CleanupConfig,
+) -> Vec<Worktree> {
+    let mut wts = scan(repos);
+    if policy.every_repo {
+        wts.extend(scan_more(&other_repos(repos, more)));
+    }
+    wts
+}
+
 /// Working directories of this user's running processes. An error means they could not be
 /// listed, so nothing may be treated as unused.
 /// Limited in time: a dead network volume may never answer.
@@ -259,7 +344,13 @@ pub fn process_cwds() -> anyhow::Result<Vec<PathBuf>> {
 }
 
 fn list_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
-    let cwds = platform_process_cwds()?;
+    Ok(list_processes_at()?.into_iter().map(|(_, c)| c).collect())
+}
+
+/// This user's processes and where each works.
+fn list_processes_at() -> anyhow::Result<Vec<(u32, PathBuf)>> {
+    let found = platform_process_cwds()?;
+    let cwds: Vec<PathBuf> = found.iter().map(|(_, c)| c.clone()).collect();
     let own = std::env::current_dir()?;
     if !probe_ok(&cwds, &own) {
         bail!(
@@ -267,7 +358,52 @@ fn list_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
             own.display()
         );
     }
-    Ok(cwds)
+    Ok(found)
+}
+
+/// What uses the machine besides the served profiles' sessions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Others {
+    /// Where each program works, but for Claude Code itself.
+    pub cwds: Vec<PathBuf>,
+    /// Their command lines.
+    pub commands: Vec<String>,
+    /// The conversations of the profiles the agent doesn't serve, written in the activity window.
+    pub transcripts: Vec<live::TranscriptHit>,
+}
+
+/// [`Others`] now. A process that started between the two looks counts as another program.
+fn other_processes() -> anyhow::Result<Others> {
+    static STUCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let all = processes_by_id()?;
+    let at = open_files::timed(&STUCK, Duration::from_secs(40), list_processes_at)?;
+    Ok(others_of(all, at))
+}
+
+/// `all` (process ids and command lines) and `at` (process ids and where each works) without
+/// Claude Code's own.
+fn others_of(all: Vec<(u32, String)>, at: Vec<(u32, PathBuf)>) -> Others {
+    let (claude, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, c)| is_claude(c));
+    let claude: std::collections::HashSet<u32> = claude.into_iter().map(|(p, _)| p).collect();
+    Others {
+        cwds: at
+            .into_iter()
+            .filter(|(p, _)| !claude.contains(p))
+            .map(|(_, c)| c)
+            .collect(),
+        commands: others.into_iter().map(|(_, c)| c).collect(),
+        transcripts: Vec::new(),
+    }
+}
+
+/// `cmd` runs Claude Code itself: `claude`, or its versioned program
+/// (`~/.local/share/claude/versions/2.1.0`).
+fn is_claude(cmd: &str) -> bool {
+    let program = Path::new(argv0(cmd));
+    program.file_name().is_some_and(|n| n == "claude")
+        || program
+            .parent()
+            .is_some_and(|d| d.ends_with("claude/versions"))
 }
 
 /// The probe works: it lists `own`, the agent's own working directory (as given or resolved).
@@ -290,17 +426,15 @@ pub fn probe_ok(cwds: &[PathBuf], own: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
+fn platform_process_cwds() -> anyhow::Result<Vec<(u32, PathBuf)>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir("/proc")?.flatten() {
-        if e.file_name()
-            .to_string_lossy()
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-        {
+        if let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() {
             // Other users' processes are unreadable, and are not ours to protect.
             if let Ok(cwd) = std::fs::read_link(e.path().join("cwd")) {
-                out.push(cwd);
+                if !open_files::only_started_there(&e.path()) {
+                    out.push((pid, cwd));
+                }
             }
         }
     }
@@ -311,17 +445,14 @@ fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
+fn platform_process_cwds() -> anyhow::Result<Vec<(u32, PathBuf)>> {
     let uid = crate::fsutil::uid();
     let out = std::process::Command::new("lsof")
-        .args(["-w", "-a", "-u", &uid.to_string(), "-d", "cwd", "-Fn"])
+        .args(["-w", "-a", "-u", &uid.to_string(), "-d", "cwd", "-Fpcn"])
         .stdin(std::process::Stdio::null())
         .output()?;
-    let cwds: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.strip_prefix('n'))
-        .map(PathBuf::from)
-        .collect();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let cwds = cwds_in(&text, &open_files::only_started_there(&text));
     if cwds.is_empty() {
         bail!(
             "lsof listed no working directories: {}",
@@ -329,6 +460,22 @@ fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
         );
     }
     Ok(cwds)
+}
+
+/// The working folders in `lsof -Fpcn` output, but for those of the processes `elsewhere`.
+#[cfg(not(target_os = "linux"))]
+fn cwds_in(text: &str, elsewhere: &std::collections::HashSet<u32>) -> Vec<(u32, PathBuf)> {
+    let mut cwds = Vec::new();
+    // No process has the id 0: one that can't be read counts as just any.
+    let mut pid = 0;
+    for l in text.lines() {
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.parse().unwrap_or(0);
+        } else if let Some(cwd) = l.strip_prefix('n').filter(|_| !elsewhere.contains(&pid)) {
+            cwds.push((pid, PathBuf::from(cwd)));
+        }
+    }
+    cwds
 }
 
 /// One worktree as a cleanup pass judged it.
@@ -356,13 +503,43 @@ pub struct CacheReport {
     pub stopped: Option<String>,
 }
 
+impl CacheReport {
+    /// All that went as one, and how many entries that was; the agent's own log names each. One
+    /// entry goes by its own path, without a number. `None` when nothing went.
+    fn as_one(&self) -> Option<(Cleanup, Option<u32>)> {
+        let last = self.removals.last()?;
+        if self.removals.len() == 1 {
+            return Some((last.clone(), None));
+        }
+        let one = Cleanup {
+            at: last.at,
+            path: self.path.to_string_lossy().into_owned(),
+            bytes: self.removals.iter().map(|r| r.bytes).sum(),
+            reason: last.reason.clone(),
+        };
+        Some((one, u32::try_from(self.removals.len()).ok()))
+    }
+
+    /// What the pass decided: as one what went, and each entry that only would go.
+    fn decided(&self, removed: &std::collections::HashSet<&str>) -> Vec<(Cleanup, Option<u32>)> {
+        match self.as_one() {
+            Some(one) if removed.contains(one.0.path.as_str()) => vec![one],
+            _ => self.removals.iter().map(|r| (r.clone(), None)).collect(),
+        }
+    }
+}
+
 /// What one pass found and did.
 #[derive(Debug, Default)]
 pub struct PassReport {
     pub worktrees: Vec<Verdict>,
+    /// The worktrees sessions have, as the pass found them ([`claims`]).
+    pub claims: Option<claims::Claims>,
     /// Build output of merged worktrees deleted (or, on a dry run, that would be).
     pub builds: Vec<Cleanup>,
     pub caches: Vec<CacheReport>,
+    /// Old cache entries that went (or would) to keep part of the disk free, one per cache.
+    pub old_caches: Vec<Cleanup>,
     /// Caches left alone this pass because the tool that fills them is running (or running
     /// processes are unknown).
     pub skipped: Vec<String>,
@@ -383,9 +560,26 @@ pub trait Live {
     fn commands(&self) -> Option<Vec<String>>;
     /// Everything the shared liveness check reads, sampled now ([`live::Snapshot`]).
     fn snapshot(&self) -> live::Snapshot;
+    /// The worktrees sessions have ([`claims`]); `None` when unknown (each counts as claimed).
+    fn claims(&self) -> Option<claims::Claims> {
+        None
+    }
     /// The same for the last look just before a delete: nothing reused from earlier samples.
     fn last_look(&self) -> live::Snapshot {
         self.snapshot()
+    }
+    /// What uses the machine besides the served profiles' sessions; `None` when unknown.
+    fn others(&self) -> Option<Others> {
+        None
+    }
+    /// What the running processes hold open; `None` when unknown.
+    fn open(&self) -> Option<open_files::OpenFiles> {
+        None
+    }
+    /// Every session each profile lists, terminal ones too; `None` when a listing failed. A
+    /// profile whose list proves nothing (empty, or with a row without an id) is left out.
+    fn listed(&self) -> Option<Vec<conversations::Listed>> {
+        None
     }
 }
 
@@ -549,10 +743,23 @@ fn remove_counting(dir: &Path) -> std::io::Result<u64> {
     for f in &files {
         std::fs::remove_file(f)?;
     }
-    for d in dirs.iter().rev() {
-        std::fs::remove_dir(d)?;
-    }
+    keeping_time(dir.parent(), || {
+        dirs.iter().rev().try_for_each(std::fs::remove_dir)
+    })?;
     Ok(freed)
+}
+
+/// Delete something in `folder` with `f`: the time of a folder says when somebody last worked there,
+/// and that isn't now.
+fn keeping_time<T>(folder: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    let written = folder.and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    let done = f();
+    if let (Some(p), Some(t)) = (folder, written) {
+        if let Err(e) = std::fs::File::open(p).and_then(|d| d.set_modified(t)) {
+            tracing::debug!(path = %p.display(), "cleanup: its time can't be set back: {e}");
+        }
+    }
+    done
 }
 
 /// What a pass needs besides the repos and the policy.
@@ -563,6 +770,13 @@ pub struct Extras<'a> {
     pub sessions_root: Option<PathBuf>,
     /// The system's temporary folders; `None` skips their cleaner.
     pub temp: Option<temp::Setup>,
+    /// Checkouts beside the configured ones ([`projects::find`]). Without `[cleanup]
+    /// every_repo` their worktrees stay, and only lose old build output when the disk fills up.
+    pub more_repos: Vec<(String, PathBuf)>,
+    /// The agent's state folder; `None` skips the conversations' cleaner.
+    pub state_dir: Option<PathBuf>,
+    /// The disk now; `None` doesn't look at it.
+    pub disk: Option<&'a dyn Fn() -> Option<headroom::Disk>>,
 }
 
 impl Default for Extras<'_> {
@@ -571,6 +785,9 @@ impl Default for Extras<'_> {
             prs: &prs::NoPrs,
             sessions_root: None,
             temp: None,
+            more_repos: Vec::new(),
+            state_dir: None,
+            disk: None,
         }
     }
 }
@@ -621,6 +838,53 @@ fn fill_merged_pr(wt: &mut Worktree, prs: &dyn prs::PrLookup) {
     }
 }
 
+/// [`fill_merged_pr`] for all, those asked about longest ago first: a pass asks about only so
+/// many, and the same ones must not always be left out.
+fn fill_merged_prs(wts: &mut [Worktree], prs: &dyn prs::PrLookup) {
+    let mut order: Vec<&mut Worktree> = wts.iter_mut().collect();
+    order.sort_by_cached_key(|w| {
+        w.branch
+            .as_deref()
+            .and_then(|b| prs.last_asked(&w.repo_path, b))
+    });
+    for wt in order {
+        fill_merged_pr(wt, prs);
+    }
+}
+
+/// Fill in who has `wt`; `None` when that can't be told.
+fn mark_claimed(wt: &mut Worktree, claims: Option<&claims::Claims>) {
+    wt.claimed = claims.is_none_or(|c| c.has(&wt.path));
+    wt.by = claims.map_or(claims::By::Session, |c| c.by(&wt.path));
+    // A session can work in one from elsewhere (`git -C`) and leave no trace in its folder.
+    let used = claims.and_then(|c| c.last_used(&wt.path));
+    if wt.claimed && wt.touched.is_some() {
+        wt.touched = wt.touched.max(used);
+    }
+}
+
+/// The machine as it counts for `wt`, when that is another than `seen`: one whose work landed isn't
+/// used by a session that is over.
+fn without_over(
+    wt: &Worktree,
+    seen: &live::Snapshot,
+    claims: Option<&claims::Claims>,
+) -> Option<live::Snapshot> {
+    let over = &claims?.over;
+    let there = |s: &SessionInfo| {
+        live::over(s) && over.contains(&s.session_id) && live::inside(Path::new(&s.cwd), &wt.path)
+    };
+    let any = seen.sessions.as_ref().is_some_and(|l| l.iter().any(there));
+    (wt.work_done() && any).then(|| seen.without(over))
+}
+
+/// A session or process of `seen` works in `wt`, or that can't be told.
+fn works_in(wt: &Worktree, seen: &live::Snapshot) -> bool {
+    let sessions = seen.sessions.as_ref().map(|s| session_cwds(s));
+    let any = |cwds: &Option<Vec<PathBuf>>| cwds.as_ref().is_none_or(|c| wt.contains_any(c));
+    any(&seen.processes) || any(&sessions)
+}
+
 /// Another listed worktree lies inside `wt` (made from inside it): it goes first.
 fn holds_worktree(wt: &Worktree, all: &[PathBuf]) -> bool {
     all.iter().any(|p| p != &wt.path && p.starts_with(&wt.path))
@@ -664,15 +928,30 @@ pub fn run_pass_with(
     let build_mode = policy.mode_of("build-output");
     let cache_mode = policy.mode_of("caches");
     let snap = live.snapshot();
+    let mut staying: Vec<Worktree> = Vec::new();
     if wt_mode != CleanupMode::Off || build_mode != CleanupMode::Off {
-        let mut wts = scan(repos);
+        let mut wts = scan_all(repos, &extras.more_repos, policy);
         // A worktree made from inside another goes first.
         wts.sort_by_key(|w| std::cmp::Reverse(w.path.components().count()));
         let all: Vec<PathBuf> = wts.iter().map(|w| w.path.clone()).collect();
-        for mut wt in wts {
-            fill_merged_pr(&mut wt, extras.prs);
+        let mut open = None;
+        fill_merged_prs(&mut wts, extras.prs);
+        let claims = wts
+            .iter()
+            .any(|w| worktrees::made_by_claude(&w.path))
+            .then(|| live.claims())
+            .flatten();
+        for w in &mut wts {
+            mark_claimed(w, claims.as_ref());
+        }
+        report.claims = claims;
+        for wt in wts {
             let idle = wt.idle(now);
-            let in_use = cwds.is_none_or(|c| wt.contains_any(c));
+            let quieter = without_over(&wt, &snap, report.claims.as_ref());
+            let in_use = match &quieter {
+                Some(seen) => works_in(&wt, seen),
+                None => cwds.is_none_or(|c| wt.contains_any(c)),
+            };
             let mut keep = keep_reasons(&wt, in_use, idle, &limits);
             if cwds.is_none() {
                 keep.retain(|r| r != "in use");
@@ -682,9 +961,14 @@ pub fn run_pass_with(
                 keep.push("holds another worktree".to_owned());
             }
             if keep.is_empty() {
-                if let Some(why) = snap.why_live(&wt.path, None, now) {
+                let seen = quieter.as_ref().unwrap_or(&snap);
+                if let Some(why) = seen.why_live(&wt.path, None, now) {
                     keep.push(why);
                 }
+            }
+            if keep.is_empty() {
+                let open = open.get_or_insert_with(|| live.open());
+                keep.extend(why_open(&wt, open.as_ref(), idle, &limits));
             }
             let report_only = wt_mode != CleanupMode::On;
             // A dry run is someone reading the list: every size, kept worktrees' too.
@@ -703,7 +987,7 @@ pub fn run_pass_with(
                 match remove_worktree(&wt, live, &limits, None) {
                     Ok(done) => {
                         let reason = removal_reason(&wt, idle);
-                        if let Some(r) = &done.backup {
+                        for r in done.backup.iter().chain(&done.strays) {
                             report.decisions.push(decision(
                                 "worktrees",
                                 &wt.path,
@@ -772,9 +1056,13 @@ pub fn run_pass_with(
             // and it sits idle, clean and unused. One about to be removed takes its build
             // output along.
             let stays = !keep.is_empty() || report_only;
-            if policy.build_output && build_mode != CleanupMode::Off && stays {
+            let builds = policy.build_output && build_mode != CleanupMode::Off;
+            if builds && stays && !wt.by_hand {
                 let dry = dry_run || build_mode == CleanupMode::Report;
                 clean_build_output(&wt, cwds, live, dry, now, &mut report);
+            }
+            if stays && wt.lost.is_none() {
+                staying.push(wt.clone());
             }
             if wt_mode != CleanupMode::Off {
                 report.worktrees.push(Verdict {
@@ -788,9 +1076,38 @@ pub fn run_pass_with(
             }
         }
     }
+    if build_mode == CleanupMode::On && !dry_run {
+        idle_builds::finish_left(&staying, &mut report);
+    }
+    if policy.build_output && policy.build_output_hours > 0 && build_mode != CleanupMode::Off {
+        let cx = idle_builds::Setup {
+            worktrees: &staying,
+            live,
+            now,
+            dry_run: dry_run || build_mode == CleanupMode::Report,
+            age: Duration::from_secs(policy.build_output_hours.saturating_mul(3600)),
+        };
+        idle_builds::run(&cx, &mut report);
+    }
     if cache_mode != CleanupMode::Off {
         let dry = dry_run || cache_mode == CleanupMode::Report;
-        trim_caches(policy, home, dry, live, &mut report);
+        if let (Some(home), false, true) = (home, dry, policy.builtin_caches) {
+            headroom::finish_left(home);
+        }
+        trim_caches(policy, home, dry, now, live, &mut report);
+        if let (Some(home), true) = (home, policy.builtin_caches) {
+            let cx = leftovers::Setup {
+                home,
+                temp: (extras.temp.as_ref())
+                    .filter(|t| dry || t.mode == CleanupMode::On)
+                    .map_or(&[], |t| &t.roots),
+                worktrees: &staying,
+                live,
+                now,
+                dry_run: dry,
+            };
+            leftovers::run(&cx, &mut report);
+        }
     }
     if let Some(root) = &extras.sessions_root {
         let cleaner = folders::SessionFolders {
@@ -827,16 +1144,39 @@ pub fn run_pass_with(
     if let Some(setup) = &extras.temp {
         clean_temp(setup, now, dry_run, &snap, live, &mut report);
     }
-    // Build output and cache entries, as their own decisions.
+    if let Some(state_dir) = &extras.state_dir {
+        let cx = conversations::Setup::new(state_dir, live, now, dry_run);
+        conversations::run(policy, &cx, &mut report);
+    }
+    // Last, with what the rest freed: whether enough of the disk is free.
+    if let Some(disk) = extras
+        .disk
+        .and_then(|d| d())
+        .filter(|d| headroom::missing(*d, policy.keep_free_percent) > 0)
+    {
+        if build_mode != CleanupMode::Off && !policy.every_repo {
+            staying.extend(scan_more(&other_repos(repos, &extras.more_repos)));
+        }
+        let cx = headroom::Setup {
+            home,
+            worktrees: &staying,
+            live,
+            now,
+            dry_run,
+        };
+        headroom::run(policy, disk, &cx, &mut report);
+    }
+    // Build output and caches, as their own decisions.
     let removed: std::collections::HashSet<&str> =
         report.removed.iter().map(|c| c.path.as_str()).collect();
     let mut more = Vec::new();
-    for (cleaner, c) in report.builds.iter().map(|c| ("build-output", c)).chain(
-        report
-            .caches
-            .iter()
-            .flat_map(|r| r.removals.iter().map(|c| ("caches", c))),
-    ) {
+    let builds = report.builds.iter().cloned();
+    let trimmed = report.caches.iter().flat_map(|c| c.decided(&removed));
+    let old = report.old_caches.iter().cloned();
+    for (cleaner, c, count) in (builds.map(|c| ("build-output", c, None)))
+        .chain(trimmed.map(|(c, n)| ("caches", c, n)))
+        .chain(old.map(|c| ("caches", c, None)))
+    {
         let action = if removed.contains(c.path.as_str()) {
             log::Action::Removed
         } else {
@@ -845,11 +1185,11 @@ pub fn run_pass_with(
         more.push(log::Decision {
             at: c.at,
             cleaner: cleaner.into(),
-            target: c.path.clone(),
+            target: c.path,
             bytes: Some(c.bytes),
-            count: None,
+            count,
             action,
-            why: vec![c.reason.clone()],
+            why: vec![c.reason],
         });
     }
     report.decisions.extend(more);
@@ -902,6 +1242,24 @@ fn clean_temp(
     }
 }
 
+/// The repos in `more` that aren't one of `repos` under another name.
+pub fn other_repos(
+    repos: &BTreeMap<String, String>,
+    more: &[(String, PathBuf)],
+) -> Vec<(String, PathBuf)> {
+    let known: Vec<PathBuf> = repos
+        .values()
+        .filter_map(|p| Path::new(p).canonicalize().ok())
+        .collect();
+    more.iter()
+        .filter(|(_, p)| {
+            p.canonicalize()
+                .is_ok_and(|r| !known.contains(&r) && r.join(".git").is_dir())
+        })
+        .cloned()
+        .collect()
+}
+
 fn cleaner_id(c: &dyn registry::Cleaner) -> &'static str {
     c.id()
 }
@@ -915,6 +1273,7 @@ fn trim_caches(
     policy: &CleanupConfig,
     home: Option<&Path>,
     dry_run: bool,
+    now: SystemTime,
     live: &dyn Live,
     report: &mut PassReport,
 ) {
@@ -924,6 +1283,19 @@ fn trim_caches(
         }
         let dir = expand(&cache.path, home);
         if let Some(why) = cache_tool(&dir).and_then(|t| tool_blocks(t, live)) {
+            // On a busy machine some Gradle always runs; this cache can be trimmed all the same.
+            if headroom::is_build_cache(&dir) && check_cache_dir(&dir, home).is_ok() {
+                let max = (cache.max_gb.max(0.0) * f64::from(1u32 << 30)) as u64;
+                let done = headroom::trim_build_cache(&dir, max, dry_run, now, live, report);
+                if let Some(c) = done {
+                    if !dry_run {
+                        tracing::info!(path = %c.path, bytes = c.bytes, reason = %c.reason, "trimmed cache");
+                        report.removed.push(c.clone());
+                    }
+                    report.old_caches.push(c);
+                }
+                continue;
+            }
             report
                 .skipped
                 .push(format!("cache {}: {why}", dir.display()));
@@ -940,7 +1312,7 @@ fn trim_caches(
                     for r in &c.removals {
                         tracing::info!(path = %r.path, bytes = r.bytes, reason = %r.reason, "removed cache entry");
                     }
-                    report.removed.extend(c.removals.iter().cloned());
+                    report.removed.extend(c.as_one().map(|(one, _)| one));
                 }
                 report.caches.push(c);
             }
@@ -963,6 +1335,7 @@ fn trim_caches(
 /// written within the settle time. Anything else waits for the scheduled pass. Blocking.
 pub fn run_event_pass(
     repos: &BTreeMap<String, String>,
+    more: &[(String, PathBuf)],
     policy: &CleanupConfig,
     evs: &[events::Event],
     live: &dyn Live,
@@ -977,7 +1350,7 @@ pub fn run_event_pass(
     let now = SystemTime::now();
     let settle = Duration::from_secs(policy.merged_settle_minutes.saturating_mul(60));
     let snap = live.snapshot();
-    let wts = scan(repos);
+    let wts = scan_all(repos, more, policy);
     let all: Vec<PathBuf> = wts.iter().map(|w| w.path.clone()).collect();
     let no_wait = worktrees::Limits::all(Duration::ZERO);
     let mut done: Vec<PathBuf> = Vec::new();
@@ -1008,6 +1381,9 @@ pub fn run_event_pass(
         }
         if holds_worktree(&wt, &all) {
             keep.push("holds another worktree".into());
+        }
+        if keep.is_empty() && taken_by_another(&wt, live, &owner) {
+            keep.push(TAKEN.into());
         }
         if keep.is_empty() {
             if let Some(why) = snap.why_live(&wt.path, Some(&owner), now) {
@@ -1046,8 +1422,17 @@ pub fn run_event_pass(
             continue;
         }
         match remove_worktree(&wt, live, &no_wait, Some(&owner)) {
-            Ok(_) => {
+            Ok(done) => {
                 tracing::info!(path = %wt.path.display(), why = %why, "removed worktree on a session event");
+                for r in done.backup.iter().chain(&done.strays) {
+                    report.decisions.push(decision(
+                        "worktrees",
+                        &wt.path,
+                        None,
+                        log::Action::BackedUp,
+                        vec![r.clone()],
+                    ));
+                }
                 report.decisions.push(decision(
                     "worktrees",
                     &wt.path,
@@ -1228,6 +1613,42 @@ pub fn builtin_caches(home: Option<&Path>) -> Vec<CacheConfig> {
     out
 }
 
+/// A program (an editor, say) has something in the worktree open. When that can't be told, it is
+/// only kept if it goes early because no session has it.
+fn why_open(
+    wt: &Worktree,
+    open: Option<&open_files::OpenFiles>,
+    idle: Option<Duration>,
+    limits: &worktrees::Limits,
+) -> Option<String> {
+    let Some(open) = open else {
+        let claimed = Worktree {
+            claimed: true,
+            by: claims::By::Session,
+            ..wt.clone()
+        };
+        let early = wt.lost.is_some() || !keep_reasons(&claimed, false, idle, limits).is_empty();
+        return early.then(|| "whether a program has it open is unknown".to_owned());
+    };
+    let real = wt.path.canonicalize().ok();
+    std::iter::once(&wt.path)
+        .chain(&real)
+        .any(|p| headroom::is_open(p, open))
+        .then(|| "a program has it open".to_owned())
+}
+
+/// Why an event leaves a worktree to the scheduled pass and its idle limits.
+const TAKEN: &str = "another session may have it";
+
+/// A session other than the one the removal is for has a worktree of Claude's, or that can't be
+/// told.
+fn taken_by_another(wt: &Worktree, live: &dyn Live, owner: &live::Owner) -> bool {
+    worktrees::made_by_claude(&wt.path)
+        && live
+            .claims()
+            .is_none_or(|c| c.has_besides(&wt.path, Some(&owner.session_id)))
+}
+
 /// Judge the worktree again from fresh git state, and the machine as it is now, just before
 /// removing it. `owner` is the session an event pass removes it for (see [`live::Owner`]); a
 /// scheduled pass has none and every session counts.
@@ -1237,16 +1658,9 @@ fn remove_worktree(
     limits: &worktrees::Limits,
     owner: Option<&live::Owner>,
 ) -> anyhow::Result<worktrees::Removal> {
-    let in_use = match owner {
-        // The snapshot below judges the sessions, the owner discounted.
-        Some(_) => false,
-        None => {
-            let Some(cwds) = live.cwds() else {
-                bail!("running processes unknown at a last check");
-            };
-            wt.contains_any(&cwds)
-        }
-    };
+    if owner.is_none() && live.cwds().is_none() {
+        bail!("running processes unknown at a last check");
+    }
     let Some(mut now) = worktrees::recheck(wt) else {
         bail!("it changed or vanished before removal");
     };
@@ -1254,9 +1668,31 @@ fn remove_worktree(
         now.merged_pr = wt.merged_pr;
         now.merged = true;
     }
+    // A session may have taken it up since.
+    if owner.is_some_and(|o| taken_by_another(&now, live, o)) {
+        bail!("kept after a last check: {TAKEN}");
+    }
+    let claims = live.claims();
+    mark_claimed(&mut now, claims.as_ref());
+    if wt.claimed && !now.claimed {
+        (now.claimed, now.by) = (true, wt.by);
+    }
+    let mut seen = live.last_look();
+    let in_use = match owner {
+        // The snapshot below judges the sessions, the owner discounted.
+        Some(_) => false,
+        None => match without_over(&now, &seen, claims.as_ref()) {
+            Some(quieter) => {
+                seen = quieter;
+                works_in(&now, &seen)
+            }
+            None => live.cwds().is_none_or(|c| now.contains_any(&c)),
+        },
+    };
     let at = SystemTime::now();
     let mut keep = keep_reasons(&now, in_use, now.idle(at), limits);
-    if let Some(why) = live.last_look().why_live(&now.path, owner, at) {
+    keep.extend(why_open(&now, live.open().as_ref(), now.idle(at), limits));
+    if let Some(why) = seen.why_live(&now.path, owner, at) {
         keep.push(why);
     }
     if !keep.is_empty() {
@@ -1272,6 +1708,7 @@ const TRANSCRIPT_TTL: Duration = Duration::from_secs(120);
 /// process command lines. Called on a blocking thread.
 struct Fresh {
     clis: Vec<ClaudeCli>,
+    home: Option<PathBuf>,
     rt: tokio::runtime::Handle,
     transcripts: std::sync::Mutex<Option<(std::time::Instant, Vec<live::TranscriptHit>)>>,
 }
@@ -1280,6 +1717,7 @@ impl Fresh {
     fn new(clis: &[ClaudeCli]) -> Self {
         Fresh {
             clis: clis.to_vec(),
+            home: crate::config::home_dir(),
             rt: tokio::runtime::Handle::current(),
             transcripts: std::sync::Mutex::new(None),
         }
@@ -1320,12 +1758,103 @@ impl Live for Fresh {
         process_commands().ok()
     }
 
+    fn others(&self) -> Option<Others> {
+        let served: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
+        let unserved = claims::unserved(self.home.as_deref()?, &served)?;
+        let transcripts =
+            live::scan_transcripts(&unserved, SystemTime::now(), live::ACTIVITY_WINDOW)?;
+        // Last, as it says what runs right now.
+        let programs = other_processes()
+            .map_err(|e| tracing::debug!("cleanup: other programs unknown: {e:#}"))
+            .ok()?;
+        Some(Others {
+            transcripts,
+            ..programs
+        })
+    }
+
     fn snapshot(&self) -> live::Snapshot {
         self.sample(false)
     }
 
     fn last_look(&self) -> live::Snapshot {
         self.sample(true)
+    }
+
+    fn claims(&self) -> Option<claims::Claims> {
+        let served: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
+        let unserved = claims::unserved(self.home.as_deref()?, &served)?;
+        // Done, and it wrote nothing for a while: `done` alone only means that a turn ended.
+        let wrote: std::collections::HashSet<String> = self
+            .transcripts(true)?
+            .into_iter()
+            .map(|t| t.session_id)
+            .collect();
+        // Every id of theirs: the conversation goes on under another one after a `/clear`.
+        let mut listed: HashMap<String, String> = HashMap::new();
+        let sessions = self.sessions()?;
+        let quiet = |s: &&SessionInfo| {
+            !wrote.contains(&s.session_id) && !s.other_ids.iter().any(|id| wrote.contains(id))
+        };
+        // A move stops its session and takes the worktree along.
+        let moves = |s: &SessionInfo| {
+            let mut ids = s.other_ids.iter().chain([&s.session_id]);
+            ids.any(|id| crate::fleet::claude::lock::moving_to(id).is_some())
+        };
+        let over = sessions.iter().filter(|s| live::over(s) && !moves(s));
+        let over = over.filter(quiet);
+        let over: std::collections::BTreeSet<String> = over.map(|s| s.session_id.clone()).collect();
+        for s in &sessions {
+            for id in &s.other_ids {
+                listed.insert(id.clone(), s.session_id.clone());
+            }
+        }
+        // A session's own id is its own, whoever else went by it.
+        for s in sessions {
+            listed.insert(s.session_id.clone(), s.session_id);
+        }
+        // Those open in a terminal too, which `sessions` leaves out.
+        for id in self.clis.iter().flat_map(|c| c.listed()).map(|l| l.id) {
+            listed.entry(id.clone()).or_insert(id);
+        }
+        let mut claims = claims::find(&served, &listed, &unserved, SystemTime::now())?;
+        claims.over = over.difference(&claims.asked).cloned().collect();
+        Some(claims)
+    }
+
+    fn listed(&self) -> Option<Vec<conversations::Listed>> {
+        let served: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
+        let mut profiles = claims::unserved(self.home.as_deref()?, &served)?;
+        profiles.extend(served);
+        let mut out = Vec::new();
+        for cli in &self.clis {
+            let profile = cli.resolved_config_dir();
+            let sessions = self.rt.block_on(cli.list()).ok()?;
+            let everyone = cli.listed();
+            let unsure = everyone.is_empty() || everyone.iter().any(|l| l.id.is_empty());
+            if unsure || conversations::shared(&profile, &profiles) {
+                tracing::info!(
+                    profile = %profile.display(),
+                    unsure,
+                    "cleanup: old conversations stay, whose they are can't be told"
+                );
+                continue;
+            }
+            let mut ids: std::collections::BTreeSet<String> =
+                everyone.into_iter().map(|l| l.id).collect();
+            for s in sessions {
+                ids.extend(s.other_ids);
+                ids.insert(s.session_id);
+            }
+            out.push(conversations::Listed { profile, ids });
+        }
+        Some(out)
+    }
+
+    fn open(&self) -> Option<open_files::OpenFiles> {
+        open_files::sample()
+            .map_err(|e| tracing::debug!("cleanup: open files unknown: {e:#}"))
+            .ok()
     }
 }
 
@@ -1346,6 +1875,11 @@ pub struct Options {
     pub prs: Option<std::sync::Arc<dyn prs::PrLookup>>,
     pub sessions_root: Option<PathBuf>,
     pub temp: Option<temp::Setup>,
+    /// Folders to look for checkouts in ([`projects::find`]); those the sessions work in are
+    /// found without.
+    pub roots: Vec<PathBuf>,
+    /// The agent's state folder: with it, old conversations go ([`conversations`]).
+    pub state_dir: Option<PathBuf>,
     /// Where the cleanup log is written (never on a dry run).
     pub log: Option<PathBuf>,
 }
@@ -1368,6 +1902,11 @@ pub async fn run_once(
             (_, Err(_)) => {}
         }
     }
+    let mut at: Vec<PathBuf> = Vec::new();
+    if let Ok(s) = &sessions {
+        at.extend(s.iter().map(|s| PathBuf::from(&s.cwd)));
+    }
+    let served: Vec<PathBuf> = clis.iter().map(|c| c.resolved_config_dir()).collect();
     let procs = tokio::task::spawn_blocking(process_cwds).await;
     let cwds = match (sessions, procs) {
         (Ok(s), Ok(Ok(mut p))) => {
@@ -1390,10 +1929,17 @@ pub async fn run_once(
     let live = Fresh::new(clis);
     tokio::task::spawn_blocking(move || {
         let no = prs::NoPrs;
+        let home = crate::config::home_dir();
+        let disk = || home.as_deref().and_then(disk_usage);
+        let used = |home| projects::used(home, &served);
+        at.extend(home.as_deref().map(used).unwrap_or_default());
         let extras = Extras {
             prs: opts.prs.as_deref().unwrap_or(&no),
             sessions_root: opts.sessions_root.clone(),
             temp: opts.temp.clone(),
+            more_repos: projects::find(&opts.roots, &at),
+            state_dir: opts.state_dir.clone(),
+            disk: Some(&disk),
         };
         let report = run_pass_with(
             &repos,
@@ -1402,7 +1948,7 @@ pub async fn run_once(
             &known_sizes,
             dry_run,
             SystemTime::now(),
-            crate::config::home_dir().as_deref(),
+            home.as_deref(),
             &live,
             &extras,
         );
@@ -1429,8 +1975,11 @@ pub async fn run_events(
     let live = Fresh::new(clis);
     tokio::task::spawn_blocking(move || {
         let no = prs::NoPrs;
+        // The session itself may be gone from the list: its event still says where it was.
+        let at: Vec<PathBuf> = evs.iter().map(|e| e.cwd.clone()).collect();
         let report = run_event_pass(
             &repos,
+            &projects::find(&[], &at),
             &policy,
             &evs,
             &live,
@@ -1632,16 +2181,24 @@ pub fn cache_tool(dir: &Path) -> Option<CacheTool> {
 
 /// Command lines of the running processes. Blocking.
 pub fn process_commands() -> anyhow::Result<Vec<String>> {
+    Ok(processes_by_id()?.into_iter().map(|(_, c)| c).collect())
+}
+
+/// The running processes' ids and command lines.
+fn processes_by_id() -> anyhow::Result<Vec<(u32, String)>> {
     let out = std::process::Command::new("ps")
-        .args(["-axww", "-o", "args="])
+        .args(["-axww", "-o", "pid=,args="])
         .output()?;
     if !out.status.success() {
         bail!("ps failed");
     }
-    let cmds: Vec<String> = String::from_utf8_lossy(&out.stdout)
+    let cmds: Vec<(u32, String)> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| l.trim().to_owned())
-        .filter(|l| !l.is_empty())
+        .filter_map(|l| {
+            let (pid, cmd) = l.trim().split_once(char::is_whitespace)?;
+            Some((pid.parse().ok()?, cmd.trim().to_owned()))
+        })
+        .filter(|(_, c)| !c.is_empty())
         .collect();
     if cmds.is_empty() {
         bail!("ps listed no processes");
@@ -1744,7 +2301,10 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
             .bytes
             .map(|b| human_bytes(b, false))
             .unwrap_or_else(|| "?".into());
-        let branch = w.branch.as_deref().unwrap_or("(detached)");
+        let branch = match w.lost {
+            Some(_) => "(no worktree)",
+            None => w.branch.as_deref().unwrap_or("(detached)"),
+        };
         if v.keep.is_empty() {
             let path = w.path.to_string_lossy();
             let backup = v
@@ -1785,15 +2345,25 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
             human_bytes(c.bytes, false),
             human_bytes(c.max_bytes, false)
         ));
+        let went = c.as_one().map(|(one, _)| one.path).unwrap_or_default();
         for r in &c.removals {
             lines.push(format!(
                 "{}  {}  [{}]: {}",
-                verb_of(&r.path),
+                verb_of(&went),
                 r.path,
                 human_bytes(r.bytes, false),
                 r.reason
             ));
         }
+    }
+    for c in &report.old_caches {
+        lines.push(format!(
+            "{}  {}  [{}]: {}",
+            verb_of(&c.path),
+            c.path,
+            human_bytes(c.bytes, false),
+            c.reason
+        ));
     }
     for d in report
         .decisions
@@ -1818,6 +2388,7 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
         ));
     }
     lines.extend(temp::describe(&report.decisions, dry_run));
+    lines.extend(conversations::describe(&report.decisions));
     for s in &report.skipped {
         lines.push(format!("skipped {s}"));
     }
@@ -2783,6 +3354,72 @@ mod tests {
     }
 
     #[test]
+    fn a_trimmed_cache_is_one_line_in_the_log_with_all_that_went() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..7 {
+            file(&dir.join(format!("e{i}")), MIB, 1000 - i);
+        }
+        let policy = CleanupConfig {
+            caches: vec![cache(&dir, 1.5)],
+            builtin_caches: false,
+            ..CleanupConfig::default()
+        };
+        let state = tmp.path().join("log.json");
+        let pass = |dry_run| {
+            run_pass(
+                &BTreeMap::new(),
+                &policy,
+                Some(&[]),
+                &HashMap::new(),
+                dry_run,
+                SystemTime::now(),
+                None,
+                &nobody(),
+            )
+        };
+        let said = |r: &PassReport, dry_run, verb: &str| {
+            let lines = describe(r, dry_run);
+            let of = lines.iter().filter(|l| l.contains("/cache/e"));
+            assert_eq!(of.clone().count(), 6, "{lines:?}");
+            assert!(of.clone().all(|l| l.starts_with(verb)), "{lines:?}");
+        };
+        // A dry run names each.
+        let dry = pass(true);
+        assert_eq!(dry.decisions.len(), 6);
+        assert!((dry.decisions.iter())
+            .all(|d| d.action == log::Action::WouldRemove && d.count.is_none()));
+        assert!(dry.removed.is_empty() && dir.join("e0").exists());
+        said(&dry, true, "would remove");
+        let done = pass(false);
+        assert_eq!(done.decisions.len(), 1, "{:?}", done.decisions);
+        let d = &done.decisions[0];
+        assert_eq!(d.target, dir.to_string_lossy());
+        assert_eq!((d.action, d.count), (log::Action::Removed, Some(6)));
+        assert!(d.bytes.unwrap() >= 6 * MIB as u64);
+        assert_eq!(done.removed.len(), 1);
+        said(&done, false, "removed");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        write_log(&state, &done, None);
+        let log = log::Log::load(&state);
+        assert_eq!(log.decisions.len(), 1);
+        assert_eq!(log.passes[0].cleaners["caches"].removed, 6);
+        assert!(log::describe(&log)[0].contains("(6 entries)"));
+        // Under its cap by now: nothing to say.
+        assert!(pass(false).decisions.is_empty());
+        // One, the older, by its own name.
+        file(&dir.join("late"), MIB, 5);
+        let one = pass(false);
+        assert_eq!(one.decisions.len(), 1);
+        assert!(one.decisions[0].target.ends_with("/cache/e6"));
+        assert_eq!(one.decisions[0].count, None);
+        assert!(describe(&one, false)
+            .iter()
+            .any(|l| l.starts_with("removed") && l.contains("/e6")));
+    }
+
+    #[test]
     fn a_cache_entry_written_to_inside_counts_as_recent() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("cache");
@@ -2943,6 +3580,7 @@ mod tests {
                 prs,
                 sessions_root: None,
                 temp: None,
+                ..Extras::default()
             },
         )
     }
@@ -3120,6 +3758,1347 @@ mod tests {
         sh_git(&f.repo, &["cat-file", "-e", &sha]);
     }
 
+    /// A project outside the list, with a worktree per name in its `.claude/worktrees/`: each
+    /// has a commit of its own that is merged into the remote default branch.
+    fn unlisted(names: &[&'static str]) -> Fixture {
+        let mut f = tier_fixture(&[]);
+        std::fs::write(f.repo.join(".git/info/exclude"), ".claude/\nbuild/\n").unwrap();
+        for name in names {
+            let p = f.repo.join(".claude/worktrees").join(name);
+            sh_git(
+                &f.repo,
+                &["worktree", "add", "-q", "-b", name, p.to_str().unwrap()],
+            );
+            commit(&p, name);
+            sh_git(&f.repo, &["merge", "-q", "--no-edit", name]);
+            f.wt.insert(name, p);
+        }
+        sh_git(&f.repo, &["push", "-q", "origin", "main"]);
+        f
+    }
+
+    /// A pass over `f`'s project, which is not in the list.
+    fn unlisted_pass(f: &Fixture, policy: &CleanupConfig, live: &dyn Live) -> PassReport {
+        for p in f.wt.values() {
+            age(p, 400 * DAY);
+        }
+        run_pass_with(
+            &BTreeMap::new(),
+            policy,
+            live.cwds().as_deref(),
+            &HashMap::new(),
+            false,
+            SystemTime::now(),
+            None,
+            live,
+            &Extras {
+                more_repos: vec![("app".into(), f.repo.clone())],
+                ..Extras::default()
+            },
+        )
+    }
+
+    #[test]
+    fn finished_worktrees_of_a_project_outside_the_list_go_too() {
+        let mut f = unlisted(&["done", "built"]);
+        std::fs::create_dir(f.wt["built"].join("build")).unwrap();
+        std::fs::write(f.wt["built"].join("build/app.bin"), "bin").unwrap();
+        // Merged too, but someone made it by hand beside the project.
+        let by_hand = f.repo.parent().unwrap().join("app-2");
+        sh_git(
+            &f.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "by-hand",
+                by_hand.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir(by_hand.join("build")).unwrap();
+        std::fs::write(by_hand.join("build/app.bin"), "bin").unwrap();
+        f.wt.insert("by-hand", by_hand.clone());
+        // Turned off: nothing goes.
+        let off = CleanupConfig {
+            every_repo: false,
+            ..CleanupConfig::default()
+        };
+        let pass = unlisted_pass(&f, &off, &nobody());
+        assert!(pass.removed.is_empty() && pass.worktrees.is_empty());
+        assert!(f.wt.values().all(|p| p.is_dir()));
+
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &nobody());
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(!f.wt["done"].exists() && !f.wt["built"].exists());
+        assert_eq!(
+            by_name(&f, &pass, "by-hand").keep,
+            ["outside .claude/worktrees, in a project not in the repos list"]
+        );
+        assert!(by_hand.join("build/app.bin").is_file());
+        assert!(f.repo.join("base").is_file(), "the main checkout stays");
+        // In the list, it goes like any other.
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(!by_hand.exists(), "{:?}", pass.worktrees);
+    }
+
+    /// The part that can't be undone: merged into the default branch and untouched for a year,
+    /// yet each still holds something nobody else has.
+    #[test]
+    fn a_worktree_with_work_of_its_own_always_stays() {
+        type Do = fn(&Path);
+        let cases: [(&'static str, Do, &str); 12] = [
+            (
+                "edited",
+                |p| std::fs::write(p.join("base"), "x").unwrap(),
+                "uncommitted changes",
+            ),
+            (
+                "staged",
+                |p| {
+                    std::fs::write(p.join("base"), "x").unwrap();
+                    sh_git(p, &["add", "base"]);
+                },
+                "uncommitted changes",
+            ),
+            (
+                "untracked",
+                |p| std::fs::write(p.join("n.txt"), "x").unwrap(),
+                "uncommitted changes",
+            ),
+            (
+                "untracked-hidden",
+                |p| {
+                    sh_git(p, &["config", "status.showUntrackedFiles", "no"]);
+                    std::fs::write(p.join("n.txt"), "x").unwrap();
+                },
+                "uncommitted changes",
+            ),
+            (
+                "deleted",
+                |p| std::fs::remove_file(p.join("base")).unwrap(),
+                "uncommitted changes",
+            ),
+            (
+                "detached",
+                |p| {
+                    sh_git(p, &["checkout", "-q", "--detach"]);
+                    commit(p, "more");
+                },
+                "detached, with commits on no branch or remote",
+            ),
+            (
+                "paused-rebase",
+                |p| {
+                    commit(p, "more");
+                    // Stops right away, on the default branch's own commit, with a clean tree.
+                    sh_git(
+                        p,
+                        &[
+                            "-c",
+                            "sequence.editor=printf 'break\\n' >",
+                            "rebase",
+                            "-q",
+                            "-i",
+                            "origin/main",
+                        ],
+                    );
+                },
+                "in the middle of a rebase, merge or bisect",
+            ),
+            (
+                "bisecting",
+                |p| sh_git(p, &["bisect", "start"]),
+                "in the middle of a rebase, merge or bisect",
+            ),
+            (
+                "skip-worktree",
+                |p| {
+                    sh_git(p, &["update-index", "--skip-worktree", "base"]);
+                    std::fs::write(p.join("base"), "x").unwrap();
+                },
+                "git overlooks changes to some of its files",
+            ),
+            (
+                "assume-unchanged",
+                |p| {
+                    sh_git(p, &["update-index", "--assume-unchanged", "base"]);
+                    std::fs::write(p.join("base"), "x").unwrap();
+                },
+                "git overlooks changes to some of its files",
+            ),
+            (
+                "secrets",
+                |p| {
+                    std::fs::create_dir(p.join("build")).unwrap();
+                    std::fs::write(p.join("build/.env"), "x").unwrap();
+                },
+                "a git-ignored folder holds a repo or local files",
+            ),
+            (
+                "broken",
+                |p| std::fs::write(p.join(".git"), "gitdir: /gone").unwrap(),
+                "",
+            ),
+        ];
+        // `broken` comes first by itself: the idle clock can't be set back once `.git` is gone.
+        let names: Vec<&'static str> = cases.iter().map(|c| c.0).collect();
+        let f = unlisted(&names);
+        for (name, change, _) in cases.iter().filter(|c| c.0 != "broken") {
+            eprintln!("{name}");
+            change(&f.wt[name]);
+        }
+        let mut f = f;
+        let broken = f.wt.remove("broken").unwrap();
+        age(&broken, 400 * DAY);
+        std::fs::write(broken.join(".git"), "gitdir: /gone").unwrap();
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(pass.removed.is_empty(), "{:?}", pass.removed);
+        assert!(broken.join("broken").is_file());
+        for (name, _, why) in cases.iter().filter(|c| c.0 != "broken") {
+            let keep = &by_name(&f, &pass, name).keep;
+            assert!(keep.iter().any(|k| k == why), "{name}: {keep:?}");
+            assert!(f.wt[name].is_dir(), "{name} was removed");
+        }
+        // The same worktrees of a listed project, and on a session's end, without idle waits.
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(pass.removed.is_empty(), "{:?}", pass.removed);
+        let evs: Vec<events::Event> =
+            f.wt.values()
+                .map(|p| events::Event {
+                    session_id: "s1".into(),
+                    cwd: p.clone(),
+                    cause: events::Cause::Removed,
+                    pr: Some(1),
+                })
+                .collect();
+        let pass = run_event_pass(
+            &BTreeMap::new(),
+            &[("app".into(), f.repo.clone())],
+            &CleanupConfig::default(),
+            &evs,
+            &nobody(),
+            &prs::NoPrs,
+            false,
+        );
+        assert_eq!(pass.decisions.len(), evs.len());
+        assert!(pass.removed.is_empty(), "{:?}", pass.removed);
+        assert!(f.wt.values().all(|p| p.is_dir()));
+    }
+
+    /// What tools make again, and copies of the main checkout's setup files, go with a worktree.
+    /// Beside anything else, or when it only looks like that, everything stays as it was.
+    #[test]
+    fn what_tools_left_keeps_no_worktree_and_anything_else_does() {
+        const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# by a tool\n";
+        const SETTINGS: &str = ".claude/settings.local.json";
+        fn put(p: &Path, rel: &str, text: &str) {
+            let file = p.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        fn link(p: &Path, rel: &str, to: &Path) {
+            std::os::unix::fs::symlink(to, p.join(rel)).unwrap();
+        }
+        fn main_of(p: &Path) -> &Path {
+            p.ancestors().nth(3).unwrap()
+        }
+        type Do = fn(&Path);
+        let go: [(&'static str, Do); 7] = [
+            ("tagged", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                put(p, ".build/debug/a.o", "x");
+                // Only the link goes.
+                link(p, ".build/out", &main_of(p).join("precious"));
+            }),
+            ("tagged-deeper", |p| {
+                put(p, "tools/gen/.build/CACHEDIR.TAG", TAG);
+                put(p, "tools/gen/.build/a.o", "x");
+            }),
+            ("named", |p| {
+                put(p, "app/.gradle/9.9/lock", "x");
+                put(p, ".DS_Store", "x");
+            }),
+            ("settings-copy", |p| put(p, SETTINGS, "{\"main\":1}")),
+            ("env-copy", |p| put(p, "app/.env", "KEY=main")),
+            ("env-copy-in-ignored", |p| put(p, "build/x/.env", "KEY=x")),
+            ("all", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                put(p, SETTINGS, "{\"main\":1}");
+                put(p, "app/.env", "KEY=main");
+                put(p, "build/out.bin", "x");
+            }),
+        ];
+        let stay: [(&'static str, Do); 20] = [
+            ("node-modules-by-hand", |p| {
+                put(p, "fixtures/a/node_modules/dep/index.js", "mine")
+            }),
+            ("node-modules-env", |p| {
+                put(p, "fixtures/b/node_modules/dep/.env", "KEY=mine")
+            }),
+            ("settings-edited", |p| put(p, SETTINGS, "{\"main\":2}")),
+            ("env-edited", |p| put(p, "app/.env", "KEY=mine")),
+            ("env-only-here", |p| put(p, "web/.env", "KEY=main")),
+            ("env-in-ignored-edited", |p| put(p, "build/x/.env", "KEY=y")),
+            ("env-main-links-here", |p| {
+                put(p, "linked/.env", "KEY=only");
+                std::fs::create_dir(main_of(p).join("linked")).unwrap();
+                link(main_of(p), "linked/.env", &p.join("linked/.env"));
+            }),
+            ("folder-main-links-here", |p| {
+                put(p, "linked-dir/.env", "KEY=only");
+                link(main_of(p), "linked-dir", &p.join("linked-dir"));
+            }),
+            ("other-copy", |p| put(p, "notes.md", "same in main")),
+            ("no-tag", |p| put(p, ".build/debug/a.o", "x")),
+            ("wrong-tag", |p| put(p, "qa/CACHEDIR.TAG", "my notes")),
+            ("tag-by-link", |p| {
+                put(p, "qa/shot.png", "x");
+                put(main_of(p), "tag", TAG);
+                link(p, "qa/CACHEDIR.TAG", &main_of(p).join("tag"));
+            }),
+            ("tag-beside", |p| {
+                put(p, "qa/.build/CACHEDIR.TAG", TAG);
+                put(p, "qa/shot.png", "x");
+            }),
+            ("tagged-with-env", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                put(p, ".build/a/.env", "KEY=mine");
+            }),
+            ("tagged-with-repo", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                std::fs::create_dir_all(p.join(".build/r")).unwrap();
+                sh_git(&p.join(".build/r"), &["init", "-q"]);
+                commit(&p.join(".build/r"), "only-here");
+            }),
+            ("named-is-a-file", |p| put(p, ".gradle", "my notes")),
+            ("named-is-a-link", |p| {
+                link(p, "node_modules", &main_of(p).join("precious"))
+            }),
+            ("plain-build", |p| put(p, "target/a.o", "x")),
+            ("beside-an-edit", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                put(p, "base", "edited");
+            }),
+            ("beside-a-script", |p| {
+                put(p, ".build/CACHEDIR.TAG", TAG);
+                put(p, "hook.py", "x");
+            }),
+        ];
+        let all: Vec<_> = go.iter().chain(&stay).collect();
+        let names: Vec<&'static str> = all.iter().map(|c| c.0).collect();
+        let f = unlisted(&names);
+        let ignored =
+            ".claude/worktrees/\nbuild/\n.env\nnode_modules/\n!fixtures/**/node_modules/\n";
+        std::fs::write(f.repo.join(".git/info/exclude"), ignored).unwrap();
+        put(&f.repo, SETTINGS, "{\"main\":1}");
+        put(&f.repo, "app/.env", "KEY=main");
+        put(&f.repo, "build/x/.env", "KEY=x");
+        put(&f.repo, "notes.md", "same in main");
+        put(&f.repo, "precious/a", "x");
+        for (name, change) in all {
+            change(&f.wt[name]);
+        }
+        // Every file and link in `dir`, with what it holds.
+        fn held(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+            let mut out = BTreeMap::new();
+            let mut todo = vec![dir.to_path_buf()];
+            while let Some(d) = todo.pop() {
+                for e in std::fs::read_dir(d).unwrap().flatten() {
+                    let kind = e.file_type().unwrap();
+                    if kind.is_dir() {
+                        todo.push(e.path());
+                    } else if kind.is_symlink() {
+                        out.insert(e.path(), b"link".to_vec());
+                    } else {
+                        out.insert(e.path(), std::fs::read(e.path()).unwrap());
+                    }
+                }
+            }
+            out
+        }
+        let main_files = || {
+            let mut all = BTreeMap::new();
+            for d in ["app", "build", "precious", "linked", "linked-dir"] {
+                all.extend(held(&f.repo.join(d)));
+            }
+            all.extend(
+                held(&f.repo.join(".claude"))
+                    .into_iter()
+                    .filter(|(p, _)| !p.starts_with(f.repo.join(".claude/worktrees"))),
+            );
+            all
+        };
+        let (main_before, before): (_, Vec<_>) = (
+            main_files(),
+            stay.iter().map(|(n, _)| held(&f.wt[n])).collect(),
+        );
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        for (name, _) in &go {
+            let keep = &by_name(&f, &pass, name).keep;
+            assert!(!f.wt[name].exists(), "{name} stayed: {keep:?}");
+        }
+        for ((name, _), before) in stay.iter().zip(before) {
+            assert!(f.wt[name].is_dir(), "{name} was removed");
+            assert!(!by_name(&f, &pass, name).keep.is_empty(), "{name}");
+            assert_eq!(held(&f.wt[name]), before, "{name}");
+        }
+        assert_eq!(main_files(), main_before);
+        assert!(f.repo.join("tag").exists() && f.repo.join("notes.md").exists());
+    }
+
+    /// Between the last look and the removal somebody writes a file.
+    #[test]
+    fn a_file_that_comes_up_at_the_last_moment_keeps_the_worktree_and_all_in_it() {
+        let f = unlisted(&["w"]);
+        let p = &f.wt["w"];
+        std::fs::create_dir(p.join(".gradle")).unwrap();
+        std::fs::write(p.join(".gradle/lock"), "x").unwrap();
+        let wts = scan(&f.repos());
+        assert!(!wts[0].dirty, "{:?}", wts[0]);
+        std::fs::write(p.join("new.md"), "x").unwrap();
+        let e = worktrees::remove(&wts[0]).unwrap_err();
+        assert!(format!("{e:#}").contains("uncommitted changes"), "{e:#}");
+        assert!(p.join("new.md").exists() && p.join(".gradle/lock").exists());
+        std::fs::remove_file(p.join("new.md")).unwrap();
+        worktrees::remove(&wts[0]).unwrap();
+        assert!(!p.exists());
+    }
+
+    /// A folder git no longer knows, with nothing but what a build or an IDE writes and the
+    /// project's own rules ignore, goes like an empty one. With any other file all of it stays.
+    #[test]
+    fn a_lost_folder_with_only_build_output_goes_and_any_other_file_keeps_it() {
+        let f = unlisted(&[]);
+        let rules = ".claude/\nbuild/\n.idea/\n.env\nscratch/\n*.log\n";
+        std::fs::write(f.repo.join(".git/info/exclude"), rules).unwrap();
+        // Tracked in the project although its rules ignore it.
+        std::fs::create_dir_all(f.repo.join("ci/build")).unwrap();
+        std::fs::write(f.repo.join("ci/build/run.sh"), "x").unwrap();
+        sh_git(&f.repo, &["add", "-f", "ci/build/run.sh"]);
+        sh_git(&f.repo, &["commit", "-qm", "ci"]);
+        let folder = f.repo.join(".claude/worktrees");
+        let make = |name: &str, files: &[&str]| {
+            for file in files {
+                let p = folder.join(name).join(file);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, "x").unwrap();
+            }
+            age_all(&folder.join(name), 4 * DAY);
+            folder.join(name)
+        };
+        let marker = "build-logic/build/.metadata_never_index";
+        let go = [
+            make("marker", &[marker]),
+            make("log", &["build/evidence/test.log", "app/build/a b\tc\n.o"]),
+            make("ide", &[".idea/workspace.xml", ".idea/app.iml"]),
+        ];
+        let linked = make("linked", &[marker]);
+        let link = linked.join("build-logic/build/ci");
+        std::os::unix::fs::symlink(f.repo.join("ci"), &link).unwrap();
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - 4 * DAY);
+        for p in [&link, &linked.join("build-logic/build")] {
+            filetime::set_symlink_file_times(p, old, old).unwrap();
+        }
+        let stay = [
+            make("source", &[marker, "app/Main.kt"]),
+            make("not-ignored", &[marker, "target/a.o"]),
+            make("ignored-notes", &[marker, "scratch/plan.md"]),
+            make("ignored-log", &[marker, "run.log"]),
+            make("shelved", &[".idea/workspace.xml", ".idea/shelf/a.patch"]),
+            make("shelved-xml", &[".idea/shelf/a.xml"]),
+            make("env", &["build/.env"]),
+            make("tracked", &["ci/build/run.sh"]),
+            make("package", &["app/src/com/build/Plan.java"]),
+            make("repo", &["build/r/.git/HEAD"]),
+            make("own-git", &[".git/build/x"]),
+        ];
+        let not_utf8 = folder.join("not-utf8");
+        std::fs::create_dir_all(not_utf8.join("build")).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"a\xff");
+            std::fs::write(not_utf8.join("build").join(name), "x").unwrap();
+        }
+        let new = make("new", &[marker]);
+        std::fs::write(new.join(marker), "y").unwrap();
+        let pass = |live: &dyn Live| {
+            run_pass_with(
+                &f.repos(),
+                &CleanupConfig::default(),
+                live.cwds().as_deref(),
+                &HashMap::new(),
+                false,
+                SystemTime::now(),
+                None,
+                live,
+                &Extras::default(),
+            )
+        };
+        let blind = headroom::tests::Machine {
+            open: None,
+            ..headroom::tests::quiet()
+        };
+        assert!(pass(&blind).removed.is_empty(), "what is open is unknown");
+        let done = pass(&headroom::tests::quiet());
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        for d in go.iter().chain([&linked]) {
+            assert!(!d.exists(), "{}", d.display());
+        }
+        assert!(f.repo.join("ci/build/run.sh").exists());
+        for d in stay.iter().chain([&new]) {
+            assert!(d.is_dir(), "{} was removed", d.display());
+        }
+        #[cfg(target_os = "linux")]
+        assert!(not_utf8.is_dir());
+        let files = |d: &Path| crate::fleet::agent::resources::dir_size(d);
+        assert!(stay.iter().all(|d| files(d) > 0));
+        assert!(stay[0].join(marker).exists() && stay[2].join(marker).exists());
+
+        // Somebody puts a file there after it was judged.
+        let late = make("late", &[marker]);
+        let judged = worktrees::discover("app", &f.repo).unwrap();
+        let judged = judged.iter().find(|w| w.path == late).unwrap();
+        assert_eq!(judged.lost, Some(worktrees::Lost::Output));
+        std::fs::write(late.join("notes.md"), "x").unwrap();
+        assert!(worktrees::remove(judged).is_err());
+        assert!(late.join("notes.md").exists() && late.join(marker).exists());
+    }
+
+    /// An entry of [`claims::Claims`].
+    fn had(name: &str, by: &str) -> (String, std::collections::BTreeSet<String>) {
+        (name.to_owned(), [by.to_owned()].into())
+    }
+
+    /// The machine at rest, where the sessions have the worktrees `named`.
+    struct Has(&'static [&'static str]);
+
+    impl Live for Has {
+        fn cwds(&self) -> Option<Vec<PathBuf>> {
+            Some(vec![])
+        }
+        fn commands(&self) -> Option<Vec<String>> {
+            Some(vec![])
+        }
+        fn snapshot(&self) -> live::Snapshot {
+            nobody().snapshot()
+        }
+        fn claims(&self) -> Option<claims::Claims> {
+            Some(claims::Claims {
+                own: self.0.iter().map(|n| had(n, "s1")).collect(),
+                ..Default::default()
+            })
+        }
+        fn open(&self) -> Option<open_files::OpenFiles> {
+            Some(Default::default())
+        }
+    }
+
+    #[test]
+    fn a_worktree_no_session_has_goes_at_once_and_its_commits_are_kept() {
+        const NAMES: [&str; 4] = ["merged", "pushed", "local", "pushed-then-more"];
+        let f = unlisted(&NAMES);
+        commit(&f.wt["pushed"], "more");
+        sh_git(&f.wt["pushed"], &["push", "-q", "-u", "origin", "HEAD"]);
+        commit(&f.wt["local"], "more");
+        let p = &f.wt["pushed-then-more"];
+        commit(p, "more");
+        sh_git(p, &["push", "-q", "-u", "origin", "HEAD"]);
+        commit(p, "yet-more");
+        let heads: Vec<String> = NAMES.iter().map(|n| head(&f.wt[n])).collect();
+        let pass = |live: &dyn Live, idle: Duration| {
+            for p in f.wt.values().filter(|p| p.is_dir()) {
+                age(p, idle);
+            }
+            run_pass_with(
+                &f.repos(),
+                &CleanupConfig::default(),
+                Some(&[]),
+                &HashMap::new(),
+                false,
+                SystemTime::now(),
+                None,
+                live,
+                &Extras::default(),
+            )
+        };
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        // Some session has them, nobody can tell, or they were just worked in.
+        for (live, idle) in [
+            (&Has(&NAMES) as &dyn Live, hours(5)),
+            (&nobody(), hours(5)),
+            (&Has(&[]), hours(2)),
+        ] {
+            let r = pass(live, idle);
+            assert!(r.removed.is_empty(), "{:?}", r.removed);
+        }
+        let r = pass(&Has(&["pushed"]), hours(5));
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        for (name, sha) in NAMES.iter().zip(&heads) {
+            let kept = Command::new("git")
+                .arg("-C")
+                .arg(&f.repo)
+                .args(["rev-parse", "-q", "--verify"])
+                .arg(format!("refs/pooltime/kept/{name}"))
+                .output()
+                .unwrap();
+            let kept = String::from_utf8_lossy(&kept.stdout).trim().to_owned();
+            match *name {
+                "pushed" => assert!(f.wt[name].is_dir(), "a session has it"),
+                "merged" => assert!(!f.wt[name].exists() && kept.is_empty()),
+                _ => assert!(!f.wt[name].exists() && kept == *sha, "{name}"),
+            }
+        }
+    }
+
+    /// Done, quiet, and its work landed: its worktree goes. One with other work is asked instead.
+    #[test]
+    fn a_done_sessions_own_worktree_goes_once_its_work_landed() {
+        struct Sits(live::Snapshot, claims::Claims);
+        impl Live for Sits {
+            fn cwds(&self) -> Option<Vec<PathBuf>> {
+                Some(session_cwds(self.0.sessions.as_ref()?))
+            }
+            fn commands(&self) -> Option<Vec<String>> {
+                Some(vec![])
+            }
+            fn snapshot(&self) -> live::Snapshot {
+                self.0.clone()
+            }
+            fn claims(&self) -> Option<claims::Claims> {
+                Some(self.1.clone())
+            }
+            fn open(&self) -> Option<open_files::OpenFiles> {
+                Some(Default::default())
+            }
+        }
+        const NAMES: [&str; 2] = ["landed", "open"];
+        let f = unlisted(&NAMES);
+        commit(&f.wt["open"], "more");
+        sh_git(&f.wt["open"], &["push", "-q", "-u", "origin", "HEAD"]);
+        let sits = |pinned: bool| {
+            let session = |n: &&str| SessionInfo {
+                session_id: (*n).into(),
+                cwd: f.wt[*n].to_string_lossy().into_owned(),
+                state: crate::fleet::proto::SessionState::Done,
+                scheduled: Some(false),
+                pinned,
+                ..SessionInfo::default()
+            };
+            let seen = live::Snapshot {
+                sessions: Some(NAMES.iter().map(session).collect()),
+                ..nobody().snapshot()
+            };
+            let over = NAMES.iter().filter(|_| !pinned);
+            let claims = claims::Claims {
+                own: NAMES.iter().map(|n| had(n, n)).collect(),
+                over: over.map(|n| (*n).to_owned()).collect(),
+                ..Default::default()
+            };
+            Sits(seen, claims)
+        };
+        let r = unlisted_pass(&f, &CleanupConfig::default(), &sits(true));
+        assert!(r.removed.is_empty(), "{:?}", r.removed);
+        let r = unlisted_pass(&f, &CleanupConfig::default(), &sits(false));
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let there = NAMES.map(|n| f.wt[n].exists());
+        assert_eq!(there, [false, true], "{:?}", r.removed);
+    }
+
+    /// Its session works in it by path (`git -C`), which leaves no trace in its folder.
+    #[test]
+    fn a_worktree_a_session_used_lately_stays() {
+        struct Used(SystemTime);
+        impl Live for Used {
+            fn cwds(&self) -> Option<Vec<PathBuf>> {
+                Some(vec![])
+            }
+            fn commands(&self) -> Option<Vec<String>> {
+                Some(vec![])
+            }
+            fn snapshot(&self) -> live::Snapshot {
+                nobody().snapshot()
+            }
+            fn claims(&self) -> Option<claims::Claims> {
+                let ms = self.0.duration_since(UNIX_EPOCH).unwrap().as_millis();
+                Some(claims::Claims {
+                    own: [had("w", "s1")].into(),
+                    used: [("w".to_owned(), ms as u64)].into(),
+                    ..Default::default()
+                })
+            }
+            fn open(&self) -> Option<open_files::OpenFiles> {
+                Some(Default::default())
+            }
+        }
+        let f = unlisted(&["w"]);
+        commit(&f.wt["w"], "more");
+        let pass = |ago: Duration| {
+            let live = Used(SystemTime::now() - ago);
+            unlisted_pass(&f, &CleanupConfig::default(), &live)
+        };
+        let r = pass(2 * DAY);
+        assert!(f.wt["w"].exists(), "{:?}", r.removed);
+        let r = pass(4 * DAY);
+        assert!(!f.wt["w"].exists(), "{:?}", by_name(&f, &r, "w").keep);
+    }
+
+    /// What cleanup itself deletes in a worktree doesn't count as somebody working there.
+    #[test]
+    fn a_removed_build_folder_leaves_the_idle_clock_alone() {
+        let f = unlisted(&["w"]);
+        let wt = &f.wt["w"];
+        std::fs::create_dir_all(wt.join("build/out")).unwrap();
+        std::fs::write(wt.join("build/out/a"), "x").unwrap();
+        age(wt, 5 * DAY);
+        let idle = || {
+            let wts = worktrees::discover("app", &f.repo).unwrap();
+            let w = wts.iter().find(|w| w.path == *wt).unwrap();
+            w.idle(SystemTime::now()).unwrap()
+        };
+        assert!(idle() > 4 * DAY);
+        remove_counting(&wt.join("build")).unwrap();
+        assert!(!wt.join("build").exists() && idle() > 4 * DAY);
+    }
+
+    /// Merged, clean and old, but a session or process uses it, or nobody can tell.
+    #[test]
+    fn a_worktree_in_use_always_stays() {
+        let f = unlisted(&["w"]);
+        let wt = f.wt["w"].clone();
+        let session = SessionInfo {
+            session_id: "s1".into(),
+            cwd: wt.join("src").to_string_lossy().into_owned(),
+            state: crate::fleet::proto::SessionState::Done,
+            ..SessionInfo::default()
+        };
+        let quiet = live::Snapshot {
+            processes: Some(vec![]),
+            commands: Some(vec![]),
+            sessions: Some(vec![]),
+            transcripts: Some(vec![]),
+        };
+        let with = |change: fn(&mut live::Snapshot, &Path, &SessionInfo)| {
+            let mut s = quiet.clone();
+            change(&mut s, &wt, &session);
+            Sampled(s)
+        };
+        let uses = [
+            with(|s, wt, _| s.processes = Some(vec![wt.join("src")])),
+            with(|s, wt, _| s.commands = Some(vec![format!("cargo -C {}", wt.display())])),
+            with(|s, _, session| s.sessions = Some(vec![session.clone()])),
+            with(|s, wt, _| {
+                s.transcripts = Some(vec![live::TranscriptHit {
+                    session_id: "s2".into(),
+                    project_dir: "-elsewhere".into(),
+                    cwds: Some(vec![wt.to_path_buf()]),
+                    written: SystemTime::now(),
+                }])
+            }),
+            with(|s, _, _| s.processes = None),
+            with(|s, _, _| s.commands = None),
+            with(|s, _, _| s.sessions = None),
+            with(|s, _, _| s.transcripts = None),
+        ];
+        for (i, live) in uses.iter().enumerate() {
+            let pass = unlisted_pass(&f, &CleanupConfig::default(), live);
+            assert!(wt.is_dir() && pass.removed.is_empty(), "case {i}");
+            assert!(!by_name(&f, &pass, "w").keep.is_empty(), "case {i}");
+        }
+        // Nobody uses it: it goes.
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &with(|_, _, _| {}));
+        assert!(!wt.exists(), "{:?}", pass.worktrees);
+    }
+
+    /// The machine exactly as sampled.
+    struct Sampled(live::Snapshot);
+
+    impl Live for Sampled {
+        fn cwds(&self) -> Option<Vec<PathBuf>> {
+            self.0.processes.clone()
+        }
+        fn commands(&self) -> Option<Vec<String>> {
+            self.0.commands.clone()
+        }
+        fn snapshot(&self) -> live::Snapshot {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn a_worktree_with_a_submodule_stays() {
+        let mut f = unlisted(&["w"]);
+        let wt = f.wt["w"].clone();
+        let lib = f.repo.parent().unwrap().join("lib");
+        sh_git(f.repo.parent().unwrap(), &["init", "-q", "lib"]);
+        commit(&lib, "lib");
+        sh_git(
+            &wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                lib.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        sh_git(&wt, &["commit", "-qm", "sub"]);
+        sh_git(&f.repo, &["merge", "-q", "--no-edit", "w"]);
+        sh_git(&f.repo, &["push", "-q", "origin", "main"]);
+        // A commit only the submodule has, which the project is told not to look at.
+        commit(&wt.join("sub"), "only-here");
+        sh_git(&wt, &["config", "submodule.sub.ignore", "all"]);
+        f.wt.insert("w", wt.clone());
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &nobody());
+        assert!(pass.removed.is_empty(), "{:?}", pass.removed);
+        assert!(wt.join("sub/only-here").is_file());
+        assert_eq!(
+            by_name(&f, &pass, "w").keep,
+            ["holds a submodule's checkout"]
+        );
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    }
+
+    #[test]
+    fn every_branch_is_asked_about_in_turn() {
+        /// Answers about two branches in a pass, like [`prs::Gh`] about more.
+        #[derive(Default)]
+        struct Turns(std::sync::Mutex<(usize, HashMap<String, std::time::Instant>)>);
+        impl prs::PrLookup for Turns {
+            fn merged(&self, _: &Path, branch: &str) -> Option<Vec<prs::MergedPr>> {
+                let mut t = self.0.lock().unwrap();
+                t.0 = t.0.checked_sub(1)?;
+                t.1.insert(branch.into(), std::time::Instant::now());
+                Some(vec![])
+            }
+            fn last_asked(&self, _: &Path, branch: &str) -> Option<std::time::Instant> {
+                self.0.lock().unwrap().1.get(branch).copied()
+            }
+        }
+        let names = ["a", "b", "c", "d", "e"];
+        let f = tier_fixture(&names);
+        for p in f.wt.values() {
+            sh_git(p, &["push", "-q", "-u", "origin", "HEAD"]);
+        }
+        let turns = Turns::default();
+        for _ in 0..3 {
+            turns.0.lock().unwrap().0 = 2;
+            pass_with_prs(&f, &CleanupConfig::default(), &turns);
+        }
+        assert_eq!(turns.0.lock().unwrap().1.len(), names.len());
+    }
+
+    fn git_says(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output();
+        String::from_utf8_lossy(&out.unwrap().stdout).into_owned()
+    }
+
+    /// Whatever was done with no branch checked out, its last version is kept; what a branch
+    /// replaced or dropped is not.
+    #[test]
+    fn commits_only_the_worktrees_own_history_has_are_kept_too() {
+        type Do = fn(&Path);
+        let amend: Do = |p| sh_git(p, &["commit", "-q", "--amend", "-m", "amended"]);
+        let detached: [(&'static str, Vec<Do>); 5] = [
+            ("commits", vec![|p| commit(p, "x"), |p| commit(p, "y")]),
+            ("amended", vec![|p| commit(p, "x"), amend]),
+            (
+                "reverted",
+                vec![|p| commit(p, "x"), |p| {
+                    sh_git(p, &["revert", "--no-edit", "HEAD"])
+                }],
+            ),
+            (
+                "merged",
+                vec![
+                    |p| commit(p, "x"),
+                    |p| sh_git(p, &["merge", "-q", "--no-edit", "side"]),
+                    amend,
+                ],
+            ),
+            (
+                "rebased",
+                vec![|p| commit(p, "x"), |p| {
+                    sh_git(p, &["rebase", "-q", "--onto", "side", "HEAD~1"])
+                }],
+            ),
+        ];
+        let names: Vec<&'static str> = detached.iter().map(|d| d.0).chain(["on-branch"]).collect();
+        let f = unlisted(&names);
+        sh_git(&f.repo, &["checkout", "-q", "-b", "side"]);
+        commit(&f.repo, "side");
+        sh_git(&f.repo, &["checkout", "-q", "main"]);
+        let mut last = Vec::new();
+        for (name, steps) in &detached {
+            let wt = &f.wt[name];
+            sh_git(wt, &["checkout", "-q", "--detach"]);
+            for step in steps {
+                step(wt);
+            }
+            last.push((*name, head(wt)));
+            sh_git(wt, &["checkout", "-q", name]);
+        }
+        // Amended, rebased and dropped on a branch: nothing to keep but what the branch has.
+        let wt = &f.wt["on-branch"];
+        sh_git(wt, &["checkout", "-q", "-b", "other"]);
+        commit(wt, "a");
+        amend(wt);
+        sh_git(wt, &["rebase", "-q", "side"]);
+        commit(wt, "dropped");
+        sh_git(wt, &["reset", "-q", "--hard", "HEAD~1"]);
+        sh_git(wt, &["checkout", "-q", "on-branch"]);
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(f.wt.values().all(|p| !p.exists()));
+        for (name, sha) in &last {
+            let kept = format!("refs/pooltime/kept/{name}-stray");
+            let found = git_says(&f.repo, &["for-each-ref", "--format=%(objectname)", &kept]);
+            assert_eq!(found.trim(), sha, "{name}");
+            assert!(pass
+                .decisions
+                .iter()
+                .any(|d| d.action == log::Action::BackedUp && d.why == [kept.clone()]));
+        }
+        let all = git_says(&f.repo, &["for-each-ref", "refs/pooltime/kept/on-branch*"]);
+        assert_eq!(all, "");
+    }
+
+    #[test]
+    fn a_commit_dropped_from_the_worktrees_branch_stays_in_the_branchs_log() {
+        let f = unlisted(&["reset", "plain"]);
+        let wt = &f.wt["reset"];
+        commit(wt, "precious");
+        let precious = head(wt);
+        sh_git(wt, &["reset", "-q", "--hard", "HEAD~1"]);
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(f.wt.values().all(|p| !p.exists()));
+        let log = git_says(
+            &f.repo,
+            &["reflog", "show", "--format=%H", "refs/heads/reset", "--"],
+        );
+        assert!(log.contains(&precious), "{log}");
+        // With nothing more in its log, a merged branch goes along.
+        assert_eq!(git_says(&f.repo, &["branch", "--list", "plain"]), "");
+    }
+
+    #[test]
+    fn a_backup_ref_finds_a_name_beside_one_that_is_in_its_way() {
+        let f = tier_fixture(&["fix"]);
+        sh_git(
+            &f.repo,
+            &["update-ref", "refs/pooltime/kept/fix", &head(&f.repo)],
+        );
+        sh_git(&f.wt["fix"], &["branch", "-q", "-m", "fix", "old-fix"]);
+        sh_git(&f.wt["fix"], &["checkout", "-q", "-b", "fix/a"]);
+        let sha = head(&f.wt["fix"]);
+        age(&f.wt["fix"], 31 * DAY);
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(!f.wt["fix"].exists(), "{:?}", pass.errors);
+        let name = format!("refs/pooltime/kept/fix-a-{}", &sha[..12]);
+        assert_eq!(git_says(&f.repo, &["rev-parse", &name]).trim(), sha);
+    }
+
+    /// The machine at rest with no session on it, but for what `open` says, and a session that
+    /// takes up `taken` once the pass has judged.
+    struct Program {
+        open: Option<open_files::OpenFiles>,
+        taken: Option<&'static str>,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl Live for Program {
+        fn cwds(&self) -> Option<Vec<PathBuf>> {
+            Some(vec![])
+        }
+        fn commands(&self) -> Option<Vec<String>> {
+            Some(vec![])
+        }
+        fn snapshot(&self) -> live::Snapshot {
+            nobody().snapshot()
+        }
+        fn claims(&self) -> Option<claims::Claims> {
+            let n = self.asked.replace(self.asked.get() + 1);
+            let taken = self.taken.filter(|_| n > 0);
+            Some(claims::Claims {
+                own: taken.into_iter().map(|n| had(n, "s1")).collect(),
+                ..Default::default()
+            })
+        }
+        fn open(&self) -> Option<open_files::OpenFiles> {
+            self.open.clone()
+        }
+    }
+
+    #[test]
+    fn one_open_in_a_program_or_taken_up_meanwhile_stays() {
+        let f = unlisted(&["w"]);
+        let wt = f.wt["w"].clone();
+        let pass = |open, taken, idle| {
+            age(&wt, idle);
+            let live = Program {
+                open,
+                taken,
+                asked: Default::default(),
+            };
+            let r = run_pass_with(
+                &f.repos(),
+                &CleanupConfig::default(),
+                Some(&[]),
+                &HashMap::new(),
+                false,
+                SystemTime::now(),
+                None,
+                &live,
+                &Extras::default(),
+            );
+            r.worktrees[0].keep.join(", ")
+        };
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        let has_open = open_files::OpenFiles {
+            ids: Default::default(),
+            paths: [wt.join("base")].into(),
+        };
+        let nothing = Some(open_files::OpenFiles::default());
+        assert_eq!(
+            pass(Some(has_open), None, 400 * DAY),
+            "a program has it open"
+        );
+        // Unknown keeps only one that would go early.
+        assert_eq!(
+            pass(None, None, hours(5)),
+            "whether a program has it open is unknown"
+        );
+        let why = pass(nothing.clone(), Some("w"), hours(5));
+        assert!(why.contains("after a last check: idle 5h (< 1d)"), "{why}");
+        assert!(wt.is_dir());
+        assert_eq!(pass(nothing, None, hours(5)), "");
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn an_abandoned_worktree_is_reported_until_somebody_edits_in_it() {
+        let f = unlisted(&["w", "clean"]);
+        for wt in f.wt.values() {
+            std::fs::create_dir(wt.join("src")).unwrap();
+        }
+        let deep = f.wt["w"].join("src/new.rs");
+        std::fs::write(&deep, "x").unwrap();
+        let old = SystemTime::now() - 5 * DAY;
+        filetime::set_file_mtime(&deep, old.into()).unwrap();
+        for wt in f.wt.values() {
+            age(wt, 9 * DAY);
+        }
+        let mut t = Tracker::default();
+        let mut look = |claims| {
+            t.set_claims(claims);
+            t.set_worktrees(scan(&f.repos()));
+            let r = t.resources(&[], &CleanupConfig::default(), SystemTime::now());
+            let of = |n: &str| {
+                let path = f.wt[n].to_string_lossy();
+                r.worktrees.iter().find(|w| w.path == path).unwrap().clone()
+            };
+            (of("w"), of("clean"))
+        };
+        let nobody_has = Some(claims::Claims::default());
+        let (w, clean) = look(nobody_has.clone());
+        assert_eq!(w.abandoned, ["uncommitted changes"]);
+        let ms = old.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert_eq!(
+            w.changed_at.unwrap() / 1000,
+            ms / 1000,
+            "the deep edit's time"
+        );
+        assert!(clean.abandoned.is_empty() && clean.changed_at.is_none());
+        assert!(look(None).0.abandoned.is_empty(), "who has it is unknown");
+        std::fs::write(&deep, "y").unwrap();
+        assert!(look(nobody_has).0.abandoned.is_empty());
+    }
+
+    /// Every folder and file in `dir` was last written `by` ago.
+    fn age_all(dir: &Path, by: Duration) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                age_all(&e.path(), by);
+            } else {
+                filetime::set_file_mtime(e.path(), (SystemTime::now() - by).into()).unwrap();
+            }
+        }
+        filetime::set_file_mtime(dir, (SystemTime::now() - by).into()).unwrap();
+    }
+
+    #[test]
+    fn folders_git_no_longer_knows_go_when_empty_and_are_reported_with_files() {
+        let f = unlisted(&["pruned"]);
+        let folder = f.repo.join(".claude/worktrees");
+        let nested = folder.join("feat/nested");
+        let to = nested.to_str().unwrap();
+        sh_git(&f.repo, &["worktree", "add", "-q", "-b", "nested", to]);
+        let make = |rel: &str| {
+            std::fs::create_dir_all(folder.join(rel)).unwrap();
+            folder.join(rel.split('/').next().unwrap())
+        };
+        let skeleton = make("skeleton/app/build");
+        let new = make("new/app");
+        let busy = make("busy/app");
+        let open = make("open/app");
+        let notes = make("notes/.scratch");
+        std::fs::write(notes.join(".scratch/a.md"), "x").unwrap();
+        let own = make("own");
+        sh_git(&own, &["init", "-q"]);
+        let of_another = make("of-another");
+        let elsewhere = f.repo.parent().unwrap().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let to = format!("gitdir: {}\n", elsewhere.display());
+        std::fs::write(of_another.join(".git"), to).unwrap();
+        // Git forgot this one, as after a prune while its disk was away.
+        let pruned = f.wt["pruned"].clone();
+        std::fs::remove_dir_all(f.repo.join(".git/worktrees/pruned")).unwrap();
+        for d in [&skeleton, &busy, &open, &notes, &own, &of_another, &pruned] {
+            age_all(d, 4 * DAY);
+        }
+        // A session may have these: who has one can't be told in this pass.
+        let maybe_had = make("maybe-had/app");
+        age_all(&maybe_had, 2 * DAY);
+        age_all(&new, DAY / 24);
+        // Somebody's own folder behind a link.
+        let mine = f.repo.parent().unwrap().join("mine");
+        std::fs::create_dir_all(mine.join("app/src")).unwrap();
+        age_all(&mine, 9 * DAY);
+        let by_link = f.repo.parent().unwrap().join("by-link");
+        sh_git(f.repo.parent().unwrap(), &["init", "-q", "by-link"]);
+        std::fs::create_dir(by_link.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&mine, by_link.join(".claude/worktrees")).unwrap();
+        assert_eq!(worktrees::discover("x", &by_link).unwrap(), []);
+
+        let mut t = Tracker::default();
+        t.set_claims(Some(claims::Claims::default()));
+        t.set_worktrees(scan(&f.repos()));
+        let now = SystemTime::now();
+        let r = t.resources(&[], &CleanupConfig::default(), now);
+        let goes = |p: &Path| {
+            r.worktrees
+                .iter()
+                .any(|w| Path::new(&w.path) == p && w.removable)
+        };
+        assert!(goes(&maybe_had) && !goes(&new), "known that nobody has it");
+        let mut told: Vec<&str> = (r.worktrees.iter())
+            .filter(|w| w.abandoned == [worktrees::LOST])
+            .map(|w| w.path.rsplit('/').next().unwrap())
+            .collect();
+        told.sort_unstable();
+        assert_eq!(told, ["notes", "pruned"]);
+        assert!(r.worktrees.iter().all(|w| !w.path.ends_with("/feat")
+            && !w.path.ends_with("/own")
+            && !w.path.ends_with("/of-another")));
+
+        let mut live = headroom::tests::quiet();
+        live.cwds = vec![busy.join("app")];
+        let files = live.open.as_mut().unwrap();
+        files.paths.insert(open.join("app"));
+        let pass = |live: &dyn Live, dry_run| {
+            run_pass_with(
+                &f.repos(),
+                &CleanupConfig::default(),
+                live.cwds().as_deref(),
+                &HashMap::new(),
+                dry_run,
+                now,
+                None,
+                live,
+                &Extras::default(),
+            )
+        };
+        assert!(pass(&live, true).removed.is_empty() && skeleton.is_dir());
+        let blind = headroom::tests::Machine {
+            open: None,
+            ..headroom::tests::quiet()
+        };
+        pass(&blind, false);
+        assert!(skeleton.is_dir(), "what is open is unknown");
+        let done = pass(&live, false);
+        let removed: Vec<&str> = done.removed.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(removed, [skeleton.to_str().unwrap()], "{:?}", done.errors);
+        assert!(!skeleton.exists());
+        for d in [&new, &maybe_had, &busy, &open, &own, &of_another, &nested] {
+            assert!(d.is_dir(), "{}", d.display());
+        }
+        assert!(notes.join(".scratch/a.md").exists() && pruned.join(".git").exists());
+    }
+
+    #[test]
+    fn an_abandoned_worktree_says_that_it_holds_an_ignored_env_file() {
+        let f = unlisted(&["env", "both", "gone"]);
+        for repo in f.repos().values() {
+            std::fs::write(
+                Path::new(repo).join(".git/info/exclude"),
+                ".claude/\n.env\n",
+            )
+            .unwrap();
+        }
+        let old = SystemTime::now() - 5 * DAY;
+        let put = |wt: &str, file: &str| {
+            let p = f.wt[wt].join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+            filetime::set_file_mtime(&p, old.into()).unwrap();
+            p
+        };
+        let env = put("env", "app/.env");
+        put("both", "app/.env");
+        put("both", "app/new.rs");
+        // A tracked file deleted from a folder deep in it.
+        let tracked = put("gone", "app/a.rs");
+        sh_git(&f.wt["gone"], &["add", "app/a.rs"]);
+        sh_git(&f.wt["gone"], &["commit", "-q", "-m", "a"]);
+        std::fs::remove_file(&tracked).unwrap();
+        std::fs::write(f.wt["gone"].join("app/keep"), "").unwrap();
+        std::fs::remove_file(f.wt["gone"].join("app/keep")).unwrap();
+        let app = |n: &str| f.wt[n].join("app");
+        for wt in f.wt.values() {
+            age(wt, 9 * DAY);
+        }
+        let mut t = Tracker::default();
+        let mut look = |n: &str| {
+            t.set_claims(Some(claims::Claims::default()));
+            t.set_worktrees(scan(&f.repos()));
+            let r = t.resources(&[], &CleanupConfig::default(), SystemTime::now());
+            let path = f.wt[n].to_string_lossy();
+            let w = r.worktrees.iter().find(|w| w.path == path).unwrap();
+            w.abandoned.clone()
+        };
+        assert_eq!(look("env"), [worktrees::LOCAL_FILES]);
+        assert_eq!(
+            look("both"),
+            [worktrees::LOCAL_FILES, "uncommitted changes"]
+        );
+        assert!(look("gone").is_empty(), "deleted just now");
+        filetime::set_file_mtime(app("gone"), old.into()).unwrap();
+        assert_eq!(look("gone"), ["uncommitted changes"]);
+        std::fs::write(&env, "y").unwrap();
+        assert!(look("env").is_empty(), "somebody changed it");
+    }
+
+    #[test]
+    fn a_sessions_end_leaves_a_worktree_another_session_has() {
+        let f = unlisted(&["w"]);
+        let wt = f.wt["w"].clone();
+        struct By(Option<&'static str>);
+        impl Live for By {
+            fn cwds(&self) -> Option<Vec<PathBuf>> {
+                Some(vec![])
+            }
+            fn commands(&self) -> Option<Vec<String>> {
+                Some(vec![])
+            }
+            fn snapshot(&self) -> live::Snapshot {
+                nobody().snapshot()
+            }
+            fn claims(&self) -> Option<claims::Claims> {
+                Some(claims::Claims {
+                    own: [had("w", self.0?)].into(),
+                    ..Default::default()
+                })
+            }
+        }
+        let end = |live: &dyn Live| {
+            run_event_pass(
+                &BTreeMap::new(),
+                &[("app".into(), f.repo.clone())],
+                &CleanupConfig::default(),
+                &[events::Event {
+                    session_id: "s1".into(),
+                    cwd: wt.clone(),
+                    cause: events::Cause::Removed,
+                    pr: None,
+                }],
+                live,
+                &prs::NoPrs,
+                false,
+            )
+        };
+        for live in [By(Some("s2")), By(None)] {
+            assert_eq!(end(&live).decisions[0].why, [TAKEN]);
+            assert!(wt.is_dir());
+        }
+        let pass = end(&By(Some("s1")));
+        assert!(!wt.exists(), "{:?}", pass.decisions);
+    }
+
+    /// From Claude Code's own listing on: a session open in a terminal has its worktrees too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_in_a_terminal_and_former_ids_claim_worktrees() {
+        let d = tempfile::tempdir().unwrap();
+        let profile = d.path().join(".claude");
+        let project = profile.join("projects/-r-app");
+        std::fs::create_dir_all(&project).unwrap();
+        for id in ["term", "bg", "gone"] {
+            std::fs::write(
+                project.join(format!("{id}.jsonl")),
+                format!("{{\"cwd\":\"/r/app/.claude/worktrees/of-{id}\"}}\n"),
+            )
+            .unwrap();
+        }
+        let list = r#"[{"sessionId":"term","kind":"interactive","cwd":"/r/app"},{"sessionId":"bg","id":"abc","cwd":"/r/app"}]"#;
+        let mut cli = ClaudeCli::new(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("echo '{list}'"),
+        ]);
+        cli.config_dir = Some(profile);
+        let home = d.path().to_path_buf();
+        let claims = tokio::task::spawn_blocking(move || {
+            let mut fresh = Fresh::new(&[cli]);
+            fresh.home = Some(home);
+            fresh.claims()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let has = |n: &str| claims.has(&Path::new("/r/app/.claude/worktrees").join(n));
+        assert!(has("of-term") && has("of-bg") && !has("of-gone"));
+    }
+
+    /// `done` only says that a turn ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_done_session_counts_as_one_until_it_is_quiet() {
+        let d = tempfile::tempdir().unwrap();
+        let profile = d.path().join(".claude");
+        let project = profile.join("projects/-r-app");
+        std::fs::create_dir_all(&project).unwrap();
+        let log = project.join("bg.jsonl");
+        std::fs::write(&log, "{\"cwd\":\"/r/app/.claude/worktrees/w\"}\n").unwrap();
+        std::fs::create_dir_all(profile.join("jobs/abc")).unwrap();
+        let job = serde_json::json!({"sessionId": "bg", "state": "done", "cwd": "/r/app",
+            "linkScanPath": log, "worktreePath": "/r/app/.claude/worktrees/w"});
+        std::fs::write(profile.join("jobs/abc/state.json"), job.to_string()).unwrap();
+        let list = r#"[{"sessionId":"bg","id":"abc","state":"done","cwd":"/r/app"}]"#;
+        let mut cli = ClaudeCli::new(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("echo '{list}'"),
+        ]);
+        cli.config_dir = Some(profile);
+        let home = d.path().to_path_buf();
+        let by = tokio::task::spawn_blocking(move || {
+            [Duration::ZERO, DAY].map(|ago| {
+                let at = SystemTime::now() - ago;
+                filetime::set_file_mtime(&log, at.into()).unwrap();
+                let mut fresh = Fresh::new(std::slice::from_ref(&cli));
+                fresh.home = Some(home.clone());
+                let w = Path::new("/r/app/.claude/worktrees/w");
+                fresh.claims().unwrap().by(w)
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(by, [claims::By::Session, claims::By::Done]);
+    }
+
     #[test]
     fn a_nested_worktree_pins_its_parent_and_goes_first() {
         let f = tier_fixture(&[]);
@@ -3291,6 +5270,7 @@ mod tests {
         ] {
             let pass = run_event_pass(
                 &f.repos(),
+                &[],
                 &policy,
                 std::slice::from_ref(&ev),
                 &Listed(vec![s]),
@@ -3305,6 +5285,7 @@ mod tests {
         other.session_id = "s2".into();
         let pass = run_event_pass(
             &f.repos(),
+            &[],
             &policy,
             std::slice::from_ref(&ev),
             &Listed(vec![other]),
@@ -3319,6 +5300,7 @@ mod tests {
         };
         let pass = run_event_pass(
             &f.repos(),
+            &[],
             &policy,
             &[unpushed],
             &Listed(vec![]),
@@ -3329,6 +5311,7 @@ mod tests {
         // Done and quiet: gone at once, without the 24 h idle wait; the session gets a note.
         let pass = run_event_pass(
             &f.repos(),
+            &[],
             &policy,
             std::slice::from_ref(&ev),
             &Listed(vec![session(
@@ -3413,6 +5396,44 @@ mod tests {
         let last = f.last_look();
         let hits = last.transcripts.unwrap();
         assert_eq!(hits.len(), 2, "the last look does not");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_working_folder_that_says_nothing_is_not_listed() {
+        let text = "p12\ncadb\nfcwd\nn/w/a\np13\nczsh\nfcwd\nn/w/b\n";
+        let of = |elsewhere: &[u32]| cwds_in(text, &elsewhere.iter().copied().collect());
+        assert_eq!(of(&[12]), [(13, PathBuf::from("/w/b"))]);
+        assert_eq!(of(&[]).len(), 2);
+    }
+
+    #[test]
+    fn claude_codes_own_processes_are_told_from_what_it_runs() {
+        let own = [
+            "claude bg-spare --bg-spare /tmp/cc-daemon-501/a/spare/b.sock",
+            "/home/user/.local/bin/claude --resume",
+            "/home/user/.local/share/claude/versions/2.1.0 --bg-pty-host x",
+        ];
+        let others = [
+            "/bin/zsh -c source /home/user/.claude/shell-snapshots/snapshot-zsh-1.sh",
+            "node /home/user/claude/server.js",
+            "vim claude",
+            "claude-helper",
+        ];
+        let all = own.iter().chain(&others).enumerate();
+        let all: Vec<(u32, String)> = all.map(|(i, c)| (i as u32 + 1, c.to_string())).collect();
+        let at = |pid: u32| (pid, PathBuf::from(format!("/w/{pid}")));
+        // 99 started after the command lines were read.
+        let left = others_of(all, vec![at(1), at(4), at(99)]);
+        assert_eq!(left.commands, others);
+        assert_eq!(left.cwds, [PathBuf::from("/w/4"), PathBuf::from("/w/99")]);
+    }
+
+    #[test]
+    fn the_programs_that_run_now_can_be_listed() {
+        let now = other_processes().unwrap();
+        let own = std::env::current_dir().unwrap();
+        assert!(probe_ok(&now.cwds, &own) && !now.commands.is_empty());
     }
 
     #[test]

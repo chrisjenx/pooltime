@@ -10,7 +10,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
+use tokio::io::AsyncReadExt;
 
+use crate::fleet::claude::Group;
 use crate::fleet::proto::valid_github_project;
 
 /// How long a clone for a new session may take in all: waiting for another clone, then every URL.
@@ -33,19 +35,18 @@ pub async fn clone(root: &Path, project: &str, budget: Duration) -> anyhow::Resu
         format!("git@github.com:{project}.git"),
         format!("https://github.com/{project}.git"),
     ];
-    clone_from(root, project, &urls, budget).await
+    clone_from(&["git"], root, project, &urls, budget).await
 }
 
-/// [`clone`] from the first of `urls` that works.
+/// [`clone`] from the first of `urls` that works, with `git` as the command.
 async fn clone_from(
+    git: &[&str],
     root: &Path,
     project: &str,
     urls: &[String],
     budget: Duration,
 ) -> anyhow::Result<PathBuf> {
     let deadline = tokio::time::Instant::now() + budget;
-    let name = project.rsplit('/').next().unwrap_or(project);
-    let dest = root.join(name);
     let _one = tokio::time::timeout_at(deadline, LOCK.lock())
         .await
         .map_err(|_| {
@@ -54,6 +55,19 @@ async fn clone_from(
                 budget.as_secs()
             )
         })?;
+    clone_in_turn(git, root, project, urls, (budget, deadline)).await
+}
+
+/// [`clone_from`], once no other clone runs. `deadline`: when its `budget` is over.
+async fn clone_in_turn(
+    git: &[&str],
+    root: &Path,
+    project: &str,
+    urls: &[String],
+    (budget, deadline): (Duration, tokio::time::Instant),
+) -> anyhow::Result<PathBuf> {
+    let name = project.rsplit('/').next().unwrap_or(project);
+    let dest = root.join(name);
     if dest.exists() {
         if origin_is(&dest, project).await {
             return Ok(dest);
@@ -68,10 +82,10 @@ async fn clone_from(
     let mut errors = Vec::new();
     for url in urls {
         let _ = std::fs::remove_dir_all(&tmp);
-        let cloned = tokio::time::timeout_at(deadline, git_clone(url, &tmp))
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("took over {}s in all", budget.as_secs())));
-        match cloned {
+        let cloned = git_clone(git, url, &tmp, deadline).await;
+        match cloned.and_then(|in_time| {
+            in_time.with_context(|| format!("took over {}s in all", budget.as_secs()))
+        }) {
             Ok(()) => {
                 std::fs::rename(&tmp, &dest)
                     .with_context(|| format!("move the clone to {}", dest.display()))?;
@@ -156,9 +170,26 @@ pub fn is_ours(state_dir: &Path, dir: &Path) -> bool {
     dir.is_dir() && recorded(state_dir).contains(dir.to_string_lossy().as_ref())
 }
 
-async fn git_clone(url: &str, into: &Path) -> anyhow::Result<()> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args(["clone", "--quiet", "--", url])
+/// How long a clone that was stopped may take to be gone. It is killed, so only a disk that hangs
+/// takes longer, or something it left running on its own that still holds its error output.
+const GONE: Duration = Duration::from_secs(20);
+/// How long before it is killed again.
+const AGAIN: Duration = Duration::from_millis(50);
+
+/// `git clone`; `None` when it took until `deadline`. Then it is stopped with all it started (what
+/// fetches and unpacks runs beside it), and waited for ([`GONE`]): what still ran would write to `into`.
+async fn git_clone(
+    git: &[&str],
+    url: &str,
+    into: &Path,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<Option<()>> {
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(None);
+    }
+    let mut cmd = tokio::process::Command::new(git[0]);
+    cmd.args(&git[1..])
+        .args(["clone", "--quiet", "--", url])
         .arg(into)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env(
@@ -168,18 +199,45 @@ async fn git_clone(url: &str, into: &Path) -> anyhow::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
-    let out = cmd.output().await.context("run git")?;
-    if out.status.success() {
-        return Ok(());
+    let mut child = cmd.spawn().context("run git")?;
+    let mut says = child.stderr.take().context("run git")?;
+    // Declared after it, so dropped first: the group is killed before its leader is reaped.
+    let mut group = Group(child.id());
+    let mut err = Vec::new();
+    let ends = async {
+        // It ends once none of them holds it any more.
+        says.read_to_end(&mut err).await?;
+        child.wait().await
+    };
+    let Ok(status) = tokio::time::timeout_at(deadline, ends).await else {
+        // Again and again: one that is being started right then can miss it (seen on macOS). The
+        // leader isn't reaped yet, so the group's number is still its own.
+        let killed = async {
+            loop {
+                group.kill();
+                let rest = says.read_to_end(&mut err);
+                if tokio::time::timeout(AGAIN, rest).await.is_ok() {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(GONE, killed).await;
+        return Ok(None);
+    };
+    let status = status.context("run git")?;
+    group.0 = None;
+    if status.success() {
+        return Ok(Some(()));
     }
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = String::from_utf8_lossy(&err);
     let last = err
         .lines()
         .rev()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("");
-    bail!("git clone failed ({}): {}", out.status, last.trim())
+    bail!("git clone failed ({}): {}", status, last.trim())
 }
 
 /// `dir`'s `origin` is `project` on GitHub (SSH or HTTPS, with or without `.git`).
@@ -254,7 +312,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let urls = [source(&d.path().join("src"))];
         let root = d.path().join("git");
-        let e = clone_from(&root, "acme/app", &urls, Duration::ZERO)
+        let e = clone_from(&["git"], &root, "acme/app", &urls, Duration::ZERO)
             .await
             .unwrap_err();
         assert!(
@@ -265,13 +323,36 @@ mod tests {
         assert_eq!(left, 0);
     }
 
+    /// `git clone` starts others that write into the folder, and those end with it.
+    #[tokio::test]
+    async fn nothing_of_a_clone_out_of_time_goes_on_writing() {
+        // As `git clone --quiet -- <url> <into>`: one that it started writes there, for longer than
+        // is waited for it.
+        const GIT: &str = r#"(for i in $(seq 1500); do mkdir -p "$5/$i"; sleep 0.02; done) & wait"#;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("git");
+        let git = ["sh", "-c", GIT, "git"];
+        let urls = ["one".to_owned(), "two".to_owned()];
+        let limit = Duration::from_millis(300);
+        // Not in turn with the other tests' clones, whose time would count.
+        let until = (limit, tokio::time::Instant::now() + limit);
+        let e = clone_in_turn(&git, &root, "acme/app", &urls, until)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("in all"), "{e:#}");
+        for _ in 0..10 {
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[tokio::test]
     async fn the_first_url_that_works_is_cloned_into_the_root() {
         let t = tempfile::tempdir().unwrap();
         let src = source(&t.path().join("src"));
         let root = t.path().join("git");
         let urls = [t.path().join("missing").to_string_lossy().into_owned(), src];
-        let dest = clone_from(&root, "acme/app", &urls, MOVE_BUDGET)
+        let dest = clone_from(&["git"], &root, "acme/app", &urls, MOVE_BUDGET)
             .await
             .unwrap();
         assert_eq!(dest, root.join("app"));
@@ -289,7 +370,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("git");
         let urls = [t.path().join("missing").to_string_lossy().into_owned()];
-        let e = clone_from(&root, "acme/app", &urls, MOVE_BUDGET)
+        let e = clone_from(&["git"], &root, "acme/app", &urls, MOVE_BUDGET)
             .await
             .unwrap_err();
         assert!(
@@ -306,7 +387,7 @@ mod tests {
         let app = root.join("app");
         source(&app);
         let urls: [String; 0] = [];
-        let e = clone_from(&root, "acme/app", &urls, MOVE_BUDGET)
+        let e = clone_from(&["git"], &root, "acme/app", &urls, MOVE_BUDGET)
             .await
             .unwrap_err();
         assert!(
@@ -318,7 +399,7 @@ mod tests {
             &["remote", "add", "origin", "git@github.com:acme/app.git"],
         );
         assert_eq!(
-            clone_from(&root, "acme/app", &urls, MOVE_BUDGET)
+            clone_from(&["git"], &root, "acme/app", &urls, MOVE_BUDGET)
                 .await
                 .unwrap(),
             app

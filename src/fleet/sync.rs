@@ -332,7 +332,7 @@ pub fn restore_secret_env(v: &mut serde_json::Value, current: Option<&serde_json
 /// How an incoming Slack webhook's URL goes on past the scheme.
 const SLACK_HOOK: &str = "hooks.slack.com/services/T";
 /// Prefixes documentation shows with a made-up rest ([`candidate`]).
-const SAMPLED: &[&str] = &["whsec_", "ptk_", "ptf_", SLACK_HOOK];
+const SAMPLED: &[&str] = &["whsec_", "ptk_", "ptf_", "ptc_", SLACK_HOOK];
 
 /// Well-known credential prefixes, with how many token characters must follow.
 const TOKEN_PREFIXES: &[(&str, usize)] = &[
@@ -372,6 +372,7 @@ const TOKEN_PREFIXES: &[(&str, usize)] = &[
     ("whsec_", 20),
     ("ptk_", 40),
     ("ptf_", 40),
+    ("ptc_", 40),
     // An incoming webhook's URL is its credential: the team's id starts what follows.
     (SLACK_HOOK, 8),
 ];

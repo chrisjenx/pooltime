@@ -1,15 +1,18 @@
 package dev.pooltime.core
 
+import dev.pooltime.core.board.BoardInfo
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.Automated
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.PrInfo
 import dev.pooltime.core.proto.Repo
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.With
 import dev.pooltime.core.sessions.Counts
 import dev.pooltime.core.sessions.Filter
 import dev.pooltime.core.sessions.Group
@@ -20,8 +23,13 @@ import dev.pooltime.core.sessions.Targets
 import dev.pooltime.core.sessions.ViewMode
 import dev.pooltime.core.sessions.activityLabel
 import dev.pooltime.core.sessions.age
+import dev.pooltime.core.sessions.asks
+import dev.pooltime.core.sessions.byItsBoard
 import dev.pooltime.core.sessions.counts
+import dev.pooltime.core.sessions.exited
+import dev.pooltime.core.sessions.flagLine
 import dev.pooltime.core.sessions.inside
+import dev.pooltime.core.sessions.needsInput
 import dev.pooltime.core.sessions.pickRepo
 import dev.pooltime.core.sessions.prTone
 import dev.pooltime.core.sessions.pulses
@@ -31,10 +39,15 @@ import dev.pooltime.core.sessions.runningTurn
 import dev.pooltime.core.sessions.sections
 import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.core.sessions.stateLabel
+import dev.pooltime.core.sessions.stillWorking
 import dev.pooltime.core.sessions.summary
+import dev.pooltime.core.sessions.summaryIn
+import dev.pooltime.core.sessions.summarySpoken
+import dev.pooltime.core.sessions.homeOf
 import dev.pooltime.core.sessions.tilde
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** Ported from the tests of `src/fleet/view/model.rs`. */
@@ -47,6 +60,107 @@ class SessionListTest {
     private fun names(secs: List<Section>) = secs.flatMap { listOf("# ${it.title}") + it.sessions.map { s -> s.name } }
 
     private fun auto(name: String, state: SessionState) = sess(name, state, 1).copy(automated = Automated())
+
+    private val lead = With("shop lead", "lead")
+
+    @Test
+    fun aQuestionOnAnotherSessionsBoardIsAskedThere() {
+        val s = sess("setup", SessionState.Blocked, 1).copy(needs = "Which bundle id?", status = SessionStatus.Waiting)
+        assertEquals(Group.NeedsInput, stateGroup(s))
+        val covered = s.copy(with = lead)
+        assertEquals(Group.Idle, stateGroup(covered))
+        assertEquals("Idle", stateLabel(covered))
+        assertEquals("→ shop lead · Which bundle id?", summary(covered))
+        assertEquals("shop lead first · Which bundle id?", summary(covered.copy(with = lead.copy(pending = true))))
+        assertEquals("→ another session · Which bundle id?", summary(covered.copy(with = With())))
+        assertEquals(Counts(blocked = 1, idle = 1), counts(snap(sess("mine", SessionState.Blocked, 1), covered)))
+        assertEquals(listOf("# Needs input", "mine", "# Idle", "setup"), names(sections(snap(covered, sess("mine", SessionState.Blocked, 1)))))
+        // A dialog's line is its question there; where the owner answers it, it stays as it is.
+        val dialog = covered.copy(needs = "answer: Which layout? (A / B)")
+        assertEquals("→ shop lead · Which layout? (A / B)", summary(dialog))
+        assertEquals("answer: Which layout? (A / B)", summary(dialog.copy(with = null)))
+        // Nothing is known of what it asks.
+        assertEquals("→ shop lead · Reading", summary(covered.copy(needs = null, detail = "Reading")))
+        // It still asks: nothing runs, and a reply is its answer.
+        assertTrue(asks(covered) && !needsInput(covered) && !pulses(covered) && !runningTurn(covered))
+        val working = covered.copy(state = SessionState.Working, activity = Activity(ActivityKind.Active))
+        assertEquals(Group.Idle, stateGroup(working))
+        assertTrue(!pulses(working) && !runningTurn(working))
+        // A flag that is not on that list is its owner's all the same.
+        val flagged = covered.copy(needsYou = NeedsYou(what = "Plug in the phone", since = 1))
+        assertEquals(Group.NeedsInput, stateGroup(flagged))
+        assertTrue(!stillWorking(flagged))
+        // One whose flag alone is there stays where its work puts it.
+        val busy = sess("tiles", SessionState.Working, 1).copy(detail = "Reading", with = lead)
+        assertEquals(Group.Working, stateGroup(busy))
+        assertEquals("→ shop lead · Reading", summary(busy))
+        // Its words where a flag takes the line, too.
+        val line = flagLine(flagged, underNeedsInput = true)!!
+        assertEquals("Plug in the phone · → shop lead · Which bundle id?", line.text + line.tail)
+        assertEquals("Plug in the phone · asked by shop lead · Which bundle id?", line.spoken)
+        assertEquals(null, flagLine(flagged.copy(with = null), underNeedsInput = true)!!.spoken)
+        // Whatever became of its process, nothing says that it ended.
+        assertTrue(!exited(covered.copy(status = null)) && exited(sess("old", SessionState.Done, 1)))
+    }
+
+    @Test
+    fun aLongNameIsCutBeforeTheQuestion() {
+        val s = sess("setup", SessionState.Blocked, 1).copy(needs = "Which bundle id?", with = lead.copy(name = "shop lead that looks after every page"))
+        fun at(width: Int) = summaryIn(s) { it.length <= width }
+        assertEquals(summary(s), at(100))
+        assertEquals("→ shop lead that looks after… · Which bundle id?", at(48))
+        // The room for the name has an end.
+        assertEquals("→ shop lead that looks af… · Which bundle id?", at(5))
+        assertEquals("shop lead that looks af… first · Which bundle id?", summaryIn(s.copy(with = s.with!!.copy(pending = true))) { false })
+        assertEquals("→ shop lead · Which bundle id?", summaryIn(s.copy(with = lead)) { false })
+        assertEquals("Plug in · → shop lead that looks af… · Which bundle id?", flagLine(s.copy(needsYou = NeedsYou(what = "Plug in", since = 1)), true)!!.text)
+        assertEquals("asked by shop lead that looks after every page · Which bundle id?", summarySpoken(s))
+        assertEquals(null, summarySpoken(s.copy(with = null)))
+    }
+
+    @Test
+    fun aSessionWithQuestionsOnItsBoardNeedsYouOnce() {
+        val board = BoardInfo("shop", 7, "v1", "/home/user/board.json", live = true)
+        val s = sess("lead", SessionState.Working, 1).copy(board = board, activity = Activity(ActivityKind.Active))
+        assertEquals(Group.NeedsInput, stateGroup(s))
+        assertEquals(Counts(blocked = 1), counts(snap(s)))
+        // It goes on meanwhile, and says so on its own screen.
+        assertEquals("Working", stateLabel(s))
+        assertTrue(pulses(s))
+        assertEquals("7 questions · Reading", summary(s.copy(detail = "Reading")))
+        assertEquals("1 question · Reading", summary(s.copy(detail = "Reading", board = board.copy(waiting = 1))))
+        // Nobody keeps it any more, or nothing is open on it.
+        assertEquals(Group.Working, stateGroup(s.copy(board = board.copy(live = false))))
+        assertEquals(Group.Working, stateGroup(s.copy(board = board.copy(waiting = 0))))
+    }
+
+    @Test
+    fun aGuessedWaitBesideALiveBoardGoesByWhatTheSessionDoes() {
+        val board = BoardInfo("shop", 0, "v1", "/home/user/board.json", live = true)
+        val s = sess("lead", SessionState.Blocked, 1).copy(needs = "Tell me when the cart may go out", detail = "Looking after the shop", status = SessionStatus.Idle, board = board, guessed = true)
+        val read = byItsBoard(s)
+        assertEquals(Group.Idle, stateGroup(read))
+        assertEquals("Idle", stateLabel(read))
+        assertEquals("idle · Looking after the shop", summary(read))
+        assertTrue(!asks(read) && !pulses(read))
+        assertEquals("Tell me when the cart may go out", read.guess)
+        // Its process ended, or it does what this app doesn't know: idle all the same.
+        assertTrue(!exited(byItsBoard(s.copy(status = null))))
+        assertEquals(Group.Idle, stateGroup(byItsBoard(s.copy(activity = Activity(ActivityKind.Unknown)))))
+        // What it does decides, where that is known.
+        val busy = byItsBoard(s.copy(activity = Activity(ActivityKind.Background, "waiting on 2 subagents")))
+        assertEquals(Group.Working to "Working", stateGroup(busy) to stateLabel(busy))
+        assertEquals("waiting on 2 subagents · Looking after the shop", summary(busy))
+        assertTrue(pulses(busy))
+        assertEquals(Group.Scheduled, stateGroup(byItsBoard(s.copy(activity = Activity(ActivityKind.Scheduled)))))
+        // Its owner is needed for what is on the board, or for a flag.
+        assertEquals(Group.NeedsInput, stateGroup(byItsBoard(s.copy(board = board.copy(waiting = 2)))))
+        assertEquals(Group.NeedsInput, stateGroup(byItsBoard(s.copy(needsYou = NeedsYou(what = "Plug in the phone", since = 1)))))
+        // Not a guess (a dialog, a prompt, no live board), or an older server: as it was.
+        val asks = s.copy(guessed = false)
+        assertEquals(asks, byItsBoard(asks))
+        assertEquals(Group.NeedsInput, stateGroup(asks))
+    }
 
     @Test
     fun aTaggedSessionWaitingForInputListsUnderAutomated() {
@@ -300,6 +414,21 @@ class SessionListTest {
         assertEquals("~/x", tilde("/home/me/x"))
         assertEquals("~", tilde("/Users/me"))
         assertEquals("/srv/x", tilde("/srv/x"))
+    }
+
+    @Test
+    fun aHomeIsOnlyTheSessionsOwn() {
+        fun home(cwd: String, projectDir: String = "") = homeOf(FleetSession("mini-2", "s", "j", cwd = cwd, projectDir = projectDir))
+        assertEquals("/home/user", home("/home/user/git/shop"))
+        assertEquals("/Users/me", home("/Users/me/git/shop/.claude/worktrees/a", "/Users/me/git/shop"))
+        assertNull(home("/home/other/git/shop", "/home/user/git/shop"), "which of the two?")
+        assertNull(home("/srv/shop"))
+        assertNull(home(""))
+        assertEquals("~/git/shop", tilde("/home/user/git/shop", "/home/user"))
+        assertEquals("~", tilde("/home/user", "/home/user"))
+        assertEquals("/home/other/git/shop", tilde("/home/other/git/shop", "/home/user"))
+        assertEquals("/srv/shop-old/git", tilde("/srv/shop-old/git", "/srv/shop"))
+        assertEquals("/home/user/git", tilde("/home/user/git", null))
     }
 
     private val fleet = Snapshot(

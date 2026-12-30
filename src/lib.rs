@@ -4,6 +4,7 @@ pub mod background;
 pub mod brew;
 pub mod claude_code;
 pub mod cli;
+pub mod client_keys;
 pub mod compress;
 pub mod config;
 pub mod dnswatch;
@@ -28,6 +29,9 @@ pub mod signin;
 pub mod sse;
 pub mod store;
 pub mod supervisor;
+#[cfg(test)]
+#[path = "../tests/support/ports.rs"]
+pub(crate) mod test_ports;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod upstream;

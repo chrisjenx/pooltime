@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::registry::MoveOverlay;
+use super::registry::{Arrival, MoveOverlay};
 use super::FleetState;
 use crate::fleet::proto::{
     CheckFinding, CheckKind, Command, CommandResult, GitPlan, GitPushed, GitRoutes, GitWay,
@@ -61,6 +61,11 @@ pub const SOURCE_AWAY_DETAIL: &str = "the source is offline; it will be told whe
 pub const KEEP_ENDED: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How often the driver ticks every active move (deadlines, resends).
 pub const TICK_EVERY: Duration = Duration::from_secs(30);
+
+/// How long after a moved session runs on its target the target's reports may still lack it: they
+/// follow within a second or two.
+pub const ARRIVING: Duration = Duration::from_secs(10);
+
 /// How often the server's move driver ticks and resends: [`TICK_EVERY`] and [`RESEND_EVERY`]
 /// unless a test needs them faster ([`super::Settings::move_timing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +131,13 @@ pub struct MoveRecord {
     /// The target has finished its part (runs the session, or aborted).
     #[serde(default)]
     pub target_done: bool,
+    /// When the target said that the session runs there. Older records lack it.
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub arrived_at: Option<SystemTime>,
     #[serde(default)]
     pub force: bool,
     /// Both machines copy a move's files with `rsync` over fleet SSH, and the target takes
@@ -325,6 +337,7 @@ impl MoveRecord {
             target_started: false,
             source_done: false,
             target_done: false,
+            arrived_at: None,
             force,
             rsync: false,
             tree: false,
@@ -378,6 +391,15 @@ impl MoveRecord {
     /// source that never cleans up then blocks nothing; it is told again when it reports).
     pub fn in_progress(&self) -> bool {
         !self.ended() && !(self.committed() && self.target_done)
+    }
+
+    /// Whether the session of this committed move is on its target.
+    fn arrival(&self, now: SystemTime) -> Arrival {
+        match self.arrived_at {
+            _ if !self.target_done => Arrival::Awaited,
+            Some(at) if since(at, now) < ARRIVING => Arrival::Arriving,
+            _ => Arrival::Arrived,
+        }
     }
 
     /// The command that starts the move on the source.
@@ -955,6 +977,7 @@ fn from_target(
             }
             MoveStep::Running | MoveStep::Done if !r.target_done => {
                 r.target_done = true;
+                r.arrived_at = Some(now);
                 r.target_started = true;
                 r.error = None;
                 // "schedule not restored" and the like reach the row.
@@ -1268,6 +1291,23 @@ impl MoveStore {
             .collect()
     }
 
+    /// Whether a session is on its way to or from `machine`.
+    pub fn moving(&self, machine: &str) -> bool {
+        (self.moves.values()).any(|r| r.in_progress() && (r.from == machine || r.to == machine))
+    }
+
+    /// Machine `old` is `new` now, in every record. Written each time, so a run after one that
+    /// couldn't write does.
+    pub fn rename_machine(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
+        for r in self.moves.values_mut() {
+            let names = [&mut r.from, &mut r.to].into_iter();
+            for name in names.chain(&mut r.not_checked).filter(|n| *n == old) {
+                *name = new.to_owned();
+            }
+        }
+        self.write(self.moves.clone())
+    }
+
     /// Moves not yet ended.
     pub fn active(&self) -> Vec<&MoveRecord> {
         self.moves.values().filter(|r| !r.ended()).collect()
@@ -1279,6 +1319,10 @@ impl MoveStore {
         let mut next = self.moves.clone();
         next.insert(rec.id.clone(), rec);
         retain(&mut next, now);
+        self.write(next)
+    }
+
+    fn write(&mut self, next: BTreeMap<String, MoveRecord>) -> anyhow::Result<()> {
         if let Some(path) = &self.path {
             if let Some(dir) = path.parent() {
                 crate::fleet::tls::create_private_dir(dir)?;
@@ -1311,6 +1355,7 @@ impl MoveStore {
             let o = out.entry(r.session_id.clone()).or_default();
             o.holder = Some(r.to.clone());
             o.moved_from = Some(r.from.clone());
+            o.arrival = r.arrival(now);
         }
         let mut newest: HashMap<&str, &MoveRecord> = HashMap::new();
         for r in &recs {
@@ -1656,7 +1701,9 @@ impl FleetState {
                     state.move_event(&move_id, ev);
                 }
                 Ok(_) => {}
-                Err(_) => state.registry().cancel(&cid),
+                Err(_) => {
+                    state.registry().cancel(&cid);
+                }
             }
         });
         Ok(())
@@ -1704,16 +1751,19 @@ impl FleetState {
         }
     }
 
-    /// Let go of the old copies kept on machines that left the fleet (`live`: the machines that
-    /// still have a token).
-    pub(super) fn forget_kept_on_gone(self: &Arc<Self>, live: &std::collections::HashSet<String>) {
-        let gone: Vec<String> = self
-            .moves()
-            .moves
-            .values()
-            .filter(|r| r.kept && !live.contains(&r.from))
-            .map(|r| r.id.clone())
-            .collect();
+    /// Let go of the old copies kept on machines that left the fleet.
+    pub(super) fn forget_kept_on_gone(self: &Arc<Self>) {
+        let gone: Vec<String> = {
+            let moves = self.moves();
+            // Read with the moves held: a rename changes both at once.
+            let Ok(live) = self.auth.active_names(super::auth::Role::Machine) else {
+                return;
+            };
+            (moves.moves.values())
+                .filter(|r| r.kept && !live.contains(&r.from))
+                .map(|r| r.id.clone())
+                .collect()
+        };
         for id in gone {
             self.move_event(&id, MoveEvent::KeptGone);
         }
@@ -2617,7 +2667,7 @@ mod tests {
         let r = running(None);
         let mut kept = progress(MoveSide::Source, MoveStep::Done);
         kept.kept = true;
-        kept.detail = Some("the session's old copy here is kept: busy; remove it by hand".into());
+        kept.detail = Some("old copy kept on laptop: busy; remove it by hand".into());
         let (r, actions) = advance(&r, MoveEvent::SourceReport(kept.clone()), t0() + 3 * MIN);
         assert_eq!(r.state, MoveStep::Done);
         assert!(r.kept);
@@ -2658,19 +2708,45 @@ mod tests {
         assert_eq!(store.refuse_new("s1", "mini-2"), None);
         // The source says the copy is gone: let go of, then forgotten in time.
         let mut gone = progress(MoveSide::Source, MoveStep::Done);
-        gone.detail = Some("the session's old copy here was removed".into());
+        gone.detail = Some("old copy removed from laptop".into());
         let (r, actions) = advance(&r, MoveEvent::SourceReport(gone), t0() + 5 * MIN);
         assert!(!r.kept);
         assert!(!actions.iter().any(|a| matches!(a, MoveAction::Notify)));
-        assert_eq!(
-            r.detail.as_deref(),
-            Some("the session's old copy here was removed")
-        );
+        assert_eq!(r.detail.as_deref(), Some("old copy removed from laptop"));
         assert!(!keep(&r, late));
         store.hold(r);
         assert_eq!(store.refuse_new("s1", "laptop"), None);
         store.prune(late);
         assert!(store.overlay(late).is_empty());
+    }
+
+    #[test]
+    fn a_session_is_on_its_target_once_that_ran_it() {
+        let mut store = MoveStore::open(None);
+        let arrival = |store: &MoveStore, now| store.overlay(now)["s1"].arrival;
+        let now = SystemTime::now();
+        let (c, _) = advance(&rec(), uploaded_event(), now);
+        let (c, _) = advance(&c, tgt(MoveStep::Prepared), now);
+        store.put(c.clone()).unwrap();
+        assert_eq!(arrival(&store, now + 60 * MIN), Arrival::Awaited);
+        let (c, _) = advance(&c, tgt(MoveStep::Failed), now);
+        store.put(c.clone()).unwrap();
+        assert_eq!(arrival(&store, now + 60 * MIN), Arrival::Awaited);
+        let (c, _) = advance(&c, tgt(MoveStep::Running), now);
+        store.put(c.clone()).unwrap();
+        assert_eq!(arrival(&store, now), Arrival::Arriving);
+        assert_eq!(arrival(&store, now + ARRIVING), Arrival::Arrived);
+        // The source's cleanup giving up later changes nothing of that.
+        let mut kept = progress(MoveSide::Source, MoveStep::Done);
+        kept.kept = true;
+        let (c, _) = advance(&c, MoveEvent::SourceReport(kept), now + MIN);
+        store.put(c.clone()).unwrap();
+        assert_eq!(arrival(&store, now + MIN), Arrival::Arrived);
+        // An older server's record says only that the target was done.
+        let mut old = serde_json::to_value(&c).unwrap();
+        old.as_object_mut().unwrap().remove("arrived_at");
+        store.put(serde_json::from_value(old).unwrap()).unwrap();
+        assert_eq!(arrival(&store, now), Arrival::Arrived);
     }
 
     #[test]

@@ -3,12 +3,10 @@
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
 
-use crate::config::{Care, Level, Paths};
+use crate::config::Paths;
 use crate::fleet::proto::StartOn;
 use crate::fleet::view;
-use crate::fleet::view::assistant::{self, Target};
-use crate::fleet::view::client::{Client, Field, ViewConfig};
-use crate::fleet::view::model::ProfileFilter;
+use crate::fleet::view::client::{Client, ViewConfig};
 
 #[derive(Debug, Args)]
 pub struct ViewArgs {
@@ -29,6 +27,10 @@ pub struct ViewArgs {
     /// Show every profile, whatever `CLAUDE_CONFIG_DIR` says.
     #[arg(long, global = true)]
     pub all_profiles: bool,
+    /// Say by the exit code whether the view would start with these arguments (an open view asks
+    /// this of a newer version before it lets that take its place).
+    #[arg(long, hide = true)]
+    pub start_check: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -50,9 +52,12 @@ pub enum ViewCmd {
         #[command(flatten)]
         signin: crate::cli::accounts::SignInFlags,
     },
-    /// What the fleet server's assistant holds for you, its levels, and the pause. Prints Needs
-    /// you, To check and Projects, then exits.
-    Assistant(AssistantCmd),
+    /// Removed: says so, whatever follows it.
+    #[command(hide = true, disable_help_flag = true)]
+    Assistant {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<std::ffi::OsString>,
+    },
     /// Start a session in REPO with PROMPT and print its id (for scripts and smoke tests). The
     /// server places it unless `--machine` says where; `--profile` starts it in that profile.
     Start {
@@ -131,87 +136,14 @@ pub enum ViewCmd {
     },
 }
 
-#[derive(Debug, Args)]
-pub struct AssistantCmd {
-    #[command(subcommand)]
-    pub cmd: Option<AssistantSub>,
-    /// Print what the server answered, as JSON (`{"overview": …, "projects": …}`).
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum AssistantSub {
-    /// Set the level (and care) of a project or a session.
-    Level {
-        /// A project (`owner/repo`, or one the assistant lists) or a session id.
-        target: String,
-        /// off, watch, shadow, safe, autopilot, or `default` to clear it.
-        #[arg(value_parser = level_arg)]
-        level: Field<Level>,
-        /// strict, normal, relaxed, or `default` to clear it; left alone when not given.
-        #[arg(long, value_parser = care_arg)]
-        care: Option<Field<Care>>,
-    },
-    /// Pause the assistant: every level is capped at shadow, so nothing is sent.
-    Pause,
-    /// Resume after a pause.
-    Resume,
-    /// Have the session of an item asked for what its question lacks (a picture, the reason,
-    /// proof of testing). It answers nothing for you. The item's number is in the list.
-    Ask { id: i64 },
-    /// The rules the assistant may answer on, of one profile (`--profile`, else `default`).
-    /// Needs an admin view.
-    Rules {
-        #[command(subcommand)]
-        cmd: Option<RulesSub>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum RulesSub {
-    /// List them, numbered.
-    Show,
-    /// Add one, in your own words: say which decision it settles.
-    Add {
-        rule: String,
-        /// For this project alone (`owner/repo`).
-        #[arg(long, value_name = "OWNER/REPO", conflicts_with = "always_ask")]
-        project: Option<String>,
-        /// Something to always ask you, not something to never ask.
-        #[arg(long)]
-        always_ask: bool,
-    },
-    /// Remove one, by its number in the list or its exact words.
-    Remove {
-        rule: String,
-        /// The project it is for, when several rules say the same.
-        #[arg(long, value_name = "OWNER/REPO")]
-        project: Option<String>,
-    },
-}
-
-fn level_arg(s: &str) -> Result<Field<Level>, String> {
-    if s == "default" {
-        return Ok(Field::Clear);
-    }
-    serde_json::from_value(serde_json::Value::String(s.to_owned()))
-        .map(Field::Set)
-        .map_err(|_| {
-            format!("unknown level {s:?}: use off, watch, shadow, safe, autopilot or default")
-        })
-}
-
-fn care_arg(s: &str) -> Result<Field<Care>, String> {
-    if s == "default" {
-        return Ok(Field::Clear);
-    }
-    serde_json::from_value(serde_json::Value::String(s.to_owned()))
-        .map(Field::Set)
-        .map_err(|_| format!("unknown care {s:?}: use strict, normal, relaxed or default"))
-}
+const ASSISTANT_REMOVED: &str = "the Assistant and `pooltime view assistant` were removed:\n\
+     https://github.com/chrisjenx/pooltime/issues/482";
 
 pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
+    if let Some(ViewCmd::Assistant { .. }) = args.cmd {
+        eprintln!("{ASSISTANT_REMOVED}");
+        return Ok(1);
+    }
     let dir = paths.fleet_dir();
     if let Some(ViewCmd::Join { code }) = args.cmd {
         let cfg = view::join(&dir, &code).await?;
@@ -219,6 +151,12 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         println!("next: pooltime view");
         return Ok(0);
     }
+    if args.start_check {
+        return view::upgrade::start_check(|| Client::new(&ViewConfig::load(&dir)?).map(drop));
+    }
+    let interactive = args.cmd.is_none() && !args.json;
+    let before = interactive.then(|| view::upgrade::take(&dir)).flatten();
+    let _screen = view::upgrade::GiveBack;
     let cfg = ViewConfig::load(&dir)?;
     if let Some(ViewCmd::AttachPty {
         machine,
@@ -258,9 +196,6 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         &home,
     );
     let cmd = match args.cmd {
-        Some(ViewCmd::Assistant(cmd)) => {
-            return run_assistant(&Client::new(&cfg)?, profile.filter.id(), cmd).await;
-        }
         Some(ViewCmd::StartOn { place }) => {
             let client = Client::new(&cfg)?;
             let was = client.snapshot().await?.start_on;
@@ -286,7 +221,7 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         println!("{}", serde_json::to_string_pretty(&snap)?);
         return Ok(0);
     }
-    view::run(cfg, &dir, paths, profile).await?;
+    view::run(cfg, &dir, paths, profile, before).await?;
     Ok(0)
 }
 
@@ -319,147 +254,6 @@ fn start_on_words(was: Option<StartOn>, set: Option<StartOn>) -> anyhow::Result<
             was.as_str()
         ),
     })
-}
-
-/// `pooltime view assistant …`. `profile` is the profile the view is scoped to (`--profile`, or
-/// the one `CLAUDE_CONFIG_DIR` names): the routes are asked for it alone.
-async fn run_assistant(
-    client: &Client,
-    profile: Option<&str>,
-    cmd: AssistantCmd,
-) -> anyhow::Result<i32> {
-    // An older server (or one with the assistant off) has none of its routes: say so, not 404.
-    let snap = client.snapshot().await?;
-    if let Some(why) = no_assistant(&snap).or_else(|| too_old(&snap, cmd.cmd.as_ref())) {
-        anyhow::bail!(why);
-    }
-    match cmd.cmd {
-        None => {
-            let overview = client.assistant_overview(None, profile).await?;
-            let projects = client.assistant_projects(profile).await?;
-            if cmd.json {
-                let both = serde_json::json!({ "overview": overview, "projects": projects });
-                println!("{}", serde_json::to_string_pretty(&both)?);
-            } else {
-                let overview: assistant::Overview = serde_json::from_value(overview)?;
-                let projects: Vec<assistant::ProjectRow> = serde_json::from_value(projects)?;
-                let shown = profile.map(str::to_owned);
-                let shown = shown.map_or(ProfileFilter::All, ProfileFilter::Only);
-                let snap = view::model::filter_snapshot(snap, &shown);
-                print!(
-                    "{}",
-                    assistant::report(overview, projects, &snap, crate::util::now_ms())
-                );
-            }
-        }
-        Some(AssistantSub::Pause) => {
-            client.assistant_pause(true).await?;
-            println!("paused: nothing is sent");
-        }
-        Some(AssistantSub::Resume) => {
-            client.assistant_pause(false).await?;
-            println!("resumed");
-        }
-        Some(AssistantSub::Ask { id }) => {
-            let item = client.assistant_ask(id).await?;
-            if cmd.json {
-                println!("{}", serde_json::to_string_pretty(&item)?);
-            } else {
-                let item: assistant::AItem = serde_json::from_value(item)?;
-                let missing = item.ask.map(|a| a.missing).unwrap_or_default();
-                println!(
-                    "asked the session for {}",
-                    crate::fleet::ask::listed(&missing)
-                );
-            }
-        }
-        Some(AssistantSub::Rules { cmd: sub }) => {
-            let answer = run_rules(client, profile, sub.unwrap_or(RulesSub::Show))
-                .await
-                .map_err(admin_only)?;
-            if cmd.json {
-                println!("{}", serde_json::to_string_pretty(&answer)?);
-            } else {
-                let r: assistant::RulesAnswer = serde_json::from_value(answer)?;
-                print!("{}", assistant::rules_report(&r));
-            }
-        }
-        Some(AssistantSub::Level {
-            target,
-            level,
-            care,
-        }) => {
-            let projects: Vec<assistant::ProjectRow> =
-                serde_json::from_value(client.assistant_projects(profile).await?)?;
-            let snap = client.snapshot().await?;
-            let scope = match assistant::resolve_target(&target, &projects, &snap, profile)
-                .map_err(|e| anyhow::anyhow!(e))?
-            {
-                // The server reads a missing profile as `default`.
-                Target::Project { profile, project } => assistant::Scope::Project {
-                    profile: profile.unwrap_or_else(|| "default".into()),
-                    project,
-                },
-                Target::Session(id) => assistant::Scope::Session(id),
-            };
-            let set = client
-                .assistant_set(&scope, level, care.unwrap_or(Field::Keep))
-                .await?;
-            println!("{}", assistant::setting_words(&target, &set));
-        }
-    }
-    Ok(0)
-}
-
-/// `pooltime view assistant rules …`: the rules as they are after it, as the server gives them.
-async fn run_rules(
-    client: &Client,
-    profile: Option<&str>,
-    cmd: RulesSub,
-) -> anyhow::Result<serde_json::Value> {
-    let (answer, did) = match cmd {
-        RulesSub::Show => return client.assistant_rules(profile).await,
-        RulesSub::Add {
-            rule,
-            project,
-            always_ask,
-        } => {
-            let add = client.assistant_rule_add(profile, &rule, project.as_deref(), always_ask);
-            (add.await?, "added")
-        }
-        RulesSub::Remove { rule, project } => {
-            let now: assistant::RulesAnswer =
-                serde_json::from_value(client.assistant_rules(profile).await?)?;
-            let r = assistant::pick_rule(&rule, project.as_deref(), &now.rules)
-                .map_err(|why| anyhow::anyhow!(why))?;
-            let gone = client.assistant_rule_remove(profile, &r.text, r.project.as_deref());
-            (gone.await?, "removed")
-        }
-    };
-    let r: assistant::RulesAnswer = serde_json::from_value(answer.clone())?;
-    if let Some(rule) = r.changed {
-        eprintln!("{did}: {}", rule.text);
-        let asks = rule.section.eq_ignore_ascii_case("always ask");
-        if did == "added" && !rule.standing && !asks {
-            eprintln!(
-                "it backs no answer: say in a few words which decision it settles, and keep \
-                 other sentences out of its section of the file"
-            );
-        }
-    }
-    Ok(answer)
-}
-
-/// `e`, saying what to do when it is that this view is no admin.
-fn admin_only(e: anyhow::Error) -> anyhow::Error {
-    let refused = e.downcast_ref::<crate::fleet::retry::Refused>();
-    if refused.is_some_and(|r| r.status == reqwest::StatusCode::FORBIDDEN) {
-        return anyhow::anyhow!(
-            "only an admin view may see or change the rules: run `pooltime server promote NAME` \
-             on the fleet server with this view's name"
-        );
-    }
-    e
 }
 
 /// `pooltime view start|reply|peek|stop|remove`, through the same fleet API the view uses. `profile`
@@ -543,8 +337,11 @@ async fn run_session(client: &Client, profile: Option<&str>, cmd: ViewCmd) -> an
         ViewCmd::Remove { id, json } => {
             let id = resolve_session(client, &id).await?;
             let (machine, r) = client.session_action(&id, "remove").await?;
-            let v = json!({ "ok": r.ok, "machine": machine, "session_id": id, "error": r.error });
-            let said = format!("removed {id} on {machine}");
+            let v = json!({ "ok": r.ok, "machine": machine, "session_id": id, "error": r.error, "note": r.note });
+            let said = match &r.note {
+                Some(note) => format!("removed {id}: {note}"),
+                None => format!("removed {id} on {machine}"),
+            };
             (json, Answer::of(r.ok, r.error, said, v))
         }
         _ => unreachable!("run_session takes start, reply, peek, stop and remove"),
@@ -694,42 +491,8 @@ fn peek_text(p: &pooltime_plugin::Peek) -> String {
     out.join("\n")
 }
 
-/// Why `pooltime view assistant` can do nothing on a server, if it can't: the server does not
-/// say it runs the assistant.
-fn no_assistant(snap: &crate::fleet::proto::Snapshot) -> Option<&'static str> {
-    let on = snap
-        .server_capabilities
-        .iter()
-        .any(|c| c == crate::fleet::proto::server_capability::ASSISTANT);
-    (!on).then_some(
-        "the fleet server has no assistant: it is off there (`[fleet.assistant] enabled = true` \
-         in the server's config) or the server's pooltime is older than this one",
-    )
-}
-
-/// Why the server can't do `cmd` though it runs the assistant: it is older than this pooltime.
-fn too_old(
-    snap: &crate::fleet::proto::Snapshot,
-    cmd: Option<&AssistantSub>,
-) -> Option<&'static str> {
-    use crate::fleet::proto::server_capability::{ASSISTANT_ASK, ASSISTANT_RULES};
-    let (needs, why) = match cmd? {
-        AssistantSub::Ask { .. } => (
-            ASSISTANT_ASK,
-            "the fleet server's pooltime is too old to ask a session: upgrade it",
-        ),
-        AssistantSub::Rules { .. } => (
-            ASSISTANT_RULES,
-            "the fleet server's pooltime is too old to show or change rules from here: upgrade \
-             it (until then they are only in its rules files)",
-        ),
-        _ => return None,
-    };
-    (!snap.server_capabilities.iter().any(|c| c == needs)).then_some(why)
-}
-
 /// The management API of the server's pool, reached with this view's token.
-fn pool_client(cfg: &ViewConfig) -> anyhow::Result<crate::cli::client::Client> {
+pub(super) fn pool_client(cfg: &ViewConfig) -> anyhow::Result<crate::cli::client::Client> {
     let http = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)?;
     Ok(crate::cli::client::Client::via_fleet(
         &cfg.server,
@@ -749,13 +512,22 @@ mod tests {
         view: ViewArgs,
     }
 
-    fn assistant(args: &[&str]) -> AssistantCmd {
-        let mut argv = vec!["pooltime", "assistant"];
-        argv.extend_from_slice(args);
-        match Cli::try_parse_from(argv).unwrap().view.cmd {
-            Some(ViewCmd::Assistant(a)) => a,
-            other => panic!("not the assistant: {other:?}"),
+    #[test]
+    fn the_assistant_is_said_to_be_removed_whatever_follows_it() {
+        use clap::CommandFactory;
+        for rest in [
+            &[][..],
+            &["--json"],
+            &["--help"],
+            &["level", "o/shop", "safe", "--care", "strict"],
+            &["no-such-thing", "--profile", "x"],
+        ] {
+            let argv = ["pooltime", "assistant"].iter().chain(rest);
+            let cmd = Cli::try_parse_from(argv).unwrap().view.cmd;
+            assert!(matches!(cmd, Some(ViewCmd::Assistant { .. })), "{rest:?}");
         }
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.to_lowercase().contains("assistant"), "{help}");
     }
 
     #[test]
@@ -789,202 +561,22 @@ mod tests {
     }
 
     #[test]
-    fn cli_level_parses_default_as_clear() {
-        let AssistantSub::Level {
-            target,
-            level,
-            care,
-        } = assistant(&["level", "shop-app", "default"]).cmd.unwrap()
-        else {
-            panic!("level")
-        };
-        assert_eq!(target, "shop-app");
-        assert_eq!(level, Field::Clear);
-        assert_eq!(care, None, "care is left alone unless asked for");
-
-        let AssistantSub::Level { level, care, .. } =
-            assistant(&["level", "me/homelab", "safe", "--care", "default"])
-                .cmd
-                .unwrap()
-        else {
-            panic!("level")
-        };
-        assert_eq!(level, Field::Set(Level::Safe));
-        assert_eq!(care, Some(Field::Clear));
-
-        let AssistantSub::Level { level, care, .. } =
-            assistant(&["level", "abc", "autopilot", "--care", "strict"])
-                .cmd
-                .unwrap()
-        else {
-            panic!("level")
-        };
-        assert_eq!(
-            (level, care),
-            (Field::Set(Level::Autopilot), Some(Field::Set(Care::Strict)))
-        );
-    }
-
-    #[test]
-    fn cli_rejects_unknown_levels_and_cares_and_knows_pause_resume_and_json() {
-        let err = Cli::try_parse_from(["pooltime", "assistant", "level", "x", "sometimes"])
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(
-            err.contains("off, watch, shadow, safe, autopilot or default"),
-            "{err}"
-        );
-        let err = Cli::try_parse_from([
-            "pooltime",
-            "assistant",
-            "level",
-            "x",
-            "safe",
-            "--care",
-            "wild",
-        ])
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(err.contains("strict, normal, relaxed or default"), "{err}");
-        assert!(matches!(
-            assistant(&["pause"]).cmd,
-            Some(AssistantSub::Pause)
-        ));
-        assert!(matches!(
-            assistant(&["resume"]).cmd,
-            Some(AssistantSub::Resume)
-        ));
-        let plain = assistant(&[]);
-        assert!(plain.cmd.is_none() && !plain.json);
-        assert!(assistant(&["--json"]).json);
-    }
-
-    #[test]
-    fn cli_knows_ask_and_the_rules() {
-        assert!(matches!(
-            assistant(&["ask", "12"]).cmd,
-            Some(AssistantSub::Ask { id: 12 })
-        ));
-        let rules = |args: &[&str]| {
-            let mut argv = vec!["rules"];
-            argv.extend_from_slice(args);
-            match assistant(&argv).cmd {
-                Some(AssistantSub::Rules { cmd }) => cmd,
-                other => panic!("not the rules: {other:?}"),
-            }
-        };
-        assert!(rules(&[]).is_none(), "shows them");
-        assert!(matches!(rules(&["show"]), Some(RulesSub::Show)));
-        let add = rules(&["add", "Paint it blue.", "--project", "o/shop"]);
-        assert!(
-            matches!(&add, Some(RulesSub::Add { rule, project: Some(p), always_ask: false })
-                if rule == "Paint it blue." && p == "o/shop"),
-            "{add:?}"
-        );
-        assert!(matches!(
-            rules(&["add", "Colours.", "--always-ask"]),
-            Some(RulesSub::Add {
-                project: None,
-                always_ask: true,
-                ..
-            })
-        ));
-        assert!(matches!(
-            rules(&["remove", "3"]),
-            Some(RulesSub::Remove { project: None, .. })
-        ));
-        for bad in [
-            &["rules", "add"][..],
-            &["rules", "add", "x", "--project", "o/a", "--always-ask"],
-            &["ask", "twelve"],
-            &["ask"],
+    fn profile_may_come_before_or_after_a_subcommand() {
+        let work = ["--profile", "claude-work"];
+        let start = ["start", "app", "fix it"];
+        for args in [
+            [&work[..], &start].concat(),
+            [&start[..1], &work, &start[1..]].concat(),
+            [&start[..], &work].concat(),
         ] {
-            let argv = ["pooltime", "assistant"].iter().chain(bad);
-            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn an_older_server_is_said_to_be_too_old_for_ask_and_rules_only() {
-        let mut snap = crate::fleet::proto::Snapshot {
-            server_capabilities: vec!["assistant".into()],
-            ..Default::default()
-        };
-        let ask = AssistantSub::Ask { id: 1 };
-        let rules = AssistantSub::Rules { cmd: None };
-        assert_eq!(too_old(&snap, None), None);
-        assert_eq!(too_old(&snap, Some(&AssistantSub::Pause)), None);
-        for cmd in [&ask, &rules] {
-            assert!(too_old(&snap, Some(cmd)).unwrap().contains("too old"));
-        }
-        snap.server_capabilities
-            .extend(["assistant_ask".into(), "assistant_rules".into()]);
-        assert_eq!(too_old(&snap, Some(&ask)), None);
-        assert_eq!(too_old(&snap, Some(&rules)), None);
-    }
-
-    #[test]
-    fn a_view_that_is_no_admin_is_told_how_to_become_one() {
-        use crate::fleet::retry::Refused;
-        let refused = |status| {
-            anyhow::Error::from(Refused {
-                status,
-                retry_after: None,
-                message: "this needs a admin token".into(),
-                code: None,
-            })
-        };
-        let said = admin_only(refused(reqwest::StatusCode::FORBIDDEN)).to_string();
-        assert!(said.contains("pooltime server promote"), "{said}");
-        let other = admin_only(refused(reqwest::StatusCode::BAD_REQUEST)).to_string();
-        assert_eq!(other, "this needs a admin token");
-    }
-
-    #[test]
-    fn profile_may_come_before_or_after_assistant() {
-        for argv in [
-            &[
-                "pooltime",
-                "--profile",
-                "claude-work",
-                "assistant",
-                "level",
-                "x",
-                "safe",
-            ][..],
-            &[
-                "pooltime",
-                "assistant",
-                "--profile",
-                "claude-work",
-                "level",
-                "x",
-                "safe",
-            ],
-            &[
-                "pooltime",
-                "assistant",
-                "level",
-                "x",
-                "safe",
-                "--profile",
-                "claude-work",
-            ],
-        ] {
+            let argv = [&["pooltime"], &args[..]].concat();
             let v = Cli::try_parse_from(argv).unwrap().view;
-            assert_eq!(v.profile.as_deref(), Some("claude-work"), "{argv:?}");
-            assert!(matches!(v.cmd, Some(ViewCmd::Assistant(_))), "{argv:?}");
+            assert_eq!(v.profile.as_deref(), Some("claude-work"), "{args:?}");
+            assert!(matches!(v.cmd, Some(ViewCmd::Start { .. })), "{args:?}");
         }
-        let v = Cli::try_parse_from(["pooltime", "assistant", "--all-profiles"])
-            .unwrap()
-            .view;
-        assert!(v.all_profiles);
-        assert!(
-            Cli::try_parse_from(["pooltime", "assistant", "--all-profiles", "--profile", "x"])
-                .is_err()
-        );
+        let all = [&["pooltime"], &start[..], &["--all-profiles"]].concat();
+        assert!(Cli::try_parse_from(&all).unwrap().view.all_profiles);
+        assert!(Cli::try_parse_from([&all[..], &work].concat()).is_err());
     }
 
     #[test]
@@ -1116,13 +708,5 @@ mod tests {
             default_name("fix the flaky login test now please"),
             "fix the flaky login test"
         );
-    }
-
-    #[test]
-    fn an_older_server_is_said_to_have_no_assistant() {
-        let mut snap = crate::fleet::proto::Snapshot::default();
-        assert!(no_assistant(&snap).is_some_and(|m| m.contains("no assistant")));
-        snap.server_capabilities = vec!["assistant".into()];
-        assert_eq!(no_assistant(&snap), None);
     }
 }

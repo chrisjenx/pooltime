@@ -1035,7 +1035,8 @@ fn common_dir(dir: &Path) -> Option<PathBuf> {
 
 /// Why a worktree a move left behind is locked. Names no number: a lock naming a process id that
 /// is gone counts as stale ([`crate::fleet::agent::cleanup::live::lock_stale`]).
-const LEFT_LOCK: &str = "pooltime: the session moved to another machine, files here stayed";
+pub(crate) const LEFT_LOCK: &str =
+    "pooltime: the session moved to another machine, files here stayed";
 
 /// The reason the linked worktree `top` is locked with (`""`: none given), `None` when it isn't.
 fn lock_reason(top: &Path) -> Result<Option<String>> {
@@ -1073,6 +1074,29 @@ pub fn lock_left(top: &Path) -> Result<()> {
 pub fn unlock_left(top: &Path) -> Result<()> {
     if lock_reason(top)?.as_deref() != Some(LEFT_LOCK) {
         return Ok(());
+    }
+    let t = top.to_str().context("a worktree path that isn't UTF-8")?;
+    run(top, &["worktree", "unlock", t]).map(drop)
+}
+
+/// Let go of the lock on the worktree `top` of a session that moved away, so that git can remove
+/// it: pooltime's own, or one for processes that are gone (Claude Code locks a session's worktree
+/// in its process's name and leaves the lock when the session is stopped). A process that still
+/// runs, or a lock somebody set by hand, keeps the worktree: an error that says so.
+pub fn unlock_to_remove(top: &Path) -> Result<()> {
+    use crate::fleet::agent::cleanup::live;
+    let Some(why) = lock_reason(top)? else {
+        return Ok(());
+    };
+    if why != LEFT_LOCK && !live::lock_stale(Some(&why), &live::pid_alive) {
+        if live::lock_pids(&why).is_empty() {
+            let why = match why.as_str() {
+                "" => String::new(),
+                w => format!(" ({w})"),
+            };
+            bail!("its worktree is locked by hand{why}, unlock it first (git worktree unlock)");
+        }
+        bail!("a running process uses its worktree ({why})");
     }
     let t = top.to_str().context("a worktree path that isn't UTF-8")?;
     run(top, &["worktree", "unlock", t]).map(drop)

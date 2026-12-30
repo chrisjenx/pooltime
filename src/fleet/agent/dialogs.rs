@@ -7,8 +7,15 @@
 //! answer, once the dialog was answered elsewhere: Claude Code tells the hook nothing of that. A
 //! hook that is let go prints nothing, which leaves the dialog as it is.
 //!
+//! A hook outlives this agent: when the connection ends without a [`Word::LetGo`], the agent stopped
+//! (an update, say), and the hook comes back to the next one ([`Hello::again`]). So does one beside a
+//! permission prompt.
+//!
 //! The transcript has an open dialog only because the plugin has a `PreToolUse` hook for the tool
 //! too (one that does nothing): without any, Claude Code 2.1.358 writes it once it is answered.
+//!
+//! Now and then the transcript doesn't have it all the same. The hook is then kept for the dialog that
+//! the job's `state.json` has ([`unwritten`]), and once the call is written, for that.
 //!
 //! The socket is this user's alone: it is in the fleet folder (0700), only its owner may open it
 //! (0600), and a caller of another user is turned away. What goes over it is never logged.
@@ -20,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
-use pooltime_plugin::Question;
+use pooltime_plugin::{OpenQuestion, Question};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -29,11 +36,14 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, Notify};
 
 use super::profiles::ProfileSet;
-use crate::fleet::claude::peek::{self, DialogRows};
+use super::prompts::Asked;
+use crate::fleet::claude::peek::{self, DialogDone, DialogRows};
+use crate::fleet::claude::unwritten;
 use crate::fleet::dialog::{self, DialogAnswer, Given};
+use crate::fleet::prompt;
 use crate::fleet::proto::{
     CommandResult, PastedImage, SessionInfo, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON,
-    NO_HOOK,
+    NO_HOOK, STOPPED_FOR_MOVE,
 };
 
 /// The most a hook's line may be, either way (Claude Code's own limit on the questions is far
@@ -41,16 +51,43 @@ use crate::fleet::proto::{
 pub const MAX_LINE: u64 = 1 << 20;
 /// How long a hook may take to say what it is for.
 const HELLO: Duration = Duration::from_secs(5);
-/// How long the transcript may take to show the dialog a hook was started for.
-const FIND: Duration = Duration::from_secs(30);
+/// How long the transcript, or the job's file, may take to show the dialog a hook was started for.
+/// Something else may be in front of it meanwhile, which is what that file says then.
+pub const FIND: Duration = Duration::from_secs(10 * 60);
+/// How long a dialog that is not in the transcript has to be gone from the job's file to be over: that may
+/// be between two things the session waits for.
+pub const GONE: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(5)
+};
 /// How often the transcript is looked at while a hook waits (only read when it changed).
-const LOOK: Duration = if cfg!(test) {
+pub(super) const LOOK: Duration = if cfg!(test) {
     Duration::from_millis(20)
 } else {
     Duration::from_millis(700)
 };
 /// How long the session may take to go on once the hook printed its answer.
-const CONFIRM: Duration = Duration::from_secs(10);
+pub(super) const CONFIRM: Duration = Duration::from_secs(10);
+/// How often a hook beside a permission prompt hears that this agent is still at it: it may hide the
+/// prompt, and goes when it hears nothing for [`SILENT`].
+const BEAT: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(3)
+};
+/// How long such a hook waits for the next word.
+pub const SILENT: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(10)
+};
+/// What a hook beside a permission prompt says, on a line, right before it gives Claude Code the
+/// answer it was handed. One that ends without it used none.
+pub const PRINTS: &str = "prints\n";
+/// How long an answer that a hook has is waited for before the dialog counts as having no hook: a
+/// second answer meanwhile would be one too many.
+const HANDED: Duration = Duration::from_secs(30);
 /// Hooks served at once. One more is let go: its dialog takes one text, as without a hook.
 const MAX_HOOKS: usize = 256;
 
@@ -59,11 +96,66 @@ pub fn socket(fleet_dir: &Path) -> PathBuf {
     fleet_dir.join("hook.sock")
 }
 
-/// What a hook says first, on one line. The answer is one line too: a [`Given`].
+/// The socket for a hook to connect to: this user's own, in a folder that no other user can put one
+/// in ([`bind`] makes no other).
+pub fn own_socket(fleet_dir: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let path = socket(fleet_dir);
+    let at = std::fs::symlink_metadata(&path).ok()?;
+    let own = at.file_type().is_socket() && at.uid() == crate::fsutil::uid();
+    (own && private(fleet_dir)).then_some(path)
+}
+
+/// Which socket is at `path`: each agent makes its own.
+pub fn which_socket(path: &Path) -> Option<(u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let at = std::fs::symlink_metadata(path).ok()?;
+    // An inode alone is used again.
+    Some((at.ino(), at.mtime(), at.mtime_nsec()))
+}
+
+/// Whether only this user gets into the fleet folder: by itself, or as the pooltime home around it
+/// is private, whatever an older version made of this one.
+fn private(fleet_dir: &Path) -> bool {
+    use crate::fsutil::is_private_dir;
+    is_private_dir(fleet_dir) || fleet_dir.parent().is_some_and(is_private_dir)
+}
+
+/// What a hook says first, on one line. The answer is one line too: a [`Given`], or a
+/// [`prompt::Verdict`] beside a permission prompt. There an empty line comes at once, and again every
+/// [`BEAT`], until then, and the hook says [`PRINTS`] before it uses the answer.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Hello {
     /// Claude Code's input to the hook, as it is.
     pub hook: Value,
+    /// It is beside a permission prompt and says [`PRINTS`]. One of an older pooltime doesn't, so what it
+    /// does with an answer couldn't be told, and it drops the owner's words: it is let go at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub says: bool,
+    /// It comes back when this agent stops, so it is told each [`Word`]. One of an older pooltime
+    /// takes any line but the answer for the end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    /// The dialog it is beside, where it knows that from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
+    /// What the agent before this one gave it to keep ([`Word::Kept`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Value>,
+}
+
+/// What a hook that comes back ([`Hello::again`]) is told, on a line, besides the answer. A connection that ends without the answer or [`Word::LetGo`] was cut off: the
+/// agent stopped. An older agent says neither, whatever ends it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Word {
+    /// It waits beside this dialog.
+    Beside(String),
+    /// It waits beside its permission prompt, and gives the next agent this
+    /// ([`super::prompts::Kept`]).
+    Kept(Value),
+    /// There is nothing to wait for here: it is not to come back.
+    LetGo,
 }
 
 /// A hook that waits beside a dialog.
@@ -75,8 +167,29 @@ struct Held {
     /// The dialog's questions as the tool was called with, and as a view is shown them.
     raw: Value,
     shown: Vec<Question>,
+    /// Whose answer it was given.
+    by: Option<String>,
     /// Gone once an answer was taken: the first one counts.
     give: Option<oneshot::Sender<Taken>>,
+}
+
+impl Held {
+    /// [`Dialogs::fill`], for the dialog `id` that this one is beside.
+    fn fill(&self, id: &str, question: &mut Option<OpenQuestion>) {
+        let its = |q: &&mut OpenQuestion| q.tool_use_id == id && unwritten::is_stand_in(id);
+        if let Some(q) = question.as_mut().filter(its) {
+            q.questions = self.shown.clone();
+        }
+    }
+}
+
+/// A dialog whose hook went off with an answer lately.
+struct Handed {
+    by: Option<String>,
+    session: String,
+    raw: Value,
+    shown: Vec<Question>,
+    at: Instant,
 }
 
 /// An answer on its way to a hook, and where to say that the hook has it.
@@ -86,6 +199,7 @@ type Taken = (Given, oneshot::Sender<()>);
 #[derive(Default)]
 pub struct Dialogs {
     held: Mutex<HashMap<String, Held>>,
+    handed: Mutex<HashMap<String, Handed>>,
     hooks: AtomicU64,
     listening: AtomicBool,
 }
@@ -101,24 +215,103 @@ impl Dialogs {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn handed(&self) -> MutexGuard<'_, HashMap<String, Handed>> {
+        let mut all = self.handed.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|_, h| h.at.elapsed() < HANDED);
+        all
+    }
+
+    /// The questions of the dialog `id`, when it was given an answer that the session has not
+    /// shown yet.
+    fn on_its_way(&self, id: &str) -> Option<(Value, Vec<Question>)> {
+        if let Some(h) = self.held().get(id) {
+            return h.give.is_none().then(|| (h.raw.clone(), h.shown.clone()));
+        }
+        let handed = self.handed();
+        handed.get(id).map(|h| (h.raw.clone(), h.shown.clone()))
+    }
+
+    /// The dialog of `session` that takes one text as its answer, by its id and its only question:
+    /// the one a hook waits beside. Also one that has an answer which the session has not shown
+    /// yet, where that is the reply `by`, sent again, or where `named` says that it is for that
+    /// very dialog. Any other reply is a message of its own by then. `None` when there is another
+    /// number of dialogs or questions, or when it is not the one that is `named`.
+    pub fn only_question(
+        &self,
+        session: &str,
+        named: Option<&str>,
+        by: &str,
+    ) -> Option<(String, Question)> {
+        let meant =
+            |id: &str, theirs: &Option<String>| named == Some(id) || theirs.as_deref() == Some(by);
+        let mut at: Vec<(String, Vec<Question>)> = {
+            let held = self.held();
+            let its = held.iter().filter(|(_, h)| h.session == session);
+            its.filter(|(id, h)| h.give.is_some() || meant(id, &h.by))
+                .map(|(id, h)| (id.clone(), h.shown.clone()))
+                .collect()
+        };
+        if at.is_empty() {
+            let handed = self.handed();
+            let its = handed.iter().filter(|(_, h)| h.session == session);
+            at.extend(
+                its.filter(|(id, h)| meant(id, &h.by))
+                    .map(|(id, h)| (id.clone(), h.shown.clone())),
+            );
+        }
+        match (at.pop(), at.pop()) {
+            (Some((id, mut questions)), None)
+                if questions.len() == 1 && named.is_none_or(|n| n == id) =>
+            {
+                Some((id, questions.remove(0)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the dialog `id` was given the answer of the reply `by`.
+    pub fn was_given(&self, id: &str, by: &str) -> bool {
+        if let Some(h) = self.held().get(id) {
+            return h.by.as_deref() == Some(by);
+        }
+        let handed = self.handed();
+        handed.get(id).is_some_and(|h| h.by.as_deref() == Some(by))
+    }
+
     /// Whether hooks can reach this agent.
     pub fn listening(&self) -> bool {
         self.listening.load(Ordering::Relaxed)
     }
 
-    /// Say on each session which dialog of it a hook waits beside.
+    /// Say on each session which dialog of it a hook waits beside: one of them where hooks wait
+    /// beside several, and that there are several.
     pub fn mark(&self, sessions: &mut [SessionInfo]) {
         let held = self.held();
         for (id, h) in held.iter().filter(|(_, h)| h.give.is_some()) {
             if let Some(s) = sessions.iter_mut().find(|s| s.is(&h.session)) {
-                s.dialog_hook = Some(id.clone());
+                s.dialogs |= s.dialog_hook.replace(id.clone()).is_some();
+                h.fill(id, &mut s.question);
             }
         }
     }
 
+    /// Give `question` all that the hook beside it knows of it, where it is not in the transcript.
+    pub fn fill(&self, question: &mut Option<OpenQuestion>) {
+        let id = question.as_ref().map(|q| q.tool_use_id.clone());
+        let held = self.held();
+        if let Some((id, h)) = id.and_then(|id| held.get_key_value(&id)) {
+            h.fill(id, question);
+        }
+    }
+
+    /// Whether a hook waits beside the dialog `id`, or did until it was given an answer just now.
+    fn has(&self, id: &str) -> bool {
+        self.held().contains_key(id) || self.handed().contains_key(id)
+    }
+
     /// Answer the dialog `id` of `session`, which has its transcript at `transcript`: to the hook that
     /// waits beside it, once it is made sure that this dialog is the open one. Says so when it was
-    /// answered in the session first, also while the answer was on its way.
+    /// answered in the session first, also while the answer was on its way. `by`: whose it is.
     pub async fn answer(
         &self,
         session: &str,
@@ -126,22 +319,38 @@ impl Dialogs {
         id: &str,
         answers: &[DialogAnswer],
         images: &[PastedImage],
-        image_dir: &Path,
+        (image_dir, by): (&Path, Option<&str>),
     ) -> CommandResult {
-        if let Err(e) = crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]) {
-            return CommandResult::err(e.to_string());
+        if crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]).is_err() {
+            return CommandResult::err(STOPPED_FOR_MOVE);
         }
         let rows = read(transcript).await;
         let Some(rows) = rows else {
             return CommandResult::err(NO_HOOK);
         };
-        if rows.done.iter().any(|d| d.id == id) {
-            return CommandResult::err(ANSWERED_FIRST);
+        // The call may be written by now, or its hook be kept under the id from before that.
+        let real = rows.real(id);
+        let id = if self.has(id) { id } else { real };
+        if let Some(d) = rows.done.iter().find(|d| d.id == real) {
+            // The same answer, sent again because nobody heard that it got in.
+            let shown = peek::questions(&serde_json::json!({"questions": d.raw}));
+            return match dialog::given(&d.raw, &shown, answers) {
+                Ok(given) if d.was(&given) => took(),
+                _ => CommandResult::err(ANSWERED_FIRST),
+            };
         }
-        if !rows.open.iter().any(|(open, _)| open == id) {
+        // With something in front of it that can't be told, and its hook knows.
+        if is_open(transcript, &rows, real).await == Some(false) {
             return CommandResult::err(MOVED_ON);
         }
         let bad = |why: String| CommandResult::err(format!("{BAD_ANSWER}: {why}"));
+        if let Some((raw, shown)) = self.on_its_way(id) {
+            // An answer went in already: whether it is this one shows in the session.
+            return match dialog::given(&raw, &shown, answers) {
+                Ok(given) => confirmed(transcript, id, &given, CONFIRM).await,
+                Err(why) => bad(why),
+            };
+        }
         let (given, give) = {
             let mut held = self.held();
             let Some(h) = held.get_mut(id) else {
@@ -157,7 +366,10 @@ impl Dialogs {
             let given = with_images(answers, images, image_dir)
                 .and_then(|answers| dialog::given(&h.raw, &h.shown, &answers));
             match given {
-                Ok(g) => (g, h.give.take()),
+                Ok(g) => {
+                    h.by = by.map(str::to_owned);
+                    (g, h.give.take())
+                }
                 Err(why) => return bad(why),
             }
         };
@@ -171,20 +383,45 @@ impl Dialogs {
     }
 }
 
+fn took() -> CommandResult {
+    CommandResult {
+        ok: true,
+        ..CommandResult::default()
+    }
+}
+
 /// Whether the session took what was `given` to its dialog `id`, once its transcript says so.
 async fn confirmed(transcript: &Path, id: &str, given: &Given, within: Duration) -> CommandResult {
+    // The owner was faster: Claude Code ignores what a hook says after that.
+    let took = |d: &DialogDone| d.is(given) || d.was(given);
+    outcome(transcript, id, within, took, ANSWERED_FIRST).await
+}
+
+/// The same for the dialog's one `text`, that Claude Code's background service was given. When
+/// something else answered the dialog, the text may have gone to the session as a message.
+pub(super) async fn took_text(transcript: &Path, id: &str, text: &str) -> CommandResult {
+    outcome(transcript, id, CONFIRM, |d| d.took(text), ANSWER_UNSURE).await
+}
+
+/// What became of the dialog `id`: whether what ended it is `ours`, or else `other`.
+async fn outcome(
+    transcript: &Path,
+    id: &str,
+    within: Duration,
+    ours: impl Fn(&DialogDone) -> bool,
+    other: &str,
+) -> CommandResult {
     let until = Instant::now() + within;
     while Instant::now() < until {
         let rows = read(transcript).await;
-        let done = rows.and_then(|r| r.done.into_iter().find(|d| d.id == id));
+        let done = rows.and_then(|r| {
+            let id = r.real(id).to_owned();
+            r.done.into_iter().find(|d| d.id == id)
+        });
         if let Some(d) = done {
-            return match d.is(given) {
-                true => CommandResult {
-                    ok: true,
-                    ..CommandResult::default()
-                },
-                // The owner was faster: Claude Code ignores what a hook says after that.
-                false => CommandResult::err(ANSWERED_FIRST),
+            return match ours(&d) {
+                true => took(),
+                false => CommandResult::err(other),
             };
         }
         tokio::time::sleep(LOOK.min(Duration::from_millis(200))).await;
@@ -219,26 +456,43 @@ fn with_images(
 }
 
 /// The question dialogs in the transcript at `path`, read off the async threads.
-async fn read(path: &Path) -> Option<DialogRows> {
+pub(super) async fn read(path: &Path) -> Option<DialogRows> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || peek::dialogs(&path))
         .await
         .ok()?
 }
 
-/// Listen for the hooks until dropped, which lets all of them go. Off, or where it can't listen
-/// (said once in the log), every dialog works as it does without pooltime.
-pub async fn listen(profiles: Arc<ProfileSet>, fleet_dir: PathBuf, on: bool, changed: Arc<Notify>) {
+/// Which hooks are served: the others are let go at once.
+#[derive(Clone, Default)]
+pub struct Serves {
+    /// Those beside question dialogs (`[dialogs] answers`).
+    pub dialogs: bool,
+    /// Those beside permission prompts (`[prompts] answers`, [`super::prompts`]), with the way to ask
+    /// the fleet server for them.
+    pub prompts: Option<super::prompts::Reach>,
+}
+
+/// Listen for the hooks until dropped, which lets all of them go. With none to serve, or where it
+/// can't listen (said once in the log), every dialog works as it does without pooltime.
+pub async fn listen(
+    profiles: Arc<ProfileSet>,
+    fleet_dir: PathBuf,
+    on: Serves,
+    changed: Arc<Notify>,
+) {
     let path = socket(&fleet_dir);
     // One left by an agent before this one, or from before it was turned off.
     let _ = std::fs::remove_file(&path);
-    if !on {
+    if !on.dialogs && on.prompts.is_none() {
         return std::future::pending().await;
     }
     let listener = match bind(&fleet_dir, &path) {
         Ok(l) => l,
         Err(e) => {
-            tracing::warn!("answers to dialogs by question are off: {e:#}");
+            tracing::warn!(
+                "answers to dialogs by question and to permission prompts are off: {e:#}"
+            );
             return std::future::pending().await;
         }
     };
@@ -250,8 +504,8 @@ pub async fn listen(profiles: Arc<ProfileSet>, fleet_dir: PathBuf, on: bool, cha
         while hooks.try_join_next().is_some() {}
         match listener.accept().await {
             Ok((conn, _)) if hooks.len() < MAX_HOOKS && ours(&conn) => {
-                let (profiles, changed) = (profiles.clone(), changed.clone());
-                hooks.spawn(async move { serve(conn, &profiles, &changed).await });
+                let (profiles, changed, on) = (profiles.clone(), changed.clone(), on.clone());
+                hooks.spawn(async move { serve(conn, on, &profiles, &changed).await });
             }
             Ok(_) => {}
             Err(e) => {
@@ -271,10 +525,9 @@ impl Drop for Off<'_> {
 }
 
 fn bind(fleet_dir: &Path, path: &Path) -> anyhow::Result<UnixListener> {
-    use crate::fsutil::{ensure_private_dir, is_private_dir};
     use std::os::unix::fs::PermissionsExt;
-    // The pooltime home around it is private as well, whatever an older version made of this one.
-    if !ensure_private_dir(fleet_dir) && !fleet_dir.parent().is_some_and(is_private_dir) {
+    crate::fsutil::ensure_private_dir(fleet_dir);
+    if !private(fleet_dir) {
         anyhow::bail!("{} is not private to this user", fleet_dir.display());
     }
     let l = UnixListener::bind(path).with_context(|| format!("listen on {}", path.display()))?;
@@ -288,8 +541,20 @@ fn ours(conn: &UnixStream) -> bool {
         .is_ok_and(|c| c.uid() == crate::fsutil::uid())
 }
 
+/// Tells the hook every [`BEAT`] that this agent is still at it, for as long as it is there. It ends
+/// no wait beside it: a hook that prints the answer it was handed and exits has closed its end before
+/// the agent reads its word ([`PRINTS`]), and a beat to it fails then.
+pub(super) async fn beat(write: &tokio::sync::Mutex<OwnedWriteHalf>) {
+    loop {
+        tokio::time::sleep(BEAT).await;
+        if write.lock().await.write_all(b"\n").await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 /// One hook, from its first line until it is answered, let go or gone.
-async fn serve(conn: UnixStream, profiles: &ProfileSet, changed: &Notify) {
+async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &Notify) {
     let (read, mut write) = conn.into_split();
     let mut read = BufReader::new(read.take(MAX_LINE));
     let mut line = String::new();
@@ -297,59 +562,195 @@ async fn serve(conn: UnixStream, profiles: &ProfileSet, changed: &Notify) {
     if !matches!(hello, Ok(Ok(n)) if n > 0) {
         return;
     }
-    let Ok(Hello { hook }) = serde_json::from_str(&line) else {
+    let Ok(Hello {
+        hook,
+        says,
+        again,
+        dialog,
+        kept,
+    }) = serde_json::from_str(&line)
+    else {
         return;
     };
     let dirs = profiles.all().iter().map(|p| p.dir.clone()).collect();
-    let Ok(Some(asks)) = tokio::task::spawn_blocking(move || Asks::of(&hook, dirs)).await else {
+    if prompt::call(&hook).is_some() {
+        let reach = on.prompts.filter(|_| says && prompt::plain(&line));
+        let Some(reach) = reach else {
+            if again {
+                let _ = say(&mut write, &Word::LetGo).await;
+            }
+            return;
+        };
+        let write = tokio::sync::Mutex::new(write);
+        let held = async {
+            let whose = move || whose(&hook, dirs).map(|asked| (hook, asked));
+            let Some((hook, asked)) = super::prompts::in_time(whose).await else {
+                return false;
+            };
+            let prompts = profiles.prompts().clone();
+            let ways = (&reach, changed);
+            let back = again.then_some(kept);
+            super::prompts::serve(&prompts, asked, (&hook, back), &write, &mut read, ways).await
+        };
+        // In the same task: an agent that hangs is silent. The first beat, "the agent takes this
+        // one", goes out before anything else, not only when the look at the files is slow enough:
+        // what the agent says must not depend on timing.
+        if write.lock().await.write_all(b"\n").await.is_err() {
+            return;
+        }
+        let handed = tokio::select! {
+            biased;
+            handed = held => handed,
+            () = beat(&write) => false,
+        };
+        // As below: never where this task is dropped.
+        if again && !handed {
+            let _ = say(&mut *write.lock().await, &Word::LetGo).await;
+        }
         return;
+    }
+    let hook = Hook {
+        hook,
+        again,
+        dialog,
+    };
+    let its = (profiles, dirs, changed);
+    let answered = on.dialogs && beside(hook, &mut read, &mut write, its).await;
+    // Never said where this task is dropped, as the agent stops.
+    if again && !answered {
+        let _ = say(&mut write, &Word::LetGo).await;
+    }
+}
+
+/// A hook beside a question dialog: its input, and the rest as in its [`Hello`].
+struct Hook {
+    hook: Value,
+    again: bool,
+    dialog: Option<String>,
+}
+
+/// Keeps the hook until its dialog is answered, here or elsewhere, or it is gone. Whether it was
+/// handed an answer.
+async fn beside(
+    Hook {
+        hook,
+        again,
+        dialog,
+    }: Hook,
+    read: &mut BufReader<tokio::io::Take<OwnedReadHalf>>,
+    write: &mut OwnedWriteHalf,
+    (profiles, dirs, changed): (&ProfileSet, Vec<PathBuf>, &Notify),
+) -> bool {
+    let Ok(Some(asks)) = tokio::task::spawn_blocking(move || Asks::of(&hook, dirs)).await else {
+        return false;
     };
     let Asks {
         session,
         transcript,
         raw,
     } = asks;
-    let id = tokio::select! {
-        id = tokio::time::timeout(FIND, find(&transcript, &raw)) => id.ok(),
-        () = gone(&mut read) => None,
+    let its = async {
+        match dialog {
+            Some(id) => still(&transcript, &raw, &id).await,
+            None => Some(find(&transcript, &raw).await),
+        }
     };
-    let Some(id) = id else { return };
-    let (give, mut taken) = oneshot::channel();
+    let id = tokio::select! {
+        id = tokio::time::timeout(FIND, its) => id.ok().flatten(),
+        () = gone(read) => None,
+    };
+    let Some(mut id) = id else { return false };
+    if again && say(write, &Word::Beside(id.clone())).await.is_err() {
+        return false;
+    }
     let shown = peek::questions(&serde_json::json!({"questions": raw}));
     let dialogs = profiles.dialogs().clone();
     let hook = dialogs.hooks.fetch_add(1, Ordering::Relaxed);
-    dialogs.held().insert(
-        id.clone(),
-        Held {
+    // Once more when its call is written, by that one's id.
+    loop {
+        let (give, taken) = oneshot::channel();
+        let held = Held {
             hook,
             session: session.clone(),
-            raw,
-            shown,
+            raw: raw.clone(),
+            shown: shown.clone(),
+            by: None,
             give: Some(give),
-        },
-    );
-    let _held = Release {
-        dialogs: &dialogs,
-        id: &id,
-        hook,
-        changed,
-    };
-    changed.notify_one();
-    tracing::debug!(%session, "a hook waits beside a dialog");
+        };
+        dialogs.held().insert(id.clone(), held);
+        let _held = Release {
+            dialogs: &dialogs,
+            id: &id,
+            hook,
+            changed,
+        };
+        changed.notify_one();
+        tracing::debug!(%session, "a hook waits beside a dialog");
+        let written = match wait(&dialogs, (&id, hook), taken, &transcript, read, write).await {
+            Wait::Answered => return true,
+            Wait::Over => return false,
+            Wait::Written(id) => id,
+        };
+        drop(_held);
+        id = written;
+    }
+}
+
+/// How the wait of a hook ended.
+enum Wait {
+    /// It was handed an answer.
+    Answered,
+    Over,
+    /// The call of its dialog was written, with this id.
+    Written(String),
+}
+
+async fn wait(
+    dialogs: &Dialogs,
+    (id, hook): (&str, u64),
+    mut taken: oneshot::Receiver<Taken>,
+    transcript: &Path,
+    read: &mut BufReader<tokio::io::Take<OwnedReadHalf>>,
+    write: &mut OwnedWriteHalf,
+) -> Wait {
     tokio::select! {
         biased;
         t = &mut taken => {
             if let Ok((given, told)) = t {
-                if hand(&mut write, &given).await.is_ok() {
+                // Before it has it: from here on another answer would be one too many.
+                if let Some(h) = dialogs.held().get(id).filter(|h| h.hook == hook) {
+                    let handed = Handed {
+                        by: h.by.clone(),
+                        session: h.session.clone(),
+                        raw: h.raw.clone(),
+                        shown: h.shown.clone(),
+                        at: Instant::now(),
+                    };
+                    dialogs.handed().insert(id.to_owned(), handed);
+                }
+                if hand(write, &given).await.is_err() {
+                    dialogs.handed().remove(id);
+                } else {
                     let _ = told.send(());
+                    return Wait::Answered;
                 }
             }
         }
-        () = over(&transcript, &id) => {
-            tracing::debug!(%session, "a dialog was answered elsewhere; its hook ends");
+        written = over(transcript, id) => {
+            if let Some(id) = written {
+                return Wait::Written(id);
+            }
+            tracing::debug!("a dialog was answered elsewhere; its hook ends");
         }
-        () = gone(&mut read) => {}
+        () = gone(read) => {}
     }
+    Wait::Over
+}
+
+pub(super) async fn say(write: &mut OwnedWriteHalf, word: &Word) -> anyhow::Result<()> {
+    let mut line = serde_json::to_vec(word)?;
+    line.push(b'\n');
+    Ok(write.write_all(&line).await?)
 }
 
 async fn hand(write: &mut OwnedWriteHalf, given: &Given) -> anyhow::Result<()> {
@@ -380,7 +781,7 @@ impl Drop for Release<'_> {
 }
 
 /// Resolves when the hook's end of the connection closes (it says nothing after its first line).
-async fn gone(read: &mut BufReader<tokio::io::Take<OwnedReadHalf>>) {
+pub(super) async fn gone(read: &mut BufReader<tokio::io::Take<OwnedReadHalf>>) {
     let mut rest = Vec::new();
     let _ = read.read_to_end(&mut rest).await;
 }
@@ -405,12 +806,11 @@ impl Asks {
         }
         let raw = hook.pointer("/tool_input/questions")?.clone();
         let names = names(&raw)?;
-        let transcript = Path::new(text("transcript_path")?).canonicalize().ok()?;
-        let dir = dirs.into_iter().find(|d| {
-            let projects = d.join("projects").canonicalize();
-            projects.is_ok_and(|p| transcript.starts_with(p))
-        })?;
-        let session = peek::canonical_session(&dir, text("session_id")?)?;
+        let Asked {
+            session,
+            transcript,
+            ..
+        } = whose(hook, dirs)?;
         let shown = peek::questions(&serde_json::json!({"questions": raw}));
         let apart = names.iter().collect::<std::collections::HashSet<_>>().len() == names.len();
         let apart = apart && dialog::distinct(&shown) && dialog::options_apart(&raw, &shown);
@@ -422,38 +822,164 @@ impl Asks {
     }
 }
 
+/// Which session of the fleet a hook's input is from: `None` for one of a profile this agent doesn't
+/// serve, and for one no job runs. Blocking.
+fn whose(hook: &Value, dirs: Vec<PathBuf>) -> Option<Asked> {
+    let text = |k: &str| hook.get(k).and_then(Value::as_str);
+    let transcript = Path::new(text("transcript_path")?).canonicalize().ok()?;
+    let (dir, projects) = dirs.into_iter().find_map(|d| {
+        let projects = d.join("projects").canonicalize().ok()?;
+        transcript.starts_with(&projects).then_some((d, projects))
+    })?;
+    Some(Asked {
+        session: peek::canonical_session(&dir, text("session_id")?)?,
+        dir,
+        projects,
+        transcript,
+    })
+}
+
 /// The questions' own texts.
-fn names(raw: &Value) -> Option<Vec<&str>> {
+pub fn names(raw: &Value) -> Option<Vec<&str>> {
     let all = raw.as_array()?.iter();
     all.map(|q| q.get("question")?.as_str()).collect()
 }
 
 /// Wait for the transcript to show exactly one open dialog with these questions: its id. The hook
-/// isn't told it, and an answered one with the same words may be just before it.
+/// isn't told it, and an answered one with the same words may be just before it. Where the call isn't
+/// written, the job's file has the dialog, which gives it an id of our own.
 async fn find(transcript: &Path, raw: &Value) -> String {
     let mut watch = Changes::default();
+    let since = Instant::now();
+    let (mut rows, mut state) = (None, None);
     loop {
         if watch.changed(transcript) {
-            let rows = read(transcript).await.unwrap_or_default();
-            let same = |q: &Value| names(q).is_some() && names(q) == names(raw);
-            let mut open = rows.open.into_iter().filter(|(_, q)| same(q));
-            if let (Some((id, _)), None) = (open.next(), open.next()) {
+            rows = read(transcript).await;
+            if let Some(id) = rows.as_ref().and_then(|rows| only_open(rows, raw)) {
                 return id;
+            }
+        }
+        if let Some(rows) = rows.clone().filter(|_| since.elapsed() >= unwritten::AFTER) {
+            let (path, raw, known) = (transcript.to_owned(), raw.clone(), state.take());
+            let its = move || {
+                let state = known.or_else(|| unwritten::state_file(&path))?;
+                let id = not_written(&state, &rows, &raw);
+                Some((state, id))
+            };
+            let its = tokio::task::spawn_blocking(its).await.ok().flatten();
+            let (file, id) = its.unzip();
+            if let Some(id) = id.flatten() {
+                return id;
+            }
+            state = file;
+        }
+        tokio::time::sleep(LOOK).await;
+    }
+}
+
+/// The id of the dialog that asks `raw`, where the session waits at it by its file at `state`, and its
+/// transcript, with these `rows`, doesn't have it. For a hook that has waited for
+/// [`unwritten::AFTER`]. Blocking.
+pub fn not_written(state: &Path, rows: &DialogRows, raw: &Value) -> Option<String> {
+    let u = unwritten::open(&unwritten::read(state)?, rows)?;
+    same(&u.raw, raw).then_some(u.id)
+}
+
+/// What the open dialog `id` asks, by the transcript with these `rows`, or by the job's file.
+pub(super) async fn raw_of(transcript: &Path, rows: DialogRows, id: &str) -> Option<Value> {
+    let real = rows.real(id);
+    if let Some((_, raw)) = rows.open.iter().find(|(open, _)| open == real) {
+        return Some(raw.clone());
+    }
+    let (path, id) = (transcript.to_owned(), id.to_owned());
+    let by_state = move || {
+        let state = unwritten::read(&unwritten::state_file(&path)?)?;
+        unwritten::open(&state, &rows).filter(|u| u.id == id)
+    };
+    let u = tokio::task::spawn_blocking(by_state).await.ok().flatten();
+    u.map(|u| u.raw)
+}
+
+/// Whether the dialog `id` is open: by the transcript, with these `rows`, or for one that is not in it
+/// by the job's file, which may not tell ([`unwritten::is_open`]).
+pub(super) async fn is_open(transcript: &Path, rows: &DialogRows, id: &str) -> Option<bool> {
+    if !unwritten::is_stand_in(id) {
+        return Some(rows.open.iter().any(|(open, _)| open == id));
+    }
+    let (path, id, rows) = (transcript.to_owned(), id.to_owned(), rows.clone());
+    let by_state = move || unwritten::is_open(&unwritten::state_file(&path)?, &rows, &id);
+    tokio::task::spawn_blocking(by_state).await.ok().flatten()
+}
+
+/// The one open dialog of `rows` that asks `raw`.
+pub fn only_open(rows: &DialogRows, raw: &Value) -> Option<String> {
+    let mut open = rows.open.iter().filter(|(_, q)| same(q, raw));
+    match (open.next(), open.next()) {
+        (Some((id, _)), None) => Some(id.clone()),
+        _ => None,
+    }
+}
+
+/// Whether two calls ask the same questions.
+pub fn same(a: &Value, b: &Value) -> bool {
+    names(a).is_some() && names(a) == names(b)
+}
+
+/// Whether the dialog `id`, which asks `raw`, is still open, for a hook that was beside it before:
+/// another one in the same words may be by now, which is not its own. The id it has now, which is
+/// another one when its call was written meanwhile.
+async fn still(transcript: &Path, raw: &Value, id: &str) -> Option<String> {
+    let since = Instant::now();
+    loop {
+        if let Some(rows) = read(transcript).await {
+            let id = rows.real(id);
+            let open = match unwritten::is_stand_in(id) {
+                true => is_open(transcript, &rows, id).await != Some(false),
+                false => (rows.open.iter()).any(|(open, q)| open == id && same(q, raw)),
+            };
+            // The session may be between two things it waits for.
+            if open || !unwritten::is_stand_in(id) || since.elapsed() >= GONE {
+                return open.then(|| id.to_owned());
             }
         }
         tokio::time::sleep(LOOK).await;
     }
 }
 
-/// Resolves when the dialog `id` is open no more.
-async fn over(transcript: &Path, id: &str) {
-    let mut watch = Changes::default();
+/// Resolves when the dialog `id` is open no more, or, with the id of its call, once that is written.
+async fn over(transcript: &Path, id: &str) -> Option<String> {
+    let (mut watch, mut state_watch) = (Changes::default(), Changes::default());
+    let (mut state, mut gone) = (None, None::<Instant>);
+    if unwritten::is_stand_in(id) {
+        let path = transcript.to_owned();
+        let file = tokio::task::spawn_blocking(move || unwritten::state_file(&path));
+        state = file.await.ok().flatten();
+    }
     loop {
-        if watch.changed(transcript) {
+        // One that couldn't be read is being written, and changes once more.
+        let in_state = (state.as_ref()).is_some_and(|state| state_watch.changed(state));
+        if watch.changed(transcript) || in_state || gone.is_some() {
             // One that can't be read now says nothing.
-            let rows = read(transcript).await;
-            if rows.is_some_and(|r| !r.open.iter().any(|(open, _)| open == id)) {
-                return;
+            if let Some(rows) = read(transcript).await {
+                let real = rows.real(id);
+                let written = rows.open.iter().any(|(open, _)| open == real);
+                match &state {
+                    _ if written && real != id => return Some(real.to_owned()),
+                    _ if written => {}
+                    Some(state) if real == id => {
+                        let (state, id) = (state.clone(), id.to_owned());
+                        let look = move || unwritten::is_open(&state, &rows, &id);
+                        let open = tokio::task::spawn_blocking(look).await.ok().flatten();
+                        gone = match open {
+                            Some(false) => Some(gone.unwrap_or_else(Instant::now)),
+                            _ => None,
+                        };
+                        if gone.is_some_and(|since| since.elapsed() >= GONE) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
             }
         }
         tokio::time::sleep(LOOK).await;
@@ -462,10 +988,10 @@ async fn over(transcript: &Path, id: &str) {
 
 /// Whether a file changed since it was last asked about.
 #[derive(Default)]
-struct Changes(Option<(u64, Option<SystemTime>)>);
+pub struct Changes(Option<(u64, Option<SystemTime>)>);
 
 impl Changes {
-    fn changed(&mut self, path: &Path) -> bool {
+    pub fn changed(&mut self, path: &Path) -> bool {
         let now = std::fs::metadata(path)
             .ok()
             .map(|m| (m.len(), m.modified().ok()));
@@ -476,13 +1002,11 @@ impl Changes {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::fleet::agent::profiles::fake::FakeProfiles;
     use serde_json::json;
     use std::io::Write;
-
-    const SID: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 
     fn questions() -> Value {
         json!([
@@ -502,11 +1026,13 @@ mod tests {
     }
 
     /// An agent's listener over a made-up profile with one session, whose transcript grows.
-    struct Rig {
-        f: FakeProfiles,
+    pub(in crate::fleet::agent) struct Rig {
+        /// The session's id: its own, as sessions are locked by it for the whole process.
+        pub sid: String,
+        pub f: FakeProfiles,
         fleet: PathBuf,
-        profiles: Arc<ProfileSet>,
-        transcript: PathBuf,
+        pub profiles: Arc<ProfileSet>,
+        pub transcript: PathBuf,
         images: PathBuf,
         listener: tokio::task::JoinHandle<()>,
     }
@@ -518,27 +1044,32 @@ mod tests {
     }
 
     impl Rig {
-        async fn new(on: bool) -> Rig {
+        pub async fn new(on: bool) -> Rig {
             let f = FakeProfiles::new(&["a", "b"]);
             // Not the default profile.
             let dir = f.dir(1);
             let job = dir.join("jobs/job1");
             std::fs::create_dir_all(&job).unwrap();
-            let state = json!({"sessionId": SID, "state": "blocked"});
+            let sid = format!("aaaaaaaa-0000-4000-8000-{}", crate::util::random_hex(6));
+            let state = json!({"sessionId": sid, "state": "blocked"});
             std::fs::write(job.join("state.json"), state.to_string()).unwrap();
             let project = dir.join("projects/-w-shop");
             std::fs::create_dir_all(&project).unwrap();
-            let transcript = project.join(format!("{SID}.jsonl"));
+            let transcript = project.join(format!("{sid}.jsonl"));
             std::fs::write(&transcript, "").unwrap();
             let profiles = Arc::new(f.set());
             let fleet = f.root().join("private/fleet");
             let listener = tokio::spawn(listen(
                 profiles.clone(),
                 fleet.clone(),
-                on,
+                Serves {
+                    dialogs: on,
+                    ..Serves::default()
+                },
                 Arc::new(Notify::new()),
             ));
             let rig = Rig {
+                sid,
                 images: f.root().join("img"),
                 f,
                 fleet,
@@ -552,7 +1083,7 @@ mod tests {
             rig
         }
 
-        fn row(&self, v: Value) {
+        pub fn row(&self, v: Value) {
             let mut f = std::fs::File::options()
                 .append(true)
                 .open(&self.transcript)
@@ -564,28 +1095,43 @@ mod tests {
             self.asks(id, questions());
         }
 
-        fn asks(&self, id: &str, questions: Value) {
+        pub fn asks(&self, id: &str, questions: Value) {
             self.row(json!({"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "id": id, "name": "AskUserQuestion",
                  "input": {"questions": questions}}]}}));
         }
 
-        fn answered(&self, id: &str, answers: Value) {
+        pub fn answered(&self, id: &str, answers: Value) {
             self.row(
                 json!({"type": "user", "toolUseResult": {"questions": questions(), "answers": answers},
                 "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "x"}]}}),
             );
         }
 
-        fn input(&self) -> Value {
-            json!({"session_id": SID, "transcript_path": self.transcript,
+        pub fn input(&self) -> Value {
+            json!({"session_id": self.sid, "transcript_path": self.transcript,
                    "hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion",
                    "tool_input": {"questions": questions()}})
         }
 
-        async fn hook(&self, input: &Value) -> UnixStream {
+        pub async fn hook(&self, input: &Value) -> UnixStream {
             let mut c = UnixStream::connect(socket(&self.fleet)).await.unwrap();
             let line = serde_json::to_string(&json!({"hook": input})).unwrap();
+            c.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            c
+        }
+
+        /// A hook that comes back when the agent stops, beside `dialog` if it says so.
+        async fn again(&self, input: &Value, dialog: Option<&str>) -> UnixStream {
+            let hello = Hello {
+                hook: input.clone(),
+                says: false,
+                again: true,
+                dialog: dialog.map(str::to_owned),
+                kept: None,
+            };
+            let mut c = UnixStream::connect(socket(&self.fleet)).await.unwrap();
+            let line = serde_json::to_string(&hello).unwrap();
             c.write_all(format!("{line}\n").as_bytes()).await.unwrap();
             c
         }
@@ -597,24 +1143,37 @@ mod tests {
             c
         }
 
-        /// The dialog the session is reported with.
-        fn marked(&self) -> Option<String> {
+        /// The session as it is reported.
+        fn reported(&self) -> SessionInfo {
             let mut all = [SessionInfo {
-                session_id: SID.into(),
+                session_id: self.sid.clone(),
                 ..SessionInfo::default()
             }];
             self.profiles.dialogs().mark(&mut all);
-            all[0].dialog_hook.clone()
+            let [s] = all;
+            s
+        }
+
+        /// The dialog the session is reported with.
+        pub fn marked(&self) -> Option<String> {
+            self.reported().dialog_hook
         }
 
         async fn answer(&self, id: &str, answers: &[DialogAnswer]) -> CommandResult {
             let d = self.profiles.dialogs();
-            d.answer(SID, &self.transcript, id, answers, &[], &self.images)
-                .await
+            d.answer(
+                &self.sid,
+                &self.transcript,
+                id,
+                answers,
+                &[],
+                (&self.images, None),
+            )
+            .await
         }
     }
 
-    async fn until(f: impl Fn() -> bool) {
+    pub(in crate::fleet::agent) async fn until(f: impl Fn() -> bool) {
         let end = Instant::now() + Duration::from_secs(10);
         while !f() {
             assert!(Instant::now() < end, "never came");
@@ -623,7 +1182,7 @@ mod tests {
     }
 
     /// All the agent said before it closed the connection.
-    async fn heard(mut c: UnixStream) -> String {
+    pub(in crate::fleet::agent) async fn heard(mut c: UnixStream) -> String {
         let mut out = String::new();
         let read = c.read_to_string(&mut out);
         let _ = tokio::time::timeout(Duration::from_secs(10), read)
@@ -662,6 +1221,52 @@ mod tests {
         // A second answer comes too late, and says so.
         let r = rig.answer("t1", &color("Blue")).await;
         assert_eq!(r.error.as_deref(), Some(ANSWERED_FIRST));
+    }
+
+    /// Nobody heard that it got in: sent again, it is no failure, and goes to no other dialog.
+    #[tokio::test]
+    async fn the_same_answer_again_is_not_too_late() {
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        let c = rig.waiting("t1").await;
+        let red = color("Red");
+        let session = async {
+            heard(c).await;
+            // The hook is gone, and the session has shown nothing of it yet.
+            until(|| rig.marked().is_none()).await;
+            let again = rig.answer("t1", &red);
+            let shows = async {
+                tokio::time::sleep(LOOK * 5).await;
+                rig.answered("t1", json!({"Which color?": "Red"}));
+            };
+            let (again, ()) = tokio::join!(again, shows);
+            again
+        };
+        let (first, again) = tokio::join!(rig.answer("t1", &red), session);
+        assert!(first.ok && again.ok, "{first:?} {again:?}");
+        let late = rig.answer("t1", &red).await;
+        assert!(late.ok, "{late:?}");
+        let other = rig.answer("t1", &color("Blue")).await;
+        assert_eq!(other.error.as_deref(), Some(ANSWERED_FIRST));
+    }
+
+    #[tokio::test]
+    async fn a_session_with_hooks_beside_two_dialogs_says_so() {
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        let _first = rig.waiting("t1").await;
+        let mut other = questions();
+        other[0]["question"] = json!("Which size?");
+        rig.asks("t2", other.clone());
+        let mut input = rig.input();
+        input["tool_input"]["questions"] = other;
+        let second = rig.hook(&input).await;
+        until(|| rig.profiles.dialogs().held().len() == 2).await;
+        let s = rig.reported();
+        assert!(s.dialogs && s.dialog_hook.is_some(), "one can be answered");
+        drop(second);
+        until(|| !rig.reported().dialogs).await;
+        assert_eq!(rig.marked().as_deref(), Some("t1"));
     }
 
     #[tokio::test]
@@ -750,6 +1355,139 @@ mod tests {
         assert_eq!(rig.marked(), None);
     }
 
+    impl Rig {
+        fn state_file(&self) -> PathBuf {
+            self.f.dir(1).join("jobs/job1/state.json")
+        }
+
+        /// The session waits at a dialog with these questions, which its transcript doesn't have.
+        pub fn waits_unwritten(&self, questions: &Value) {
+            let state = unwritten::tests::state_at(&self.sid, questions, "2026-12-28T10:00:00Z");
+            std::fs::write(self.state_file(), state.to_string()).unwrap();
+        }
+
+        /// It goes on.
+        fn goes_on(&self) {
+            let state = json!({"sessionId": self.sid, "state": "working", "tempo": "active"});
+            std::fs::write(self.state_file(), state.to_string()).unwrap();
+        }
+    }
+
+    /// #560: the hook was let go, and nothing could answer the dialog.
+    #[tokio::test]
+    async fn a_dialog_that_is_not_written_is_answered_through_its_hook() {
+        let rig = Rig::new(true).await;
+        rig.waits_unwritten(&questions());
+        let c = rig.again(&rig.input(), None).await;
+        until(|| rig.marked().is_some()).await;
+        let id = rig.marked().unwrap();
+        assert!(unwritten::is_stand_in(&id));
+        // The hook knows what the job's file leaves out.
+        let state = unwritten::read(&rig.state_file()).unwrap();
+        let u = unwritten::of_session(&state, &rig.transcript).unwrap();
+        let mut q = Some(u.question());
+        assert_eq!(q.as_ref().unwrap().questions[1].header, None);
+        rig.profiles.dialogs().fill(&mut q);
+        let q = q.unwrap();
+        assert_eq!(q.tool_use_id, id);
+        assert_eq!(q.questions[1].header.as_deref(), Some("Fruits"));
+        assert!(q.questions[1].multi_select);
+
+        let red = color("Red");
+        let session = async {
+            let said = heard(c).await;
+            let (first, given) = said.trim_end().split_once('\n').unwrap();
+            assert_eq!(words(first), [Word::Beside(id.clone())]);
+            let given: Value = serde_json::from_str(given).unwrap();
+            assert_eq!(given["answers"], json!({"Which color?": "Red"}));
+            // Now it is written, with its answer.
+            rig.goes_on();
+            rig.opens("t1");
+            rig.answered("t1", given["answers"].clone());
+        };
+        let (r, ()) = tokio::join!(rig.answer(&id, &red), session);
+        assert!(r.ok, "{r:?}");
+        let again = rig.answer(&id, &red).await;
+        assert!(again.ok, "the same, sent again: {again:?}");
+        let r = rig.answer(&id, &color("Blue")).await;
+        assert_eq!(r.error.as_deref(), Some(ANSWERED_FIRST));
+    }
+
+    #[tokio::test]
+    async fn a_hook_beside_a_dialog_that_is_not_written_ends_with_it() {
+        let rig = Rig::new(true).await;
+        rig.waits_unwritten(&questions());
+        let c = rig.again(&rig.input(), None).await;
+        until(|| rig.marked().is_some()).await;
+        let id = rig.marked().unwrap();
+        // A file that is being written says nothing.
+        std::fs::write(rig.state_file(), "{").unwrap();
+        tokio::time::sleep(LOOK * 10).await;
+        assert_eq!(rig.marked().as_ref(), Some(&id));
+        // A subagent's permission prompt in front of it doesn't end it, and an answer gets there.
+        let state = json!({"sessionId": rig.sid, "tempo": "blocked", "needs": "approve Bash"});
+        std::fs::write(rig.state_file(), state.to_string()).unwrap();
+        tokio::time::sleep(GONE * 3).await;
+        assert_eq!(rig.marked().as_ref(), Some(&id));
+        let r = rig.answer(&id, &color("Green")).await;
+        assert!(r.error.unwrap().starts_with(BAD_ANSWER));
+        // Nor does another dialog.
+        rig.waits_unwritten(&json!([{"question": "Which size?"}]));
+        tokio::time::sleep(GONE * 3).await;
+        assert_eq!(rig.marked().as_ref(), Some(&id));
+        rig.goes_on();
+        assert_eq!(
+            words(&heard(c).await),
+            [Word::Beside(id.clone()), Word::LetGo]
+        );
+        let r = rig.answer(&id, &color("Red")).await;
+        assert_eq!(r.error.as_deref(), Some(MOVED_ON));
+        // Without a hook it says so, as for any dialog.
+        rig.waits_unwritten(&questions());
+        let r = rig.answer(&id, &color("Red")).await;
+        assert_eq!(r.error.as_deref(), Some(NO_HOOK));
+    }
+
+    #[tokio::test]
+    async fn a_hook_goes_by_the_calls_id_once_that_is_written() {
+        let rig = Rig::new(true).await;
+        rig.waits_unwritten(&questions());
+        let c = rig.again(&rig.input(), None).await;
+        until(|| rig.marked().is_some()).await;
+        let id = rig.marked().unwrap();
+        rig.opens("t1");
+        until(|| rig.marked().as_deref() == Some("t1")).await;
+        // Sent to it by the id from before.
+        let red = color("Red");
+        let session = async {
+            assert!(heard(c).await.contains("Red"));
+            rig.answered("t1", json!({"Which color?": "Red"}));
+        };
+        let (r, ()) = tokio::join!(rig.answer(&id, &red), session);
+        assert!(r.ok, "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_came_back_has_its_dialog_that_is_not_written() {
+        let rig = Rig::new(true).await;
+        rig.waits_unwritten(&questions());
+        let first = rig.again(&rig.input(), None).await;
+        until(|| rig.marked().is_some()).await;
+        let id = rig.marked().unwrap();
+        drop(first);
+        until(|| rig.marked().is_none()).await;
+        let second = rig.again(&rig.input(), Some(&id)).await;
+        until(|| rig.marked().as_ref() == Some(&id)).await;
+        drop(second);
+        until(|| rig.marked().is_none()).await;
+        rig.opens("t1");
+        let third = rig.again(&rig.input(), Some(&id)).await;
+        until(|| rig.marked().as_deref() == Some("t1")).await;
+        rig.answered("t1", json!({"Which color?": "Blue"}));
+        let said = words(&heard(third).await);
+        assert_eq!(said, [Word::Beside("t1".into()), Word::LetGo]);
+    }
+
     /// Nothing is shown for a hook until exactly one open dialog is its own.
     #[tokio::test]
     async fn a_hook_waits_for_its_own_dialog_and_no_other() {
@@ -806,11 +1544,10 @@ mod tests {
         lock::set_moving(sid, "mini-1");
         lock::set_move_stopped(sid);
         let d = rig.profiles.dialogs();
-        let answer = d.answer(sid, &rig.transcript, "t1", &red, &[], &rig.images);
+        let answer = d.answer(sid, &rig.transcript, "t1", &red, &[], (&rig.images, None));
         let r = answer.await;
         lock::clear_moving(sid);
-        assert!(!r.ok);
-        assert!(r.error.unwrap().contains("while it moves to mini-1"));
+        assert_eq!((r.ok, r.error.as_deref()), (false, Some(STOPPED_FOR_MOVE)));
         assert_eq!(
             rig.marked().as_deref(),
             Some("t1"),
@@ -829,6 +1566,72 @@ mod tests {
         until(|| !rig.profiles.dialogs().listening()).await;
     }
 
+    /// All a hook that comes back is told, word by word.
+    fn words(said: &str) -> Vec<Word> {
+        (said.lines().map(serde_json::from_str))
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Which of the two it was the hook can only tell by that word.
+    #[tokio::test]
+    async fn a_hook_that_comes_back_is_told_when_it_is_not_to() {
+        let beside = Word::Beside("t1".into());
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        // Another hook has the dialog, then it is answered in the session.
+        let first = rig.again(&rig.input(), None).await;
+        until(|| rig.marked().is_some()).await;
+        let second = rig.again(&rig.input(), None).await;
+        assert_eq!(words(&heard(first).await), [beside.clone(), Word::LetGo]);
+        until(|| rig.marked().is_some()).await;
+        rig.answered("t1", json!({"Which color?": "Blue"}));
+        assert_eq!(words(&heard(second).await), [beside.clone(), Word::LetGo]);
+        // None of this agent's.
+        let mut input = rig.input();
+        input["session_id"] = json!("bbbbbbbb-0000-4000-8000-000000000002");
+        let other = rig.again(&input, None).await;
+        assert_eq!(words(&heard(other).await), [Word::LetGo]);
+
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        let c = rig.again(&rig.input(), None).await;
+        until(|| rig.marked().is_some()).await;
+        rig.listener.abort();
+        assert_eq!(words(&heard(c).await), [beside], "the agent stopped");
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_serves_no_dialogs_says_so() {
+        let rig = Rig::new(false).await;
+        rig.opens("t1");
+        let on = Serves {
+            dialogs: false,
+            prompts: Some(Arc::new(|| Box::pin(async { None }))),
+        };
+        let (profiles, fleet) = (rig.profiles.clone(), rig.fleet.clone());
+        let listener = tokio::spawn(listen(profiles, fleet, on, Arc::default()));
+        until(|| rig.profiles.dialogs().listening()).await;
+        let c = rig.again(&rig.input(), None).await;
+        assert_eq!(words(&heard(c).await), [Word::LetGo]);
+        listener.abort();
+    }
+
+    /// The hook says which dialog it was beside: no other is given to it, whatever that asks.
+    #[tokio::test]
+    async fn a_hook_that_came_back_has_its_own_dialog_or_none() {
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        rig.opens("t2");
+        let c = rig.again(&rig.input(), Some("t1")).await;
+        until(|| rig.marked().as_deref() == Some("t1")).await;
+        rig.answered("t1", json!({"Which color?": "Blue"}));
+        heard(c).await;
+        let c = rig.again(&rig.input(), Some("t1")).await;
+        assert_eq!(words(&heard(c).await), [Word::LetGo], "t2 is open");
+        assert_eq!(rig.marked(), None);
+    }
+
     #[tokio::test]
     async fn the_socket_is_this_users_alone_and_gone_when_it_is_off() {
         use std::os::unix::fs::PermissionsExt;
@@ -840,7 +1643,7 @@ mod tests {
         let off = listen(
             rig.profiles.clone(),
             rig.fleet.clone(),
-            false,
+            Serves::default(),
             Arc::default(),
         );
         let off = tokio::spawn(off);

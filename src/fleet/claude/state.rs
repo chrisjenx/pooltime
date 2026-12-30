@@ -12,6 +12,8 @@ use crate::fleet::proto::SessionStatus;
 pub struct JobState {
     pub detail: Option<String>,
     pub needs: Option<String>,
+    /// `output.result`: what a finished turn came to, in a line.
+    pub result: Option<String>,
     pub color: Option<String>,
     pub worktree_branch: Option<String>,
     pub cli_version: Option<String>,
@@ -157,6 +159,9 @@ pub fn parse(text: &str) -> Option<JobState> {
         others_run,
         detail: s("detail"),
         needs: s("needs"),
+        result: (obj.get("output").and_then(|o| o.get("result")?.as_str()))
+            .filter(|r| !r.trim().is_empty())
+            .map(str::to_owned),
         color: s("color"),
         worktree_branch: s("worktreeBranch"),
         cli_version: s("cliVersion"),
@@ -300,6 +305,9 @@ mod tests {
         .unwrap();
         assert_eq!(s.detail.as_deref(), Some("Editing foo.rs"));
         assert_eq!(s.needs.as_deref(), Some("Which branch?"));
+        assert_eq!(s.result, None);
+        let done = parse(r#"{"output":{"result":"Merged."}}"#).unwrap();
+        assert_eq!(done.result.as_deref(), Some("Merged."));
         assert_eq!(s.color.as_deref(), Some("green"));
         assert_eq!(s.worktree_branch.as_deref(), Some("feat/x"));
         assert_eq!(s.cli_version.as_deref(), Some("2.1.33"));

@@ -1701,6 +1701,7 @@ pub struct PeerDeliverArgs {
     pub from_name: String,
     pub hop: u32,
     pub line: String,
+    pub wakes: bool,
 }
 
 impl PeerDeliverArgs {
@@ -1715,6 +1716,7 @@ impl PeerDeliverArgs {
                 from_name,
                 hop,
                 line,
+                wakes,
             } => Some(PeerDeliverArgs {
                 profile: profile.clone(),
                 to_session: to_session.clone(),
@@ -1723,6 +1725,7 @@ impl PeerDeliverArgs {
                 from_name: from_name.clone(),
                 hop: *hop,
                 line: line.clone(),
+                wakes: *wakes,
             }),
             _ => None,
         }
@@ -2270,8 +2273,16 @@ impl PeerManager {
     /// demand), rewrite, deliver through it; serialised per (profile, to_session). Never
     /// relays onward: the target must be a real local session. A msg_id already delivered to
     /// that target is Ok without a second write.
+    /// One of pooltime's own notices, from the server, goes by the rules of [`PeerManager::tell`].
     pub async fn deliver(&self, cmd: &PeerDeliverArgs) -> anyhow::Result<()> {
-        self.deliver_to(cmd, true).await
+        let notice = cmd.from_session == NOTICES;
+        if let Some(p) = self.profile(&cmd.profile).filter(|_| notice) {
+            let settings = p.sessions_dir.with_file_name("settings.json");
+            if !super::peer_settings::accepts(&settings) {
+                bail!("refused: that profile holds messages for its owner to accept");
+            }
+        }
+        self.deliver_to(cmd, !notice || cmd.wakes).await
     }
 
     /// [`PeerManager::deliver`], waking the target when it sleeps only if `wake`.
@@ -2337,6 +2348,7 @@ impl PeerManager {
             hop: 1,
             // The stand-in it goes through fills in its own socket.
             line: line::notice(Path::new("/pooltime"), "pooltime", "bypass", text),
+            wakes: false,
         };
         // Only to a running one: a notice never wakes a session.
         self.deliver_to(&args, false).await.map_err(|e| {
@@ -3896,6 +3908,7 @@ mod tests {
             from_name: format!("task {from}"),
             hop: 1,
             line: line.into(),
+            wakes: false,
         }
     }
 
@@ -3922,6 +3935,7 @@ mod tests {
             from_name: "n".into(),
             hop: 1,
             line: "l".into(),
+            wakes: false,
         };
         let a = PeerDeliverArgs::from_command(&c).unwrap();
         assert_eq!(
@@ -5022,7 +5036,17 @@ mod tests {
         let a = args(ASLEEP_SID, "mini-1", NOTICES, &line);
         let e = m.deliver_to(&a, false).await.unwrap_err().to_string();
         assert!(e.contains("session is not running"), "{e}");
+        // One from the server neither, and only where the profile takes messages at once.
+        let e = m.deliver(&a).await.unwrap_err().to_string();
+        assert!(e.contains("holds messages for its owner"), "{e}");
+        let settings = tmp.0.join("default/settings.json");
+        std::fs::write(settings, r#"{"crossSessionInbound":"accept"}"#).unwrap();
+        let e = m.deliver(&a).await.unwrap_err().to_string();
+        assert!(e.contains("session is not running"), "{e}");
         assert_eq!(waker.wakes.load(Ordering::SeqCst), 0);
+        // But one that asks something of it.
+        let _ = m.deliver(&PeerDeliverArgs { wakes: true, ..a }).await;
+        assert_eq!(waker.wakes.load(Ordering::SeqCst), 1);
     }
 
     #[test]

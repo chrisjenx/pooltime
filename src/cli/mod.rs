@@ -11,6 +11,7 @@ pub mod doctor;
 pub mod fleet;
 pub mod fleet_update;
 pub mod import;
+pub mod keys;
 pub mod logs;
 pub mod models;
 pub mod open;
@@ -162,6 +163,10 @@ pub enum Command {
     /// key, full admin).
     #[command(subcommand)]
     RemoteAdmin(remote::RemoteAdminCmd),
+    /// Keys that let something outside the fleet (a CI job, a script) use the pool: inference only,
+    /// each with a name, its own usage and an end when removed.
+    #[command(subcommand)]
+    Keys(keys::KeysCmd),
     /// Which pool management commands act on: this machine's, or one on another machine
     /// (`pool use-remote`).
     #[command(subcommand)]
@@ -254,8 +259,8 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
         return Ok(statusline::run(&paths, wrap, project));
     }
     // Runs beside every question dialog, and says nothing on any trouble: no runtime, no setup.
-    if let Command::Agent(agent::AgentCmd::DialogHook) = command {
-        return Ok(dialog_hook::run(&paths.home));
+    if let Command::Agent(agent::AgentCmd::DialogHook { prompts }) = command {
+        return Ok(dialog_hook::run(&paths.home, prompts));
     }
     // Blocking `bw` and Keychain calls, then the command in the foreground: no runtime.
     if let Command::Secrets(cmd) = command {
@@ -347,6 +352,7 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             Command::Update(args) => update::run(&paths, args).await,
             Command::Plugin(cmd) => plugin::run(&paths, cmd).await,
             Command::RemoteAdmin(cmd) => remote::run_admin(&paths, cmd).await,
+            Command::Keys(cmd) => keys::run(&paths, cmd).await,
             Command::Pool(cmd) => remote::run_pool(&paths, cmd).await,
             Command::Ssh(args) => ssh::run(&paths, args).await,
             Command::Statusline { .. } | Command::Secrets(_) => {

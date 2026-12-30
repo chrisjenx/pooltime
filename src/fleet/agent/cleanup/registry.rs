@@ -15,12 +15,13 @@ use super::log::{Action, Decision};
 use crate::fleet::agent::config::CleanupMode;
 
 /// Every cleaner id, in the order a pass runs them (for `off` / `report_only` in `agent.toml`).
-pub const IDS: [&str; 6] = [
+pub const IDS: [&str; 7] = [
     "worktrees",
     "build-output",
     "caches",
     "session-folders",
     super::temp::ID,
+    super::conversations::ID,
     super::processes::ID,
 ];
 

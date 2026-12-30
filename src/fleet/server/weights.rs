@@ -14,7 +14,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use super::placement::{self, Weights};
-use crate::config::ProjectWeight;
+use crate::config::{MachineCfg, ProjectWeight};
 use crate::fleet::proto::{MachineReport, StartOn};
 
 /// Samples older than this are dropped.
@@ -41,29 +41,36 @@ struct FleetOnly {
     weights: BTreeMap<String, ProjectWeight>,
     #[serde(default)]
     start_on: StartOn,
+    #[serde(default)]
+    machines: Machines,
 }
+
+/// `[fleet.machines]`, by the machines' names.
+pub type Machines = BTreeMap<String, MachineCfg>;
 
 /// `[fleet.weights]` of the config file text.
 pub fn parse(text: &str) -> anyhow::Result<Weights> {
-    parse_all(text).map(|(w, _)| w)
+    parse_all(text).map(|(w, _, _)| w)
 }
 
-/// `[fleet.weights]` and `[fleet] start_on` of the config file text.
-fn parse_all(text: &str) -> anyhow::Result<(Weights, StartOn)> {
+/// `[fleet.weights]`, `[fleet] start_on` and `[fleet.machines]` of the config file text.
+fn parse_all(text: &str) -> anyhow::Result<(Weights, StartOn, Machines)> {
     let f: FileOnly = toml::from_str(text)?;
     Ok((
         crate::config::weight_map(&f.fleet.weights),
         f.fleet.start_on,
+        f.fleet.machines,
     ))
 }
 
-/// The weights and `start_on` from `config.toml`, re-read when its modification time changes. A file that
+/// The weights, `start_on` and `[fleet.machines]` from `config.toml`, re-read when its modification time changes. A file that
 /// can't be read or parsed keeps what it last had.
 pub struct WeightsFile {
     path: Option<PathBuf>,
     seen: Option<SystemTime>,
     weights: Weights,
     start_on: StartOn,
+    machines: Option<Machines>,
 }
 
 impl WeightsFile {
@@ -77,7 +84,20 @@ impl WeightsFile {
             seen,
             weights,
             start_on: StartOn::default(),
+            machines: None,
         }
+    }
+
+    /// With `machines` as `[fleet.machines]` until the file changes (`None`: it can't be read).
+    pub fn with_machines(mut self, machines: Option<Machines>) -> WeightsFile {
+        self.machines = machines;
+        self
+    }
+
+    /// `[fleet.machines]` as [`WeightsFile::current`] last saw it; `None` when it never could be
+    /// read.
+    pub fn machines(&self) -> Option<&Machines> {
+        self.machines.as_ref()
     }
 
     /// With `on` as `start_on` until the file changes.
@@ -96,7 +116,7 @@ impl WeightsFile {
         self.seen = None;
     }
 
-    /// The current weights, and whether they (or `start_on`) changed since the last call.
+    /// The current weights, and whether anything read here changed since the last call.
     pub fn current(&mut self) -> (&Weights, bool) {
         let Some(path) = &self.path else {
             return (&self.weights, false);
@@ -112,9 +132,14 @@ impl WeightsFile {
             Err(e) => Err(e.into()),
         };
         match read {
-            Ok((w, on)) if w != self.weights || on != self.start_on => {
+            Ok((w, on, m))
+                if w != self.weights
+                    || on != self.start_on
+                    || Some(&m) != self.machines.as_ref() =>
+            {
                 self.weights = w;
                 self.start_on = on;
+                self.machines = Some(m);
                 (&self.weights, true)
             }
             Ok(_) => (&self.weights, false),
@@ -156,8 +181,43 @@ fn edit_start_on(text: &str, on: StartOn) -> anyhow::Result<String> {
     Ok(doc.to_string())
 }
 
+/// Machine `old` is `new` now: its settings (`[fleet.machines.<name>]`) in `paths`'
+/// `config.toml` go with it. Whether there were any.
+pub fn rename_machine(paths: &crate::config::Paths, old: &str, new: &str) -> anyhow::Result<bool> {
+    let text = match std::fs::read_to_string(&paths.config) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", paths.config.display())),
+    };
+    if edit_rename(&text, old, new)?.is_none() {
+        return Ok(false);
+    }
+    rewrite(paths, |text| {
+        Ok(edit_rename(text, old, new)?.unwrap_or_else(|| text.to_owned()))
+    })?;
+    Ok(true)
+}
+
+/// `text` with `old`'s table under `[fleet.machines]` called `new`; `None` when it has none.
+/// It replaces what a machine that had the name `new` before left there.
+fn edit_rename(text: &str, old: &str, new: &str) -> anyhow::Result<Option<String>> {
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    let Some(machines) = doc
+        .get_mut("fleet")
+        .and_then(|f| f.get_mut("machines"))
+        .and_then(|m| m.as_table_like_mut())
+    else {
+        return Ok(None);
+    };
+    let Some(its) = machines.remove(old) else {
+        return Ok(None);
+    };
+    machines.insert(new, its);
+    Ok(Some(doc.to_string()))
+}
+
 /// Replace `paths`' `config.toml` with `edit` of its text, when the result is a valid config.
-fn rewrite(
+pub(super) fn rewrite(
     paths: &crate::config::Paths,
     edit: impl FnOnce(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<()> {
@@ -245,8 +305,13 @@ pub fn project_key(
 }
 
 /// What `r`'s working sessions cost now: the machine's utilization (the larger of CPU load per
-/// core and memory used) times its capacity, split among them by their current weights.
-pub fn samples(weights: &Weights, r: &MachineReport) -> Vec<Sample> {
+/// core and memory used) times its capacity, split among them by their current weights. The light
+/// ones on a light machine (`is_light`) take their share, but say nothing of their projects.
+pub fn samples(
+    weights: &Weights,
+    r: &MachineReport,
+    is_light: &dyn Fn(&crate::fleet::proto::SessionInfo) -> bool,
+) -> Vec<Sample> {
     let active: Vec<_> = r
         .sessions
         .iter()
@@ -270,12 +335,15 @@ pub fn samples(weights: &Weights, r: &MachineReport) -> Vec<Sample> {
     let total_units = util * placement::capacity(r);
     let ws: Vec<f64> = active
         .iter()
-        .map(|s| placement::session_weight(weights, r, s))
+        .map(|s| placement::session_weight(weights, r, s, is_light(s)))
         .collect();
     let sum: f64 = ws.iter().sum();
     active
         .iter()
         .zip(ws)
+        .filter(|(s, _)| {
+            placement::role(r) != crate::fleet::proto::MachineRole::Light || !is_light(s)
+        })
         .filter_map(|(s, w)| {
             Some(Sample {
                 project: project_key(weights, r, s)?,
@@ -612,7 +680,7 @@ mod tests {
         let w = Weights::from([("app".into(), 3.0)]);
         // Load 6/12 (0.5) beats memory used (0.25): 6 units among a heavy and a medium session.
         let r = machine(6.0, 0.75, &[("s1", "app"), ("s2", "web")]);
-        let got = samples(&w, &r);
+        let got = samples(&w, &r, &|_| false);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].project, "app");
         assert!((got[0].cost - 3.6).abs() < 1e-9, "{got:?}");
@@ -623,12 +691,19 @@ mod tests {
         assert!((got[1].cost - 2.4).abs() < 1e-9);
         // Keyed as configured: by GitHub project.
         let w = Weights::from([("acme/web".into(), 1.0)]);
-        assert_eq!(samples(&w, &r)[1].project, "acme/web");
+        assert_eq!(samples(&w, &r, &|_| false)[1].project, "acme/web");
+        // A light session says nothing of its project on a light machine, where it doesn't build.
+        let light = |s: &SessionInfo| s.session_id == "s1";
+        assert_eq!(samples(&w, &r, &light).len(), 2);
+        let mut small = r.clone();
+        small.role = Some(crate::fleet::proto::MachineRole::Light);
+        let got = samples(&w, &small, &light);
+        assert_eq!((got.len(), got[0].session_id.as_str()), (1, "s2"));
         // Nothing working, or no load reading: no samples.
-        assert!(samples(&w, &machine(6.0, 0.5, &[])).is_empty());
+        assert!(samples(&w, &machine(6.0, 0.5, &[]), &|_| false).is_empty());
         let mut unknown = machine(6.0, 0.5, &[("s1", "app")]);
         unknown.load.load1 = None;
-        assert!(samples(&w, &unknown).is_empty());
+        assert!(samples(&w, &unknown, &|_| false).is_empty());
     }
 
     #[test]

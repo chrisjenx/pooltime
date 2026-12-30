@@ -44,6 +44,7 @@ val coreModule: Module = module {
     single { ConnectionRepository(get(), get()) }
     single { SessionsRepository(get(), get(), cache = get(), log = ::debugLog) }
     single { SettingsRepository(get()) }
+    single { dev.pooltime.core.repo.NewsReader(get(), get()) }
     single { dev.pooltime.core.repo.ProfileFilterStore(get(), get<ConnectionRepository>().credentials) }
     single { dev.pooltime.core.repo.PaneWidthStore(get()) }
     single { dev.pooltime.core.repo.UpdateNoticeStore(get()) }
@@ -54,10 +55,12 @@ val coreModule: Module = module {
     single<dev.pooltime.core.push.PushProvider> { defaultPushProvider() }
     single { dev.pooltime.core.push.PushRegistrar(get(), get(), get(), get(), get()) }
     single { dev.pooltime.core.drafts.DraftStore(get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
+    // On the main thread as well, as its rows are.
+    single { dev.pooltime.core.outbox.Outbox(get(), get<SessionsRepository>(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
     viewModelOf(::ChatListViewModel)
     viewModel { (id: String) -> dev.pooltime.core.vm.ChatViewModel(id, get(), get()) }
     viewModelOf(::OnboardingViewModel)
-    viewModelOf(::SessionsViewModel)
+    viewModel { SessionsViewModel(get(), get(), get(), get()) }
     viewModelOf(::NewSessionViewModel)
     viewModelOf(::SettingsViewModel)
     viewModelOf(::PoolViewModel)
@@ -67,8 +70,24 @@ val coreModule: Module = module {
     single { dev.pooltime.core.rewind.Rewinds(get(), { get<ConnectionRepository>().api() }, get()) }
     // Uploads outlive the session screen too (a video takes a while on a phone's uplink).
     single { dev.pooltime.core.upload.Uploads(get(), { get<ConnectionRepository>().api() }, get()) }
-    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get(), uploads = getOrNull()) }
+    viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get(), uploads = getOrNull(), outbox = get(), news = getOrNull()) }
     viewModel { (machine: String, path: String, session: String) -> FileViewerViewModel(machine, path, get(), session, getOrNull(), getOrNull()) }
+    // A session's board: answers outlive the screen (one still held goes when it is left), and are
+    // kept with the drafts, on the main thread like them.
+    single {
+        val main = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val fleet = get<SessionsRepository>().state
+        val reader = dev.pooltime.core.board.BoardReader(fleet, get(), dev.pooltime.core.board.BoardCache(get()), main)
+        dev.pooltime.core.board.Boards(
+            dev.pooltime.core.board.BoardAnswers(dev.pooltime.core.board.AnswerSender(get(), fleet), reader, get(), main),
+            reader,
+            dev.pooltime.core.board.BoardPictures(get(), main),
+        )
+    }
+    single { dev.pooltime.core.repo.Presence(get(), get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main), getOrNull()) }
+    // Permission prompts: an answer under way outlives the screen. On the main thread, as its words' drafts are.
+    single { dev.pooltime.core.prompt.Prompts(get<SessionsRepository>().state, { get<ConnectionRepository>().api() }, get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
+    viewModel { (id: String) -> dev.pooltime.core.vm.BoardViewModel(id, get(), get(), prompts = get()) }
     single<TunnelSessionFactory> { fleetTunnels { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.tunnel.BrowserWebData(get()) }
     viewModel { (machine: String, session: String, port: Int) ->

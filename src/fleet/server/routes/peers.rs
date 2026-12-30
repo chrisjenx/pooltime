@@ -54,7 +54,7 @@ async fn send(
         .peer_sends
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take(&p.name, now);
+        .take(&p.name, state.peer_clock(now));
     if let Err(wait) = taken {
         let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
         let mut resp = ApiError::new(
@@ -103,6 +103,7 @@ async fn send(
         from_name,
         hop: 1,
         line: req.line,
+        wakes: false,
     };
     match state.call(&to_machine, command, SEND_WAIT).await {
         Ok(r) if r.ok => Ok(Json(json!({ "ok": true })).into_response()),
@@ -302,6 +303,7 @@ mod tests {
                 from_name: "api".into(),
                 hop: 1,
                 line: LINE.into(),
+                wakes: false,
             }]
         );
     }
@@ -410,10 +412,18 @@ mod tests {
         assert_eq!(s, StatusCode::FORBIDDEN, "machines only");
     }
 
+    /// A fleet whose limiter never refills: the clock it reads stands still, so a burst that takes
+    /// long on a busy machine gets no token back.
+    fn fleet_with_held_clock(dir: &std::path::Path) -> Arc<FleetState> {
+        let state = fleet(dir);
+        *state.peer_clock.lock().unwrap() = Some(Instant::now());
+        state
+    }
+
     #[tokio::test]
     async fn rate_limit_429_after_burst() {
         let d = tempfile::tempdir().unwrap();
-        let state = fleet(d.path());
+        let state = fleet_with_held_clock(d.path());
         let (laptop, _) = two(&state).await;
         let ok = CommandResult {
             ok: true,
@@ -497,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn refusals_cost_rate_limit_tokens() {
         let d = tempfile::tempdir().unwrap();
-        let state = fleet(d.path());
+        let state = fleet_with_held_clock(d.path());
         let (laptop, _) = two(&state).await;
         for _ in 0..crate::fleet::server::peers::SEND_BURST {
             let (s, _, _) = post(

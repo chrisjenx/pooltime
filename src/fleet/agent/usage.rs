@@ -58,6 +58,8 @@ pub struct What {
     pub waits_for_input: bool,
     /// The shell Claude Code runs a command in, or a subshell of it.
     pub wrapper: bool,
+    /// The randomly named temporary folder in which a shell waits for a file ([`waits_in`]).
+    pub waits_in: Option<PathBuf>,
     /// An emulator nobody can be looking at.
     pub windowless: bool,
     /// The device id, for the first process of a simulator.
@@ -98,6 +100,66 @@ fn waits_for_input(base: &str, argv: &[&str]) -> bool {
     }
 }
 
+/// The folder of the file that `sh -c script` waits for, when the script ends in its only loop,
+/// which just sleeps until that file is there, and the folder is a temporary one with a random name
+/// (`.tmpXXXXXX`, `tmp.XXXXXX`): once gone, no other gets that name, and the file never comes.
+fn waits_in(argv: &[&str]) -> Option<PathBuf> {
+    let [_, "-c", script, ..] = argv else {
+        return None;
+    };
+    // Something else may be what runs now: another loop, or another script in this one's place.
+    let mut loops = 0;
+    for word in script.split(|c: char| c.is_whitespace() || ";&|(){}`".contains(c)) {
+        match word {
+            "while" | "until" | "for" | "select" => loops += 1,
+            "." | "source" | "exec" | "eval" | "trap" => return None,
+            _ => {}
+        }
+    }
+    if loops != 1 {
+        return None;
+    }
+    let test = ["while [ ! -", "until [ -"]
+        .iter()
+        .find_map(|l| Some(script.split_once(l)?.1))?;
+    let (file, rest) = test
+        .strip_prefix(['e', 'f', 's'])?
+        .strip_prefix(' ')?
+        .split_once(" ]; do sleep ")?;
+    let pause = rest.trim_end().strip_suffix("; done")?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
+    if !file.chars().all(plain) || pause.parse::<f64>().is_err() {
+        return None;
+    }
+    let temp = ["/tmp/", "/var/tmp/", "/var/folders/"];
+    let at = file.strip_prefix("/private").unwrap_or(file);
+    if !temp.iter().any(|t| at.starts_with(t)) {
+        return None;
+    }
+    // The file itself is no folder.
+    let folders = Path::new(file).parent()?.ancestors();
+    folders
+        .filter(|f| {
+            let name = f.file_name().and_then(|n| n.to_str());
+            name.is_some_and(random_name)
+        })
+        .last()
+        .map(Path::to_owned)
+}
+
+/// Whether `name` is one a program drew for a temporary folder: as long as those are, and with
+/// small and capital letters mixed as no word has them. A few drawn ones fail that; they stay.
+fn random_name(name: &str) -> bool {
+    let drawn = match (name.strip_prefix(".tmp"), name.strip_prefix("tmp.")) {
+        (Some(d), _) if d.len() == 6 => d,
+        (_, Some(d)) if matches!(d.len(), 6 | 8 | 10) => d,
+        _ => return false,
+    };
+    drawn.bytes().all(|b| b.is_ascii_alphanumeric())
+        && drawn.bytes().any(|b| b.is_ascii_lowercase())
+        && drawn.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+}
+
 /// A program's name as it may be reported: short, and nothing that could be an argument.
 fn plain_name(path: &str) -> String {
     let base = path.rsplit('/').next().unwrap_or(path);
@@ -122,6 +184,7 @@ pub(super) fn classify<'a>(
 ) -> What {
     let base = exe.rsplit('/').next().unwrap_or(exe);
     let has = |s: &str| argv.iter().any(|a| a.contains(s));
+    let shell = matches!(base, "zsh" | "bash" | "sh" | "dash");
     let after = |flag: &str| {
         argv.iter()
             .position(|a| *a == flag)
@@ -196,7 +259,8 @@ pub(super) fn classify<'a>(
         warning,
         waits_for_input: waits_for_input(base, argv),
         windowless: argv.contains(&"-no-window") || base.ends_with("-headless"),
-        wrapper: matches!(base, "zsh" | "bash" | "sh") && has("/shell-snapshots/"),
+        wrapper: shell && has("/shell-snapshots/"),
+        waits_in: waits_in(argv).filter(|_| shell),
     }
 }
 
@@ -661,6 +725,12 @@ pub(super) fn stdin_id(pid: u32) -> Option<String> {
     platform::stdin_id(pid)
 }
 
+/// Whether what a process writes goes to a file or a terminal, known for sure. Into a pipe or a
+/// socket it goes to another process, which may end or act when this one stops.
+pub(super) fn feeds_nobody(pid: u32) -> bool {
+    platform::feeds_nobody(pid)
+}
+
 impl Watch {
     /// Starts sampling; it ends once every clone of the watch is gone.
     /// Who uses which simulator is kept in `state_dir`.
@@ -925,28 +995,31 @@ mod platform {
         (u128::from(ticks) * u128::from(numer) / u128::from(denom)) as u64
     }
 
-    /// Asked rarely (a filter that has waited long), so `lsof` may answer it.
     pub fn stdin_id(pid: u32) -> Option<String> {
+        let (kind, id) = descriptor(pid, "0")?;
+        id.filter(|_| kind == "unix")
+    }
+
+    pub fn feeds_nobody(pid: u32) -> bool {
+        let kind = descriptor(pid, "1").map(|(kind, _)| kind);
+        kind.is_some_and(|k| matches!(k.as_str(), "CHR" | "REG"))
+    }
+
+    /// What descriptor `n` is, and which one. Asked rarely (of a process that has waited long), so
+    /// `lsof` may answer it.
+    fn descriptor(pid: u32, n: &str) -> Option<(String, Option<String>)> {
         let out = std::process::Command::new("/usr/sbin/lsof")
-            .args([
-                "-w",
-                "-n",
-                "-P",
-                "-a",
-                "-d",
-                "0",
-                "-Ftd",
-                "-p",
-                &pid.to_string(),
-            ])
+            .args(["-w", "-n", "-P", "-a", "-d", n, "-Ftd", "-p"])
+            .arg(pid.to_string())
             .stdin(std::process::Stdio::null())
             .output()
             .ok()?;
         let out = String::from_utf8_lossy(&out.stdout).into_owned();
-        let field = |f: char| out.lines().find_map(|l| l.strip_prefix(f));
-        (field('t') == Some("unix"))
-            .then(|| field('d').map(str::to_owned))
-            .flatten()
+        let field = |f: char| {
+            let mut lines = out.lines();
+            lines.find_map(|l| l.strip_prefix(f)).map(str::to_owned)
+        };
+        Some((field('t')?, field('d')))
     }
 
     /// The raw `KERN_PROCARGS2` block of a process of this user.
@@ -1117,6 +1190,12 @@ mod platform {
         let link = std::fs::read_link(format!("/proc/{pid}/fd/0")).ok()?;
         let link = link.to_string_lossy();
         link.starts_with("socket:").then(|| link.into_owned())
+    }
+
+    pub fn feeds_nobody(pid: u32) -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        let kind = std::fs::metadata(format!("/proc/{pid}/fd/1")).map(|m| m.file_type());
+        kind.is_ok_and(|k| k.is_char_device() || k.is_file())
     }
 
     fn what(dir: &Path, name: &str) -> What {

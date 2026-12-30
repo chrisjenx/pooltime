@@ -881,21 +881,35 @@ async fn a_refresh_whose_caller_goes_away_still_stores_the_rotated_token() {
     *f.refresh_delay.lock().unwrap() = Duration::from_millis(400);
     tokio::time::sleep(Duration::from_millis(700)).await;
     let b = fx.state.mcp.as_ref().unwrap();
-    // The caller gives up while the token endpoint is still answering.
-    let gone = tokio::time::timeout(
-        Duration::from_millis(100),
-        b.access_token("claude-personal", "linear", None),
-    )
-    .await;
-    assert!(gone.is_err(), "dropped mid-refresh");
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    // The caller gives up while the token endpoint is still answering: once it was asked, so
+    // however slowly the refresh began, it is under way.
+    let asked = || {
+        let forms = f.forms.lock().unwrap();
+        forms.iter().any(|q| q["grant_type"] == "refresh_token")
+    };
+    tokio::select! {
+        got = b.access_token("claude-personal", "linear", None) => {
+            panic!("answered before the caller went away: {}", got.is_ok())
+        }
+        () = async {
+            while !asked() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } => {}
+    }
+    let stored = || {
+        let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+        g.refresh_token
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while stored().as_deref() != Some("RT-SECRET-1") {
+        assert!(
+            std::time::Instant::now() < until,
+            "the rotated refresh token was not stored"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
-    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
-    assert_eq!(
-        g.refresh_token.as_deref(),
-        Some("RT-SECRET-1"),
-        "the rotated refresh token was stored"
-    );
     // And the next request uses it without another refresh.
     assert_eq!(fx.proxy_post(1).await.status(), 200);
     assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);

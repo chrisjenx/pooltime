@@ -8,9 +8,9 @@ use std::path::PathBuf;
 
 use pooltime::fleet::proto::{
     capability, model_change, Activity, ActivityKind, CommandInfo, CommandResult, FlagSource,
-    FleetSession, Load, MachineInfo, MachineRole, ModelInfo, NeedsYou, PendingModel, Placement,
-    PrBadge, PrInfo, ProfileInfo, Repo, Resources, RolloutStatus, SessionInfo, SessionState,
-    SessionStatus, Snapshot, UpdateProblem, WorktreeInfo,
+    FleetSession, Load, MachineInfo, MachineRole, ModelInfo, NeedsYou, NotResumed, PendingModel,
+    Placement, PrBadge, PrInfo, ProfileInfo, Repo, Resources, RestartResult, RolloutStatus,
+    SessionInfo, SessionNews, SessionState, SessionStatus, Snapshot, UpdateProblem, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -109,6 +109,21 @@ fn placement() -> Placement {
 fn snapshot() -> Snapshot {
     let mini1 = MachineInfo {
         ssh_open: None,
+        restart: Some(RestartResult {
+            at: T - 7 * 60 * MIN,
+            rebooted: true,
+            down_ms: Some(7 * MIN),
+            resumed: 3,
+            to_come: 0,
+            others: 8,
+            failed: vec![NotResumed {
+                session_id: "a1b20009-8b4d-4c7a-9e21-5d0b7a9c3f6c".into(),
+                name: "old spike".into(),
+                was: "at a question".into(),
+                why: "its folder is gone".into(),
+                next: Some("remove it".into()),
+            }],
+        }),
         update: None,
         location: None,
         name: "mini-1".into(),
@@ -148,6 +163,7 @@ fn snapshot() -> Snapshot {
         .map(String::from)
         .to_vec(),
         resources: Resources {
+            disk_use: vec![],
             disk_free_bytes: Some(200 << 30),
             disk_total_bytes: Some(1 << 40),
             mem_total_bytes: Some(32 << 30),
@@ -162,6 +178,7 @@ fn snapshot() -> Snapshot {
                 in_use: true,
                 idle_secs: Some(120),
                 removable: false,
+                ..WorktreeInfo::default()
             }],
             cleaned: Vec::new(),
             reclaimable_bytes: Some(0),
@@ -397,6 +414,17 @@ fn snapshot() -> Snapshot {
         label: "waiting on 2 subagents".into(),
         ..Activity::default()
     });
+    // It told its owner something meanwhile, which they have not seen; `done` did too, and they have.
+    background.info.news = Some(SessionNews {
+        text: "The first half is reviewed · Two findings so far".into(),
+        at: (T - 2 * MIN) * 1000,
+        seen: false,
+    });
+    done.info.news = Some(SessionNews {
+        text: "Dark mode is on your phone".into(),
+        at: (T - 6 * MIN) * 1000,
+        seen: true,
+    });
 
     // Claude Code says working, but nothing runs and its transcript has gone quiet.
     let mut idle = session("mini-1", 13, "stalled refactor", app, SessionState::Working);
@@ -451,7 +479,6 @@ fn snapshot() -> Snapshot {
         ],
         // As an older server sends it: the fixture predates server capabilities.
         server_capabilities: vec![],
-        assistant: None,
         // A session of a machine that went offline: listed, not live, until it is back.
         offline_sessions: vec![offline],
         // Left out while false, as servers send it.
@@ -620,7 +647,7 @@ fn pool_fixtures() {
     let burn = status["analytics"]["burn"].clone();
     assert!(burn.is_object(), "{burn}");
     let obj = status.as_object_mut().unwrap();
-    for key in ["journal", "analytics", "profiles", "storage"] {
+    for key in ["journal", "analytics", "keys", "profiles", "storage"] {
         assert!(
             obj.shift_remove(key).is_some(),
             "dashboard.json has no {key}"
