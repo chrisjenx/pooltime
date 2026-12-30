@@ -822,7 +822,10 @@ pub(super) async fn serve(
     };
     changed.notify_one();
     let session = asked.session;
-    tracing::debug!(%session, "a hook waits beside a permission prompt");
+    match returned {
+        true => tracing::info!(%session, "a hook came back beside a permission prompt"),
+        false => tracing::debug!(%session, "a hook waits beside a permission prompt"),
+    }
     let shown_there = async {
         match watch.unseen {
             true => watch.until_shown_there(&session, &id, reach).await,

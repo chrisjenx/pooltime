@@ -49,6 +49,26 @@ fn ask_first(m: &Machine, question_hook: bool) {
     std::fs::write(&file, v.to_string()).unwrap();
 }
 
+/// Beside every permission prompt of `m`'s profile, the hook the pooltime plugin runs there, with this
+/// build and for `m`'s agent. After [`ask_first`].
+fn prompt_hook(m: &Machine) {
+    let file = m.config.join("settings.json");
+    let mut v: Value = serde_json::from_str(&rig::read(&file)).unwrap();
+    let home = m.fleet.parent().unwrap().display();
+    let bin = procs::with_pooltime(&m.fleet.with_file_name("bin"));
+    let command = format!(
+        "export POOLTIME_HOME='{home}' PATH='{}':\"$PATH\"; {}",
+        bin.display(),
+        procs::prompt_hook()
+    );
+    let all = v["hooks"]["PermissionRequest"].as_array_mut().unwrap();
+    all.push(
+        json!({"matcher": "^(?!AskUserQuestion$|ExitPlanMode$)", "hooks": [
+        {"type": "command", "command": command, "timeout": 600}]}),
+    );
+    std::fs::write(&file, v.to_string()).unwrap();
+}
+
 /// The file that is there once a session of `m` has asked for a yes to a command.
 fn prompted(m: &Machine) -> PathBuf {
     m.fleet.with_file_name("prompted")
@@ -311,6 +331,104 @@ async fn e2e_a_question_is_answered_after_the_agent_restarted() {
     assert!(got.contains("Blue") && got.contains("a dark one"), "{got}");
     let t = rig.laptop.transcript(&s.sid).unwrap();
     assert_eq!(typed(&t, "Blue"), 1, "only the question's result");
+}
+
+/// The scripted model: "OWN" has the session run a command that needs a yes, and "SUB" a subagent of
+/// its. Each run is a line in the file `ran`.
+fn runs_a_command(r: &Recorded) -> Reply {
+    let body = r.json();
+    let stream = body["stream"].as_bool().unwrap_or(false);
+    let (said, all) = (user_text(&body), body["messages"].to_string());
+    let run = |id: &str| {
+        let input = json!({"command": "echo once >> ran", "description": "Write a line"});
+        rig::tool_call(id, "Bash", &input, stream)
+    };
+    let bash = has_tool(&body, "Bash");
+    if bash && said.contains(SUBTASK) && !all.contains("toolu_sub_ran") {
+        return run("toolu_sub_ran");
+    }
+    if bash && said.contains("RUN-IT-YOURSELF") && !all.contains("toolu_own_ran") {
+        return run("toolu_own_ran");
+    }
+    let sub = said.contains("HAVE-IT-RUN") && has_tool(&body, "Agent");
+    if sub && !all.contains("toolu_agent") {
+        let input = json!({"description": "Write a line", "prompt": SUBTASK,
+                           "subagent_type": "general-purpose", "run_in_background": true});
+        return rig::tool_call("toolu_agent", "Agent", &input, stream);
+    }
+    rig::answer("ok", stream)
+}
+
+/// The permission prompts of the session that take an answer from a view.
+async fn prompts(rig: &Rig, sid: &str) -> Option<Vec<Value>> {
+    let path = format!("/fleet/v1/sessions/{sid}/prompt");
+    let r = rig.view.req("GET", &path).send().await.ok()?;
+    let all: Value = r.json().await.ok()?;
+    let all = all["prompts"].as_array()?.clone();
+    (!all.is_empty()).then_some(all)
+}
+
+/// An update restarts the agent while a permission prompt is open: one that the session shows, and a
+/// subagent's, which nothing shows but the views.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_permission_prompt_is_allowed_after_the_agent_restarted() {
+    let Some(_one) = gate().await else { return };
+    let mut rig = Rig::new(Setup::default()).await;
+    rig.fake
+        .route("/v1/messages", |r: &Recorded, _| runs_a_command(r));
+    ask_first(&rig.laptop, false);
+    prompt_hook(&rig.laptop);
+    rig.laptop.stop();
+    rig.laptop.answers_prompts();
+    rig.laptop.start();
+    for (name, says) in [("own", "RUN-IT-YOURSELF"), ("subagent", "HAVE-IT-RUN")] {
+        let s = rig.start_session(&worktree(&rig, name)).await;
+        let (code, out) = reply(&rig, &s.sid, json!({ "text": says })).await;
+        assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        let before = rig
+            .wait("the prompt", rig::SESSION_WAIT, async |r| {
+                prompts(r, &s.sid).await
+            })
+            .await;
+        rig.laptop.stop();
+        // As long as an agent takes to hand over to the next.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        rig.laptop.start();
+        let hooks = |log: &str| {
+            log.matches("a hook came back beside a permission prompt")
+                .count()
+        };
+        let came = if name == "own" { 1 } else { 2 };
+        rig.wait("the hook to come back", rig::SESSION_WAIT, async |r| {
+            (hooks(&rig::read(&r.laptop.log)) == came).then_some(())
+        })
+        .await;
+        let now = rig
+            .wait("the prompt again", rig::SESSION_WAIT, async |r| {
+                prompts(r, &s.sid).await
+            })
+            .await;
+        assert_eq!(now, before, "{name}: the same one");
+        let ran = s.folder.join("ran");
+        assert!(!ran.exists(), "{name}");
+
+        let path = format!("/fleet/v1/sessions/{}/prompt", s.sid);
+        let yes = json!({"id": now[0]["id"], "digest": now[0]["digest"], "decision": "allow"});
+        let allow = async || {
+            let r = rig.view.req("POST", &path).json(&yes).send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        };
+        let (code, said) = allow().await;
+        assert_eq!(code, 200, "{name}: {said}");
+        rig.wait("the command to run", rig::SESSION_WAIT, async |_| {
+            ran.exists().then_some(())
+        })
+        .await;
+        let (code, said) = allow().await;
+        assert_eq!(code, 409, "{name}: {said}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(rig::read(&ran), "once\n", "{name}");
+    }
 }
 
 /// The processes of `m`'s hooks beside a question, by their ids: the plugin's shell and pooltime.

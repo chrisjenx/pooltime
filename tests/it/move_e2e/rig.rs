@@ -384,6 +384,14 @@ impl Machine {
         ));
     }
 
+    /// Views may allow or deny the permission prompts of its sessions, from the agent's next start on.
+    pub fn answers_prompts(&mut self) {
+        let file = AgentConfig::path(&self.fleet);
+        write(&file, &(read(&file) + "\n[prompts]\nanswers = true\n"));
+        self.cfg = AgentConfig::load(&self.fleet).unwrap();
+        assert!(self.cfg.prompts.answers);
+    }
+
     /// Stop the agent and wait until it is gone.
     pub fn stop(&mut self) {
         let r = self.running.take().expect("the agent runs");
