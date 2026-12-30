@@ -112,7 +112,24 @@
         }
       ],
       "role": "heavy",
-      "capacity": 6
+      "capacity": 6,
+      "restart": {
+        "at": 1796048576760,
+        "rebooted": true,
+        "down_ms": 420000,
+        "resumed": 3,
+        "to_come": 0,
+        "others": 8,
+        "failed": [
+          {
+            "session_id": "a1b20009-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+            "name": "old spike",
+            "was": "at a question",
+            "why": "its folder is gone",
+            "next": "remove it"
+          }
+        ]
+      }
     },
     {
       "name": "mini-2",
