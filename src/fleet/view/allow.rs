@@ -1627,11 +1627,9 @@ impl App {
             let new = s.and_then(|s| Some(Ask::new(s, its(&s)?, None)));
             let on = s.map(|s| s.info.session_id.clone());
             // The one with the answer on its way again, and no place for a reply: typed words could
-            // answer the prompt.
-            let left = |(s, id): &&(String, String)| {
-                Some(s) == on.as_ref() && self.ask_left.contains_key(id)
-            };
-            let left = queue.iter().find(left).map(|(_, id)| id.clone());
+            // answer the prompt. The list may be without it already.
+            let left = (self.ask_left.iter()).filter(|(_, a)| Some(&a.session) == on.as_ref());
+            let left = left.map(|(id, _)| id.clone()).min();
             self.ask = new.or_else(|| self.ask_left.remove(&left?));
         }
         let may_count = self.ask.as_ref().is_some_and(|a| self.ask_may_count(&a.id));

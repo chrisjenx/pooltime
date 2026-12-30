@@ -457,6 +457,7 @@ impl Watch {
                 };
                 // Of two alike, which one is this can't be told.
                 return match r.done.iter().filter(|d| ours(d)).count() {
+                    _ if allow && !r.lost.is_empty() => CommandResult::err(ANSWER_UNSURE),
                     0 => CommandResult::err(ANSWERED_FIRST),
                     n if n == r.done.len() => ok(),
                     _ => CommandResult::err(ANSWER_UNSURE),
@@ -1437,7 +1438,13 @@ mod tests {
     async fn a_no_to_a_call_that_is_not_read_is_never_said_to_be_an_allow() {
         let no = "The user doesn't want to proceed with this tool use.";
         // One from before says nothing.
-        for (old, want) in [(false, ANSWER_UNSURE), (true, "none")] {
+        for (old, again, want) in [
+            (false, false, ANSWER_UNSURE),
+            // The same call once more, which ran.
+            (false, true, ANSWER_UNSURE),
+            (true, false, "none"),
+            (true, true, "none"),
+        ] {
             let rig = Rig::new().await;
             rig.ran("git push", "t1", false, None);
             rig.ran(
@@ -1462,9 +1469,12 @@ mod tests {
             if !old {
                 refused();
             }
+            if again {
+                rig.ran("git push", "t3", false, Some((false, "ok")));
+            }
             rig.status("busy", true);
             let r = watch.confirmed(true, SETTLE * 8).await;
-            assert_eq!(error(&r), want, "old: {old}");
+            assert_eq!(error(&r), want, "old: {old}, again: {again}");
         }
     }
 

@@ -2306,7 +2306,17 @@ fn a_prompt_is_not_offered_again_while_its_answer_is_on_its_way() {
     assert!(r.app.paste("no, wait", r.now) == Action::None && r.app.reply.is_empty());
     assert_eq!(r.key(KeyCode::Enter), Action::None);
     assert!(r.has("Allow once  sent…"), "{}", r.screen());
-    // Also where a link leads there.
+    // Also when the list is without the prompt already: the agent leaves it out at once.
+    r.key(KeyCode::Esc);
+    let was = r.app.snap.clone();
+    r.gone("cards", |_| {});
+    r.key(KeyCode::Char(' '));
+    assert!(r.has("Allow once  sent…"), "{}", r.screen());
+    for sent in r.types("no\n", Some(700)) {
+        assert_eq!(sent, Action::None);
+    }
+    r.app.set_snapshot(was);
+    // And where a link leads there.
     let from = r.app.snap.sessions[1].clone();
     let end = super::super::relay::End::Open("cards".into());
     r.app.follow(&from, &end, Vec::new());
