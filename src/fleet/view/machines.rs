@@ -10,7 +10,9 @@ use super::app::App;
 use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
 use crate::fleet::agent::usage::{DISPOSABLE, SIMULATOR};
-use crate::fleet::proto::{Cleanup, DiskUse, MachineInfo, NotResumed, RestartResult, UpdateProblem, UsageGroup};
+use crate::fleet::proto::{
+    Cleanup, DiskUse, MachineInfo, NotResumed, RestartResult, UpdateProblem, UsageGroup,
+};
 use crate::util::human_bytes;
 
 const INDENT: &str = "    ";
@@ -603,31 +605,39 @@ fn failed_lines(p: &UpdateProblem, local: bool, width: usize, out: &mut Vec<Line
 /// Sessions that did not resume that get rows of their own.
 const NOT_RESUMED_ROWS: usize = 5;
 
-/// `restarted 7h ago · 3 sessions resumed`, and what of it needs a look: `2 did not`.
-fn restart_words(r: &RestartResult, now_ms: u64) -> (String, Option<String>) {
+/// A machine's last restart in a line: what it says, what of it needs a look, and what goes first when
+/// there is no room.
+fn restart_words(r: &RestartResult, now_ms: u64) -> (String, Option<String>, Option<String>) {
     let ago = age(now_ms, Some(r.at));
-    let mut text = match r.rebooted {
-        true => format!("restarted {ago} ago"),
-        false => format!("sessions were cut off {ago} ago"),
-    };
-    let sessions = |n: u32| match n {
-        1 => "1 session".to_owned(),
-        n => format!("{n} sessions"),
+    let mut text = match (r.rebooted, r.down_ms) {
+        (true, Some(ms)) => {
+            let down = crate::util::human_duration(std::time::Duration::from_millis(ms));
+            format!("restarted {ago} ago, down {down}")
+        }
+        (true, None) => format!("restarted {ago} ago"),
+        (false, _) => format!("sessions were cut off {ago} ago"),
     };
     let failed = r.failed.len() as u32;
-    match (r.resumed, r.to_come) {
-        (0, 0) if failed == 0 => text.push_str(" · no session was at work"),
-        (0, 0) => {}
-        (0, n) => text.push_str(&format!(" · {} still to resume", sessions(n))),
-        (n, 0) => text.push_str(&format!(" · {} resumed", sessions(n))),
-        (n, more) => text.push_str(&format!(" · {} resumed, {more} to come", sessions(n))),
+    let all = r.resumed + r.to_come + failed;
+    match all {
+        0 => text.push_str(" · no session was at work"),
+        1 => text.push_str(&format!(" · {} of 1 session resumed", r.resumed)),
+        n => text.push_str(&format!(" · {} of {n} sessions resumed", r.resumed)),
     }
-    let look = match (failed, r.resumed + r.to_come) {
+    if r.to_come > 0 {
+        text.push_str(&format!(", {} to come", r.to_come));
+    }
+    let others = match (r.others, all) {
         (0, _) => None,
-        (n, 0) => Some(format!("{} did not resume", sessions(n))),
-        (n, _) => Some(format!("{n} did not")),
+        (n, 0) => Some(format!("{n} idle or done")),
+        (1, _) => Some("1 other idle or done".to_owned()),
+        (n, _) => Some(format!("{n} others idle or done")),
     };
-    (text, look)
+    (
+        text,
+        (failed > 0).then(|| format!("{failed} did not")),
+        others,
+    )
 }
 
 /// What the machine's last restart came to; each session that did not resume, why, and what to do.
@@ -635,14 +645,31 @@ fn restart_lines(m: &MachineInfo, now_ms: u64, width: usize, out: &mut Vec<Line<
     let Some(r) = &m.restart else {
         return;
     };
-    let amber = Style::new().fg(AMBER);
-    let (text, look) = restart_words(r, now_ms);
-    let mut spans = vec![Span::styled(format!("{INDENT}{text}"), grey())];
-    if let Some(l) = look {
-        spans.push(Span::styled(" · ", grey()));
-        spans.push(Span::styled(l, amber));
+    let head = |r: &RestartResult| {
+        let (text, look, others) = restart_words(r, now_ms);
+        let mut line = Line::styled(format!("{INDENT}{text}"), grey());
+        if let Some(l) = look {
+            line.push_span(Span::raw(" · "));
+            line.push_span(Span::styled(l, Style::new().fg(AMBER)));
+        }
+        (line, others)
+    };
+    let (mut line, others) = head(r);
+    if line.width() > width {
+        // For how long it was down says the least.
+        let short = RestartResult {
+            down_ms: None,
+            ..r.clone()
+        };
+        line = head(&short).0;
     }
-    out.push(Line::from(spans));
+    if let Some(o) = others.map(|o| format!(" · {o}")) {
+        if line.width() + o.chars().count() <= width {
+            line.push_span(Span::raw(o));
+        }
+    }
+    out.push(line);
+    // A line that says "1 more" takes the room of that one.
     let shown = match r.failed.len() {
         n if n <= NOT_RESUMED_ROWS + 1 => n,
         _ => NOT_RESUMED_ROWS,
@@ -651,33 +678,41 @@ fn restart_lines(m: &MachineInfo, now_ms: u64, width: usize, out: &mut Vec<Line<
         not_resumed(s, width, out);
     }
     if r.failed.len() > shown {
-        out.push(Line::styled(
-            format!(
-                "{INDENT}+ {} more · pooltime agent doctor on {} lists them",
-                r.failed.len() - shown,
-                m.name
-            ),
-            grey(),
-        ));
+        let more = r.failed.len() - shown;
+        let text = format!(
+            "{INDENT}+ {more} more · pooltime agent doctor on {} lists them",
+            m.name
+        );
+        out.push(Line::styled(text, grey()));
     }
 }
 
 /// In one line if it fits, else the name has one to itself.
 fn not_resumed(s: &NotResumed, width: usize, out: &mut Vec<Line<'static>>) {
     let name = Span::styled(format!("{INDENT}{}", s.name), Style::new().fg(AMBER));
+    let why = format!("was {} · {}", s.was, s.why);
     let next = s.next.as_ref().map(|n| format!(" · {n}"));
-    let rest = |lead: &str| {
-        let mut spans = vec![Span::raw(format!("{lead}{}", s.why))];
-        spans.extend(next.clone().map(|n| Span::styled(n, grey())));
-        spans
-    };
-    let mut one = vec![name.clone()];
-    one.extend(rest(" · "));
-    if one.iter().map(|s| s.content.chars().count()).sum::<usize>() <= width {
-        out.push(Line::from(one));
-    } else {
-        out.push(Line::from(name));
-        out.push(Line::from(rest(&format!("{INDENT}  "))));
+    let next = Span::styled(next.unwrap_or_default(), grey());
+    let one = Line::from(vec![
+        name.clone(),
+        Span::raw(format!(" · {why}")),
+        next.clone(),
+    ]);
+    if one.width() <= width {
+        out.push(one);
+        return;
+    }
+    out.push(Line::from(name));
+    let two = Line::from(vec![Span::raw(format!("{INDENT}  {why}")), next.clone()]);
+    if two.width() <= width {
+        out.push(two);
+        return;
+    }
+    // What to do is never cut.
+    out.push(Line::raw(format!("{INDENT}  {why}")));
+    let next = next.content.trim_start_matches(" · ").to_owned();
+    if !next.is_empty() {
+        out.push(Line::styled(format!("{INDENT}  {next}"), grey()));
     }
 }
 

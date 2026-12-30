@@ -1399,7 +1399,8 @@ pub struct MachineReport {
     /// from older agents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh_open: Option<u32>,
-    /// What came of its last restart, while that is worth a look. `None` from older agents.
+    /// What came of its last restart, while that is worth a look. `None` otherwise, and from older
+    /// agents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart: Option<RestartResult>,
 }
@@ -1412,9 +1413,14 @@ pub struct RestartResult {
     pub at: u64,
     /// The machine itself went down; false: it stayed up, and only its sessions' processes ended.
     pub rebooted: bool,
+    /// For how long it was down, in ms, where that is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub down_ms: Option<u64>,
     /// How many sessions resumed, and how many are still to.
     pub resumed: u32,
     pub to_come: u32,
+    /// Those with nothing to go on with: idle, finished or stopped.
+    pub others: u32,
     /// Those that did not, and won't by themselves.
     pub failed: Vec<NotResumed>,
 }
@@ -1425,9 +1431,11 @@ pub struct RestartResult {
 pub struct NotResumed {
     pub session_id: String,
     pub name: String,
+    /// What it was at: `in a turn`.
+    pub was: String,
     /// `its folder is gone`
     pub why: String,
-    /// What its user can do: `remove it`.
+    /// What its user can do: `remove it`. `None`: nothing from a view, which doesn't list it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
 }

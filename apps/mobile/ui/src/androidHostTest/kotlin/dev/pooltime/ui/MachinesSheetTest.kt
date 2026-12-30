@@ -3,6 +3,7 @@ package dev.pooltime.ui
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -135,22 +136,45 @@ class MachinesSheetTest {
     }
 
     private fun restarted(m: MachineInfo, minutes: Long, resumed: Int, toCome: Int = 0, vararg failed: NotResumed) =
-        m.copy(restart = RestartResult(at = nowMs() - minutes * 60_000L, rebooted = true, resumed = resumed, toCome = toCome, failed = failed.toList()))
+        m.copy(restart = RestartResult(at = nowMs() - minutes * 60_000L, rebooted = true, downMs = 7 * 60_000L, others = 8, resumed = resumed, toCome = toCome, failed = failed.toList()))
 
-    private val ended = NotResumed("a4-0000-0000-0000-000000000000", "Fix the login flow", "started 3 times, ended each time", "message it to try again")
-    private val folderGone = NotResumed("a8-0000-0000-0000-000000000000", "Spike: open a worktree's files without a round trip", "its folder is gone", "remove it")
-
-    @Test
-    fun restart_today() { show(listOf(half, free), ThemeMode.Dark); captureScreenRoboImage("build/outputs/roborazzi/machines/restart-today-title.png"); open("restart-today") }
+    private val ended = NotResumed("a4-0000-0000-0000-000000000000", "Fix the login flow", "in a turn", "started 3 times, ended each time", "message it to try again")
+    private val folderGone = NotResumed("a8-0000-0000-0000-000000000000", "Spike: open a worktree's files without a round trip", "at a question", "its folder is gone", "remove it")
 
     @Test
-    fun restart_well() { show(listOf(restarted(half, 420, 5), free), ThemeMode.Dark); captureScreenRoboImage("build/outputs/roborazzi/machines/restart-well-title.png"); open("restart-well") }
+    fun a_restart_that_went_well_is_one_quiet_line() {
+        show(listOf(restarted(half, 420, 5), restarted(free, 1, 2, 3)), ThemeMode.Dark)
+        rule.onNodeWithText("Live · 2/2 machines").assertIsDisplayed()
+        open("restart-well")
+        rule.onNodeWithText("Restarted 7h ago, down 7m · 5 of 5 sessions resumed · 8 others idle or done").assertIsDisplayed()
+        rule.onNodeWithText("Restarted 1m ago, down 7m · 2 of 5 sessions resumed, 3 to come · 8 others idle or done").performScrollTo().assertIsDisplayed()
+    }
+
+    /** A machine that says nothing of its disk has the line too. */
+    @Test
+    fun what_did_not_resume_is_named_and_opens() {
+        val gone = NotResumed("b1-0000-0000-0000-000000000000", "In another profile", "in a turn", "its profile is not on this machine any more")
+        show(listOf(free, restarted(half.copy(resources = Resources()), 420, 3, 0, ended, folderGone, gone)), ThemeMode.Dark)
+        captureScreenRoboImage("build/outputs/roborazzi/machines/restart-trouble-title.png")
+        titleIsWhole("Live · 2/2 machines · 3 sessions did not resume")
+        open("restart-trouble")
+        rule.onNodeWithText("Restarted 7h ago, down 7m · 3 of 6 sessions resumed · 3 did not · 8 others idle or done").assertIsDisplayed()
+        rule.onNodeWithText("Was in a turn. Started 3 times, ended each time. Message it to try again.", useUnmergedTree = true).assertIsDisplayed()
+        // Its session is not listed: there is nothing to open.
+        rule.onNodeWithText(gone.name).assertHasNoClickAction()
+        rule.onNodeWithText(ended.name).performClick()
+        rule.waitUntil("the sheet to go", 10_000) { rule.onAllNodesWithTag(MACHINES_SHEET).fetchSemanticsNodes().isEmpty() }
+        rule.onNodeWithText("Live · 2/2 machines · 3 sessions did not resume").assertDoesNotExist()
+    }
 
     @Test
-    fun restart_starting() { show(listOf(restarted(half, 1, 2, 3), free), ThemeMode.Dark); open("restart-starting") }
-
-    @Test
-    fun restart_trouble() { show(listOf(free, restarted(half, 420, 3, 0, ended, folderGone)), ThemeMode.Dark); captureScreenRoboImage("build/outputs/roborazzi/machines/restart-trouble-title.png"); open("restart-trouble") }
+    @Config(fontScale = 1.8f)
+    fun what_did_not_resume_at_a_large_font() {
+        show(listOf(low, restarted(half, 420, 3, 0, ended, folderGone)), ThemeMode.Light)
+        captureScreenRoboImage("build/outputs/roborazzi/machines/restart-large-font-title.png")
+        titleIsWhole("Live · 2/2 machines · 2 sessions did not resume · mini-4 disk low")
+        open("restart-large-font")
+    }
 
     /** The system's font size, so that the sheet's own window has it too. */
     @Test

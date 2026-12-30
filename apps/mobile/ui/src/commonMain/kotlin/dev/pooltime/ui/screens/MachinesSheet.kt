@@ -100,7 +100,7 @@ private fun MachineCard(m: MachineInfo, now: Long, onOpen: (NotResumed) -> Unit)
     }
 }
 
-/** A quiet line; only what did not resume is coloured, and each such session opens. */
+/** A quiet line; only what did not resume is coloured, and each such session opens where that helps. */
 @Composable
 private fun Restarted(r: RestartView, onOpen: (NotResumed) -> Unit) {
     val warn = LocalStatusColors.current.needsInput
@@ -111,18 +111,20 @@ private fun Restarted(r: RestartView, onOpen: (NotResumed) -> Unit) {
             append(" · ")
             withStyle(SpanStyle(color = warn)) { append(r.look) }
         }
+        if (r.others != null) append(" · ${r.others}")
     }
     Text(line, style = MaterialTheme.typography.bodySmall, color = muted, modifier = Modifier.padding(top = Spacing.xxs))
     r.failed.forEach { s ->
+        val opens = if (s.next == null) Modifier else Modifier.clickable(onClickLabel = "Open the session", role = Role.Button) { onOpen(s) }
         Row(
-            Modifier.fillMaxWidth().clickable(onClickLabel = "Open the session", role = Role.Button) { onOpen(s) }.padding(vertical = Spacing.s),
+            Modifier.fillMaxWidth().then(opens).padding(vertical = Spacing.s),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
                 Text(s.name, style = MaterialTheme.typography.bodyMedium)
                 Text(s.sentence(), style = MaterialTheme.typography.bodySmall, color = muted)
             }
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = muted)
+            if (s.next != null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = muted)
         }
     }
 }

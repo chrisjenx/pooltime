@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use super::profiles::{ProfileCli, ProfileSet};
 use crate::fleet::claude::transcript::is_task_notification;
 use crate::fleet::claude::{actions::REPLY_QUEUED, board, lock, state};
-use crate::fleet::proto::{SessionInfo, SessionState};
+use crate::fleet::proto::{NotResumed, RestartResult, SessionInfo, SessionState};
 use crate::util::now_ms;
 use was::{Running, Was, What};
 
@@ -38,6 +38,9 @@ const RESUMES: &str = "resumes.json";
 const TRIES: usize = 3;
 /// A process that is gone is remembered for this long as one that was cut off.
 const GONE_FOR: u64 = 3 * 60_000;
+/// How long a restart after which every session resumed is worth a line, and how long a session that did not is.
+const WELL_FOR: u64 = 24 * 3_600_000;
+const FAILED_FOR: u64 = 7 * WELL_FOR;
 /// The most of an error that is kept.
 const MAX_DETAIL: usize = 200;
 
@@ -225,6 +228,23 @@ impl Resume {
         self.was.needs = None;
     }
 
+    fn not_resumed(&self) -> NotResumed {
+        let why = self.why.unwrap_or(Reason::Other);
+        let next = match why {
+            Reason::FolderGone => Some("remove it"),
+            // Not listed any more, and unreadable: nothing that a view could do.
+            Reason::ProfileGone | Reason::Damaged => None,
+            _ => Some("message it to try again"),
+        };
+        NotResumed {
+            session_id: self.session.clone(),
+            name: self.was.name.clone(),
+            was: self.was.what.words().to_owned(),
+            why: why.words().to_owned(),
+            next: next.map(Into::into),
+        }
+    }
+
     /// Why it did not go on, for a person.
     pub fn reason(&self) -> String {
         let why = self.why.unwrap_or(Reason::Other).words();
@@ -255,13 +275,44 @@ impl Restart {
         read(&state_dir.join(RESUMES))
     }
 
-    /// `30 Dec 00:06:22, back at 30 Dec 00:13:06: 5 went on, 1 started for its schedule, 3 left (2 idle,
+    /// What the view and the app show of it (Unix ms `now`). `None`: nothing any more.
+    pub fn result(&self, now: u64) -> Option<RestartResult> {
+        let count =
+            |f: &dyn Fn(&Resume) -> bool| self.sessions.iter().filter(|r| f(r)).count() as u32;
+        let recent = |r: &&Resume| r.failed() && now.saturating_sub(r.up) < FAILED_FOR;
+        let out = RestartResult {
+            at: self.up,
+            rebooted: self.rebooted,
+            down_ms: (self.up.checked_sub(self.down)).filter(|_| self.rebooted && self.down > 0),
+            resumed: count(&|r| matches!(r.step, Step::Resumed | Step::Started)),
+            to_come: count(&Resume::open),
+            others: count(&|r| {
+                let rests = matches!(
+                    r.why,
+                    Some(Reason::Idle | Reason::Finished | Reason::Stopped)
+                );
+                r.step == Step::Left && rests
+            }),
+            failed: self
+                .sessions
+                .iter()
+                .filter(recent)
+                .map(Resume::not_resumed)
+                .collect(),
+        };
+        let busy = out.to_come > 0 || !out.failed.is_empty();
+        // Without a reboot there is nothing to tell but what was cut off.
+        let any = out.rebooted || out.resumed > 0;
+        (busy || (any && now.saturating_sub(self.up) < WELL_FOR)).then_some(out)
+    }
+
+    /// `30 Dec 00:06:22, back at 30 Dec 00:13:06: 5 resumed, 1 started for its schedule, 3 left (2 idle,
     /// 1 stopped)`.
     pub fn summary(&self) -> String {
         let count = |s: &[Step]| self.sessions.iter().filter(|r| s.contains(&r.step)).count();
         let mut parts = Vec::new();
         for (steps, words) in [
-            (&[Step::Resumed][..], "went on"),
+            (&[Step::Resumed][..], "resumed"),
             (&[Step::Started], "started for a schedule"),
             (&[Step::Waiting, Step::Sending], "still to come"),
             (&[Step::GaveUp], "given up"),
@@ -472,6 +523,17 @@ impl Resumer {
         if let Some(r) = &inner.restart {
             write(&self.dir.join(RESUMES), r);
         }
+    }
+
+    /// What the report says of the last restart, each session under the name it has now.
+    pub fn result(&self, sessions: &[SessionInfo]) -> Option<RestartResult> {
+        let mut out = self.inner().restart.as_ref()?.result(now_ms())?;
+        for f in &mut out.failed {
+            if let Some(s) = sessions.iter().find(|s| s.session_id == f.session_id) {
+                f.name.clone_from(&s.name);
+            }
+        }
+        Some(out)
     }
 
     /// The fleet server answers, so the network is there.

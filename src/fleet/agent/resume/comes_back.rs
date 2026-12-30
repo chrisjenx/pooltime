@@ -123,7 +123,7 @@ pub fn sessions(on: bool, state_dir: &Path) -> Vec<Check> {
     )));
     for r in last.sessions.iter().filter(|r| r.failed()) {
         lines.push(Check::warn(format!(
-            "{} ({}) did not go on: {}",
+            "{} ({}) did not resume: {}",
             r.was.name,
             r.was.job,
             r.reason()

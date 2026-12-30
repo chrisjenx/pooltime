@@ -4,13 +4,16 @@ import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.NotResumed
 import dev.pooltime.core.proto.RestartResult
 import dev.pooltime.core.sessions.age
+import dev.pooltime.core.sessions.humanDuration
 
 /** What a machine's last restart came to, as its card says it. The view's machines screen reads the same (`view/machines.rs`). */
 data class RestartView(
-    /** `Restarted 7h ago · 3 sessions resumed` */
+    /** `Restarted 7h ago, down 7m · 3 of 5 sessions resumed` */
     val text: String,
     /** What of it needs a look: `2 did not`. */
     val look: String?,
+    /** `8 others idle or done` */
+    val others: String?,
     val failed: List<NotResumed>,
 )
 
@@ -18,19 +21,21 @@ data class RestartView(
 fun restartView(m: MachineInfo, nowMs: Long): RestartView? {
     val r = m.restart?.takeIf { m.online } ?: return null
     val ago = age(nowMs, r.at)
-    val failed = r.failed.size
-    val what = when {
-        r.resumed == 0 && r.toCome == 0 -> if (failed == 0) " · no session was at work" else ""
-        r.resumed == 0 -> " · ${sessions(r.toCome)} still to resume"
-        r.toCome == 0 -> " · ${sessions(r.resumed)} resumed"
-        else -> " · ${sessions(r.resumed)} resumed, ${r.toCome} to come"
+    val all = r.resumed + r.toCome + r.failed.size
+    val whenever = when {
+        !r.rebooted -> "Sessions were cut off $ago ago"
+        r.downMs != null -> "Restarted $ago ago, down ${humanDuration(r.downMs)}"
+        else -> "Restarted $ago ago"
     }
+    val what = if (all == 0) "no session was at work" else "${r.resumed} of ${sessions(all)} resumed"
     return RestartView(
-        text = (if (r.rebooted) "Restarted $ago ago" else "Sessions were cut off $ago ago") + what,
-        look = when {
-            failed == 0 -> null
-            r.resumed + r.toCome == 0 -> "${sessions(failed)} did not resume"
-            else -> "$failed did not"
+        text = "$whenever · $what" + if (r.toCome > 0) ", ${r.toCome} to come" else "",
+        look = if (r.failed.isEmpty()) null else "${r.failed.size} did not",
+        others = when {
+            r.others == 0 -> null
+            all == 0 -> "${r.others} idle or done"
+            r.others == 1 -> "1 other idle or done"
+            else -> "${r.others} others idle or done"
         },
         failed = r.failed,
     )
@@ -40,8 +45,8 @@ fun restartView(m: MachineInfo, nowMs: Long): RestartView? {
 fun notResumed(machines: List<MachineInfo>): String? =
     machines.filter { it.online }.sumOf { it.restart.failures() }.takeIf { it > 0 }?.let { "${sessions(it)} did not resume" }
 
-/** `Its folder is gone. Remove it.` */
-fun NotResumed.sentence(): String = listOfNotNull(why, next).joinToString(" ") { it.replaceFirstChar(Char::uppercase) + "." }
+/** `Was at a question. Its folder is gone. Remove it.` */
+fun NotResumed.sentence(): String = listOfNotNull("was $was", why, next).joinToString(" ") { it.replaceFirstChar(Char::uppercase) + "." }
 
 internal fun RestartResult?.failures(): Int = this?.failed?.size ?: 0
 

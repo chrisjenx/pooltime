@@ -601,8 +601,12 @@ data class RestartResult(
     val at: Long = 0,
     /** The machine itself went down; false: only its sessions' processes ended. */
     val rebooted: Boolean = false,
+    /** For how long it was down, where that is known. */
+    @SerialName("down_ms") val downMs: Long? = null,
     val resumed: Int = 0,
     @SerialName("to_come") val toCome: Int = 0,
+    /** Those with nothing to go on with: idle, finished or stopped. */
+    val others: Int = 0,
     val failed: List<NotResumed> = emptyList(),
 )
 
@@ -611,9 +615,11 @@ data class RestartResult(
 data class NotResumed(
     @SerialName("session_id") val sessionId: String = "",
     val name: String = "",
+    /** What it was at: `in a turn`. */
+    val was: String = "",
     /** `its folder is gone` */
     val why: String = "",
-    /** What its user can do: `remove it`. */
+    /** What its user can do: `remove it`; null: nothing here, and it doesn't open. */
     val next: String? = null,
 )
 

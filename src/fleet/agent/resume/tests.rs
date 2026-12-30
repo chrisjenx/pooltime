@@ -533,11 +533,33 @@ async fn what_did_not_go_on_is_said_until_it_does_or_is_removed() {
         m.until(&r, homeless, Step::Left).await,
         Some(Reason::FolderGone)
     );
+    // Under the name it has now.
+    let renamed = SessionInfo {
+        session_id: sid(homeless),
+        name: "new name".into(),
+        ..Default::default()
+    };
+    let said = r.r.result(&[renamed]).unwrap();
+    assert_eq!((said.resumed, said.to_come, said.failed.len()), (0, 0, 2));
+    let of = |job: &str| said.failed.iter().find(|f| f.session_id == sid(job));
+    let gone = of(homeless).unwrap();
+    assert_eq!(
+        (&*gone.name, &*gone.was, &*gone.why, gone.next.as_deref()),
+        (
+            "new name",
+            "in a turn",
+            "its folder is gone",
+            Some("remove it")
+        )
+    );
+    assert_eq!(of(damaged).unwrap().next, None);
     m.rows.retain(|(j, _)| j != homeless);
     m.all_run(Some(8));
     m.look(&r).await;
     assert_eq!(m.step(damaged), Some((Step::Resumed, None)));
     assert_eq!(m.step(homeless), None);
+    let said = r.r.result(&[]).unwrap();
+    assert_eq!((said.resumed, said.failed.len()), (1, 0));
 }
 
 #[tokio::test]
@@ -771,4 +793,71 @@ fn a_boot_has_an_id_and_a_time() {
     assert_eq!(this_boot().0, id);
     assert!(!id.is_empty());
     assert!(at.is_some_and(|at| at > 0 && at < now_ms()));
+}
+
+/// What the screens get: who counts as what, and until when.
+#[test]
+fn the_result_counts_what_had_something_to_go_on_with() {
+    const HOUR: u64 = 3_600_000;
+    let up = 1_000 * HOUR;
+    let one = |step: Step, why: Option<Reason>| -> Resume {
+        serde_json::from_value(json!({
+            "session": "s", "profile": "p", "job": "j", "name": "n", "cwd": "/x", "pid": 1,
+            "what": "turn", "down": up - HOUR, "up": up, "rebooted": true, "step": step, "why": why,
+        }))
+        .unwrap()
+    };
+    let of = |sessions: Vec<Resume>| Restart {
+        rebooted: true,
+        down: up - HOUR,
+        up,
+        sessions,
+        ..Default::default()
+    };
+    let left = |why| one(Step::Left, Some(why));
+    let rest = vec![
+        one(Step::Resumed, None),
+        one(Step::Started, None),
+        left(Reason::Idle),
+        left(Reason::Finished),
+        left(Reason::Stopped),
+        // Not here any more, or somebody else's.
+        left(Reason::Removed),
+        left(Reason::Kept),
+    ];
+    let well = of(rest.clone());
+    let r = well.result(up + HOUR).unwrap();
+    assert_eq!((r.at, r.down_ms), (up, Some(HOUR)));
+    assert_eq!((r.resumed, r.to_come, r.others), (2, 0, 3));
+    assert!(r.failed.is_empty());
+    assert_eq!(well.result(up + 24 * HOUR), None);
+
+    // One that is still to come, or didn't, keeps it there; the latter for a week.
+    let mut open = rest.clone();
+    open.push(one(Step::Waiting, None));
+    assert_eq!(of(open).result(up + 1_000 * HOUR).unwrap().to_come, 1);
+    for (step, why, next) in [
+        (Step::GaveUp, Reason::Ended, Some("message it to try again")),
+        (Step::Left, Reason::FolderGone, Some("remove it")),
+        (Step::Left, Reason::ProfileGone, None),
+    ] {
+        let mut all = rest.clone();
+        all.push(one(step, Some(why)));
+        let all = of(all);
+        let r = all.result(up + 6 * 24 * HOUR).unwrap();
+        assert_eq!(r.failed.len(), 1);
+        assert_eq!(r.failed[0].next.as_deref(), next);
+        assert_eq!(all.result(up + 7 * 24 * HOUR), None);
+    }
+
+    // No time that isn't known, and nothing to say when the machine stayed up and all went on resting.
+    let unknown = Restart {
+        down: 0,
+        ..of(rest)
+    };
+    assert_eq!(unknown.result(up).unwrap().down_ms, None);
+    let mut stayed = of(vec![left(Reason::Idle)]);
+    assert!(stayed.result(up).is_some());
+    stayed.rebooted = false;
+    assert_eq!(stayed.result(up), None);
 }
