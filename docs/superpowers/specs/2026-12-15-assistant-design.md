@@ -11,12 +11,12 @@ and a Take over / Hand back switch.
 **Layout** (clickable prototype: `docs/superpowers/specs/assets/2026-12-15-assistant-prototype.html`, placeholder data; v8,
 after the owner's notes, a role-played usability review and a cleanliness pass).
 
-*Owner decisions:* **everything lives under its session.** Questions, mid-thread asks, drafts waiting for OK,
-mocks waiting for comments, drift checks, guesses and spotted ideas all sit inside the session they came from,
-because the owner answers by opening that session and reading a little history for context ("I don't want things
-dispersed"). Tabs: **Today · Projects · Ideas · Activity · More** (More holds Rules, Chat, Pool and the
-assistant's settings). The goal is a calm, clear structure that never overloads: what needs the owner is
-unmistakable, and everything else recedes.
+*Owner decisions:* **everything lives under its session.** Questions, mid-thread asks, drafts waiting for OK, mocks
+waiting for comments, drift checks, guesses and spotted ideas all sit inside the session they came from, because the
+owner answers by opening that session and reading a little history for context, so the parts belong in one place.
+Tabs: **Today · Projects · Ideas · Activity · More** (More holds Rules, Chat, Pool and the assistant's settings).
+The goal is a calm, clear structure that never overloads: what needs the owner is unmistakable, and everything else
+recedes.
 
 - **Today** is a headline ("Four sessions need you"), one line on what was handled since the owner last looked, and
   a short list of sessions that need them: one line per session saying what it needs and its urgency once

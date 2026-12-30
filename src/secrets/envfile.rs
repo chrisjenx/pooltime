@@ -1,4 +1,4 @@
-//! Shell-style env files (`~/.infra.env`, `.env`): `NAME=value` lines, optionally `export`ed,
+//! Shell-style env files (`~/.app.env`, `.env`): `NAME=value` lines, optionally `export`ed,
 //! that sessions `source` or read. The keys of a moved checkout's env file are restored on the target
 //! ([`merge`]), never by copying the file; `pooltime secrets add` reads values out of one on the
 //! owner's machine ([`values`]). Names are never secret; values are only ever held as
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn env_file_names() {
-        for ok in [".env", ".envrc", ".infra.env", "prod.env", ".env.local"] {
+        for ok in [".env", ".envrc", ".app.env", "prod.env", ".env.local"] {
             assert!(env_name(ok), "{ok}");
         }
         for bad in [".env.example", "env", ".environment", "notes.md"] {

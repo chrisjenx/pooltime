@@ -3782,6 +3782,7 @@ mod tests {
         MachineInfo {
             update: None,
             ssh_open: None,
+            restart: None,
             name: name.into(),
             host: host.into(),
             user: String::new(),

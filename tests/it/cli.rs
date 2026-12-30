@@ -1119,8 +1119,8 @@ fn a_pool_on_another_machine_is_managed_with_its_remote_admin_key() {
     assert!(!saved.exists());
 }
 
-/// The owner's report: through a relay (a pool answers here, but not this machine's), `accounts
-/// remove` asked "Remove account ...?" and only then failed. It must fail first, and say why.
+/// Through a relay (a pool answers here, but not this machine's), `accounts
+/// remove` once asked "Remove account ...?" and only then failed. It must fail first, and say why.
 #[test]
 fn a_pool_that_refuses_this_machines_key_fails_before_any_question() {
     let host = Home::new();
@@ -1425,6 +1425,57 @@ fn login_never_picks_the_fleets_pool_on_a_machine_with_its_own() {
     }
     let out = stdout_of(&host.cli(&["accounts", "list"]).success());
     assert!(out.contains("no accounts"), "{out}");
+}
+
+/// `pooltime keys` on a machine that has only an admin view: the fleet's pool, also when a profile
+/// uses a gateway elsewhere or none does; never while one uses a pool on this machine.
+#[test]
+fn keys_go_through_the_admin_view_whatever_other_gateway_a_profile_uses() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let _d = host.serve();
+    let m = fleet_machine(&host, true, &server, free_port());
+    for (i, url) in [None, Some("https://gateway.example.com")]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(url) = url {
+            point_profile(&m, ".claude", url);
+        }
+        let name = format!("ci-{i}");
+        let (ok, out, err) = cli_with_input(&m, &["keys", "add", &name], "");
+        assert!(ok, "{out}{err}");
+        assert!(
+            out.starts_with("ptc_") && out.trim().len() == 68,
+            "only the key"
+        );
+        assert!(err.contains("the pool in the fleet server"), "{err}");
+        let (ok, out, err) = cli_with_input(&m, &["keys", "list"], "");
+        assert!(ok && out.contains(&name), "{out}{err}");
+        let (ok, out, err) = cli_with_input(&m, &["keys", "remove", &name, "--yes"], "");
+        assert!(ok, "{out}{err}");
+    }
+    // Not a fleet machine at all: only the view.
+    let bare = fleet_machine(&host, true, &server, free_port());
+    for f in ["fleet/agent.toml", "run/remote-profiles.json"] {
+        std::fs::remove_file(bare.pt().join(f)).unwrap();
+    }
+    let (ok, out, err) = cli_with_input(&bare, &["keys", "list"], "");
+    assert!(ok && out.contains("no client keys"), "{out}{err}");
+    let refused = |m: &Home, why: &str| {
+        let (ok, out, err) = cli_with_input(m, &["keys", "add", "ci"], "");
+        assert!(!ok && out.is_empty(), "{err}");
+        assert!(err.contains(why), "{err}");
+    };
+    point_profile(&m, ".claude", "http://127.0.0.1:3460");
+    refused(&m, "uses another one, at http://127.0.0.1:3460");
+    // The relay leads to another fleet server than the view's.
+    let other = fleet_machine(&host, true, "https://fleet.example.com:3470", free_port());
+    refused(&other, "uses another one, at http://127.0.0.1:");
+    // A view that is no admin's.
+    let plain = fleet_machine(&host, false, &server, free_port());
+    refused(&plain, "can't manage client keys through the fleet server");
+    let out = stdout_of(&host.cli(&["keys", "list"]).success());
+    assert!(out.contains("no client keys"), "{out}");
 }
 
 /// The right fleet server, but it can't be used: say why, not only what to set up.

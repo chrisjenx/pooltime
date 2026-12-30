@@ -2,21 +2,21 @@
 
 ## Why
 
-The owner is adding Mac minis to the fleet (2 × 18-core, 64 GB) and keeping the laptop. Today
-one laptop runs ~28 sessions, 13 working, at a load average of ~185 on 16 cores. The fix is not
-more disk or a queue: it is **never putting more work on a machine than its CPU and memory can
-carry**, and sending each new session where it fits best.
+A fleet can mix a laptop and always-on machines such as Mac minis. With many sessions working at
+once, one laptop's load average climbs to many times its core count. The fix is not more disk or a
+queue: it is **never putting more work on a machine than its CPU and memory can carry**, and
+sending each new session where it fits best.
 
 Sessions differ a lot in cost. A mobile-app session (KMP: Gradle and Kotlin daemons, Android
-emulator, iOS simulators, Xcode) is far heavier than an route-planner or pooltime session (cargo).
-The laptop should take short, light sessions; long compute-heavy ones belong on the minis.
+emulator, iOS simulators, Xcode) is far heavier than a shop-app or pooltime session (cargo). The
+laptop should take short, light sessions; long compute-heavy ones belong on the minis.
 
 ## Goals
 
 - A new session the server places goes to the machine with the most room for **that** session:
   the project's predicted cost against the machine's live load and capacity.
 - Heavy projects avoid the laptop while a mini has room; light ones may go anywhere.
-- Every placement says why ("mini-a: least loaded, load 6/18, 22 GB free"), in the app, the TUI
+- Every placement says why ("mini-a: least loaded, load 6/12, 22 GB free"), in the app, the TUI
   and the dispatch result.
 - The fleet learns what projects really cost and **suggests** weight changes; the owner confirms.
 - Cleanup keeps every machine's disk healthy by default (build output of merged work, Xcode and
@@ -55,17 +55,17 @@ The laptop should take short, light sessions; long compute-heavy ones belong on 
 
 - Server config gets project weights, matched by repo name or GitHub project (the same keys
   placement already uses): `heavy` = 3, `medium` = 2, `light` = 1 (also a number). A project
-  without one is `medium`. Defaults shipped empty; the owner's starting values: mobile-app heavy,
-  route-planner medium, pooltime light.
+  without one is `medium`. Defaults shipped empty; example values: mobile-app heavy, shop-app
+  medium, pooltime light.
 - Each agent gets a **role**: `heavy` (minis, the default) or `light` (the laptop). Set with
   `pooltime agent set --role light`, reported in `MachineReport`.
 - Each agent's **capacity** in weight units: `pooltime agent set --capacity N`; otherwise derived
-  from hardware: `min(cores / 1.5, mem_gb / 5)` (an 18-core 64 GB mini → 12; a 16-core 128 GB
-  laptop → 10, then halved for `light` role → 5; an explicit `--capacity` is never halved).
-  Reported as a new `capacity` field. `max_sessions` (written as 8 in every existing
-  agent.toml) is treated as unset when it is the default 8 and as an explicit capacity
-  otherwise; new agents still send `max_sessions = capacity` for older servers, and an old
-  agent's `max_sessions` is read as its capacity.
+  from hardware: `min(cores / 1.5, mem_gb / 5)` (a 12-core 64 GB mini → 8; a 12-core 32 GB laptop
+  → 6, then halved for `light` role → 3; an explicit `--capacity` is never halved). Reported as a
+  new `capacity` field. `max_sessions` (written as 8 in every existing agent.toml) is treated as
+  unset when it is the default 8 and as an explicit capacity otherwise; new agents still send
+  `max_sessions = capacity` for older servers, and an old agent's `max_sessions` is read as its
+  capacity.
 
 ### Placement
 
@@ -79,7 +79,7 @@ For a server-placed session of project P (weight w):
    is the repo whose path holds its cwd/project dir; none matched → `medium`.
 3. **Score** = busy weight / capacity + today's live terms (load per core, memory used, swap,
    disk, custom probe). Lower wins.
-4. **Role rule** (the owner: heavy work on the minis, short light sessions on the laptop):
+4. **Role rule** (heavy work on the minis, short light sessions on the laptop):
    - P `heavy` (weight ≥ 3): `light` machines are skipped while any `heavy` machine has room
      (busy weight ≤ capacity and not under pressure); with none, they compete with a +0.5
      penalty.
@@ -100,10 +100,10 @@ A requested machine is used as is (after today's checks), with the same over-cap
 ### Explanations
 
 `placement::choose` returns the chosen machine **and** a reason: the deciding numbers (busy
-weight/capacity, load/cores, free memory, swap) and the rule that applied ("least loaded",
-"heavy project kept off the laptop", "all busy: least bad", "requested"). The dispatch result
-carries it; the app shows it on the new session ("Placed on mini-a: least loaded · load 6/18 ·
-22 GB free") and in its details; the TUI shows it on the new-session line.
+weight/capacity, load/cores, free memory, swap) and the rule that applied ("least loaded", "heavy
+project kept off the laptop", "all busy: least bad", "requested"). The dispatch result carries it;
+the app shows it on the new session ("Placed on mini-a: least loaded · load 6/12 · 22 GB free")
+and in its details; the TUI shows it on the new-session line.
 
 ### Suggested weights
 
@@ -141,8 +141,8 @@ trims configured caches over a cap. Add, on by default:
 ## Left to the builder
 
 - Exact numbers for thresholds and penalties (start with the values above; tune with tests that
-  pin the owner's scenarios: heavy goes to a mini; light may go to the laptop; all busy → least
-  bad with a warning; requested honoured).
+  pin these scenarios: heavy goes to a mini; light may go to the laptop; all busy → least bad with
+  a warning; requested honoured).
 - Where in the app the reason and the weight suggestions live (follow the existing settings and
   session-detail patterns).
 - How cache caps evict (oldest first by mtime is fine).

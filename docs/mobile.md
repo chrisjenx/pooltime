@@ -126,7 +126,7 @@ shows its profile beside its machine ("laptop · Work").
 A tap on the title (`Live · 3/3 machines`) lists the machines with how full each disk is. With less
 than half free, a card also says what takes the space: what pooltime clears by itself, and what it
 keeps and only you can delete. Under a tenth free, the title says so without a tap
-(`mini-4 disk low`).
+(`mini-1 disk low`).
 
 ### Where a session goes
 

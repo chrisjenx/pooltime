@@ -126,11 +126,10 @@ reminders.
   `apns-collapse-id` = session id; title = session name, subtitle = profile label; `thread-id` =
   profile (one stack per profile). Clear is a background push handled by the app delegate calling
   `Notifier.clear` (iOS throttles background pushes: best effort, said so in docs).
-- **Text**: with `include_names`, title = session name (≤ 60 chars), body = what happened
-  ("Needs your input", "Still needs your input", "Finished", "Needs you"), profile label as
-  Android sub-text / iOS subtitle when the fleet spans ≥ 2 profiles. Without `include_names`:
-  today's generic wording, title "pooltime". `include_names` default unchanged (false): owners
-  opt in; the owner's own server should have it on (check at rollout, don't change it unasked).
+- **Text**: with `include_names`, title = session name (≤ 60 chars), body = what happened ("Needs
+  your input", "Still needs your input", "Finished", "Needs you"), profile label as Android
+  sub-text / iOS subtitle when the fleet spans ≥ 2 profiles. Without `include_names`: today's
+  generic wording, title "pooltime". `include_names` default unchanged (false): owners opt in.
 - **Grouping**: Android group key = profile label (or `pooltime` with one profile), summary
   "N sessions need you" / "N updates"; `GROUP_ALERT_CHILDREN` so only the new child sounds.
   Catch-up pushes after idle: sent one per session as normal, but only the first plays a sound

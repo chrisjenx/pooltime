@@ -5,21 +5,20 @@ two slots, a Homebrew bottle, one machine at a time for every update, one phone 
 
 ## Intent
 
-On 2026-12-25 an upgrade took machines offline. Owner: "Man that was scary everything went
-offline, we need to handle that much better with some sort of fallback if upgrade fails", and on
-how: "Can we do something similar to what we did with the pool where it switches over. Or like
-chrome it duel boots and changes so its seamless for falls back?"
+A failed upgrade can take machines offline, so an upgrade needs a fallback. The model is the pool's
+own restart, which switches over to the new process, and Chrome's updates, which keep the old version
+until the new one runs.
 
 An upgrade that goes wrong must leave a machine online on the version it had, by itself.
 
 ## What was measured (2026-12-25)
 
-- **launchd ties a service to one exact binary on some Macs.** `launchctl print` then shows
-  `managed LWCR`, a requirement on the binary's `cdhash`. Release binaries are ad-hoc signed, so
-  each release has another `cdhash`. When launchd starts the job again after the file changed, it
-  can refuse: `needs LWCR update`, exit 78 `EX_CONFIG`. Two of three Macs had a managed job. A
-  made-up job, also one in `~/Library/LaunchAgents`, did not get one, so the refusal could not be
-  reproduced and what makes a job managed is not known. `bootout` and `bootstrap` cleared it.
+- **launchd ties a service to one exact binary on some Macs.** `launchctl print` then shows `managed
+  LWCR`, a requirement on the binary's `cdhash`. Release binaries are ad-hoc signed, so each release
+  has another `cdhash`. When launchd starts the job again after the file changed, it can refuse:
+  `needs LWCR update`, exit 78 `EX_CONFIG`. Some Macs had a managed job and some did not. A made-up
+  job, also one in `~/Library/LaunchAgents`, did not get one, so the refusal could not be reproduced
+  and what makes a job managed is not known. `bootout` and `bootstrap` cleared it.
 - **An in-place re-execution hides this**: launchd is not asked, so the agent runs, but its next
   crash or restart may be refused.
 - **The Homebrew hang, reproduced in a separate Homebrew** by making `build.rb` sleep: today's

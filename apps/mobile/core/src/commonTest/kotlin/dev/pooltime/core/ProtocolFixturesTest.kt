@@ -52,6 +52,10 @@ class ProtocolFixturesTest {
     fun snapshotMachines() {
         assertEquals(listOf("mini-1", "mini-2"), snap.machines.map { it.name })
         val m = snap.machines[0]
+        val restart = m.restart!!
+        assertEquals(listOf(3, 0, 8), listOf(restart.resumed, restart.toCome, restart.others))
+        assertEquals(420_000L, restart.downMs)
+        assertEquals("remove it", restart.failed.single().next)
         assertTrue(m.online)
         assertTrue(m.repos.any { it.project == "example/app" })
         assertTrue(m.repos.any { it.project == null })

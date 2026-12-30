@@ -17,6 +17,7 @@ mod claude_code_connect;
 mod claude_code_settings;
 mod claude_compat;
 mod cli;
+mod client_keys;
 mod codex_discovery;
 mod codex_translate_req;
 mod codex_translate_stream;

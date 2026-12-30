@@ -11,7 +11,9 @@
 #   mac       MAC addresses (RFC 7042's 00:00:5e:00:53:xx documentation range is fine).
 #   jwt       JSON Web Tokens.
 #   entropy   long random-looking strings outside tests: mixed-case base64-ish strings, pooltime
-#             keys (`ptk_`/`ptf_` + hex) and long hex strings next to a secret-ish word.
+#             keys (`ptk_`/`ptf_`/`ptc_` + hex) and long hex strings next to a secret-ish word.
+#   quote     in documents (`.md`, `.html`), the owner's words copied (`Owner: "make the ..."`): write
+#             what was decided, in plain words.
 #   term      the owner's private terms (machine, host, project and account names, domains): a
 #             newline-separated, case-insensitive list from $PRIVATE_TERMS (the `PRIVATE_TERMS`
 #             Actions secret in CI) or, locally, the file $POOLTIME_PRIVATE_TERMS_FILE
@@ -283,6 +285,14 @@ function check_jwt(path, line, s,    rest, m, n, seg) {
         report(path, line, "JSON Web Token (jwt)")
     }
 }
+function check_quote(path, line, s,    low) {
+    low = tolower(s)
+    gsub(/“|”/, "\"", low)   # curly quotes
+    # `Owner: "..."`, also bold or with a date, where a sentence, item or cell starts
+    if (low ~ /(^|[.(|*>-] *|the )\**owner(.s (own )?(words|ask|request|feedback|report|rule))?\**(, [0-9a-z ,-]*)?:\** *"[^" ]+ [^" ]+ [^" ]+ [^"]*"/ ||
+        low ~ /the (owner|user) (said|asked|wrote|wants|wanted)[,:]? *"[^" ]+ [^" ]+ [^"]*"/)
+        report(path, line, "the owner quoted word for word (quote)")
+}
 function check_entropy(path, line, s,    rest, t, low, secretish, n, i, seg) {
     low = tolower(s)
     secretish = low ~ /(key|token|secret|passw|bearer|credential|auth)/ &&
@@ -369,6 +379,7 @@ BEGIN {
     if (!skipped("email", rpath)) check_email(path, line, text)
     if (!skipped("mac", rpath)) check_mac(path, line, text)
     if (!skipped("jwt", rpath)) check_jwt(path, line, text)
+    if (rpath ~ /\.(md|html)$/ && !skipped("quote", rpath)) check_quote(path, line, text)
     if (!skipped("entropy", rpath)) check_entropy(path, line, text)
 }
 END {
