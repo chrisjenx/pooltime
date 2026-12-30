@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.86.0](https://github.com/chrisjenx/pooltime/compare/v1.85.1...v1.86.0) (2026-12-30)
+
+
+### Features
+
+* **app:** a question on For you and its choices share one scroll ([#622](https://github.com/chrisjenx/pooltime/issues/622)) ([658cb67](https://github.com/chrisjenx/pooltime/commit/658cb675906c5de20251da424c8b7f9049e8d63d))
+* **app:** the machines sheet shows cpu, memory and what uses them ([#641](https://github.com/chrisjenx/pooltime/issues/641)) ([b7cbb8a](https://github.com/chrisjenx/pooltime/commit/b7cbb8aca7ebc749f74c7ae1ae81c031ffb7488a))
+
+
+### Bug Fixes
+
+* **fleet:** a plan is approved or sent back from the phone app and the view again ([#620](https://github.com/chrisjenx/pooltime/issues/620)) ([998917d](https://github.com/chrisjenx/pooltime/commit/998917d9bac28a1c55994f487344d0b5301e1003))
+* **fleet:** doctor knows a Mac that starts when power is connected comes back ([#644](https://github.com/chrisjenx/pooltime/issues/644)) ([68206ca](https://github.com/chrisjenx/pooltime/commit/68206cab7a1f12feba6a9827c0dbd84c426337b8)), refs [#640](https://github.com/chrisjenx/pooltime/issues/640)
+* **view:** the machines screen says what is wrong in plain words, once, with what to do ([#625](https://github.com/chrisjenx/pooltime/issues/625)) ([9e8a146](https://github.com/chrisjenx/pooltime/commit/9e8a146dd882034e941da5f42dc2a067fe97672d))
+
 ## [1.85.1](https://github.com/chrisjenx/pooltime/compare/v1.85.0...v1.85.1) (2026-12-30)
 
 
