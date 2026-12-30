@@ -193,10 +193,19 @@ fn the_list_never_hands_a_reply_on() {
     assert!(!a.peek && a.reply.is_empty());
     let said = a.status_now(Instant::now()).unwrap();
     assert!(said.error && said.text.contains("reply"));
+    // The rest of the words, typed on without a look, still goes to it, and to nowhere else.
+    types(&mut a, " do it");
+    a.paste(" now", Instant::now());
+    for code in [KeyCode::Enter, KeyCode::Esc] {
+        assert_eq!(key(&mut a, code), Action::None);
+    }
+    assert!(!a.peek && a.input.is_empty() && a.reply.is_empty());
     a.set_snapshot(all);
     assert_eq!(on(&a), "cards");
-    key(&mut a, KeyCode::Char(' '));
-    assert_eq!(a.reply.text, "yes");
+    let later = Instant::now() + Duration::from_secs(3);
+    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+    a.handle_key(space, later);
+    assert_eq!((a.peek, a.reply.text.as_str()), (true, "yes do it now"));
 }
 
 #[test]
@@ -257,4 +266,131 @@ fn replies_go_over_to_a_newer_version() {
     assert_eq!((on(&b), b.reply.text.as_str()), ("checkout", "two"));
     go(&mut b, "cards");
     assert_eq!(b.reply.text, "one");
+}
+
+/// Not only a new list moves the cursor.
+#[test]
+fn whatever_moves_the_cursor_takes_no_reply_along() {
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    let alt_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+    type Do<'a> = &'a dyn Fn(&mut App);
+    let ways: [(&str, Do, Do); 4] = [
+        (
+            "a removal that is refused",
+            &|a| {
+                a.handle_key(ctrl_x, Instant::now());
+                a.handle_key(ctrl_x, Instant::now());
+            },
+            &|a| a.change_failed("cards"),
+        ),
+        ("a session that opens by itself", &|_| {}, &|a| {
+            a.select(&RowId::Session("search".into()));
+            a.reply_left(Instant::now());
+        }),
+        ("one that nobody told of", &|_| {}, &|a| {
+            a.select(&RowId::Session("search".into()));
+        }),
+        (
+            "a tag",
+            &|a| {
+                change(a, |s| {
+                    let can = server_capability::AUTOMATED;
+                    s.server_capabilities.push(can.into());
+                })
+            },
+            &|a| {
+                a.handle_key(alt_a, Instant::now());
+            },
+        ),
+    ];
+    for (what, before, moves) in ways {
+        let mut a = three();
+        before(&mut a);
+        let of = on(&a).to_owned();
+        types(&mut a, " yes");
+        moves(&mut a);
+        assert_ne!(on(&a), of, "{what}");
+        types(&mut a, "!");
+        assert_eq!(key(&mut a, KeyCode::Enter), Action::None, "{what}");
+        assert!(!a.peek && a.input.is_empty(), "{what}");
+        assert!(a.status_now(Instant::now()).is_some(), "{what}");
+        assert_eq!(a.replies_kept()[&of].text, "yes!", "{what}");
+    }
+}
+
+#[test]
+fn a_dismissal_that_folds_the_session_away_keeps_its_reply() {
+    let mut a = three();
+    change(&mut a, |s| {
+        s.sessions[0].info.needs_you = Some(crate::fleet::proto::NeedsYou {
+            since: NOW - 1000,
+            ..Default::default()
+        });
+        s.sessions[1].info.state = SessionState::Blocked;
+    });
+    a.select(&RowId::Session("cards".into()));
+    a.collapsed.insert(super::super::model::GroupKey::State(
+        super::super::model::Group::Working,
+    ));
+    let now = Instant::now();
+    key(&mut a, KeyCode::Char(' '));
+    a.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), now);
+    types(&mut a, "yes");
+    let sent = a.held_due(now + Duration::from_secs(60), true);
+    assert_eq!(sent.len(), 1);
+    assert_ne!(on(&a), "cards");
+    assert!(!a.peek && a.reply.is_empty());
+    assert_eq!(a.replies_kept()["cards"].text, "yes");
+}
+
+#[test]
+fn nothing_is_lost_when_no_session_is_left() {
+    let mut a = three();
+    types(&mut a, " yes");
+    let all = a.snap.clone();
+    change(&mut a, |s| s.sessions.clear());
+    assert!(!a.peek && a.status_now(Instant::now()).unwrap().error);
+    types(&mut a, "!");
+    assert!(a.input.is_empty());
+    // Back under another id.
+    a.set_snapshot(all);
+    change(&mut a, |s| s.sessions.clear());
+    a.set_snapshot({
+        let mut s = three().snap;
+        s.sessions[0].info.session_id = "cards-2".into();
+        s
+    });
+    assert_eq!(a.replies_kept()["cards-2"].text, "yes!");
+}
+
+/// What Esc took away is still its session's, and comes along to one that has nothing of its own.
+#[test]
+fn ctrl_y_brings_back_the_sessions_own() {
+    let ctrl = |a: &mut App, c| {
+        let k = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        a.handle_key(k, Instant::now());
+    };
+    let mut a = three();
+    types(&mut a, " aaa");
+    go(&mut a, "checkout");
+    types(&mut a, "bbb");
+    go(&mut a, "cards");
+    key(&mut a, KeyCode::Esc);
+    go(&mut a, "checkout");
+    go(&mut a, "cards");
+    let kept = serde_json::to_string(&a.kept()).unwrap();
+    key(&mut a, KeyCode::Char(' '));
+    ctrl(&mut a, 'y');
+    assert_eq!(a.reply.text, "aaa");
+    ctrl(&mut a, 'u');
+    go(&mut a, "search");
+    ctrl(&mut a, 'y');
+    assert_eq!(a.reply.text, "aaa");
+    // Also after a restart.
+    let mut b = three();
+    b.restore(serde_json::from_str(&kept).unwrap());
+    b.set_snapshot(a.snap.clone());
+    key(&mut b, KeyCode::Char(' '));
+    ctrl(&mut b, 'y');
+    assert_eq!((on(&b), b.reply.text.as_str()), ("cards", "aaa"));
 }

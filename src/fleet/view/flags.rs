@@ -154,6 +154,7 @@ impl App {
         if !sent.is_empty() {
             self.drop_dismissed_note();
             self.fix_selection();
+            self.reply_left(now);
         }
         out
     }

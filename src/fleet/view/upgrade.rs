@@ -269,9 +269,9 @@ pub(super) struct Kept {
     /// permission prompt: it is read anew, and what was sent isn't sent again.
     #[serde(deserialize_with = "readable")]
     pub places: HashMap<String, HashSet<String>>,
-    /// The replies that were begun, by session, with their images.
+    /// The replies that were begun, by session.
     #[serde(deserialize_with = "readable")]
-    pub replies: HashMap<String, (String, Images)>,
+    pub replies: HashMap<String, super::replies::Kept>,
 }
 
 fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
@@ -635,7 +635,13 @@ mod tests {
                 images: (vec![(1, "/tmp/a.png".into())], Vec::new()),
                 cleared: true,
                 places: HashMap::from([("s-1".into(), HashSet::from(["/x".into()]))]),
-                replies: HashMap::from([("s-1".into(), ("yes".into(), Vec::new()))]),
+                replies: HashMap::from([(
+                    "s-1".into(),
+                    crate::fleet::view::replies::Kept {
+                        text: "yes".into(),
+                        ..Default::default()
+                    },
+                )]),
             },
             presence: None,
             terminal: String::new(),

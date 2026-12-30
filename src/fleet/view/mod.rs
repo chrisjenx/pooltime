@@ -1465,6 +1465,8 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     };
     relay::debug_log(&format!("spare ready: {}", spare.is_some()));
     app.select(&RowId::session(&s.info.session_id));
+    // It may open by itself, while a reply to another is typed.
+    app.reply_left(Instant::now());
     // Say what is happening; the terminal keeps this frame up until the session has drawn.
     app.opening = Some((s.info.name.clone(), s.machine.clone()));
     term.draw(|f| {

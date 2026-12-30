@@ -1612,6 +1612,7 @@ impl App {
             }
         }
         if self.mode == ViewMode::Machines {
+            self.replies.up = None;
             self.ask_leave();
             return;
         }

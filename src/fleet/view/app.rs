@@ -1678,6 +1678,10 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
+        self.reply_left(now);
+        if self.reply_rest_paste(text, now) {
+            return Action::None;
+        }
         if self.renaming.is_none() && self.ask_paste(text, now) {
             return Action::None;
         }
@@ -1688,19 +1692,7 @@ impl App {
             }
         }
         let single_line = self.renaming.is_some() || self.finding;
-        let input = self.editing();
-        // Pasted terminal output can carry tabs and escapes that don't draw: tabs become spaces,
-        // other control characters are dropped.
-        for c in text.chars().filter(|c| *c != '\r') {
-            let c = match c {
-                '\t' => ' ',
-                '\n' if single_line => ' ',
-                '\n' => '\n',
-                c if c.is_control() => continue,
-                c => c,
-            };
-            input.insert(c);
-        }
+        self.editing().paste(text, single_line);
         Action::None
     }
 
@@ -1784,6 +1776,7 @@ impl App {
         self.pending.automated.insert(id, (tag, now));
         self.apply_pending(now);
         self.fix_selection();
+        self.reply_left(now);
         Action::Automated(s, want)
     }
 
@@ -1831,6 +1824,7 @@ impl App {
         }
         self.flag_refused(session_id);
         self.fix_selection();
+        self.reply_left(Instant::now());
     }
 
     fn toggle_collapse(&mut self) -> Action {
@@ -1900,6 +1894,7 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        self.reply_left(now);
         self.ask_before(key, now);
         let action = self.key(key, now);
         self.ask_after(key);
@@ -1909,7 +1904,7 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        if self.swallowing(&key, now) {
+        if self.swallowing(&key, now) || self.reply_rest(key, now) {
             return Action::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
