@@ -218,6 +218,20 @@ class MachinesSheetTest {
     }
 
     @Test
+    fun more_than_three_sessions_behind_one_thing_unfold() {
+        val fleet = FakeFleet.snapshot().let { f -> f.copy(sessions = (1..5).map { f.sessions[0].copy(machine = "mini-3", sessionId = "s$it", name = "Task $it") }) }
+        show(listOf(free.using(6.0, 5.0, 0.5, *(1..5).map { use("gradle daemon", 1.0, 1.0, "s$it", "tree-$it") }.toTypedArray())), ThemeMode.Dark, fleet)
+        open("usage-many")
+        detail("mini-3")
+        fun inSheet(text: String) = rule.onAllNodes(hasText(text) and hasClickAction() and hasAnyAncestor(hasTestTag(MACHINES_SHEET)))
+        inSheet("Task 3").assertCountEquals(1)
+        inSheet("Task 5").assertCountEquals(0)
+        inSheet("+ 2 more").onFirst().performScrollTo().performClick()
+        inSheet("Task 5").assertCountEquals(1)
+        inSheet("+ 2 more").assertCountEquals(0)
+    }
+
+    @Test
     @Config(fontScale = 1.8f)
     fun usage_at_a_large_font() {
         val (machines, fleet) = four()

@@ -5,6 +5,7 @@ import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.UsageGroup
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.stateGroup
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -52,7 +53,7 @@ fun cpuMeter(m: MachineInfo): Meter? {
 
 /** What runs and waits, when that is more than the machine has cores; from agents that measure no use too. */
 private fun overload(m: MachineInfo): Int? =
-    m.load.load1?.takeIf { m.online && m.load.cores > 0 && it > m.load.cores }?.roundToInt()
+    m.load.load1?.takeIf { m.online && m.load.cores > 0 && it > m.load.cores }?.let { ceil(it).toInt() }
 
 /** Just under a limit never reads as the limit. */
 private fun percent(share: Double, limit: Double): String {
@@ -96,6 +97,8 @@ data class UsageRow(
     val memBytes: Long,
     /** Why it needs a look: wasteful, nobody needs it any more. */
     val notes: List<String> = emptyList(),
+    /** Tells it from the other rows while its counts change. */
+    val id: List<String?> = emptyList(),
 )
 
 data class UsageView(
@@ -198,6 +201,7 @@ private fun row(gs: List<UsageGroup>, here: List<FleetSession>): UsageRow {
         sessions = users,
         cores = gs.sumOf { it.cores },
         memBytes = gs.sumOf { it.memBytes },
+        id = key(g),
         notes = listOfNotNull(
             gs.firstNotNullOfOrNull { it.warning },
             when {

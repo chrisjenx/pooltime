@@ -209,7 +209,7 @@ private fun MachineDetail(m: MachineInfo, sessions: List<FleetSession>, now: Lon
         if (usage != null) {
             Heading(if (usage.byMemory) "What uses memory and CPU" else "What uses CPU and memory")
             // Rows trade places as they are measured; what was unfolded stays with its row.
-            usage.rows.forEach { key(it.what, it.place) { UsageLine(it, usage.byMemory, onOpen) } }
+            usage.rows.forEach { key(it.id) { UsageLine(it, usage.byMemory, onOpen) } }
             listOfNotNull(usage.small, usage.rest).forEach { UsageLine(it, usage.byMemory, onOpen, quiet = true) }
         }
         noUsage(m)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = muted, modifier = Modifier.padding(top = Spacing.xl)) }

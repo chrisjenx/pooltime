@@ -61,6 +61,7 @@ class LoadTest {
         assertFalse(cpuMeter(machine(load = 30.0))!!.high)
         assertEquals("40% · 4.0 of 10 cores · load 30", cpuMeter(machine(load = 30.0))!!.amount)
         assertEquals(listOf("high load"), strains(machine(load = 30.0)))
+        assertEquals("40% · 4.0 of 10 cores · load 11", cpuMeter(machine(load = 10.1))!!.amount)
         // Just under a limit never reads as the limit.
         assertEquals(listOf("84%", "89%"), machine(cores = 8.46, free = 0.104).let { listOf(cpuMeter(it)!!.share, memoryMeter(it)!!.share) })
         assertFalse(memoryMeter(machine(free = 0.11))!!.high)
