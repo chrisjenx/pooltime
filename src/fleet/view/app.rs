@@ -6,15 +6,13 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 
-use super::assistant::{self, Scope};
 use super::input::Input;
 use super::model::{
     command_suggestions, entries, file_suggestions, mention_suggestions, move_landed, move_phase,
-    move_under_way, pick_repo, place_suggestions, session_repo, step_words, word_at, Entry, Filter,
-    GroupKey, Head, MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
+    move_under_way, pick_repo, session_repo, step_words, word_at, Entry, Filter, GroupKey, Head,
+    MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
 };
 use super::relay::End;
-use crate::config::{Care, Level};
 use crate::fleet::proto::{
     capability, placement_rule, server_capability, Automated, FleetSession, MachineLocation,
     Placement, SessionInfo, SessionState, Snapshot, StartOn,
@@ -120,8 +118,6 @@ pub enum Action {
     Rename(FleetSession, String),
     /// Tag the session automated (`true`) or untag it.
     Automated(FleetSession, bool),
-    /// The owner dismisses the flag the session shows ([`SessionInfo::needs_you`]).
-    DismissFlag(FleetSession),
     /// New `stateOrder` stamps, one per session.
     Reorder(Vec<(FleetSession, u64)>),
     /// Move a pinned session to this place among the pins.
@@ -134,67 +130,6 @@ pub enum Action {
     PasteImage,
     /// A clicked PR number: open it in the browser.
     OpenUrl(String),
-    /// Assistant mode: more words for a session whose item `id` is answered: a plain reply.
-    AssistantSay {
-        id: i64,
-        session_id: String,
-        text: String,
-    },
-    /// Ask the server whether it has `text` as the answer to item `id`: nobody confirmed it.
-    AssistantSettle {
-        id: i64,
-        text: String,
-    },
-    /// Assistant mode: the owner's own answer to an item; `force` sends it although the server
-    /// found the session had moved on (only after the owner confirmed).
-    AssistantAnswer {
-        id: i64,
-        text: String,
-        force: bool,
-    },
-    /// The same, an answer for each question of its dialog; `text`: all of them in words.
-    AssistantAnswers {
-        id: i64,
-        answers: Vec<crate::fleet::dialog::DialogAnswer>,
-        text: String,
-        force: bool,
-    },
-    /// The owner opened something a decision has to look at, or (`job`) saw a job's steps.
-    AssistantSaw {
-        id: i64,
-        job: bool,
-    },
-    /// Fetch what there is to look at for an item, and open it.
-    AssistantLook(Box<super::assistant::looks::LookOpen>),
-    /// Have the session of an item asked for what its question lacks, before it is answered.
-    AssistantAsk(i64),
-    /// Set (not clear) a level or a care of a project or session.
-    AssistantSetting {
-        scope: Scope,
-        level: Option<Level>,
-        care: Option<Care>,
-    },
-    AssistantPause(bool),
-    /// Take a session over (`on`) or hand it back.
-    AssistantDriving {
-        session_id: String,
-        on: bool,
-    },
-    AssistantDismiss(i64),
-    /// Open a dismissed item again (`u` right after `x`).
-    AssistantBringBack(i64),
-    /// Keep a sent reply, or call a would-reply right.
-    AssistantConfirm(i64),
-    /// Dismiss a project's level suggestion.
-    AssistantDismissSuggestion {
-        profile: String,
-        project: String,
-    },
-    AssistantUndo(i64),
-    AssistantWrong {
-        id: i64,
-        text: Option<String>,
-    },
     /// Move a session to `to`: a machine, `@remote` or `@local` (ctrl+g).
     Move {
         session: FleetSession,
@@ -261,8 +196,6 @@ pub enum Pointer {
     Row(RowId),
     /// A PR number, with its link.
     Link(String),
-    /// A row of the Assistant mode: a project, or a decision, section or session of its page.
-    Assistant(assistant::Sel),
     /// A choice under a permission prompt.
     Ask(super::allow::Choice),
     Nothing,
@@ -310,8 +243,6 @@ struct Starting {
     listed_before: HashSet<String>,
     /// What was typed, put back in the input when the start fails.
     draft: Draft,
-    /// The project whose line on its Assistant page started it: its words go back there.
-    line: Option<(String, String)>,
 }
 
 /// A prompt as typed: its text and the pasted images its `[Image #id]` tags refer to.
@@ -502,13 +433,6 @@ pub struct App {
     rename_from: String,
     pub help: bool,
     pub mode: ViewMode,
-    /// The list mode ctrl+n left for the Assistant, which ctrl+n (or ctrl+s) goes back to.
-    before_assistant: ViewMode,
-    /// The assistant's data and the Assistant mode's state; idle while the server has it off.
-    pub assistant: assistant::State,
-    /// For the tests that still run the removed Assistant's code ([`App::assistant_on`]).
-    #[cfg(test)]
-    pub(super) old_assistant: bool,
     /// What sessions told their owner, and what of it was seen here.
     pub news: super::news::Board,
     /// The news the list has on screen.
@@ -523,12 +447,6 @@ pub struct App {
     pub machines_overflow: usize,
     /// The terminal's width, which the prompt and reply wrap at; the event loop sets it.
     pub width: u16,
-    /// In tests a frame of this size is drawn before a key that may send, as the event loop does.
-    #[cfg(test)]
-    pub draws: Option<(u16, u16)>,
-    /// Items as their own route has them, where a list has less; the card's fetch gets them at once.
-    #[cfg(test)]
-    pub server: Option<std::collections::HashMap<i64, super::assistant::AItem>>,
     /// The installed pooltime, once it is newer than this one.
     pub(super) newer: Option<super::upgrade::Newer>,
     /// The header's pool line, once the pool answered.
@@ -647,10 +565,6 @@ impl App {
             rename_from: String::new(),
             help: false,
             mode: ViewMode::default(),
-            before_assistant: ViewMode::default(),
-            assistant: assistant::State::default(),
-            #[cfg(test)]
-            old_assistant: false,
             news: Default::default(),
             reading: Default::default(),
             collapsed: HashSet::from([GroupKey::State(super::model::Group::Automated)]),
@@ -660,10 +574,6 @@ impl App {
             machines_scroll: 0,
             machines_overflow: 0,
             width: 80,
-            #[cfg(test)]
-            draws: Some((120, 60)),
-            #[cfg(test)]
-            server: Some(Default::default()),
             newer: None,
             pool: None,
             local_cc: None,
@@ -907,10 +817,14 @@ impl App {
     }
 
     /// The profile a new session on `machine` (`None`: placed by the server) starts in: the
-    /// filter's (on a project's Assistant page that page's), only when the server forwards it and the machine (or, placed by the server,
+    /// filter's, only when the server forwards it and the machine (or, placed by the server,
     /// some online machine) takes a profile. `None` is the machine's default.
     fn dispatch_profile(&self, machine: Option<&str>) -> Option<String> {
-        let id = self.new_profile().filter(|_| self.server_profiles())?;
+        let id = self
+            .profile
+            .id()
+            .filter(|_| self.server_profiles())?
+            .to_owned();
         let takes = |m: &&crate::fleet::proto::MachineInfo| {
             m.capabilities.iter().any(|c| c == capability::PROFILES)
         };
@@ -985,6 +899,20 @@ impl App {
         })
     }
 
+    /// Lists came, of which the view may get only the newest: `gone` left a machine (machine, session
+    /// id), so their links have their grace from now, as those of every machine listed until now.
+    pub(super) fn sessions_passed(&self, gone: &[super::newest::Left], now: Instant) {
+        let Some(links) = &self.links else {
+            return;
+        };
+        for m in &self.snap.machines {
+            links.left(&m.name, "", now);
+        }
+        for (machine, id) in gone {
+            links.left(machine, id, now);
+        }
+    }
+
     pub fn set_snapshot(&mut self, snap: Snapshot) {
         // The cursor's job, from the snapshot it was picked in.
         self.selected_job = self
@@ -1002,7 +930,6 @@ impl App {
         let offline = std::mem::take(&mut self.snap.offline_sessions);
         self.snap.sessions.extend(offline);
         self.news.mark(&mut self.snap.sessions);
-        self.notes_seen();
         if let Some(links) = &self.links {
             links.keep(
                 self.snap
@@ -1012,21 +939,6 @@ impl App {
                 self.snap.machines.iter().map(|m| m.name.as_str()),
                 Instant::now(),
             );
-        }
-        if self.mode == ViewMode::Assistant && !self.assistant_on() {
-            // The server turned the assistant off: the mode goes with it.
-            self.mode = ViewMode::State;
-            self.drop_notice();
-            let back = self.assistant.returned_count();
-            self.assistant.reset();
-            self.assistant.leave();
-            if self.assistant.returned_count() > back {
-                self.set_status(
-                    "the assistant went off on the fleet server: your held answers were not sent",
-                    true,
-                    Instant::now(),
-                );
-            }
         }
         self.keep_starting(Instant::now());
         self.flags_seen(Instant::now());
@@ -1077,10 +989,6 @@ impl App {
     /// Keep the cursor on its row; if the row is gone, take the one now at its old position
     /// (the previous one when it was last). With no cursor yet, start on the first session.
     pub(super) fn fix_selection(&mut self) {
-        if self.mode == ViewMode::Assistant {
-            self.assistant_fix();
-            return;
-        }
         if self.mode == ViewMode::Machines {
             // No session rows: keep the cursor for coming back.
             return;
@@ -1188,26 +1096,15 @@ impl App {
     fn select_shown(&mut self, s: &FleetSession) -> bool {
         let id = RowId::Session(s.info.session_id.clone());
         self.select(&id);
-        let list = !matches!(self.mode, ViewMode::Assistant | ViewMode::Machines);
-        list && self.selected.as_ref() == Some(&id)
+        self.mode != ViewMode::Machines && self.selected.as_ref() == Some(&id)
     }
 
     pub fn set_status(&mut self, text: impl Into<String>, error: bool, now: Instant) {
-        // Newer than what the last Assistant setting did: that line steps aside.
-        self.assistant.said_yields();
         self.status = Some(Status {
             text: text.into(),
             error,
             at: now,
         });
-    }
-
-    /// A notice that is no error is about the moment it was said in: it goes at the next key in
-    /// the Assistant mode, or a click there, and with the mode. A quit that waits for its second
-    /// ctrl+c goes with it: nothing would say so any more.
-    pub(super) fn drop_notice(&mut self) {
-        self.status.take_if(|s| !s.error);
-        self.quit_armed = None;
     }
 
     pub fn status_now(&self, now: Instant) -> Option<&Status> {
@@ -1313,10 +1210,7 @@ impl App {
             .position(|s| s.client_ref == client_ref)
         {
             let (text, images) = std::mem::take(&mut self.starting[i].draft);
-            match self.starting[i].line.take() {
-                Some(key) => self.line_back(key, text, images),
-                None => self.restore_draft(text, images),
-            }
+            self.restore_draft(text, images);
         }
         self.started(client_ref, None, now);
     }
@@ -1330,7 +1224,7 @@ impl App {
             self.input.set(&text);
             return;
         }
-        let (text, images) = super::assistant::images_after(text, images, &self.input_images);
+        let (text, images) = super::images::after(text, images, &self.input_images);
         let typed = std::mem::take(&mut self.input.text);
         self.input.set(&format!("{text}\n{typed}"));
         self.input_images.extend(images);
@@ -1350,7 +1244,6 @@ impl App {
             self.refresh_starting(now);
             return;
         };
-        let line = at.and_then(|i| self.starting[i].line.take());
         let mut open = new.attach;
         if let Some(st) = at.map(|i| &mut self.starting[i]) {
             st.job = Some((new.machine.clone(), new.job_id.clone()));
@@ -1364,9 +1257,6 @@ impl App {
         // Listed already (its report beat the answer): the placeholder goes now, and the cursor
         // on it moves to the session. Otherwise that happens when a snapshot lists it.
         self.refresh_starting(now);
-        if let Some(key) = line {
-            self.line_started(&key, &new.machine);
-        }
         if open {
             self.pending_attach = Some(Awaited {
                 machine: new.machine,
@@ -1782,19 +1672,7 @@ impl App {
         if self.renaming.is_none() && self.ask_paste(text, now) {
             return Action::None;
         }
-        // In the Assistant mode it goes where the owner writes.
-        let in_assistant = self.mode == ViewMode::Assistant;
-        if in_assistant && self.renaming.is_none() {
-            if let Some(path) = image_file(text) {
-                self.assistant_image(path, now);
-                return Action::None;
-            }
-            // A paste on a card or a decision that is being read starts the writing.
-            if !self.starts_writing(now) {
-                return Action::None;
-            }
-        }
-        if self.renaming.is_none() && !self.finding && !in_assistant {
+        if self.renaming.is_none() && !self.finding {
             if let Some(path) = image_file(text) {
                 self.add_image(path, now);
                 return Action::None;
@@ -1814,18 +1692,11 @@ impl App {
             };
             input.insert(c);
         }
-        if in_assistant {
-            self.say_edited();
-        }
         Action::None
     }
 
     /// Add the image at `path` to the prompt or reply being typed as `[Image #n]`.
     pub fn add_image(&mut self, path: PathBuf, now: Instant) {
-        if self.mode == ViewMode::Assistant && self.renaming.is_none() {
-            self.assistant_image(path, now);
-            return;
-        }
         if self.renaming.is_some() || self.finding {
             self.set_status("an image can only go in a prompt or a reply", true, now);
             return;
@@ -1850,15 +1721,11 @@ impl App {
     }
 
     fn editing(&mut self) -> &mut Input {
-        let list = self.renaming.is_none() && self.mode != ViewMode::Assistant;
-        if list && matches!(self.ask_words(), Some(Some(_))) {
+        if self.renaming.is_none() && matches!(self.ask_words(), Some(Some(_))) {
             return self.ask_words().flatten().expect("just there");
         }
         if let Some((_, name)) = &mut self.renaming {
             name
-        } else if self.mode == ViewMode::Assistant {
-            // What is typed in the Assistant mode has its own place: the prompt's draft stays.
-            self.assistant.typing_mut()
         } else if self.peek {
             &mut self.reply
         } else if self.finding {
@@ -1972,26 +1839,17 @@ impl App {
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
         let action = self.mouse(kind, at, now);
         self.ask_sync();
-        if kind != MouseEventKind::Moved {
-            self.assistant_letters();
-        }
         self.opened_other(&action);
         action
     }
 
     fn mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
-        if self.mode == ViewMode::Assistant && matches!(kind, MouseEventKind::Down(_)) {
-            self.drop_notice();
-        }
         match kind {
             MouseEventKind::Moved => {
-                self.assistant.hover = None;
-                self.hover = None;
-                match at {
-                    Pointer::Row(id) => self.hover = Some(id),
-                    Pointer::Assistant(sel) => self.assistant.hover = Some(sel),
-                    _ => {}
-                }
+                self.hover = match at {
+                    Pointer::Row(id) => Some(id),
+                    _ => None,
+                };
                 Action::None
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
@@ -2003,9 +1861,7 @@ impl App {
                 if self.ask_wheel(delta) {
                     return Action::None;
                 }
-                if self.mode == ViewMode::Assistant {
-                    self.assistant_step(delta);
-                } else if self.mode == ViewMode::Machines {
+                if self.mode == ViewMode::Machines {
                     self.scroll_machines(delta);
                 } else {
                     self.step(delta);
@@ -2015,12 +1871,6 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => match at {
                 Pointer::Link(url) => Action::OpenUrl(url),
                 Pointer::Ask(choice) => self.ask_choose(choice, now),
-                Pointer::Assistant(sel) => {
-                    if self.mode == ViewMode::Assistant && self.renaming.is_none() {
-                        self.assistant_click(sel, now);
-                    }
-                    Action::None
-                }
                 // One click acts: the row under the pointer is already shaded, so a click that
                 // only selected felt lost (the owner had to double-click).
                 Pointer::Row(id) if self.renaming.is_none() => {
@@ -2041,30 +1891,12 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        #[cfg(test)]
-        self.draw_before(key, now);
         self.ask_before(key, now);
         let action = self.key(key, now);
         self.ask_after(key);
         self.ask_sync();
-        self.assistant_letters();
         self.opened_other(&action);
-        #[cfg(test)]
-        self.served();
         action
-    }
-
-    #[cfg(test)]
-    fn draw_before(&self, key: KeyEvent, now: Instant) {
-        let sends = matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'));
-        let on = sends && self.mode == ViewMode::Assistant;
-        if let Some((w, h)) = self.draws.filter(|_| on) {
-            let screen = ratatui::backend::TestBackend::new(w, h);
-            let mut term = ratatui::Terminal::new(screen).unwrap();
-            let at = self.wall_ms();
-            term.draw(|f| drop(super::ui::render(f, self, now, at)))
-                .unwrap();
-        }
     }
 
     fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
@@ -2072,13 +1904,6 @@ impl App {
             return Action::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if self.mode == ViewMode::Assistant {
-            let armed = self.quit_armed;
-            self.drop_notice();
-            if ctrl && key.code == KeyCode::Char('c') {
-                self.quit_armed = armed;
-            }
-        }
         match key.code {
             // An open picker closes first; what is typed stays.
             KeyCode::Char('c') if ctrl && self.place_pick.is_some() => {
@@ -2106,10 +1931,6 @@ impl App {
             self.place_pick_key(key, now);
             return Action::None;
         }
-        if ctrl && key.code == KeyCode::Char('n') {
-            self.toggle_assistant();
-            return Action::None;
-        }
         let peeking = self.peek;
         let action = self.key_in_view(key, now, second_esc);
         if self.peek != peeking {
@@ -2128,7 +1949,7 @@ impl App {
             };
         }
         if self.peek {
-            if let Some(a) = self.suggestion_key(key, now) {
+            if let Some(a) = self.suggestion_key(key) {
                 return a;
             }
             if let Some(a) = self.peek_key(key, now) {
@@ -2229,10 +2050,7 @@ impl App {
         if !key.modifiers.is_empty() || self.finding || self.renaming.is_some() {
             return false;
         }
-        let (input, room) = if self.mode == ViewMode::Assistant {
-            let room = self.typing_room();
-            (self.assistant.typing_mut(), room)
-        } else if self.peek {
+        let (input, room) = if self.peek {
             (
                 &mut self.reply,
                 super::ui::input_room(super::ui::peek_inner(self.width)),
@@ -2298,71 +2116,39 @@ impl App {
         if self.replying().is_some() {
             return self.reply_suggestions();
         }
-        let on_line = self.assistant.on_line();
-        if self.mode == ViewMode::Assistant && (!on_line || self.assistant.confirming()) {
-            return Vec::new();
-        }
-        let input = self.prompt();
+        let input = &self.input;
         let (start, word) = word_at(&input.text, input.cursor);
         if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
             return Vec::new();
         }
         if let Some(prefix) = word.strip_prefix('@') {
-            if on_line {
-                // The project is the page's: only where it runs can be named.
-                return place_suggestions(&self.snap, prefix);
-            }
             return mention_suggestions(&self.snap, prefix);
         }
         match word.strip_prefix('/') {
             // The prompt's first word: at the start, or after only `@machine`/`@repo` targets
             // (`@app /resume`), which are taken out of the prompt when the session starts.
-            Some(prefix) if self.only_targets_before(start) => self.line_commands(prefix),
-            // On a project's line a task's first word that is a command's name offers that one.
-            None if on_line && !word.is_empty() && self.only_targets_before(start) => {
-                let ends = (input.text.chars().nth(input.cursor)).is_none_or(char::is_whitespace);
-                let named = format!("/{word}");
-                let mut all = if ends {
-                    self.line_commands(&word)
-                } else {
-                    Vec::new()
-                };
-                all.retain(|c| c.text == named);
-                all
-            }
+            Some(prefix) if self.only_targets_before(start) => self.prompt_commands(prefix),
             _ => Vec::new(),
         }
     }
 
     /// The commands a new session has where it will run, those matching `prefix`.
-    fn line_commands(&self, prefix: &str) -> Vec<Suggestion> {
+    fn prompt_commands(&self, prefix: &str) -> Vec<Suggestion> {
         let repo = self.target().map(|(r, _)| r);
         let machine = self.placement();
         command_suggestions(
             &self.snap,
             machine.as_deref(),
             repo.as_deref(),
-            self.new_profile().as_deref(),
+            self.profile.id(),
             prefix,
         )
     }
 
-    /// What is typed to a session, and that session: in the peek box, or in the Assistant mode
-    /// under what it asked.
+    /// What is typed to a session in the peek box, and that session.
     fn replying(&self) -> Option<(&Input, &FleetSession)> {
-        if self.mode == ViewMode::Assistant {
-            let (words, id) = self.assistant.saying()?;
-            let s = self.snap.sessions.iter();
-            return Some((words, s.into_iter().find(|s| s.info.session_id == id)?));
-        }
         let s = self.selected_session().filter(|_| self.peek)?;
         Some((&self.reply, s))
-    }
-
-    /// Completions start afresh: something else is typed now.
-    pub(super) fn fresh_completions(&mut self) {
-        self.sugg_dismissed = None;
-        self.sugg_index = 0;
     }
 
     /// The reply's completions ([`Self::suggestions`]).
@@ -2415,19 +2201,6 @@ impl App {
             m.name == s.machine && m.capabilities.iter().any(|c| c == capability::LIST_FILES)
         });
         lists.then(|| (s.info.session_id.clone(), query.to_owned()))
-    }
-
-    /// What is typed to a session ([`Self::replying`]).
-    pub(super) fn typed_to_session(&self) -> Option<&Input> {
-        self.replying().map(|(words, _)| words)
-    }
-
-    /// Whether `@` lists files in what is typed to a session.
-    pub(super) fn lists_files(&self) -> bool {
-        self.replying().is_some_and(|(_, s)| {
-            let mut of = self.snap.machines.iter().filter(|m| m.name == s.machine);
-            of.any(|m| m.capabilities.iter().any(|c| c == capability::LIST_FILES))
-        })
     }
 
     /// The files answered for `query` in session `id`; until that answer is in, those of the
@@ -2490,16 +2263,13 @@ impl App {
     /// Whether the text before byte `start` of the input is empty or only `@machine`/`@repo`
     /// targets, so a word at `start` is the first word of the prompt the session gets.
     fn only_targets_before(&self, start: usize) -> bool {
-        let before = self.prompt().text.get(..start).unwrap_or_default();
-        let req = match self.line_key() {
-            Some((_, project)) => NewSession::in_project(before, &self.snap, &project),
-            None => NewSession::parse(before, &Targets::of(&self.snap)),
-        };
+        let before = self.input.text.get(..start).unwrap_or_default();
+        let req = NewSession::parse(before, &Targets::of(&self.snap));
         req.prompt.is_empty()
     }
 
     /// Keys while completions are shown: ↑/↓ pick, Tab/Enter take, Esc dismisses.
-    fn suggestion_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
+    fn suggestion_key(&mut self, key: KeyEvent) -> Option<Action> {
         let list = self.suggestions();
         if list.is_empty()
             || key
@@ -2509,9 +2279,7 @@ impl App {
             return None;
         }
         let n = list.len();
-        let input = if self.mode == ViewMode::Assistant {
-            self.assistant.typing_mut()
-        } else if self.peek {
+        let input = if self.peek {
             &mut self.reply
         } else {
             &mut self.input
@@ -2532,10 +2300,6 @@ impl App {
                 input.set(&format!("{before}{} {after}", pick.text));
                 input.cursor = before.chars().count() + pick.text.chars().count() + 1;
                 self.sugg_index = 0;
-                if self.mode == ViewMode::Assistant {
-                    self.say_edited();
-                    self.took_completion(now);
-                }
             }
             KeyCode::Esc => {
                 self.sugg_dismissed = Some(word_at(&input.text, input.cursor).1);
@@ -2550,15 +2314,12 @@ impl App {
     }
 
     fn list_key(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
-        if let Some(a) = self.suggestion_key(key, now) {
+        if let Some(a) = self.suggestion_key(key) {
             return a;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        if self.mode == ViewMode::Assistant {
-            return self.assistant_key(key, now);
-        }
         let has_text = !self.editing().is_empty();
         if !self.finding {
             if let Some(a) = self.newline_or_paste(key) {
@@ -2711,16 +2472,9 @@ impl App {
         true
     }
 
-    /// ctrl+c, as in Claude Code: clears typed text, else asks for a second press to quit. In
-    /// the Assistant mode the text is the reply being typed there (the list's draft is hidden and
-    /// left alone): ctrl+c clears it, or ends the reply or the question in hand.
+    /// ctrl+c, as in Claude Code: clears typed text, else asks for a second press to quit.
     fn interrupt(&mut self, now: Instant) -> Action {
-        if self.mode == ViewMode::Assistant {
-            if self.assistant_interrupt(now) {
-                self.quit_armed = None;
-                return Action::None;
-            }
-        } else if !self.input.is_empty() {
+        if !self.input.is_empty() {
             self.input.clear();
             self.cleared = true;
             self.quit_armed = None;
@@ -2950,36 +2704,12 @@ impl App {
 
     /// ctrl+s: the next list mode, by state → by folder → machines → by state.
     pub(super) fn switch_view(&mut self) {
-        let mode = match self.mode {
+        self.mode = match self.mode {
             ViewMode::State => ViewMode::Folder,
             ViewMode::Folder => ViewMode::Machines,
             ViewMode::Machines => ViewMode::State,
-            ViewMode::Assistant => self.before_assistant,
         };
-        self.enter_mode(mode);
-    }
-
-    /// ctrl+n: nothing, since the Assistant was removed ([`App::assistant_on`]).
-    pub(super) fn toggle_assistant(&mut self) {
-        if self.mode == ViewMode::Assistant {
-            self.enter_mode(self.before_assistant);
-        } else if self.assistant_on() {
-            self.before_assistant = self.mode;
-            self.enter_mode(ViewMode::Assistant);
-        }
-    }
-
-    fn enter_mode(&mut self, mode: ViewMode) {
-        self.mode = mode;
         self.machines_scroll = 0;
-        if self.mode == ViewMode::Assistant {
-            // Its keys are commands: a find left open would take the typing.
-            self.finding = false;
-            self.filter_text.clear();
-            self.assistant_enter();
-        } else {
-            self.assistant.leave();
-        }
         self.peek = false;
         self.renaming = None;
         self.fix_selection();
@@ -3213,8 +2943,7 @@ impl App {
         Action::None
     }
 
-    /// Start what is typed as a new session: the box's words, or on a project's Assistant page
-    /// those of its line, in that project and profile.
+    /// Start what is typed as a new session.
     pub(super) fn dispatch(&mut self, attach: bool, now: Instant) -> Action {
         let req = self.new_session();
         if req.prompt.is_empty() {
@@ -3222,14 +2951,6 @@ impl App {
             return Action::None;
         }
         let destination = self.destination();
-        let line = self.line_key();
-        if line.is_some() {
-            let named = destination.sent.as_deref().filter(|m| !m.starts_with('@'));
-            if let Some(why) = self.profile_refused(named) {
-                self.set_status(why, true, now);
-                return Action::None;
-            }
-        }
         match pick_repo(&req, &self.snap, self.here.as_ref()) {
             Ok((repo, _)) if self.lacks_repo(req.machine.as_deref(), &repo).is_some() => {
                 let why = self.lacks_repo(req.machine.as_deref(), &repo);
@@ -3237,21 +2958,10 @@ impl App {
                 Action::None
             }
             Ok((repo, subdir)) => {
-                let (draft, pasted) = match &line {
-                    Some(key) => {
-                        let images = self.assistant.line_images(key);
-                        ((self.assistant.line_take(key), images.clone()), images)
-                    }
-                    None => {
-                        let text = self.input.text.clone();
-                        self.input.clear();
-                        let images = std::mem::take(&mut self.input_images);
-                        ((text, images.clone()), images)
-                    }
-                };
-                if line.is_some() {
-                    self.line_sent(now);
-                }
+                let text = self.input.text.clone();
+                self.input.clear();
+                let pasted = std::mem::take(&mut self.input_images);
+                let draft = (text, pasted.clone());
                 self.set_status("starting…", false, now);
                 let sent = destination.sent;
                 let machine = sent.clone().filter(|m| !m.starts_with('@'));
@@ -3265,9 +2975,6 @@ impl App {
                     profile: profile.clone(),
                 };
                 self.show_starting(row, &client_ref, draft, now);
-                if let Some(st) = self.starting.last_mut() {
-                    st.line = line;
-                }
                 let images = referenced(&req.prompt, pasted);
                 Action::Dispatch {
                     repo,
@@ -3331,57 +3038,13 @@ impl App {
             open: false,
             listed_before,
             draft,
-            line: None,
         });
         self.selected = Some(RowId::session(&id));
         self.fix_selection();
     }
 
     fn new_session(&self) -> NewSession {
-        match self.line_key() {
-            Some((_, project)) => NewSession::in_project(&self.prompt().text, &self.snap, &project),
-            None => NewSession::parse(&self.input.text, &Targets::of(&self.snap)),
-        }
-    }
-
-    /// What a new session's task is typed in: the box, or on a project's page its line.
-    fn prompt(&self) -> &Input {
-        static NONE: Input = Input::EMPTY;
-        match self.line_key() {
-            Some(_) => self.line_text().unwrap_or(&NONE),
-            None => &self.input,
-        }
-    }
-
-    /// The profile a new session is for: the filter's, or on a project's page that page's.
-    fn new_profile(&self) -> Option<String> {
-        match self.line_key() {
-            Some((profile, _)) => Some(profile).filter(|p| !p.is_empty()),
-            None => self.profile.id().map(str::to_owned),
-        }
-    }
-
-    /// Why a session of the page's profile can't start (on `machine`, when one is named): it
-    /// never starts in another one instead.
-    fn profile_refused(&self, machine: Option<&str>) -> Option<String> {
-        let profile = self.new_profile()?;
-        let label = self.profile_label(&profile);
-        if self.dispatch_profile(machine).is_none() {
-            let who = match machine {
-                _ if !self.server_profiles() => "the fleet server",
-                Some(m) => m,
-                None => "no online machine",
-            };
-            let can = if who.starts_with("no ") {
-                "can"
-            } else {
-                "can't"
-            };
-            return Some(format!(
-                "{who} {can} start a session in profile {label}: update pooltime there"
-            ));
-        }
-        self.not_served(machine?, &profile)
+        NewSession::parse(&self.input.text, &Targets::of(&self.snap))
     }
 
     /// Why `machine` can't start a session in `profile`, when it says which it serves.

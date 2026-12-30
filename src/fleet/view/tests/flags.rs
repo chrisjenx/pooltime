@@ -3,11 +3,13 @@
 use super::*;
 use crate::fleet::proto::{Activity, ActivityKind, Automated, FlagSource, Moving, NeedsYou};
 use crate::fleet::view::app::Action;
+use crate::fleet::view::client::{tests::at, Client};
 use crate::fleet::view::model::{
     counts, entries, needs_input, needs_owner, section_key, still_working, Entry, Filter, Group,
     GroupKey, ViewMode,
 };
 use crate::fleet::view::ui::{AMBER, GREY, RED};
+use crate::fleet::view::{send_dismissal, Msg};
 
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
@@ -327,12 +329,8 @@ fn packing() -> Moving {
     }
 }
 
-fn dismissed_ids(actions: &[Action]) -> Vec<String> {
-    let id = |a: &Action| match a {
-        Action::DismissFlag(s) => s.info.session_id.clone(),
-        other => panic!("{other:?}"),
-    };
-    actions.iter().map(id).collect()
+fn dismissed_ids(sent: &[FleetSession]) -> Vec<String> {
+    sent.iter().map(|s| s.info.session_id.clone()).collect()
 }
 
 fn secs(n: u64) -> Duration {
@@ -1230,5 +1228,98 @@ fn a_cut_ends_at_the_note_about_a_board_rather_than_right_after_it() {
             let nothing_after = r.contains("3 questions · …") || r.contains("3 questions…");
             assert!(!nothing_after, "{mode:?}: {r}");
         }
+    }
+}
+
+/// A fleet server on loopback where machine `m1` has the working session `s1`, and a view of it.
+async fn served() -> (
+    tempfile::TempDir,
+    std::sync::Arc<crate::fleet::server::FleetState>,
+    Client,
+) {
+    use crate::fleet::proto::{MachineReport, PROTOCOL_VERSION, VERSION_HEADER};
+    use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
+    use crate::fleet::server::{router, FleetState, Settings};
+    let dir = tempfile::tempdir().unwrap();
+    let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+    let state = FleetState::new(auth, Settings::default());
+    let token = |role, name| {
+        let url = "https://fleet.example";
+        let code = (state.auth).create_join_code(role, name, JOIN_TTL, url, CodeTrust::System);
+        let code = JoinCode::decode(&code.unwrap()).unwrap().code;
+        state.auth.redeem(&code).unwrap().0
+    };
+    let (machine, view) = (token(Role::Machine, "m1"), token(Role::View, "laptop"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let router = router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let report = MachineReport {
+        machine: "m1".into(),
+        sessions: vec![SessionInfo {
+            session_id: "s1".into(),
+            name: "s1 work".into(),
+            state: SessionState::Working,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = (http.post(format!("{base}/fleet/v1/report")))
+        .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&machine)
+        .json(&report)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    (dir, state, at(base, view))
+}
+
+/// What the event loop does with a dismissal, and what comes back of it.
+async fn dismiss(view: &Client, s: &FleetSession) -> Option<Msg> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rt = tokio::runtime::Handle::current();
+    // Quitting waits for it.
+    let sent = send_dismissal(&rt.into(), view, &tx, s.clone());
+    sent.await.unwrap();
+    rx.try_recv().ok()
+}
+
+#[tokio::test]
+async fn a_dismissed_flag_is_gone_from_the_server_and_a_refusal_is_said() {
+    let (_dir, state, view) = served().await;
+    state.raise_flag("s1", "Plug in the disk", false).unwrap();
+    let mut a = App::new(Some("laptop".into()));
+    a.connected = true;
+    a.set_snapshot(view.snapshot().await.unwrap());
+    let group = |a: &App| {
+        let text = screen(a, 100, 30);
+        ["Needs input", "Working"].map(|g| text.contains(g))
+    };
+    assert_eq!(group(&a), [true, false]);
+    let now = Instant::now();
+    opt_d(&mut a, now);
+    let mut sent = a.held_due(now, true).pop().unwrap();
+    let taken = |m| matches!(m, Some(Msg::Dismissed { error: None, .. }));
+    assert!(taken(dismiss(&view, &sent).await));
+    a.set_snapshot(view.snapshot().await.unwrap());
+    assert_eq!(group(&a), [false, true]);
+    // One raised since is not the one it was for.
+    state.raise_flag("s1", "Add the key", false).unwrap();
+    assert!(taken(dismiss(&view, &sent).await));
+    a.set_snapshot(view.snapshot().await.unwrap());
+    assert_eq!(group(&a), [true, false]);
+    sent.info.session_id = "s2".into();
+    match dismiss(&view, &sent).await {
+        Some(Msg::Dismissed {
+            session_id,
+            error: Some(why),
+            ..
+        }) => {
+            assert_eq!(session_id, "s2");
+            assert!(why.contains("no machine has that session"), "{why}");
+        }
+        _ => panic!("a refusal is said"),
     }
 }

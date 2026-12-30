@@ -5290,7 +5290,6 @@ mod tests {
             same::<SinceAsked>(i, "since");
             same::<SaidAt>(i, "answered");
             same::<SaidAt>(i, "later");
-            serde_json::from_value::<crate::fleet::view::assistant::AItem>(i.clone()).unwrap();
             let brief: ItemBrief = serde_json::from_value(i["brief"].clone()).unwrap_or_default();
             for p in &brief.passages {
                 let last = p.lines.iter().rposition(|l| l.step.is_some()).unwrap();

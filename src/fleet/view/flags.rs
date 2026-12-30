@@ -1,13 +1,14 @@
 //! The flags the owner dismisses ([`crate::fleet::proto::SessionInfo::needs_you`]): held for a few
-//! seconds, as an answer in the Assistant is, so that a wrong one can be taken back, then sent.
+//! seconds, so that a wrong one can be taken back, then sent.
 
 use std::time::{Duration, Instant};
 
-use super::app::{within, Action, App, GRACE};
-use super::assistant::HOLD;
+use super::app::{within, App, GRACE};
 use super::ui::DISMISSED;
 use crate::fleet::proto::{FleetSession, NeedsYou};
 
+/// How long a dismissal can be taken back before it is sent.
+const HOLD: Duration = Duration::from_secs(5);
 /// How long after it was due a dismissal waits for its session to be listed again.
 const MISSING_FOR: Duration = Duration::from_secs(30);
 
@@ -20,8 +21,8 @@ pub(super) struct Dismissal {
 }
 
 enum Way {
-    /// It goes at `due`, or as soon as the project page it was dismissed on (`on_page`) is left.
-    Held { due: Instant, on_page: bool },
+    /// It goes at `due`.
+    Held { due: Instant },
     /// Sent then: the flag is off the list until the fleet says so too.
     Sent(Instant),
 }
@@ -36,7 +37,7 @@ pub(super) struct Dismissing {
 }
 
 /// Whether `a` and `b` are one flag, which may have come to block its session meanwhile.
-pub(super) fn same_flag(a: &NeedsYou, b: &NeedsYou) -> bool {
+fn same_flag(a: &NeedsYou, b: &NeedsYou) -> bool {
     (a.source, &a.shell_id, a.since, &a.what) == (b.source, &b.shell_id, b.since, &b.what)
 }
 
@@ -47,7 +48,7 @@ impl Dismissal {
 
     fn due(&self) -> Option<Instant> {
         match self.way {
-            Way::Held { due, .. } => Some(due),
+            Way::Held { due } => Some(due),
             Way::Sent(_) => None,
         }
     }
@@ -65,14 +66,8 @@ impl App {
         self.flag_held(&s.info.session_id, s.info.needs_you.as_ref()?)
     }
 
-    /// Dismiss `flag`: held first. `on_page`: on the open project page.
-    pub(super) fn hold_flag(
-        &mut self,
-        session_id: &str,
-        flag: &NeedsYou,
-        on_page: bool,
-        now: Instant,
-    ) {
+    /// Dismiss `flag`: held first.
+    fn hold_flag(&mut self, session_id: &str, flag: &NeedsYou, now: Instant) {
         self.take_flag_back(session_id, flag);
         let mut all = self.snap.sessions.iter();
         let s = all.find(|s| s.info.session_id == session_id);
@@ -80,14 +75,11 @@ impl App {
             session_id: session_id.to_owned(),
             name: s.map(|s| s.info.name.clone()).unwrap_or_default(),
             flag: flag.clone(),
-            way: Way::Held {
-                due: now + HOLD,
-                on_page,
-            },
+            way: Way::Held { due: now + HOLD },
         });
     }
 
-    pub(super) fn take_flag_back(&mut self, session_id: &str, flag: &NeedsYou) {
+    fn take_flag_back(&mut self, session_id: &str, flag: &NeedsYou) {
         self.dismissals.retain(|d| !d.is_of(session_id, flag));
     }
 
@@ -112,7 +104,7 @@ impl App {
             self.take_flag_back(&id, &flag);
             self.drop_dismissed_note();
         } else {
-            self.hold_flag(&id, &flag, false, now);
+            self.hold_flag(&id, &flag, now);
             if own_text {
                 self.set_status(DISMISSED, false, now);
             }
@@ -124,26 +116,18 @@ impl App {
         self.status.take_if(|s| s.text == DISMISSED);
     }
 
-    /// What was held for the owner and goes now: their answers in the Assistant and the flags
-    /// they dismissed. `all`: whatever is left of the hold (they quit, or open a session).
-    /// Called on every turn of the view's loop. A dismissal whose session isn't listed waits for
-    /// it a while ([`MISSING_FOR`]).
-    pub fn held_due(&mut self, now: Instant, all: bool) -> Vec<Action> {
-        let mut out = if all {
-            self.assistant_flush(now)
-        } else {
-            self.assistant_tick(now)
-        };
+    /// The sessions whose dismissed flag goes to the server now. `all`: whatever is left of the
+    /// hold (the owner quits, or opens a session). Called on every turn of the view's loop. A
+    /// dismissal whose session isn't listed waits for it a while ([`MISSING_FOR`]).
+    pub fn held_due(&mut self, now: Instant, all: bool) -> Vec<FleetSession> {
+        let mut out = Vec::new();
         let sessions = &self.snap.sessions;
         let listed = |d: &Dismissal| (sessions.iter()).any(|s| s.info.session_id == d.session_id);
         self.dismissals
             .retain(|d| listed(d) || d.due().is_none_or(|due| now < due + MISSING_FOR));
         let go: Vec<bool> = (self.dismissals.iter())
             .map(|d| match d.way {
-                Way::Held { .. } if !listed(d) => false,
-                Way::Held { due, on_page } => {
-                    all || now >= due || (on_page && !self.page_shows(&d.session_id, &d.flag))
-                }
+                Way::Held { due } => listed(d) && (all || now >= due),
                 Way::Sent(_) => false,
             })
             .collect();
@@ -157,7 +141,7 @@ impl App {
         for (id, flag) in &sent {
             let all = self.snap.sessions.iter_mut();
             for s in all.filter(|s| s.info.session_id == *id) {
-                out.push(Action::DismissFlag(s.clone()));
+                out.push(s.clone());
                 s.info.needs_you = None;
                 self.dismissing.push(Dismissing {
                     session_id: id.clone(),
@@ -166,7 +150,6 @@ impl App {
                     refused: None,
                 });
             }
-            self.page_dismissed(id, flag);
         }
         if !sent.is_empty() {
             self.drop_dismissed_note();

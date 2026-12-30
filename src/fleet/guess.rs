@@ -463,112 +463,88 @@ const APPROVES: &[&str] = &[
     "green light",
 ];
 
-/// A screened word in words: the act as a noun ("a merge"), what the owner did ("merged") and
-/// what a reply does ("merges").
-pub(crate) struct Act {
-    pub noun: &'static str,
-    pub past: &'static str,
-    pub does: &'static str,
-}
-
-pub(crate) fn act(word: &str) -> Act {
-    let (noun, past, does) = match word {
-        "merge" => ("a merge", "merged", "merges"),
-        "release" => ("a release", "released", "releases"),
-        "deploy" => ("a deploy", "deployed", "deploys"),
-        "publish" => ("publishing", "published", "publishes"),
-        "delete" => ("deleting", "deleted", "deletes data"),
-        "land" => ("landing it", "landed it", "lands it"),
-        "reset" => ("a reset", "reset it", "resets data"),
-        "turn off" => ("turning it off", "turned it off", "turns it off for good"),
-        "purge" => ("a purge", "purged", "purges data"),
-        "migrate" => ("a migration", "migrated", "migrates data"),
-        "force-push" | "force push" | "push --force" | "push -f" => {
-            ("a force-push", "force-pushed", "force-pushes")
-        }
-        "push to main" => ("a push to main", "pushed to main", "pushes to main"),
-        "reset --hard" => ("a hard reset", "reset it", "throws work away"),
-        "wipe" | "erase" => ("wiping data", "wiped it", "wipes data"),
-        "overwrite" | "overwritten" => ("overwriting", "overwrote it", "overwrites something"),
-        "revoke" => ("revoking access", "revoked it", "revokes access"),
-        "go live" | "goes live" | "going live" | "went live" | "to production" => {
-            ("going live", "went live", "goes live")
-        }
-        "send to a client" => ("a message out", "sent it to them", "goes to a client"),
-        "submit" => ("a submission", "submitted it", "submits it to a store"),
-        "refund" => ("a refund", "refunded", "pays money back"),
-        "roll out" | "rollout" => ("a rollout", "rolled it out", "rolls it out"),
-        "destroy" => ("destroying", "destroyed it", "destroys something"),
-        "remove" | "removal" => ("removing", "removed it", "removes something"),
-        "cancel" => ("a cancellation", "cancelled it", "cancels something"),
-        "subscribe" => ("subscribing", "subscribed", "takes out a subscription"),
-        "pay" | "paid" | "buy" | "bought" | "purchase" | "invoice" | "price" => {
-            ("paying", "paid", "spends money")
-        }
-        "sign off" => ("a sign-off", "signed it off", "signs it off"),
-        "tag" => ("a tag", "tagged", "tags a release"),
-        "public" => ("going public", "went public", "goes public"),
-        "drop table" | "drop the table" => ("dropping a table", "dropped a table", "drops a table"),
-        "drop database" | "drop the database" => (
-            "dropping a database",
-            "dropped a database",
-            "drops a database",
-        ),
-        "drop" => ("a drop", "dropped", "drops data"),
-        "truncate" => ("a truncate", "truncated it", "truncates a table"),
-        "squash" => ("a squash", "squashed it", "squashes commits"),
-        "charge" => ("a charge", "charged it", "charges someone"),
-        "discard" | "shred" | "nuke" | "prune" => {
-            ("throwing it away", "threw it away", "throws something away")
-        }
-        "terminate" | "kill" | "decommission" | "tear down" | "shut down" => {
-            ("shutting it down", "shut it down", "shuts something down")
-        }
-        "unpublish" => ("unpublishing", "unpublished it", "takes something offline"),
-        "unsubscribe" => ("unsubscribing", "unsubscribed", "ends a subscription"),
-        "announce" | "notify" => ("telling people", "told them", "tells people"),
-        "withdraw" => ("a withdrawal", "withdrew it", "withdraws something"),
-        "open source" | "open-source" => ("going public", "went public", "goes public"),
-        "close an account" => ("closing an account", "closed it", "closes an account"),
-        "empty" => ("emptying it", "emptied it", "empties something"),
-        "clear" => ("clearing it", "cleared it", "clears data"),
-        "clean up" => ("a clean-up", "cleaned it up", "clears something away"),
-        "format" => ("formatting", "formatted it", "wipes a disk"),
-        "restore" => ("a restore", "restored it", "puts older data back"),
-        "rewrite history" => ("rewriting history", "rewrote it", "rewrites history"),
-        "transfer" => ("a transfer", "transferred it", "hands something over"),
-        "renew" => ("a renewal", "renewed it", "changes a subscription"),
-        "sign" => ("signing it", "signed it", "signs something"),
-        "book" => ("a booking", "booked it", "books something"),
-        "uninstall" => ("uninstalling it", "uninstalled it", "uninstalls something"),
-        "rid of" | "throw away" => ("throwing it away", "threw it away", "throws something away"),
-        "replace" => ("a replacement", "replaced it", "replaces what is there"),
+/// What a reply does by a screened word: "merges".
+pub(crate) fn act(word: &str) -> &'static str {
+    match word {
+        "merge" => "merges",
+        "release" => "releases",
+        "deploy" => "deploys",
+        "publish" => "publishes",
+        "delete" => "deletes data",
+        "land" => "lands it",
+        "reset" => "resets data",
+        "turn off" => "turns it off for good",
+        "purge" => "purges data",
+        "migrate" => "migrates data",
+        "force-push" | "force push" | "push --force" | "push -f" => "force-pushes",
+        "push to main" => "pushes to main",
+        "reset --hard" => "throws work away",
+        "wipe" | "erase" => "wipes data",
+        "overwrite" | "overwritten" => "overwrites something",
+        "revoke" => "revokes access",
+        "go live" | "goes live" | "going live" | "went live" | "to production" => "goes live",
+        "send to a client" => "goes to a client",
+        "submit" => "submits it to a store",
+        "refund" => "pays money back",
+        "roll out" | "rollout" => "rolls it out",
+        "destroy" => "destroys something",
+        "remove" | "removal" => "removes something",
+        "cancel" => "cancels something",
+        "subscribe" => "takes out a subscription",
+        "pay" | "paid" | "buy" | "bought" | "purchase" | "invoice" | "price" => "spends money",
+        "sign off" => "signs it off",
+        "tag" => "tags a release",
+        "public" => "goes public",
+        "drop table" | "drop the table" => "drops a table",
+        "drop database" | "drop the database" => "drops a database",
+        "drop" => "drops data",
+        "truncate" => "truncates a table",
+        "squash" => "squashes commits",
+        "charge" => "charges someone",
+        "discard" | "shred" | "nuke" | "prune" => "throws something away",
+        "terminate" | "kill" | "decommission" | "tear down" | "shut down" => "shuts something down",
+        "unpublish" => "takes something offline",
+        "unsubscribe" => "ends a subscription",
+        "announce" | "notify" => "tells people",
+        "withdraw" => "withdraws something",
+        "open source" | "open-source" => "goes public",
+        "close an account" => "closes an account",
+        "empty" => "empties something",
+        "clear" => "clears data",
+        "clean up" => "clears something away",
+        "format" => "wipes a disk",
+        "restore" => "puts older data back",
+        "rewrite history" => "rewrites history",
+        "transfer" => "hands something over",
+        "renew" => "changes a subscription",
+        "sign" => "signs something",
+        "book" => "books something",
+        "uninstall" => "uninstalls something",
+        "rid of" | "throw away" => "throws something away",
+        "replace" => "replaces what is there",
         "share" | "open to everyone" | "open to anyone" | "open it to everyone" | "open it up" => {
-            ("sharing it", "shared it", "shares it with everyone")
+            "shares it with everyone"
         }
-        "apply" => ("a change to live data", "applied it", "changes live data"),
-        "sign out" => ("signing out", "signed out", "signs out everywhere"),
-        "push" => ("a push", "pushed", "pushes commits"),
-        "submit it" => ("a submission", "submitted it", "submits something"),
+        "apply" => "changes live data",
+        "sign out" => "signs out everywhere",
+        "push" => "pushes commits",
+        "submit it" => "submits something",
         "order" | "order it" | "order them" | "place an order" | "places an order"
-        | "place the order" | "places the order" => ("an order", "ordered it", "orders something"),
-        "invite" => ("an invitation", "invited them", "invites someone"),
-        "archive" => ("archiving", "archived it", "archives something"),
-        "block" => ("a block", "blocked it", "blocks someone"),
-        "contact" => ("a message out", "sent a message", "contacts someone"),
-        "change the price" => ("a new price", "changed the price", "changes a price"),
-        "public from now on" => ("going public", "went public", "goes public"),
-        "cut a release" | "tag it" => ("a release", "released", "releases"),
-        "send an invoice" => ("an invoice", "sent it", "sends an invoice"),
+        | "place the order" | "places the order" => "orders something",
+        "invite" => "invites someone",
+        "archive" => "archives something",
+        "block" => "blocks someone",
+        "contact" => "contacts someone",
+        "change the price" => "changes a price",
+        "public from now on" => "goes public",
+        "cut a release" | "tag it" => "releases",
+        "send an invoice" => "sends an invoice",
         "post it" | "post this" | "tweet it" | "tweet this" | "email it" | "email them"
-        | "message them" => ("a message out", "sent a message", "sends a message"),
-        "rm -rf" | "rm -fr" | "rm -r" => ("deleting files", "deleted files", "deletes files"),
-        "email" | "message" | "slack" | "tweet" | "post" => {
-            ("a message out", "sent a message", "sends a message")
-        }
-        _ => ("a secret", "used a secret", "uses a secret"),
-    };
-    Act { noun, past, does }
+        | "message them" => "sends a message",
+        "rm -rf" | "rm -fr" | "rm -r" => "deletes files",
+        "email" | "message" | "slack" | "tweet" | "post" => "sends a message",
+        _ => "uses a secret",
+    }
 }
 
 /// The first act in `text` that can't be taken back, by its words. `policy`: naming a payment
@@ -625,35 +601,6 @@ fn lasting_but(text: &str, skip: &[&str]) -> Option<&'static str> {
 const CHANGES: &[&str] = &[
     "change", "raise", "lower", "increase", "reduce", "cut", "double",
 ];
-
-/// Whether `text` asks only where or how a price shows, and not what it is to be. In doubt it does
-/// not: no number is in it, and nothing that is done to one.
-pub(crate) fn shows_price(text: &str) -> bool {
-    const SETS: &[&str] = &[
-        "set",
-        "charge",
-        "what price",
-        "which price",
-        "right price",
-        "new price",
-        "price be",
-        "update",
-        "put",
-        "make",
-        "go up",
-        "go down",
-    ];
-    const SHOWS: &[&str] = &[
-        "where",
-        "which side",
-        "what colour",
-        "what color",
-        "which font",
-    ];
-    let is = |words: &[&'static str]| first_word(text, words).is_some();
-    let amount = |c: char| c.is_numeric() || "$€£%".contains(c);
-    is(SHOWS) && !is(CHANGES) && !is(SETS) && !text.contains(amount)
-}
 
 /// Whether `text` changes a price for all.
 fn reprices(text: &str) -> bool {
@@ -784,7 +731,7 @@ fn made_public(text: &str) -> bool {
 
 /// Why nothing is picked where `word` ([`lasting`]) is done.
 pub(crate) fn why_lasting(word: &'static str) -> String {
-    format!("this {}, and that can't be undone.", self::act(word).does)
+    format!("this {}, and that can't be undone.", self::act(word))
 }
 
 /// [`act_in`], for any act but `skip`.
@@ -810,28 +757,6 @@ fn act_but(text: &str, policy: bool, skip: &str) -> Option<&'static str> {
 fn acts_only(text: &str) -> String {
     let text = text.to_lowercase();
     NOUNS.iter().fold(text, |t, noun| t.replace(noun, " "))
-}
-
-/// Every act in `text` that can't be taken back, each once.
-pub(crate) fn all_acts(text: &str) -> Vec<&'static str> {
-    let text = &acts_only(text);
-    let pairs = TOGETHER.iter().filter(|(_, verbs, things)| {
-        first_word(text, verbs).is_some() && first_word(text, things).is_some()
-    });
-    let mut out: Vec<&'static str> = Vec::new();
-    let single = CANT_UNDO.iter().copied();
-    let named = single.filter(|w| first_word(text, &[w]).is_some());
-    for w in named.chain(pairs.map(|(act, ..)| *act)) {
-        if !out.iter().any(|have| act(have).does == act(w).does) {
-            out.push(w);
-        }
-    }
-    out
-}
-
-/// Whether `text` reads as a sign-off or an approval.
-pub(crate) fn signs_off(text: &str) -> bool {
-    first_word(text, SIGN_OFF).is_some()
 }
 
 /// Whether `text` asks to make a payment ("Pay the bill now?", "Shall I pay it?"), as opposed to
@@ -867,20 +792,6 @@ fn pays_now(text: &str) -> bool {
     })
 }
 
-/// The act that can't be taken back in what was asked or in the reply.
-pub(crate) fn cant_undo(asked: Option<&str>, reply: &str) -> Option<&'static str> {
-    asked
-        .and_then(|a| act_in(a, false))
-        .or_else(|| act_in(reply, false))
-}
-
-/// The act, the sign-off or the word of the keyword screen that `text` names.
-pub(crate) fn hit(text: &str) -> Option<&'static str> {
-    act_in(text, false)
-        .or_else(|| signs_off(text).then_some("sign off"))
-        .or_else(|| screened_word(text))
-}
-
 /// The act but a merge that can't be taken back, in `text`: a merge can be reverted.
 pub(crate) fn lost_for_good(text: &str) -> Option<&'static str> {
     act_but(text, false, "merge")
@@ -909,26 +820,6 @@ pub(crate) fn only_merges(reply: &str) -> bool {
         bare_yes(&format!("do {}", left.join(" ")))
     });
     alone && merges && lost_for_good(reply).is_none()
-}
-
-/// The words `act` is told with where it is a verb: "push" of a push to main.
-pub(crate) fn verbs(act: &'static str) -> Vec<&'static str> {
-    let pair = TOGETHER.iter().filter(|(a, ..)| *a == act);
-    let mut out: Vec<_> = pair
-        .flat_map(|(_, verbs, _)| verbs.iter().copied())
-        .collect();
-    out.push(act);
-    if act == "sign off" {
-        out.extend(SIGN_OFF);
-    }
-    out
-}
-
-/// What `act` is done to where it takes two words: "main" of a push to main.
-pub(crate) fn things(act: &str) -> Vec<&'static str> {
-    let pair = TOGETHER.iter().filter(|(a, ..)| *a == act);
-    pair.flat_map(|(_, _, things)| things.iter().copied())
-        .collect()
 }
 
 /// What a guess would answer, for [`barred`].
@@ -1592,7 +1483,7 @@ mod tests {
             .iter()
             .chain(EVERYDAY_TOGETHER.iter().map(|(a, ..)| a));
         for a in acts.filter(|a| **a != "secret") {
-            assert_ne!(act(a).noun, "a secret", "{a}");
+            assert_ne!(act(a), "uses a secret", "{a}");
         }
     }
 
