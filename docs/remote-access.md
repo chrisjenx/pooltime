@@ -581,7 +581,10 @@ pooltime keys list                                                    # last use
 pooltime keys remove ci-app                                           # stops working at once
 ```
 
-The dashboard's **Keys** view does the same. The key is shown once: pooltime keeps only its hash
+These run on the pool's machine, on one that
+[manages it](#manage-a-pool-on-another-machine), and on a fleet machine whose Claude Code uses the
+fleet server's pool and that has an admin view of that server. The dashboard's **Keys** view does the
+same. The key is shown once: pooltime keeps only its hash
 (`~/.pooltime/client-keys.json`). In the journal its requests are the client `key:ci-app`.
 
 The client reaches the pool through the fleet server's public URL, over TLS, at
@@ -609,6 +612,8 @@ In GitHub Actions, with `anthropics/claude-code-action`:
   leaked key: remove it first.
 - Whoever holds a key can spend the pool's quota from anywhere the fleet server is reachable. A
   workflow that runs code from forks must not get it.
+- The keys live with the pool: moving it to another host without `client-keys.json` ends them. A
+  standalone `pooltime server run` takes the keys of the pool that shares its pooltime home only.
 - A client that gets `401` with "unknown or was removed" has a wrong or removed key. A rejected key
   belongs to no name, so it doesn't show in `keys list`.
 

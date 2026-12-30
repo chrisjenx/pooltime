@@ -106,6 +106,9 @@ impl Rig {
             None => r,
         };
         let r = r.send().await.unwrap();
+        if key.is_some_and(|k| k.starts_with("ptc_")) {
+            assert!(!r.headers().contains_key("x-pool-account"));
+        }
         (r.status().as_u16(), r.text().await.unwrap())
     }
 
@@ -237,7 +240,7 @@ async fn a_client_key_opens_nothing_but_inference() {
         assert!(!resp.status().is_success(), "{path}");
     }
     // Paths beside the inference ones are refused on the relay with a live key too.
-    for path in ["/api/v1/keys", "/mcp", "/v1/%2e%2e/api/v1/keys"] {
+    for path in ["/api/v1/keys", "/mcp", "/health", "/v1/%2e%2e/api/v1/keys"] {
         let resp = http
             .get(format!("{}{path}", r.relay))
             .bearer_auth(&key)
@@ -321,4 +324,53 @@ async fn a_new_key_of_an_old_name_starts_from_nothing() {
         .api("GET", "/api/v1/requests?client=key:other", None)
         .await;
     assert_eq!(v["requests"], json!([]));
+}
+
+/// An admin view manages the keys through the fleet server (what `pooltime keys` does on a machine
+/// that only has a view); a plain view and a machine don't.
+#[tokio::test]
+async fn an_admin_view_manages_keys_through_the_fleet_server() {
+    use pooltime::cli::client::Client;
+    use pooltime::fleet::server::auth::{CodeTrust, JoinCode, Role, JOIN_TTL};
+    let r = rig(None).await;
+    let server = r.relay.trim_end_matches("/fleet/v1/inference");
+    let auth = &r.srv.app.fleet.as_ref().unwrap().auth;
+    let token = |role, name: &str| {
+        let code = auth
+            .create_join_code(role, name, JOIN_TTL, server, CodeTrust::Pinned("00"))
+            .unwrap();
+        auth.redeem(&JoinCode::decode(&code).unwrap().code)
+            .unwrap()
+            .0
+    };
+    let admin = Client::via_fleet(server, r.tls.clone(), token(Role::Admin, "me"));
+    let made = admin
+        .post("/api/v1/keys", json!({"name": "ci"}))
+        .await
+        .unwrap();
+    let key = made["key"].as_str().unwrap().to_string();
+    r.replies(1);
+    assert_eq!(r.message(true, Some(&key), false).await.0, 200);
+    let listed = admin.get("/api/v1/keys").await.unwrap();
+    assert_eq!(listed["keys"][0]["name"], "ci");
+    for (role, name) in [(Role::View, "tv"), (Role::Machine, "mini")] {
+        let other = Client::via_fleet(server, r.tls.clone(), token(role, name));
+        assert!(other.get("/api/v1/keys").await.is_err(), "{name}");
+        assert!(other.delete("/api/v1/keys/ci").await.is_err(), "{name}");
+    }
+    // Beside a machine's own token a client key is only passed on, and that token never is.
+    r.replies(1);
+    let both = r
+        .tls
+        .post(format!("{}/v1/messages", r.relay))
+        .bearer_auth(token(Role::Machine, "mini-2"))
+        .header("x-api-key", &key)
+        .json(&json!({"model": "claude-sonnet-4-5", "max_tokens": 8,
+                      "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(both.status(), 200);
+    admin.delete("/api/v1/keys/ci").await.unwrap();
+    assert_eq!(r.message(true, Some(&key), false).await.0, 401);
 }

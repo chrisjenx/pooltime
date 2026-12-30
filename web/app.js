@@ -698,6 +698,7 @@
   async function loadJournal() {
     if (!manage || (ui.view !== "requests" && ui.view !== "events")) return;
     const j = ui.journal;
+    const { client, errorsOnly } = j;
     try {
       if (ui.view === "requests") {
         const [reqs, stats] = await Promise.all([
@@ -705,6 +706,7 @@
             (j.client ? "&client=" + encodeURIComponent(j.client) : "")),
           api("GET", "/api/v1/stats"),
         ]);
+        if (j.client !== client || j.errorsOnly !== errorsOnly) return; // another filter by now
         j.requests = reqs.requests || [];
         j.stats = stats;
       } else {
@@ -754,12 +756,16 @@
   // Also for the Requests view: its client filter offers the keys.
   async function loadKeys(force) {
     const k = ui.keys;
+    const seq = k.seq = (k.seq || 0) + (force ? 1 : 0);
     if (!manage || (ui.view !== "keys" && ui.view !== "requests")) return;
     if (!force && k.doc && Date.now() - k.at < KEYS_MS) return;
     try {
-      k.doc = await api("GET", "/api/v1/keys");
+      const doc = await api("GET", "/api/v1/keys");
+      if (seq !== k.seq) return; // asked before a key was added or removed
+      k.doc = doc;
       k.error = null;
     } catch (e) {
+      if (seq !== k.seq) return;
       k.error = e.message;
     }
     k.at = Date.now();
@@ -1186,7 +1192,7 @@
           ? h("table", null,
             h("thead", null, h("tr", null, ["Time", "Model", "Outcome", "Status", "Account", "Attempts", "TTFB", "Total", "Reason"].map((t) => h("th", { text: t })))),
             h("tbody", null, rows))
-          : h("p", { class: "empty", text: j.requests ? "No requests recorded." : "Loading…" }));
+          : h("p", { class: "empty", text: !j.requests ? "Loading…" : j.client || j.errorsOnly ? "No requests match." : "No requests recorded." }));
 
       const s = st.storage || {};
       const kv = (k, v) => [h("dt", { text: k }), h("dd", null, v)];
@@ -1310,7 +1316,8 @@
         kv("24 hours", totals(day, true)),
         kv("7 days", totals(week, false)),
         kv("Created", rel(k.created_at) + " (" + clock(k.created_at) + ")")),
-      k.last_used ? null : h("p", { class: "dim small", text: "If the client already ran, check its base URL and that its secret holds the whole key." }),
+      // Not on a key just made: nothing had time to use it.
+      k.last_used || now() - Date.parse(k.created_at) < 600000 ? null : h("p", { class: "dim small", text: "If the client already ran, check its base URL and that its secret holds the whole key." }),
       asking ? h("p", { class: "bad-text", text: "Remove " + k.name + "? " + (k.last_used
         ? "It was last used " + rel(k.last_used) + ". Whatever uses it stops working at once, and this cannot be undone."
         : "No use of it is recorded. This cannot be undone.") }) : null,
@@ -1326,21 +1333,22 @@
   // repaints off while focused, so selecting it by hand works too.
   function createdKey(c) {
     const copied = ui.keys.copied;
-    const field = (label, value) => h("input", { class: "mono grow", readonly: true, value, "aria-label": label,
-      onfocus: (ev) => ev.target.select() });
-    const keyField = field("the new key", c.key);
-    const urlField = c.base_url ? field("base URL", c.base_url) : null;
+    // Copied by hand counts too; no repaint, which would lose the selection.
+    const field = (label, value, oncopy) => h("input", { class: "mono grow", readonly: true, value, "aria-label": label,
+      onfocus: (ev) => ev.target.select(), oncopy });
+    const keyField = field("the new key", c.key, () => { ui.keys.copied = true; });
+    const urlField = c.base_url ? field("base URL", c.base_url, () => {}) : null;
     return h("div", { class: "panel" },
       h("h2", { text: "Copy the key for " + c.name + " now" }),
       h("p", { class: "warn-text", text: "It is shown only this once: pooltime keeps a hash, not the key." }),
       h("div", { class: "inline" }, h("label", { class: "field", text: "Key" }), keyField,
         h("button", { type: "button", class: "small", onclick: async () => {
-          if (await copyFrom(keyField, "keys:copy")) ui.keys.copied = true;
-          paintView();
+          if (await copyFrom(keyField, "keys:copy")) { ui.keys.copied = true; paintView(); }
         } }, "Copy key"), msgEl("keys:copy")),
       h("div", { class: "inline" }, h("label", { class: "field", text: "Base URL" }),
-        urlField || h("span", { class: "dim", text: "This pool knows no public address with a trusted certificate (see pooltime server join-url). On its own machine, use its own URL." }),
-        urlField ? h("button", { type: "button", class: "small ghost", onclick: async () => { await copyFrom(urlField, "keys:copyurl"); paintView(); } }, "Copy") : null,
+        urlField || h("span", { class: "dim grow" }, "Not known: this pool has no public address with a trusted certificate, so a client outside its network can't reach it yet (see ",
+          h("code", { text: "pooltime server join-url" }), "). Once it has one, it is ", h("code", { text: "https://<fleet server>/fleet/v1/inference" }), "."),
+        urlField ? h("button", { type: "button", class: "small ghost", onclick: async () => { if (await copyFrom(urlField, "keys:copyurl")) paintView(); } }, "Copy") : null,
         msgEl("keys:copyurl")),
       h("p", { class: "section-note" }, "Give the client both: ", h("code", { text: "ANTHROPIC_BASE_URL" }), " (the base URL) and ",
         h("code", { text: "ANTHROPIC_API_KEY" }), " (the key). In GitHub Actions, save the key as a secret and pass it to claude-code-action as ",
@@ -1586,7 +1594,12 @@
       try { done = document.execCommand("copy"); } catch (_) { /* said below */ }
       if (done) input.blur();
     }
-    setMsg(msg, done, done ? "Copied" : "Could not copy: select it and copy it by hand");
+    // Not copied: it stays selected (no repaint), to copy by hand.
+    if (done) setMsg(msg, true, "Copied");
+    else {
+      const said = input.parentElement.querySelector(".msg");
+      if (said) { said.textContent = "Could not copy: it is selected, copy it by hand"; said.className = "msg err"; }
+    }
     return done;
   }
   async function addKey() {
@@ -1596,6 +1609,8 @@
     if (!name) return refuse("enter a name");
     if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) return refuse("Use 1 to 64 letters, digits, - _ or .");
     if (ui.keys.created && !ui.keys.copied) return refuse("Copy the key for " + ui.keys.created.name + " first, or hide it");
+    if (ui.keys.adding) return;
+    ui.keys.adding = true;
     try {
       const made = await api("POST", "/api/v1/keys", { name });
       ui.keys.created = made;
@@ -1604,6 +1619,8 @@
       delete ui.msgs[at];
     } catch (e) {
       return refuse(e.status === 409 ? "A key named " + name + " exists. Pick another name, or remove it first." : e.message);
+    } finally {
+      ui.keys.adding = false;
     }
     await loadKeys(true);
     await refresh();
@@ -1790,6 +1807,10 @@
     $("relogin-bind").addEventListener("click", () => relogin.bind());
     $("relogin-next").addEventListener("click", () => { relogin.index++; relogin.begin(); });
     $("relogin-code").addEventListener("submit", (ev) => { ev.preventDefault(); relogin.submitCode($("relogin-code-input").value); });
+    // A key that was not copied is lost with the page.
+    window.addEventListener("beforeunload", (ev) => {
+      if (ui.keys.created && !ui.keys.copied) { ev.preventDefault(); ev.returnValue = ""; }
+    });
     window.addEventListener("hashchange", route);
     route();
     poll();

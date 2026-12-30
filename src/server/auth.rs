@@ -83,7 +83,10 @@ pub async fn require_proxy_key(
             Some(name) => {
                 let client = crate::client_keys::client_of(&name);
                 req.extensions_mut().insert(FleetClient(client));
-                next.run(req).await
+                let mut resp = next.run(req).await;
+                // Its logs are somebody else's: they don't learn the accounts' names.
+                resp.headers_mut().remove("x-pool-account");
+                resp
             }
             None => client_key_refused(),
         };

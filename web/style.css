@@ -105,7 +105,7 @@ button:hover { filter: brightness(1.08); }
 button:disabled { opacity: 0.5; cursor: default; filter: none; }
 button.ghost { background: transparent; color: var(--text); border-color: var(--line); }
 button.danger { background: var(--bad); border-color: var(--bad); }
-input.grow { flex: 1; min-width: 0; }
+.inline .grow { flex: 1; min-width: 0; }
 .inline label.field { width: 72px; color: var(--muted); }
 button.small { padding: 2px 9px; font-size: 12.5px; }
 

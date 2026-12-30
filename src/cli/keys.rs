@@ -41,7 +41,7 @@ pub enum KeysCmd {
 }
 
 pub async fn run(paths: &Paths, cmd: KeysCmd) -> anyhow::Result<i32> {
-    let c = client::require(paths).await?;
+    let c = client::find_for_keys(paths).await?;
     c.check_manage().await?;
     match cmd {
         KeysCmd::Add { name } => {

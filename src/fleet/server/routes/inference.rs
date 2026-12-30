@@ -79,17 +79,18 @@ async fn relay(
     Path(rest): Path<String>,
     req: Request,
 ) -> Result<Response, ApiError> {
-    let by_client_key = match presented_client_key(req.headers()) {
-        Some(key) => {
+    // A machine's own token first: its Claude Code may present a client key of its own.
+    let client_key = match authorize(&state, req.headers(), Role::Machine) {
+        Ok(_) => None,
+        Err(refused) => {
+            let Some(key) = presented_client_key(req.headers()).map(str::to_owned) else {
+                return Err(refused);
+            };
             let home = state.settings.keys_home.as_deref();
-            if home.and_then(|h| client_keys::owner(h, key)).is_none() {
+            if home.and_then(|h| client_keys::owner(h, &key)).is_none() {
                 return Ok(client_key_refused());
             }
-            true
-        }
-        None => {
-            authorize(&state, req.headers(), Role::Machine)?;
-            false
+            Some(key)
         }
     };
     let in_process = state.pool.get();
@@ -120,7 +121,9 @@ async fn relay(
         .strip_prefix(INFERENCE_PATH)
         .and_then(|p| p.strip_prefix('/'))
         .unwrap_or_default();
-    if raw != rest || !relay_allowed(req.method(), &rest) {
+    // The pool's health (its accounts, version) is for machines.
+    let open = relay_allowed(req.method(), &rest) && !(client_key.is_some() && rest == "health");
+    if raw != rest || !open {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             format!("{} /{raw} is not relayed to the pool", req.method()),
@@ -129,12 +132,19 @@ async fn relay(
     let query_str = req.uri().query().map(str::to_owned);
     let (parts, body) = req.into_parts();
     let mut headers = parts.headers;
-    // The fleet's own headers stay here. A client key is the pool's to check again.
+    // The fleet's own headers stay here. A client key goes on alone, for the pool to check again.
+    headers.remove(header::AUTHORIZATION);
     let client_auth = headers.remove(CLIENT_AUTH_HEADER);
-    if !by_client_key {
-        headers.remove(header::AUTHORIZATION);
-        if let Some(client) = client_auth {
-            headers.insert(header::AUTHORIZATION, client);
+    match client_key {
+        Some(key) => {
+            let key = HeaderValue::from_str(&key)
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "bad key"))?;
+            headers.insert("x-api-key", key);
+        }
+        None => {
+            if let Some(client) = client_auth {
+                headers.insert(header::AUTHORIZATION, client);
+            }
         }
     }
     headers.remove(VERSION_HEADER);
