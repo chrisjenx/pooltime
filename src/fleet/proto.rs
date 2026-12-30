@@ -1399,6 +1399,37 @@ pub struct MachineReport {
     /// from older agents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh_open: Option<u32>,
+    /// What came of its last restart, while that is worth a look. `None` from older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart: Option<RestartResult>,
+}
+
+/// What a machine's last restart came to for the sessions it cut off.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RestartResult {
+    /// When the machine was back (Unix ms).
+    pub at: u64,
+    /// The machine itself went down; false: it stayed up, and only its sessions' processes ended.
+    pub rebooted: bool,
+    /// How many sessions resumed, and how many are still to.
+    pub resumed: u32,
+    pub to_come: u32,
+    /// Those that did not, and won't by themselves.
+    pub failed: Vec<NotResumed>,
+}
+
+/// A session that did not resume after a restart.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotResumed {
+    pub session_id: String,
+    pub name: String,
+    /// `its folder is gone`
+    pub why: String,
+    /// What its user can do: `remove it`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// [`PeerEntry::status`] of a background session that has no process now: a message wakes it.
@@ -1558,6 +1589,9 @@ pub struct MachineInfo {
     /// [`MachineReport::ssh_open`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_open: Option<u32>,
+    /// [`MachineReport::restart`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<RestartResult>,
 }
 
 /// Everything a view shows: machines (offline ones included) and the sessions of online ones.
@@ -4169,6 +4203,7 @@ mod tests {
             ssh_host_key: Some("ssh-ed25519 AAAAC3NzaFake".into()),
             ssh_allow_from: vec!["laptop".into()],
             ssh_open: Some(1),
+            restart: None,
             protocol: PROTOCOL_VERSION,
             machine: "mini-1".into(),
             host: "mini-1.local".into(),

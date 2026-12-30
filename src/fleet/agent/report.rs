@@ -70,6 +70,7 @@ pub fn build(
             Vec::new()
         },
         ssh_open: None,
+        restart: None,
     }
 }
 
@@ -251,6 +252,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         ssh_allow_from,
         // The next heartbeat says it soon enough.
         ssh_open: _,
+        restart,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -272,6 +274,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *moves == b.moves
         && *peers == b.peers
         && *peers_rev == b.peers_rev
+        && *restart == b.restart
         && *ssh_host_key == b.ssh_host_key
         && *ssh_allow_from == b.ssh_allow_from
         && same_worktrees_and_cleanups(resources, &b.resources)

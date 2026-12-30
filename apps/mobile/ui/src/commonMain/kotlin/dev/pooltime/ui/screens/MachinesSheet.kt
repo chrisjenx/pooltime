@@ -1,6 +1,7 @@
 package dev.pooltime.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,9 +17,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
@@ -29,22 +33,30 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.machines.byNeed
 import dev.pooltime.core.machines.cleanedLine
+import dev.pooltime.core.machines.RestartView
 import dev.pooltime.core.machines.diskView
+import dev.pooltime.core.machines.restartView
+import dev.pooltime.core.machines.sentence
 import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.NotResumed
 import dev.pooltime.ui.components.Pill
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Spacing
 
 const val MACHINES_SHEET = "machines-sheet"
 
-/** Each machine's disk: how much is free, and under half free what takes the space. */
+/** Each machine: what its last restart came to, how much of its disk is free, and under half free what takes the space. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MachinesSheet(machines: List<MachineInfo>, now: Long, onDismiss: () -> Unit) {
+fun MachinesSheet(machines: List<MachineInfo>, now: Long, onOpen: (NotResumed) -> Unit, onDismiss: () -> Unit) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -55,13 +67,13 @@ fun MachinesSheet(machines: List<MachineInfo>, now: Long, onDismiss: () -> Unit)
             verticalArrangement = Arrangement.spacedBy(Spacing.s),
         ) {
             Text("Machines", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = Spacing.xs))
-            byNeed(machines).forEach { MachineCard(it, now) }
+            byNeed(machines).forEach { MachineCard(it, now, onOpen) }
         }
     }
 }
 
 @Composable
-private fun MachineCard(m: MachineInfo, now: Long) {
+private fun MachineCard(m: MachineInfo, now: Long, onOpen: (NotResumed) -> Unit) {
     val colors = LocalStatusColors.current
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val disk = diskView(m)
@@ -75,6 +87,7 @@ private fun MachineCard(m: MachineInfo, now: Long) {
                 val share = if (m.online) disk?.share else "offline"
                 if (share != null) Text(share, style = MaterialTheme.typography.labelMedium, color = warn ?: muted, maxLines = 1)
             }
+            restartView(m, now)?.let { Restarted(it, onOpen) }
             if (disk == null) return@Column
             Text(disk.free, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = Spacing.xxs))
             DiskBar(disk.used, warn ?: muted)
@@ -83,6 +96,33 @@ private fun MachineCard(m: MachineInfo, now: Long) {
             cleanedLine(m.resources.cleaned, now)?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = muted, modifier = Modifier.padding(top = Spacing.m))
             }
+        }
+    }
+}
+
+/** A quiet line; only what did not resume is coloured, and each such session opens. */
+@Composable
+private fun Restarted(r: RestartView, onOpen: (NotResumed) -> Unit) {
+    val warn = LocalStatusColors.current.needsInput
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val line = buildAnnotatedString {
+        append(r.text)
+        if (r.look != null) {
+            append(" · ")
+            withStyle(SpanStyle(color = warn)) { append(r.look) }
+        }
+    }
+    Text(line, style = MaterialTheme.typography.bodySmall, color = muted, modifier = Modifier.padding(top = Spacing.xxs))
+    r.failed.forEach { s ->
+        Row(
+            Modifier.fillMaxWidth().clickable(onClickLabel = "Open the session", role = Role.Button) { onOpen(s) }.padding(vertical = Spacing.s),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(s.name, style = MaterialTheme.typography.bodyMedium)
+                Text(s.sentence(), style = MaterialTheme.typography.bodySmall, color = muted)
+            }
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = muted)
         }
     }
 }

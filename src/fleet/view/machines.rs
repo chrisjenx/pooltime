@@ -10,7 +10,7 @@ use super::app::App;
 use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
 use crate::fleet::agent::usage::{DISPOSABLE, SIMULATOR};
-use crate::fleet::proto::{Cleanup, DiskUse, MachineInfo, UpdateProblem, UsageGroup};
+use crate::fleet::proto::{Cleanup, DiskUse, MachineInfo, NotResumed, RestartResult, UpdateProblem, UsageGroup};
 use crate::util::human_bytes;
 
 const INDENT: &str = "    ";
@@ -600,6 +600,109 @@ fn failed_lines(p: &UpdateProblem, local: bool, width: usize, out: &mut Vec<Line
     out.push(Line::styled(format!("{INDENT}{next}"), grey()));
 }
 
+/// Sessions that did not resume that get rows of their own.
+const NOT_RESUMED_ROWS: usize = 5;
+
+/// `restarted 7h ago · 3 sessions resumed`, and what of it needs a look: `2 did not`.
+fn restart_words(r: &RestartResult, now_ms: u64) -> (String, Option<String>) {
+    let ago = age(now_ms, Some(r.at));
+    let mut text = match r.rebooted {
+        true => format!("restarted {ago} ago"),
+        false => format!("sessions were cut off {ago} ago"),
+    };
+    let sessions = |n: u32| match n {
+        1 => "1 session".to_owned(),
+        n => format!("{n} sessions"),
+    };
+    let failed = r.failed.len() as u32;
+    match (r.resumed, r.to_come) {
+        (0, 0) if failed == 0 => text.push_str(" · no session was at work"),
+        (0, 0) => {}
+        (0, n) => text.push_str(&format!(" · {} still to resume", sessions(n))),
+        (n, 0) => text.push_str(&format!(" · {} resumed", sessions(n))),
+        (n, more) => text.push_str(&format!(" · {} resumed, {more} to come", sessions(n))),
+    }
+    let look = match (failed, r.resumed + r.to_come) {
+        (0, _) => None,
+        (n, 0) => Some(format!("{} did not resume", sessions(n))),
+        (n, _) => Some(format!("{n} did not")),
+    };
+    (text, look)
+}
+
+/// What the machine's last restart came to; each session that did not resume, why, and what to do.
+fn restart_lines(m: &MachineInfo, now_ms: u64, width: usize, out: &mut Vec<Line<'static>>) {
+    let Some(r) = &m.restart else {
+        return;
+    };
+    let amber = Style::new().fg(AMBER);
+    let (text, look) = restart_words(r, now_ms);
+    let mut spans = vec![Span::styled(format!("{INDENT}{text}"), grey())];
+    if let Some(l) = look {
+        spans.push(Span::styled(" · ", grey()));
+        spans.push(Span::styled(l, amber));
+    }
+    out.push(Line::from(spans));
+    let shown = match r.failed.len() {
+        n if n <= NOT_RESUMED_ROWS + 1 => n,
+        _ => NOT_RESUMED_ROWS,
+    };
+    for s in &r.failed[..shown] {
+        not_resumed(s, width, out);
+    }
+    if r.failed.len() > shown {
+        out.push(Line::styled(
+            format!(
+                "{INDENT}+ {} more · pooltime agent doctor on {} lists them",
+                r.failed.len() - shown,
+                m.name
+            ),
+            grey(),
+        ));
+    }
+}
+
+/// In one line if it fits, else the name has one to itself.
+fn not_resumed(s: &NotResumed, width: usize, out: &mut Vec<Line<'static>>) {
+    let name = Span::styled(format!("{INDENT}{}", s.name), Style::new().fg(AMBER));
+    let next = s.next.as_ref().map(|n| format!(" · {n}"));
+    let rest = |lead: &str| {
+        let mut spans = vec![Span::raw(format!("{lead}{}", s.why))];
+        spans.extend(next.clone().map(|n| Span::styled(n, grey())));
+        spans
+    };
+    let mut one = vec![name.clone()];
+    one.extend(rest(" · "));
+    if one.iter().map(|s| s.content.chars().count()).sum::<usize>() <= width {
+        out.push(Line::from(one));
+    } else {
+        out.push(Line::from(name));
+        out.push(Line::from(rest(&format!("{INDENT}  "))));
+    }
+}
+
+/// What the list says above its rows about sessions of `m` that did not resume, in `width` columns.
+pub(super) fn restart_banner(m: &MachineInfo, width: usize) -> Option<String> {
+    let r = m.restart.as_ref().filter(|_| m.online)?;
+    match r.failed.as_slice() {
+        [] => None,
+        [one] => {
+            let next = one.next.as_ref().map(|n| format!(" · {n}"));
+            let line = |name: &str| {
+                let next = next.as_deref().unwrap_or_default();
+                format!("{}: {name} did not resume{next}", m.name)
+            };
+            let room = width.saturating_sub(line("").chars().count());
+            Some(line(&truncate(&one.name, room)))
+        }
+        all => Some(format!(
+            "{}: {} sessions did not resume · ctrl+s to see the machines",
+            m.name,
+            all.len()
+        )),
+    }
+}
+
 fn one_machine(
     app: &App,
     m: &MachineInfo,
@@ -696,6 +799,7 @@ fn one_machine(
     if let Some(p) = failed {
         failed_lines(p, local, width, out);
     }
+    restart_lines(m, now_ms, width, out);
     out.extend(usage_lines(app, m, &s, width));
     let count = |g: Group| {
         app.snap

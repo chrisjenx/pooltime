@@ -637,6 +637,14 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
         let style = if look { Style::new().fg(AMBER) } else { grey() };
         view.push(Line::styled(format!("  {text}"), style), None);
     }
+    for m in &app.snap.machines {
+        if let Some(text) = super::machines::restart_banner(m, width.saturating_sub(2)) {
+            view.push(
+                Line::styled(format!("  {text}"), Style::new().fg(AMBER)),
+                None,
+            );
+        }
+    }
     let mut first = view.lines.is_empty();
     for e in &entries {
         match e {

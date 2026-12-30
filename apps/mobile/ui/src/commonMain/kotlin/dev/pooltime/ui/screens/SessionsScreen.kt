@@ -1,6 +1,6 @@
 package dev.pooltime.ui.screens
 
-import dev.pooltime.core.machines.lowDisks
+import dev.pooltime.core.machines.needLook
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -219,8 +219,8 @@ fun SessionsScreen(
                         IconButton(onClick = { searching = !searching }) { Icon(Icons.Default.Search, "Search") }
                         IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
                     },
-                    // A low disk's name wraps under the count instead of being cut off.
-                    expandedHeight = barHeight(lines = if (ui.link == Link.Live && lowDisks(ui.machines) != null) 1 + lowDiskLines() else 2),
+                    // What needs a look wraps under the count instead of being cut off.
+                    expandedHeight = barHeight(lines = if (ui.link == Link.Live && needLook(ui.machines) != null) 1 + lookLines() else 2),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 LinkBanner(ui.link, vm::reconnect)
@@ -242,7 +242,14 @@ fun SessionsScreen(
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
-        if (machinesSheet) MachinesSheet(ui.machines, now) { machinesSheet = false }
+        if (machinesSheet) MachinesSheet(
+            ui.machines, now,
+            onOpen = {
+                haptics.tap()
+                machinesSheet = false
+                onOpen(dev.pooltime.core.proto.FleetSession(sessionId = it.sessionId, name = it.name))
+            },
+        ) { machinesSheet = false }
         if (profileSheet && ui.showSwitcher) {
             ProfileSheet(ui, onPick = {
                 haptics.tap()
@@ -453,26 +460,26 @@ private fun ProfileSheetRow(label: String, counts: String?, selected: Boolean, t
     )
 }
 
-/** The lines a low disk's name may need under the title, beside the profile chip. */
+/** The lines what needs a look may need under the title, beside the profile chip. */
 @Composable
-private fun lowDiskLines(): Int = if (LocalDensity.current.fontScale > 1.3f) 3 else 2
+private fun lookLines(): Int = if (LocalDensity.current.fontScale > 1.3f) 3 else 2
 
 /** The title over the connection's state; a tap opens the machines while it says how many there are. */
 @Composable
 private fun SessionsTitle(ui: SessionsUi, onMachines: () -> Unit) {
     val text = linkText(ui)
     if (ui.link != Link.Live) return BarTitle("Sessions", text)
-    val low = lowDisks(ui.machines)
+    val look = needLook(ui.machines)
     val warn = LocalStatusColors.current.needsInput
     val sub = buildAnnotatedString {
         append(text)
-        if (low != null) {
+        if (look != null) {
             append(" · ")
-            withStyle(SpanStyle(color = warn)) { append(low) }
+            withStyle(SpanStyle(color = warn)) { append(look) }
         }
     }
     Box(Modifier.testTag(MACHINES_LINK).clickable(onClickLabel = "Show the machines", role = Role.Button, onClick = onMachines)) {
-        BarTitle("Sessions", sub, subtitleLines = if (low != null) lowDiskLines() else 1, underlined = text.indexOf("· ") + 2 until text.length)
+        BarTitle("Sessions", sub, subtitleLines = if (look != null) lookLines() else 1, underlined = text.indexOf("· ") + 2 until text.length)
     }
 }
 

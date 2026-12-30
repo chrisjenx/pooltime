@@ -590,6 +590,31 @@ data class MachineInfo(
     val capacity: Int? = null,
     /** `local` (where the owner works) or `remote`; null from older agents and machines that never set it. */
     val location: String? = null,
+    /** What came of its last restart, while that is worth a look; null from older agents. */
+    val restart: RestartResult? = null,
+)
+
+/** What a machine's last restart came to for the sessions it cut off. */
+@Serializable
+data class RestartResult(
+    /** When the machine was back (Unix ms). */
+    val at: Long = 0,
+    /** The machine itself went down; false: only its sessions' processes ended. */
+    val rebooted: Boolean = false,
+    val resumed: Int = 0,
+    @SerialName("to_come") val toCome: Int = 0,
+    val failed: List<NotResumed> = emptyList(),
+)
+
+/** A session that did not resume after a restart. */
+@Serializable
+data class NotResumed(
+    @SerialName("session_id") val sessionId: String = "",
+    val name: String = "",
+    /** `its folder is gone` */
+    val why: String = "",
+    /** What its user can do: `remove it`. */
+    val next: String? = null,
 )
 
 /** Where a machine is ([MachineInfo.location]); `@remote` and `@local` in a request name one. */

@@ -17,7 +17,9 @@ import dev.pooltime.core.notify.AppForeground
 import dev.pooltime.core.proto.Cleanup
 import dev.pooltime.core.proto.DiskUse
 import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.NotResumed
 import dev.pooltime.core.proto.Resources
+import dev.pooltime.core.proto.RestartResult
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.core.util.nowMs
@@ -131,6 +133,24 @@ class MachinesSheetTest {
         rule.onAllNodesWithText("disk low").assertCountEquals(1)
         rule.onNodeWithText("offline").performScrollTo().assertIsDisplayed()
     }
+
+    private fun restarted(m: MachineInfo, minutes: Long, resumed: Int, toCome: Int = 0, vararg failed: NotResumed) =
+        m.copy(restart = RestartResult(at = nowMs() - minutes * 60_000L, rebooted = true, resumed = resumed, toCome = toCome, failed = failed.toList()))
+
+    private val ended = NotResumed("a4-0000-0000-0000-000000000000", "Fix the login flow", "started 3 times, ended each time", "message it to try again")
+    private val folderGone = NotResumed("a8-0000-0000-0000-000000000000", "Spike: open a worktree's files without a round trip", "its folder is gone", "remove it")
+
+    @Test
+    fun restart_today() { show(listOf(half, free), ThemeMode.Dark); captureScreenRoboImage("build/outputs/roborazzi/machines/restart-today-title.png"); open("restart-today") }
+
+    @Test
+    fun restart_well() { show(listOf(restarted(half, 420, 5), free), ThemeMode.Dark); captureScreenRoboImage("build/outputs/roborazzi/machines/restart-well-title.png"); open("restart-well") }
+
+    @Test
+    fun restart_starting() { show(listOf(restarted(half, 1, 2, 3), free), ThemeMode.Dark); open("restart-starting") }
+
+    @Test
+    fun restart_trouble() { show(listOf(free, restarted(half, 420, 3, 0, ended, folderGone)), ThemeMode.Dark); captureScreenRoboImage("build/outputs/roborazzi/machines/restart-trouble-title.png"); open("restart-trouble") }
 
     /** The system's font size, so that the sheet's own window has it too. */
     @Test
