@@ -134,7 +134,7 @@ internal fun Choices(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: An
         q.options.forEachIndexed { i, o ->
             val seen = remember(o) { Seen() }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Choice(ui, item, q, o, i + 1, pane, seen) {
+            Choice(ui, item, q, o, o.number.takeIf { it > 0 } ?: (i + 1), pane, seen) {
                 when {
                     typing -> focus.release()
                     !seen.still -> {}
