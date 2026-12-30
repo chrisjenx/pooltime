@@ -30,7 +30,7 @@ class RestartTest {
             machine(2, 3) to "Restarted 7h ago, down 7m · 2 of 5 sessions resumed, 3 to come · 8 others idle or done",
             machine(3, 0, gone, gone) to "Restarted 7h ago, down 7m · 3 of 5 sessions resumed · 2 did not · 8 others idle or done",
             machine(1, others = 1, down = null) to "Restarted 7h ago · 1 of 1 session resumed · 1 other idle or done",
-            machine(0) to "Restarted 7h ago, down 7m · no session was at work · 8 idle or done",
+            machine(0) to "Restarted 7h ago, down 7m · no session to resume · 8 idle or done",
             machine(2, others = 0, down = null, rebooted = false) to "Sessions were cut off 7h ago · 2 of 2 sessions resumed",
         )) assertEquals(text, line(m))
         assertEquals("Was at a question. Its folder is gone. Remove it.", gone.sentence())

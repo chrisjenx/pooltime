@@ -27,7 +27,7 @@ fun restartView(m: MachineInfo, nowMs: Long): RestartView? {
         r.downMs != null -> "Restarted $ago ago, down ${humanDuration(r.downMs)}"
         else -> "Restarted $ago ago"
     }
-    val what = if (all == 0) "no session was at work" else "${r.resumed} of ${sessions(all)} resumed"
+    val what = if (all == 0) "no session to resume" else "${r.resumed} of ${sessions(all)} resumed"
     return RestartView(
         text = "$whenever · $what" + if (r.toCome > 0) ", ${r.toCome} to come" else "",
         look = if (r.failed.isEmpty()) null else "${r.failed.size} did not",

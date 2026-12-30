@@ -620,7 +620,7 @@ fn restart_words(r: &RestartResult, now_ms: u64) -> (String, Option<String>, Opt
     let failed = r.failed.len() as u32;
     let all = r.resumed + r.to_come + failed;
     match all {
-        0 => text.push_str(" · no session was at work"),
+        0 => text.push_str(" · no session to resume"),
         1 => text.push_str(&format!(" · {} of 1 session resumed", r.resumed)),
         n => text.push_str(&format!(" · {} of {n} sessions resumed", r.resumed)),
     }
@@ -716,26 +716,30 @@ fn not_resumed(s: &NotResumed, width: usize, out: &mut Vec<Line<'static>>) {
     }
 }
 
-/// What the list says above its rows about sessions of `m` that did not resume, in `width` columns.
-pub(super) fn restart_banner(m: &MachineInfo, width: usize) -> Option<String> {
+/// What the list says above its rows about sessions of `m` that did not resume, in `width` columns. One
+/// alone is named where it can be found in the list, and something can be done about it there.
+pub(super) fn restart_banner(app: &App, m: &MachineInfo, width: usize) -> Option<String> {
     let r = m.restart.as_ref().filter(|_| m.online)?;
-    match r.failed.as_slice() {
-        [] => None,
-        [one] => {
-            let next = one.next.as_ref().map(|n| format!(" · {n}"));
-            let line = |name: &str| {
-                let next = next.as_deref().unwrap_or_default();
-                format!("{}: {name} did not resume{next}", m.name)
-            };
+    let listed = |id: &str| {
+        let mut all = app.snap.sessions.iter();
+        all.any(|s| s.info.session_id == id && app.profile.matches(&s.info))
+    };
+    if let [one] = r.failed.as_slice() {
+        if let Some(next) = one.next.as_ref().filter(|_| listed(&one.session_id)) {
+            let line = |name: &str| format!("{}: {name} did not resume · {next}", m.name);
             let room = width.saturating_sub(line("").chars().count());
-            Some(line(&truncate(&one.name, room)))
+            return Some(line(&truncate(&one.name, room)));
         }
-        all => Some(format!(
-            "{}: {} sessions did not resume · ctrl+s to see the machines",
-            m.name,
-            all.len()
-        )),
     }
+    let n = match r.failed.len() {
+        0 => return None,
+        1 => "1 session".to_owned(),
+        n => format!("{n} sessions"),
+    };
+    Some(format!(
+        "{}: {n} did not resume · ctrl+s to see the machines",
+        m.name
+    ))
 }
 
 fn one_machine(

@@ -638,7 +638,7 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
         view.push(Line::styled(format!("  {text}"), style), None);
     }
     for m in &app.snap.machines {
-        if let Some(text) = super::machines::restart_banner(m, width.saturating_sub(2)) {
+        if let Some(text) = super::machines::restart_banner(app, m, width.saturating_sub(2)) {
             view.push(
                 Line::styled(format!("  {text}"), Style::new().fg(AMBER)),
                 None,

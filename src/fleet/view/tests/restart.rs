@@ -63,6 +63,12 @@ fn with(restart: Option<RestartResult>) -> App {
         m.resources.disk_free_bytes = Some(620 << 30);
         m.resources.disk_total_bytes = Some(994 << 30);
     }
+    // Those that did not resume are in the list, like the rest of its sessions.
+    for f in restart.iter().flat_map(|r| &r.failed) {
+        let mut s = sess("mini-1", &f.name, SessionState::Failed, 7 * 3600, "");
+        s.info.session_id.clone_from(&f.session_id);
+        snap.sessions.push(s);
+    }
     snap.machines[1].restart = restart;
     let mut a = app();
     a.set_snapshot(snap);
@@ -100,7 +106,7 @@ fn a_restart_is_one_line_when_all_went_well() {
         ),
         (
             result(420 * MIN, 0, 0, vec![]),
-            "restarted 7h ago, down 7m · no session was at work · 8 idle or done",
+            "restarted 7h ago, down 7m · no session to resume · 8 idle or done",
         ),
         (
             RestartResult { rebooted: false, others: 0, ..result(420 * MIN, 2, 0, vec![]) },
@@ -165,6 +171,18 @@ fn what_did_not_resume_is_named_with_why_and_what_to_do() {
         l.contains("… did not resume · message it to try again"),
         "{l}"
     );
+    // Not where it isn't listed, or nothing can be done about it there.
+    let generic = "mini-1: 1 session did not resume · ctrl+s to see the machines";
+    let mut other = a;
+    other.profile = crate::fleet::view::model::ProfileFilter::Only("work".into());
+    for s in &mut other.snap.sessions {
+        s.info.profile = Some("claude".into());
+    }
+    assert_eq!(line(&other, 80), generic);
+    let why = "its profile is not on this machine any more";
+    let gone = not_resumed("old spike", "in a turn", why, None);
+    let a = with(Some(result(420 * MIN, 3, 0, vec![gone])));
+    assert_eq!(line(&a, 80), generic);
 }
 
 #[test]

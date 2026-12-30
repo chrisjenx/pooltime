@@ -807,7 +807,8 @@ started 3 times in all, and then left. A message still starts it.
 the machine: `restarted 7h ago, down 7m · 5 of 5 sessions resumed · 8 others idle or done`. It counts those
 that had something to go on with, and goes after a day. A session that did not resume is named there, with what
 it was at, why it didn't, and what to do; the view says so above its list too, and the app in its title. That stays
-until it runs again or is removed, a week at most.
+until it runs again or is removed, a week at most. After another restart only those that were given up are still
+named. While resuming is turned off nothing is shown.
 
 `pooltime agent doctor` on the machine says what came of the last restart (how many resumed, how many were
 left and why) and names each session that should have resumed and did not, and `logs/fleet-agent.log` has a line for each session.

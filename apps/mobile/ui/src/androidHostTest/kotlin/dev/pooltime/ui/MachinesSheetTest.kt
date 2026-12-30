@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -165,6 +166,9 @@ class MachinesSheetTest {
         rule.onNodeWithText(ended.name).performClick()
         rule.waitUntil("the sheet to go", 10_000) { rule.onAllNodesWithTag(MACHINES_SHEET).fetchSemanticsNodes().isEmpty() }
         rule.onNodeWithText("Live · 2/2 machines · 3 sessions did not resume").assertDoesNotExist()
+        // Its page, under the name the fleet has for that id, and not the list any more.
+        rule.onAllNodesWithText("Investigate why the dashboard", substring = true).onFirst().assertIsDisplayed()
+        rule.onAllNodesWithText("Release notes").assertCountEquals(0)
     }
 
     @Test

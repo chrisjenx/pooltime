@@ -277,33 +277,39 @@ impl Restart {
 
     /// What the view and the app show of it (Unix ms `now`). `None`: nothing any more.
     pub fn result(&self, now: u64) -> Option<RestartResult> {
-        let count =
-            |f: &dyn Fn(&Resume) -> bool| self.sessions.iter().filter(|r| f(r)).count() as u32;
-        let recent = |r: &&Resume| r.failed() && now.saturating_sub(r.up) < FAILED_FOR;
+        // Sessions that were cut off later in this boot are news of their own.
+        let cut = self.sessions.iter().map(|r| r.up).max();
+        let cut = cut.filter(|up| *up > self.up);
+        let at = cut.unwrap_or(self.up);
+        let rebooted = self.rebooted && cut.is_none();
+        let its = || self.sessions.iter().filter(|r| r.up >= at);
+        if its().any(|r| r.why == Some(Reason::Off)) {
+            // Not all were tried, and the owner knows why.
+            return None;
+        }
+        let rests = |r: &&Resume| {
+            let why = [Reason::Idle, Reason::Finished, Reason::Stopped];
+            r.step == Step::Left && r.why.is_some_and(|w| why.contains(&w))
+        };
+        let failed = (self.sessions.iter())
+            .filter(|r| r.failed() && now.saturating_sub(r.up) < FAILED_FOR)
+            .map(Resume::not_resumed)
+            .collect();
         let out = RestartResult {
-            at: self.up,
-            rebooted: self.rebooted,
-            down_ms: (self.up.checked_sub(self.down)).filter(|_| self.rebooted && self.down > 0),
-            resumed: count(&|r| matches!(r.step, Step::Resumed | Step::Started)),
-            to_come: count(&Resume::open),
-            others: count(&|r| {
-                let rests = matches!(
-                    r.why,
-                    Some(Reason::Idle | Reason::Finished | Reason::Stopped)
-                );
-                r.step == Step::Left && rests
-            }),
-            failed: self
-                .sessions
-                .iter()
-                .filter(recent)
-                .map(Resume::not_resumed)
-                .collect(),
+            at,
+            rebooted,
+            down_ms: (self.up.checked_sub(self.down)).filter(|_| rebooted && self.down > 0),
+            resumed: its()
+                .filter(|r| matches!(r.step, Step::Resumed | Step::Started))
+                .count() as u32,
+            to_come: self.sessions.iter().filter(|r| r.open()).count() as u32,
+            others: its().filter(rests).count() as u32,
+            failed,
         };
         let busy = out.to_come > 0 || !out.failed.is_empty();
         // Without a reboot there is nothing to tell but what was cut off.
-        let any = out.rebooted || out.resumed > 0;
-        (busy || (any && now.saturating_sub(self.up) < WELL_FOR)).then_some(out)
+        let any = rebooted || out.resumed > 0;
+        (busy || (any && now.saturating_sub(at) < WELL_FOR)).then_some(out)
     }
 
     /// `30 Dec 00:06:22, back at 30 Dec 00:13:06: 5 resumed, 1 started for its schedule, 3 left (2 idle,
@@ -525,8 +531,12 @@ impl Resumer {
         }
     }
 
-    /// What the report says of the last restart, each session under the name it has now.
+    /// What the report says of the last restart, each session under the name it has now. Nothing while
+    /// this is off: nobody looks then whether a session runs again.
     pub fn result(&self, sessions: &[SessionInfo]) -> Option<RestartResult> {
+        if !self.on {
+            return None;
+        }
         let mut out = self.inner().restart.as_ref()?.result(now_ms())?;
         for f in &mut out.failed {
             if let Some(s) = sessions.iter().find(|s| s.session_id == f.session_id) {
@@ -1242,6 +1252,10 @@ fn find(
         let mut f = found(&r.session, &r.was, r.down, r.tries.clone());
         let now_at = std::mem::replace(&mut f.was.what, r.was.what);
         f.gave_up = gave_up;
+        if gave_up.is_some() {
+            // Not of this restart: what is said of it has an end.
+            (f.up, f.rebooted) = (r.up, r.rebooted);
+        }
         let dir = profiles.get(&r.was.profile).map(|p| p.dir.as_path());
         let first = note::first_line(now.machine, r.down, r.up, r.rebooted);
         let arrived = |d: &Path| {

@@ -737,9 +737,13 @@ async fn turned_off_and_on_again_nothing_old_is_started() {
     m.started("aa000023", 1).await;
     drop(r);
     m.edit("aa000023", |r| r.step = Step::Waiting);
-    drop(m.agent_that_is(false));
+    let off = m.agent_that_is(false);
+    assert_eq!(off.r.result(&[]), None);
+    drop(off);
     let r = m.agent();
     m.look(&r).await;
+    // "1 of 1" would not be true.
+    assert_eq!(r.r.result(&[]), None);
     r.r.reached();
     m.wait().await;
     m.look(&r).await;
@@ -759,9 +763,13 @@ async fn one_given_up_stays_that_over_the_next_power_cut() {
     m.started("aa000024", 1).await;
     drop(r);
     m.edit("aa000024", |r| r.end(Step::GaveUp, Reason::WentDown));
+    let since = m.of("aa000024").unwrap().up;
     m.reboot();
     let r = m.agent();
     m.look(&r).await;
+    // It is not said for another week after each restart.
+    assert_eq!(m.of("aa000024").unwrap().up, since);
+    assert_eq!(r.r.result(&[]).unwrap().failed.len(), 1);
     r.r.reached();
     m.wait().await;
     assert_eq!(m.starts("aa000024"), 1);
@@ -860,4 +868,16 @@ fn the_result_counts_what_had_something_to_go_on_with() {
     assert!(stayed.result(up).is_some());
     stayed.rebooted = false;
     assert_eq!(stayed.result(up), None);
+
+    // Cut off again in the same boot, three days later, with the machine up all the time.
+    let later = up + 72 * HOUR;
+    let mut again = well;
+    for step in [Step::Resumed, Step::Waiting] {
+        let mut r = one(step, None);
+        (r.up, r.rebooted) = (later, false);
+        again.sessions.push(r);
+    }
+    let r = again.result(later + HOUR).unwrap();
+    assert_eq!((r.at, r.rebooted, r.down_ms), (later, false, None));
+    assert_eq!((r.resumed, r.to_come, r.others), (1, 1, 0));
 }
