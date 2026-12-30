@@ -338,6 +338,44 @@ mod tests {
         (st, token)
     }
 
+    #[tokio::test]
+    async fn a_renamed_machine_keeps_its_cleanup_times() {
+        let d = tempfile::tempdir().unwrap();
+        let (st, token) = known(d.path());
+        let says = |m: &str| st.cleanup_times(m).map(|t| t.to_string());
+        st.reread_config();
+        assert_eq!(says("mini-1").as_deref(), Some("old_days=1"));
+        st.auth.rename_machine("mini-1", "mac-1").unwrap();
+        // The file still has the old name: the machine keeps what it last heard.
+        assert_eq!(says("mac-1"), None);
+        assert_eq!(says("other").as_deref(), Some(""));
+        assert!(st.follow_rename("mini-1", "mac-1").is_empty());
+        assert_eq!(says("mac-1").as_deref(), Some("old_days=1"));
+        assert_eq!(says("mini-11").as_deref(), Some("old_days=9"));
+        // Its agent goes by the old name until it has read the new one.
+        let r = MachineReport {
+            machine: "mini-1".into(),
+            ..Default::default()
+        };
+        let req = axum::http::Request::post("/fleet/v1/report")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header(
+                crate::fleet::proto::VERSION_HEADER,
+                crate::fleet::proto::PROTOCOL_VERSION,
+            )
+            .body(axum::body::Body::from(serde_json::to_vec(&r).unwrap()))
+            .unwrap();
+        let app = super::super::router(st.clone());
+        let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let answer: crate::fleet::proto::ReportAnswer = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer.machine.as_deref(), Some("mac-1"));
+        assert_eq!(answer.cleanup.unwrap().to_string(), "old_days=1");
+    }
+
     #[test]
     fn everything_known_of_a_machine_goes_with_its_new_name() {
         let d = tempfile::tempdir().unwrap();

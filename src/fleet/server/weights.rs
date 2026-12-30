@@ -14,7 +14,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use super::placement::{self, Weights};
-use crate::config::ProjectWeight;
+use crate::config::{MachineCfg, ProjectWeight};
 use crate::fleet::proto::{MachineReport, StartOn};
 
 /// Samples older than this are dropped.
@@ -41,29 +41,36 @@ struct FleetOnly {
     weights: BTreeMap<String, ProjectWeight>,
     #[serde(default)]
     start_on: StartOn,
+    #[serde(default)]
+    machines: Machines,
 }
+
+/// `[fleet.machines]`, by the machines' names.
+pub type Machines = BTreeMap<String, MachineCfg>;
 
 /// `[fleet.weights]` of the config file text.
 pub fn parse(text: &str) -> anyhow::Result<Weights> {
-    parse_all(text).map(|(w, _)| w)
+    parse_all(text).map(|(w, _, _)| w)
 }
 
-/// `[fleet.weights]` and `[fleet] start_on` of the config file text.
-fn parse_all(text: &str) -> anyhow::Result<(Weights, StartOn)> {
+/// `[fleet.weights]`, `[fleet] start_on` and `[fleet.machines]` of the config file text.
+fn parse_all(text: &str) -> anyhow::Result<(Weights, StartOn, Machines)> {
     let f: FileOnly = toml::from_str(text)?;
     Ok((
         crate::config::weight_map(&f.fleet.weights),
         f.fleet.start_on,
+        f.fleet.machines,
     ))
 }
 
-/// The weights and `start_on` from `config.toml`, re-read when its modification time changes. A file that
+/// The weights, `start_on` and `[fleet.machines]` from `config.toml`, re-read when its modification time changes. A file that
 /// can't be read or parsed keeps what it last had.
 pub struct WeightsFile {
     path: Option<PathBuf>,
     seen: Option<SystemTime>,
     weights: Weights,
     start_on: StartOn,
+    machines: Option<Machines>,
 }
 
 impl WeightsFile {
@@ -77,7 +84,20 @@ impl WeightsFile {
             seen,
             weights,
             start_on: StartOn::default(),
+            machines: None,
         }
+    }
+
+    /// With `machines` as `[fleet.machines]` until the file changes (`None`: it can't be read).
+    pub fn with_machines(mut self, machines: Option<Machines>) -> WeightsFile {
+        self.machines = machines;
+        self
+    }
+
+    /// `[fleet.machines]` as [`WeightsFile::current`] last saw it; `None` when it never could be
+    /// read.
+    pub fn machines(&self) -> Option<&Machines> {
+        self.machines.as_ref()
     }
 
     /// With `on` as `start_on` until the file changes.
@@ -96,7 +116,7 @@ impl WeightsFile {
         self.seen = None;
     }
 
-    /// The current weights, and whether they (or `start_on`) changed since the last call.
+    /// The current weights, and whether anything read here changed since the last call.
     pub fn current(&mut self) -> (&Weights, bool) {
         let Some(path) = &self.path else {
             return (&self.weights, false);
@@ -112,9 +132,14 @@ impl WeightsFile {
             Err(e) => Err(e.into()),
         };
         match read {
-            Ok((w, on)) if w != self.weights || on != self.start_on => {
+            Ok((w, on, m))
+                if w != self.weights
+                    || on != self.start_on
+                    || Some(&m) != self.machines.as_ref() =>
+            {
                 self.weights = w;
                 self.start_on = on;
+                self.machines = Some(m);
                 (&self.weights, true)
             }
             Ok(_) => (&self.weights, false),
@@ -193,7 +218,7 @@ fn edit_rename(text: &str, old: &str, new: &str) -> anyhow::Result<Option<String
 }
 
 /// Replace `paths`' `config.toml` with `edit` of its text, when the result is a valid config.
-fn rewrite(
+pub(super) fn rewrite(
     paths: &crate::config::Paths,
     edit: impl FnOnce(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<()> {

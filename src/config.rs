@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 
-use crate::fleet::proto::StartOn;
+use crate::fleet::proto::{CleanupTimes, StartOn};
 
 const SECS: fn(u64) -> Duration = Duration::from_secs;
 
@@ -505,6 +505,18 @@ pub struct FleetCfg {
     /// profiles), besides `claude-work`, which is always refused.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mcp_adopt_refuse: Vec<String>,
+    /// `[fleet.machines."NAME"]`: what the server sets for one machine.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub machines: BTreeMap<String, MachineCfg>,
+}
+
+/// `[fleet.machines."NAME"]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineCfg {
+    /// `[fleet.machines."NAME".cleanup]`: its cleanup times.
+    #[serde(skip_serializing_if = "CleanupTimes::is_empty")]
+    pub cleanup: CleanupTimes,
 }
 
 /// A project's weight in `[fleet.weights]`: `heavy`, `medium`, `light`, or a number of weight
@@ -598,6 +610,7 @@ impl Default for FleetCfg {
             weights: BTreeMap::new(),
             start_on: StartOn::default(),
             mcp_adopt_refuse: Vec::new(),
+            machines: BTreeMap::new(),
         }
     }
 }

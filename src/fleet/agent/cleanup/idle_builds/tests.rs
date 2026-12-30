@@ -312,6 +312,31 @@ fn work_that_only_looks_like_build_output_stays() {
 }
 
 #[test]
+fn a_package_checked_out_by_a_build_goes_with_it() {
+    let (_t, home) = home();
+    let (repo, wt) = cargo_project(&home);
+    std::fs::write(wt.join("build.gradle.kts"), "").unwrap();
+    git(&wt, &["add", "."]);
+    git(&wt, &["commit", "-qm", "gradle"]);
+    let package = wt.join("build/kotlin/swiftPMCheckouts/0a1b/checkouts/lib");
+    std::fs::create_dir_all(&package).unwrap();
+    git(&package, &["init", "-q"]);
+    std::fs::write(package.join("lib.swift"), "").unwrap();
+    git(&package, &["add", "."]);
+    git(&package, &["commit", "-qm", "1.0"]);
+    git(&package, &["tag", "1.0"]);
+    let old = filetime::FileTime::from_system_time(SystemTime::now() - 13 * HOUR);
+    for d in folders(&wt.join("build")).unwrap() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            filetime::set_file_mtime(e.path(), old).unwrap();
+        }
+    }
+    filetime::set_file_mtime(wt.join("build"), old).unwrap();
+    let r = pass(&repo, &home, &quiet(), &after(12));
+    assert!(!wt.join("build").exists(), "{r:?}");
+}
+
+#[test]
 fn read_only_folders_go_too() {
     use std::os::unix::fs::PermissionsExt;
     let (_t, home) = home();

@@ -699,6 +699,7 @@ async fn report(
         None => ReportAnswer::default(),
     };
     answer.automated = automated;
+    answer.cleanup = state.cleanup_times(&machine);
     answer.machine = Some(machine.clone());
     answer.update = Some(state.fleet_update_for(&machine));
     (answer.inference_relay, answer.inference_relay_urls) = state.inference_relay();
