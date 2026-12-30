@@ -333,6 +333,27 @@ class Pane(unittest.TestCase):
         screen(self.s, 78)
         self.assertEqual(self.s.current()["id"], "Q2")
 
+    def test_one_they_closed_that_ends_elsewhere_opens_no_old_one(self):
+        for n in (1, 2, 3):
+            self.s.ask(f"Which {n}?", ["A", "B"])
+        self.s.shut("Q1")
+        asked = self.s.read("questions.json", [])
+        asked[0].update(open=False, answer="B", answered_at=now())
+        self.s.write("questions.json", asked)
+        for _ in range(2):
+            screen(self.s, 78)
+            self.assertIsNone(self.s.current())
+        self.s.ask("New?", ["A"])
+        screen(self.s, 78)
+        self.assertEqual(self.s.current()["id"], "Q4")  # a new one may show itself
+
+    def test_a_list_closed_before_that_was_kept_stays_closed(self):
+        self.s.ask("Which 1?", ["A"])
+        self.s.write("place.json", {"order": ["Q1"], "at": "", "also": []})
+        for _ in range(2):
+            screen(self.s, 78)
+            self.assertIsNone(self.s.current())
+
     def far(self, opened=()):
         """The questions that stand in the list, and whether it can be folded or unfolded."""
         seen = text(screen(self.s, 78, opened))
@@ -355,6 +376,10 @@ class Pane(unittest.TestCase):
         asked[0].update(open=False, answer="A", answered_at=now())
         self.s.write("questions.json", asked)
         self.assertEqual(self.far(), ten)
+        for n in (0, 9):  # a while later their lines are gone
+            asked[n].update(answered_at=now() - 700)
+        self.s.write("questions.json", asked)
+        self.assertEqual(self.far(), (list(range(2, 10)), False, True))
 
     def test_every_open_one_is_in_sight_and_fewer_folds_the_list_after_a_close(self):
         for n in range(1, 13):
@@ -367,7 +392,9 @@ class Pane(unittest.TestCase):
         self.s.turn_to("Q12")
         self.s.shut("Q12")
         self.assertEqual(self.far(["asked"]), (list(range(1, 13)), True, False))
-        self.s.fewer()
+        self.assertEqual(self.far(), (list(range(1, 13)), True, False))  # folded, the last one still stands there: that can go too
+        self.assertEqual([r["press"] for r in screen(self.s, 78) if "fewer" in text([r])], [{"open": "fewer"}])
+        subprocess.run([sys.executable, "-I", os.path.join(HERE, "..", "plugin", "bin", "asks"), "fewer"], env={**os.environ, "ASKS_DIR": self.tmp.name}, check=True)
         self.assertEqual(self.far(), (list(range(1, 9)), False, True))
 
     def test_closing_one_leaves_the_others_open_and_one_that_ended_goes(self):

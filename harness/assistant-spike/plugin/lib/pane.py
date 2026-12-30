@@ -156,6 +156,8 @@ class Pane:
                 out += self.question(each[i], i in whole) if i in each else self.over(i, i in whole)
             if len(places) > (least if "asked" in self.opened else few):
                 out.append(line(p("  ▾ fewer" if "asked" in self.opened else f"  ▸ {len(places) - few} more", dim=True), open="asked"))
+            elif len(places) > least:
+                out.append(line(p("  ▾ fewer", dim=True), open="fewer"))  # folded, but for the one they closed last
         out += news
         if self.pressed:
             out += [line(), line(p(cut(f"{len(self.pressed)} answered, taken when the assistant is done with this", self.columns), GREEN))]

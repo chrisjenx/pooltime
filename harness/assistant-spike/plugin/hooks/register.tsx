@@ -83,7 +83,7 @@ const toStart = async ($: EngineInterface) => {
 // The engine keeps the ring at its row when the list is drawn anew. It belongs to the choice, or it would stand on another one.
 const stay = async ($: EngineInterface, was: string[], stops: string[]) => {
   if (!focused || !ring || !stops.length) return
-  const over = ring.split(':')[0]!
+  const over = about(ring) ?? ring.split(':')[0]!
   await move($, stops.includes(ring) ? ring : stops.includes(over) ? over : stops[Math.min(stops.length - 1, Math.max(0, was.indexOf(ring)))]!)
 }
 
@@ -304,7 +304,8 @@ export const register: Register = on => {
         return toStart($)
       }
       if (what.close) return
-      if (id === 'asked') await $.process.run([`${$.plugin.root}/bin/asks`, 'fewer'])
+      if (id === 'asked' || id === 'fewer') await $.process.run([`${$.plugin.root}/bin/asks`, 'fewer'])
+      if (id === 'fewer') return load($)
       await update($, shown, was => ({
         ...was,
         opened: was.opened.includes(id) ? was.opened.filter(o => o !== id) : [...was.opened, id],

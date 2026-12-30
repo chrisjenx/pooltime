@@ -616,9 +616,12 @@ class Store:
         was, at = place.get("order", []), place.get("at")
         order = [i for i in was if i in ids or i in ended]
         also = [i for i in place.get("also", []) if i in order and i != at]
-        closed = [i for i in place.get("closed", []) if i in ids]
-        at = at if at or closed else None  # what they closed is over: the next one may open
-        if at != "" and at not in order:
+        had = place.get("closed", was if at == "" else [])  # a list from before these were kept: all of it is closed
+        closed = [i for i in had if i in ids]
+        if at == "" and not closed:  # what they closed is over. By their own answer: the next one opens. Elsewhere: only one that is new.
+            theirs = any(q["id"] in had and (q.get("pressed") or q.get("held") or q.get("given")) for q in self.read("questions.json", []))
+            at = None if theirs else next((i for i in ids if i not in was), "")
+        if at != "" and at not in order + ids:
             behind = was[was.index(at) + 1:] if at in was else []
             still = [i for i in also if i in ids]
             at = next((i for i in behind if i in still), still[-1] if still else next((i for i in behind + ids if i in ids and i not in closed), None))

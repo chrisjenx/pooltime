@@ -81,7 +81,7 @@ const listed = async ($: any, on: any) => {
     ['Q1', 'Q2'].flatMap(q => [
       { p: [{ t: open.has(q) ? '▾ ' : '▸ ' }, { t: `Which ${q}?` }], press: { turn: q }, ...(open.has(q) ? { top: q, shut: q } : {}) },
       ...(open.has(q) ? [{ p: [{ t: 'Yes' }], press: { answer: `${q}: 1` } }, { p: [{ t: '▴ Close' }], press: { close: q } }] : []),
-    ]).concat([{ p: [{ t: '▾ fewer' }], press: { open: 'asked' } } as any])
+    ]).concat([{ p: [{ t: '▾ fewer' }], press: { open: 'asked' } }, { p: [{ t: '▾ fewer' }], press: { open: 'fewer' } }] as any)
   on('env.get', () => ({ value: '/x' }))
   on('process.run', (_: any, e: any) => {
     const [, what, id] = e.argv
@@ -122,7 +122,9 @@ test('a press on its first line or on Close closes it unanswered, a double click
 test('fewer lets go of the line of the one they closed last', async ($, on) => {
   const { ran, ui } = await listed($, on)
   await ui.press({ key: 'asked' })
-  expect(ran).toEqual(['fewer'])
+  await wait(400)
+  await ui.press({ key: 'fewer' })
+  expect(ran).toEqual(['fewer', 'fewer'])
 })
 
 const row = (press: any, shut?: string) => ({ p: [{ t: 'x' }], press, ...(shut ? { shut } : {}) })
