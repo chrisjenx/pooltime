@@ -206,6 +206,13 @@ impl Moves {
         }
     }
 
+    /// The moves held that are over here, whichever way they went (their ids).
+    pub fn finished(&self) -> std::collections::BTreeSet<String> {
+        let held = self.lock();
+        let over = held.values().filter(|h| h.rec.finished());
+        over.map(|h| h.rec.id.clone()).collect()
+    }
+
     /// Every move held, for the report (by move id, so an unchanged set reads the same).
     pub fn progress(&self) -> Vec<MoveProgress> {
         self.lock().values().map(|h| h.rec.progress()).collect()

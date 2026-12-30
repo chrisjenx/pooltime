@@ -808,6 +808,13 @@ fn holds_local(wt: &Path, main: &Path, dir: &Path, budget: &mut Budget) -> Optio
     None
 }
 
+/// Why the git-ignored folder `dir` in the worktree `wt` (of the checkout `main`) isn't only what
+/// tools made: it holds a repo with work of its own or a machine-local file, at any depth, or
+/// that can't be told. `None` when nothing was found.
+pub fn holds_own(wt: &Path, main: &Path, dir: &Path) -> Option<&'static str> {
+    holds_local(wt, main, dir, &mut Budget::default())
+}
+
 /// The repo at `dir` has no work that its remotes don't: no change or untracked file, no commit
 /// (in any ref or its history), stash or worktree of its own. Its remotes are on other machines
 /// (one on this disk may go with the worktree), but for the checkouts Swift's package manager

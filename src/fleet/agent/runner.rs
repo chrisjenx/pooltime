@@ -64,6 +64,8 @@ const DISK_USE_EVERY: Duration = Duration::from_secs(3 * 3600);
 /// First automatic cleanup after the agent starts, so restarts don't postpone it forever.
 const FIRST_CLEANUP_AFTER: Duration = Duration::from_secs(120);
 const RESOURCE_TICK: Duration = Duration::from_secs(15);
+/// A cleanup pass runs this long after a session moved here or away.
+const CLEANUP_AFTER_MOVE: Duration = Duration::from_secs(120);
 /// With free disk under the low-disk floor, a cleanup pass runs at once, but no more often
 /// than this.
 const LOW_DISK_CLEANUP_GAP: Duration = Duration::from_secs(10 * 60);
@@ -633,7 +635,7 @@ pub async fn run_launched(
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
         _ = super::dialogs::listen(profiles.clone(), state_dir(&cfg), hooks, resend.clone()) => {}
-        _ = resource_loop(&cfg, &profiles, &tracker, &updates) => {}
+        _ = resource_loop(&cfg, &profiles, &tracker, &updates, &moves) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
         _ = super::update::keep_command(state_dir(&cfg)) => {}
@@ -2980,6 +2982,13 @@ fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
     tracker.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// When the next cleanup pass runs after a move ended at `now`: [`CLEANUP_AFTER_MOVE`] later, but
+/// with at least [`LOW_DISK_CLEANUP_GAP`] since the last, and never later than it was due.
+fn after_move(due: Instant, last: Option<Instant>, now: Instant) -> Instant {
+    let soon = now + CLEANUP_AFTER_MOVE;
+    due.min(last.map_or(soon, |l| soon.max(l + LOW_DISK_CLEANUP_GAP)))
+}
+
 /// Keep the tracker's worktree list and sizes current and run the automatic cleanup. Scans run
 /// on blocking threads so a slow disk never delays a report.
 async fn resource_loop(
@@ -2987,6 +2996,7 @@ async fn resource_loop(
     profiles: &ProfileSet,
     tracker: &Mutex<Tracker>,
     updates: &super::update::Shared,
+    moves: &super::moves::Moves,
 ) {
     let start = Instant::now();
     let mut next_scan = start;
@@ -2995,6 +3005,7 @@ async fn resource_loop(
     let mut next_clean = start + FIRST_CLEANUP_AFTER;
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
     let mut last_clean: Option<Instant> = None;
+    let mut moved = moves.finished();
     let home = crate::config::home_dir();
     let sessions_root = cfg.cleanup.sessions_root_in(home.as_deref());
     lock(tracker).set_sessions_root(sessions_root.clone());
@@ -3059,6 +3070,12 @@ async fn resource_loop(
                 next_scan = Instant::now();
             }
         }
+        // A session moved here or away: what it left or brought is looked at soon.
+        let over = moves.finished();
+        if !over.is_subset(&moved) {
+            next_clean = after_move(next_clean, last_clean, Instant::now());
+        }
+        moved = over;
         // Short of disk: clean now rather than at the next interval.
         let low = crate::config::home_dir()
             .and_then(|h| super::resources::disk_usage(&h))
@@ -5043,6 +5060,18 @@ mod tests {
 
     /// What the process cleaner and the machines screen go by: a terminal session is there though
     /// it isn't reported, every id a session had counts, and only a finished one is over.
+    #[test]
+    fn a_move_brings_the_next_cleanup_forward() {
+        let min = |n: u64| Duration::from_secs(60 * n);
+        let t = Instant::now();
+        let now = t + min(60);
+        assert_eq!(after_move(now + min(25), Some(t), now), now + min(2));
+        assert_eq!(after_move(now + min(25), None, now), now + min(2));
+        assert_eq!(after_move(now + min(1), Some(t), now), now + min(1));
+        let last = now - min(4);
+        assert_eq!(after_move(now + min(26), Some(last), now), now + min(6));
+    }
+
     #[test]
     fn every_session_is_known_with_its_folder_and_end() {
         let listed = |id: &str, terminal| Listed {
