@@ -51,7 +51,7 @@ inherits = "ci"
 default-filter = '''
 not (
   package(pooltime) and (
-    (kind(lib) and test(/^(fleet::view::(tests|assistant|app|model)|fleet::server::(assistant|push|routes|mcp|registry)|fleet::proto|providers|analytics|routing|models)::/))
+    (kind(lib) and test(/^(fleet::view::(tests|app|model)|fleet::server::(assistant|push|routes|mcp|registry)|fleet::proto|providers|analytics|routing|models)::/))
     or (kind(test) and test(/^(accounts_transfer|analytics|codex_discovery|codex_translate_req|codex_translate_stream|compression|count_tokens|docs|mcp|mgmt_api|mobile_fixtures|models_route|proxy_anthropic|proxy_openai|routing|routing_preview)::/))
   )
 )
