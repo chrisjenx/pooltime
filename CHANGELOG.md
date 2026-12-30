@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.83.0](https://github.com/chrisjenx/pooltime/compare/v1.82.0...v1.83.0) (2026-12-30)
+
+
+### Features
+
+* **fleet:** pooltime fleet rename-machine gives a machine another name and keeps its sessions ([#583](https://github.com/chrisjenx/pooltime/issues/583)) ([9b71628](https://github.com/chrisjenx/pooltime/commit/9b71628c42b0f63f92ff19af79c0f502a5e0b373))
+* **fleet:** setting up a Mac asks whether it may use the fleet's secrets, and pooltime agent set --fleet-login changes it later ([#593](https://github.com/chrisjenx/pooltime/issues/593)) ([792847a](https://github.com/chrisjenx/pooltime/commit/792847af6189035c783ffa6281b41e3a9779a91b))
+
+
+### Bug Fixes
+
+* **app:** a command that asks for permission always has room to be read ([#597](https://github.com/chrisjenx/pooltime/issues/597)) ([a2546d0](https://github.com/chrisjenx/pooltime/commit/a2546d0f44852e848af07e789f9b550833d8092b))
+* **app:** links in a question open, and only the sentence that asks is bold ([#603](https://github.com/chrisjenx/pooltime/issues/603)) ([b7c8c2f](https://github.com/chrisjenx/pooltime/commit/b7c8c2fac1b40285e035134c6baf733f8a1c7a70))
+* **fleet:** a file of a session on another machine opens instead of "no file" ([#607](https://github.com/chrisjenx/pooltime/issues/607)) ([f143742](https://github.com/chrisjenx/pooltime/commit/f143742ddd02148f9dba4dd6038b872d27ded276))
+* **fleet:** small leftovers of Allow and Deny in the agent and the view ([#596](https://github.com/chrisjenx/pooltime/issues/596)) ([4add872](https://github.com/chrisjenx/pooltime/commit/4add872ad20807cd825a0be544adf3feb39ba2ab))
+* **view:** a reply stays with the session it was begun for, and never goes to one at a permission prompt ([#600](https://github.com/chrisjenx/pooltime/issues/600)) ([d4fcefa](https://github.com/chrisjenx/pooltime/commit/d4fcefa4e0d0bae037b5b2c8f16ddc6b4a97a063))
+
 ## [1.82.0](https://github.com/chrisjenx/pooltime/compare/v1.81.1...v1.82.0) (2026-12-30)
 
 
