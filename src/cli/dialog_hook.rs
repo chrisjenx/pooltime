@@ -28,7 +28,7 @@ use crate::fleet::agent::dialogs::{
     not_written, only_open, own_socket, same, which_socket, Changes, Hello, Word, FIND, GONE,
     MAX_LINE, PRINTS, SILENT,
 };
-use crate::fleet::agent::own_worktree;
+use crate::fleet::agent::{own_worktree, prompts};
 use crate::fleet::claude::{peek, unwritten};
 use crate::fleet::dialog::{self, Given};
 use crate::fleet::prompt::{self, Verdict};
@@ -68,6 +68,11 @@ impl Limit {
     /// It ends `after` now.
     fn set(&self, after: Duration) {
         *self.at() = Some((self.now)() + after);
+    }
+
+    /// It ends then.
+    fn until(&self, at: Option<Instant>) {
+        *self.at() = at;
     }
 
     fn lift(&self) {
@@ -347,6 +352,7 @@ impl Own {
             says: false,
             again: true,
             dialog: self.dialog.clone(),
+            kept: None,
         };
         let mut told = false;
         if hand_over(&mut conn, &hello).is_none() {
@@ -386,53 +392,151 @@ impl Own {
 /// it is there, or the limit is over: a connection alone doesn't tell, the system makes that for an
 /// agent that hangs.
 ///
-/// It does not go to the next agent as [`answer`] does. An agent ends this connection without a word
-/// both when it stops and when it lets the prompt come up, for somebody who just opened the session,
-/// and the prompt must not stay hidden then.
+/// As with [`answer`], an agent that stops leaves the hook without a word, and the hook goes to the
+/// next one with what it was given to keep ([`Word::Kept`]). An agent that gave it nothing to keep is an
+/// older one: that also ends the connection so when it lets the prompt come up, for somebody who just
+/// opened the session, and the prompt must not stay hidden then.
 fn allowed(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<Out> {
     let on = || AgentConfig::load(fleet_dir).is_ok_and(|c| c.prompts.answers);
-    allowed_while(on, input, fleet_dir, limit)
+    let pause = || std::thread::sleep(PAUSE);
+    allowed_while(on, input, fleet_dir, limit, pause)
 }
 
-/// [`allowed`], where `on` looks whether it is turned on.
+/// How a connection to an agent ended, for a hook beside a permission prompt.
+enum Heard {
+    Verdict(Verdict, UnixStream),
+    /// It ends here.
+    LetGo,
+    /// The agent stopped, once it had taken the prompt.
+    Stopped,
+    /// None took the prompt.
+    Nobody,
+}
+
+/// [`allowed`], where `on` looks whether it is turned on, with a `pause` before each look for the next
+/// agent.
 fn allowed_while(
     on: impl Fn() -> bool,
     input: impl Read,
     fleet_dir: &Path,
     limit: &Limit,
+    mut pause: impl FnMut(),
 ) -> Option<Out> {
     let (text, hook) = read(input)?;
     prompt::call(&hook)?;
     if !prompt::plain(&text) || !on() || !for_agent(&hook, fleet_dir, project()) {
         return None;
     }
-    let mut conn = UnixStream::connect(own_socket(fleet_dir)?).ok()?;
+    // A subagent's prompt isn't shown while this waits.
+    let hides = hook.get("agent_id").is_some_and(|a| !a.is_null());
+    let mut kept = None;
+    // Until when it looks for another agent beside a prompt that is shown.
+    let mut until = None;
+    let mut idle = 0;
+    loop {
+        if kept.is_some() && !hides {
+            // The one it finds may hang.
+            limit.set(SILENT);
+        }
+        match ask_agent(&on, &hook, &mut kept, fleet_dir, limit) {
+            Heard::Verdict(verdict, agent) => {
+                return Some(Out {
+                    text: prompt::output(&hook, &verdict)?.to_string(),
+                    tell: Some(agent),
+                })
+            }
+            Heard::Nobody if kept.is_some() => {}
+            Heard::LetGo | Heard::Nobody => return None,
+            // One that hides its prompt has what is left of the last word's time.
+            Heard::Stopped if hides => {}
+            Heard::Stopped => until = Some((limit.now)() + AWAY),
+        }
+        if !hides {
+            limit.until(until);
+        }
+        pause();
+        if limit.over() || !on() {
+            return None;
+        }
+        // It may be between two prompts for a moment.
+        idle = match !hides && at_a_prompt(&hook) == Some(false) {
+            true => idle + 1,
+            false => 0,
+        };
+        // Answered in the session: the next prompt there is another one.
+        if idle > 1 {
+            return None;
+        }
+    }
+}
+
+/// Whether the session of `hook` stands at a permission prompt, where that can be told.
+fn at_a_prompt(hook: &Value) -> Option<bool> {
+    let text = |k: &str| hook.get(k).and_then(Value::as_str);
+    prompts::at_a_prompt(Path::new(text("transcript_path")?), text("session_id")?)
+}
+
+/// Hand `hook` to the agent that is there, with what is `kept` for it, and wait for its answer.
+fn ask_agent(
+    on: impl Fn() -> bool,
+    hook: &Value,
+    kept: &mut Option<Value>,
+    fleet_dir: &Path,
+    limit: &Limit,
+) -> Heard {
+    let conn = own_socket(fleet_dir).and_then(|at| UnixStream::connect(at).ok());
+    let Some(mut conn) = conn else {
+        return Heard::Nobody;
+    };
     let hello = Hello {
         hook: hook.clone(),
         says: true,
-        again: false,
+        again: true,
         dialog: None,
+        kept: kept.clone(),
     };
-    hand_over(&mut conn, &hello)?;
-    let agent = conn.try_clone().ok()?;
+    if hand_over(&mut conn, &hello).is_none() {
+        return Heard::Nobody;
+    }
+    let Ok(agent) = conn.try_clone() else {
+        return Heard::LetGo;
+    };
     let mut said = BufReader::new(conn.take(MAX_LINE));
+    // Whether it said anything, and whether it said what to keep.
+    let (mut there, mut took) = (false, false);
     loop {
         let mut line = String::new();
-        said.read_line(&mut line).ok()?;
+        let read = said.read_line(&mut line);
         // Whole, or not at all.
-        let line = line.strip_suffix('\n')?;
+        let Some(line) = read.ok().and_then(|_| line.strip_suffix('\n')) else {
+            return match (took, there) {
+                (true, _) => Heard::Stopped,
+                (false, true) => Heard::LetGo,
+                (false, false) => Heard::Nobody,
+            };
+        };
         // It may have been turned off since.
         if !on() {
-            return None;
+            return Heard::LetGo;
         }
-        if !line.is_empty() {
-            let verdict: Verdict = serde_json::from_str(line).ok()?;
-            return Some(Out {
-                text: prompt::output(&hook, &verdict)?.to_string(),
-                tell: Some(agent),
-            });
+        there = true;
+        if line.is_empty() {
+            limit.set(SILENT);
+            continue;
         }
-        limit.set(SILENT);
+        match serde_json::from_str(line) {
+            Ok(Word::Kept(v)) => {
+                *kept = Some(v);
+                took = true;
+            }
+            Ok(_) => return Heard::LetGo,
+            Err(_) => {
+                return match serde_json::from_str(line) {
+                    Ok(verdict) => Heard::Verdict(verdict, agent),
+                    Err(_) => Heard::LetGo,
+                }
+            }
+        }
     }
 }
 
@@ -1174,7 +1278,7 @@ mod tests {
         let at = d.path().to_owned();
         let ask = move |l: &Limit| {
             let input = bash().to_string();
-            allowed_while(on, input.as_bytes(), &at, l).and_then(Out::told)
+            allowed_while(on, input.as_bytes(), &at, l, short).and_then(Out::told)
         };
         assert_eq!(clock.watching(ask, SILENT), Ok(None));
         drop(release);
@@ -1340,6 +1444,159 @@ mod tests {
                 agent.join().unwrap();
                 assert_eq!(out.expect("an answer").told(), None, "it is gone");
             }
+        }
+    }
+
+    /// A session at a permission prompt, by its process's own file, in the folder of its agent.
+    struct AtAPrompt {
+        dir: tempfile::TempDir,
+        input: Value,
+        clock: Clock,
+    }
+
+    /// What an agent said so far to a hook that comes back: that it is there, and what to keep.
+    const TOOK: &str = "\n{\"kept\":{\"id\":\"p1\"}}\n";
+    const LET_GO: &str = "\"let_go\"\n";
+
+    impl AtAPrompt {
+        fn new(subagent: bool) -> (AtAPrompt, UnixListener) {
+            let (dir, l) = fleet(ON);
+            let mut input = bash();
+            let profile = dir.path().join("claude");
+            std::fs::create_dir_all(profile.join("sessions")).unwrap();
+            input["transcript_path"] = json!(profile.join("projects/w/s.jsonl"));
+            if subagent {
+                input["agent_id"] = json!("a1");
+            }
+            let clock = Clock::new();
+            let s = AtAPrompt { dir, input, clock };
+            s.status("waiting");
+            (s, l)
+        }
+
+        fn status(&self, status: &str) {
+            let v = json!({"sessionId": "s", "status": status, "waitingFor": "permission prompt"});
+            let dir = self.dir.path().join("claude/sessions");
+            std::fs::write(dir.join("7.tmp"), v.to_string()).unwrap();
+            std::fs::rename(dir.join("7.tmp"), dir.join("7.json")).unwrap();
+        }
+
+        fn listen(&self) -> UnixListener {
+            let path = socket(self.dir.path());
+            let _ = std::fs::remove_file(&path);
+            UnixListener::bind(path).unwrap()
+        }
+
+        /// What the hook prints, on a thread of its own.
+        fn hook(&self) -> std::thread::JoinHandle<Result<Option<String>, &'static str>> {
+            let (input, at) = (self.input.to_string(), self.dir.path().to_owned());
+            let (clock, toml) = (self.clock.clone(), at.clone());
+            let on = move || AgentConfig::load(&toml).is_ok_and(|c| c.prompts.answers);
+            let ask = move |l: &Limit| {
+                allowed_while(on, input.as_bytes(), &at, l, short).and_then(Out::told)
+            };
+            std::thread::spawn(move || clock.watching(ask, REACH))
+        }
+    }
+
+    /// The next hook's connection, and what it says first.
+    fn hello(l: &UnixListener) -> (UnixStream, Value) {
+        let (c, _) = l.accept().unwrap();
+        let mut line = String::new();
+        let mut from = BufReader::new(c.try_clone().unwrap());
+        from.read_line(&mut line).unwrap();
+        (c, serde_json::from_str(&line).unwrap())
+    }
+
+    #[test]
+    fn a_hook_beside_a_prompt_goes_from_an_agent_that_stopped_to_the_next() {
+        for subagent in [false, true] {
+            let (s, l) = AtAPrompt::new(subagent);
+            let hook = s.hook();
+            let (mut c, first) = hello(&l);
+            assert_eq!((&first["again"], first.get("kept")), (&json!(true), None));
+            c.write_all(TOOK.as_bytes()).unwrap();
+            // It stops, and so does the next one before it took the prompt.
+            drop((c, l));
+            let l = s.listen();
+            drop((hello(&l), l));
+            let l = s.listen();
+            let (mut c, last) = hello(&l);
+            assert_eq!(last["hook"], first["hook"]);
+            assert_eq!(last["kept"], json!({"id": "p1"}), "as it was given");
+            c.write_all(TOOK.as_bytes()).unwrap();
+            let own = prompt::digest(&s.input).unwrap();
+            c.write_all(verdict(true, &own).as_bytes()).unwrap();
+            hear(c);
+            let out = hook.join().unwrap().unwrap();
+            assert!(out.expect("the answer").contains("allow"), "{subagent}");
+        }
+    }
+
+    /// Whoever would have an answer for it afterwards: it doesn't ask.
+    #[test]
+    fn a_hook_beside_a_prompt_that_is_let_go_stays_away() {
+        for (what, words) in [
+            ("let go", format!("{TOOK}{LET_GO}")),
+            ("let go at once", format!("\n{LET_GO}")),
+            ("an older agent, which may show the prompt", "\n".into()),
+            ("no agent took it", String::new()),
+        ] {
+            let (s, l) = AtAPrompt::new(true);
+            let hook = s.hook();
+            let (mut c, _) = hello(&l);
+            c.write_all(words.as_bytes()).unwrap();
+            drop(c);
+            assert_eq!(hook.join().unwrap(), Ok(None), "{what}");
+            l.set_nonblocking(true).unwrap();
+            assert!(l.accept().is_err(), "{what}");
+        }
+    }
+
+    /// While no agent is there.
+    #[test]
+    fn a_hook_beside_a_prompt_waits_no_longer_than_it_may() {
+        type Event = fn(&AtAPrompt);
+        let events: [(&str, bool, Event); 5] = [
+            ("its prompt was answered", false, |s| s.status("busy")),
+            ("turned off", false, |s| {
+                std::fs::write(AgentConfig::path(s.dir.path()), "").unwrap();
+            }),
+            ("none comes", false, |s| s.clock.pass(AWAY)),
+            ("it hides its prompt", true, |s| s.clock.pass(SILENT)),
+            ("turned off, hidden", true, |s| {
+                std::fs::write(AgentConfig::path(s.dir.path()), "").unwrap();
+            }),
+        ];
+        for (what, subagent, happens) in events {
+            let (s, l) = AtAPrompt::new(subagent);
+            let hook = s.hook();
+            let (mut c, _) = hello(&l);
+            c.write_all(TOOK.as_bytes()).unwrap();
+            drop((c, l));
+            // It looks for the next one.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!hook.is_finished(), "{what}: too soon");
+            happens(&s);
+            assert_eq!(hook.join().unwrap(), Ok(None), "{what}");
+        }
+    }
+
+    /// The next agent takes the connection and says nothing. A prompt that is hidden has no more time
+    /// for that than since the last word.
+    #[test]
+    fn a_hook_that_came_back_to_an_agent_that_hangs_goes() {
+        for subagent in [false, true] {
+            let (s, l) = AtAPrompt::new(subagent);
+            let hook = s.hook();
+            let (mut c, _) = hello(&l);
+            c.write_all(TOOK.as_bytes()).unwrap();
+            let next = s.listen();
+            drop((c, l));
+            let hangs = hello(&next);
+            s.clock.pass(SILENT);
+            assert_eq!(hook.join().unwrap(), Ok(None), "{subagent}");
+            drop(hangs);
         }
     }
 

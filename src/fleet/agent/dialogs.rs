@@ -8,7 +8,8 @@
 //! hook that is let go prints nothing, which leaves the dialog as it is.
 //!
 //! A hook outlives this agent: when the connection ends without a [`Word::LetGo`], the agent stopped
-//! (an update, say), and the hook comes back to the next one ([`Hello::again`]).
+//! (an update, say), and the hook comes back to the next one ([`Hello::again`]). So does one beside a
+//! permission prompt.
 //!
 //! The transcript has an open dialog only because the plugin has a `PreToolUse` hook for the tool
 //! too (one that does nothing): without any, Claude Code 2.1.358 writes it once it is answered.
@@ -131,23 +132,28 @@ pub struct Hello {
     /// does with an answer couldn't be told, and it drops the owner's words: it is let go at once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub says: bool,
-    /// It is beside a question dialog and comes back when this agent stops, so it is told each
-    /// [`Word`]. One of an older pooltime takes any line but the answer for the end.
+    /// It comes back when this agent stops, so it is told each [`Word`]. One of an older pooltime
+    /// takes any line but the answer for the end.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
     /// The dialog it is beside, where it knows that from before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// What the agent before this one gave it to keep ([`Word::Kept`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Value>,
 }
 
-/// What a hook beside a question dialog that comes back ([`Hello::again`]) is told, on a line,
-/// besides the answer. A connection that ends without the answer or [`Word::LetGo`] was cut off: the
+/// What a hook that comes back ([`Hello::again`]) is told, on a line, besides the answer. A connection that ends without the answer or [`Word::LetGo`] was cut off: the
 /// agent stopped. An older agent says neither, whatever ends it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Word {
     /// It waits beside this dialog.
     Beside(String),
+    /// It waits beside its permission prompt, and gives the next agent this
+    /// ([`super::prompts::Kept`]).
+    Kept(Value),
     /// There is nothing to wait for here: it is not to come back.
     LetGo,
 }
@@ -561,24 +567,30 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
         says,
         again,
         dialog,
+        kept,
     }) = serde_json::from_str(&line)
     else {
         return;
     };
     let dirs = profiles.all().iter().map(|p| p.dir.clone()).collect();
     if prompt::call(&hook).is_some() {
-        let Some(reach) = on.prompts else { return };
-        if !says || !prompt::plain(&line) {
+        let reach = on.prompts.filter(|_| says && prompt::plain(&line));
+        let Some(reach) = reach else {
+            if again {
+                let _ = say(&mut write, &Word::LetGo).await;
+            }
             return;
-        }
+        };
         let write = tokio::sync::Mutex::new(write);
         let held = async {
             let whose = move || whose(&hook, dirs).map(|asked| (hook, asked));
-            if let Some((hook, asked)) = super::prompts::in_time(whose).await {
-                let prompts = profiles.prompts().clone();
-                let ways = (&reach, changed);
-                super::prompts::serve(&prompts, asked, &hook, &write, &mut read, ways).await;
-            }
+            let Some((hook, asked)) = super::prompts::in_time(whose).await else {
+                return false;
+            };
+            let prompts = profiles.prompts().clone();
+            let ways = (&reach, changed);
+            let back = again.then_some(kept);
+            super::prompts::serve(&prompts, asked, (&hook, back), &write, &mut read, ways).await
         };
         // In the same task: an agent that hangs is silent. The first beat, "the agent takes this
         // one", goes out before anything else, not only when the look at the files is slow enough:
@@ -586,10 +598,14 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
         if write.lock().await.write_all(b"\n").await.is_err() {
             return;
         }
-        tokio::select! {
+        let handed = tokio::select! {
             biased;
-            () = held => {}
-            () = beat(&write) => {}
+            handed = held => handed,
+            () = beat(&write) => false,
+        };
+        // As below: never where this task is dropped.
+        if again && !handed {
+            let _ = say(&mut *write.lock().await, &Word::LetGo).await;
         }
         return;
     }
@@ -731,7 +747,7 @@ async fn wait(
     Wait::Over
 }
 
-async fn say(write: &mut OwnedWriteHalf, word: &Word) -> anyhow::Result<()> {
+pub(super) async fn say(write: &mut OwnedWriteHalf, word: &Word) -> anyhow::Result<()> {
     let mut line = serde_json::to_vec(word)?;
     line.push(b'\n');
     Ok(write.write_all(&line).await?)
@@ -1112,6 +1128,7 @@ pub(super) mod tests {
                 says: false,
                 again: true,
                 dialog: dialog.map(str::to_owned),
+                kept: None,
             };
             let mut c = UnixStream::connect(socket(&self.fleet)).await.unwrap();
             let line = serde_json::to_string(&hello).unwrap();

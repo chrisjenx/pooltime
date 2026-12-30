@@ -34,6 +34,15 @@ pub fn assert(c: &mut Command) -> assert_cmd::assert::Assert {
 
 /// The command Claude Code runs beside an open question dialog, as the pooltime plugin has it.
 pub fn question_hook() -> String {
+    permission_hook("AskUserQuestion")
+}
+
+/// The one beside a permission prompt.
+pub fn prompt_hook() -> String {
+    permission_hook("^(?!AskUserQuestion$|ExitPlanMode$)")
+}
+
+fn permission_hook(matcher: &str) -> String {
     let file = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/plugins/pooltime/hooks/hooks.json"
@@ -41,7 +50,7 @@ pub fn question_hook() -> String {
     let hooks: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let all = hooks["hooks"]["PermissionRequest"].as_array().unwrap();
-    let its = |h: &&serde_json::Value| h["matcher"] == "AskUserQuestion";
+    let its = |h: &&serde_json::Value| h["matcher"] == matcher;
     let command = &all.iter().find(its).unwrap()["hooks"][0]["command"];
     command.as_str().unwrap().to_owned()
 }
