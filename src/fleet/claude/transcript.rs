@@ -846,7 +846,7 @@ fn blocks_of(row: &Value, content: &Value) -> Vec<Block> {
 
 /// Whether a row is a `<task-notification>`: its origin says so, or its text (a string or the
 /// first text block) starts with the tag.
-fn is_task_notification(origin: Option<&str>, content: &Value) -> bool {
+pub(crate) fn is_task_notification(origin: Option<&str>, content: &Value) -> bool {
     let text = match content {
         Value::String(s) => Some(s.as_str()),
         Value::Array(parts) => parts

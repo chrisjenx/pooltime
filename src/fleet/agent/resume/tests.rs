@@ -1,0 +1,774 @@
+//! What is decided, and what is done to a fake Claude Code. With the real one: `tests/it/move_e2e/resume.rs`.
+
+use super::*;
+use crate::fleet::agent::profiles::fake::FakeProfiles;
+use serde_json::{json, Value};
+
+const QUICK: Timing = Timing {
+    gap: Duration::from_millis(1),
+    look: Duration::from_millis(5),
+    beat: Duration::ZERO,
+    settle: Duration::from_secs(900),
+    ended: Duration::ZERO,
+    again: Duration::from_millis(30),
+};
+
+/// A running agent, as far as this goes. It ends when dropped.
+struct Agent {
+    r: Arc<Resumer>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Machine {
+    f: FakeProfiles,
+    set: Arc<ProfileSet>,
+    /// Every session: its job, and its process while it has one.
+    rows: Vec<(String, Option<u32>)>,
+}
+
+fn sid(job: &str) -> String {
+    format!("{job}-0000-4000-8000-00000000000a")
+}
+
+impl Machine {
+    /// With a session in a turn for each of `jobs`.
+    fn new(jobs: &[&str]) -> Machine {
+        let f = FakeProfiles::new(&[".claude-a"]);
+        let set = Arc::new(f.set());
+        let rows = jobs.iter().map(|j| ((*j).to_owned(), Some(7))).collect();
+        let m = Machine { f, set, rows };
+        for j in jobs {
+            m.job(j, json!({"state": "working", "tempo": "active"}));
+        }
+        m.list();
+        m
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.f.root().join("fleet")
+    }
+
+    fn job_dir(&self, job: &str) -> PathBuf {
+        self.f.dir(0).join("jobs").join(job)
+    }
+
+    /// The job's file, with `more` in it.
+    fn job(&self, job: &str, more: Value) {
+        let mut v = json!({"sessionId": sid(job), "name": job});
+        v.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        std::fs::create_dir_all(self.job_dir(job)).unwrap();
+        std::fs::write(self.job_dir(job).join("state.json"), v.to_string()).unwrap();
+    }
+
+    fn list(&self) {
+        let rows: Vec<Value> = (self.rows.iter())
+            .map(|(job, pid)| {
+                let mut v = json!({"id": job, "sessionId": sid(job), "name": job, "kind": "background",
+                    "cwd": self.f.root()});
+                if let Some(pid) = pid {
+                    v["pid"] = json!(pid);
+                    v["status"] = json!("busy");
+                }
+                v
+            })
+            .collect();
+        std::fs::write(self.f.dir(0).join("agents.json"), json!(rows).to_string()).unwrap();
+    }
+
+    /// Whether each session has a process now.
+    fn all_run(&mut self, pid: Option<u32>) {
+        self.rows.iter_mut().for_each(|r| r.1 = pid);
+        self.list();
+    }
+
+    fn agent(&self) -> Agent {
+        self.agent_that_is(true)
+    }
+
+    fn agent_that_is(&self, on: bool) -> Agent {
+        let r = Resumer::start(&self.dir(), "mini-1", on, &self.set, QUICK);
+        let (it, set) = (r.clone(), self.set.clone());
+        let task = tokio::spawn(async move { it.drive(&set).await });
+        Agent { r, task }
+    }
+
+    async fn look(&self, a: &Agent) {
+        let l = self.set.list().await;
+        assert!(l.failed.is_empty());
+        a.r.look(&self.set, &l.sessions, &l.failed);
+    }
+
+    /// The machine goes down as it is, and comes back with nothing running.
+    fn reboot(&mut self) {
+        let file = self.dir().join(RUNNING);
+        for file in [file, self.dir().join(RESUMES)] {
+            if let Some(mut v) = read::<Value>(&file) {
+                v["boot"] = json!("another");
+                std::fs::write(file, v.to_string()).unwrap();
+            }
+        }
+        self.all_run(None);
+    }
+
+    /// Time in which something could happen that must not.
+    async fn wait(&self) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    fn of(&self, job: &str) -> Option<Resume> {
+        let all = Restart::load(&self.dir())?.sessions;
+        all.into_iter().find(|r| r.session == sid(job))
+    }
+
+    fn step(&self, job: &str) -> Option<(Step, Option<Reason>)> {
+        self.of(job).map(|r| (r.step, r.why))
+    }
+
+    /// Change what is kept of `job`.
+    fn edit(&self, job: &str, change: impl Fn(&mut Resume)) {
+        let mut all = Restart::load(&self.dir()).unwrap();
+        let r = all.sessions.iter_mut().find(|r| r.session == sid(job));
+        change(r.unwrap());
+        write(&self.dir().join(RESUMES), &all);
+    }
+
+    /// The conversation of `job`: each row's time (Unix ms) and the row.
+    fn talked(&self, job: &str, rows: &[(u64, Value)]) {
+        let dir = self.f.dir(0).join("projects/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |(at, v): &(u64, Value)| {
+            let at = time::OffsetDateTime::from_unix_timestamp_nanos(*at as i128 * 1_000_000);
+            let mut v = v.clone();
+            let form = &time::format_description::well_known::Rfc3339;
+            v["timestamp"] = json!(at.unwrap().format(form).unwrap());
+            format!("{v}\n")
+        };
+        let text: String = rows.iter().map(row).collect();
+        let file = dir.join(format!("{}.jsonl", sid(job)));
+        std::fs::write(&file, text).unwrap();
+        self.job(job, json!({"state": "failed", "linkScanPath": file}));
+    }
+
+    /// What the agent makes of `r` now.
+    async fn seen(&self, a: &Agent, r: &Resume) -> Seen {
+        let p = self.set.get(&r.was.profile).unwrap();
+        a.r.look_at(p, r, now_ms()).await.unwrap()
+    }
+
+    /// The server answers, and `job` comes to `step`: why.
+    async fn until(&self, a: &Agent, job: &str, step: Step) -> Option<Reason> {
+        a.r.reached();
+        for _ in 0..3000 {
+            if let Some((_, why)) = self.step(job).filter(|(s, _)| *s == step) {
+                return why;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{job} is {:?}, not {step:?}", self.step(job));
+    }
+
+    /// `job` was started `n` times, and no start is under way.
+    async fn started(&self, job: &str, n: usize) {
+        for _ in 0..3000 {
+            if self.starts(job) >= n && !lock::is_restarting(&sid(job)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.starts(job), n);
+    }
+
+    fn queued(&self, job: &str) -> String {
+        let v: Value = read(&self.job_dir(job).join("state.json")).unwrap();
+        v["queuedPrompt"].as_str().unwrap_or_default().to_owned()
+    }
+
+    fn starts(&self, job: &str) -> usize {
+        let args = format!("respawn {job}");
+        self.f.calls().iter().filter(|c| c.args == args).count()
+    }
+}
+
+#[tokio::test]
+async fn it_waits_for_the_server_and_starts_each_once() {
+    let mut m = Machine::new(&["aa000001", "aa000002"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.wait().await;
+    assert_eq!(m.starts("aa000001"), 0, "the server hasn't answered yet");
+    m.until(&r, "aa000001", Step::Resumed).await;
+    m.until(&r, "aa000002", Step::Resumed).await;
+    m.started("aa000001", 1).await;
+    m.started("aa000002", 1).await;
+    m.all_run(Some(8));
+    m.look(&r).await;
+    r.r.reached();
+    m.wait().await;
+    for j in ["aa000001", "aa000002"] {
+        assert_eq!(m.starts(j), 1);
+        assert_eq!(
+            m.queued(j)
+                .matches("[pooltime] mini-1 went down at")
+                .count(),
+            1
+        );
+    }
+    // The agent alone starts again.
+    drop(r);
+    let r = m.agent();
+    m.look(&r).await;
+    r.r.reached();
+    m.wait().await;
+    assert_eq!((m.starts("aa000001"), m.starts("aa000002")), (1, 1));
+}
+
+#[tokio::test]
+async fn one_that_goes_down_again_each_time_is_given_up() {
+    let mut m = Machine::new(&["aa000003"]);
+    m.look(&m.agent()).await;
+    for n in 1..=TRIES {
+        m.reboot();
+        let r = m.agent();
+        m.look(&r).await;
+        m.until(&r, "aa000003", Step::Resumed).await;
+        m.started("aa000003", n).await;
+        m.all_run(Some(9));
+        m.look(&r).await;
+    }
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    let why = m.until(&r, "aa000003", Step::GaveUp).await;
+    assert_eq!(why, Some(Reason::WentDown));
+    assert_eq!(m.starts("aa000003"), TRIES);
+
+    // One that ran for long enough in between starts anew.
+    drop(r);
+    m.edit("aa000003", |r| {
+        r.step = Step::Resumed;
+        r.tries = vec![now_ms() - 3_600_000; TRIES];
+    });
+    let r = m.agent();
+    m.all_run(Some(9));
+    m.look(&r).await;
+    m.reboot();
+    drop(r);
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa000003", Step::Resumed).await;
+}
+
+#[tokio::test]
+async fn one_whose_own_process_keeps_ending_is_given_up() {
+    let mut m = Machine::new(&["aa000004"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    for n in 1..=TRIES {
+        m.until(&r, "aa000004", Step::Resumed).await;
+        m.started("aa000004", n).await;
+        let again = m.queued("aa000004").contains("told so once already");
+        assert_eq!(again, n > 1);
+        // The message was read, and its process is gone again.
+        m.job("aa000004", json!({"state": "failed", "tempo": "idle"}));
+        m.look(&r).await;
+    }
+    assert_eq!(
+        m.step("aa000004"),
+        Some((Step::GaveUp, Some(Reason::Ended)))
+    );
+    // A message starts it after all.
+    m.all_run(Some(9));
+    m.look(&r).await;
+    assert_eq!(m.step("aa000004"), Some((Step::Resumed, None)));
+}
+
+#[tokio::test]
+async fn what_is_left_and_why() {
+    let jobs = ["aa000005", "aa000006", "aa000007", "aa000008", "aa000009"];
+    let [stopped, removed, board, idle, moving] = jobs;
+    let mut m = Machine::new(&jobs);
+    m.job(idle, json!({"state": "done", "tempo": "idle"}));
+    m.look(&m.agent()).await;
+    m.job(stopped, json!({"state": "stopped"}));
+    std::fs::remove_dir_all(m.job_dir(removed)).unwrap();
+    m.rows.retain(|(j, _)| j != removed);
+    std::fs::create_dir_all(m.job_dir(board).join("tmp")).unwrap();
+    std::fs::write(
+        m.job_dir(board).join("tmp/board.json"),
+        r#"{"v": 1, "questions": []}"#,
+    )
+    .unwrap();
+    m.reboot();
+    let plist = m.f.root().join("Library/LaunchAgents");
+    std::fs::create_dir_all(&plist).unwrap();
+    std::fs::write(plist.join("dev.pooltime.assistants-keep.plist"), "").unwrap();
+    crate::config::set_thread_home(Some(m.f.root().to_owned()));
+    let r = m.agent();
+    crate::config::set_thread_home(None);
+    m.look(&r).await;
+    lock::set_moving(&sid(moving), "mini-2");
+    r.r.reached();
+    m.wait().await;
+    for (job, why) in [
+        (stopped, Reason::Stopped),
+        (removed, Reason::Removed),
+        (board, Reason::Kept),
+        (idle, Reason::Finished),
+    ] {
+        assert_eq!(m.step(job), Some((Step::Left, Some(why))));
+    }
+    let said = Restart::load(&m.dir()).unwrap().summary();
+    assert!(
+        said.contains("1 still to come, 4 left (1 finished, 1 stopped, "),
+        "{said}"
+    );
+    // Waits for the end of its move, which takes its job away.
+    assert_eq!(m.step(moving), Some((Step::Waiting, Some(Reason::Moving))));
+    std::fs::remove_dir_all(m.job_dir(moving)).unwrap();
+    lock::clear_moving(&sid(moving));
+    m.until(&r, moving, Step::Left).await;
+    assert!(jobs.iter().all(|j| m.starts(j) == 0));
+}
+
+#[tokio::test]
+async fn an_agent_that_ended_while_it_sent_sends_nothing_twice() {
+    let mut m = Machine::new(&["aa00000a"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa00000a", Step::Resumed).await;
+    // As it was noted right before.
+    drop(r);
+    m.edit("aa00000a", |r| {
+        r.step = Step::Sending;
+        r.heard = false;
+    });
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa00000a", Step::Resumed).await;
+    assert_eq!(m.queued("aa00000a").matches("[pooltime]").count(), 1);
+}
+
+#[tokio::test]
+async fn with_only_the_agent_away_what_runs_is_left_alone() {
+    let mut m = Machine::new(&["aa00000b", "aa00000c"]);
+    m.look(&m.agent()).await;
+    // One runs on, another was started again by something else.
+    m.rows[1].1 = Some(8);
+    m.list();
+    let r = m.agent();
+    m.look(&r).await;
+    r.r.reached();
+    m.wait().await;
+    assert_eq!(Restart::load(&m.dir()), None);
+    // A listing that failed says nothing, and nothing is written over.
+    m.reboot();
+    drop(r);
+    let r = m.agent();
+    r.r.look(&m.set, &[], &["claude-a".into()]);
+    r.r.reached();
+    m.wait().await;
+    assert_eq!(Restart::load(&m.dir()), None);
+    m.look(&r).await;
+    m.until(&r, "aa00000b", Step::Resumed).await;
+}
+
+#[tokio::test]
+async fn off_it_writes_nothing_down_and_starts_nothing() {
+    let mut m = Machine::new(&["aa00000d"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent_that_is(false);
+    m.look(&r).await;
+    r.r.reached();
+    m.wait().await;
+    assert_eq!(m.starts("aa00000d"), 0);
+    assert!(!m.dir().join(RUNNING).exists());
+    assert_eq!(Restart::load(&m.dir()), None);
+}
+
+#[tokio::test]
+async fn another_start_of_the_agent_decides_nothing_again() {
+    let mut m = Machine::new(&["aa000010", "aa000011"]);
+    m.job("aa000011", json!({"state": "done", "tempo": "idle"}));
+    m.look(&m.agent()).await;
+    let running = std::fs::read(m.dir().join(RUNNING)).unwrap();
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa000010", Step::Resumed).await;
+    m.started("aa000010", 1).await;
+    // Claude Code's service, which is up by now, clears what it said of all of them.
+    for j in ["aa000010", "aa000011"] {
+        m.job(j, json!({"state": "failed", "tempo": "idle"}));
+    }
+    drop(r);
+    // The agent ended before it wrote down what runs since.
+    std::fs::write(m.dir().join(RUNNING), running).unwrap();
+    m.rows[0].1 = Some(8);
+    m.list();
+    for _ in 0..2 {
+        let r = m.agent();
+        m.look(&r).await;
+        r.r.reached();
+        m.wait().await;
+    }
+    assert_eq!(m.starts("aa000010"), 1);
+    assert_eq!(m.starts("aa000011"), 0);
+    assert_eq!(
+        m.step("aa000011"),
+        Some((Step::Left, Some(Reason::Finished)))
+    );
+}
+
+#[tokio::test]
+async fn one_that_did_what_it_was_started_for_is_not_started_again() {
+    let mut m = Machine::new(&["aa000012"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa000012", Step::Resumed).await;
+    m.started("aa000012", 1).await;
+    m.job("aa000012", json!({"state": "done", "tempo": "idle"}));
+    m.rows[0].1 = Some(8);
+    std::fs::write(
+        m.f.dir(0).join("agents.json"),
+        json!([{"id": "aa000012", "sessionId": sid("aa000012"), "name": "n", "kind": "background",
+            "cwd": m.f.root(), "pid": 8, "status": "idle"}])
+        .to_string(),
+    )
+    .unwrap();
+    m.look(&r).await;
+    m.all_run(None);
+    m.job("aa000012", json!({"state": "working", "tempo": "idle"}));
+    m.look(&r).await;
+    m.wait().await;
+    assert_eq!(m.starts("aa000012"), 1);
+    assert!(m.of("aa000012").unwrap().settled);
+}
+
+#[tokio::test]
+async fn one_started_right_before_the_next_power_cut_is_not_lost() {
+    let mut m = Machine::new(&["aa000013"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa000013", Step::Resumed).await;
+    m.started("aa000013", 1).await;
+    drop(r);
+    // No look had seen it, and what runs was written long after its start.
+    let file = m.dir().join(RUNNING);
+    let mut v: Value = read(&file).unwrap();
+    v["sessions"] = json!({});
+    v["at"] = json!(now_ms() + 20_000);
+    std::fs::write(&file, v.to_string()).unwrap();
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa000013", Step::Resumed).await;
+    m.started("aa000013", 2).await;
+    assert_eq!(m.of("aa000013").unwrap().tries.len(), 2);
+}
+
+#[tokio::test]
+async fn without_a_reboot_only_what_was_cut_off_goes_on() {
+    let jobs = ["aa000014", "aa000015", "aa000016"];
+    let [cut, ended, asked] = jobs;
+    let mut m = Machine::new(&jobs);
+    m.look(&m.agent()).await;
+    let file = m.dir().join(RUNNING);
+    let mut v: Value = read(&file).unwrap();
+    v["sessions"][sid(ended)]["gone"] = json!(now_ms());
+    v["sessions"][sid(asked)]["what"] = json!("asked");
+    std::fs::write(&file, v.to_string()).unwrap();
+    m.all_run(None);
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, cut, Step::Resumed).await;
+    m.started(cut, 1).await;
+    m.wait().await;
+    let said = m.queued(cut);
+    assert!(
+        said.contains("The machine stayed up") && !said.contains("went down"),
+        "{said}"
+    );
+    assert_eq!((m.starts(ended), m.starts(asked)), (0, 0));
+    assert_eq!((m.step(ended), m.step(asked)), (None, None));
+}
+
+#[tokio::test]
+async fn what_did_not_go_on_is_said_until_it_does_or_is_removed() {
+    let jobs = ["aa000017", "aa000018"];
+    let [damaged, homeless] = jobs;
+    let mut m = Machine::new(&jobs);
+    m.look(&m.agent()).await;
+    std::fs::write(m.job_dir(damaged).join("state.json"), "").unwrap();
+    let file = m.dir().join(RUNNING);
+    let mut v: Value = read(&file).unwrap();
+    v["sessions"][sid(homeless)]["cwd"] = json!(m.f.root().join("gone"));
+    std::fs::write(&file, v.to_string()).unwrap();
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    assert_eq!(
+        m.until(&r, damaged, Step::Left).await,
+        Some(Reason::Damaged)
+    );
+    assert_eq!(
+        m.until(&r, homeless, Step::Left).await,
+        Some(Reason::FolderGone)
+    );
+    m.rows.retain(|(j, _)| j != homeless);
+    m.all_run(Some(8));
+    m.look(&r).await;
+    assert_eq!(m.step(damaged), Some((Step::Resumed, None)));
+    assert_eq!(m.step(homeless), None);
+}
+
+#[tokio::test]
+async fn a_board_alone_keeps_no_session_down() {
+    let mut m = Machine::new(&["aa000019"]);
+    std::fs::create_dir_all(m.job_dir("aa000019").join("tmp")).unwrap();
+    std::fs::write(
+        m.job_dir("aa000019").join("tmp/board.json"),
+        r#"{"v": 1, "questions": []}"#,
+    )
+    .unwrap();
+    m.look(&m.agent()).await;
+    m.reboot();
+    crate::config::set_thread_home(Some(m.f.root().to_owned()));
+    let r = m.agent();
+    crate::config::set_thread_home(None);
+    m.look(&r).await;
+    m.until(&r, "aa000019", Step::Resumed).await;
+}
+
+fn asked(text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": text}})
+}
+
+fn answered(text: &str) -> Value {
+    json!({"type": "assistant", "message": {"role": "assistant", "model": "m",
+        "content": [{"type": "text", "text": text}]}})
+}
+
+/// `job` as it waits after a reboot that ended ten minutes ago, half an hour after it began.
+async fn waiting(m: &mut Machine, job: &str) -> (Agent, Resume, u64) {
+    m.look(&m.agent()).await;
+    m.reboot();
+    let a = m.agent();
+    m.look(&a).await;
+    let mut r = m.of(job).unwrap();
+    assert_eq!(r.step, Step::Waiting);
+    let up = now_ms() / 1000 * 1000 - 10 * 60_000;
+    (r.up, r.down) = (up, up - 30 * 60_000);
+    (a, r, up)
+}
+
+#[tokio::test]
+async fn what_happened_since_is_looked_at_right_before() {
+    let mut m = Machine::new(&["aa000020"]);
+    let (a, mut r, up) = waiting(&mut m, "aa000020").await;
+    r.was.what = What::Question;
+    let before = (r.down - 5_000, asked("go"));
+    m.talked("aa000020", std::slice::from_ref(&before));
+    let seen = m.seen(&a, &r).await;
+    assert!(seen.text.contains("they have not"), "{}", seen.text);
+    assert!(!seen.ended && !seen.told);
+
+    // Its user has answered, and it is on that.
+    let theirs = (up + 60_000, asked("Blue, go ahead"));
+    m.talked("aa000020", &[before.clone(), theirs.clone()]);
+    let seen = m.seen(&a, &r).await;
+    assert!(!seen.text.contains("they have not"), "{}", seen.text);
+    assert!(seen.text.contains("go by it") && !seen.ended);
+
+    // And is done with it.
+    m.talked(
+        "aa000020",
+        &[before.clone(), theirs, (up + 90_000, answered("done"))],
+    );
+    assert!(m.seen(&a, &r).await.ended);
+
+    // Claude Code's own word of a lost command is nobody's.
+    let lost = asked("<task-notification>gone</task-notification>");
+    m.talked("aa000020", &[before.clone(), (up + 60_000, lost)]);
+    let seen = m.seen(&a, &r).await;
+    assert!(seen.text.contains("they have not"), "{}", seen.text);
+
+    // Nor is an older message of pooltime's that never went out.
+    m.talked("aa000020", std::slice::from_ref(&before));
+    m.job(
+        "aa000020",
+        json!({"state": "failed", "queuedPrompt": "[pooltime] mini-1 went down at noon"}),
+    );
+    let seen = m.seen(&a, &r).await;
+    assert!(seen.text.contains("they have not"), "{}", seen.text);
+
+    // A message that waits for its next start is not sent again, whatever was thought of it.
+    m.talked("aa000020", &[before]);
+    let first = note::first_line("mini-1", r.down, r.up, true);
+    m.job(
+        "aa000020",
+        json!({"state": "failed", "queuedPrompt": first}),
+    );
+    r.heard = true;
+    assert!(m.seen(&a, &r).await.told);
+}
+
+#[tokio::test]
+async fn an_answer_between_two_power_cuts_counts() {
+    for (then, want) in [(None, What::Turn), (Some(answered("done")), What::Finished)] {
+        let mut m = Machine::new(&["aa000026"]);
+        let (a, r, up) = waiting(&mut m, "aa000026").await;
+        drop(a);
+        m.edit("aa000026", |o| {
+            (o.up, o.down) = (r.up, r.down);
+            o.was.what = What::Question;
+        });
+        let mut rows = vec![
+            (r.down - 5_000, asked("go")),
+            (up + 60_000, asked("Blue, go ahead")),
+        ];
+        rows.extend(then.map(|t| (up + 90_000, t)));
+        m.talked("aa000026", &rows);
+        m.reboot();
+        let a = m.agent();
+        m.look(&a).await;
+        assert_eq!(m.of("aa000026").unwrap().was.what, want);
+    }
+}
+
+#[tokio::test]
+async fn a_schedule_that_ran_is_not_missed() {
+    let mut m = Machine::new(&["aa000021"]);
+    let (a, mut r, _) = waiting(&mut m, "aa000021").await;
+    r.was.what = What::Schedule;
+    let made = json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+        "toolUseResult": {"id": "c1", "recurring": true, "durable": false}});
+    let call = json!({"type": "assistant", "message": {"role": "assistant", "model": "m", "content": [
+        {"type": "tool_use", "id": "t1", "name": "CronCreate",
+         "input": {"cron": "*/10 * * * *", "prompt": "deploy it", "recurring": true}}]}});
+    let old = r.down - 3_600_000;
+    let rows = vec![(old, call), (old, made), (old, answered("made"))];
+    m.talked("aa000021", &rows);
+    let seen = m.seen(&a, &r).await;
+    assert!(
+        seen.missed && seen.text.contains("machine was down"),
+        "{}",
+        seen.text
+    );
+    // One that did other work since is started for it all the same.
+    let mut worked = rows.clone();
+    worked.push((r.up + 60_000, answered("done")));
+    m.talked("aa000021", &worked);
+    r.was.what = What::Turn;
+    let seen = m.seen(&a, &r).await;
+    assert!(seen.ended && seen.to_come);
+    r.was.what = What::Schedule;
+    m.talked("aa000021", &rows);
+    // Started for it, and it ran until just now.
+    r.armed = Some(now_ms());
+    assert!(!m.seen(&a, &r).await.missed);
+    // Only the agent was away: the session ran on until the last thing it said.
+    (r.armed, r.rebooted) = (None, false);
+    let seen = m.seen(&a, &r).await;
+    assert!(
+        seen.missed && !seen.text.contains("machine was down"),
+        "{}",
+        seen.text
+    );
+    let mut rows = rows;
+    rows.push((now_ms() - 1_000, asked("deploy it")));
+    m.talked("aa000021", &rows);
+    let missed = m.seen(&a, &r).await.missed;
+    // Unless ten minutes were just over.
+    assert!(!missed || now_ms() / 1000 % 600 < 3);
+}
+
+#[tokio::test]
+async fn turned_off_and_on_again_nothing_old_is_started() {
+    let mut m = Machine::new(&["aa000022", "aa000023"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa000022", Step::Resumed).await;
+    m.until(&r, "aa000023", Step::Resumed).await;
+    m.started("aa000022", 1).await;
+    m.started("aa000023", 1).await;
+    drop(r);
+    m.edit("aa000023", |r| r.step = Step::Waiting);
+    drop(m.agent_that_is(false));
+    let r = m.agent();
+    m.look(&r).await;
+    r.r.reached();
+    m.wait().await;
+    m.look(&r).await;
+    m.wait().await;
+    assert_eq!((m.starts("aa000022"), m.starts("aa000023")), (1, 1));
+    assert_eq!(m.step("aa000023"), Some((Step::Left, Some(Reason::Off))));
+}
+
+#[tokio::test]
+async fn one_given_up_stays_that_over_the_next_power_cut() {
+    let mut m = Machine::new(&["aa000024"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa000024", Step::Resumed).await;
+    m.started("aa000024", 1).await;
+    drop(r);
+    m.edit("aa000024", |r| r.end(Step::GaveUp, Reason::WentDown));
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    r.r.reached();
+    m.wait().await;
+    assert_eq!(m.starts("aa000024"), 1);
+    assert_eq!(
+        m.step("aa000024"),
+        Some((Step::GaveUp, Some(Reason::WentDown)))
+    );
+}
+
+#[tokio::test]
+async fn one_that_is_listed_no_more_is_not_waited_for() {
+    let mut m = Machine::new(&["aa000025"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.rows.clear();
+    m.list();
+    m.look(&r).await;
+    assert_eq!(
+        m.until(&r, "aa000025", Step::Left).await,
+        Some(Reason::Removed)
+    );
+}
+
+#[test]
+fn a_boot_has_an_id_and_a_time() {
+    let (id, at) = this_boot();
+    assert_eq!(this_boot().0, id);
+    assert!(!id.is_empty());
+    assert!(at.is_some_and(|at| at > 0 && at < now_ms()));
+}

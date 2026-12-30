@@ -3,7 +3,7 @@ name: Claude Code compat
 # The latest Claude Code release against what fleet mode depends on (tests/it/claude_compat.rs): the
 # internals the agent reads, `claude attach` and `claude agents` through the view's relay, and the
 # slash command list the view ships; and real sessions moved between two agents
-# and replied to (tests/it/move_e2e.rs). Daily, on demand, and on PRs that touch those parts: Linux on every push,
+# and replied to, and going on after a power cut (tests/it/move_e2e.rs). Daily, on demand, and on PRs that touch those parts: Linux on every push,
 # macOS once the PR is ready for review (macOS runners are few), so mark it ready when the work is
 # done and merge when this is green. Going from draft to ready starts it.
 on:
@@ -17,6 +17,8 @@ on:
       - "src/fleet/view/relay.rs"
       - "src/fleet/view/cc_commands.json"
       - "src/fleet/agent/moves/**"
+      - "src/fleet/agent/resume.rs"
+      - "src/fleet/agent/resume/**"
       - "src/fleet/agent/dialogs.rs"
       - "src/fleet/agent/replies.rs"
       - "src/cli/dialog_hook.rs"
