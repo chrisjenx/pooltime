@@ -1427,6 +1427,38 @@ fn login_never_picks_the_fleets_pool_on_a_machine_with_its_own() {
     assert!(out.contains("no accounts"), "{out}");
 }
 
+/// `pooltime keys` on a machine that has only an admin view: the fleet's pool, also when a profile
+/// uses a gateway elsewhere or none does; never while one uses a pool on this machine.
+#[test]
+fn keys_go_through_the_admin_view_whatever_other_gateway_a_profile_uses() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let _d = host.serve();
+    let m = fleet_machine(&host, true, &server, free_port());
+    for (i, url) in [None, Some("https://gateway.example.com")]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(url) = url {
+            point_profile(&m, ".claude", url);
+        }
+        let name = format!("ci-{i}");
+        let (ok, out, err) = cli_with_input(&m, &["keys", "add", &name], "");
+        assert!(ok, "{out}{err}");
+        assert!(
+            out.starts_with("ptc_") && out.trim().len() == 68,
+            "only the key"
+        );
+        assert!(err.contains("the pool in the fleet server"), "{err}");
+        let (ok, out, err) = cli_with_input(&m, &["keys", "list"], "");
+        assert!(ok && out.contains(&name), "{out}{err}");
+        let (ok, out, err) = cli_with_input(&m, &["keys", "remove", &name, "--yes"], "");
+        assert!(ok, "{out}{err}");
+    }
+    point_profile(&m, ".claude", "http://127.0.0.1:3460");
+    let (ok, out, err) = cli_with_input(&m, &["keys", "add", "ci"], "");
+    assert!(!ok && out.is_empty(), "{err}");
+}
+
 /// The right fleet server, but it can't be used: say why, not only what to set up.
 #[test]
 fn login_says_why_the_fleet_server_was_no_use() {

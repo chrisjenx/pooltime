@@ -151,33 +151,31 @@ pub async fn require(paths: &Paths) -> anyhow::Result<Client> {
         .ok_or_else(|| anyhow!(not_running_hint(paths)))
 }
 
+/// What a command does at the fleet server's pool, when this machine's Claude Code or its view
+/// leads there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThereFor {
+    SignIn,
+    Keys,
+}
+
 /// The pool an account is signed in to: [`find_managed`]'s, unless this machine can't manage that
 /// one (or there is none) and its Claude Code uses the pool in the fleet server, which an admin
 /// view here can sign accounts in to. `None` when there is no pool at all; a pool here that
 /// refuses this machine's key is an error that says what to do.
 pub async fn find_for_signin(paths: &Paths) -> anyhow::Result<Option<Client>> {
-    find_here_or_in_fleet(
-        paths,
-        "sign in",
-        "signing in there, as `pooltime view login` does",
-    )
-    .await
+    find_here_or_in_fleet(paths, ThereFor::SignIn).await
 }
 
-/// The pool whose client keys `pooltime keys` manages, found as [`find_for_signin`] does.
+/// The pool whose client keys `pooltime keys` manages: [`find_managed`]'s, unless this machine
+/// can't manage that one (or there is none) and an admin view here manages the fleet server's.
 pub async fn find_for_keys(paths: &Paths) -> anyhow::Result<Client> {
-    find_here_or_in_fleet(paths, "manage client keys", "its client keys")
+    find_here_or_in_fleet(paths, ThereFor::Keys)
         .await?
         .ok_or_else(|| anyhow!(not_running_hint(paths)))
 }
 
-/// `to` and `what`: what the command does, for the notes that say it can't, or does, go to the
-/// fleet server's pool.
-async fn find_here_or_in_fleet(
-    paths: &Paths,
-    to: &str,
-    what: &str,
-) -> anyhow::Result<Option<Client>> {
+async fn find_here_or_in_fleet(paths: &Paths, to: ThereFor) -> anyhow::Result<Option<Client>> {
     let found = find_managed(paths).await?;
     if let Some(c) = &found {
         // A remote pool was set up by hand: never another one in its place. Nor on a hiccup.
@@ -186,7 +184,15 @@ async fn find_here_or_in_fleet(
         }
     }
     if let Some((server, c)) = fleet_pool(paths, to).await {
-        eprintln!("note: Claude Code here uses the pool in the fleet server at {server}: {what}");
+        match to {
+            ThereFor::SignIn => eprintln!(
+                "note: Claude Code here uses the pool in the fleet server at {server}: signing in \
+                 there, as `pooltime view login` does"
+            ),
+            ThereFor::Keys => {
+                eprintln!("note: these are the keys of the pool in the fleet server at {server}")
+            }
+        }
         return Ok(Some(c));
     }
     if let Some(c) = &found {
@@ -195,27 +201,40 @@ async fn find_here_or_in_fleet(
     Ok(found)
 }
 
-/// The pool in the fleet server and that server's URL, when it is certain that this machine's
-/// profiles use that pool (every one connected to a pool, here or elsewhere, points at the
-/// agent's relay now, and the agent and the view are on the same server) and the
-/// view may manage it (it is an admin's, and the server runs inside the pool). Says why when only
-/// that last part fails.
-async fn fleet_pool(paths: &Paths, to: &str) -> Option<(String, Client)> {
+/// The pool in the fleet server and that server's URL, when the view may manage it (it is an
+/// admin's, and the server runs inside the pool). Says why when only that fails.
+///
+/// To sign in, it must be certain that this machine's profiles use that pool: every one connected
+/// to a pool, here or elsewhere, points at the agent's relay now, and the agent and the view are on
+/// the same server. For the keys the view is enough, unless a profile uses a pool on this machine
+/// (one that is down now, say), whose keys may be the ones meant.
+async fn fleet_pool(paths: &Paths, to: ThereFor) -> Option<(String, Client)> {
     let dir = paths.fleet_dir();
-    let agent = AgentConfig::load(&dir).ok()?;
     let view = ViewConfig::load(&dir).ok()?;
+    let agent = AgentConfig::load(&dir).ok();
     let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
-    let relay = agent.inference.relay_url();
+    let relay = agent.as_ref().map(|a| a.inference.relay_url());
+    let on_relay = |u: &str| relay.as_deref().is_some_and(|r| same(u, r));
     // Where each profile points now: a record, or an entry in `config.toml`, can be left over
     // from before the profile moved to or from a pool here.
     let own = Config::load(paths).ok()?.profiles;
     let recorded = crate::claude_code::remote::records(paths);
-    let all_on_relay = own
-        .iter()
-        .map(|p| &p.settings_dir)
+    let urls: Vec<Option<String>> = (own.iter().map(|p| &p.settings_dir))
         .chain(recorded.iter().map(|r| &r.settings_dir))
-        .all(|dir| crate::claude_code::remote::pool_url(dir).is_some_and(|u| same(&u, &relay)));
-    if recorded.is_empty() || !all_on_relay || !same(&agent.server, &view.server) {
+        .map(|dir| crate::claude_code::remote::pool_url(dir))
+        .collect();
+    let certain = match to {
+        ThereFor::SignIn => {
+            !recorded.is_empty()
+                && urls.iter().all(|u| u.as_deref().is_some_and(on_relay))
+                && agent.is_some_and(|a| same(&a.server, &view.server))
+        }
+        ThereFor::Keys => !urls
+            .iter()
+            .flatten()
+            .any(|u| !on_relay(u) && reqwest::Url::parse(u).is_ok_and(|u| is_loopback(&u))),
+    };
+    if !certain {
         return None;
     }
     let c = super::view::pool_client(&view).ok()?;
@@ -226,7 +245,11 @@ async fn fleet_pool(paths: &Paths, to: &str) -> Option<(String, Client)> {
         Ok(_) => Some((view.server, c)),
         Err(e) => {
             eprintln!(
-                "note: can't {to} through the fleet server at {}: {e:#}",
+                "note: can't {} through the fleet server at {}: {e:#}",
+                match to {
+                    ThereFor::SignIn => "sign in",
+                    ThereFor::Keys => "manage client keys",
+                },
                 view.server
             );
             None
