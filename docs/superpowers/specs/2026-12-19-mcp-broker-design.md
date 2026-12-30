@@ -7,10 +7,10 @@ it proxies the remote HTTP servers and does not run stdio clients. User docs:
 
 ## Problem
 
-MCP servers that use OAuth (remote HTTP servers such as the Slack and Linear plugins' servers,
-or a Home Assistant MCP at an https URL) need a browser sign-in on every machine. The owner won't
-sign in on each Mac mini. Copying tokens doesn't work: refresh tokens rotate, so two holders of
-one refresh token revoke each other, the same failure the pool's accounts avoid
+MCP servers that use OAuth (remote HTTP servers such as the Slack and Linear plugins' servers, or a
+self-hosted MCP server at an https URL) need a browser sign-in on every machine. Signing in on each
+machine by hand is too much work. Copying tokens doesn't work: refresh tokens rotate, so two
+holders of one refresh token revoke each other, the same failure the pool's accounts avoid
 (`accounts export --transfer`).
 
 ## Decision
@@ -112,8 +112,8 @@ authorization server, so the two never share a refresh token.
   laptop keeps its own sign-ins by default.
 - **Pinned fleets:** Node's TLS checks the system's authorities, so Claude Code can't reach a
   server with a self-signed certificate. The agent writes no entries under pinned trust and logs
-  why. A loopback relay in the agent would lift this. It wasn't built: the owner's server is
-  public.
+  why. A loopback relay in the agent would lift this. It wasn't built: a public server doesn't need
+  it.
 
 ### Plugin servers
 
@@ -219,8 +219,8 @@ Added after the first release (overrides the sections above where they differ).
 
 ### Repo-bound grants
 
-- **Why.** Some servers are signed in per project (a Sentry organisation per client). A user-scope
-  entry can't tell repos apart.
+- **Why.** Some servers are signed in per project (one Sentry organisation per project, say). A
+  user-scope entry can't tell repos apart.
 - **Key.** A grant is keyed by `(profile, name, repo)`, `repo` being `''` for the user-wide grant
   or the repo key config sync uses (`git__<host>__<owner>__<repo>`, every byte outside
   `[A-Za-z0-9.-]` as `%XX`; `path__<dir>` for a folder with no origin). `server mcp login --repo`

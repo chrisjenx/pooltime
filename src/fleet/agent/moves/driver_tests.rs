@@ -3317,7 +3317,7 @@ async fn a_move_carries_nothing_from_outside_the_checkout() {
     let outside = [
         (st.join("results/r1.json"), "{\"ok\":true}"),
         (st.join("signing"), "FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000"),
-        (home.join(".infra.env"), "export A_TOKEN=VALUE-A-FAKE\n"),
+        (home.join(".app.env"), "export A_TOKEN=VALUE-A-FAKE\n"),
         (tmp.clone(), "scratch\n"),
         (
             crate::fleet::agent::sync::memory_dir(&w.src.cfg, &main).join("MEMORY.md"),
@@ -3329,7 +3329,7 @@ async fn a_move_carries_nothing_from_outside_the_checkout() {
         write(p, body);
     }
     w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
-        {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": format!("source ~/.infra.env && cd ~/.app-state && ./run.sh \"$A_TOKEN\" > /tmp/out.txt; cat {}", tmp.display())}},
+        {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": format!("source ~/.app.env && cd ~/.app-state && ./run.sh \"$A_TOKEN\" > /tmp/out.txt; cat {}", tmp.display())}},
         {"type": "tool_use", "id": "t10", "name": "Read", "input": {"file_path": st.join("results/r1.json")}}
     ]}})]);
     let listing = |dir: &Path| {
@@ -3386,7 +3386,7 @@ async fn a_move_carries_nothing_from_outside_the_checkout() {
         assert!(
             ![
                 "app-state",
-                "infra.env",
+                "app.env",
                 "MEMORY.md",
                 "house.md",
                 "notes.txt"
@@ -3451,7 +3451,7 @@ async fn as_an_older_source(w: &World, up: &AgentMove, rsync: bool, homes: bool)
         "folders": [{"path": ".app-state", "files": 1, "bytes": 2}],
         "home_files": [".app-state/r1.json"],
         "secret_files": [".app-state/signing"],
-        "env_files": [{"path": ".infra.env", "keys": ["A_TOKEN"]}],
+        "env_files": [{"path": ".app.env", "keys": ["A_TOKEN"]}],
         "memory": ["0/MEMORY.md"],
         "rules": ["house.md"],
         "tools": ["build/app"],

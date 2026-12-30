@@ -1339,13 +1339,13 @@ esac
     #[test]
     fn env_arguments() {
         assert_eq!(
-            parse_env_arg("~/.infra.env:A,B").unwrap(),
+            parse_env_arg("~/.app.env:A,B").unwrap(),
             (
-                "~/.infra.env".to_owned(),
+                "~/.app.env".to_owned(),
                 vec!["A".to_owned(), "B".to_owned()]
             )
         );
-        assert!(parse_env_arg("~/.infra.env").is_err());
+        assert!(parse_env_arg("~/.app.env").is_err());
         assert!(parse_env_arg("f:my-key").is_err());
         let home = Path::new("/home/user");
         assert_eq!(expand("~/.x", home), home.join(".x"));
@@ -1358,7 +1358,7 @@ esac
         let home = t.path().join("home");
         std::fs::create_dir_all(home.join(".state")).unwrap();
         std::fs::write(
-            home.join(".infra.env"),
+            home.join(".app.env"),
             "export A_TOKEN=VALUE-A-FAKE\nHAVE_IT=old\nUNRELATED=nope\n",
         )
         .unwrap();
@@ -1366,8 +1366,8 @@ esac
         let spec = Spec {
             typed: vec![],
             env: vec![(
-                "~/.infra.env".into(),
-                home.join(".infra.env"),
+                "~/.app.env".into(),
+                home.join(".app.env"),
                 vec!["A_TOKEN".into(), "HAVE_IT".into()],
             )],
             files: vec![(
@@ -1386,16 +1386,16 @@ esac
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "not added to Deploy: HAVE_IT (from ~/.infra.env) (why is said above)"
+            "not added to Deploy: HAVE_IT (from ~/.app.env) (why is said above)"
         );
         let out = String::from_utf8(out).unwrap();
         assert!(
-            out.contains("added A_TOKEN (from ~/.infra.env) to Deploy"),
+            out.contains("added A_TOKEN (from ~/.app.env) to Deploy"),
             "{out}"
         );
         assert!(
             out.contains(
-                "HAVE_IT (from ~/.infra.env) is in Deploy already, with a different value"
+                "HAVE_IT (from ~/.app.env) is in Deploy already, with a different value"
             ),
             "{out}"
         );

@@ -1119,8 +1119,8 @@ fn a_pool_on_another_machine_is_managed_with_its_remote_admin_key() {
     assert!(!saved.exists());
 }
 
-/// The owner's report: through a relay (a pool answers here, but not this machine's), `accounts
-/// remove` asked "Remove account ...?" and only then failed. It must fail first, and say why.
+/// Through a relay (a pool answers here, but not this machine's), `accounts
+/// remove` once asked "Remove account ...?" and only then failed. It must fail first, and say why.
 #[test]
 fn a_pool_that_refuses_this_machines_key_fails_before_any_question() {
     let host = Home::new();

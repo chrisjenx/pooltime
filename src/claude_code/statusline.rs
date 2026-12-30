@@ -10,7 +10,7 @@
 //!   [`crate::cli::status::PoolUse`]); `seven_day_used` is the rolling share (`seven_day_left` is
 //!   kept for older readers). `runway` is `{state, short_by_secs}` only while the runway forecast
 //!   is at risk with a full day of history ([`crate::analytics::runway`]), else `null`.
-//! - [`segment`] renders it without any network: `pool 6/8 · wk 3.7 used · 5.0 left · ⚠ 2 need
+//! - [`segment`] renders it without any network: `pool 6/8 · wk 3.1 used · 4.6 left · ⚠ 2 need
 //!   login` (this week's use, which never drops within a week, beside the headroom, which jumps
 //!   when an account's window resets), `pool 6/8 · 7d 59% used` (the rolling share) without the
 //!   week's figure, or `pool down` when the cache is missing, unreadable or older than
@@ -682,16 +682,16 @@ mod tests {
         };
         // Accounts just reset: the rolling share is low (16%), the week's use is not.
         assert_eq!(
-            with(json!(3.7), json!(5.04)),
-            "pool 6/8 · wk 3.7 used · 5.0 left · ⚠ 2 need login"
+            with(json!(3.1), json!(4.63)),
+            "pool 6/8 · wk 3.1 used · 4.6 left · ⚠ 2 need login"
         );
         assert_eq!(
-            with(json!(3.7), Value::Null),
-            "pool 6/8 · wk 3.7 used · ⚠ 2 need login"
+            with(json!(3.1), Value::Null),
+            "pool 6/8 · wk 3.1 used · ⚠ 2 need login"
         );
         // No burn report: the rolling share.
         assert_eq!(
-            with(Value::Null, json!(5.04)),
+            with(Value::Null, json!(4.63)),
             "pool 6/8 · 7d 16% used · ⚠ 2 need login"
         );
     }

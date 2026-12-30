@@ -304,7 +304,7 @@ installs `bw` on a yes. See
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (one with too little memory for builds). [Light sessions](#a-light-machine) go to a light machine while it has room; sessions that build stay off it. See [Placement](#placement-and-resources) |
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
-| `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
+| `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; a 12-core 48 GB mini gets 8, a 10-core 32 GB laptop 6, or 3 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
 | `--fleet-login on\|off\|auto` | take the fleet server's Bitwarden login, which `pooltime secrets` needs (`on`), or keep whatever login is here (`off`). `auto` (the default): every Mac but a `light` one and one set up without secrets. See [Deploy keys](secrets.md) |
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
@@ -675,15 +675,15 @@ there, and the project).
 
 Beside "New sessions: …" the header shows the pool: accounts by state, the time to empty from
 the runway forecast, this week's usage beside the rolling headroom, and the mean 5-hour usage, for
-example `pool 6 subs: 1 billing · 5 ok · runway ok · week 3.7 subs used (on pace 3.7) · 5.0 left
+example `pool 4 subs: 1 billing · 3 ok · runway ok · week 2.4 subs used (on pace 2.8) · 2.6 left
 now · 5h 12%`. "week" is what the pool consumed since the week began (it never drops within a
 week); "left now" is the accounts' rolling 7-day windows summed, which jumps up when an account's
-window resets. Without the burn report the line shows the rolling share instead (`7d 16% used ·
-5.0 left now`). These are the same numbers as `pooltime status` and the MCP `pool_health` and
+window resets. Without the burn report the line shows the rolling share instead (`7d 35% used ·
+2.6 left now`). These are the same numbers as `pooltime status` and the MCP `pool_health` and
 `pool_usage` tools. The accounts turn rose when one needs signing in again. A part turns amber
 when capacity is low: the rolling 7-day windows 90% used, no account ready, or the pool running
 out before its reset. On a narrow terminal the 5-hour usage goes first, then the usage, runway
-and accounts shorten in that order (`pool 5/6 ok · runway ok · wk 3.7 used · 5.0 left`), then
+and accounts shorten in that order (`pool 3/4 ok · runway ok · wk 2.4 used · 2.6 left`), then
 the usage and the runway go; the line never wraps.
 The pool is the fleet server's when the view's token is an admin's and the server runs inside a
 pool (`/fleet/v1/pool/…`). Otherwise it is the daemon on this machine, read with the management
@@ -2677,7 +2677,7 @@ is written over (the machine the session comes from normally has it too).
 **Failure notes.** Every failure says what failed and why, with the words of the command that
 failed (its first `fatal:` or `error:` line, else the first line that isn't a `hint:`, on its
 error output or else its output, trimmed). What the fleet server, the views and pushes see names
-no one's folders: the home folder is said `~` (as in `~/.infra.env`) and any other absolute path
+no one's folders: the home folder is said `~` (as in `~/.app.env`) and any other absolute path
 `<path>`, every one wherever it starts in a word (after `=`, `:` or `file://` too, as in
 `PATH=/a:/b`, and the path of an `ssh://host/…` URL) and including the words after it when it
 has spaces in it; the note is one line of at most 600 characters. The session's own note ("The move to mini-1 was cancelled
@@ -3341,7 +3341,7 @@ server's `config.toml`, by repo name or GitHub project:
 ```toml
 [fleet.weights]
 "mobile-app" = "heavy"            # 3
-"acme/route-planner" = "medium"      # 2 (a project without a weight is medium)
+"acme/shop" = "medium"            # 2 (a project without a weight is medium)
 handbook = "light"                # 1; a number (above 0, at most 10) works too
 ```
 
@@ -3397,7 +3397,7 @@ applies the rules above among them (rule `location`, or `light_preferred` for a 
 light machine).
 
 **Why it went there.** Every placement says why, with the numbers it decided on:
-`mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
+`mini-a: least loaded · busy 4/8 · load 4.0/12 · 22.0 GB free` (the rule is one of least loaded,
 least loaded remote (or local) machine for `@remote` / `@local`, kept off the light
 machines, light session on a light machine, all busy: least bad, all short of memory: least bad,
 asked for, the only machine that can take it, no remote (or local) machine can take it). The view's status
@@ -4227,7 +4227,7 @@ There are two ways, one per machine:
 - **Through the fleet server** (`--server`, recommended): every machine pushes and pulls through the
   always-on fleet server, so it works with any machine, the laptop included, switched off. It also
   carries user-scope MCP servers and the server's [secrets](#secrets-for-mcp-servers).
-- **Through a shared folder** (`--dir`): a shared filesystem, such as CephFS, mounted on every
+- **Through a shared folder** (`--dir`): a shared filesystem mounted on every
   machine. Folders are symlinked into it.
 
 Credentials are never shared either way: the keys listed under [Kept per machine](#kept-per-machine),
@@ -4567,7 +4567,7 @@ keeps the only refresh token and refreshes it, and every machine reaches the ser
 ```sh
 # On the fleet server:
 pooltime server mcp login linear --url https://mcp.linear.app/mcp
-pooltime server mcp login home-assistant --url https://ha.example.com/mcp_server/sse
+pooltime server mcp login wiki --url https://wiki.example.com/mcp
 pooltime server mcp list                # status, token expiry, last refresh; never a token, nor a URL's query
 pooltime server mcp logout linear       # machines take it out within a minute
 ```
@@ -5235,7 +5235,7 @@ top records what was written last.
 #### How files stay in step
 
 - Each file sync holds an exclusive `flock` on a lock file in the share (`.locks/`), so two machines
-  never write the same file at once. CephFS honours these across machines.
+  never write the same file at once. The filesystem must honour these across machines (CephFS does).
 - Each side is compared with the copy both last agreed on. A change on one side is copied over.
   Changes on both sides are merged three ways:
   - JSON settings merge key by key;

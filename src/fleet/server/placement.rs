@@ -1094,13 +1094,13 @@ mod tests {
         assert_eq!(pick(&m, "app", None, 0).unwrap(), "has");
     }
 
-    // The owner's fleet: a light laptop (16 cores, 128 GB: capacity 5) and two heavy minis
-    // (18 cores, 64 GB: capacity 12), each with every repo.
+    // A fleet of a light laptop (capacity 5) and two heavy minis
+    // (capacity 12), each with every repo.
 
     const GIB: u64 = 1 << 30;
 
     fn machine(role: MachineRole, cap: u32, cores: u32, mem_gib: u64) -> MachineReport {
-        let mut r = report(&["mobile-app", "route-planner", "pooltime"], &["dispatch"]);
+        let mut r = report(&["mobile-app", "report-tool", "pooltime"], &["dispatch"]);
         r.role = Some(role);
         r.capacity = Some(cap);
         r.load.cores = cores;
@@ -1122,7 +1122,7 @@ mod tests {
     fn owner_weights() -> Weights {
         Weights::from([
             ("mobile-app".to_owned(), HEAVY),
-            ("route-planner".to_owned(), MEDIUM),
+            ("report-tool".to_owned(), MEDIUM),
             // By GitHub project, as `[fleet.weights]` may name it.
             ("acme/pooltime".to_owned(), LIGHT),
         ])
@@ -1202,7 +1202,7 @@ mod tests {
         run(&mut a, "mobile-app", 2);
         a.load.load1 = Some(6.0);
         let mut b = mini();
-        run(&mut b, "route-planner", 1);
+        run(&mut b, "report-tool", 1);
         let p = fleet_pick(&idle_laptop, &a, &b, "mobile-app");
         assert_eq!(p.machine, "mini-b");
         assert_eq!(p.rule, placement_rule::KEPT_OFF_LIGHT);
@@ -1258,23 +1258,23 @@ mod tests {
         let mut l = laptop();
         l.load.load1 = Some(8.0);
         let mut a = mini();
-        run(&mut a, "route-planner", 2);
+        run(&mut a, "report-tool", 2);
         let mut b = mini();
-        run(&mut b, "route-planner", 1);
+        run(&mut b, "report-tool", 1);
         b.load.load1 = Some(2.0);
-        let p = fleet_pick(&l, &a, &b, "route-planner");
+        let p = fleet_pick(&l, &a, &b, "report-tool");
         // laptop: 4/5 + 8/16; mini-a: 6/12; mini-b: 4/12 + 2/18 (all + 0.4 memory).
         assert_eq!(p.machine, "mini-b");
         assert_eq!(p.rule, placement_rule::KEPT_OFF_LIGHT);
         assert_eq!(p.weight, MEDIUM);
         let idle = laptop();
-        let p = fleet_pick(&idle, &mini(), &mini(), "route-planner");
+        let p = fleet_pick(&idle, &mini(), &mini(), "report-tool");
         assert_eq!(p.machine, "mini-a");
         let mut a = mini();
         a.load.load1 = Some(18.0);
         let mut b = mini();
         b.load.load1 = Some(18.0);
-        let p = fleet_pick(&idle, &a, &b, "route-planner");
+        let p = fleet_pick(&idle, &a, &b, "report-tool");
         assert_eq!(p.machine, "mini-a", "nor from loaded minis");
     }
 
@@ -1321,7 +1321,7 @@ mod tests {
             remote,
             Target::Prefer(MachineLocation::Remote),
         ] {
-            for repo in ["mobile-app", "route-planner", "pooltime"] {
+            for repo in ["mobile-app", "report-tool", "pooltime"] {
                 let on = |light: &MachineReport, up| {
                     let m = [("light-1", light, up), ("mini-a", &a, true)];
                     place_work(&m, repo, requested, Work::Light)
@@ -1374,7 +1374,7 @@ mod tests {
             ("pooltime", Work::Build),
             ("mobile-app", Work::Build),
             ("mobile-app", Work::ByProject),
-            ("route-planner", Work::ByProject),
+            ("report-tool", Work::ByProject),
         ] {
             for requested in [Target::Auto, Target::Location(MachineLocation::Remote)] {
                 let m = [("light-1", &light, true), ("mini-a", &a, true)];
@@ -1394,7 +1394,7 @@ mod tests {
         let mut a = mini();
         a.load.mem_pressure = Some(true);
         let mut b = mini();
-        run(&mut b, "route-planner", 3);
+        run(&mut b, "report-tool", 3);
         b.load.load1 = Some(9.0);
         let p = fleet_pick(&l, &a, &b, "mobile-app");
         assert_eq!(p.machine, "mini-b", "the idle mini is short of memory");
@@ -1405,7 +1405,7 @@ mod tests {
         let mut b = mini();
         b.load.mem_pressure = Some(true);
         b.load.load1 = Some(9.0);
-        let p = fleet_pick(&l, &a, &b, "route-planner");
+        let p = fleet_pick(&l, &a, &b, "report-tool");
         assert_eq!(p.machine, "mini-a");
         assert_eq!(p.rule, placement_rule::KEPT_OFF_LIGHT);
         let p = fleet_pick(&l, &a, &b, "pooltime");
@@ -1430,7 +1430,7 @@ mod tests {
         let mut b = mini();
         run(&mut b, "mobile-app", 4);
         b.load.load1 = Some(12.0);
-        let p = fleet_pick(&l, &a, &b, "route-planner");
+        let p = fleet_pick(&l, &a, &b, "report-tool");
         assert_eq!(p.machine, "mini-b");
         assert_eq!(p.rule, placement_rule::ALL_BUSY);
         assert_eq!(p.busy, 14.0);
@@ -1525,7 +1525,7 @@ mod tests {
         let mut a = mini();
         a.load.swap_used_mb = Some(4096.0);
         let mut b = mini();
-        run(&mut b, "route-planner", 2);
+        run(&mut b, "report-tool", 2);
         let p = fleet_pick(&l, &a, &b, "mobile-app");
         // mini-a: 3/12 + 0.4 + 0.25 swap; mini-b: 7/12 + 0.4.
         assert_eq!(p.machine, "mini-a", "swap is a small term, not a skip");

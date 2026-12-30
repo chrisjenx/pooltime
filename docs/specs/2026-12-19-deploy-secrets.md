@@ -6,20 +6,18 @@ come right after `fleet_fetch`.
 
 ## Why
 
-The owner's main use case is deploying. Today a session on a mini has to message a session on the
-laptop to run a deployment, because the keys live in the owner's Bitwarden vault on the laptop.
-The owner wants a session on a mini to run the deployment itself, including one started from
-the phone while the owner is away and the laptop is off. Bitwarden on the laptop needs a
-biometric unlock, so it can't serve an unattended machine. The owner doesn't want a second
-Bitwarden product with its own logins to manage.
+The main use case is deploying. Without this, a session on a mini has to message a session on the
+laptop to run a deployment, because the keys live in the owner's Bitwarden vault on the laptop. A
+session on a mini should run the deployment itself, including one started from the phone while the
+laptop is off. Bitwarden on the laptop needs a biometric unlock, so it can't serve an unattended
+machine. A second Bitwarden product would add its own logins to manage.
 
 ## Goals, non-goals, anti-goals
 
 - **Goals:**
   - A session on any fleet machine can run a command (a deploy script) with the keys it needs,
     with no person present and the laptop off.
-  - The owner manages the keys in the vault they already use, the Bitwarden Families plan, with
-    no second login.
+  - The owner manages the keys in the Bitwarden vault they already use, with no second login.
   - The minis can read only the keys meant for them.
 - **Non-goals:**
   - A pooltime-made secret store.
@@ -33,27 +31,27 @@ Bitwarden product with its own logins to manage.
 
 ## Owner decisions (2026-12-19)
 
-- **First choice:** a **"fleet" member in the Families organization**, with read-only access to
-  one **Deploy** collection, used through Bitwarden's `bw` CLI with an API key.
-- **Fallback:** if that doesn't work in practice, upgrade the family organization to Teams and use
-  Secrets Manager (`bws`, one machine account per machine). The pooltime side keeps a "source"
-  seam so the fallback only changes where values come from.
+- **First choice:** a **"fleet" member in the owner's organization**, with read-only access to one
+  **Deploy** collection, used through Bitwarden's `bw` CLI with an API key.
+- **Fallback:** if that doesn't work in practice, move the organization to Teams and use Secrets
+  Manager (`bws`, one machine account per machine). The pooltime side keeps a "source" seam so the
+  fallback only changes where values come from.
 - **Rejected:** the free Secrets Manager tier, because it is a separate organization with
   separate logins to manage.
 
 - **Where the login is kept (2026-12-19, after review):** a private file,
-  `~/.pooltime/secrets/creds`, not the login Keychain. Fleet sessions run under the agent's
-  launchd daemon, and for those the login Keychain is locked ("User interaction is not allowed"),
-  even while someone is logged in at the console (confirmed on a mini). `gh` on the minis keeps
-  its token in a file for the same reason. The file is no weaker in practice: any process running
-  as the user could already read the Keychain items silently through `/usr/bin/security` whenever
-  the Keychain was unlocked.
+  `~/.pooltime/secrets/creds`, not the login Keychain. Fleet sessions run under the agent's launchd
+  daemon, and for those the login Keychain is locked ("User interaction is not allowed"), even
+  while someone is logged in at the console (confirmed on a mini). `gh` keeps its token in a file
+  on such a machine for the same reason. The file is no weaker in practice: any process running as
+  the user could already read the Keychain items silently through `/usr/bin/security` whenever the
+  Keychain was unlocked.
 
 ## Approaches
 
 | Approach | Verdict |
 |---|---|
-| **A fleet member of the Families organization, read-only on a Deploy collection, via `bw` + API key** | **Chosen.** No new product, organization or cost (it uses one of the 6 Families seats). Keys are managed in the owner's normal vault and apps. Downside: one shared account for all minis, so there is no per-mini revocation. Revoking means changing that account's password or rotating its API key. |
+| **A fleet member of the owner's organization, read-only on a Deploy collection, via `bw` + API key** | **Chosen.** No new product, organization or cost (it uses one seat). Keys are managed in the owner's normal vault and apps. Downside: one shared account for all minis, so there is no per-mini revocation. Revoking means changing that account's password or rotating its API key. |
 | Bitwarden Secrets Manager (free org, or Teams) | It is a second organization with its own logins. It is the fallback, through Teams on the existing organization. |
 | An encrypted file in a private repo (sops/age) | Another tool, with keys edited in a terminal. |
 | Each mini's Keychain, filled by hand | Keys drift and rotation is manual. |
@@ -63,12 +61,12 @@ Bitwarden product with its own logins to manage.
 
 ### Owner setup (once)
 
-1. In the Families organization, create a collection (Bitwarden now calls them "shared folders")
+1. In your Bitwarden organization, create a collection (Bitwarden now calls them "shared folders")
    named `Deploy`. Each key is a Login item whose **name** is the environment variable, e.g.
    `CLOUDFLARE_API_TOKEN`, and whose **password** is the value. An item may instead hold several
    keys as custom fields, each field name being a variable.
 2. Create a Bitwarden account for the fleet, e.g. `fleet@<owner's domain>`, and invite it to the
-   Families organization with **read-only** access to `Deploy` only.
+   organization with **read-only** access to `Deploy` only.
 3. Signed in as that account, create its personal **API key** (`client_id` and `client_secret`).
 
 ### On each machine: `pooltime secrets`
@@ -125,7 +123,7 @@ Bitwarden product with its own logins to manage.
   - No rule about running `bw` itself (an earlier draft denied `Bash(bw:*)`): without the creds
     file a session can't unlock the fleet vault, so blocking the file is what matters, and rules
     that only mention `~/.pooltime/secrets` do nothing on a machine with no such folder. Config
-    sync carries the rules to every machine, the laptop included, whose sessions use `bw` to
+    sync carries the rules to every machine, the laptop included, whose sessions may use `bw` to
     manage Deploy.
   - `autoMode.environment`: what `pooltime secrets run <collection> -- <cmd>` does.
   - `autoMode.allow`: `pooltime secrets run Deploy -- <the repo's own deploy, release or
@@ -154,8 +152,8 @@ Bitwarden product with its own logins to manage.
     profile (with no terminal it prints the `guard --profile` command); `pooltime secrets setup`
     ends with a one-line hint when a served profile lacks them.
   - Config sync shares `settings.json`, so the rules reach the profile on every machine.
-- **Owner's policy:** `Deploy` holds non-production keys only; production credentials stay in
-  GitHub Actions secrets.
+- **Recommended policy:** `Deploy` holds non-production keys only; production credentials stay with
+  the CI system.
 - **Limits, stated plainly:**
   - **Masking is a guard rail, not a boundary.** The boundary is what the fleet account can read
     (only Deploy) plus the classifier's judgment.
@@ -169,7 +167,7 @@ Bitwarden product with its own logins to manage.
 
 ### Phone and fleet flow
 
-The owner (or a listener session) asks for a deploy. A session on a mini runs
+The owner (or a session acting for them) asks for a deploy. A session on a mini runs
 `pooltime secrets run Deploy -- ./deploy.sh` there. The laptop is not involved.
 
 ### Errors

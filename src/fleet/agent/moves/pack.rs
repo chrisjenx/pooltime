@@ -821,7 +821,7 @@ mod tests {
             "folders": [{"path": ".st", "files": 1, "bytes": 2}],
             "home_files": [".st/r.json"],
             "secret_files": [".st/signing"],
-            "env_files": [{"path": ".infra.env", "keys": ["A"]}],
+            "env_files": [{"path": ".app.env", "keys": ["A"]}],
             "memory": ["0/MEMORY.md"],
             "rules": ["house.md"],
         });
