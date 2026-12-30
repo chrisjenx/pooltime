@@ -75,7 +75,7 @@ impl FleetState {
     /// Call machine `old` `new` from now on. What the owner has left to do, a line each.
     pub fn rename_machine(&self, old: &str, new: &str) -> Result<Vec<String>, RenameError> {
         {
-            let moves = self.moves();
+            let mut moves = self.moves();
             // Its agent would report between the two, under a name the registry doesn't have.
             let mut registry = self.registry();
             // The other machine's agent knows it by its name until the move is done.
@@ -84,6 +84,9 @@ impl FleetState {
             }
             self.auth.rename_machine(old, new)?;
             registry.rename_machine(old, new, Instant::now());
+            // Written again below, where a failure is told.
+            let _ = moves.rename_machine(old, new);
+            registry.set_moves(moves.overlay(std::time::SystemTime::now()));
         }
         let mut left = self.follow_rename(old, new);
         for m in self.registry().shells_only_from(old) {
@@ -98,7 +101,17 @@ impl FleetState {
     pub(super) fn finish_renames(&self) {
         match self.auth.unfinished_renames() {
             Ok(names) => {
+                let live = self.auth.active_names(super::auth::Role::Machine);
                 for (old, new) in names {
+                    // What goes by the old name now may be another machine's.
+                    if !live.as_ref().is_ok_and(|l| !l.contains(&old)) {
+                        tracing::warn!(
+                            old,
+                            new,
+                            "a rename stays unfinished: the old name is in use again"
+                        );
+                        continue;
+                    }
                     self.registry().rename_machine(&old, &new, Instant::now());
                     self.follow_rename(&old, &new);
                 }
@@ -290,7 +303,7 @@ mod tests {
         assert!(tag.repeats);
     }
 
-    /// A server that knows machine `mini-1` in every way there is.
+    /// A server that keeps something of machine `mini-1` in each of its files.
     fn known(dir: &Path) -> (Arc<FleetState>, String) {
         let config = "# mine\n[fleet.machines.mini-1.cleanup]\nold_days = 1\n\n\
                       [fleet.machines.mini-11.cleanup]\nold_days = 9\n";
@@ -424,5 +437,98 @@ mod tests {
             left.len() == 1 && left[0].starts_with("mini-2 "),
             "{left:?}"
         );
+    }
+
+    #[test]
+    fn open_connections_outlast_a_rename_also_in_a_pool_that_handed_over() {
+        use super::super::tunnel::{Kind, Pairings};
+        let d = tempfile::tempdir().unwrap();
+        let st = server(d.path());
+        join(&st, "mini-1");
+        join(&st, "laptop");
+        let now = Instant::now();
+        // The pool before this one: nobody tells it of the rename.
+        let before = Pairings::default();
+        for p in [&before, &st.settings.pairings] {
+            let mut t = p.lock();
+            t.grant("machine laptop", "mini-1", Kind::Ssh, now).unwrap();
+            t.grant("machine mini-1", "laptop", Kind::Ssh, now).unwrap();
+        }
+        st.rename_machine("mini-1", "mac-1").unwrap();
+        assert_eq!(before.close_revoked(&st.auth), 0);
+        assert_eq!(st.close_revoked_pairings(), 0);
+        let mut t = st.settings.pairings.lock();
+        let id = t.grant("machine laptop", "mac-1", Kind::Ssh, now).unwrap();
+        t.remove(&id);
+        drop(t);
+        // The machine leaves.
+        st.auth.revoke("mac-1").unwrap();
+        assert_eq!(before.close_revoked(&st.auth), 2);
+        assert_eq!(st.close_revoked_pairings(), 2);
+        // A name in use again, and revoked, keeps nothing open.
+        join(&st, "a");
+        st.rename_machine("a", "b").unwrap();
+        assert_eq!(st.auth.former_names().unwrap(), ["a"]);
+        join(&st, "a");
+        st.auth.revoke("a").unwrap();
+        assert!(st.auth.former_names().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unfinished_rename_never_takes_from_the_machine_that_has_the_name_now() {
+        let d = tempfile::tempdir().unwrap();
+        let (st, _) = known(d.path());
+        st.auth.rename_machine("mini-1", "mac-1").unwrap();
+        join(&st, "mini-1");
+        drop(st);
+        let st = server(d.path());
+        let only = |m: &str| st.sync.as_ref().unwrap().secrets_for(m).unwrap();
+        assert!(only("mini-1").contains_key("ONLY_IT"));
+        assert!(!only("mac-1").contains_key("ONLY_IT"));
+    }
+
+    #[test]
+    fn the_folder_a_machine_syncs_goes_from_the_others_with_its_old_name() {
+        use crate::fleet::sync::{encode, sha256_hex};
+        let d = tempfile::tempdir().unwrap();
+        let st = server(d.path());
+        join(&st, "mini-1");
+        join(&st, "mini-11");
+        let sync = st.sync.as_ref().unwrap();
+        for m in ["mini-1", "mini-11"] {
+            let change = crate::fleet::proto::SyncChange {
+                path: format!("machines/{m}/marketplaces.json"),
+                sha256: sha256_hex(b"{}"),
+                body: encode(b"{}"),
+                ..Default::default()
+            };
+            sync.push("p", m, &[change], 1).unwrap();
+        }
+        let since = sync.since("p", 0, 100).unwrap().seq;
+        st.rename_machine("mini-1", "mac-1").unwrap();
+        let now = sync.since("p", since, 100).unwrap().files;
+        let gone: Vec<_> = now.iter().map(|f| (f.path.as_str(), f.deleted)).collect();
+        assert_eq!(gone, [("machines/mini-1/marketplaces.json", true)]);
+    }
+
+    #[test]
+    fn what_waits_for_the_machine_goes_on_waiting() {
+        let d = tempfile::tempdir().unwrap();
+        let st = server(d.path());
+        join(&st, "mini-1");
+        report(&st, "mini-1");
+        let command = crate::fleet::proto::Command::Stop {
+            session_id: "s-pin".into(),
+        };
+        let (id, mut rx) = st
+            .registry()
+            .enqueue("mini-1", command, Instant::now())
+            .unwrap();
+        st.rename_machine("mini-1", "mac-1").unwrap();
+        let mut reg = st.registry();
+        assert_eq!(reg.take_commands("mac-1").len(), 1);
+        drop(reg);
+        assert!(st.complete("mac-1", &id, Default::default()));
+        assert!(rx.try_recv().is_ok());
     }
 }

@@ -234,12 +234,17 @@ impl Pairings {
     /// many.
     pub fn close_revoked(&self, auth: &super::auth::FleetAuth) -> usize {
         let names = |role| auth.active_names(role);
-        let (Ok(machines), Ok(admins), Ok(views)) =
-            (names(Role::Machine), names(Role::Admin), names(Role::View))
-        else {
+        let (Ok(mut machines), Ok(admins), Ok(views), Ok(former)) = (
+            names(Role::Machine),
+            names(Role::Admin),
+            names(Role::View),
+            auth.former_names(),
+        ) else {
             tracing::warn!("listing live tokens failed; pairings left open");
             return 0;
         };
+        // A pool that handed over doesn't hear of a rename, and keeps its connections open.
+        machines.extend(former);
         let mut any = views;
         any.extend(admins.iter().cloned());
         any.extend(machines.iter().cloned());

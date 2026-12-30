@@ -437,8 +437,13 @@ impl Uploads {
     /// Machine `old` is `new` now: it still gets what was uploaded for it.
     pub fn rename_machine(&self, old: &str, new: &str) {
         let mut map = self.lock();
-        for u in map.values_mut().filter(|u| u.machine == old) {
-            u.machine = new.to_owned();
+        for u in map.values_mut() {
+            if u.machine == old {
+                u.machine = new.to_owned();
+            }
+            if u.owner == format!("machine:{old}") {
+                u.owner = format!("machine:{new}");
+            }
         }
         self.save(&map, Instant::now());
     }

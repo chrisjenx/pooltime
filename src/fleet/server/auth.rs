@@ -776,6 +776,21 @@ impl FleetAuth {
             .unwrap_or(false)
     }
 
+    /// Former names of live machines that no machine has joined under since. What a process keeps
+    /// open since before the rename still goes by them.
+    pub fn former_names(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT r.old FROM machine_renames r
+             WHERE EXISTS (SELECT 1 FROM tokens t WHERE t.name = r.new AND t.role = 'machine'
+                           AND t.revoked_at IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM tokens t WHERE t.name = r.old AND t.role = 'machine'
+                               AND t.created_at >= r.at)",
+        )?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Renames not everything followed yet, oldest first.
     pub fn unfinished_renames(&self) -> anyhow::Result<Vec<(String, String)>> {
         let conn = self.conn();

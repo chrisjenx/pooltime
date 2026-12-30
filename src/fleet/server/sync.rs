@@ -204,6 +204,22 @@ impl SyncStore {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         super::rename::rename_rows(&tx, old, new)?;
+        // Its own folder: it publishes that again under its new name.
+        let mut seq = current_seq(&tx)?;
+        let own: Vec<(String, String)> = tx
+            .prepare("SELECT profile, path FROM sync_files WHERE deleted = 0 AND substr(path, 1, 9) = 'machines/'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (profile, path) in own {
+            if rules::machine_of(&path) == Some(old) {
+                seq += 1;
+                tx.execute(
+                    "UPDATE sync_files SET deleted = 1, seq = ?3 WHERE profile = ?1 AND path = ?2",
+                    params![profile, path, seq as i64],
+                )?;
+            }
+        }
+        tx.execute("UPDATE sync_meta SET v = ?1 WHERE k = 'seq'", [seq as i64])?;
         for table in ["secrets", "secrets_login"] {
             tx.execute(
                 &format!("UPDATE {table} SET source = ?2 WHERE source = ?1"),

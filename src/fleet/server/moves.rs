@@ -1288,10 +1288,12 @@ impl MoveStore {
                 }
             }
         }
-        if changed {
-            self.write(next)?;
+        if !changed {
+            return Ok(());
         }
-        Ok(())
+        // Also when it can't be written: who holds a session goes by these.
+        self.moves.clone_from(&next);
+        self.write(next)
     }
 
     /// Moves not yet ended.
@@ -1736,16 +1738,19 @@ impl FleetState {
         }
     }
 
-    /// Let go of the old copies kept on machines that left the fleet (`live`: the machines that
-    /// still have a token).
-    pub(super) fn forget_kept_on_gone(self: &Arc<Self>, live: &std::collections::HashSet<String>) {
-        let gone: Vec<String> = self
-            .moves()
-            .moves
-            .values()
-            .filter(|r| r.kept && !live.contains(&r.from))
-            .map(|r| r.id.clone())
-            .collect();
+    /// Let go of the old copies kept on machines that left the fleet.
+    pub(super) fn forget_kept_on_gone(self: &Arc<Self>) {
+        let gone: Vec<String> = {
+            let moves = self.moves();
+            // Read with the moves held: a rename changes both at once.
+            let Ok(live) = self.auth.active_names(super::auth::Role::Machine) else {
+                return;
+            };
+            (moves.moves.values())
+                .filter(|r| r.kept && !live.contains(&r.from))
+                .map(|r| r.id.clone())
+                .collect()
+        };
         for id in gone {
             self.move_event(&id, MoveEvent::KeptGone);
         }

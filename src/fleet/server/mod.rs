@@ -821,16 +821,19 @@ impl FleetState {
     /// Drop machines whose machine token was revoked (`pooltime server revoke` writes the
     /// database from another process) from the snapshot. Returns whether any went.
     pub fn forget_revoked(self: &Arc<Self>) -> bool {
-        let live = match self.auth.active_names(Role::Machine) {
-            Ok(live) => live,
-            Err(e) => {
-                tracing::warn!("listing live machine tokens failed: {e:#}");
-                return false;
+        // An old copy kept on a machine that left: nothing there to remove any more.
+        self.forget_kept_on_gone();
+        let gone = {
+            let mut registry = self.registry();
+            // Read with the registry held: a rename changes both at once.
+            match self.auth.active_names(Role::Machine) {
+                Ok(live) => registry.retain_machines(|name| live.contains(name)),
+                Err(e) => {
+                    tracing::warn!("listing live machine tokens failed: {e:#}");
+                    return false;
+                }
             }
         };
-        // An old copy kept on a machine that left: nothing there to remove any more.
-        self.forget_kept_on_gone(&live);
-        let gone = self.registry().retain_machines(|name| live.contains(name));
         if gone {
             self.bump();
         }
