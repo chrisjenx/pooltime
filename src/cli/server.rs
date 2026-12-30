@@ -471,7 +471,10 @@ fn cleanup_times(
         .collect();
     for (name, written) in &shown {
         let counts = written.valid();
-        println!("{name}: {counts}");
+        match counts.is_empty() {
+            true => println!("{name}: as its agent.toml says"),
+            false => println!("{name}: {counts}"),
+        }
         if counts != *written {
             println!(
                 "  (config.toml says {written}: what is out of range doesn't count as written)"

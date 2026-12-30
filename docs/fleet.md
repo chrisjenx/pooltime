@@ -5308,7 +5308,8 @@ restarts (`~/.pooltime/fleet/cleanup-times.json`), or can't read its config. Onl
 8760 (a year in hours). `build_output_hours` is a rule that is off unless set, so setting it here turns it on, and 0 turns it
 off, whatever `agent.toml` has. Whether cleanup runs at all, in which mode and which cleaners (`enabled`, `mode`, `off`,
 `report_only`, `build_output`) stays the machine's own setting. An agent older than this ignores them, and one keeps the
-times it last heard from a server that goes back to an older version.
+times it last heard from a server that goes back to an older version: clear them first, or delete that file and restart the
+agent.
 `pooltime agent cleanup --dry-run` on the machine says which times the server set and what would go.
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),

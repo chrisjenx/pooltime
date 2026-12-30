@@ -379,6 +379,9 @@ pub fn git(dir: &Path, args: &[&str]) {
             "-c",
             "init.defaultBranch=main",
         ])
+        // Else a commit leaves git at work in the background, which writes to the repo after a
+        // test set the times of its files.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")

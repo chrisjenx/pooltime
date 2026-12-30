@@ -1349,7 +1349,8 @@ async fn report_loop(
 
 /// Use the cleanup times the server sets for this machine, and keep them for when it is away.
 fn take_times(tracker: &Mutex<Tracker>, dir: &Path, times: crate::fleet::proto::CleanupTimes) {
-    if lock(tracker).set_times(times) {
+    let other = lock(tracker).set_times(times);
+    if other {
         match times.is_empty() {
             true => tracing::info!("cleanup times: this machine's own"),
             false => tracing::info!("cleanup times set by the fleet server: {times}"),
@@ -1357,8 +1358,10 @@ fn take_times(tracker: &Mutex<Tracker>, dir: &Path, times: crate::fleet::proto::
     }
     // Compared with the file, so one that couldn't be written is tried again.
     if cleanup::times::load(dir) != times {
-        if let Err(e) = cleanup::times::save(dir, &times) {
-            tracing::warn!("cleanup times: {e:#}");
+        match cleanup::times::save(dir, &times) {
+            Err(e) if other => tracing::warn!("cleanup times: {e:#}"),
+            Err(e) => tracing::debug!("cleanup times: {e:#}"),
+            Ok(()) => {}
         }
     }
 }
