@@ -550,4 +550,5 @@ sessions of a small model. These are Claude Code internals and may change in a r
    `claude agents --json --all` lists the job with no `pid` and no `status`; the service answers a reply with `ENOJOB`. The
    next message starts the session with that call as `[Tool call interrupted: the session ended before …]`.
 5. A pinned session (`jobs/pins.json`, read while the service runs) is left alone: of two finished ones, the one with
-   the pin was there after 67 minutes, the other was ended after 61.
+   the pin was there after 67 minutes, the other was ended after 61. Of four that asked something in their text, the two
+   with a pin were there after 69 minutes, the other two were ended after 61 as `idle-prompt`.
