@@ -108,10 +108,9 @@ one subscription. Keep one signed in before you start.
 
 ## Step 1: Tailscale on the host and the laptop
 
-On `pool-host` (an unprivileged LXC first needs `/dev/net/tun` passed through: Proxmox →
-container → Resources → Add → Device Passthrough → `/dev/net/tun`, then restart the container;
-userspace networking is not enough, see the design) install Tailscale and sign in to the same
-tailnet as the laptop. Resize the LXC to 2 GB of memory while it is down.
+On `pool-host` install Tailscale and sign in to the same tailnet as the laptop. If the host is an
+unprivileged container, first pass `/dev/net/tun` through to it and restart it (userspace networking
+is not enough, see the design). Give the host at least 2 GB of memory.
 
 **Check** (laptop):
 
@@ -329,7 +328,7 @@ their own. New joins get their own proxy key; an existing machine gets one by jo
   `pooltime unlock` and `pooltime open` work from the laptop against the host's pool.
 - `pooltime doctor` on the laptop now and then: it checks the remote pool, each profile's key and
   the remote admin key.
-- The dashboard: `ssh -N -L 3460:127.0.0.1:3460 pool-host` (or the temporary relay), then
+- The dashboard: `ssh -N -L 3460:127.0.0.1:3460 pool-host`, then
   `pooltime open` on the laptop (it opens `http://127.0.0.1:3460` with a one-time code), or open
   it yourself and type the code from `pooltime unlock`. The dashboard does not answer at
   `http://pool-host:3460/` (it only takes a loopback `Host`); the forwarded port must be free on

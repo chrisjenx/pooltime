@@ -15,8 +15,8 @@ with the page working as it does on the machine: assets, forms, logins/cookies, 
 - From a session in the app, see the ports its processes listen on and open one in the in-app
   browser; it behaves as if the phone were the machine (`http://127.0.0.1:<port>/` at the root).
 - Any TCP protocol over the tunnel, so HTTP/1.1, websockets (HMR) and server-sent events work.
-- Works anywhere the app reaches the fleet server (through Traefik), with no new inbound ports on
-  machines and no VPN.
+- Works anywhere the app reaches the fleet server (through a reverse proxy too), with no new
+  inbound ports on machines and no VPN.
 - Owner-controlled: per-machine switch, only authenticated views, only loopback ports.
 
 ## Non-goals
@@ -81,7 +81,7 @@ with the page working as it does on the machine: assets, forms, logins/cookies, 
 - The server splices the two websockets: binary frames are copied both ways, unmodified; a close
   on either side closes the other. No buffering beyond a small bounded channel (backpressure:
   a slow side slows the other). Nothing is logged except open/close with machine, port, bytes.
-- Keepalive: websocket ping every 20 s from the server to both sides (Traefik idle timeouts).
+- Keepalive: websocket ping every 20 s from the server to both sides (reverse proxy idle timeouts).
 - Limits: per view at most 32 concurrent tunnels; per machine 64. There is no byte-idle timeout
   on the server (a quiet HMR websocket must survive); websocket pings keep both halves alive, and
   the app owns the lifetime (screen closed, or 10 min in the background). A half whose pings go
@@ -110,8 +110,8 @@ with the page working as it does on the machine: assets, forms, logins/cookies, 
   `/agent`, matching the tunnel's machine).
 - Pairing table in memory: id → (machine, port, view half, deadline). Unpaired after 30 s → the
   view side is closed with "the machine didn't answer".
-- Traefik already forwards `/fleet/v1/*`; websockets pass through Traefik by default. The
-  deployment doc gets a note on idle timeouts.
+- A reverse proxy that forwards `/fleet/v1/*` must pass websockets too (Traefik does by default).
+  The deployment doc gets a note on idle timeouts.
 
 ### App
 

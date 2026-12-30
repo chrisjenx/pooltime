@@ -4,14 +4,14 @@
 
 `pooltime view` opens a session on another machine with `ssh -t <machine.ssh> 'cd <cwd>; claude attach <job>'`
 inside a local PTY ([`src/fleet/view/relay.rs`](../../src/fleet/view/relay.rs)). That only works when the viewer's
-ssh keys are authorized on the target and nothing in `~/.ssh/config` gets in the way. A `Host` wildcard that forced
-the wrong key once dropped the view into a password prompt halfway through opening a session.
+ssh keys are authorized on the target and nothing in `~/.ssh/config` gets in the way. A `Host` wildcard that forces
+the wrong key can drop the view into a password prompt halfway through opening a session.
 
 Goal: any machine signed in to pooltime (laptop, a mini, later the phone) opens every fleet session, local ones
 included, with no ssh keys, `authorized_keys` or `~/.ssh/config` set up per machine. The fleet adopts the laptop's
 sign-in; there is no second login step.
 
-Owner's priorities, in order: **safe, simple, fast**. Relayed typing must not feel laggy.
+Priorities, in order: **safe, simple, fast**. Relayed typing must not feel laggy.
 
 ## Approaches considered
 

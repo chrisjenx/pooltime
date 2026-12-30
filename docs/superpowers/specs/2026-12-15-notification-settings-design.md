@@ -1,14 +1,14 @@
 # Notification categories, reminders and settings in the app
 
-Status: approved 2026-12-15 (owner: "approved, go ahead").
+Status: approved 2026-12-15.
 
 ## Intent
 
-The phone app is now the owner's only alert channel (the old Slack job-pinger is off; the Slack
-plugin's escalation defaults to off). Today every push is one high-priority kind on a single
-Android channel: a finished session is as loud as a question, nothing repeats if a question is
-missed, and nothing groups. The owner wants control in the app: reminders while something still
-waits, priorities per kind (finished lower), and grouping by category.
+The phone app can be the owner's only alert channel (the Slack plugin's escalation defaults to
+off). Today every push is one high-priority kind on a single Android channel: a finished session
+is as loud as a question, nothing repeats if a question is missed, and nothing groups. The app
+should give control: reminders while something still waits, priorities per kind (finished lower),
+and grouping by category.
 
 ## Goals
 

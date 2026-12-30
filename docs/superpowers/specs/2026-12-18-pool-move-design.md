@@ -10,10 +10,10 @@ document is the why. Placeholders throughout: `pool-host` (the always-on machine
 Today the subscription pool (`pooltime serve`, launchd label `dev.pooltime.daemon`) runs only on the
 laptop, bound to `127.0.0.1:3460`, holding every Claude Max and ChatGPT/Codex account. Every Claude
 Code profile on the laptop (`~/.claude-personal`, `~/.claude-work`) points `env.ANTHROPIC_BASE_URL`
-at it. The fleet server already runs elsewhere (a small always-on Linux LXC behind a public HTTPS
-reverse proxy), and Mac minis join tomorrow. With the pool on the laptop, a closed laptop means
-no inference for the minis, and the minis cannot reach a loopback-bound pool at all without SSH
-tunnels.
+at it. The fleet server already runs elsewhere (a small always-on Linux container behind an HTTPS
+reverse proxy), and more machines, such as Mac minis, can join. With the pool on the laptop, a
+closed laptop means no inference for the minis, and the minis cannot reach a loopback-bound pool at
+all without SSH tunnels.
 
 Goals:
 
@@ -46,8 +46,8 @@ one.** Code references (all on `main` at the time of writing):
   OAuth servers that detect reuse commonly revoke the whole token family, which would log out
   *both* copies, not just the stale one.
 - `docs/spikes.md` §S2 (line 240 on): measured on live accounts, "Confirmed: Anthropic rotates the
-  refresh token on every refresh" (5 of 5 refreshed accounts got a new token, none kept the old
-  one), with the design consequence already written down there: a copied account is "a fork of the
+  refresh token on every refresh" (every refreshed account got a new token, none kept the old one),
+  with the design consequence already written down there: a copied account is "a fork of the
   refresh-token chain: after the first refresh by either side, the other side's copy may be dead".
 
 And an idle pool still refreshes. Nothing needs to send a request:
@@ -77,22 +77,22 @@ source runs is exactly the hazard.
 
 ## Where the pool runs
 
-| | LXC on the homelab host (resized) | A Mac mini |
+| | A small Linux container (resized) | A Mac mini |
 |---|---|---|
-| Resources | today 2 vCPU / 1 GB / 8 GB disk. The pool's worker is about 140 MB RSS on the laptop plus a 15 MB supervisor; a seamless restart briefly runs two workers. The DB is about 40 MB and logs about 50 MB under default retention. **Resize to 2 GB RAM** for headroom (the fleet server is in the same container); disk is fine. | 16+ GB, far more than needed, but shared with the agent's Claude Code sessions and builds (CPU, memory and disk pressure from builds land on the pool's latency) |
+| Resources | a container sized for the fleet server alone may have 1 GB RAM. The pool's worker is about 140 MB RSS on the laptop plus a 15 MB supervisor; a seamless restart briefly runs two workers. The DB is about 40 MB and logs about 50 MB under default retention. **Resize to 2 GB RAM** for headroom (the fleet server is in the same container); a few GB of disk are enough. | 16+ GB, far more than needed, but shared with the agent's Claude Code sessions and builds (CPU, memory and disk pressure from builds land on the pool's latency) |
 | Starts after power loss / reboot | yes: systemd user unit + `loginctl enable-linger` runs without a login (`docs/install.md`) | **not today**: the pool service is a launchd *user agent* that runs only in a logged-in GUI session; only the fleet agent has `--headless` (a LaunchDaemon). Needs auto-login (incompatible with FileVault) or a new `service install --headless` for the pool. FileVault also stops a reboot at the unlock screen |
-| Reboots | rare, scheduled by you (homelab host updates) | macOS updates restart it; more moving parts (Xcode, agents, users) |
-| Network | wired, always on. Tailscale in an unprivileged LXC needs `/dev/net/tun` passed through (Proxmox: Resources → Add → Device Passthrough → `/dev/net/tun`). Userspace networking (`--tun=userspace-networking`) is **not** enough: the tailnet address is then not a real interface, pooltime cannot bind it, and a loopback-bound pool refuses a non-loopback `Host` | wired, Tailscale is a normal app/daemon |
-| Fleet server | already there: the pool's daemon can host it (`[fleet] enabled`), which is what gives each machine its own proxy key (`inference_url`) | stays on the LXC (no per-machine keys: every machine shares the pool's `proxy_key`), or moves too (the reverse proxy is re-pointed) |
+| Reboots | rare, scheduled by you (host updates) | macOS updates restart it; more moving parts (Xcode, agents, users) |
+| Network | wired, always on. Tailscale in an unprivileged container needs `/dev/net/tun` passed through from its host. Userspace networking (`--tun=userspace-networking`) is **not** enough: the tailnet address is then not a real interface, pooltime cannot bind it, and a loopback-bound pool refuses a non-loopback `Host` | wired, Tailscale is a normal app/daemon |
+| Fleet server | already there: the pool's daemon can host it (`[fleet] enabled`), which is what gives each machine its own proxy key (`inference_url`) | stays in the container (no per-machine keys: every machine shares the pool's `proxy_key`), or moves too (the reverse proxy is re-pointed) |
 | Blast radius | the pool and the fleet server fail together (one container) | the pool fails with the mini's own workload (a runaway build, a full disk) |
 | Builds | musl Linux release binary, `pooltime update` / install script | Homebrew |
 
-**Recommendation: the LXC, resized to 2 GB**, with the pool's daemon also hosting the fleet server.
-It is the only option that starts unattended today, it is isolated from build load, and putting the
-fleet server inside the pool's daemon is what unlocks per-machine proxy keys (revocable one machine
-at a time, and the journal records which machine sent each request). The mini becomes the fallback
-host if the LXC is a problem; it needs `service install --headless` for the pool first (not built
-in this change, see "Open items").
+**Recommendation: the container, resized to 2 GB**, with the pool's daemon also hosting the fleet
+server. It is the only option that starts unattended today, it is isolated from build load, and
+putting the fleet server inside the pool's daemon is what unlocks per-machine proxy keys (revocable
+one machine at a time, and the journal records which machine sent each request). The mini becomes
+the fallback host if the container is a problem; it needs `service install --headless` for the pool
+first (not built in this change, see "Open items").
 
 ## Network: Tailscale only
 
@@ -139,11 +139,10 @@ inference_url = "http://pool-host.example-tailnet.ts.net:3460"
   writes the URL and key into that machine's Claude Code `settings.json`. `pooltime server revoke
   NAME` kills one machine's key.
 - Per-machine keys exist only when the fleet server runs *inside the pool's daemon*. Running the
-  pool and a standalone fleet server side by side on the LXC is possible but gives no per-machine
-  keys; the standalone `server service` must be uninstalled before `[fleet]` is enabled in the
-  daemon (both want port 3470).
-  `~/.pooltime/fleet/` (`fleet.db`, `tls/`) is the same directory either way, so tokens and the
-  pinned certificate survive the switch.
+  pool and a standalone fleet server side by side in the container is possible but gives no
+  per-machine keys; the standalone `server service` must be uninstalled before `[fleet]` is enabled
+  in the daemon (both want port 3470). `~/.pooltime/fleet/` (`fleet.db`, `tls/`) is the same
+  directory either way, so tokens and the pinned certificate survive the switch.
 - The laptop keeps using the shared `proxy_key` at first: the import copies the laptop's
   `proxy_key` to the host (`--replace-network-settings`), so the laptop's profiles already send a
   key the host accepts and `connect --remote URL` needs no key file. A per-machine key for the
@@ -178,7 +177,7 @@ Sessions already running keep the base URL they started with: a switch affects n
   ready, each profile's key accepted, with the commands back in the hint. A machine whose
   profiles all use a remote pool (no accounts, no pool service) is a *client*: local pool checks
   are skipped instead of failing.
-- The status line of a remote-pointed profile shows `pool 5/6 · remote`, `⚠ remote pool
+- The status line of a remote-pointed profile shows `pool 3/4 · remote`, `⚠ remote pool
   unreachable`, `remote pool restarting` or `remote pool ?`. It still makes no network call itself:
   at most every 30 s it starts a detached `pooltime statusline --probe-remote` that rewrites
   `run/remote-health.json`.
@@ -233,18 +232,19 @@ read it (ignoring the history and the transfer mark).
 
 ## Open items and decisions for the owner
 
-1. **Host**: LXC resized to 2 GB (recommended) or a mini (needs a headless pool service first).
-2. **Fleet server inside the pool's daemon** on the LXC (recommended; per-machine keys), or keep it
-   standalone (shared key only).
+1. **Host**: a container resized to 2 GB (recommended) or a mini (needs a headless pool service
+   first).
+2. **Fleet server inside the pool's daemon** in the container (recommended; per-machine keys), or
+   keep it standalone (shared key only).
 3. **Bind**: `0.0.0.0` plus a firewall rule limiting 3460 to `tailscale0` (recommended), or fix
    the CLI's Host header first and bind the tailnet address only.
 4. **Usage history**: carry it over (`--with-history`, recommended: keeps the weekly burn and
    runway forecast) or start fresh.
 5. **Profiles to move**: `claude-personal` first; `claude-work` only by its owner's decision (the
    project rules keep development hands off that profile).
-6. **When**: a quiet moment with the laptop on the home network, the runbook printed, and one
-   Claude subscription signed in somewhere independent (a phone app or a browser) in case
-   everything else fails.
+6. **When**: a quiet moment with the laptop on the same network, the runbook printed, and one Claude
+   subscription signed in somewhere independent (a phone app or a browser) in case everything else
+   fails.
 7. **Later**: a headless pool service on macOS; the remote pool syncing pins to remote-pointed
    profiles (today: re-run `connect --remote`); per-machine keys without a re-join; a `serve`
    start-up guard that refuses accounts another live pool also holds (the bro-era

@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(color(&m, &sub), Some("pink"));
     }
 
-    /// The laptop's `~/git/personal/app` and a mini's `~/git/app` are one project.
+    /// The laptop's `~/git/app` and a mini's `~/git/app` are one project.
     #[test]
     fn a_repos_colour_applies_wherever_it_is_checked_out() {
         let root = tempfile::tempdir().unwrap();

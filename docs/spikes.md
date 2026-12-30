@@ -4,10 +4,7 @@ Recorded for plan Task 2. Spec reference: design spec §16 "Sequencing inside M1
 later tasks should build from the values below, and where a value is marked **pending** the dependent task must make it
 configurable and not hard-code an assumption.
 
-Nothing in this document is a token, secret or credential. The OAuth `client_id` is a public client identifier, and the
-S2 fingerprints are truncated hashes of refresh tokens (16 hex chars of SHA-256), not tokens.
-Account names (`acct-a` ...) and fingerprints (`fp-a-1` ...) are placeholders; the same placeholder always
-stands for the same real account or value within this document.
+Nothing in this document is a token, secret or credential. The OAuth `client_id` is a public client identifier.
 
 ---
 
@@ -248,32 +245,19 @@ account sets disjoint (spec §16 already requires disjointness; this spike only 
 - Read-only fingerprinting by the controller (not this task), no credential file was read by the implementer. For each
   `~/.claude-max-pool/accounts/*/.credentials.json`: record `sha256(refreshToken)` truncated to 16 hex chars, plus the file
   mtime. The script was `python3 -I <job tmp>/s2.py` (re-run it unchanged to re-check; it never prints a token).
-- Re-check at or after **2026-11-07T23:15** (about 6 h later), or earlier if bro's next refresh has bumped an mtime.
+- Re-check about 6 h later, or earlier if bro's next refresh has bumped an mtime.
 - Interpretation rules:
   - mtime advanced and fingerprint changed → refresh token **rotates**.
   - mtime advanced and fingerprint identical → **no rotation** (bro rewrites the file with `refresh_token ?? current` on every
     refresh: `pool/src/upstream/oauth-token.ts`, `mgr.updateOAuthCreds`, so an advanced mtime proves a write happened).
-  - mtime not advanced → no information for that account (compare only accounts whose mtime advanced). The accounts whose
-    mtime is old (`acct-a` 2026-11-01, `acct-d` 2026-10-25) look dormant or dead and are not
-    usable as evidence.
+  - mtime not advanced → no information for that account (compare only accounts whose mtime advanced). Accounts
+    whose mtime is days old look dormant or dead and are not usable as evidence.
 
-### Baseline (captured 2026-11-07T17:15:14 local)
+### Baseline
 
-| account | sha256(refreshToken)[:16] | credentials mtime (local) |
-|---|---|---|
-| acct-a | `fp-a-1` | 2026-11-01T05:40:27 |
-| acct-b | `fp-b-1` | 2026-11-07T12:31:22 |
-| acct-c | `fp-c-1` | 2026-11-07T12:32:23 |
-| acct-d | `fp-d-1` | 2026-10-25T16:01:37 |
-| acct-e | `fp-e-1` | 2026-11-07T12:36:23 |
-| acct-f | `fp-f-1` | 2026-11-07T12:39:23 |
-| acct-g | `fp-g-1` | 2026-11-07T11:25:24 |
-| acct-h | `fp-h-1` | 2026-11-07T12:27:23 |
-
-Observation: six accounts were rewritten between 11:25 and 12:39 today (11:25, 12:27, 12:31, 12:32, 12:36, 12:39),
-consistent with bro refreshing each account when its access token neared expiry; their next refresh should land roughly one
-access-token lifetime later (plausibly after the recheck time; if no mtime has advanced by 23:15, wait longer rather than
-refresh anything by hand).
+For each account of a running bro pool, the script recorded a truncated `sha256(refreshToken)` and the mtime of its credentials
+file. The files are rewritten as each access token nears its expiry, so the next refresh lands about one access-token lifetime
+later.
 
 ### Static evidence from the Claude Code 2.1.319 binary (inconclusive on its own, strongly suggestive)
 
@@ -296,20 +280,9 @@ refresh anything by hand).
 
 ### Conclusion
 
-**Confirmed: Anthropic rotates the refresh token on every refresh.** Re-check at 2026-11-07T23:17:33 (same script):
-
-| account | sha256(refreshToken)[:16] | credentials mtime (local) | vs baseline |
-|---|---|---|---|
-| acct-a | `fp-a-1` | 2026-11-01T05:40:27 | unchanged (dormant, no evidence) |
-| acct-b | `fp-b-2` | 2026-11-07T20:26:23 | **rotated** |
-| acct-c | `fp-c-1` | 2026-11-07T12:32:23 | unchanged (not refreshed since baseline) |
-| acct-d | `fp-d-1` | 2026-10-25T16:01:37 | unchanged (dormant, no evidence) |
-| acct-e | `fp-e-2` | 2026-11-07T20:31:24 | **rotated** |
-| acct-f | `fp-f-2` | 2026-11-07T20:35:27 | **rotated** |
-| acct-g | `fp-g-2` | 2026-11-07T19:22:27 | **rotated** |
-| acct-h | `fp-h-2` | 2026-11-07T20:23:27 | **rotated** |
-
-Every account whose mtime advanced (5 of 5) has a new fingerprint; no account was rewritten with the same token. The
+**Confirmed: Anthropic rotates the refresh token on every refresh.** Re-check about 6 hours later (same
+script): every account whose mtime had advanced had a new fingerprint, and none was rewritten with the same token. Accounts
+whose mtime had not advanced had not been refreshed and prove nothing. The
 writes landed ~7h56m–7h58m after the previous ones (an ~8 h access-token lifetime, refreshed on use). Refresh tokens are
 single-use. Design consequences (all already implemented or required):
 
@@ -329,8 +302,6 @@ single-use. Design consequences (all already implemented or required):
 - **Import task(s) (bro import) and shadow-run tasks:** disjoint account sets, no shared refresh chain; document that
   imported accounts are moved, not mirrored.
 - **Credential store task(s):** atomic write ordering as above.
-- **Re-check (Task 2 follow-up, controller):** re-run the S2 script at or after 2026-11-07T23:15, fill in the "after" table,
-  update the conclusion line above, and amend this doc.
 
 ---
 
