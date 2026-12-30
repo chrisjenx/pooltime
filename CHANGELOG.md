@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.85.0](https://github.com/chrisjenx/pooltime/compare/v1.84.0...v1.85.0) (2026-12-30)
+
+
+### Features
+
+* client keys, so CI and scripts outside the fleet can use the pool ([#627](https://github.com/chrisjenx/pooltime/issues/627)) ([3951d5d](https://github.com/chrisjenx/pooltime/commit/3951d5df6a47da9ca8484aecf7304de6a54b77bb))
+* **fleet:** the machines screen and the app show which sessions resumed after a restart ([#623](https://github.com/chrisjenx/pooltime/issues/623)) ([f70d20e](https://github.com/chrisjenx/pooltime/commit/f70d20e5db9ab74c878fd7105848890cd05d9e6a))
+
 ## [1.84.0](https://github.com/chrisjenx/pooltime/compare/v1.83.0...v1.84.0) (2026-12-30)
 
 
