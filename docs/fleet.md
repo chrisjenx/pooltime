@@ -6810,8 +6810,10 @@ A session that runs on a schedule and the sessions it starts can be tagged autom
 apart from yours. Nothing is guessed: a session nobody tagged is yours. A session is tagged by:
 
 - `fleet_tag { session, automated, waiting_on }`: tags any session in the same profile, the caller
-  included (`automated: false` untags it). `session` is its id, job id or exact name; one just
-  started with `claude --bg` is waited for, up to 15 seconds, until its machine lists it.
+  included (`automated: false` untags it, except in a call that also has `waiting_on`, where it is
+  ignored). The answer says whether it was tagged before. `session` is its id, job id or exact
+  name; one just started with `claude --bg` is waited for, up to 15 seconds, until its machine
+  lists it.
   `waiting_on` alone tags nothing: it only changes a session that is tagged already.
 - `fleet_start` with `automated: true`, or with `started_by` naming a session that is tagged.
 - a view: `POST /fleet/v1/sessions/{id}/automated` with `{"automated": true}`.
@@ -6825,7 +6827,8 @@ session tagged only after it started (with `claude --bg`, say) stays where it is
 A session you untag from a view stays yours: `fleet_tag` can't tag it again, only a view can.
 
 `waiting_on` says where the answer a session ended its turn to wait for comes from (`Slack`). The
-session sets it before it waits and clears it (`""`) once answered.
+session sets it before it waits and clears it (`""`) once answered, leaving `automated` out of both
+calls.
 
 The server removes a tagged session (`claude rm`) once it has been done or stopped for 30 minutes
 with nothing keeping it. The 30 minutes start again when something did (a hold cleared, a pin taken

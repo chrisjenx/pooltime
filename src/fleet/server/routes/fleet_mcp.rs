@@ -221,12 +221,12 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_tag",
-            "description": "Tag a Claude Code session in this profile automated, or untag it. Automated sessions list in a folded group apart from the user's, send no notifications, start and move only to remote machines (one the user works at may go offline), and are removed once they have been finished for 30 minutes with nothing keeping them (not while a pull request is open, work or a schedule is pending, or they are pinned; never one that has had a repeating schedule). If you run on a schedule or a loop and start sessions nobody asked for by hand, tag yourself and each one you start (fleet_start with `automated: true`, which picks a remote machine, rather than `claude --bg`, which stays on this one and needs this tool with the job id it printed). Before an automated session ends its turn to wait for an answer from elsewhere (a chat, an inbox), it sets `waiting_on`, and clears it once answered, or it may be removed while it waits. Never tag a session the user started or talks to; one they untagged can't be tagged again from here.",
+            "description": "Tag a Claude Code session in this profile automated, or untag it. Automated sessions list in a folded group apart from the user's, send no notifications, start and move only to remote machines (one the user works at may go offline), and are removed once they have been finished for 30 minutes with nothing keeping them (not while a pull request is open, work or a schedule is pending, or they are pinned; never one that has had a repeating schedule). If you run on a schedule or a loop and start sessions nobody asked for by hand, tag yourself and each one you start (fleet_start with `automated: true`, which picks a remote machine, rather than `claude --bg`, which stays on this one and needs this tool with the job id it printed). Before an automated session ends its turn to wait for an answer from elsewhere (a chat, an inbox), it sets `waiting_on`, and clears it once answered, or it may be removed while it waits: pass `waiting_on` and leave `automated` out (such a call never untags). Never tag a session the user started or talks to; one they untagged can't be tagged again from here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string", "description": "The session: its id, its 8-character job id, or its exact name. This session's id is in $CLAUDE_CODE_SESSION_ID" },
-                    "automated": { "type": "boolean", "description": "false untags it (default: true)" },
+                    "automated": { "type": "boolean", "description": "false untags it (default: true). Leave it out when you pass `waiting_on`: false is ignored there" },
                     "waiting_on": { "type": "string", "description": "Where the answer it waits for comes from, in a word or two (`Slack`); \"\" once answered. Left out: unchanged" },
                 },
                 "required": ["session"],
@@ -788,13 +788,19 @@ async fn fleet_tag(state: &FleetState, caller: &str, profile: &str, args: &Value
         Err(e) => return tool_error(e),
     };
     let id = &row.info.session_id;
-    let on = args.get("automated").and_then(Value::as_bool);
+    let asked = args.get("automated").and_then(Value::as_bool);
     let hold = args.get("waiting_on").and_then(Value::as_str).map(|w| {
         let w: String = w.trim().chars().take(WAITING_ON_MAX).collect();
         (!w.is_empty()).then_some(w)
     });
+    // Sessions pass `automated: false` along with a hold by mistake, and drop their own tag:
+    // untagging takes a call of its own.
+    let ignored = asked == Some(false) && hold.is_some();
+    let on = asked.filter(|_| !ignored);
     let mut refused = false;
+    let mut was = false;
     let tag = state.update_tag(id, |tag, owned| {
+        was = tag.is_some();
         if on == Some(false) {
             return None;
         }
@@ -833,7 +839,17 @@ async fn fleet_tag(state: &FleetState, caller: &str, profile: &str, args: &Value
         }) => format!("tagged automated, waiting on {w}: it is kept until that is cleared"),
         Some(_) => "tagged automated".to_owned(),
     };
-    text(format!("\"{name}\" (session {id}) is {said}."), false)
+    let before = if was { "tagged" } else { "not tagged" };
+    let note = if ignored {
+        " `automated: false` was ignored: a call with `waiting_on` never untags. Leave \
+         `automated` out of such a call."
+    } else {
+        ""
+    };
+    text(
+        format!("\"{name}\" (session {id}) is {said}. Before this call: {before}.{note}"),
+        false,
+    )
 }
 
 /// [`find_session`], waiting up to [`LIST_WAIT`] for one its machine has not reported yet.
@@ -2243,6 +2259,36 @@ mod tests {
         tag(json!({"session": "s-1111", "waiting_on": "x".repeat(200)})).await;
         assert_eq!(hold(&state).unwrap().chars().count(), 80);
         tag(json!({"session": "s-1111", "automated": false})).await;
+        assert_eq!(tag_of(&state, "s-1111"), None);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_holds_or_clears_never_untags() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let tag = |args: Value| call_tool(&state, &laptop, "fleet_tag", args);
+        let call = |on: &str| json!({"session": "s-1111", "automated": false, "waiting_on": on});
+        tag(json!({"session": "s-1111"})).await;
+        for (on, hold) in [("CI", Some("CI")), ("", None)] {
+            let r = tag(call(on)).await;
+            assert_eq!(r["isError"], false, "{r}");
+            let said = result_text(&r);
+            assert!(said.contains("`automated: false` was ignored"), "{said}");
+            assert!(said.contains("Before this call: tagged"), "{said}");
+            let kept = tag_of(&state, "s-1111").expect("still tagged");
+            assert_eq!(kept.waiting_on.as_deref(), hold);
+        }
+        // Untagging on purpose: a call of its own.
+        let r = tag(json!({"session": "s-1111", "automated": false})).await;
+        let said = result_text(&r);
+        assert!(said.contains("Before this call: tagged"), "{said}");
+        assert!(said.contains("no longer tagged"), "{said}");
+        assert_eq!(tag_of(&state, "s-1111"), None);
+        // And one that isn't tagged stays so.
+        let r = tag(call("CI")).await;
+        let said = result_text(&r);
+        assert!(said.contains("Before this call: not tagged"), "{said}");
         assert_eq!(tag_of(&state, "s-1111"), None);
     }
 
