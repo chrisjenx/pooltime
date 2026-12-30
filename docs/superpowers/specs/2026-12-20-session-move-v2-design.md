@@ -8,10 +8,9 @@ folders, secrets from outside the checkout) is superseded since 2026-12-21: see 
 
 ## Why
 
-Owner, 2026-12-20: "I have a feeling we made it too complex and are missing steps that make it
-reliable, IMO we should almost literally just be moving the worktree and the claude session to the
-different box (minus large build files) … ask the project to clean build files and then we just
-move everything over."
+Version 1 was too complex, and still missed steps that make a move reliable. Decided 2026-12-20: a
+move carries the worktree and the Claude session to the other machine, without large build files.
+The project cleans its build output first, then everything left moves over.
 
 Live testing on 12-19/12-20 found nine move bugs, each fixed separately. A review (Fable, 12-20)
 traced them to three causes:
@@ -209,9 +208,9 @@ The review found gaps; these are the builder's calls, settled here.
 - **1b.** Verify before the switch (WIP tree), the error text in notes, bounded cleanup retries,
   closing the inbound record.
 - **1c.** The main-ahead rule: drop merge-on-ahead and `Home.ahead_ok`.
-- **1d.** (Superseded 2026-12-21, removed: no home folder is carried.) Stale home folders on the source (from a live report, 12-21: a session started on the old
-  machine would use an outdated state folder, such as a crawl's politeness ledger). Rule agreed
-  with the move-dependencies owner:
+- **1d.** (Superseded 2026-12-21, removed: no home folder is carried.) Stale home folders on the
+  source (a session started on the old machine would use an outdated state folder). Rule agreed with
+  the move-dependencies owner:
 
   - The source copy of a carried home folder is never deleted at move time.
   - Once the target has confirmed the restore, and no other session on the source machine (in

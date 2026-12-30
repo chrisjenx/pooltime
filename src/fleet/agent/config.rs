@@ -1908,19 +1908,19 @@ mod tests {
     fn capacity_derives_from_hardware_and_halves_only_derived_light() {
         use crate::fleet::proto::MachineRole;
         const GIB: u64 = 1 << 30;
-        // An 18-core 64 GB mini: min(12, 12.8) = 12.
+        // A 12-core 48 GB mini: min(8, 9.6) = 8.
         assert_eq!(
-            derived_capacity(18, Some(64 * GIB), MachineRole::Heavy),
-            Some(12)
+            derived_capacity(12, Some(48 * GIB), MachineRole::Heavy),
+            Some(8)
         );
-        // A 16-core 128 GB laptop: 10, halved for the light role.
+        // A 10-core 32 GB laptop: 6, halved for the light role.
         assert_eq!(
-            derived_capacity(16, Some(128 * GIB), MachineRole::Heavy),
-            Some(10)
+            derived_capacity(10, Some(32 * GIB), MachineRole::Heavy),
+            Some(6)
         );
         assert_eq!(
-            derived_capacity(16, Some(128 * GIB), MachineRole::Light),
-            Some(5)
+            derived_capacity(10, Some(32 * GIB), MachineRole::Light),
+            Some(3)
         );
         // Memory bound, never below 1, unknown cores unknown.
         assert_eq!(

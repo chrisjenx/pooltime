@@ -157,10 +157,10 @@ h1{font-size:26px;line-height:1.2;font-weight:600;letter-spacing:-.015em;margin:
   <div class="nav" id="projnav"></div>
   <div class="bottom">
    <div class="tour" id="tour"><a class="th" onclick="$('#tour').classList.toggle('min')"><b>Prototype v8</b><span id="tc"></span></a><div class="tb"><ol id="todo">
-    <li data-k="ans">Answer the ferry question from Today. The history sits right under it</li>
+    <li data-k="ans">Answer the staples question from Today. The history sits right under it</li>
     <li data-k="lost">Under “To check”, deal with the bug it lost track of</li>
     <li data-k="snz">Snooze a question, then find it again on Today</li>
-    <li data-k="proj">Open trip-planner and click a thread to jump to its session</li>
+    <li data-k="proj">Open recipe-app and click a thread to jump to its session</li>
     <li data-k="act">In Activity, open an entry marked “to check”</li>
     <li data-k="mock">Comment on the mock and see it become a thread</li>
    </ol><textarea id="note" placeholder="Notes as you go. They’re sent to me."></textarea></div></div>
@@ -189,107 +189,107 @@ function tick(k){const li=document.querySelector(`#todo li[data-k="${k}"]`);if(l
 let nt;$('#note').addEventListener('input',e=>{clearTimeout(nt);nt=setTimeout(()=>send({type:'note',text:e.target.value}),800)});
 function push(t,s,fn){const p=$('#push');p.innerHTML=`<small>pooltime · now</small><b>${t}</b><div>${s}</div>`;p.onclick=()=>{p.classList.remove('on');fn&&fn()};p.classList.add('on');setTimeout(()=>p.classList.remove('on'),4200)}
 
-const PROJ={'shop-app':{goal:'Billable extras + web framework rebuild',plan:62},'shop-site':{goal:'Marketing site: SEO + blog',plan:80},'homelab':{goal:'Remote site on the home DNS',plan:90},'pooltime':{goal:'Fleet cluster + assistant',plan:35},'trip-planner':{goal:'Trip planner with cheap APIs',plan:55}};
+const PROJ={'shop-app':{goal:'Checkout extras + admin rebuild',plan:62},'shop-site':{goal:'Marketing site: search + blog',plan:80},'office-network':{goal:'Branch office on the main DNS',plan:90},'pooltime':{goal:'Fleet cluster + assistant',plan:35},'recipe-app':{goal:'Meal planner with cost estimates',plan:55}};
 let view='today',proj=null,pane=null,af='all',arule=null,asstOn=true,iq='',rq='',artV=3,artShow=3,artPrev=null,mid=0;
 const shown={sess:false,ideas:false,snz:false,pact:false,pdone:false,tdone:false};
 const ago=m=>m<60?`${m} min`:`${Math.round(m/60)} h`;
 
 // ---- data. It is 07:40. You last looked at 23:40. ----
 let needs=[
- {id:'n1',th:'t2',mid:true,hot:true,p:'trip-planner',sess:'RV:Trip planner review',t:'Should ferries count as drivable legs in the cost estimate?',age:40,urg:'Needed in about 20 min',asked:'It asked 40 min ago and kept working. It needs the answer at step 6.',dflt:'It will leave ferries out of the cost and mark them “not priced”.',why:'No earlier decision on ferries, and it changes the cost shown to users.',sugg:['Yes, add the ferry fare','No, leave ferries out']},
- {id:'n2',th:'t13',p:'homelab',sess:'Infra:router OS Server',t:'Add a DNS rule in the remote site’s console',age:180,urg:'No deadline',asked:'Blocked for 3 h.',dflt:'It stays paused. Nothing else depends on it.',why:'Only you can reach that console.',steps:['router (remote site) → Policies → DNS → Forward Domain','internal domain → 192.0.2.53 (and .121)','Run <code>dig</code> on a remote client'],sugg:['Done, it resolves','Done, but it doesn’t resolve']},
- {id:'n3',th:'t15',p:'shop-app',sess:'Fix SSH Keys and Security Audit',t:'Re-pair the keyboard, then run one command',age:300,urg:'Before Sunday',asked:'Blocked for 5 h. Sunday’s maintain run needs it.',dflt:'Old CI keys stay in place another week.',why:'Touch ID and a GitHub scope change need you.',steps:['Re-pair the keyboard over USB-C','Reboot','<code>! gh auth refresh -s admin:public_key</code>'],sugg:['Done']},
+ {id:'n1',th:'t2',mid:true,hot:true,p:'recipe-app',sess:'Recipes:Meal planner review',t:'Should pantry staples count in the cost estimate?',age:40,urg:'Needed in about 20 min',asked:'It asked 40 min ago and kept working. It needs the answer at step 6.',dflt:'It will leave staples out of the cost and mark them “not priced”.',why:'No earlier decision on staples, and it changes the cost shown to users.',sugg:['Yes, add the staples','No, leave staples out']},
+ {id:'n2',th:'t13',p:'office-network',sess:'Office:DNS server',t:'Add a DNS rule in the branch office’s console',age:180,urg:'No deadline',asked:'Blocked for 3 h.',dflt:'It stays paused. Nothing else depends on it.',why:'Only you can reach that console.',steps:['Branch router → DNS → Forward a domain','internal domain → 192.0.2.53 (and 192.0.2.54)','Run <code>dig</code> on a client there'],sugg:['Done, it resolves','Done, but it doesn’t resolve']},
+ {id:'n3',th:'t15',p:'shop-app',sess:'Security audit follow-ups',t:'Plug in your security key, then run one command',age:300,urg:'Before Sunday',asked:'Blocked for 5 h. Sunday’s maintenance run needs it.',dflt:'Old CI keys stay in place another week.',why:'The security key and a GitHub scope change need you.',steps:['Plug in the security key','<code>! gh auth refresh -s admin:public_key</code>'],sugg:['Done']},
 ];
-let oks=[{id:'o1',th:'t17',draft1:true,p:'shop-site',sess:'Marketing: blog astro next layer',t:'Reply to a reviewer on #717',draft:'“Thanks, I moved the footer link and fixed the date format. The preview is updated.”',age:25,why:'Messages to people are always drafts first.'}];
-let drift=[{id:'d1',th:'t11',kind:'drift',p:'shop-app',sess:'Stack:wasm web framework rebuild admin',t:'Spent 35 min rewriting the date picker, which isn’t in the P6 plan',s:'The ask is P6.2 SDK sign-in. I told it to pause the date-picker work and go back to P6.2. Its date-picker changes are kept on a side branch, nothing is lost.',age:12}];
+let oks=[{id:'o1',th:'t17',draft1:true,p:'shop-site',sess:'Site: blog layout',t:'Reply to a reviewer on #57',draft:'“Thanks, I moved the footer link and fixed the date format. The preview is updated.”',age:25,why:'Messages to people are always drafts first.'}];
+let drift=[{id:'d1',th:'t11',kind:'drift',p:'shop-app',sess:'Admin: rebuild',t:'Spent 35 min rewriting the date picker, which isn’t in the P6 plan',s:'The ask is P6.2 sign-in page. I told it to pause the date-picker work and go back to P6.2. Its date-picker changes are kept on a side branch, nothing is lost.',age:12}];
 // Checks. kind 'risk' is held for you, so it counts as needing you. The rest are things I already did, for you to look over.
 let checks=[
- {id:'c4',th:'t4',kind:'lost',p:'trip-planner',sess:'RV:Trip planner review',t:'The Route B duration bug you mentioned Monday',s:'It lost track of this one. You mentioned it in passing while it was on costs, so I haven’t chased it for you. Nothing since, and it isn’t in its plan.',acts:[['Ask it to pick it up','ask'],['Move it to its own session','move'],['Drop it','drop']]},
- {id:'c1',th:'t6',kind:'risk',p:'trip-planner',sess:'RV:Build Flow',t:'Deploy #267? It deletes trips older than 90 days',s:'Retention goes from 365 to 90 days, which purges old trips on deploy. Merging is your standing rule, so it’s merged. Deleting data isn’t, so the deploy waits for you.',dflt:'The deploy keeps waiting. Nothing is deleted.',acts:[['Keep 365 days','keep'],['Deploy and delete old trips','deploy',1]],diff:true,at:'00:41'},
- {id:'c2',kind:'guess',p:'shop-site',sess:'Marketing: SEO ranking',t:'I guessed your “quick respoinse” was a typo',s:'I told it to finish the compare.json change and push to draft #715. It’s reversible and private, but it was a guess.',acts:[['Right guess','ok'],['Wrong, undo it','undo'],['Wrong, leave it','leave']],at:'00:47'},
- {id:'c3',rid:'r5',kind:'rule',p:'shop-app',sess:'BS:Billable Tasks',t:'Older tickets follow decisions you just made',s:'I adopted this as a rule. You answered this way 3 times (SHOP-1408, SHOP-1390, SHOP-1322), so I’ll stop asking. You can undo this.',acts:[['Keep the rule','ok'],['Undo, keep asking','unrule']],at:'00:26'},
+ {id:'c4',th:'t4',kind:'lost',p:'recipe-app',sess:'Recipes:Meal planner review',t:'The Menu B cooking time bug you mentioned Monday',s:'It lost track of this one. You mentioned it in passing while it was on costs, so I haven’t chased it for you. Nothing since, and it isn’t in its plan.',acts:[['Ask it to pick it up','ask'],['Move it to its own session','move'],['Drop it','drop']]},
+ {id:'c1',th:'t6',kind:'risk',p:'recipe-app',sess:'Recipes:Import flow',t:'Deploy #42? It deletes meal plans older than 90 days',s:'Retention goes from 365 to 90 days, which purges old meal plans on deploy. Merging is your standing rule, so it’s merged. Deleting data isn’t, so the deploy waits for you.',dflt:'The deploy keeps waiting. Nothing is deleted.',acts:[['Keep 365 days','keep'],['Deploy and delete old meal plans','deploy',1]],diff:true,at:'00:41'},
+ {id:'c2',kind:'guess',p:'shop-site',sess:'Site: search ranking',t:'I guessed your “finsih it” was a typo',s:'I told it to finish the compare.json change and push to draft #55. It’s reversible and private, but it was a guess.',acts:[['Right guess','ok'],['Wrong, undo it','undo'],['Wrong, leave it','leave']],at:'00:47'},
+ {id:'c3',rid:'r5',kind:'rule',p:'shop-app',sess:'Checkout: gift cards',t:'Older tickets follow decisions you just made',s:'I adopted this as a rule. You answered this way 3 times (SHOP-141, SHOP-139, SHOP-132), so I’ll stop asking. You can undo this.',acts:[['Keep the rule','ok'],['Undo, keep asking','unrule']],at:'00:26'},
 ];
 // Threads: every separate thing a session is doing or was asked to do, with its status and evidence.
 const ST={done:'Done',working:'Working',you:'Waiting on you',todo:'Not started',paused:'Paused',lost:'Lost track'};
 let threads=[
- {id:'t1',sess:'RV:Trip planner review',p:'trip-planner',t:'Cost per leg: fuel and campsites',st:'done',ev:'step 4, committed 06:55'},
- {id:'t2',sess:'RV:Trip planner review',p:'trip-planner',t:'How to price ferries',st:'you',ev:'needs your answer by step 6'},
- {id:'t3',sess:'RV:Trip planner review',p:'trip-planner',t:'Elevation profile per leg',st:'working',ev:'step 5 of 9'},
- {id:'t4',sess:'RV:Trip planner review',p:'trip-planner',t:'Bug: Route B shows the wrong duration',st:'lost',ev:'you mentioned it Mon 10:02; nothing since, and it isn’t in its plan'},
- {id:'t5',sess:'RV:Trip planner review',p:'trip-planner',t:'Mock: show cost per day as well as total',st:'todo',ev:'from your comment on version 3'},
- {id:'t6',sess:'RV:Build Flow',p:'trip-planner',t:'Retention purge (#267)',st:'you',ev:'merged 00:40; the deploy waits for you because it deletes data'},
- {id:'t7',sess:'RV:Build Flow',p:'trip-planner',t:'Bug: GPX export uses UTC instead of local time',st:'working',lbl:'Picked up again',ev:'you asked Sat and it moved on to the purge. I asked at 06:10; it has picked it back up.'},
- {id:'t8',sess:'RV:Build Flow',p:'trip-planner',t:'Speed up route build on CI',st:'done',ev:'#262, 8 min → 3 min'},
- {id:'t9',sess:'Stack:wasm web framework rebuild admin',p:'shop-app',t:'P6.2 SDK sign-in',st:'working',ev:'back on it after the drift check'},
- {id:'t10',sess:'Stack:wasm web framework rebuild admin',p:'shop-app',t:'P5 Sentry kiosk',st:'done',ev:'committed yesterday'},
- {id:'t11',sess:'Stack:wasm web framework rebuild admin',p:'shop-app',t:'Date picker rewrite',st:'paused',ev:'off plan; kept on a side branch'},
- {id:'t12',sess:'Infra:router OS Server',p:'homelab',t:'DNS forwarder on the home side',st:'done',ev:'answers on 192.0.2.53 and .121'},
- {id:'t13',sess:'Infra:router OS Server',p:'homelab',t:'DNS rule on the remote site',st:'you',ev:'only you can reach that console'},
- {id:'t14',sess:'Fix SSH Keys and Security Audit',p:'shop-app',t:'Security audit',st:'done',ev:'finished; the old CI keys are still registered'},
- {id:'t15',sess:'Fix SSH Keys and Security Audit',p:'shop-app',t:'Rotate the old CI keys',st:'you',ev:'needs the keyboard re-paired and one command, before Sunday'},
- {id:'t16',sess:'Marketing: blog astro next layer',p:'shop-site',t:'Footer link and date format (#717)',st:'done',ev:'both done, preview updated'},
- {id:'t17',sess:'Marketing: blog astro next layer',p:'shop-site',t:'Reply to the reviewer on #717',st:'you',ev:'draft waiting for your OK'},
- {id:'t18',sess:'Marketing: SEO ranking',p:'shop-site',t:'compare.json change',st:'working',ev:'pushing to draft #715'},
- {id:'t19',sess:'BS:Billable Tasks',p:'shop-app',t:'Older tickets: SHOP-1408, SHOP-1390, SHOP-1322',st:'done',ev:'all three follow your latest decision'},
- {id:'t20',sess:'BS:Billable Tasks',p:'shop-app',t:'T1',st:'working',ev:'building'},
- {id:'t21',sess:'Stack:Dev:Request a training ride',p:'shop-app',t:'Round 3 review fixes',st:'working',ev:'CI running, 12 checks pending'},
- {id:'t22',sess:'Releasing: routered editor',p:'shop-app',t:'Release 2.39.4',st:'done',ev:'live at 02:10'},
- {id:'t23',sess:'Pooltime:Cluster',p:'pooltime',t:'Merge queue: #81 #83 #84 #88',st:'working',ev:'watch re-armed at 00:31'},
- {id:'t24',sess:'Pooltime:Assistant brainstorm',p:'pooltime',t:'Assistant prototype',st:'working',ev:'on v8'},
+ {id:'t1',sess:'Recipes:Meal planner review',p:'recipe-app',t:'Cost per meal: ingredients and delivery',st:'done',ev:'step 4, committed 06:55'},
+ {id:'t2',sess:'Recipes:Meal planner review',p:'recipe-app',t:'How to price pantry staples',st:'you',ev:'needs your answer by step 6'},
+ {id:'t3',sess:'Recipes:Meal planner review',p:'recipe-app',t:'Nutrition summary per meal',st:'working',ev:'step 5 of 9'},
+ {id:'t4',sess:'Recipes:Meal planner review',p:'recipe-app',t:'Bug: Menu B shows the wrong cooking time',st:'lost',ev:'you mentioned it Mon 10:02; nothing since, and it isn’t in its plan'},
+ {id:'t5',sess:'Recipes:Meal planner review',p:'recipe-app',t:'Mock: show cost per day as well as total',st:'todo',ev:'from your comment on version 3'},
+ {id:'t6',sess:'Recipes:Import flow',p:'recipe-app',t:'Retention purge (#42)',st:'you',ev:'merged 00:40; the deploy waits for you because it deletes data'},
+ {id:'t7',sess:'Recipes:Import flow',p:'recipe-app',t:'Bug: calendar export uses UTC instead of local time',st:'working',lbl:'Picked up again',ev:'you asked Sat and it moved on to the purge. I asked at 06:10; it has picked it back up.'},
+ {id:'t8',sess:'Recipes:Import flow',p:'recipe-app',t:'Speed up the import tests on CI',st:'done',ev:'#38, 8 min → 3 min'},
+ {id:'t9',sess:'Admin: rebuild',p:'shop-app',t:'P6.2 sign-in page',st:'working',ev:'back on it after the drift check'},
+ {id:'t10',sess:'Admin: rebuild',p:'shop-app',t:'P5 error reporting',st:'done',ev:'committed yesterday'},
+ {id:'t11',sess:'Admin: rebuild',p:'shop-app',t:'Date picker rewrite',st:'paused',ev:'off plan; kept on a side branch'},
+ {id:'t12',sess:'Office:DNS server',p:'office-network',t:'DNS forwarder at the main office',st:'done',ev:'answers on 192.0.2.53 and 192.0.2.54'},
+ {id:'t13',sess:'Office:DNS server',p:'office-network',t:'DNS rule at the branch office',st:'you',ev:'only you can reach that console'},
+ {id:'t14',sess:'Security audit follow-ups',p:'shop-app',t:'Security audit',st:'done',ev:'finished; the old CI keys are still registered'},
+ {id:'t15',sess:'Security audit follow-ups',p:'shop-app',t:'Rotate the old CI keys',st:'you',ev:'needs your security key and one command, before Sunday'},
+ {id:'t16',sess:'Site: blog layout',p:'shop-site',t:'Footer link and date format (#57)',st:'done',ev:'both done, preview updated'},
+ {id:'t17',sess:'Site: blog layout',p:'shop-site',t:'Reply to the reviewer on #57',st:'you',ev:'draft waiting for your OK'},
+ {id:'t18',sess:'Site: search ranking',p:'shop-site',t:'compare.json change',st:'working',ev:'pushing to draft #55'},
+ {id:'t19',sess:'Checkout: gift cards',p:'shop-app',t:'Older tickets: SHOP-141, SHOP-139, SHOP-132',st:'done',ev:'all three follow your latest decision'},
+ {id:'t20',sess:'Checkout: gift cards',p:'shop-app',t:'T1',st:'working',ev:'building'},
+ {id:'t21',sess:'Bookings: request form',p:'shop-app',t:'Round 3 review fixes',st:'working',ev:'CI running, 12 checks pending'},
+ {id:'t22',sess:'Releasing: menu editor',p:'shop-app',t:'Release 1.8.0',st:'done',ev:'live at 02:10'},
+ {id:'t23',sess:'Pool: cluster',p:'pooltime',t:'Merge queue: #11 #12 #14 #15',st:'working',ev:'watch re-armed at 00:31'},
+ {id:'t24',sess:'Pool: assistant design',p:'pooltime',t:'Assistant prototype',st:'working',ev:'on v8'},
 ];
 const TORD={you:0,lost:1,working:2,paused:3,todo:4,done:5};
 let sessions=[
- {p:'shop-app',n:'Stack:wasm web framework rebuild admin',s:'Back on P6.2 SDK sign-in',st:'working'},
- {p:'shop-app',n:'Stack:Dev:Request a training ride',s:'Round 3 CI running. I answered “re-run QA?”',st:'working'},
- {p:'shop-app',n:'BS:Billable Tasks',s:'T1 building',st:'working'},
- {p:'shop-app',n:'Fix SSH Keys and Security Audit',s:'Waiting on you: keyboard + one command',st:'blocked'},
- {p:'shop-app',n:'Releasing: routered editor',s:'2.39.4 live',st:'finished 02:10'},
- {p:'trip-planner',n:'RV:Trip planner review',s:'Step 5 of 9. Needs your ferry answer at step 6',st:'working'},
- {p:'trip-planner',n:'RV:Build Flow',s:'Back on the GPX timezone bug. The #267 deploy is held for you',st:'working'},
- {p:'pooltime',n:'Pooltime:Cluster',s:'Merge queue: #81 #83 #84 #88',st:'working'},
- {p:'pooltime',n:'Pooltime:Assistant brainstorm',s:'Prototype v8',st:'working'},
- {p:'shop-site',n:'Marketing: SEO ranking',s:'Pushing compare.json to draft #715',st:'working'},
- {p:'shop-site',n:'Marketing: blog astro next layer',s:'Draft reply waiting for your OK',st:'idle'},
- {p:'homelab',n:'Infra:router OS Server',s:'Waiting on you: remote console',st:'blocked'},
+ {p:'shop-app',n:'Admin: rebuild',s:'Back on P6.2 sign-in page',st:'working'},
+ {p:'shop-app',n:'Bookings: request form',s:'Round 3 CI running. I answered “re-run QA?”',st:'working'},
+ {p:'shop-app',n:'Checkout: gift cards',s:'T1 building',st:'working'},
+ {p:'shop-app',n:'Security audit follow-ups',s:'Waiting on you: security key + one command',st:'blocked'},
+ {p:'shop-app',n:'Releasing: menu editor',s:'1.8.0 live',st:'finished 02:10'},
+ {p:'recipe-app',n:'Recipes:Meal planner review',s:'Step 5 of 9. Needs your staples answer at step 6',st:'working'},
+ {p:'recipe-app',n:'Recipes:Import flow',s:'Back on the calendar timezone bug. The #42 deploy is held for you',st:'working'},
+ {p:'pooltime',n:'Pool: cluster',s:'Merge queue: #11 #12 #14 #15',st:'working'},
+ {p:'pooltime',n:'Pool: assistant design',s:'Prototype v8',st:'working'},
+ {p:'shop-site',n:'Site: search ranking',s:'Pushing compare.json to draft #55',st:'working'},
+ {p:'shop-site',n:'Site: blog layout',s:'Draft reply waiting for your OK',st:'idle'},
+ {p:'office-network',n:'Office:DNS server',s:'Waiting on you: branch console',st:'blocked'},
 ];
 // A few recent lines per session: s = the session, a = the assistant for you, y = you. Third value marks the ask.
 const HIST={
- 'RV:Trip planner review':[['s','Step 4 done: fuel and campsite costs per leg.'],['s','Should ferries count as drivable legs in the cost estimate?',1],['s','Moving on to step 5 (elevation) while I wait.']],
- 'Infra:router OS Server':[['s','The home side is done. The forwarder answers on 192.0.2.53 and .121.'],['s','I can’t reach the remote site’s console. Can you add the DNS rule there?',1],['s','Paused until that’s in.']],
- 'Fix SSH Keys and Security Audit':[['s','Audit finished. The old CI keys are still registered.'],['s','Touch ID isn’t responding, and I need the admin:public_key scope to rotate them. Can you re-pair the keyboard and run the command?',1]],
- 'Marketing: blog astro next layer':[['s','The reviewer on #717 asked for the footer link to move and the date format fixed. Both done, preview updated.'],['a','Drafted a reply for you to OK.',1]],
- 'Stack:wasm web framework rebuild admin':[['s','Rewriting ui/datepicker/* for the new SDK types.'],['a','That’s outside P6. Park the date-picker work on a side branch and go back to P6.2 SDK sign-in.',1],['s','Parked. Back on P6.2 SDK sign-in.']],
- 'RV:Build Flow':[['s','#267 is green. Ready to merge and deploy.'],['a','Merge it. Hold the deploy: it purges trips older than 90 days.',1],['s','Merged. The deploy is waiting.'],['a','Is the GPX timezone bug fixed?'],['s','No. I dropped it when I moved on to the purge. Picking it back up now.']],
- 'Marketing: SEO ranking':[['y','quick respoinse'],['a','Finish the compare.json change and push it to draft #715.',1],['s','Pushing compare.json to draft #715.']],
- 'BS:Billable Tasks':[['s','SHOP-1322 predates the decision you just made. Same default?'],['a','Yes, same default. Start T1.',1],['s','T1 building.']],
- 'Stack:Dev:Request a training ride':[['s','CI is running on round 3. QA passed on staging last round. Should I re-run the full QA pass?'],['a','Yes, re-run it, then merge if green.'],['s','gh pr checks 4199: 12 pending']],
+ 'Recipes:Meal planner review':[['s','Step 4 done: ingredient and delivery costs per meal.'],['s','Should pantry staples count in the cost estimate?',1],['s','Moving on to step 5 (nutrition) while I wait.']],
+ 'Office:DNS server':[['s','The main office is done. The forwarder answers on 192.0.2.53 and 192.0.2.54.'],['s','I can’t reach the branch office’s console. Can you add the DNS rule there?',1],['s','Paused until that’s in.']],
+ 'Security audit follow-ups':[['s','Audit finished. The old CI keys are still registered.'],['s','I need your security key and the admin:public_key scope to rotate them. Can you plug it in and run the command?',1]],
+ 'Site: blog layout':[['s','The reviewer on #57 asked for the footer link to move and the date format fixed. Both done, preview updated.'],['a','Drafted a reply for you to OK.',1]],
+ 'Admin: rebuild':[['s','Rewriting ui/datepicker/* for the new API types.'],['a','That’s outside P6. Park the date-picker work on a side branch and go back to P6.2 sign-in page.',1],['s','Parked. Back on P6.2 sign-in page.']],
+ 'Recipes:Import flow':[['s','#42 is green. Ready to merge and deploy.'],['a','Merge it. Hold the deploy: it purges meal plans older than 90 days.',1],['s','Merged. The deploy is waiting.'],['a','Is the calendar timezone bug fixed?'],['s','No. I dropped it when I moved on to the purge. Picking it back up now.']],
+ 'Site: search ranking':[['y','finsih it'],['a','Finish the compare.json change and push it to draft #55.',1],['s','Pushing compare.json to draft #55.']],
+ 'Checkout: gift cards':[['s','SHOP-132 predates the decision you just made. Same default?'],['a','Yes, same default. Start T1.',1],['s','T1 building.']],
+ 'Bookings: request form':[['s','CI is running on round 3. QA passed on staging last round. Should I re-run the full QA pass?'],['a','Yes, re-run it, then merge if green.'],['s','gh pr checks 63: 12 pending']],
 };
 let said={};
-const MOCK={sess:'RV:Trip planner review',name:'Trip planning flow'};
+const MOCK={sess:'Recipes:Meal planner review',name:'Meal planning flow'};
 let mockSeen=false;
 let ideas=[
- {id:'i1',p:'trip-planner',src:'RV:Trip planner review',quote:'Overlay fuel prices along the route',when:'today 06:52',st:'spotted'},
- {id:'i2',p:'pooltime',src:'Pooltime:Cluster',quote:'A pool-almost-full banner in the app',when:'today 00:31',st:'spotted'},
- {id:'i3',p:'shop-app',src:'BS:Billable Tasks',quote:'Auto-close Linear tickets when their PR merges',when:'yesterday 16:20',st:'filed',tr:'SHOP-2051',auto:true},
- {id:'i4',p:'pooltime',src:'you',quote:'Assistant that runs everything',when:'yesterday',st:'building'},
+ {id:'i1',p:'recipe-app',src:'Recipes:Meal planner review',quote:'Show shop prices next to each ingredient',when:'today 06:52',st:'spotted'},
+ {id:'i2',p:'pooltime',src:'Pool: cluster',quote:'A pool-almost-full banner in the app',when:'today 00:31',st:'spotted'},
+ {id:'i3',p:'shop-app',src:'Checkout: gift cards',quote:'Auto-close Linear tickets when their PR merges',when:'yesterday 16:20',st:'filed',tr:'SHOP-205',auto:true},
+ {id:'i4',p:'pooltime',src:'you',quote:'One assistant for all sessions',when:'yesterday',st:'building'},
 ];
 // rule = a rule id. ck = the check that is still open on this entry, if any.
 let activity=[
- {d:'Today',tm:'07:28',k:'drift',ck:'d1',p:'shop-app',sess:'Stack:wasm web framework rebuild admin',t:'Paused off-plan date-picker work and sent it back to P6.2',why:'Drift check: 35 min on files outside the plan',rule:'r7'},
- {d:'Today',tm:'06:58',k:'auto',p:'shop-app',sess:'Stack:Dev:Request a training ride',t:'Answered “re-run QA?”: yes, then merge if green',why:'You said yes to this 4 times out of 4',rule:'r3'},
- {d:'Today',tm:'06:10',k:'auto',p:'trip-planner',sess:'RV:Build Flow',t:'Followed up on the GPX timezone bug it had dropped',why:'You asked for it on Saturday. It moved on to the purge and never came back to it.',rule:'r10'},
- {d:'Today',tm:'00:47',k:'auto',ck:'c2',p:'shop-site',sess:'Marketing: SEO ranking',t:'Guessed a typo and told it to finish and push the draft',why:'Medium confidence; reversible and private'},
- {d:'Today',tm:'00:41',k:'held',ck:'c1',p:'trip-planner',sess:'RV:Build Flow',t:'Merged #267 but held the deploy because it deletes data',why:'Hard limit: deleting data always goes to you, merges don’t',rule:'r9'},
- {d:'Today',tm:'00:31',k:'auto',p:'pooltime',sess:'Pooltime:Cluster',t:'Re-armed the merge-queue watch',why:'Never-ask rule',rule:'r4'},
- {d:'Today',tm:'00:26',k:'rule',ck:'c3',p:'shop-app',sess:'BS:Billable Tasks',t:'Adopted a rule: older tickets follow your latest decision',why:'3 matching answers, no corrections',rule:'r5'},
+ {d:'Today',tm:'07:28',k:'drift',ck:'d1',p:'shop-app',sess:'Admin: rebuild',t:'Paused off-plan date-picker work and sent it back to P6.2',why:'Drift check: 35 min on files outside the plan',rule:'r7'},
+ {d:'Today',tm:'06:58',k:'auto',p:'shop-app',sess:'Bookings: request form',t:'Answered “re-run QA?”: yes, then merge if green',why:'You said yes to this 4 times out of 4',rule:'r3'},
+ {d:'Today',tm:'06:10',k:'auto',p:'recipe-app',sess:'Recipes:Import flow',t:'Followed up on the calendar timezone bug it had dropped',why:'You asked for it on Saturday. It moved on to the purge and never came back to it.',rule:'r10'},
+ {d:'Today',tm:'00:47',k:'auto',ck:'c2',p:'shop-site',sess:'Site: search ranking',t:'Guessed a typo and told it to finish and push the draft',why:'Medium confidence; reversible and private'},
+ {d:'Today',tm:'00:41',k:'held',ck:'c1',p:'recipe-app',sess:'Recipes:Import flow',t:'Merged #42 but held the deploy because it deletes data',why:'Hard limit: deleting data always goes to you, merges don’t',rule:'r9'},
+ {d:'Today',tm:'00:31',k:'auto',p:'pooltime',sess:'Pool: cluster',t:'Re-armed the merge-queue watch',why:'Never-ask rule',rule:'r4'},
+ {d:'Today',tm:'00:26',k:'rule',ck:'c3',p:'shop-app',sess:'Checkout: gift cards',t:'Adopted a rule: older tickets follow your latest decision',why:'3 matching answers, no corrections',rule:'r5'},
  {d:'Today',tm:'00:20',k:'rule',p:'All',sess:'—',t:'Merged 2 overlapping rules about CI watches into one',why:'They said the same thing for different repos',rule:'r4'},
- {d:'Yesterday',tm:'18:05',k:'correction',p:'pooltime',sess:'Pooltime:Cluster',t:'You corrected me: “don’t merge pooltime PRs while a release PR is open”',why:'I had merged #79 right after release PR #78, which put its changelog in the wrong section. #79 was reverted in #80.',before:'Merge my own PRs once CI is green',after:'Merge my own PRs once CI is green, except while a release PR is open (pooltime)',rule:'r2'},
- {d:'Yesterday',tm:'16:20',k:'auto',p:'shop-app',sess:'BS:Billable Tasks',t:'Filed a spotted idea to the backlog as SHOP-2051',why:'You filed the last 5 ideas from shop-app',rule:'r6'},
- {d:'Yesterday',tm:'15:40',k:'you',me:true,p:'shop-app',sess:'BS:Billable Tasks',t:'You replied in your own words: “same default, and start T1”',why:'Counted toward the older-tickets rule (3rd matching answer)',rule:'r5'},
+ {d:'Yesterday',tm:'18:05',k:'correction',p:'pooltime',sess:'Pool: cluster',t:'You corrected me: “don’t merge pooltime PRs while a release PR is open”',why:'I had merged #9 right after release PR #8, which put its changelog in the wrong section. #9 was reverted in #10.',before:'Merge my own PRs once CI is green',after:'Merge my own PRs once CI is green, except while a release PR is open (pooltime)',rule:'r2'},
+ {d:'Yesterday',tm:'16:20',k:'auto',p:'shop-app',sess:'Checkout: gift cards',t:'Filed a spotted idea to the backlog as SHOP-205',why:'You filed the last 5 ideas from shop-app',rule:'r6'},
+ {d:'Yesterday',tm:'15:40',k:'you',me:true,p:'shop-app',sess:'Checkout: gift cards',t:'You replied in your own words: “same default, and start T1”',why:'Counted toward the older-tickets rule (3rd matching answer)',rule:'r5'},
 ];
 activity.forEach((a,i)=>a.id='a'+i);
 let rules=[
- {id:'r1',sc:'All personal repos',t:'Merge my own PRs once CI is green',ev:'You said yes 14 times, never corrected · since 12 Nov',used:'used 3 times this week'},
+ {id:'r1',sc:'All my repos',t:'Merge my own PRs once CI is green',ev:'You said yes 14 times, never corrected · since 12 Nov',used:'used 3 times this week'},
  {id:'r2',sc:'pooltime',t:'Don’t merge while a release PR is open',ev:'Your correction, yesterday',used:'new'},
  {id:'r3',sc:'All',t:'Re-run checks without asking',ev:'You said yes 4 times out of 4',used:'used today'},
  {id:'r4',sc:'All',t:'Re-arm CI and merge-queue watches',ev:'You said yes 9 times out of 9',used:'used today'},
@@ -300,7 +300,7 @@ let rules=[
  {id:'r8',sc:'All',t:'Contacting people: draft, never send',ev:'',lock:true},
  {id:'r9',sc:'All',t:'Money, going public, secrets, deleting data: always ask',ev:'',lock:true},
 ];
-let pins=[{el:'avoid',t:'Make “Avoid ferries” a toggle right here, not in settings',st:'done',r:'Done in v3, moved into the route card',v:2},{el:'total',t:'Show cost per day as well as the total',st:'open',v:3}];
+let pins=[{el:'avoid',t:'Make “Skip staples” a toggle right here, not in settings',st:'done',r:'Done in v3, moved into the menu card',v:2},{el:'total',t:'Show cost per day as well as the total',st:'open',v:3}];
 
 // ---- everything hangs off its session ----
 const si=n=>sessions.findIndex(s=>s.n===n);
@@ -417,7 +417,7 @@ function renderPane(){const D=$('#detail');if(!pane){D.innerHTML='';D.classList.
  if(kind==='session'){[h,bar]=sessionPane(id)}
  if(kind==='idea'){const x=ideas.find(n=>n.id===id);if(!x)return closeD();const s=si(x.src);h+=`${meta(projLink(x.p),x.when)}<h3>${x.quote}</h3>
   <div class="p">${s>=0?`Came up in <a class="lk" data-choice="idea:session" onclick="openSession(${s})">${x.src}</a>.`:'From you.'} ${x.st==='filed'?`In the backlog as <a class="lk" onclick="toast('Opens ${x.tr} in the tracker')">${x.tr}</a>.${x.auto?' Filed for you by the rule “shop-app ideas → its Linear backlog”.':''}`:x.st==='building'?'Being built.':''}</div>
-  ${x.st==='spotted'?`<div class="quote" style="margin-top:14px">…cost per leg is done. Later we could ${x.quote.toLowerCase()}, but that’s out of scope for now. Moving on…</div>${ideaBtns(x)}`:''}
+  ${x.st==='spotted'?`<div class="quote" style="margin-top:14px">…cost per meal is done. Later we could ${x.quote.toLowerCase()}, but that’s out of scope for now. Moving on…</div>${ideaBtns(x)}`:''}
   <div class="composer" style="margin-top:18px"><input placeholder="Change, narrow or merge it"><button onclick="toast('Noted on the idea')">Send</button></div>`}
  if(kind==='act'){const a=activity.find(v=>v.id===id);if(!a)return closeD();const r=rl(a.rule),s=si(a.sess),o=isOpen(a.ck);h+=`${meta(a.p==='All'?'All projects':projLink(a.p),a.sess,`<span>${a.d} ${a.tm}</span>`)}<h3>${a.t}</h3>
   <dl class="why"><dt>Why</dt><dd>${a.why}</dd>${a.before?`<dt>Rule before</dt><dd>${a.before}</dd><dt>Rule after</dt><dd style="color:var(--text)">${a.after}</dd>`:''}${r?`<dt>Rule</dt><dd><a class="lk" data-choice="act:rule" onclick="openRule('${r.id}')">${r.t}</a></dd>`:''}</dl>
@@ -448,14 +448,14 @@ function sessionPane(i){const s=sessions[i],n=s.n,o=of(n),Y=[],K=[];
  o.C.forEach(x=>K.push(`<div class="ask"><div class="q">${x.t}</div><div class="p">${x.s}</div>${checkBtns(x)}</div>`));
  o.D.forEach(x=>K.push(`<div class="ask"><div class="q">${x.t}</div><div class="p">${x.s}</div>
   <div class="btns">${[['It was intended, continue','intended'],['Keep it, file it as an idea','idea'],['Discard the date-picker work','discard']].map(([b,k])=>`<button data-choice="drift:${x.id}:${k}" onclick="driftAct('${x.id}','${k}')">${b}</button>`).join('')}</div>
-  <dl class="why"><dt>How I judged it</dt><dd>The ask and the plan say P6.2 SDK sign-in. Its last 14 tool calls only touched <code>ui/datepicker/*</code>, which the plan never mentions.</dd></dl></div>`));
+  <dl class="why"><dt>How I judged it</dt><dd>The ask and the plan say P6.2 sign-in page. Its last 14 tool calls only touched <code>ui/datepicker/*</code>, which the plan never mentions.</dd></dl></div>`));
  let h=`${meta(projLink(s.p),s.st)}<h3>${n}</h3>${Y.length+K.length?'':`<div class="p">${s.s}</div>`}`;
  const gY=Y.length?`<div class="dl you">Needs you</div>${Y.join('')}`:'',gK=K.length?`<div class="dl">To check when you have a minute</div>${K.join('')}`:'';
  const H=[...(HIST[n]||[['s',s.s]]),...(said[n]||[])];
  const gH=`<div class="dl split"><span>Recent history</span><a data-choice="history:earlier" onclick="toast('Opens the full transcript')">Earlier</a></div>`+H.map(([w,t,at])=>`<div class="hl ${at&&Y.length+K.length?'at':''}">${w==='s'?'':`<span class="w">${w==='a'?'For you':'You'}</span>`}${t}</div>`).join('');
  h+=gY?gY+gH+gK:gK+gH;
  if(o.Z.length)h+=`<div class="dl">Snoozed</div>`+o.Z.map(x=>`<div>${x.t}</div><div class="p">I’ll push once, ${x.snz}. If it gets there first: ${x.dflt.charAt(0).toLowerCase()+x.dflt.slice(1)} <a class="lk" data-choice="wake:${x.id}" onclick="wake('${x.id}')">Bring it back now</a></div>`).join('');
- if(n===MOCK.sess){const op=pins.filter(p=>p.st==='open');h+=`<div class="dl">Mock</div><div class="row hit" style="padding-top:0" data-choice="art:a1" onclick="openMock()"><span class="x">${MOCK.name}, version ${artV}<span class="sub">${mockSeen?'':'New 12 min ago, after your comment on “Avoid ferries”. '}${op.length?plural(op.length,'comment')+' still open: '+op.map(p=>`${elName(p.el)}, “${p.t}”`).join('; ')+'.':'No open comments.'}</span></span><span class="r act">Open to comment</span></div>`}
+ if(n===MOCK.sess){const op=pins.filter(p=>p.st==='open');h+=`<div class="dl">Mock</div><div class="row hit" style="padding-top:0" data-choice="art:a1" onclick="openMock()"><span class="x">${MOCK.name}, version ${artV}<span class="sub">${mockSeen?'':'New 12 min ago, after your comment on “Skip staples”. '}${op.length?plural(op.length,'comment')+' still open: '+op.map(p=>`${elName(p.el)}, “${p.t}”`).join('; ')+'.':'No open comments.'}</span></span><span class="r act">Open to comment</span></div>`}
  const T=threads.filter(t=>t.sess===n).sort((a,b)=>TORD[a.st]-TORD[b.st]),TD=T.filter(t=>t.st==='done'),TO=T.filter(t=>t.st!=='done');
  if(T.length){h+=`<div class="dl split"><span>Threads in this session</span><span>${TD.length} of ${T.length} done</span></div>`+(TO.length&&TD.length?TO.map(t=>threadRow(t)).join('')+`<div class="discs tight">${disc('tdone',`${TD.length} done`,TD.map(t=>threadRow(t)).join(''))}</div>`:T.map(t=>threadRow(t)).join(''))}
  const sp=ideas.filter(x=>x.src===n&&x.st==='spotted');
@@ -474,17 +474,17 @@ function removeRule(id){const r=rl(id);commit({p:r.sc,sess:'—'},{log:`You remo
 function openMock(){mockSeen=true;artPrev={view,proj};artShow=artV;view='artview';closeD();render();$('#main').scrollTop=0;scrollTo(0,0)}
 function closeMock(){view=artPrev.view;proj=artPrev.proj;render();pick('session',si(MOCK.sess))}
 function artView(){const live=artShow===artV;return `<div class="head"><h1>${MOCK.name}</h1><span class="tabs" style="margin:0;align-items:baseline">${[2,3].map(v=>`<a class="${artShow===v?'on':''}" data-choice="art:v${v}" onclick="artShow=${v};render()">v${v}</a>`).join('')}</span></div>
- <div class="lede"><a class="lk" data-choice="art:back" onclick="closeMock()">‹ ${MOCK.sess}</a> · ${live?'Click any part to comment on it.':'Version 2, before “Avoid ferries” moved out of settings. Comments go on the latest version.'}</div>
- <div class="artwrap"><div class="art ${live?'live':''}" id="art"><div class="scr" style="left:3%"><b>Plan a trip</b>${el('from','From: Town A')}${el('to','To: Town B')}${el('find','Find routes','btn')}</div>
- <div class="scr" style="left:36%"><b>Route options</b>${live?el('avoid','<i class="cb"></i>Avoid ferries'):''}${el('r1','Route A · 4h 50m')}${el('r2','Route B · 5h 20m (scenic)')}</div>
- <div class="scr" style="left:69%"><b>Cost</b>${el('fuel','Fuel $142')}${el('camp','Campsites $96')}${el('total','<b style="margin:0">Total $238</b>')}${el('book','Book','btn')}</div><div id="pinlayer"></div></div></div>
+ <div class="lede"><a class="lk" data-choice="art:back" onclick="closeMock()">‹ ${MOCK.sess}</a> · ${live?'Click any part to comment on it.':'Version 2, before “Skip staples” moved out of settings. Comments go on the latest version.'}</div>
+ <div class="artwrap"><div class="art ${live?'live':''}" id="art"><div class="scr" style="left:3%"><b>Plan a week</b>${el('from','Meals: 5')}${el('to','People: 4')}${el('find','Find menus','btn')}</div>
+ <div class="scr" style="left:36%"><b>Menu options</b>${live?el('avoid','<i class="cb"></i>Skip staples'):''}${el('r1','Menu A · 2h 10m')}${el('r2','Menu B · 2h 40m (vegetarian)')}</div>
+ <div class="scr" style="left:69%"><b>Cost</b>${el('food','Ingredients $64')}${el('ship','Delivery $6')}${el('total','<b style="margin:0">Total $70</b>')}${el('order','Order','btn')}</div><div id="pinlayer"></div></div></div>
  <div class="col"><div id="cbox"></div><div class="lab">Comments</div>${pins.map((p,i)=>`<div class="cm"><span class="num ${p.st==='done'?'done':''}">${i+1}</span><div><b style="font-weight:600">${elName(p.el)}</b> · ${p.t}<div class="p">${p.r||'On the session’s list as a thread. Not started yet.'}</div></div></div>`).join('')}</div>`}
 const el=(k,t,c='')=>`<div class="el ${c}" data-el="${k}" data-choice="el:${k}" onclick="pinEl(this)">${t}</div>`;
-function elName(e){return {from:'From',to:'To',find:'Find routes',avoid:'Avoid ferries',r1:'Route A',r2:'Route B',fuel:'Fuel',camp:'Campsites',total:'Total',book:'Book'}[e]||e}
+function elName(e){return {from:'Meals',to:'People',find:'Find menus',avoid:'Skip staples',r1:'Menu A',r2:'Menu B',food:'Ingredients',ship:'Delivery',total:'Total',order:'Order'}[e]||e}
 function placePins(){const art=$('#art');if(!art)return;const ar=art.getBoundingClientRect();$('#pinlayer').innerHTML=artShow!==artV?'':pins.map((p,i)=>{const e=art.querySelector(`[data-el="${p.el}"]`);if(!e)return'';const r=e.getBoundingClientRect();return `<div class="pin ${p.st==='done'?'done':''}" style="left:${r.right-ar.left}px;top:${r.top-ar.top}px">${i+1}</div>`}).join('')}
 function pinEl(e){if(artShow!==artV)return;const k=e.dataset.el;$('#cbox').innerHTML=`<div class="lab">Comment on “${elName(k)}”</div><div class="composer" style="margin-top:4px"><input id="cin" placeholder="What should change here?" onkeydown="if(event.key==='Enter')addPin('${k}')"><button class="pri" data-choice="pin:send" onclick="addPin('${k}')">Send to session</button></div>`;$('#cin').focus()}
 function addPin(e){const t=esc($('#cin').value.trim());if(!t)return;send({type:'pin',el:e,t});tick('mock');
- commit({p:'trip-planner',sess:MOCK.sess},{log:`You commented on the mock: ${t}`,why:`On “${elName(e)}”, version ${artV}. It’s now a thread in the session.`,lines:[['y',`Mock comment on “${elName(e)}”: ${t}`]],msg:'Sent. It’s on the session’s list as a thread.'},()=>{pins.push({el:e,t,st:'open',v:artV});threads.push({id:'t'+Date.now(),sess:MOCK.sess,p:'trip-planner',t:'Mock: '+t,st:'todo',ev:`from your comment on “${elName(e)}”, version ${artV}`})})}
+ commit({p:'recipe-app',sess:MOCK.sess},{log:`You commented on the mock: ${t}`,why:`On “${elName(e)}”, version ${artV}. It’s now a thread in the session.`,lines:[['y',`Mock comment on “${elName(e)}”: ${t}`]],msg:'Sent. It’s on the session’s list as a thread.'},()=>{pins.push({el:e,t,st:'open',v:artV});threads.push({id:'t'+Date.now(),sess:MOCK.sess,p:'recipe-app',t:'Mock: '+t,st:'todo',ev:`from your comment on “${elName(e)}”, version ${artV}`})})}
 
 // ---- actions: each one lands in its session's history, its thread and Activity, and can be undone ----
 function logMe(x,t,why){activity.unshift({id:'m'+(++mid),d:'Today',tm:'now',k:'you',me:true,p:x.p==='All'?'All':x.p,sess:x.sess||x.src,t,why})}
@@ -493,27 +493,27 @@ function restore(j){({needs,oks,drift,checks,threads,ideas,rules,pins,activity,s
 function commit(x,o,mutate){const before=snap();mutate&&mutate();if(o.log)logMe(x,o.log,o.why);(o.lines||[]).forEach(l=>note(x.sess,l));toast(o.msg,()=>restore(before));refresh()}
 function answer(id,v){const x=needs.find(n=>n.id===id);if(!x)return;const txt=typeof v==='number'?x.sugg[v]:(v||'').trim();if(!txt)return;send({type:'answer',id,text:txt});if(x.hot)tick('ans');
  commit(x,{log:`You replied: “${txt}”`,why:'Sent straight to the session. Counts toward learning.',lines:[['y',txt]],msg:'Sent to the session'},()=>{needs=needs.filter(n=>n.id!==id);setT(x.th,{st:'working',ev:`you answered “${txt}”`});const S=sessions[si(x.sess)];S.s='Has your answer. Carrying on.';if(S.st==='blocked')S.st='working'});
- if(x.mid)push('RV: thanks, picking ferries up at step 6','Your answer reached RV:Trip planner review')}
-function okSend(id){const x=oks.find(o=>o.id===id);commit(x,{log:`You approved: ${x.t}`,why:'Messages to people wait for your OK.',lines:[['y','Approved the reply on #717.']],msg:'Sending in 5 seconds'},()=>{oks=oks.filter(o=>o.id!==id);setT(x.th,{st:'done',ev:'sent on your OK'});sessions[si(x.sess)].s='Reply sent on #717'})}
+ if(x.mid)push('Recipes: thanks, adding staples at step 6','Your answer reached Recipes:Meal planner review')}
+function okSend(id){const x=oks.find(o=>o.id===id);commit(x,{log:`You approved: ${x.t}`,why:'Messages to people wait for your OK.',lines:[['y','Approved the reply on #57.']],msg:'Sending in 5 seconds'},()=>{oks=oks.filter(o=>o.id!==id);setT(x.th,{st:'done',ev:'sent on your OK'});sessions[si(x.sess)].s='Reply sent on #57'})}
 function discard(id){const x=oks.find(o=>o.id===id);commit(x,{log:`You discarded the draft: ${x.t}`,why:'Your call',lines:[['y','Discarded the draft reply.']],msg:'Draft discarded'},()=>{oks=oks.filter(o=>o.id!==id);setT(x.th,{st:'done',lbl:'Dropped',ev:'you discarded the draft'});sessions[si(x.sess)].s='Draft discarded. Nothing was sent'})}
 function followUp(id){const x=th(id);if(!x)return;tick('lost');commit(x,{log:'You followed up on: '+x.t,why:'A thread it had lost track of',lines:[['a','Is “'+x.t+'” still on your list?'],['s','No, I’d dropped it. Picking it up next.']],msg:'Asked the session. It’s picking it up.'},()=>{checks=checks.filter(c=>c.th!==id);Object.assign(x,{st:'working',lbl:'Picked up again',ev:'you asked just now; it had dropped it and is picking it up next'})})}
 function checkAct(id,key){const x=checks.find(c=>c.id===id);if(!x)return;if(key==='ask')return followUp(x.th);const a=x.acts.find(v=>v[1]===key)[0];if(x.kind==='lost')tick('lost');
  commit(x,{log:`You chose “${a}” on: ${x.t}`,why:'Recorded. Counts toward learning.',lines:[['y',a+'.']],msg:`${a}. Logged in Activity.`},()=>{checks=checks.filter(c=>c.id!==id);const S=sessions[si(x.sess)];
-  if(key==='move'){const nn='RV:Route B duration bug';sessions.push({p:x.p,n:nn,s:'Just started on the Route B duration bug',st:'working'});setT(x.th,{sess:nn,st:'working',lbl:'',ev:'moved here from RV:Trip planner review; just started'})}
+  if(key==='move'){const nn='Recipes:Menu B time bug';sessions.push({p:x.p,n:nn,s:'Just started on the Menu B cooking time bug',st:'working'});setT(x.th,{sess:nn,st:'working',lbl:'',ev:'moved here from Recipes:Meal planner review; just started'})}
   if(key==='drop')setT(x.th,{st:'done',lbl:'Dropped',ev:'you dropped it today'});
-  if(key==='deploy'){setT(x.th,{st:'done',ev:'merged 00:40, deployed on your say'});S.s='Back on the GPX timezone bug. #267 is deployed'}
-  if(key==='keep'){setT(x.th,{st:'working',ev:'putting retention back to 365 days before it deploys'});S.s='Putting retention back to 365 days, then the GPX bug'}
+  if(key==='deploy'){setT(x.th,{st:'done',ev:'merged 00:40, deployed on your say'});S.s='Back on the calendar timezone bug. #42 is deployed'}
+  if(key==='keep'){setT(x.th,{st:'working',ev:'putting retention back to 365 days before it deploys'});S.s='Putting retention back to 365 days, then the calendar bug'}
   if(key==='unrule')rules=rules.filter(r=>r.id!==x.rid)})}
 function driftAct(id,key){const x=drift.find(d=>d.id===id);if(!x)return;const a={discard:'Discarded the date-picker work',idea:'Kept the date-picker work and filed it as an idea',intended:'It was intended, so the session continues'}[key];
  commit(x,{log:a,why:'Your call on a drift check',lines:[['y',a+'.']],msg:a},()=>{drift=drift.filter(d=>d.id!==id);
   if(key==='discard')setT(x.th,{st:'done',lbl:'Dropped',ev:'you discarded the side branch'});
-  if(key==='idea'){setT(x.th,{ev:'kept on a side branch and filed as SHOP-2059'});ideas.unshift({id:'i'+Date.now(),p:x.p,src:x.sess,quote:'Rewrite the date picker for the new SDK types',when:'today',st:'filed',tr:'SHOP-2059'})}
+  if(key==='idea'){setT(x.th,{ev:'kept on a side branch and filed as SHOP-209'});ideas.unshift({id:'i'+Date.now(),p:x.p,src:x.sess,quote:'Rewrite the date picker for the new API types',when:'today',st:'filed',tr:'SHOP-209'})}
   if(key==='intended')setT(x.th,{st:'working',ev:'you said it was intended'})})}
 function snoozeMenu(id){const z=$('#snz-'+id);if(z)z.innerHTML=`<div class="btns" style="margin-top:8px">${['In 1 hour','18:00','Tomorrow 09:00','When I’m at my desk'].map((w,i)=>`<button data-choice="snooze:${id}:${w}" onclick="snooze('${id}',${i})">${w}</button>`).join('')}</div>`}
 function snooze(id,i){const w=['in 1 hour','at 18:00','tomorrow at 09:00','when you’re at your desk'][i],x=needs.find(n=>n.id===id);tick('snz');
  commit(x,{log:`You snoozed: ${x.t}`,why:`I’ll push once, ${w}.`,msg:`Snoozed. It stays on Today under “snoozed”.${x.hot?' It will use its default if it gets to step 6 first.':''}`},()=>{x.snz=w})}
 function wake(id){const x=needs.find(n=>n.id===id);if(x){delete x.snz;toast('Back on Today');refresh()}}
-function ideaTo(id,st){const x=ideas.find(i=>i.id===id);if(!x)return;const tr=x.p==='shop-app'?'SHOP-2058':'#'+(95+ideas.length);
+function ideaTo(id,st){const x=ideas.find(i=>i.id===id);if(!x)return;const tr=x.p==='shop-app'?'SHOP-208':'#'+(95+ideas.length);
  commit(x,{log:`You ${st==='x'?'dismissed':st==='filed'?'filed':'started'}: ${x.quote}`,why:'Counts toward how you handle ideas',msg:st==='x'?'Dismissed':st==='filed'?`Filed to the ${x.p} backlog as ${tr}`:'Started. It will research first and ask once if it needs to.'},()=>{if(st==='x')ideas=ideas.filter(i=>i.id!==id);else{x.st=st;if(st==='filed')x.tr=tr}})}
 function newIdea(st){const v=esc($('#ideaIn').value.trim()),p=$('#ideaP').value;if(!v)return $('#ideaIn').focus();
  commit({p,sess:'—'},{log:`You ${st==='filed'?'filed':'started'} an idea: ${v}`,why:'From the Ideas screen',msg:st==='filed'?`Filed to the ${p} backlog as #98`:`Started in ${p}. It will research first and ask once if it needs to.`},()=>{ideas.unshift({id:'n'+Date.now(),p,src:'you',quote:v,when:'now',st,tr:st==='filed'?'#98':null})})}
@@ -521,6 +521,6 @@ window.addEventListener('resize',placePins);
 window.addEventListener('keydown',e=>{if(e.key!=='Escape'||/INPUT|TEXTAREA|SELECT/.test(e.target.tagName))return;if(view==='artview')closeMock();else if(pane)shut()});
 const phoneCheck=()=>{};
 render();tourCount();phoneCheck();
-setTimeout(()=>{if(needs.some(n=>n.id==='n1'&&!n.snz))push('RV:Trip planner review needs an answer','Should ferries count as drivable legs? It needs to know in about 20 min.',()=>openSession(si('RV:Trip planner review')))},1500);
+setTimeout(()=>{if(needs.some(n=>n.id==='n1'&&!n.snz))push('Recipes:Meal planner review needs an answer','Should pantry staples count in the cost? It needs to know in about 20 min.',()=>openSession(si('Recipes:Meal planner review')))},1500);
 </script>
 </body></html>

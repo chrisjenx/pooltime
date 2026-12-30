@@ -383,7 +383,7 @@ mod tests {
     }
 
     fn seg() -> String {
-        "pool 6/8 · 7d 59% used · ⚠ 2 need login".into()
+        "pool 3/4 · 7d 59% used · ⚠ 2 need login".into()
     }
 
     /// Budget for tests about composition, not timing: an instant segment is always in, however
@@ -402,7 +402,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "{\"model\":\"x\"} · pool 6/8 · 7d 59% used · ⚠ 2 need login\n"
+            "{\"model\":\"x\"} · pool 3/4 · 7d 59% used · ⚠ 2 need login\n"
         );
         // No trailing newline in, none out; stderr never reaches the output.
         let out = wrap_with(
@@ -414,7 +414,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "orig · pool 6/8 · 7d 59% used · ⚠ 2 need login"
+            "orig · pool 3/4 · 7d 59% used · ⚠ 2 need login"
         );
         // A failing original still has its stdout shown.
         let out = wrap_with(
@@ -426,7 +426,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "partial · pool 6/8 · 7d 59% used · ⚠ 2 need login\n"
+            "partial · pool 3/4 · 7d 59% used · ⚠ 2 need login\n"
         );
         // No prior (or nothing printed): the segment alone.
         for prior in [Value::Null, cmd("true"), json!({"type": "static"})] {
@@ -498,7 +498,7 @@ mod tests {
             crate::claude_code::statusline::cache_path(&paths),
             json!({
                 "written_at": now.unix_timestamp(),
-                "pool": {"available": 6, "total": 8},
+                "pool": {"available": 3, "total": 4},
                 "seven_day_used": 0.59,
                 "seven_day_left": 0.41,
                 "counts": {"needs_login": 0, "expiring_today": 0},
@@ -535,7 +535,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "{\"session_id\":\"s1\",\"model\":\"x\"} · pool 6/8 · 7d 59% used"
+            "{\"session_id\":\"s1\",\"model\":\"x\"} · pool 3/4 · 7d 59% used"
         );
     }
 
@@ -576,7 +576,7 @@ mod tests {
         v["port"] = json!(4999);
         std::fs::write(&cache, v.to_string()).unwrap();
         point("http://127.0.0.1:4999");
-        assert_eq!(pool_segment(&paths, &profile), "pool 6/8 · 7d 59% used");
+        assert_eq!(pool_segment(&paths, &profile), "pool 3/4 · 7d 59% used");
         // Stopped (its cache is gone): down for a profile connected to it, while a profile that
         // isn't may reach another pool through that port.
         std::fs::remove_file(&cache).unwrap();
@@ -692,7 +692,7 @@ mod tests {
         // the pool segment.
         assert_eq!(
             project_out(&paths, &place),
-            "repo app {\"x\":1} · pool 6/8 · 7d 59% used"
+            "repo app {\"x\":1} · pool 3/4 · 7d 59% used"
         );
         // The tracked file is read each time: a change shows at once.
         std::fs::write(
@@ -702,7 +702,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             project_out(&paths, &place),
-            "changed · pool 6/8 · 7d 59% used"
+            "changed · pool 3/4 · 7d 59% used"
         );
     }
 
@@ -711,7 +711,7 @@ mod tests {
         let (_d, paths, place) = project_place(true);
         std::fs::write(place.project_dir.join(".claude/settings.json"), "{}").unwrap();
         // No prior for the profile: the segment alone, as `--wrap` shows it.
-        assert_eq!(project_out(&paths, &place), "pool 6/8 · 7d 59% used\n");
+        assert_eq!(project_out(&paths, &place), "pool 3/4 · 7d 59% used\n");
         let snap = snapshot::snapshot_path_for_id(&paths, "claude-personal").unwrap();
         std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
         std::fs::write(
@@ -720,7 +720,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        assert_eq!(project_out(&paths, &place), "mine · pool 6/8 · 7d 59% used");
+        assert_eq!(project_out(&paths, &place), "mine · pool 3/4 · 7d 59% used");
     }
 
     #[test]
@@ -750,13 +750,13 @@ mod tests {
             json!({"statusLine": cmd("pooltime statusline --project")}).to_string(),
         )
         .unwrap();
-        assert_eq!(project_out(&paths, &place), "pool 6/8 · 7d 59% used\n");
+        assert_eq!(project_out(&paths, &place), "pool 3/4 · 7d 59% used\n");
         // And what a wrapper runs is marked, so a `--project` under it stays quiet.
         std::fs::write(
             place.project_dir.join(".claude/settings.json"),
             json!({"statusLine": cmd(&format!("printf %s \"${INNER_ENV}\""))}).to_string(),
         )
         .unwrap();
-        assert_eq!(project_out(&paths, &place), "1 · pool 6/8 · 7d 59% used");
+        assert_eq!(project_out(&paths, &place), "1 · pool 3/4 · 7d 59% used");
     }
 }

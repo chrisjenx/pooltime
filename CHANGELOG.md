@@ -1116,15 +1116,15 @@
   its session's; the rest leave the journal with retention.
 - Pool lines show this week's use beside the rolling headroom, so an account's 7-day window
   resetting no longer looks like usage dropping. `pooltime status` and the view's header read
-  `pool 5/6 ready · week 3.7 subs used (on pace 3.7) · 5.0 left now` (narrow headers shorten to
-  `wk 3.7 used · 5.0 left`, and every part shortens before any is dropped), instead of the
-  accounts' rolling 7-day windows summed (`7d 16% used`, which is still shown when the burn report
+  `pool 3/4 ready · week 2.4 subs used (on pace 2.8) · 2.6 left now` (narrow headers shorten to
+  `wk 2.4 used · 2.6 left`, and every part shortens before any is dropped), instead of the
+  accounts' rolling 7-day windows summed (`7d 35% used`, which is still shown when the burn report
   can't be read). The separate `this week:` line of `pooltime status` is merged into the pool line.
-  The Claude Code status line segment reads `pool 5/6 · wk 3.7 used · 5.0 left` (the rolling
-  `7d 16% used` without the usage history); its cache file gains `week_used` and `left_now`.
+  The Claude Code status line segment reads `pool 3/4 · wk 2.4 used · 2.6 left` (the rolling
+  `7d 35% used` without the usage history); its cache file gains `week_used` and `left_now`.
   The MCP `pool_usage` tool answers with a `summary` (`week_used`, `on_pace`, `left_now`, `text`).
-  The phone app's Pool tab shows "3.7 of 6 subscriptions used this week · on pace for 3.7" and its
-  bar measures the week, with "5 left now" under it (it showed the rolling sum as this week's use).
+  The phone app's Pool tab shows "2.4 of 4 subscriptions used this week · on pace for 2.8" and its
+  bar measures the week, with "2.6 left now" under it (it showed the rolling sum as this week's use).
 
 ## 1.12.0 - 2026-12-14
 
@@ -1806,7 +1806,7 @@
   "1.79 of 7 subscriptions used this week", and the Sort menu offers "7-day used" and "5-hour used"
   (a sort saved as "7-day left" or "5-hour left" keeps its order). `pooltime status` and
   `accounts list` show `7D USED` and `pool 2/3 ready · 7d 77% used`; the Claude Code status line
-  segment reads `pool 6/8 · 7d 59% used`. The JSON API only gains fields: `seven_day_used` per
+  segment reads `pool 3/4 · 7d 35% used`. The JSON API only gains fields: `seven_day_used` per
   account and `pool.seven_day_used_total` (also in the MCP `pool_usage` answer); `seven_day_left`
   and `seven_day_left_total` are unchanged, and routing is untouched.
 

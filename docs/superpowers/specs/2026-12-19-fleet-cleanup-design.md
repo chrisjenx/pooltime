@@ -8,9 +8,8 @@ Status: design, not built. Builds on [fleet.md, Safe worktree auto-clean](../../
 Agent sessions fill disks and memory faster than anyone tidies them: worktrees per task, build output
 per worktree, per-worktree tool homes, JVM daemons per build home, temp leaks from test runs, orphaned
 session trees. Today the agent removes merged idle worktrees, their `target/`/`build/`, and trims four
-caches every 30 minutes. Everything else is done on the owner's laptop by two launchd scripts that
-grew from incidents: a disk sweep (about 2,900 lines) and a process reaper (about 1,100 lines). The
-minis have neither.
+caches every 30 minutes. Everything else needs scripts of one's own, such as a disk sweep and a
+process reaper run by launchd, and a new machine has neither.
 
 The owner's decisions:
 
@@ -25,7 +24,7 @@ The owner's decisions:
 3. **Port the generic parts of both laptop scripts** into the agent, keeping their fail-closed
    liveness rules and lessons. Owner-specific parts become per-machine config or stay in a small
    residual script on the laptop (the laptop also cleans for work that has nothing to do with
-   pooltime). The owner-specific classification lives in a private file, not in this repo.
+   pooltime). Classification specific to one owner lives in a private file, not in this repo.
 
 ## Goals, non-goals, anti-goals
 
@@ -44,9 +43,9 @@ Anti-goals (each one is a test):
 - **Never delete work that exists nowhere else.** Uncommitted changes, untracked non-ignored files,
   commits no ref or remote holds, machine-local setup files. A no-project folder's files are the one
   owner-approved exception, and even they go through a trash with a grace period.
-- **Re-check right before the irreversible step.** Sizing or `gh` calls take seconds to minutes;
-  the 2026-08-01 incident (a sweep stripped build output from a session working mid-task) came
-  through exactly that window, with a liveness sample taken once per run.
+- **Re-check right before the irreversible step.** Sizing or `gh` calls take seconds to minutes; a
+  sweep that samples liveness once per run can strip build output from a session working mid-task
+  through exactly that window.
 - No `SIGKILL` except for a GC-thrashing JVM after a grace (see Process reaping).
 
 ## Architecture
@@ -312,14 +311,12 @@ Paths are compared after resolving (`/var` vs `/private/var`, `/System/Volumes/D
 
 1. **Report mode on the laptop.** Ship each phase with `mode = "report"` there and `on` on the minis
    (which have no scripts). Both scripts keep running.
-2. **Parity check, two weeks per phase.** `pooltime agent cleanup --dry-run --json` produces
-   candidate sets; a private helper diffs them against the scripts' own dry-run logs
-   (`WT_DRYRUN=1`, `PROC_DRYRUN=1`). Every item only the script would delete is either ported, made
-   config, or written down as residual; every item only pooltime would delete is reviewed.
+2. **Parity check, two weeks per phase.** `pooltime agent cleanup --dry-run --json` produces candidate
+   sets; a private helper diffs them against the scripts' own dry-run logs. Every item only the script
+   would delete is either ported, made config, or written down as residual; every item only pooltime
+   would delete is reviewed.
 3. **Switch over per section.** Set the agent's cleaner `on`, turn the matching script section off
-   with its existing switches (`WORKTREES=0`, `MAIN_BUILD=0`, `MAIN_STALE=0`, `REAP_GRADLE=0`,
-   `REAP_KOTLIN=0`, `REAP_CLAUDE=0`, `REAP_MCP=0`, `REAP_AGENT=0`, `REAP_STDIN=0`,
-   `REAP_GC_THRASH=0`), watch a week of the cleanup log and free-space trend.
+   with its own switch, watch a week of the cleanup log and free-space trend.
 4. **Retire.** Replace both scripts with a residual one (owner-specific targets, APFS dedupe) on a
    daily launchd job; delete the old state dirs once their contents are no longer read.
 

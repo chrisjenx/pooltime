@@ -10,9 +10,9 @@
 //!   [`crate::cli::status::PoolUse`]); `seven_day_used` is the rolling share (`seven_day_left` is
 //!   kept for older readers). `runway` is `{state, short_by_secs}` only while the runway forecast
 //!   is at risk with a full day of history ([`crate::analytics::runway`]), else `null`.
-//! - [`segment`] renders it without any network: `pool 6/8 · wk 3.7 used · 5.0 left · ⚠ 2 need
+//! - [`segment`] renders it without any network: `pool 3/4 · wk 2.4 used · 1.6 left · ⚠ 2 need
 //!   login` (this week's use, which never drops within a week, beside the headroom, which jumps
-//!   when an account's window resets), `pool 6/8 · 7d 59% used` (the rolling share) without the
+//!   when an account's window resets), `pool 3/4 · 7d 59% used` (the rolling share) without the
 //!   week's figure, or `pool down` when the cache is missing, unreadable or older than
 //!   [`STALE_AFTER`]. An at-risk runway adds `⚠ 7d out ~14h early` (`⚠ 7d out for ~20h` when
 //!   already out).
@@ -609,7 +609,7 @@ mod tests {
         serde_json::to_vec(&json!({
             "written_at": written_at,
             "port": 3460,
-            "pool": {"available": 6, "total": 8},
+            "pool": {"available": 3, "total": 4},
             "seven_day_used": used,
             "counts": {"needs_login": needs_login, "expiring_today": today, "expiring": 3, "erroring": 0},
         }))
@@ -627,7 +627,7 @@ mod tests {
         let fresh = cache(now - 150, json!(0.59), 2, 0);
         assert_eq!(
             segment(Some(&fresh), now),
-            "pool 6/8 · 7d 59% used · ⚠ 2 need login"
+            "pool 3/4 · 7d 59% used · ⚠ 2 need login"
         );
     }
 
@@ -636,15 +636,15 @@ mod tests {
         let now = 1_800_000_000;
         assert_eq!(
             segment(Some(&cache(now, Value::Null, 0, 0)), now),
-            "pool 6/8"
+            "pool 3/4"
         );
         assert_eq!(
             segment(Some(&cache(now, json!(1.0), 0, 1)), now),
-            "pool 6/8 · 7d 100% used · ⏳ 1 expiring"
+            "pool 3/4 · 7d 100% used · ⏳ 1 expiring"
         );
         assert_eq!(
             segment(Some(&cache(now, json!(0.0), 0, 0)), now),
-            "pool 6/8 · 7d 0% used"
+            "pool 3/4 · 7d 0% used"
         );
     }
 
@@ -656,18 +656,18 @@ mod tests {
             c["runway"] = runway;
             segment(Some(&serde_json::to_vec(&c).unwrap()), now)
         };
-        assert_eq!(with(Value::Null), "pool 6/8 · 7d 81% used");
+        assert_eq!(with(Value::Null), "pool 3/4 · 7d 81% used");
         assert_eq!(
             with(json!({"state": "short", "short_by_secs": 14 * 3600})),
-            "pool 6/8 · 7d 81% used · ⚠ 7d out ~14h early"
+            "pool 3/4 · 7d 81% used · ⚠ 7d out ~14h early"
         );
         assert_eq!(
             with(json!({"state": "out", "short_by_secs": 20 * 3600})),
-            "pool 6/8 · 7d 81% used · ⚠ 7d out for ~20h"
+            "pool 3/4 · 7d 81% used · ⚠ 7d out for ~20h"
         );
         assert_eq!(
             with(json!({"state": "out", "short_by_secs": null})),
-            "pool 6/8 · 7d 81% used · ⚠ 7d out"
+            "pool 3/4 · 7d 81% used · ⚠ 7d out"
         );
     }
 
@@ -682,17 +682,17 @@ mod tests {
         };
         // Accounts just reset: the rolling share is low (16%), the week's use is not.
         assert_eq!(
-            with(json!(3.7), json!(5.04)),
-            "pool 6/8 · wk 3.7 used · 5.0 left · ⚠ 2 need login"
+            with(json!(2.4), json!(1.63)),
+            "pool 3/4 · wk 2.4 used · 1.6 left · ⚠ 2 need login"
         );
         assert_eq!(
-            with(json!(3.7), Value::Null),
-            "pool 6/8 · wk 3.7 used · ⚠ 2 need login"
+            with(json!(2.4), Value::Null),
+            "pool 3/4 · wk 2.4 used · ⚠ 2 need login"
         );
         // No burn report: the rolling share.
         assert_eq!(
-            with(Value::Null, json!(5.04)),
-            "pool 6/8 · 7d 16% used · ⚠ 2 need login"
+            with(Value::Null, json!(1.63)),
+            "pool 3/4 · 7d 16% used · ⚠ 2 need login"
         );
     }
 
@@ -700,12 +700,12 @@ mod tests {
     fn segment_reads_a_cache_from_before_the_used_field() {
         let now = 1_800_000_000;
         let old = serde_json::to_vec(&json!({
-            "written_at": now, "port": 3460, "pool": {"available": 6, "total": 8},
+            "written_at": now, "port": 3460, "pool": {"available": 3, "total": 4},
             "seven_day_left": 0.41,
             "counts": {"needs_login": 0, "expiring_today": 0, "expiring": 0, "erroring": 0},
         }))
         .unwrap();
-        assert_eq!(segment(Some(&old), now), "pool 6/8 · 7d 59% used");
+        assert_eq!(segment(Some(&old), now), "pool 3/4 · 7d 59% used");
     }
 
     #[test]
