@@ -2109,7 +2109,20 @@ fn a_problem_with_shared_files_is_said_whole_under_its_machine() {
         )
     };
     let (here, there, same) = (gone("laptop"), gone("mini-1"), "app MCP servers: not valid");
-    let a = with_share_problems([&[&here], &[&there, same], &[same]]);
+    let shells = |on: bool| {
+        let mut a = with_share_problems([&[&here], &[&there, same], &[same]]);
+        let mut snap = a.snap.clone();
+        snap.machines[1].capabilities = match on {
+            true => vec![crate::fleet::proto::capability::SSH.into()],
+            false => Vec::new(),
+        };
+        a.set_snapshot(snap);
+        a
+    };
+    let text = machines_page(&shells(false), 200).join("\n");
+    let on_it = "everywhere, on mini-1: pooltime agent share --confirm-deletes";
+    assert!(text.contains(on_it), "{text}");
+    let a = shells(true);
     for width in [80, 100, 120, 200] {
         let page = machines_page(&a, width);
         let text = page.join("\n");
@@ -2167,6 +2180,7 @@ fn a_plugin_no_machine_can_find_is_said_once_with_every_project_that_wants_it() 
         "      2 plugins can't be installed, as no machine knows their marketplaces: seo@acme, \
          voice@acme (for app, web) · add the marketplace to"
     ));
+    assert!(page[at[0]].ends_with("off there or in the project's .claude settings"));
     // Under the first machine that lacks one.
     let machine = |name: &str| page.iter().position(|l| l.contains(name)).unwrap();
     assert!(at[0] > machine("● mini-1") && at[0] < machine("● mini-2"));

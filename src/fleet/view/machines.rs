@@ -11,7 +11,8 @@ use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
 use crate::fleet::agent::usage::{DISPOSABLE, SIMULATOR};
 use crate::fleet::proto::{
-    Cleanup, DiskUse, MachineInfo, MachineUpdate, UpdateProblem, UpdateState, UsageGroup,
+    capability, Cleanup, DiskUse, MachineInfo, MachineUpdate, UpdateProblem, UpdateState,
+    UsageGroup,
 };
 use crate::util::human_bytes;
 
@@ -791,7 +792,8 @@ fn housekeeping(
     }
     if let Some(sh) = &r.share {
         let local = app.local_machine() == Some(m.name.as_str());
-        share_lines(sh, local.then_some(&m.name), width, out);
+        let shell = m.capabilities.iter().any(|c| c == capability::SSH);
+        share_lines(sh, &m.name, (local, shell), width, out);
         if sh.online && !sh.lost_plugins.is_empty() {
             if let Some(text) = lost.take() {
                 problem_lines(&text, &format!("{INDENT}  "), width, out);
@@ -924,7 +926,7 @@ fn lost_plugins(machines: &[MachineInfo]) -> Option<String> {
     let mut lost: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let shares = machines.iter().filter(|m| m.online);
     let shares = shares.filter_map(|m| m.resources.share.as_ref().filter(|s| s.online));
-    for p in shares.flat_map(|s| &s.lost_plugins) {
+    for p in shares.clone().flat_map(|s| &s.lost_plugins) {
         let repos = lost.entry(&p.id).or_default();
         repos.extend(p.repo.as_deref());
     }
@@ -932,6 +934,16 @@ fn lost_plugins(machines: &[MachineInfo]) -> Option<String> {
         0 => return None,
         1 => "1 plugin can't be installed, as no machine knows its marketplace".to_owned(),
         n => format!("{n} plugins can't be installed, as no machine knows their marketplaces"),
+    };
+    let project = lost.values().any(|repos| !repos.is_empty());
+    // In the profile's own settings.
+    let there = shares
+        .flat_map(|s| &s.lost_plugins)
+        .any(|p| p.repo.is_none());
+    let off = match (there, project) {
+        (true, false) => "there",
+        (true, true) => "there or in the project's .claude settings",
+        (false, _) => "in the project's .claude settings",
     };
     let each: Vec<String> = lost
         .into_iter()
@@ -945,16 +957,17 @@ fn lost_plugins(machines: &[MachineInfo]) -> Option<String> {
         .collect();
     Some(format!(
         "{what}: {} · add the marketplace to extraKnownMarketplaces in the profile's \
-         settings.json, or turn the plugin off in the project's .claude settings",
+         settings.json, or turn the plugin off {off}",
         each.join(", ")
     ))
 }
 
-/// A machine's shared Claude files in a line, then what is wrong with them. `local`: its name,
-/// when it is the one the view runs on.
+/// A machine's shared Claude files in a line, then what is wrong with them. `local`: it is the
+/// one the view runs on; `shell`: it takes shells from the others.
 fn share_lines(
     sh: &crate::fleet::proto::ShareStatus,
-    local: Option<&String>,
+    name: &str,
+    (local, shell): (bool, bool),
     width: usize,
     out: &mut Vec<Line<'static>>,
 ) {
@@ -988,13 +1001,16 @@ fn share_lines(
     let look = amber_if(!sh.conflicts.is_empty());
     out.push(Line::styled(format!("{INDENT}{text}"), look));
     let under = format!("{INDENT}  ");
-    // A machine can't open a shell on itself through the fleet.
-    let ssh = local.map(|name| format!("pooltime ssh {name} -- "));
+    // The command as it can be run: a machine can't open a shell on itself through the fleet, nor
+    // on one that takes none.
+    let ssh = format!(": pooltime ssh {name} -- ");
+    let direct = match (local, shell) {
+        (true, _) => ": ".to_owned(),
+        (false, true) => ssh.clone(),
+        (false, false) => format!(", on {name}: "),
+    };
     for p in sh.problems.iter().take(PROBLEMS_SHOWN) {
-        match &ssh {
-            Some(ssh) => problem_lines(&p.replace(ssh, ""), &under, width, out),
-            None => problem_lines(p, &under, width, out),
-        }
+        problem_lines(&p.replace(&ssh, &direct), &under, width, out);
     }
     if sh.problems.len() > PROBLEMS_SHOWN {
         let more = sh.problems.len() - PROBLEMS_SHOWN;

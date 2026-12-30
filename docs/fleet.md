@@ -4330,7 +4330,7 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   keeps it in step for the profile's and its own repos every minute, and before a session starts in
   a repo (one just cloned too). Scripts it, the `statusLine` or a hook names inside the config dir sync with it, through the
   same credential check as every file (a script that seems to hold one stays put, and the machines
-  screen says "hook points at a script that couldn't sync"). Once synced, a script keeps syncing
+  screen says that it isn't sent, and that a hook or the status line runs it). Once synced, a script keeps syncing
   while it exists; deleting it deletes it everywhere.
 - **Repo permissions:** with `repo_permissions = true` under `[share]` in `agent.toml` (off by
   default), `permissions` of each repo's `.claude/settings.local.json` syncs as well, except each
@@ -4391,7 +4391,9 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
     machines screen says how many files deleted there are still on the other machines, with the
     command that deletes them there too (`pooltime agent share --confirm-deletes`, run on that
     machine). If they are meant, run it; the next pass spreads
-    them. If not, move the folder away for half a minute and back: it gets the server's copies. Deleting a single file, such as the
+    them. If not, a memory folder gets the server's copies when it is moved away for a minute and
+    back. A folder of the profile itself (`skills`, `rules`) comes back by itself within a
+    minute of being moved away, so don't move the old one back over it. Deleting a single file, such as the
     only `CLAUDE.md` or the only skill, spreads as usual.
   - A folder that was missing at the previous pass and is back (a wiped and recreated config dir,
     a memory folder moved back) gets the server's copies of the files it lacks, unless the deletion
