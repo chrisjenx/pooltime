@@ -1268,9 +1268,10 @@ class PromptTest {
         text.performTouchInput { swipeUp(durationMillis = 600) }
         rule.waitForIdle()
         assertTrue(top() > 0f)
-        repeat(3) { text.performTouchInput { swipeDown(startY = top, endY = bottom, durationMillis = 60) } }
+        text.performTouchInput { swipeDown(startY = top, endY = bottom, durationMillis = 60) }
         rule.waitForIdle()
         assertEquals(0f, top())
+        assertEquals("after the flick", CALL_LEAST.value, dp(PROMPT_TEXT), 1f)
         text.performTouchInput { down(center); repeat(40) { moveBy(Offset(0f, 10f)) }; up() }
         rule.waitForIdle()
         assertFalse(away(NEEDS_YOU_BAR))
