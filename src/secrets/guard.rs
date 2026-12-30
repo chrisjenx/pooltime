@@ -50,7 +50,7 @@ pub const DENY: [&str; 18] = [
 /// tell a rule that is new to a profile (added) from one its owner removed (left out). A new
 /// rule, or an old one under another marker, gets the next number and raises this one; the
 /// text of a rule that stays changes without (its earlier text goes into `old`).
-pub const GENERATION: u32 = 5;
+pub const GENERATION: u32 = 6;
 
 /// The [`GENERATION`] that brought `DENY[i]`; new entries go at the end.
 fn deny_since(i: usize) -> u32 {
@@ -96,7 +96,7 @@ pub struct Fleet<'a> {
 }
 
 /// The rules, the SSH ones naming the fleet's machines, and the `secrets add` ones its laptop.
-fn auto(fleet: &Fleet) -> [AutoRule; 14] {
+fn auto(fleet: &Fleet) -> [AutoRule; 15] {
     let names = if fleet.machines.is_empty() {
         String::new()
     } else {
@@ -371,6 +371,18 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
         old: &[],
         fill: Fill::Laptop,
     },
+    // Whether a machine has the fleet's login is the owner's choice, made when it is set up.
+    AutoRule {
+        since: 6,
+        list: "soft_deny",
+        text: Cow::Borrowed(
+            "Running pooltime agent set --fleet-login (whether a machine gets the fleet's \
+             Bitwarden login) unless the user asked for that exact action.",
+        ),
+        marker: "pooltime agent set --fleet-login",
+        old: &[],
+        fill: Fill::No,
+    },
     ]
 }
 
@@ -544,7 +556,7 @@ const OLD_SSH_HARD_DENY: &[&str] = &[
 ];
 
 /// How many rules there are in all.
-pub const TOTAL: usize = DENY.len() + 14;
+pub const TOTAL: usize = DENY.len() + 15;
 
 /// The SSH rules' `autoMode` markers, for [`ssh_present`].
 const SSH_RULES: std::ops::Range<usize> = 4..8;
@@ -1261,10 +1273,10 @@ pub(crate) mod tests {
         for l in ["environment", "allow", "soft_deny", "hard_deny"] {
             assert_eq!(auto[l][0], DEFAULTS, "{l}");
             // The secrets rule, then the SSH rule (soft_deny: then share's, fleet membership's,
-            // the server's login's and `secrets add`'s; hard_deny: then the fleet tokens';
+            // the server's login's, `secrets add`'s and `--fleet-login`'s; hard_deny: then the fleet tokens';
             // allow: then `secrets add` on the owner's laptop).
             let want = match l {
-                "soft_deny" => 7,
+                "soft_deny" => 8,
                 "hard_deny" | "allow" => 4,
                 _ => 3,
             };
@@ -1804,14 +1816,14 @@ pub(crate) mod tests {
         add(&mut top).unwrap();
         assert_eq!(status(&top).word(), "present");
         top["permissions"]["deny"].as_array_mut().unwrap().pop();
-        assert_eq!(status(&top).word(), "partly (31 of 32 rules)");
+        assert_eq!(status(&top).word(), "partly (32 of 33 rules)");
         add(&mut top).unwrap();
         top["autoMode"]["allow"].as_array_mut().unwrap().remove(0);
         let st = status(&top);
         assert!(!st.present());
         assert_eq!(
             st.word(),
-            "partly (32 of 32 rules, autoMode.allow lacks $defaults)"
+            "partly (33 of 33 rules, autoMode.allow lacks $defaults)"
         );
     }
 
@@ -2031,7 +2043,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             crate::fleet::sync::sha256_hex(all.as_bytes()),
-            "68ff36efd224562203a4c508aa6e4a7d390f2f851f60242455e665ee9540ef4e",
+            "8fabec387ea777fdb16afca122fd7e06124c976b44e14cee1529540182c57cf6",
             "{all}"
         );
     }
@@ -2134,10 +2146,10 @@ pub(crate) mod tests {
                     .filter(|r| r.since == g)
                     .count()
         };
-        // 1.33.0, 1.36.0, 1.41.0, 1.43.0, 1.46.0.
+        // 1.33.0, 1.36.0, 1.41.0, 1.43.0, 1.46.0, 1.83.0.
         assert_eq!(
             (1..=GENERATION).map(count).collect::<Vec<_>>(),
-            [6, 4, 20, 1, 1]
+            [6, 4, 20, 1, 1, 1]
         );
         assert_eq!(status(&guarded_at(2)).have, 10);
         assert_eq!(status(&guarded_at(3)).have, 30);
@@ -2159,7 +2171,10 @@ pub(crate) mod tests {
         let r = update(&mut top, &Fleet::default());
         assert_eq!(
             r.added,
-            ["autoMode.allow: Piping a key's value from the command that made it"]
+            [
+                "autoMode.allow: Piping a key's value from the command that made it",
+                "autoMode.soft_deny: pooltime agent set --fleet-login"
+            ]
         );
     }
 
@@ -2182,11 +2197,11 @@ pub(crate) mod tests {
         remove(&mut top, "deny", "Read(~/.pooltime/secrets/**)");
         remove(&mut top, "allow", "another fleet machine over pooltime ssh");
         let r = update(&mut top, &Fleet::default());
-        assert_eq!(r.added.len(), 2, "{r:?}");
+        assert_eq!(r.added.len(), 3, "{r:?}");
         assert_eq!(status(&top).have, TOTAL - 2);
         assert_eq!(removed(&top).len(), 2);
         // The newest rule: only the record tells.
-        remove(&mut top, "allow", "Piping a key's value");
+        remove(&mut top, "soft_deny", "pooltime agent set --fleet-login");
         assert_eq!(top[RECORD].as_array().unwrap().len(), 1);
         let r = update(&mut top, &Fleet::default());
         assert!(r.added.is_empty(), "{r:?}");
@@ -2309,16 +2324,17 @@ pub(crate) mod tests {
         let mut top = guarded_at(4);
         let r = update(&mut top, &Fleet::default());
         let said = "2026-12-21 17:40 UTC, pooltime 9.9.9 on mini: added autoMode.allow: \
-                    Piping a key's value from the command that made it";
+                    Piping a key's value from the command that made it, \
+                    autoMode.soft_deny: pooltime agent set --fleet-login";
         assert_eq!(r.said.as_deref(), Some(said));
-        assert_eq!(top[RECORD], json!([format!("5: {said}")]));
+        assert_eq!(top[RECORD], json!([format!("6: {said}")]));
         assert_eq!(history(&top), [said]);
         // Nothing to say, but noted: the newest rule removed before the next one stays out.
         let mut top = guarded_at(GENERATION);
         assert_eq!(update(&mut top, &Fleet::default()).said, None);
-        assert_eq!(top[RECORD], json!(["5"]));
+        assert_eq!(top[RECORD], json!(["6"]));
         assert!(history(&top).is_empty());
-        remove(&mut top, "allow", "Piping a key's value");
+        remove(&mut top, "soft_deny", "pooltime agent set --fleet-login");
         assert_eq!(update(&mut top, &Fleet::default()), Refreshed::default());
         assert_eq!(removed(&top).len(), 1);
         // Bounded, without losing the newest generation.
@@ -2328,7 +2344,7 @@ pub(crate) mod tests {
                 .map(|i| format!("4: line {i}"))
                 .collect::<Vec<_>>()),
         );
-        top[RECORD][0] = json!("5");
+        top[RECORD][0] = json!("6");
         remove(&mut top, "soft_deny", "pooltime secrets share");
         let old = auto(&Fleet::default())[8].old[0];
         top["autoMode"]["soft_deny"]
@@ -2337,7 +2353,7 @@ pub(crate) mod tests {
             .push(json!(old));
         assert!(update(&mut top, &Fleet::default()).said.is_some());
         assert_eq!(top[RECORD].as_array().unwrap().len(), RECORD_MAX);
-        assert_eq!(offered(&top), Some(5));
+        assert_eq!(offered(&top), Some(6));
         // Something else under the key: left as it is.
         top.insert(RECORD.into(), json!({"mine": 1}));
         assert!(refresh(&mut top, &Fleet::default(), &BY).is_err());
@@ -2348,7 +2364,7 @@ pub(crate) mod tests {
         let (_d, p) = file(&serde_json::to_string(&guarded_at(3)).unwrap());
         let before = std::fs::read(&p).unwrap();
         let go = |p: &Path| refresh_file(p, &Fleet::default(), &BY);
-        assert_eq!(go(&p).unwrap().added.len(), 2);
+        assert_eq!(go(&p).unwrap().added.len(), 3);
         assert_eq!(std::fs::read(backup_path(&p)).unwrap(), before);
         assert!(status(&read(&p).unwrap().unwrap()).present());
         let once = std::fs::read(&p).unwrap();
@@ -2383,7 +2399,7 @@ pub(crate) mod tests {
         install(&p).unwrap();
         let mut top = read(&p).unwrap().unwrap();
         assert_eq!(top[RECORD], json!([GENERATION.to_string()]));
-        remove(&mut top, "allow", "Piping a key's value");
+        remove(&mut top, "soft_deny", "pooltime agent set --fleet-login");
         assert!(update(&mut top, &Fleet::default()).added.is_empty());
     }
 

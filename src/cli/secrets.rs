@@ -312,8 +312,8 @@ fn guard_cmd(paths: &crate::config::Paths, profiles: &[String], check: bool) -> 
 /// What `setup` ends with on a machine that takes the fleet server's login.
 const TAKES_FLEET_LOGIN: &str = "This machine takes the fleet server's Bitwarden login: once the \
      server has one, its agent puts that one here instead. To make this login the fleet's, run \
-     pooltime secrets share; to keep it on this machine only, set fleet_login = false under \
-     [secrets] in ~/.pooltime/fleet/agent.toml.";
+     pooltime secrets share; to keep it on this machine only, run pooltime agent set \
+     --fleet-login off.";
 
 /// Where `share` reads agent.toml: `~/.pooltime/fleet`, beside the login it sends
 /// (`~/.pooltime/secrets/creds`), and nowhere else. Refused with `POOLTIME_HOME` set
@@ -1396,7 +1396,7 @@ mod tests {
         assert_eq!(c[0].mark, Mark::Ok, "{text}");
         assert!(text.contains(".claude-a/settings.json: present"), "{text}");
         assert!(
-            text.contains(".claude-b/settings.json: partly (31 of 32"),
+            text.contains(".claude-b/settings.json: partly (32 of 33"),
             "{text}"
         );
         assert_eq!(c[1].mark, Mark::Warn, "{text}");

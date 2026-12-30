@@ -29,10 +29,10 @@ pooltime secrets run Deploy -- ./deploy.sh
 
 ## On fleet machines: from the fleet server
 
-Give the fleet server the fleet account's login once; it hands it to every machine it serves,
-and each machine's agent saves it within a minute. A new machine needs no setup step:
-`pooltime fleet onboard` installs `bw` (`brew install bitwarden-cli`), and the agent saves the
-login.
+Give the fleet server the fleet account's login once; it hands it to every Mac that takes it, and
+the agent there saves it within a minute. Setting a Mac up (`pooltime server add-machine`,
+`pooltime fleet onboard`) asks whether it may use the fleet's secrets; on a yes it installs `bw`
+(`brew install bitwarden-cli`), and nothing else is needed there.
 
 ```sh
 # On the fleet server: hidden prompts (or --stdin: three lines, as for setup below).
@@ -78,14 +78,17 @@ working one on the server. So allow only a machine you trust as much as the serv
 one you sign in on, and take it back when it no longer needs it
 (`pooltime server secret allow-adopt MACHINE --off`).
 
-- **Which machines take it.** Every macOS machine but a `light` one (`pooltime secrets` is macOS
-  only), and but one set up with secrets left off (`pooltime fleet onboard --no-secrets`, or
-  `POOLTIME_SETUP_NO_SECRETS=1`): the setup script then writes `fleet_login = false`, and a
-  machine whose setup recorded that opt-out (`~/.pooltime/fleet/setup-secrets.done` with no
-  `secrets_profile`) counts as off when the key is unset. Under `[secrets]` in
+- **Which machines take it.** Setting up a Mac asks you whether it may use the fleet's secrets, and
+  writes the answer as `fleet_login` (below); with no terminal to ask on it stays off. A Mac whose
+  key is unset (set up before pooltime asked, or joined by hand) takes it, unless it is a `light`
+  one or its setup recorded that secrets were left off (`~/.pooltime/fleet/setup-secrets.done`
+  with no `secrets_profile`). `pooltime fleet onboard --no-secrets`, or
+  `POOLTIME_SETUP_NO_SECRETS=1`, answers no without asking. `pooltime secrets` is macOS only, and
+  so is the login. Under `[secrets]` in
   `~/.pooltime/fleet/agent.toml`, `fleet_login = false` keeps whatever login the machine has
   (typed here, or the server's saved before) and never changes or removes it, and
-  `fleet_login = true` takes the server's on a light machine too. The agent reads the setting
+  `fleet_login = true` takes the server's on a light machine too: `pooltime agent set
+  --fleet-login on|off|auto` sets it (`auto` unsets it). The agent reads the setting
   each pass, so no restart is needed.
 - **How.** Every minute the agent asks the server (`GET /fleet/v1/secrets/login`, with its machine
   token; view tokens are refused). The server answers only a machine whose last report says it
@@ -464,6 +467,8 @@ against them:
 - `soft_deny`, too: `pooltime secrets add` (writing keys to your own Bitwarden) unless you asked
   for, or said yes to, adding that exact key; over `ssh`, to any machine but your laptop, or with
   the value in argv, a file or an environment variable rather than on stdin.
+- `soft_deny`, too: `pooltime agent set --fleet-login` (which decides whether a machine gets the
+  fleet's login) unless you asked for that exact action.
 - `allow`, too: piping a key's value from the command that made it, on stdin, to `pooltime
   secrets add <collection> NAME` on your laptop, once you said yes in that conversation to adding
   it. The SSH `hard_deny` makes the same one exception. Both name the laptop: the one fleet
@@ -520,8 +525,8 @@ How they are added:
 - **Once.** A rule already there is not added again. An auto mode rule you reworded still counts
   as there while it names `pooltime secrets run` (or `.pooltime/secrets` for the login's
   `hard_deny`, `pooltime secrets share from a session`, `the fleet's machine or view tokens`,
-  `pooltime agent join, pooltime agent setup or pooltime fleet onboard` and
-  `pooltime server secrets-login set or rm` for the newer ones; each SSH rule has its own
+  `pooltime agent join, pooltime agent setup or pooltime fleet onboard`,
+  `pooltime server secrets-login set or rm` and `pooltime agent set --fleet-login` for the newer ones; each SSH rule has its own
   phrase, such as `over ssh, scp, sftp or rsync`), so a re-run doesn't add a second copy.
   Earlier texts of pooltime's own rules still count, and are replaced in place by the current
   ones by the next update (below), or when `pooltime secrets guard` (or `pooltime ssh setup`, or
