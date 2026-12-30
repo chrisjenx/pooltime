@@ -385,6 +385,9 @@ what it is doing (the Sessions badge counts the session once), and it opens on *
 - One question at a time, with **‹ ›** for its neighbours and **1 of 7** for the whole list, where
   each question says what there is to look at ("6 pictures", "12 tickets"). Questions another
   session asks by itself come last and say so.
+- A question's text is markdown, as in the chat, with only the sentence that asks in bold. A tap on a link in
+  it or in its detail opens the page or the file. A file is looked for on the machine of the session
+  that asks, or on the one of the session that keeps the board when it is in that one's own folder.
 - The answers stand where the message field is: the session's pick as the filled button with its
   reason, the other options, and **In my own words**, whose text is kept per question. An option that
   sends anything but its label or number says what it sends.

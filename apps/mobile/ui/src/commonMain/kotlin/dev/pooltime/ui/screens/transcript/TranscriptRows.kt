@@ -94,6 +94,7 @@ import dev.pooltime.ui.components.CodeBlock
 import dev.pooltime.ui.components.FILE_LINK
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
+import dev.pooltime.ui.components.QuestionText
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
 import dev.pooltime.ui.theme.Spacing
@@ -561,7 +562,7 @@ private fun ToolBody(call: ToolCall, onLink: LinkHandler, subagents: Subagents, 
         ToolKind.TodoWrite -> TodoList(call)
         ToolKind.AskUserQuestion -> {
             for (q in questionsOf(call.input)) {
-                MarkdownText(q.question, onLink, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium))
+                QuestionText(q.question, onLink)
                 for (o in q.options) MarkdownText("• " + o.label + (o.description?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""), onLink, style = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
             }
             call.result?.let { LinkedText("Answer: " + it.text, onLink, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)) }

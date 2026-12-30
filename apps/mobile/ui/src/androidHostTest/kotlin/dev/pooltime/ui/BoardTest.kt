@@ -11,6 +11,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
@@ -52,6 +54,7 @@ import dev.pooltime.ui.screens.board.OWN_WORDS
 import dev.pooltime.ui.screens.board.PICTURE_STRIP
 import dev.pooltime.ui.screens.board.PICTURE_VIEWER
 import dev.pooltime.ui.screens.board.PLACE
+import dev.pooltime.ui.screens.board.QUESTION
 import dev.pooltime.ui.screens.board.QUESTIONS_SHEET
 import dev.pooltime.ui.screens.board.QUESTION_LIST
 import dev.pooltime.ui.screens.board.QUESTION_PANE
@@ -855,11 +858,81 @@ class BoardTest {
         inside(UNREAD, "1 question can’t be shown here").assertIsDisplayed()
     }
 
+    private val asker = "/home/user/git/shop/.claude/worktrees/cards"
+    private val linked = q(
+        "Q1",
+        "The cart card shows the price **above** the picture now:\n- the `price` first\n- then both buttons\n\nShall I merge it? Before and after pictures: [pictures.html]($asker/.scratch/show/pictures.html), the [preview](https://shop.example/cart) and [#553](https://github.com/acme/shop/issues/553).",
+        ""","from":{"name":"Shop: cards","session":"cards"}""",
+    )
+
+    /** The session that asks runs on another machine than the one that keeps the list. */
+    private fun elsewhere() {
+        server.snapshot = snapshot(waiting = 1).let { all ->
+            val (shop, cards) = all.sessions
+            all.copy(machines = all.machines + MachineInfo(name = "mini-2", online = true, capabilities = listOf("reply")), sessions = listOf(shop, cards.copy(machine = "mini-2", cwd = asker, projectDir = asker)))
+        }
+        server.files["$asker/.scratch/show/pictures.html"] = "<p>Before and after</p>".encodeToByteArray()
+    }
+
+    private fun tapLink(on: String, link: String) {
+        val node = rule.onNode(hasText(on, substring = true) and hasAnyAncestor(hasTestTag(QUESTION)))
+        val at = node.layout().run { getBoundingBox(layoutInput.text.text.indexOf(link).also { assertTrue(link, it >= 0) } + 1).center }
+        node.performTouchInput { click(at) }
+        rule.waitForIdle()
+    }
+
     @Test
-    fun aQuestionIsPlainTextAndItsDetailIsNot() {
+    fun aLinkInAQuestionOpensAFileAPageAndAnIssue() {
+        server.with(linked)
+        elsewhere()
+        show()
+        shown("Shall I merge it?")
+        rule.onAllNodesWithText("](", substring = true).fetchSemanticsNodes().let { assertTrue("no link shows its address", it.isEmpty()) }
+        shot("links-light")
+        fun opened() = org.robolectric.Shadows.shadowOf(rule.activity).nextStartedActivity?.dataString
+        tapLink("Shall I merge it?", "preview")
+        assertEquals("https://shop.example/cart", opened())
+        tapLink("Shall I merge it?", "#553")
+        assertEquals("https://github.com/acme/shop/issues/553", opened())
+        // On the machine of the session that asks, as one that it names.
+        tapLink("Shall I merge it?", "pictures.html")
+        until("the file") { server.filesRead.any { "pictures.html" in it } }
+        assertEquals("mini-2 $asker/.scratch/show/pictures.html cards", server.filesRead.first { "pictures.html" in it })
+    }
+
+    @Test
+    fun onlyTheSentenceThatAsksIsBold() {
+        server.with(linked)
+        show()
+        shown("Shall I merge it?")
+        val text = rule.onNode(hasText("Shall I merge it?", substring = true) and hasAnyAncestor(hasTestTag(QUESTION))).layout().layoutInput
+        assertEquals(listOf("Shall I merge it?"), text.text.spanStyles.filter { it.item.fontWeight == androidx.compose.ui.text.font.FontWeight.SemiBold }.map { text.text.text.substring(it.start, it.end) })
+        assertTrue((text.style.fontWeight ?: androidx.compose.ui.text.font.FontWeight.Normal) <= androidx.compose.ui.text.font.FontWeight.Normal)
+        // Its list is one, and its marks don't show.
+        rule.onNodeWithText("the price first").assertIsDisplayed()
+        rule.onAllNodesWithText("**", substring = true).fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+    }
+
+    @Test
+    @Config(qualifiers = "w851dp-h882dp-xhdpi")
+    fun unfoldedALinkReadsAsItsNameInTheListToo() {
+        server.with(q("Q1", "Is this fine? See [pictures.html]($asker/.scratch/show/pictures.html)", ""","from":{"name":"Shop: cards","session":"cards"}"""))
+        elsewhere()
+        show(ThemeMode.Dark)
+        shown("Question 1 of 1")
+        inside(QUESTION_LIST, "Is this fine? See pictures.html").assertIsDisplayed()
+        // The file has the whole window, as the list and the question had.
+        tapLink("Is this fine?", "pictures.html")
+        until("the file") { server.filesRead.any { "pictures.html" in it } }
+        rule.onAllNodesWithTag(QUESTION_LIST).fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+        rule.onNodeWithText("Pick a session to read it here").assertDoesNotExist()
+    }
+
+    @Test
+    fun aQuestionIsMarkdownAsItsDetailIs() {
         server.with(q("Q1", "Drop the *old* `cart_total` column?", ""","detail":"It is **not** used.""""))
         show()
-        shown("Drop the *old* `cart_total` column?")
+        shown("Drop the old cart_total column?")
         shown("It is not used.")
     }
 

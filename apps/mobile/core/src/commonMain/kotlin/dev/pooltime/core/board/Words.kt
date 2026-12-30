@@ -1,5 +1,6 @@
 package dev.pooltime.core.board
 
+import dev.pooltime.core.markdown.withoutMarks
 import dev.pooltime.core.outbox.approval
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.sessions.asksItself
@@ -78,12 +79,13 @@ fun standWord(item: BoardItem): String? = when (item.stand) {
 fun noticeLine(n: BoardNotice): String {
     val what = "${quoted(n.label)} was not sent"
     val kept = if (n.words && (n.why == Dropped.Gone || n.why == Dropped.Changed)) "$what, and is kept in the list" else what
+    val asked = withoutMarks(n.asked)
     return when (n.why) {
-        Dropped.Gone -> "$kept. No longer asked: ${n.asked}"
-        Dropped.Changed -> "$kept. The question has changed: ${n.asked}"
-        Dropped.Closed -> "$what, the app was closed first: ${n.asked}"
-        Dropped.NotKept -> "$what, this phone's storage is full: ${n.asked}"
-        Dropped.Options -> "$kept. The answers to this have changed: ${n.asked}"
+        Dropped.Gone -> "$kept. No longer asked: $asked"
+        Dropped.Changed -> "$kept. The question has changed: $asked"
+        Dropped.Closed -> "$what, the app was closed first: $asked"
+        Dropped.NotKept -> "$what, this phone's storage is full: $asked"
+        Dropped.Options -> "$kept. The answers to this have changed: $asked"
     }
 }
 

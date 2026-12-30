@@ -69,6 +69,7 @@ import dev.pooltime.core.board.DetailPart
 import dev.pooltime.core.board.PictureState
 import dev.pooltime.core.board.Ticket
 import dev.pooltime.core.board.boardTag
+import dev.pooltime.core.markdown.withoutMarks
 import dev.pooltime.core.board.detailParts
 import dev.pooltime.core.board.standLine
 import dev.pooltime.core.board.standWord
@@ -82,6 +83,7 @@ import dev.pooltime.core.vm.BoardUi
 import dev.pooltime.core.vm.Stand
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
+import dev.pooltime.ui.components.QuestionText
 import dev.pooltime.ui.screens.prompt.lineOf
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
@@ -206,7 +208,7 @@ private fun askedAt(item: BoardItem): Long? = item.question?.at ?: item.prompt?.
 
 /** Which session stands still, and at what: only for a list, where nothing is answered. */
 private fun rowText(item: BoardItem): String {
-    val p = item.prompt ?: return item.asked
+    val p = item.prompt ?: return withoutMarks(item.asked)
     val name = p.session.name.ifBlank { "A session" }
     val first = p.prompts.first?.prompt
     return if (item.stand == Stand.PromptOver) "$name asked for a permission" else "$name " + if (first != null) "wants to ${straight(wants(first))}" else "asks for a permission"
@@ -247,8 +249,9 @@ fun QuestionBody(
             if (item.stand == Stand.Asks && q?.prepared == false) {
                 Text(standLine(item.copy(answer = null), ui.name, 0).orEmpty(), style = MaterialTheme.typography.labelLarge, color = LocalStatusColors.current.needsInput)
             }
-            // Plain, as everywhere: only its detail is markdown.
-            Text(item.asked, style = MaterialTheme.typography.titleMedium.copy(fontSize = MaterialTheme.typography.bodyLarge.fontSize * 1.06f, lineHeight = MaterialTheme.typography.bodyLarge.lineHeight, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface))
+            // A prompt's is a session's name, not markdown.
+            if (item.prompt != null) Text(item.asked, style = MaterialTheme.typography.titleMedium)
+            else QuestionText(item.asked, links, style = MaterialTheme.typography.bodyLarge.copy(fontSize = MaterialTheme.typography.bodyLarge.fontSize * 1.06f, color = MaterialTheme.colorScheme.onSurface))
             if (q == null) return@Column
             if (q.pictures.isNotEmpty()) {
                 Column {
@@ -359,7 +362,7 @@ private fun QuestionRow(ui: BoardUi, item: BoardItem, now: Long, selected: Boole
             )
             Spacer(Modifier.width(Spacing.m))
             Column(Modifier.weight(1f)) {
-                Text(rowText(item), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(remember(item) { rowText(item) }, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 item.prompt?.prompts?.first?.takeIf { item.waits }?.let {
                     Text(lineOf(it.prompt), style = Mono.copy(textDirection = TextDirection.Ltr), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
