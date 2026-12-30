@@ -58,7 +58,7 @@ can find something:
   checks on Linux only; `scripts/ci-needs-macos.sh` has the list, and everything not on it runs on
   macOS too.
 - For a pull request, macOS leaves out the tests of parts that are the same on every system (the
-  view's screens, the Assistant, push and the API translation, among others); Linux runs them. The
+  view's screens, push and the API translation, among others); Linux runs them. The
   list is `profile.ci-macos` in `.config/nextest.toml`. Clippy leaves out the test code there. On
   `main`, macOS runs every test and lints everything, so what only macOS shows in those parts comes
   up there, before the release.
@@ -204,7 +204,7 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 
 ## UI changes
 
-For anything the user sees: the terminal view, the phone app, the Assistant.
+For anything the user sees: the terminal view, the phone app.
 
 1. **Before designing**, read [docs/ux-rules.md](docs/ux-rules.md) and look at the current screen.
 2. **Design first.** Role-play the user, draw every state (empty, long text, many items, failure, small and large

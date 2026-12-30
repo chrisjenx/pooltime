@@ -2449,7 +2449,6 @@ mod tests {
         assert!(!PushCfg::default().events.contains(&PushEvent::Held));
     }
 
-    use crate::config::AssistantCfg;
     use crate::fleet::proto::{MachineReport, SessionInfo, SessionState};
     use crate::fleet::server::Settings;
 
@@ -2612,13 +2611,12 @@ mod tests {
             push.events = events.clone();
             let cfg = crate::config::FleetCfg {
                 push,
-                assistant: AssistantCfg {
-                    enabled: true,
-                    default_level: crate::config::Level::Safe,
-                    ..AssistantCfg::default()
-                },
                 ..Default::default()
             };
+            // As it is in the file, with the Assistant's table.
+            let text = toml::to_string(&cfg).unwrap()
+                + "\n[assistant]\nenabled = true\ndefault_level = \"safe\"\n";
+            let cfg: crate::config::FleetCfg = toml::from_str(&text).unwrap();
             let hosted = crate::fleet::server::Hosted::open(d.path(), &cfg).unwrap();
             fake::register_phone_with(&hosted.auth, None);
             let state = FleetState::new(hosted.auth, hosted.settings);
