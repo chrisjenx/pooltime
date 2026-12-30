@@ -42,6 +42,14 @@ impl What {
         matches!(self, What::Idle | What::Finished)
     }
 
+    /// It waits for its user.
+    pub fn asks(self) -> bool {
+        matches!(
+            self,
+            What::Question | What::Plan | What::Prompt | What::Asked
+        )
+    }
+
     pub fn words(self) -> &'static str {
         match self {
             What::Turn => "in a turn",
@@ -254,11 +262,13 @@ pub fn settle(
         .filter(|j| intact(j))
         .map(|j| of_job(j, was == What::Turn));
     let written = written.map_or(0, crate::util::unix_ms);
+    // It went on for long after the last look, with no agent there, and came to an end.
+    let ended = *end == End::Over && written > at.saturating_add(60_000);
+    if by_file.is_none() && ended && !matches!(was, What::Work | What::Schedule) {
+        return What::Finished;
+    }
     let mut what = by_file.unwrap_or(was);
-    let asked = matches!(
-        was,
-        What::Question | What::Plan | What::Prompt | What::Asked
-    );
+    let asked = was.asks();
     // `tempo` is `blocked` while it stands at something, also where that was only its text.
     if asked && (what.rests() || what == What::Prompt) {
         let still = match was {
@@ -408,6 +418,12 @@ mod tests {
         assert_eq!(settled(What::Turn, Some(&bg), End::Over), What::Work);
         let done = at("done", "idle", &[], None);
         assert_eq!(settled(What::Turn, Some(&done), End::Over), What::Finished);
+        // Went on for an hour without an agent, and ended.
+        let later = std::time::UNIX_EPOCH + std::time::Duration::from_millis(T + 3_600_000);
+        assert_eq!(
+            settle(What::Turn, T, None, &End::Over, Some(later)),
+            What::Finished
+        );
         // An old call that was never answered is no turn.
         assert_eq!(settle(What::Idle, T, None, &End::Model, None), What::Idle);
     }

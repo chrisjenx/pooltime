@@ -12,6 +12,10 @@ pub struct About<'a> {
     /// Unix ms.
     pub down: u64,
     pub up: u64,
+    /// The machine itself went down, not just the session's process.
+    pub rebooted: bool,
+    /// It had this message before, and its process ended again since.
+    pub again: bool,
     pub what: What,
     /// What the session needed from its user, in Claude Code's words.
     pub needs: Option<&'a str>,
@@ -48,25 +52,30 @@ fn line(text: &str, most: usize) -> String {
 }
 
 /// How every message of this restart begins: by it one that arrived is known again.
-pub fn first_line(machine: &str, down: u64, up: u64) -> String {
-    format!(
-        "[pooltime] {} went down at {} and was back at {}.",
-        line(machine, 100),
-        when(down),
-        when(up)
-    )
+pub fn first_line(machine: &str, down: u64, up: u64, rebooted: bool) -> String {
+    let (machine, down, up) = (line(machine, 100), when(down), when(up));
+    match rebooted {
+        true => format!("[pooltime] {machine} went down at {down} and was back at {up}."),
+        false => format!("[pooltime] Your process on {machine} ended after {down}, seen at {up}."),
+    }
 }
 
+/// Holds for every kind: what had just been let through may have run, too.
+const CHECK: &str = " Look first at how things stand now. A command that was cut off may have taken \
+     effect, wholly or in part: check before you repeat one, above all a push, a merge, a release, a \
+     deploy, a migration or a message you sent.";
+
 pub fn text(a: &About) -> String {
-    let mut s = first_line(a.machine, a.down, a.up);
-    s.push_str(
-        " Your process was cut off with it, and pooltime has started you again. This is an \
-         automatic message, not from your user.",
-    );
-    let asks = matches!(
-        a.what,
-        What::Question | What::Plan | What::Prompt | What::Asked
-    );
+    let mut s = first_line(a.machine, a.down, a.up, a.rebooted);
+    s.push_str(match a.rebooted {
+        true => " Your process was cut off with it, and pooltime has started you again.",
+        false => " The machine stayed up. pooltime has started you again.",
+    });
+    s.push_str(" This is an automatic message, not from your user.");
+    if a.again {
+        s.push_str(" You were told so once already, and then your process ended again.");
+    }
+    let asks = a.what.asks();
     let needs = a.needs.map(|n| line(n, 300)).filter(|n| !n.is_empty());
     let needs = needs.map(|n| format!(" (`{n}`)")).unwrap_or_default();
     match a.what {
@@ -85,8 +94,9 @@ pub fn text(a: &About) -> String {
              this message doesn't either: present it again now.",
         ),
         What::Prompt => s.push_str(&format!(
-            "\n\nA permission prompt was open{needs}. Nobody answered it, so that call did not run. \
-             If you still need it, make the call again: your user is asked again. Don't look for a \
+            "\n\nA permission prompt was open{needs}. As far as pooltime can tell nobody \
+             answered it and that call did not run. If it didn't and you still need it, make the call \
+             again: your user is asked again. Don't look for a \
              way around the prompt."
         )),
         What::Asked => s.push_str(&format!(
@@ -97,7 +107,7 @@ pub fn text(a: &About) -> String {
         What::Schedule | What::Idle | What::Finished => {}
     }
     s.push_str(
-        "\n\nEvery process you had is gone: commands in the background, watchers, dev servers, \
+        "\n\nEvery process you had then is gone: commands in the background, watchers, dev servers, \
          emulators, subagents.",
     );
     if !a.lost.is_empty() {
@@ -112,12 +122,11 @@ pub fn text(a: &About) -> String {
             named.join(", ")
         ));
     }
+    s.push_str(CHECK);
     if !asks && !matches!(a.what, What::Schedule) {
         s.push_str(
-            " Look first at how things stand now. A command that was cut off may have taken effect, \
-             wholly or in part: check before you repeat one, above all a push, a merge, a release, a \
-             deploy, a migration or a message you sent. Then go on with what you were doing, and \
-             start again only what you still need. If nothing is left to do, say so and stop.",
+            " Then go on with what you were doing, and start again only what you still need. If \
+             nothing is left to do, say so and stop.",
         );
     }
     if !a.missed.is_empty() {
@@ -158,6 +167,8 @@ mod tests {
             machine: "mini-1",
             down: 1_798_614_382_000,
             up: 1_798_614_786_000,
+            rebooted: true,
+            again: false,
             what,
             needs: Some("answer: Which `one`?\n(A / B)"),
             lost: &[],
@@ -183,9 +194,21 @@ mod tests {
             assert!(t.starts_with("[pooltime] mini-1 went down at "), "{t}");
             assert!(t.contains(has), "{what:?}: {t}");
             assert!(!t.contains(not), "{what:?}: {t}");
-            assert!(t.contains("not from your user"), "{t}");
+            assert!(
+                t.contains("not from your user") && t.contains("check before"),
+                "{t}"
+            );
             assert!(!t.contains("was due while"), "{t}");
         }
+    }
+
+    #[test]
+    fn it_says_that_the_machine_went_down_only_when_it_did() {
+        let t = text(&About {
+            rebooted: false,
+            ..about(What::Turn)
+        });
+        assert!(!t.contains("went down") && t.contains("stayed up"), "{t}");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use pooltime::fleet::agent::resume::{Restart, Resume, Step};
+use pooltime::fleet::agent::resume::{Reason, Restart, Resume, Step};
 use serde_json::{json, Value};
 
 use super::gate;
@@ -150,6 +150,12 @@ async fn written_down(rig: &Rig, all: &[(&String, &str)]) {
 
 /// Its record, as one the machine wrote before it went down `mins` ago.
 fn rebooted(m: &Machine, mins: u64) {
+    let resumes = m.fleet.join("resumes.json");
+    if resumes.exists() {
+        let mut v: Value = serde_json::from_str(&read(&resumes)).unwrap();
+        v["boot"] = json!("another boot");
+        write(&resumes, &v.to_string());
+    }
     let file = m.fleet.join("running.json");
     let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
     v["boot"] = json!("another boot");
@@ -204,8 +210,8 @@ async fn status(rig: &Rig, sid: &str) -> Value {
     rig.laptop.row(sid).await.unwrap().unwrap()["status"].clone()
 }
 
-/// The local time `mins` ago as a cron expression for every day.
-fn daily(mins: u64) -> String {
+/// The time `mins` ago, as date(1) writes it.
+fn date(mins: u64, how: &[&str]) -> String {
     let mut out = std::process::Command::new("date");
     let at = std::time::SystemTime::now() - Duration::from_secs(mins * 60);
     let secs = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
@@ -213,12 +219,33 @@ fn daily(mins: u64) -> String {
         true => out.args(["-r", &secs.to_string()]),
         false => out.args(["-d", &format!("@{secs}")]),
     };
-    let text = String::from_utf8(out.arg("+%M %H").output().unwrap().stdout).unwrap();
+    let out = out.args(how).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// The local time `mins` ago as a cron expression for every day.
+fn daily(mins: u64) -> String {
+    let text = date(mins, &["+%M %H"]);
     let f: Vec<u32> = text
         .split_whitespace()
         .map(|n| n.parse().unwrap())
         .collect();
     format!("{} {} * * *", f[0], f[1])
+}
+
+/// The schedule of `sid`, as one it made `mins` ago.
+fn made_before(m: &Machine, sid: &str, mins: u64) {
+    let file = m.transcript(sid).unwrap();
+    let rows = read(&file);
+    let rows = rows.lines().map(|l| {
+        let mut row: Value = serde_json::from_str(l).unwrap();
+        if row["toolUseResult"]["nextFireAt"].is_null() {
+            return format!("{l}\n");
+        }
+        row["timestamp"] = json!(date(mins, &["-u", "+%Y-%m-%dT%H:%M:%S.000Z"]));
+        format!("{row}\n")
+    });
+    write(&file, &rows.collect::<String>());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -254,6 +281,7 @@ async fn e2e_after_a_power_cut_each_session_does_the_right_thing() {
     rig.laptop.stop();
     rig.laptop.power_cut(false);
     rebooted(&rig.laptop, 10);
+    made_before(&rig.laptop, &cron, 20);
     let before = rig.asked_so_far();
     rig.laptop.start();
     let all = [&turn, &silent, &work, &ask, &prompt, &cron, &done];
@@ -268,7 +296,7 @@ async fn e2e_after_a_power_cut_each_session_does_the_right_thing() {
             after(&rig.laptop, sid)
         );
     }
-    assert_eq!(step(&done), Some((Step::Left, Some("idle".into()))));
+    assert_eq!(step(&done), Some((Step::Left, Some(Reason::Idle))));
     // It had no process, or none for long: nothing to go on with, either way.
     assert!(step(&stop).is_none_or(|(s, _)| s == Step::Left));
 
@@ -338,6 +366,7 @@ async fn e2e_a_wake_up_comes_back_and_a_missed_one_runs_once() {
     };
     rig.laptop.stop();
     rig.laptop.power_cut(false);
+    rebooted(&rig.laptop, 0);
     let now = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

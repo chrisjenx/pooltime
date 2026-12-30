@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use super::{Restart, Step};
+use super::Restart;
 use crate::fleet::agent::doctor::Check;
 use crate::fleet::proto::MachineLocation;
 
@@ -121,12 +121,12 @@ pub fn sessions(on: bool, state_dir: &Path) -> Vec<Check> {
         "last restart: down at {}",
         last.summary()
     )));
-    for r in last.sessions.iter().filter(|r| r.step == Step::GaveUp) {
+    for r in last.sessions.iter().filter(|r| r.failed()) {
         lines.push(Check::warn(format!(
-            "{} ({}) was given up: {}",
+            "{} ({}) did not go on: {}",
             r.was.name,
             r.was.job,
-            r.why.as_deref().unwrap_or("?")
+            r.reason()
         )));
     }
     lines

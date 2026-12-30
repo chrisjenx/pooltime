@@ -37,8 +37,8 @@ const RESUMES: &str = "resumes.json";
 const TRIES: usize = 3;
 /// A process that is gone is remembered for this long as one that was cut off.
 const GONE_FOR: u64 = 3 * 60_000;
-/// The longest reason kept.
-const MAX_WHY: usize = 200;
+/// The most of an error that is kept.
+const MAX_DETAIL: usize = 200;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -87,6 +87,65 @@ pub enum Step {
     GaveUp,
 }
 
+/// Why a session was left or given up, or waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    Idle,
+    Finished,
+    Stopped,
+    Removed,
+    FolderGone,
+    ProfileGone,
+    /// An assistant that a keeper of its own starts (`assistant keep`).
+    Kept,
+    /// Claude Code's file of it can't be read: the power went while it was written, say.
+    Damaged,
+    /// Its question or prompt can be answered as it is: only its process ended.
+    Answerable,
+    /// Its process ended after each start.
+    Ended,
+    /// The machine went down again soon after each start.
+    WentDown,
+    /// No start worked.
+    NotStarted,
+    /// On its way to another machine.
+    Moving,
+    /// It can't be told yet, or its process ended and it is tried again.
+    Later,
+    /// Something else had started it again.
+    Already,
+    #[serde(other)]
+    Other,
+}
+
+impl Reason {
+    pub fn words(self) -> &'static str {
+        match self {
+            Reason::Idle => "idle",
+            Reason::Finished => "finished",
+            Reason::Stopped => "stopped",
+            Reason::Removed => "removed or moved away",
+            Reason::FolderGone => "its folder is gone",
+            Reason::ProfileGone => "its profile is not on this machine any more",
+            Reason::Kept => "an assistant, which its own keeper starts",
+            Reason::Damaged => "Claude Code's file of it can't be read",
+            Reason::Answerable => "its question can still be answered",
+            Reason::Ended => "started 3 times, ended each time",
+            Reason::WentDown => "started 3 times, went down each time",
+            Reason::NotStarted => "could not be started, tried 3 times",
+            Reason::Moving => "on its way to another machine",
+            Reason::Later => "looked at again soon",
+            Reason::Already => "started again by something else",
+            Reason::Other => "left",
+        }
+    }
+}
+
+fn no(b: &bool) -> bool {
+    !*b
+}
+
 /// One session after a restart.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Resume {
@@ -96,15 +155,28 @@ pub struct Resume {
     /// When its machine went down (Unix ms). An earlier one than the restart's where it hadn't
     /// been resumed yet when the machine went down again.
     pub down: u64,
+    /// When that machine came up, or the end of its process was seen.
+    pub up: u64,
+    /// The machine went down, not only its process.
+    #[serde(default, skip_serializing_if = "no")]
+    pub rebooted: bool,
     pub step: Step,
-    /// Why it was left, given up or tried again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
+    pub why: Option<Reason>,
+    /// The error, where there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// When it was started (Unix ms), since it last worked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tries: Vec<u64>,
-    /// It ran for long enough after that.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// It got the message of this restart, so that finding it there says nothing of a later try.
+    #[serde(default, skip_serializing_if = "no")]
+    pub heard: bool,
+    /// It was listed with a process since its last start.
+    #[serde(default, skip_serializing_if = "no")]
+    pub seen: bool,
+    /// It ran for long enough after that, or came to its end.
+    #[serde(default, skip_serializing_if = "no")]
     pub settled: bool,
     /// Not before (Unix ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,13 +188,42 @@ impl Resume {
         matches!(self.step, Step::Waiting | Step::Sending)
     }
 
-    fn runs(&self) -> bool {
-        matches!(self.step, Step::Resumed | Step::Started)
+    /// It was started, and that has yet to prove itself.
+    fn fresh(&self) -> bool {
+        matches!(self.step, Step::Resumed | Step::Started) && !self.settled
     }
 
-    fn end(&mut self, step: Step, why: impl Into<String>) {
+    /// It had something to go on with, and didn't.
+    pub fn failed(&self) -> bool {
+        let left = matches!(
+            self.why,
+            Some(Reason::FolderGone | Reason::ProfileGone | Reason::Damaged)
+        );
+        self.step == Step::GaveUp || (self.step == Step::Left && left)
+    }
+
+    fn end(&mut self, step: Step, why: Reason) {
         self.step = step;
-        self.why = Some(why.into().chars().take(MAX_WHY).collect());
+        self.why = Some(why);
+        self.detail = None;
+        self.later = None;
+    }
+
+    /// It runs, and nothing more is to be done for it.
+    fn goes_on(&mut self, why: Option<Reason>) {
+        self.end(Step::Resumed, Reason::Already);
+        self.why = why;
+        self.settled = true;
+        self.was.needs = None;
+    }
+
+    /// Why it did not go on, for a person.
+    pub fn reason(&self) -> String {
+        let why = self.why.unwrap_or(Reason::Other).words();
+        match &self.detail {
+            Some(d) => format!("{why} ({d})"),
+            None => why.to_owned(),
+        }
     }
 }
 
@@ -130,6 +231,11 @@ impl Resume {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Restart {
+    /// The boot in which this was decided, and when it last was (Unix ms).
+    pub boot: String,
+    pub at: u64,
+    /// The machine itself went down.
+    pub rebooted: bool,
     pub down: u64,
     pub up: u64,
     pub sessions: Vec<Resume>,
@@ -157,12 +263,15 @@ impl Restart {
                 parts.push(format!("{n} {words}"));
             }
         }
-        let mut why: std::collections::BTreeMap<&str, usize> = Default::default();
+        let mut why: std::collections::BTreeMap<Reason, usize> = Default::default();
         for r in self.sessions.iter().filter(|r| r.step == Step::Left) {
-            *why.entry(r.why.as_deref().unwrap_or("?")).or_default() += 1;
+            *why.entry(r.why.unwrap_or(Reason::Other)).or_default() += 1;
         }
         if !why.is_empty() {
-            let all: Vec<String> = why.iter().map(|(w, n)| format!("{n} {w}")).collect();
+            let all: Vec<String> = why
+                .iter()
+                .map(|(w, n)| format!("{n} {}", w.words()))
+                .collect();
             parts.push(format!(
                 "{} left ({})",
                 count(&[Step::Left]),
@@ -185,14 +294,20 @@ impl Restart {
 struct Found {
     session: String,
     was: Was,
+    /// Its profile is one of this machine's.
+    served: bool,
+    /// That profile's folder was not there to be read.
+    unread: bool,
     /// It was stopped on purpose.
     stopped: bool,
-    /// Its job is still here.
+    /// Its job is still here, and Claude Code's file of it can be read.
     there: bool,
-    /// An assistant with a board of its own: its keeper starts it (`assistant keep`), and two would start
-    /// it twice.
+    readable: bool,
+    /// An assistant that its keeper starts: two would start it twice.
     kept: bool,
     down: u64,
+    up: u64,
+    rebooted: bool,
     tries: Vec<u64>,
 }
 
@@ -296,7 +411,14 @@ impl Resumer {
                 .filter(|_| inner.rebooted)
                 .unwrap_or(up)
                 .max(before.at);
-            let found = find(&before, restart.as_ref(), profiles, timing);
+            let now = Now {
+                boot: &boot,
+                machine,
+                up,
+                rebooted: inner.rebooted,
+                settle: timing.settle.as_millis() as u64,
+            };
+            let found = find(&before, restart.as_ref(), profiles, &now);
             // It wrote for as long as the machine was up; the sessions may have for a moment more.
             inner.down = before.at;
             inner.found = Some(found);
@@ -343,11 +465,15 @@ impl Resumer {
         }
         let default = &profiles.default().id;
         let of = |s: &SessionInfo| s.profile.clone().unwrap_or_else(|| default.clone());
+        // One whose folder is not there (a disk that isn't up yet) says nothing either.
+        let away = profiles.all().iter().filter(|p| !p.dir.is_dir());
+        let mut failed = failed.to_vec();
+        failed.extend(away.map(|p| p.id.clone()));
         let mut inner = self.inner();
         inner.rows = (sessions.iter())
             .map(|s| (s.session_id.clone(), (s.pid, s.state)))
             .collect();
-        if inner.found.is_some() && !self.decide(&mut inner, failed) {
+        if inner.found.is_some() && !self.decide(&mut inner, profiles, &failed) {
             return;
         }
         let now = now_ms();
@@ -403,108 +529,155 @@ impl Resumer {
             inner.written = now;
             write(&self.dir.join(RUNNING), &inner.running);
         }
-        self.check(&mut inner);
+        self.check(&mut inner, &failed);
     }
 
     /// Decide what becomes of each session that ran before. `false`: not yet, as a profile with one of them
     /// could not be listed.
-    fn decide(&self, inner: &mut Inner, failed: &[String]) -> bool {
+    fn decide(&self, inner: &mut Inner, profiles: &ProfileSet, failed: &[String]) -> bool {
         let waits = (inner.found.iter().flatten()).any(|f| failed.contains(&f.was.profile));
         if waits && self.started.elapsed() < Duration::from_secs(5 * 60) {
             return false;
         }
-        let found = inner.found.take().unwrap_or_default();
         let old = inner.restart.take().unwrap_or_default();
         let mut all: Vec<Resume> = Vec::new();
-        for f in found {
+        for mut f in inner.found.take().unwrap_or_default() {
+            if f.unread {
+                look_up(&mut f, profiles);
+            }
             let row = inner.rows.get(&f.session).copied();
-            let pid = row.and_then(|(pid, _)| pid);
-            if pid.is_some() && !inner.rebooted {
+            if !f.rebooted && row.is_some_and(|(pid, _)| pid.is_some()) {
                 // Only the agent was away: it runs, or something started it again.
                 continue;
             }
-            all.push(judge(f, row.is_some()));
+            // Nothing is known of one whose profile can't be listed: its files have to do.
+            let listed = row.is_some() || failed.contains(&f.was.profile);
+            all.push(judge(f, listed));
         }
-        let goes_on = all.iter().any(|r| r.step != Step::Left);
-        let mut next = match inner.rebooted || (goes_on && !old.sessions.iter().any(Resume::open)) {
-            true => Restart {
+        if !inner.rebooted {
+            // Those that rest had ended by themselves, as they do.
+            all.retain(|r| r.open() || r.failed());
+        }
+        let same = old.boot == self.boot;
+        let mut next = match same || (!inner.rebooted && all.is_empty()) {
+            // The agent alone started again: it goes on where it was.
+            true => old,
+            false => Restart {
+                boot: self.boot.clone(),
+                at: 0,
+                rebooted: inner.rebooted,
                 down: inner.down,
                 up: self.up,
                 sessions: Vec::new(),
             },
-            // The agent alone started again: it goes on where it was.
-            false if !goes_on => {
-                inner.restart = (old != Restart::default()).then_some(old);
-                return true;
-            }
-            false => old.clone(),
         };
-        next.sessions
-            .retain(|o| !all.iter().any(|r| r.session == o.session));
-        next.sessions.append(&mut all);
-        next.sessions.sort_by_key(|r| r.was.what);
-        let count = |s: Step| next.sessions.iter().filter(|r| r.step == s).count();
-        tracing::info!(
-            rebooted = inner.rebooted,
-            resume = count(Step::Waiting),
-            left = count(Step::Left),
-            gave_up = count(Step::GaveUp),
-            "sessions had lost their processes"
-        );
+        if next == Restart::default() {
+            return true;
+        }
+        if !all.is_empty() || !same {
+            next.sessions
+                .retain(|o| !all.iter().any(|r| r.session == o.session));
+            next.sessions.append(&mut all);
+            next.sessions.sort_by_key(|r| r.was.what);
+            let count = |s: Step| next.sessions.iter().filter(|r| r.step == s).count();
+            tracing::info!(
+                rebooted = inner.rebooted,
+                resume = count(Step::Waiting),
+                left = count(Step::Left),
+                gave_up = count(Step::GaveUp),
+                "sessions had lost their processes"
+            );
+        }
+        if next.boot == self.boot {
+            next.at = now_ms();
+        }
         inner.restart = Some(next);
         self.save(inner);
         true
     }
 
     /// Of the sessions resumed: those that ran for long enough worked, and one whose process is gone
-    /// again is tried again.
-    fn check(&self, inner: &mut Inner) {
+    /// again is tried again. One that hadn't gone on and runs by now did after all.
+    fn check(&self, inner: &mut Inner, failed: &[String]) {
         let now = now_ms();
         let Inner {
             restart,
             rows,
             gone,
+            running,
             ..
         } = inner;
+        let Some(restart) = restart else {
+            return;
+        };
         let mut changed = false;
-        for r in restart.iter_mut().flat_map(|r| &mut r.sessions) {
-            if !r.runs() || r.settled {
-                continue;
+        restart.sessions.retain_mut(|r| {
+            // Its rows are old, or none.
+            if failed.contains(&r.was.profile) {
+                return true;
+            }
+            let row = rows.get(&r.session);
+            if r.failed() {
+                match row {
+                    Some((Some(_), _)) => r.goes_on(None),
+                    // Removed since.
+                    None if r.why != Some(Reason::ProfileGone) => {
+                        changed = true;
+                        return false;
+                    }
+                    _ => return true,
+                }
+                changed = true;
+                return true;
+            }
+            if !r.fresh() {
+                return true;
             }
             // A long conversation may take a while to come up.
             if lock::is_restarting(&r.session) {
                 gone.remove(&r.session);
-                continue;
+                return true;
             }
-            let last = r.tries.last().copied().unwrap_or(now);
-            let over = match rows.get(&r.session) {
+            let over = match row {
                 None | Some((_, SessionState::Stopped | SessionState::Done)) => true,
                 Some((Some(_), _)) => {
                     gone.remove(&r.session);
+                    if !r.seen {
+                        (r.seen, changed) = (true, true);
+                    }
+                    let last = r.tries.last().copied().unwrap_or(0);
                     now.saturating_sub(last) >= self.timing.settle.as_millis() as u64
                 }
                 Some((None, _)) => {
                     let since = *gone.entry(r.session.clone()).or_insert_with(Instant::now);
                     if since.elapsed() < self.timing.ended {
-                        continue;
+                        return true;
                     }
                     gone.remove(&r.session);
                     changed = true;
-                    if r.tries.len() >= TRIES {
-                        r.end(
-                            Step::GaveUp,
-                            format!("its process ended after each of {TRIES} starts"),
-                        );
-                    } else {
-                        r.end(Step::Waiting, "its process ended again");
+                    if let Some(w) = running.sessions.get(&r.session) {
+                        r.was = Was {
+                            gone: None,
+                            ..w.clone()
+                        };
                     }
-                    continue;
+                    let rests = r.was.what.rests() || r.was.what.asks();
+                    if r.seen && rests {
+                        // It had done what it was started for, and ended as sessions do.
+                        r.settled = true;
+                    } else if r.tries.len() >= TRIES {
+                        r.end(Step::GaveUp, Reason::Ended);
+                    } else {
+                        r.end(Step::Waiting, Reason::Later);
+                    }
+                    return true;
                 }
             };
             if over {
                 (r.settled, changed) = (true, true);
             }
-        }
+            true
+        });
         if changed {
             self.save(inner);
         }
@@ -517,8 +690,8 @@ impl Resumer {
         }
         loop {
             tokio::time::sleep(self.timing.look).await;
-            while let Some((r, up)) = self.next() {
-                if let Some(done) = self.one(profiles, r, up).await {
+            while let Some(r) = self.next() {
+                if let Some(done) = self.one(profiles, r).await {
                     self.came_to(done);
                 }
                 tokio::time::sleep(self.timing.gap).await;
@@ -527,7 +700,7 @@ impl Resumer {
     }
 
     fn came_to(&self, done: Resume) {
-        tracing::info!(session = %done.session, was = ?done.was.what, step = ?done.step, why = done.why.as_deref().unwrap_or(""), "session after a restart");
+        tracing::info!(session = %done.session, was = ?done.was.what, step = ?done.step, why = done.why.map_or("", Reason::words), detail = done.detail.as_deref().unwrap_or(""), "session after a restart");
         self.put(done);
     }
 
@@ -540,8 +713,8 @@ impl Resumer {
         self.save(&inner);
     }
 
-    /// The next one that is due, and when its machine came up.
-    fn next(&self) -> Option<(Resume, u64)> {
+    /// The next one that is due.
+    fn next(&self) -> Option<Resume> {
         let inner = self.inner();
         if !inner.reached || inner.found.is_some() {
             return None;
@@ -549,81 +722,93 @@ impl Resumer {
         let now = now_ms();
         let restart = inner.restart.as_ref()?;
         let due = |r: &&Resume| r.open() && r.later.is_none_or(|at| at <= now);
-        let first = restart.sessions.iter().find(due)?;
-        Some((first.clone(), restart.up))
+        restart.sessions.iter().find(due).cloned()
     }
 
     /// Note that the message goes now, before it does.
     fn claim(&self, r: &mut Resume) {
         r.step = Step::Sending;
+        r.seen = false;
         r.tries.push(now_ms());
         self.put(r.clone());
     }
 
     /// Resume one, or find that it has no need of it.
-    async fn one(&self, profiles: &ProfileSet, mut r: Resume, up: u64) -> Option<Resume> {
-        let Some(p) = profiles.get(&r.was.profile) else {
-            r.end(Step::Left, "its profile is not served here any more");
-            return Some(r);
-        };
-        let later = |mut r: Resume, why: &str| {
-            r.later = Some(now_ms() + self.timing.again.as_millis() as u64);
-            r.why = Some(why.to_owned());
+    async fn one(&self, profiles: &ProfileSet, mut r: Resume) -> Option<Resume> {
+        let left = |mut r: Resume, why: Reason| {
+            r.end(Step::Left, why);
             Some(r)
         };
-        if let Some(to) = lock::moving_to(&r.session) {
-            return later(r, &format!("it is moving to {to}"));
+        let later = |mut r: Resume, why: Reason, detail: Option<String>| {
+            r.later = Some(now_ms() + self.timing.again.as_millis() as u64);
+            r.why = Some(why);
+            r.detail = detail.map(|d| d.chars().take(MAX_DETAIL).collect());
+            Some(r)
+        };
+        let Some(p) = profiles.get(&r.was.profile) else {
+            return left(r, Reason::ProfileGone);
+        };
+        if lock::moving_to(&r.session).is_some() {
+            return later(r, Reason::Moving, None);
         }
         let (dir, job) = (p.dir.clone(), r.was.job.clone());
-        let file = tokio::task::spawn_blocking(move || state::read(&dir, &job)).await;
-        match file.ok().flatten() {
-            None => {
-                r.end(Step::Left, "removed, or moved to another machine");
-                return Some(r);
+        let file = tokio::task::spawn_blocking(move || {
+            let there = dir.join("jobs").join(&job).is_dir();
+            (there, state::read(&dir, &job))
+        });
+        match file.await.ok()? {
+            (false, _) => return left(r, Reason::Removed),
+            (true, None) => return left(r, Reason::Damaged),
+            (_, Some(j)) if j.state.as_deref() == Some("stopped") => {
+                return left(r, Reason::Stopped);
             }
-            Some(j) if j.state.as_deref() == Some("stopped") => {
-                r.end(Step::Left, "stopped");
-                return Some(r);
-            }
-            Some(_) => {}
+            _ => {}
         }
         if !Path::new(&r.was.cwd).is_dir() {
-            r.end(Step::Left, "its folder is gone");
-            return Some(r);
+            return left(r, Reason::FolderGone);
         }
         let (row, running) = match p.cli.session_row(&r.session).await {
             Ok(found) => found,
-            Err(e) => {
-                tracing::debug!(session = %r.session, "not looked at now: {e:#}");
-                return later(r, "Claude Code didn't list it");
-            }
+            Err(e) => return later(r, Reason::Later, Some(format!("{e:#}"))),
         };
-        let came = self.rebooted_or_later(r.tries.last().copied());
+        // Whether a process that runs now can only be from after the restart, and still lacks the message.
+        let came = r.rebooted || !r.tries.is_empty();
         if running && !came {
-            // Something else started it again meanwhile, and the machine never went down.
-            r.end(Step::Resumed, "it was started again by something else");
+            r.goes_on(Some(Reason::Already));
             return Some(r);
         }
         let served = self.served.get_or_init(|| served(profiles, &r)).await;
-        let young = self.started.elapsed() < self.timing.ended;
-        if !running && !came && young && served.contains(&p.id) {
-            // That service starts one that crashed again by itself.
-            return later(r, "Claude Code may start it again itself");
+        if !running && !came && served.contains(&p.id) {
+            if r.was.what.asks() {
+                // As after any end of its process: it is started by the answer.
+                return left(r, Reason::Answerable);
+            }
+            if self.started.elapsed() < self.timing.ended {
+                // That service starts one that crashed again by itself.
+                return later(r, Reason::Later, None);
+            }
         }
         let to = row.started_at.filter(|_| running).unwrap_or_else(now_ms);
-        let seen = self.look_at(p, &r, up, to).await?;
+        let seen = self.look_at(p, &r, to).await?;
         if running && seen.brought_back {
-            r.end(Step::Resumed, "Claude Code started it again itself");
+            r.goes_on(Some(Reason::Already));
             return Some(r);
         }
         if seen.told && running {
-            r.step = Step::Resumed;
+            r.end(Step::Resumed, Reason::Already);
+            (r.why, r.heard) = (None, true);
             return Some(r);
         }
         if r.tries.len() >= TRIES {
-            let why = r.why.take().unwrap_or_default();
-            r.end(Step::GaveUp, format!("tried {TRIES} times: {why}"));
+            let detail = r.detail.take();
+            r.end(Step::GaveUp, Reason::NotStarted);
+            r.detail = detail;
             return Some(r);
+        }
+        // Somebody may have opened it while its conversation was read.
+        let again = p.cli.session_row(&r.session).await;
+        if !again.is_ok_and(|(_, now)| now == running) {
+            return later(r, Reason::Later, None);
         }
         // Its schedules come back with it; there is nothing to say.
         let silent = seen.told || (r.was.what == What::Schedule && !seen.missed);
@@ -639,41 +824,36 @@ impl Resumer {
             }
             (false, false) => p.cli.reply_session(&r.session, &seen.text).await,
         };
-        r.later = None;
-        match done {
-            Ok(()) => {
-                r.step = match silent && !seen.told {
-                    true => Step::Started,
-                    false => Step::Resumed,
-                };
-                r.why = None;
-            }
-            Err(e) => {
-                let e = format!("{e:#}");
-                if e == crate::fleet::proto::MOVED_ON {
-                    r.end(Step::Resumed, "it asks its user something already");
-                    return Some(r);
-                }
-                tracing::warn!(session = %r.session, queued = e.contains(REPLY_QUEUED), "a session did not go on after a restart: {e}");
-                match r.tries.len() >= TRIES {
-                    true => r.end(Step::GaveUp, format!("tried {TRIES} times: {e}")),
-                    false => {
-                        r.end(Step::Waiting, e);
-                        r.later = Some(now_ms() + self.timing.again.as_millis() as u64);
-                    }
-                }
-            }
+        let Err(e) = done else {
+            r.heard |= !silent || seen.told;
+            r.end(
+                match r.heard {
+                    true => Step::Resumed,
+                    false => Step::Started,
+                },
+                Reason::Already,
+            );
+            (r.why, r.was.needs) = (None, None);
+            return Some(r);
+        };
+        let e = format!("{e:#}");
+        if e == crate::fleet::proto::MOVED_ON {
+            // It asks its user something already.
+            r.goes_on(Some(Reason::Already));
+            return Some(r);
         }
-        Some(r)
-    }
-
-    /// Whether a process that runs now can only be from after the restart, and still lacks the message.
-    fn rebooted_or_later(&self, tried: Option<u64>) -> bool {
-        self.inner().rebooted || tried.is_some()
+        tracing::warn!(session = %r.session, queued = e.contains(REPLY_QUEUED), "a session did not go on after a restart: {e}");
+        if r.tries.len() >= TRIES {
+            r.end(Step::GaveUp, Reason::NotStarted);
+            r.detail = Some(e.chars().take(MAX_DETAIL).collect());
+            return Some(r);
+        }
+        r.step = Step::Waiting;
+        later(r, Reason::Later, Some(e))
     }
 
     /// What the conversation says, and the message for it.
-    async fn look_at(&self, p: &ProfileCli, r: &Resume, up: u64, to: u64) -> Option<Seen> {
+    async fn look_at(&self, p: &ProfileCli, r: &Resume, to: u64) -> Option<Seen> {
         let (dir, r, machine) = (p.dir.clone(), r.clone(), self.machine.clone());
         let looked = tokio::task::spawn_blocking(move || {
             let missed = due::missed(
@@ -681,7 +861,8 @@ impl Resumer {
                 &r.was.job,
                 &r.session,
                 Path::new(&r.was.cwd),
-                r.down,
+                // What it was told of once is in its conversation.
+                r.tries.last().filter(|_| r.heard).map_or(r.down, |t| *t),
                 to,
             );
             let transcript = transcript_of(&dir, &r.was.job, &r.session);
@@ -692,19 +873,19 @@ impl Resumer {
                     .collect(),
                 _ => Vec::new(),
             };
-            let first = note::first_line(&machine, r.down, up);
-            let queued =
-                std::fs::read_to_string(dir.join("jobs").join(&r.was.job).join("state.json"));
             let since = transcript.as_deref().map(|t| tail_since(t, r.down));
             let since = since.unwrap_or_default();
+            let first = note::first_line(&machine, r.down, r.up, r.rebooted);
             Seen {
-                told: since.contains(&first) || queued.is_ok_and(|q| q.contains(&first)),
+                told: !r.heard && (since.contains(&first) || queued(&dir, &r.was.job, &first)),
                 brought_back: since.contains(RESTARTED),
                 missed: !missed.is_empty(),
                 text: note::text(&note::About {
                     machine: &machine,
                     down: r.down,
-                    up,
+                    up: r.up,
+                    rebooted: r.rebooted,
+                    again: r.heard,
                     what: r.was.what,
                     needs: r.was.needs.as_deref(),
                     lost: &lost,
@@ -726,6 +907,12 @@ struct Seen {
     brought_back: bool,
     missed: bool,
     text: String,
+}
+
+/// Whether a message with `first` waits for the job's next start.
+fn queued(dir: &Path, job: &str, first: &str) -> bool {
+    let file = dir.join("jobs").join(job).join("state.json");
+    std::fs::read_to_string(file).is_ok_and(|q| q.contains(first))
 }
 
 /// What was said to the session after `from`: the rows of its user, as they are in the file.
@@ -789,78 +976,121 @@ fn write(path: &Path, value: &impl Serialize) {
     }
 }
 
+/// This start of the agent.
+struct Now<'a> {
+    boot: &'a str,
+    machine: &'a str,
+    up: u64,
+    rebooted: bool,
+    settle: u64,
+}
+
 /// The sessions that had a process, with what their files say now, and those an earlier restart had
-/// not got to.
+/// not got to. What was decided in this boot already stays decided: [`Resumer::check`] and
+/// [`Resumer::drive`] go on with it.
 fn find(
     before: &Running,
     old: Option<&Restart>,
     profiles: &ProfileSet,
-    timing: Timing,
+    now: &Now<'_>,
 ) -> Vec<Found> {
+    let same = old.is_some_and(|r| r.boot == now.boot);
+    // The agent ended before it wrote down what runs since.
+    let just = old.is_some_and(|r| same && before.at <= r.at);
     let old = old.map_or(&[][..], |r| &r.sessions);
-    let mut found = Vec::new();
+    let found = |id: &str, was: &Was, down: u64, tries: Vec<u64>| {
+        let mut f = Found {
+            session: id.to_owned(),
+            was: was.clone(),
+            served: false,
+            unread: false,
+            stopped: false,
+            there: false,
+            readable: false,
+            kept: false,
+            down,
+            up: now.up,
+            rebooted: now.rebooted,
+            tries,
+        };
+        look_up(&mut f, profiles);
+        f
+    };
+    let mut all = Vec::new();
     for (id, was) in &before.sessions {
         let earlier = old.iter().find(|r| r.session == *id);
-        // Not resumed yet when the machine went down again: a message had started it, say.
-        if earlier.is_some_and(Resume::open) {
+        if earlier.is_some_and(|r| r.open() || (r.fresh() && (same || !r.seen)) || just) {
             continue;
         }
-        if was
-            .gone
-            .is_some_and(|g| before.at.saturating_sub(g) >= GONE_FOR)
-        {
-            continue;
+        match was.gone {
+            // Seen to end while the machine was up: sessions do.
+            Some(_) if !now.rebooted => continue,
+            Some(at) if before.at.saturating_sub(at) >= GONE_FOR => continue,
+            // It only waited to be asked something else.
+            _ if !now.rebooted && was.what == What::Asked => continue,
+            _ => {}
         }
-        let tries = earlier
-            .filter(|r| r.runs() && !r.settled)
-            .map(|r| r.tries.clone());
+        let tries = earlier.filter(|r| r.fresh()).map(|r| r.tries.clone());
         let mut tries = tries.unwrap_or_default();
-        let settle = timing.settle.as_millis() as u64;
-        if tries
-            .last()
-            .is_some_and(|t| before.at.saturating_sub(*t) >= settle)
-        {
+        let ran = tries.last().map(|t| before.at.saturating_sub(*t));
+        if ran.is_some_and(|ran| ran >= now.settle) {
             tries.clear();
         }
-        found.push(look_up(id, was.clone(), before.at, tries, profiles));
+        all.push(found(id, was, before.at, tries));
     }
+    if same {
+        return all;
+    }
+    // Not resumed yet when the machine went down again, or so late that no look had seen it.
     for r in old {
-        // Started so late that no look had seen it.
-        let unseen = r.runs()
-            && !r.settled
-            && r.tries
-                .last()
-                .is_some_and(|t| t.saturating_add(5_000) >= before.at)
-            && !before.sessions.contains_key(&r.session);
-        if r.open() || unseen {
-            let mut f = look_up(&r.session, r.was.clone(), r.down, r.tries.clone(), profiles);
-            // What it was at when it was cut off, not what a start without its message made of it.
-            f.was.what = r.was.what;
-            found.push(f);
+        if !(r.open() || (r.fresh() && !r.seen)) {
+            continue;
         }
+        let mut f = found(&r.session, &r.was, r.down, r.tries.clone());
+        // What it was at when it was cut off, not what a start without its message made of it.
+        f.was.what = r.was.what;
+        let dir = profiles.get(&r.was.profile).map(|p| p.dir.as_path());
+        let first = note::first_line(now.machine, r.down, r.up, r.rebooted);
+        let arrived = |d: &Path| {
+            let said = transcript_of(d, &r.was.job, &r.session);
+            said.is_some_and(|t| tail_since(&t, r.down).contains(&first))
+                || queued(d, &r.was.job, &first)
+        };
+        if dir.is_some_and(arrived) {
+            // It has what was due until then.
+            f.down = f.down.max(before.at);
+        }
+        all.push(f);
     }
-    found
+    all
 }
 
-fn look_up(id: &str, mut was: Was, down: u64, tries: Vec<u64>, profiles: &ProfileSet) -> Found {
-    let dir = profiles.get(&was.profile).map(|p| p.dir.as_path());
-    let job = dir.and_then(|d| state::read(d, &was.job));
-    let transcript = dir.and_then(|d| transcript_of(d, &was.job, id));
-    let (end, written) = match &transcript {
-        Some(t) => was::end_of(t),
+/// Read what the files say of `f`.
+fn look_up(f: &mut Found, profiles: &ProfileSet) {
+    let Some(p) = profiles.get(&f.was.profile) else {
+        f.was.what = was::settle(f.was.what, f.down, None, &was::End::Over, None);
+        return;
+    };
+    let dir = p.dir.as_path();
+    f.served = true;
+    f.unread = !dir.is_dir();
+    let job = state::read(dir, &f.was.job);
+    let (end, written) = match transcript_of(dir, &f.was.job, &f.session) {
+        Some(t) => was::end_of(&t),
         None => (was::End::Over, None::<SystemTime>),
     };
-    was.what = was::settle(was.what, down, job.as_ref(), &end, written);
-    Found {
-        session: id.to_owned(),
-        stopped: job.as_ref().and_then(|j| j.state.as_deref()) == Some("stopped"),
-        // A file that can't be read (the power went while it was written) is no removed job.
-        there: dir.is_some_and(|d| d.join("jobs").join(&was.job).is_dir()),
-        kept: dir.is_some_and(|d| board::is_there(d, &was.job)),
-        was,
-        down,
-        tries,
-    }
+    f.was.what = was::settle(f.was.what, f.down, job.as_ref(), &end, written);
+    f.stopped = job.as_ref().and_then(|j| j.state.as_deref()) == Some("stopped");
+    f.there = dir.join("jobs").join(&f.was.job).is_dir();
+    f.readable = job.is_some();
+    f.kept = board::is_there(dir, &f.was.job) && keeper_is_here();
+}
+
+/// Whether the assistants of this machine are started again by their own keeper (`assistant keep`, which
+/// launchd runs). Other sessions have a board, too.
+fn keeper_is_here() -> bool {
+    const KEEPER: &str = "Library/LaunchAgents/dev.pooltime.assistants-keep.plist";
+    crate::config::home_dir().is_some_and(|h| h.join(KEEPER).exists())
 }
 
 /// What becomes of a session whose process is gone. `listed`: Claude Code still lists it.
@@ -869,26 +1099,33 @@ fn judge(f: Found, listed: bool) -> Resume {
         session: f.session,
         was: f.was,
         down: f.down,
+        up: f.up,
+        rebooted: f.rebooted,
         step: Step::Waiting,
         why: None,
+        detail: None,
         tries: f.tries,
+        heard: false,
+        seen: false,
         settled: false,
         later: None,
     };
     r.was.gone = None;
-    if !f.there || !listed {
-        r.end(Step::Left, "removed, or moved to another machine");
-    } else if f.stopped {
-        r.end(Step::Left, "stopped");
-    } else if f.kept {
-        r.end(Step::Left, "an assistant, which something else keeps up");
-    } else if r.was.what.rests() {
-        r.end(Step::Left, r.was.what.words());
+    let left = match r.was.what {
+        _ if f.served && !f.unread && !f.there => Some(Reason::Removed),
+        _ if f.stopped => Some(Reason::Stopped),
+        _ if f.kept => Some(Reason::Kept),
+        What::Idle => Some(Reason::Idle),
+        What::Finished => Some(Reason::Finished),
+        _ if !f.served || f.unread => Some(Reason::ProfileGone),
+        _ if !f.readable => Some(Reason::Damaged),
+        _ if !listed => Some(Reason::Removed),
+        _ => None,
+    };
+    if let Some(why) = left {
+        r.end(Step::Left, why);
     } else if r.tries.len() >= TRIES {
-        r.end(
-            Step::GaveUp,
-            format!("it went down again soon after each of {TRIES} starts"),
-        );
+        r.end(Step::GaveUp, Reason::WentDown);
     }
     r
 }

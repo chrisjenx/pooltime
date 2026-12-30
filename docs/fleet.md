@@ -772,7 +772,7 @@ them.
 | a wake-up or schedule that fell due while the machine was down | told to do it now, once, however often it was missed |
 | finished or idle | left asleep, as it was |
 | stopped or removed, moved away, or its folder is gone | left |
-| an assistant with a [board](#a-sessions-board) of its own | left to what keeps it up, so that it isn't started twice |
+| an assistant that a keeper of its own starts on this machine (`assistant keep`) | left to that, so that it isn't started twice |
 
 The message says when the machine went down and came back, and that every process the session had is
 gone (background commands, watchers, dev servers, emulators, subagents), with the commands pooltime
@@ -782,8 +782,13 @@ cut off took effect before it repeats one: a push, a merge, a deploy, a migratio
 **How it knows.** The agent writes down what each session with a process is at, with every change and
 every 20 seconds (`running.json` in its folder), so nothing depends on a clean shutdown. When it starts
 and finds the processes gone, it reads each session's job file and the end of its conversation, decides,
-and keeps that in `resumes.json`: a second power cut in the middle goes on from there. An agent that only
-restarts itself (an update) finds the processes there and does nothing.
+and keeps that in `resumes.json`: a second power cut in the middle goes on from there. What was decided stays
+decided when only the agent starts again.
+
+**Only the processes ended**, and the machine stayed up (a logout, a crash of Claude Code's service): a
+session that was cut off at work while the agent was away too goes on the same way, and is told so. One
+that ended by itself, as idle sessions do, stays asleep, and so does one at a question that can still be
+answered. After an update of the agent the processes are all there, and nothing happens.
 
 **One after the other.** They start once the fleet server answers, 5 seconds apart: turns first, then
 questions, then schedules.
@@ -793,10 +798,10 @@ meanwhile gets it into the process it has, and one that Claude Code brought back
 the agent ends while it sends, the conversation tells the next one whether the message arrived.
 
 **Giving up.** A session that goes down again within 15 minutes of its start, with the machine or alone, is
-started 3 times in all, and then left.
+started 3 times in all, and then left. A message still starts it.
 
 `pooltime agent doctor` on the machine says what came of the last restart (how many went on, how many were
-left and why, which were given up), and `logs/fleet-agent.log` has a line for each session.
+left and why) and names each session that should have gone on and did not, and `logs/fleet-agent.log` has a line for each session.
 
 A one-shot kept in the project's `.claude/scheduled_tasks.json` (`durable`) that was missed is Claude
 Code's own to raise: it asks you whether to run it.

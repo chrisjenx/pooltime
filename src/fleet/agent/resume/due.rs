@@ -1,6 +1,7 @@
 //! Which of a session's schedules fell due while its machine was down. Claude Code arms the coming
 //! ones again when the session starts, and says nothing of a slot that passed.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use serde_json::Value;
 
 use crate::fleet::agent::moves::conversation::Ids;
 use crate::fleet::agent::moves::{crons, source};
+use crate::fleet::claude::activity::LiveCron;
 
 const MINUTE: u64 = 60_000;
 /// How far back a slot is looked for.
@@ -85,6 +87,56 @@ pub fn last_slot(expr: &str, from: u64, to: u64) -> Option<u64> {
     None
 }
 
+/// When a schedule kept in the session was made, first due and runs out, as Claude Code answered.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Made {
+    at: u64,
+    first: u64,
+    /// `u64::MAX`: never.
+    ends: u64,
+}
+
+/// What Claude Code answered to each schedule the session made, by the schedule's id.
+fn made(transcript: &Path) -> HashMap<String, Made> {
+    use std::io::BufRead;
+    let mut all = HashMap::new();
+    let Ok(file) = std::fs::File::open(transcript) else {
+        return all;
+    };
+    for line in std::io::BufReader::new(file)
+        .split(b'\n')
+        .map_while(Result::ok)
+    {
+        if !line.windows(12).any(|w| w == b"\"nextFireAt\"") {
+            continue;
+        }
+        let row: Value = serde_json::from_slice(&line).unwrap_or_default();
+        let Some(said) = row.get("toolUseResult") else {
+            continue;
+        };
+        // A time may have a fraction.
+        let ms = |k: &str| said.get(k).and_then(Value::as_f64).map(|t| t as u64);
+        let at = row.get("timestamp").and_then(Value::as_str);
+        let at = at.and_then(crate::fleet::claude::state::parse_iso_ms);
+        let id = said.get("id").and_then(Value::as_str);
+        if let (Some(id), Some(at), Some(first)) = (id, at, ms("nextFireAt")) {
+            let ends = ms("maxAgeMs").map_or(u64::MAX, |age| at.saturating_add(age));
+            all.insert(id.to_owned(), Made { at, first, ends });
+        }
+    }
+    all
+}
+
+/// When the schedule `c` last fell due after `from` and up to `to`. A one-shot is never dropped from
+/// the list once it ran, so it counts only by the time Claude Code gave for it.
+fn due(c: &LiveCron, made: Option<&Made>, from: u64, to: u64) -> Option<u64> {
+    if !c.recurring {
+        return made.map(|m| m.first).filter(|t| *t > from && *t <= to);
+    }
+    let (from, to) = made.map_or((from, to), |m| (from.max(m.at), to.min(m.ends)));
+    last_slot(&c.cron, from, to)
+}
+
 /// The wake-up the session set itself last and hasn't taken back: when it is due, and its prompt.
 fn own_wake(transcript: &Path) -> Option<(u64, String)> {
     use std::io::BufRead;
@@ -151,11 +203,12 @@ pub fn missed(
     let kept = crons::take_from(&places, &ids);
     let kept = kept.iter().map(|(_, t)| source::as_live(t));
     all.extend(kept.filter(|c| c.recurring));
+    let made = transcript.as_deref().map(made).unwrap_or_default();
     let mut missed: Vec<Missed> = all
         .into_iter()
         .filter_map(|c| {
             Some(Missed {
-                at: last_slot(&c.cron, from, to)?,
+                at: due(&c, c.id.as_ref().and_then(|id| made.get(id)), from, to)?,
                 cron: Some(c.cron),
                 prompt: c.prompt,
             })
@@ -215,6 +268,33 @@ mod tests {
         }
         assert_eq!(last_slot("0 9 * * *", at(30, 9, 0), up), None, "ran before");
         assert_eq!(last_slot("0 9 * * *", at(27, 0, 0), up), Some(at(30, 9, 0)));
+    }
+
+    #[test]
+    fn one_that_ran_or_ran_out_is_not_missed() {
+        let (down, up) = (at(30, 14, 20), at(30, 14, 40));
+        let cron = |recurring| LiveCron {
+            id: Some("a".into()),
+            cron: "30 14 * * *".into(),
+            prompt: "deploy it".into(),
+            recurring,
+            durable: false,
+        };
+        let slot = at(30, 14, 30);
+        let made = |at: u64, first: u64, ends: u64| Some(Made { at, first, ends });
+        let on = |c: &LiveCron, m: Option<Made>| due(c, m.as_ref(), down, up);
+        // Ran on Monday.
+        let monday = made(at(28, 9, 0), at(28, 14, 30), u64::MAX);
+        assert_eq!(on(&cron(false), monday), None);
+        assert_eq!(
+            on(&cron(false), made(at(30, 9, 0), slot, u64::MAX)),
+            Some(slot)
+        );
+        assert_eq!(on(&cron(false), None), None, "not known when");
+        assert_eq!(on(&cron(true), monday), Some(slot));
+        assert_eq!(on(&cron(true), None), Some(slot));
+        let ran_out = made(at(1, 9, 0), at(1, 14, 30), at(30, 9, 0));
+        assert_eq!(on(&cron(true), ran_out), None);
     }
 
     #[test]
