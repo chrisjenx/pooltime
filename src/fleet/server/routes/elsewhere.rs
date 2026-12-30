@@ -326,7 +326,7 @@ mod tests {
         let long = Snapshot {
             sessions: vec![
                 session("mini-1", "asked", "/home/me/git/app", ""),
-                session("mini-2", "same", "/Users/longname/git/app", ""),
+                session("mini-2", "same", "/Users/example/git/app", ""),
             ],
             ..Default::default()
         };
