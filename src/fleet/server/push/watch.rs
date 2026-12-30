@@ -23,7 +23,7 @@ pub struct Transition {
     pub profile_label: Option<String>,
     /// The flag it tells of ([`crate::fleet::proto::NeedsYou::what`]).
     pub what: Option<String>,
-    /// It tells of a question, which the assistant may answer: not of a flag alone.
+    /// It tells of a question: not of a flag alone.
     pub asks: bool,
     /// What it asks, or came to, in its own words ([`says`]).
     pub says: Option<String>,
@@ -618,12 +618,12 @@ impl Transition {
     /// Whether it tells the owner that the session asks them something, whatever else it says.
     pub fn tells_of_question(&self) -> bool {
         let reminds = self.event == PushEvent::Reminder && self.what.is_none();
-        self.asks || self.event == PushEvent::Held || reminds
+        self.asks || reminds
     }
 
     /// Whether it tells of a flag and nothing else.
     pub fn flag_alone(&self) -> bool {
-        self.what.is_some() && !self.asks && self.event != PushEvent::Held
+        self.what.is_some() && !self.asks
     }
 }
 

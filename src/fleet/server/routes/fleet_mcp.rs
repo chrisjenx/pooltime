@@ -34,12 +34,12 @@ use crate::fleet::claude::tune::words;
 use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::proto::{
     capability, effective_location, model_change, placement_rule, Automated, Command, ModelInfo,
-    StallKind, EFFORTS,
+    EFFORTS,
 };
-use crate::fleet::server::assistant::stall;
 use crate::fleet::server::peers;
 use crate::fleet::server::placement::Work;
 use crate::fleet::server::FleetState;
+use crate::fleet::stall;
 
 /// How long the pool may take to list its models.
 const MODELS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1045,8 +1045,7 @@ impl Passed {
 }
 
 /// `fleet_answer`: hand the owner's answer to the question dialog a session in `profile` has open,
-/// or nowhere ([`super::assistant::answer_dialog`]). The assistant's item for that dialog is
-/// answered as from a view. The answer's words are never logged.
+/// or nowhere ([`super::answers::answer_dialog`]). The answer's words are never logged.
 async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
     let refuse = |why: String| tool_error(format!("{why}. Nothing was sent."));
     if !caller_serves(state, caller, profile) {
@@ -1079,7 +1078,7 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             "that is your own session: its questions are the user's to answer there".into(),
         );
     }
-    let Some((s, peek)) = super::assistant::peek_session(state, id).await else {
+    let Some((s, peek)) = super::answers::peek_session(state, id).await else {
         return refuse(format!(
             "couldn't look at {shown} on {} to see whether its dialog is still open",
             row.machine
@@ -1100,7 +1099,7 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
     let asked = &open.questions;
     let answered = passed.answers.iter_mut().map(|a| &mut a.question);
     let names = answered.chain(&mut passed.skipped);
-    super::assistant::own_names((&s, &peek), StallKind::Question, asked, names);
+    super::answers::own_names(&s.info.cwd, asked, names);
     let there = format!("open {shown} on {} and answer it there", s.machine);
     let how = match dialog::hides(asked) {
         true => format!("Part of what it asks is hidden here: {there}"),
@@ -1121,8 +1120,7 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             left - skipped
         ));
     }
-    let sent =
-        super::assistant::answer_dialog(state, caller, &s, &passed.dialog, asked, passed.answers);
+    let sent = super::answers::answer_dialog(state, &s, &passed.dialog, passed.answers);
     let (outcome, said) = match sent.await {
         Ok(()) => {
             let skipped = match left {
@@ -1135,7 +1133,7 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             );
             ("taken", text(taken, false))
         }
-        Err(e) if e.code() == Some(super::assistant::HOOKLESS) => (
+        Err(e) if e.code() == Some(super::answers::HOOKLESS) => (
             "no_hook",
             refuse(match of {
                 1 => format!(
@@ -1154,7 +1152,7 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
                 ),
             }),
         ),
-        Err(e) if e.code() == Some(super::assistant::FIRST) => (
+        Err(e) if e.code() == Some(super::answers::FIRST) => (
             "answered_first",
             tool_error(format!(
                 "The dialog in {shown} was answered already, there or from another view: this \
@@ -1171,8 +1169,8 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             ("refused", refuse(format!("{}. {how}", e.message())))
         }
         Err(e) if e.0 == StatusCode::CONFLICT => ("refused", refuse(e.message().to_owned())),
-        // Also an agent that stopped midway, or a store that failed once it was there: only a
-        // refusal that is known says that nothing went.
+        // Also an agent that stopped midway: only a refusal that is known says that nothing
+        // went.
         Err(_) => (
             "unsure",
             tool_error(format!(
@@ -3267,7 +3265,6 @@ mod tests {
         }
     }
 
-    /// With the server's assistant off, as in all of these.
     #[tokio::test]
     async fn fleet_answer_puts_the_owners_answer_into_the_open_dialog() {
         let color =
@@ -3281,7 +3278,6 @@ mod tests {
         ] {
             let d = tempfile::tempdir().unwrap();
             let state = fleet(d.path());
-            assert!(state.assistant.is_none());
             let (laptop, task, seen) = at_a_dialog(&state, ANSWERS, Some(a_dialog()), taken());
             let mut args = json!({"session": session, "dialog": "t1", "answers": answers,
                                   "from": "s-2222"});

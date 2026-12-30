@@ -1,7 +1,6 @@
 //! The fleet server: JSON over HTTPS under `/fleet/v1`, an in-memory registry of what the agents
 //! report, and the TLS accept loop.
 
-pub mod assistant;
 pub mod auth;
 pub mod automated;
 pub mod covers;
@@ -11,6 +10,7 @@ pub mod mcp;
 pub mod moves;
 pub mod needs_you;
 pub mod notices;
+pub mod old_assistant;
 pub mod peers;
 pub mod pin_order;
 pub mod placement;
@@ -44,10 +44,9 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
-use self::assistant::Assistant;
 use self::auth::{FleetAuth, Role};
 use self::registry::{EnqueueError, Registry};
-use crate::config::{AssistantCfg, FleetCfg};
+use crate::config::FleetCfg;
 use crate::fleet::proto::{Command, CommandResult, Snapshot};
 use crate::fleet::tls;
 
@@ -68,12 +67,8 @@ pub struct Settings {
     pub sse_keepalive: Duration,
     /// `[fleet.push]`: remote push notifications.
     pub push: crate::config::PushCfg,
-    /// `[fleet.assistant]`: the old Assistant, which was removed. [`Hosted::open`] never enables
-    /// it; only tests do, until its code goes too.
-    pub assistant: AssistantCfg,
-    /// The assistant's folder (rules files, `decisions.md`), beside the `fleet.db` whose tables
-    /// it shares. `None`: no assistant, whatever `assistant` says.
-    pub assistant_dir: Option<PathBuf>,
+    /// What the removed Assistant stored, which still ages out.
+    pub old_assistant: Option<old_assistant::Stored>,
     /// Uploads from views to sessions' machines; `None` takes none.
     pub uploads: Option<uploads::UploadSettings>,
     /// `[fleet.weights]` as the server started.
@@ -256,8 +251,7 @@ impl Default for Settings {
             inference_url: None,
             sse_keepalive: SSE_KEEPALIVE,
             push: Default::default(),
-            assistant: AssistantCfg::default(),
-            assistant_dir: None,
+            old_assistant: None,
             uploads: None,
             weights: placement::Weights::new(),
             start_on: Default::default(),
@@ -389,10 +383,8 @@ pub struct FleetState {
     pub presence: push::presence::Presence,
     /// Files views upload for sessions' machines; `None` when this server takes none.
     pub uploads: Option<uploads::Uploads>,
-    /// The supervising assistant; `None` when it is off.
-    pub assistant: Option<Arc<Assistant>>,
-    /// [`FleetState::snapshot_json`] with the assistant's brief or `owner_active`.
-    assistant_json: Mutex<Option<BriefedJson>>,
+    /// [`FleetState::snapshot_json`] with what the registry's lacks.
+    whole_json: Mutex<Option<WholeJson>>,
     /// `[fleet.weights]`, re-read when `config.toml` changes.
     weights_file: Mutex<weights::WeightsFile>,
     /// What projects cost, for weight suggestions; `None` without a `fleet.db`.
@@ -444,11 +436,10 @@ pub struct FleetState {
 pub const JOIN_CODE_LIMIT: usize = 10;
 pub const JOIN_CODE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// A snapshot's JSON with the assistant's brief and `owner_active`: the registry's JSON it was
-/// made from, the brief's version, `owner_active`, the failed update, and the result.
-type BriefedJson = (
+/// A snapshot's JSON with `owner_active` and the failed update: the registry's JSON it was made
+/// from, those two, and the result.
+type WholeJson = (
     Arc<str>,
-    u64,
     bool,
     Option<crate::fleet::proto::UpdateProblem>,
     Arc<str>,
@@ -636,8 +627,7 @@ impl FleetState {
             presence: Default::default(),
             registry: Mutex::new(registry),
             removals: Mutex::new(removals),
-            assistant: Assistant::from_settings(&settings).map(Arc::new),
-            assistant_json: Mutex::new(None),
+            whole_json: Mutex::new(None),
             join_codes: Mutex::default(),
             settings,
             changed: watch::channel(0).0,
@@ -1155,8 +1145,8 @@ impl FleetState {
         self.call_with(machine, command, wait, true).await
     }
 
-    /// [`FleetState::call`] that never wakes the `/events` streams: the assistant's own peeks,
-    /// which change nothing a view shows.
+    /// [`FleetState::call`] that never wakes the `/events` streams: for a peek, which changes nothing
+    /// a view shows.
     pub(crate) async fn call_quietly(
         &self,
         machine: &str,
@@ -1164,16 +1154,6 @@ impl FleetState {
         wait: Duration,
     ) -> Result<CommandResult, CallError> {
         self.call_with(machine, command, wait, false).await
-    }
-
-    /// `text` is about to go to a session (`session_id` empty: a new one). On record before it goes,
-    /// whether or not it arrives, so that it never counts as something the owner typed.
-    pub(crate) async fn delivering(&self, session_id: &str, text: &str) {
-        let Some(a) = self.assistant.clone() else {
-            return;
-        };
-        let (sid, text) = (session_id.to_owned(), text.to_owned());
-        let _ = tokio::task::spawn_blocking(move || a.note_delivery(&sid, &text)).await;
     }
 
     async fn call_with(
@@ -1201,32 +1181,6 @@ impl FleetState {
                 | Command::Peers { .. }
                 | Command::PeerDeliver { .. }
         );
-        if let Command::Reply {
-            session_id, text, ..
-        } = &command
-        {
-            self.delivering(session_id, text).await;
-        }
-        if let Command::Answer {
-            session_id,
-            answers,
-            ..
-        } = &command
-        {
-            // As the session reads them, and each by itself.
-            let one = |a: &crate::fleet::dialog::DialogAnswer| {
-                let own = [a.words(), a.note()].into_iter().flatten();
-                let picked = a.picked.iter().map(String::as_str);
-                own.chain(picked).collect::<Vec<_>>().join("\n")
-            };
-            let each: Vec<String> = answers.iter().map(one).collect();
-            let all = format!(
-                "{}\n{}",
-                crate::fleet::dialog::as_text(&[], answers),
-                each.join("\n")
-            );
-            self.delivering(session_id, &all).await;
-        }
         let (id, rx) = self
             .registry()
             .enqueue(machine, command, Instant::now())
@@ -1488,9 +1442,6 @@ impl FleetState {
 
     pub fn snapshot(&self) -> Snapshot {
         let mut snap = self.registry().snapshot(Instant::now());
-        if let Some(a) = &self.assistant {
-            a.annotate(&mut snap);
-        }
         snap.owner_active = self.owner_active();
         snap.update_problem = self.rollout().problem(&snap.machines);
         snap
@@ -1501,17 +1452,12 @@ impl FleetState {
         let base = self.registry().snapshot_json(Instant::now());
         let active = self.owner_active();
         let problem = self.update_problem();
-        if self.assistant.is_none() && !active && problem.is_none() {
+        if !active && problem.is_none() {
             return base;
         }
-        let version = self.assistant.as_ref().map_or(0, |a| a.version());
-        let mut cached = self
-            .assistant_json
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((from, v, was_active, was, json)) = &*cached {
-            if Arc::ptr_eq(from, &base) && *v == version && *was_active == active && *was == problem
-            {
+        let mut cached = self.whole_json.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((from, was_active, was, json)) = &*cached {
+            if Arc::ptr_eq(from, &base) && *was_active == active && *was == problem {
                 return json.clone();
             }
         }
@@ -1519,7 +1465,7 @@ impl FleetState {
         snap.owner_active = active;
         snap.update_problem.clone_from(&problem);
         let json: Arc<str> = serde_json::to_string(&snap).unwrap_or_default().into();
-        *cached = Some((base, version, active, problem, json.clone()));
+        *cached = Some((base, active, problem, json.clone()));
         json
     }
 }
@@ -1637,9 +1583,7 @@ impl Hosted {
                 0o600,
             )?;
         }
-        // Its `retention` still counts: what it stored ages out (`prune_while_off`).
-        let mut assistant = cfg.assistant.clone().bounded();
-        if std::mem::take(&mut assistant.enabled) {
+        if cfg.assistant.enabled {
             tracing::warn!(
                 "[fleet.assistant] does nothing any more: the Assistant was removed \
                  (https://github.com/chrisjenx/pooltime/issues/482)"
@@ -1653,9 +1597,12 @@ impl Hosted {
             settings: Settings {
                 inference_url: cfg.inference_url.clone(),
                 push: cfg.push.clone(),
-                assistant,
                 adopt_refused_profiles: cfg.mcp_adopt_refuse.clone(),
-                assistant_dir: Some(fleet_dir.join("assistant")),
+                old_assistant: Some(old_assistant::Stored {
+                    db: fleet_dir.join("fleet.db"),
+                    dir: fleet_dir.join("assistant"),
+                    retention: cfg.assistant.clone().bounded().retention,
+                }),
                 uploads: Some(uploads::UploadSettings::under(uploads::dir_under(
                     fleet_dir,
                 ))),
@@ -1780,10 +1727,8 @@ impl Hosted {
     pub async fn serve_on(self, listener: TcpListener) -> std::io::Result<()> {
         let state = FleetState::in_pool(self.auth, self.settings, self.pool);
         state.start_push();
-        if state.assistant.is_some() {
-            assistant::run::spawn(&state);
-        } else {
-            assistant::run::prune_while_off(&state.settings);
+        if let Some(stored) = &state.settings.old_assistant {
+            old_assistant::spawn(stored.clone());
         }
         automated::spawn(&state);
         notices::spawn(&state);
@@ -2503,7 +2448,6 @@ mod tests {
             "{said}"
         );
         let state = state.unwrap();
-        assert!(state.assistant.is_none());
         let snap = state.snapshot();
         assert!(snap.assistant.is_none());
         let caps = snap.server_capabilities;
@@ -2517,31 +2461,32 @@ mod tests {
     /// What it stored is still dropped once past the config's `retention`.
     #[tokio::test]
     async fn what_the_removed_assistant_stored_ages_out() {
-        use assistant::store::{tests::held, AssistantStore, Item};
         let d = tempfile::tempdir().unwrap();
-        let store =
-            AssistantStore::open(&d.path().join("fleet.db"), &d.path().join("assistant")).unwrap();
-        let days_ago = |n: u64| crate::util::now_ms() - n * 86_400_000;
-        let add = |sid: &str, created_at| {
-            let item = Item {
-                created_at,
-                ..held(sid, sid)
-            };
-            store.insert_item(&item).unwrap()
+        let conn = old_assistant::tables(&d.path().join("fleet.db"));
+        let days_ago = |n: u64| (crate::util::now_ms() - n * 86_400_000) as i64;
+        for n in [8, 6] {
+            conn.execute(
+                "INSERT INTO assistant_items (created_at) VALUES (?1)",
+                [days_ago(n)],
+            )
+            .unwrap();
+        }
+        let left = || -> Vec<i64> {
+            let mut all = conn.prepare("SELECT id FROM assistant_items").unwrap();
+            let all = all.query_map([], |r| r.get(0)).unwrap();
+            all.map(Result::unwrap).collect()
         };
-        let (old, new) = (add("s1", days_ago(8)), add("s2", days_ago(6)));
         let hosted = Hosted::open(d.path(), &old_assistant()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let serving = tokio::spawn(hosted.serve_on(listener));
         for _ in 0..1000 {
-            if store.item(old).unwrap().is_none() {
+            if left() == [2] {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         serving.abort();
-        assert!(store.item(old).unwrap().is_none(), "never pruned");
-        assert!(store.item(new).unwrap().is_some());
+        assert_eq!(left(), [2], "the old one goes, the new one stays");
     }
 
     #[test]

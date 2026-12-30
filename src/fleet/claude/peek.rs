@@ -20,9 +20,7 @@ use super::ClaudeCli;
 use crate::fleet::agent::dialogs::same;
 use crate::fleet::ask::{is_ask, is_pooltimes};
 use crate::fleet::looks::from_home;
-use crate::fleet::server::assistant::stall::{
-    asked_by, asked_of_dialog, owner_questions, prompts, reads_as,
-};
+use crate::fleet::stall::{asked_by, asked_of_dialog, owner_questions, prompts, reads_as};
 
 /// How much of the transcript's end is read.
 const TAIL_BYTES: u64 = 2_000_000;

@@ -20,8 +20,8 @@ pub const HELD_MAX: usize = 256;
 /// One held push of a session.
 #[derive(Clone, Debug)]
 struct Item {
-    /// Its `what` is a flag the owner has not been told of, also when a question or an
-    /// assistant item came on top of it.
+    /// Its `what` is a flag the owner has not been told of, also when a question came
+    /// on top of it.
     transition: Transition,
     /// When it happened: a view's input after this means the owner saw it.
     at: Instant,
@@ -40,7 +40,7 @@ pub enum Still {
     /// Its session is offline or missing: kept (not sent) until it is back or for
     /// [`FORGET_AFTER`].
     Unknown,
-    /// Answered, or the item closed: forgotten.
+    /// Answered: forgotten.
     Done,
 }
 
@@ -126,10 +126,7 @@ pub struct Held {
 /// Whether a push of `event` tells of a wait (kept until the session stops waiting), rather than
 /// of something that happened (dropped once the owner saw it).
 fn waits(event: PushEvent) -> bool {
-    matches!(
-        event,
-        PushEvent::NeedsInput | PushEvent::Held | PushEvent::Reminder
-    )
+    matches!(event, PushEvent::NeedsInput | PushEvent::Reminder)
 }
 
 /// Several news as one text, `texts` being the newest first.
@@ -154,7 +151,7 @@ pub fn joined<'a>(texts: impl Iterator<Item = &'a str>) -> String {
 
 impl Held {
     /// Hold `t`, or give it back when the store is full (it is then sent at once).
-    /// A flag raised on top of a held question or assistant item goes with it.
+    /// A flag raised on top of a held question goes with it.
     pub fn hold(&mut self, mut t: Transition, now: Instant) -> Option<Transition> {
         if self.len() >= HELD_MAX && !self.items.contains_key(&t.session_id) {
             return Some(t);
@@ -168,8 +165,7 @@ impl Held {
             self.moves.remove(&t.session_id);
         }
         if let Some(i) = self.items.get_mut(&t.session_id) {
-            let on_top = i.transition.asks || i.transition.event == PushEvent::Held;
-            if on_top && t.what.is_some() && !t.asks {
+            if i.transition.asks && t.what.is_some() && !t.asks {
                 i.transition.what = t.what;
                 // A device the question reached has not heard of the flag.
                 i.reached.clear();
@@ -351,7 +347,7 @@ impl Held {
     }
 
     /// The held pushes still worth sending now that the owner is away, in the order they happened;
-    /// what is no longer is forgotten. A wait (needs input, held item) goes while `still` (which
+    /// what is no longer is forgotten. A wait goes while `still` (which
     /// may bring the push up to date) says it [`Still::Waits`], is
     /// kept unsent while that is [`Still::Unknown`] (for at most [`FORGET_AFTER`]); a finish while
     /// its session `still_finished` (it did not start a new turn) and no view saw input after it
@@ -515,7 +511,7 @@ mod tests {
         let mut h = Held::default();
         let t0 = Instant::now();
         h.hold(t("s1", PushEvent::NeedsInput), t0);
-        h.hold(t("s2", PushEvent::Held), t0);
+        h.hold(t("s2", PushEvent::NeedsInput), t0);
         assert!(h.release(t0, done, |_| true, |_| false).is_empty());
         assert!(h.is_empty(), "forgotten once the session stops waiting");
     }
@@ -529,7 +525,7 @@ mod tests {
             t("waits", PushEvent::NeedsInput),
             t0 + Duration::from_secs(1),
         );
-        h.hold(t("item", PushEvent::Held), t0 + Duration::from_secs(2));
+        h.hold(t("too", PushEvent::NeedsInput), t0 + Duration::from_secs(2));
         // Input after them does not matter: a wait is sent while it waits.
         let due = h.release(
             t0,
@@ -545,7 +541,10 @@ mod tests {
         );
         assert_eq!(
             ids(&due),
-            [("waits", PushEvent::NeedsInput), ("item", PushEvent::Held)]
+            [
+                ("waits", PushEvent::NeedsInput),
+                ("too", PushEvent::NeedsInput)
+            ]
         );
     }
 
@@ -600,23 +599,22 @@ mod tests {
             assert_eq!(due.len(), 1);
             due[0].what.clone()
         };
-        for event in [PushEvent::NeedsInput, PushEvent::Held] {
-            let mut h = Held::default();
-            h.hold(flag("s1", "Plug in your iPhone"), t0);
-            h.hold(t("s1", event), t0);
-            assert_eq!(what(&mut h).as_deref(), Some("Plug in your iPhone"));
-            // A later flag takes its place.
-            h.hold(flag("s1", "Add the API key"), t0);
-            assert_eq!(what(&mut h).as_deref(), Some("Add the API key"));
-        }
-        // Nor does the flag drop what was held before it: the item may outlast it.
         let mut h = Held::default();
-        h.hold(t("s1", PushEvent::Held), t0);
+        h.hold(flag("s1", "Plug in your iPhone"), t0);
+        h.hold(t("s1", PushEvent::NeedsInput), t0);
+        assert_eq!(what(&mut h).as_deref(), Some("Plug in your iPhone"));
+        // A later flag takes its place.
+        h.hold(flag("s1", "Add the API key"), t0);
+        assert_eq!(what(&mut h).as_deref(), Some("Add the API key"));
+        // Nor does the flag drop what was held before it: the question may outlast it.
+        let mut h = Held::default();
+        h.hold(t("s1", PushEvent::NeedsInput), t0);
         h.mark_reached("s1", "phone");
         h.hold(flag("s1", "Plug in your iPhone"), t0);
         assert!(!h.reached("s1", "phone"), "it has not heard of the flag");
         let due = h.release(t0, yes, |_| true, |_| false);
-        assert_eq!(ids(&due), [("s1", PushEvent::Held)]);
+        assert_eq!(ids(&due), [("s1", PushEvent::NeedsInput)]);
+        assert!(due[0].asks);
         assert_eq!(due[0].what.as_deref(), Some("Plug in your iPhone"));
         // A finish tells of no flag.
         h.hold(t("s1", PushEvent::Finished), t0);

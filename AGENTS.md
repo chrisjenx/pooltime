@@ -40,10 +40,6 @@ harness against bro (needs `bun` and a bro-cli checkout; not part of CI), see `h
 cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 ```
 
-When you change the Assistant's judge (its prompt, schema, seeded rules, stall detector or send
-rules), measure it with `scripts/assistant-backtest/` (see its README; needs the owner's transcripts
-and uses the subscription, so not part of CI).
-
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on Linux (arm64 and
 x86_64). macOS runs clippy, the docs check and the tests, for a pull request only some of them (next
 section).
@@ -196,7 +192,7 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
   - A test that needs a pipe to be seen closing runs in a process of its own
     (`crate::test_support::alone`): on macOS another test's child can hold a copy of its end.
   - No short marker (`xyz`, `r1`) in "does not contain" checks on text with random names or ids.
-  - Many cases that mostly wait run at once (`at_once` in `src/fleet/server/assistant/run.rs`).
+  - Many cases that mostly wait run at once.
 - Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`,
   `~/.claude-*`) or bro's state while developing or testing; set `HOME`/`POOLTIME_HOME` to a temp
   dir for any manual run of `connect`, `setup` or `import`.
