@@ -652,4 +652,31 @@ mod tests {
         ];
         assert_eq!(got, want.map(|(l, t)| (l.to_owned(), t.to_owned())));
     }
+
+    #[test]
+    fn a_trackers_ids_are_told_from_what_looks_like_them() {
+        for (text, want) in [
+            ("Sign off ABC-1710 (and AB2-7)?", &["ABC-1710", "AB2-7"][..]),
+            ("ABC-1710: fine? `ABC-9`, ABC-1710.", &["ABC-1710", "ABC-9"]),
+            ("**ABC-1**\u{2019}s mocks, ABC-3/ABC-4", &["ABC-1", "ABC-3"]),
+            ("UTF-8, SHA-256, ISO-8601, A-1, abc-12, ABC-012", &[]),
+            (
+                "ABC-12-fix ABC-1.5 x/ABC-12 ABC-12x XABCDEFGHIJ-1 ABC-1234567 -",
+                &[],
+            ),
+            ("https://t.example/issue/ABC-5 caf\u{e9}-1 \u{c9}ABC-1", &[]),
+        ] {
+            assert_eq!(tracker_ids(text), want, "{text}");
+        }
+        for page in [
+            "https://linear.app/Shop/issue/ab2-12",
+            "https://shop.atlassian.net/browse/AB2-12?x=1",
+            "https://t.example/show?issue=abc-12",
+        ] {
+            assert!(is_issue(page), "{page}");
+        }
+        for page in ["https://example.com/a", "https://github.com/o/r/tree/ABC-1"] {
+            assert!(!is_issue(page), "{page}");
+        }
+    }
 }

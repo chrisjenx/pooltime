@@ -637,7 +637,7 @@ pub fn else_on_github(shown: &mut [Shown], cwd: &Path, repo: &str) {
 }
 
 /// Where `rel` (from `cwd`, else from the top of its repository) is on GitHub, when the default
-/// branch of `repo` has it as far as this checkout knows; and its path there.
+/// branch of `repo` has it as far as this checkout knows.
 fn on_github(cwd: &Path, rel: &Path, repo: &str) -> Option<String> {
     if repo.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
@@ -747,6 +747,8 @@ mod tests {
             with("isSidechain", json!(true)),
             with("uuid", json!("gone")),
             typed(&format!("[pooltime] {text}")).to_string(),
+            // Too long to be here whole.
+            typed(&format!("{text}\n{}", "and more ".repeat(5000))).to_string(),
             typed(&format!("> {text}\n\nNo")).to_string(),
             typed(&format!("You asked: \"{text}\"\n\nYes")).to_string(),
             says("2026-01-01T10:00:00Z", &text),
@@ -787,6 +789,8 @@ mod tests {
         };
         git(&["init", "-q", "-b", "main"]);
         std::fs::write(dir.join("a.md"), "x").unwrap();
+        std::fs::create_dir(dir.join("web")).unwrap();
+        std::fs::write(dir.join("web/c.md"), "x").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "x"]);
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -801,6 +805,12 @@ mod tests {
         else_on_github(&mut all, &dir, "o/shop");
         assert_eq!(all[0].target, "https://github.com/o/shop/blob/main/a.md");
         assert_eq!((&all[0].wont, all[1].wont.is_some()), (&None, true));
+        // From a folder of the repository: a path from there, else from its top.
+        let link = |rel: &str| on_github(&dir.join("web"), Path::new(rel), "o/shop");
+        let to = |path: &str| Some(format!("https://github.com/o/shop/blob/main/{path}"));
+        assert_eq!(link("c.md"), to("web/c.md"));
+        assert_eq!(link("a.md"), to("a.md"));
+        assert_eq!(link("../a.md"), None);
     }
 
     #[test]
