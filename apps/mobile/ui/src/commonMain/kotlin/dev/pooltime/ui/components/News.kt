@@ -139,8 +139,13 @@ fun NewsStrip(session: String, news: SessionNews, modifier: Modifier = Modifier,
     }
     val scroll = rememberScrollState()
     var at by remember { mutableStateOf(Rect.Zero) }
+    // It may be scrolled partly away. Less a pixel for rounding.
+    var uncut by remember { mutableStateOf(false) }
     val guard = LocalPromptGuard.current
-    Column(modifier.fillMaxWidth().testTag(NEWS_STRIP).onGloballyPositioned { at = Rect(it.positionInWindow(), it.size.toSize()) }) {
+    Column(modifier.fillMaxWidth().testTag(NEWS_STRIP).onGloballyPositioned {
+        at = Rect(it.positionInWindow(), it.size.toSize())
+        uncut = it.boundsInWindow().height >= it.size.height - 1
+    }) {
         Row(Modifier.padding(horizontal = Spacing.edge, vertical = if (overPrompt) Spacing.s else Spacing.m)) {
             // It fades out where there is more to scroll to.
             val fade = MaterialTheme.colorScheme.background
@@ -162,7 +167,7 @@ fun NewsStrip(session: String, news: SessionNews, modifier: Modifier = Modifier,
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
-    NewsOnScreen(session, news.at, whole = scroll.value >= scroll.maxValue && !at.isEmpty && at.bottom <= clear && !guard.covers(at))
+    NewsOnScreen(session, news.at, whole = scroll.value >= scroll.maxValue && uncut && !at.isEmpty && at.bottom <= clear && !guard.covers(at))
 }
 
 /** The banner of another session's news. */
