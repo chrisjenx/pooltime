@@ -27,7 +27,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -295,7 +295,8 @@ impl Prompts {
         let watch = Watch {
             sessions: PathBuf::new(),
             runs: session.to_owned(),
-            transcript: PathBuf::new(),
+            transcript: Transcript::default(),
+            asked_at: 0,
             tool: "Bash".into(),
             input: Value::Null,
             before: Some(HashSet::new()),
@@ -321,7 +322,9 @@ struct Watch {
     sessions: PathBuf,
     /// The session as Claude Code names it now.
     runs: String,
-    transcript: PathBuf,
+    transcript: Transcript,
+    /// When the prompt came, in ms.
+    asked_at: u64,
     tool: String,
     input: Value,
     /// The same call from before: over and done with when the prompt came. `None` when that couldn't be
@@ -350,7 +353,10 @@ impl Watch {
     /// The call's rows that came since, and how many of it are open. `None` when that couldn't be read.
     async fn rows(&self) -> Option<CallRows> {
         let mut rows = calls(&self.transcript, &self.tool, &self.input).await?;
-        let before = |d: &peek::CallDone| self.before.as_ref().is_some_and(|b| b.contains(&d.id));
+        let before = |d: &peek::CallDone| match &self.before {
+            Some(b) => b.contains(&d.id),
+            None => d.at.is_some_and(|at| at < self.asked_at),
+        };
         rows.done.retain(|d| !before(d));
         Some(rows)
     }
@@ -408,7 +414,7 @@ impl Watch {
                 true => idle + 1,
                 false => 0,
             };
-            if idle > 1 || (watch.changed(&self.transcript) && self.done().await) {
+            if idle > 1 || (watch.changed(&self.transcript.path) && self.done().await) {
                 return;
             }
             // Nothing can be told there any more.
@@ -520,37 +526,99 @@ fn subagent(transcript: &Path, agent: &str) -> Option<PathBuf> {
     })
 }
 
-async fn calls(transcript: &Path, tool: &str, input: &Value) -> Option<CallRows> {
-    let (path, tool, input) = (transcript.to_owned(), tool.to_owned(), input.clone());
-    let look = move || match places(&path)?.as_slice() {
-        [one] => peek::calls(one, &tool, &input),
-        _ => None,
-    };
-    in_time(look).await
+async fn calls(transcript: &Transcript, tool: &str, input: &Value) -> Option<CallRows> {
+    let (t, tool, input) = (transcript.clone(), tool.to_owned(), input.clone());
+    in_time(move || t.calls(&tool, &input)).await
 }
 
-/// The ids of the call's results so far. A conversation that isn't written down yet has none.
-async fn before(transcript: &Path, tool: &str, input: &Value) -> Option<HashSet<String>> {
-    let path = transcript.to_owned();
-    if in_time(move || places(&path)).await?.is_empty() {
-        return Some(HashSet::new());
-    }
-    let rows = calls(transcript, tool, input).await?;
-    Some(rows.done.into_iter().map(|d| d.id).collect())
+/// How a file was last written: its length, and when.
+type Stamp = (u64, SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
 }
 
-/// Where the conversation at `path`, a session's or a subagent's, is now. Claude Code moves it to the
-/// folder of another project when the session enters a worktree. `None` when that can't be looked up.
-fn places(path: &Path) -> Option<Vec<PathBuf>> {
-    if path.exists() {
-        return Some(vec![path.to_owned()]);
+/// A conversation, a session's or a subagent's, as it was when the prompt came.
+#[derive(Clone, Default)]
+struct Transcript {
+    path: PathBuf,
+    /// The profile's `projects` folder, which `path` is in.
+    projects: PathBuf,
+    /// Copies in the folders of other projects, as a session leaves one that moves to another machine.
+    old: HashMap<PathBuf, Stamp>,
+    /// How long it was.
+    len: u64,
+}
+
+impl Transcript {
+    /// The one at `path`, and the ids of the call's results so far: none when it isn't written down
+    /// yet, `None` when that couldn't be read.
+    async fn of(
+        path: PathBuf,
+        projects: PathBuf,
+        tool: &str,
+        input: &Value,
+    ) -> (Transcript, Option<HashSet<String>>) {
+        let unread = Transcript {
+            path,
+            projects,
+            old: HashMap::new(),
+            // Only the end of it, whatever comes.
+            len: u64::MAX,
+        };
+        let (mut t, tool, input) = (unread.clone(), tool.to_owned(), input.clone());
+        let look = move || {
+            if t.path.exists() {
+                let all = t.elsewhere().unwrap_or_default().into_iter();
+                let all = all.filter(|p| *p != t.path);
+                t.old = all.filter_map(|p| Some((p.clone(), stamp(&p)?))).collect();
+            }
+            let its = t.places()?;
+            t.len = its.first().map_or(Some(0), |p| Some(stamp(p)?.0))?;
+            let before = match its.is_empty() {
+                true => Some(HashSet::new()),
+                false => {
+                    (t.calls(&tool, &input)).map(|r| r.done.into_iter().map(|d| d.id).collect())
+                }
+            };
+            Some((t, before))
+        };
+        in_time(look).await.unwrap_or((unread, None))
     }
-    // `<projects>/<project>/<session>.jsonl`, or further down.
-    let projects = path.ancestors().find(|p| p.ends_with("projects"))?;
-    let its: PathBuf = path.strip_prefix(projects).ok()?.iter().skip(1).collect();
-    let all = std::fs::read_dir(projects).ok()?.flatten();
-    let there = all.map(|d| d.path().join(&its)).filter(|p| p.exists());
-    Some(there.collect())
+
+    /// Where it is now. Claude Code moves it to the folder of another project when the session enters a
+    /// worktree. `None` when that can't be looked up.
+    fn places(&self) -> Option<Vec<PathBuf>> {
+        if self.path.exists() {
+            return Some(vec![self.path.clone()]);
+        }
+        let mut all = self.elsewhere()?;
+        // One that was there before is it only once something wrote to it.
+        all.retain(|p| {
+            self.old
+                .get(p)
+                .is_none_or(|was| stamp(p).as_ref() != Some(was))
+        });
+        Some(all)
+    }
+
+    /// The files of its name in the folders of all projects.
+    fn elsewhere(&self) -> Option<Vec<PathBuf>> {
+        // `<project>/<session>.jsonl`, or further down.
+        let its = self.path.strip_prefix(&self.projects).ok()?;
+        let its: PathBuf = its.iter().skip(1).collect();
+        let all = std::fs::read_dir(&self.projects).ok()?.flatten();
+        let there = all.map(|d| d.path().join(&its)).filter(|p| p.exists());
+        Some(there.collect())
+    }
+
+    fn calls(&self, tool: &str, input: &Value) -> Option<CallRows> {
+        match self.places()?.as_slice() {
+            [one] => peek::calls(one, tool, input, self.len),
+            _ => None,
+        }
+    }
 }
 
 /// What `look` finds, a look at files. `None` when that takes too long.
@@ -566,6 +634,8 @@ pub(super) struct Asked {
     pub session: String,
     /// The profile's folder.
     pub dir: PathBuf,
+    /// Its `projects` folder, resolved, as `transcript` is, which is in it.
+    pub projects: PathBuf,
     pub transcript: PathBuf,
 }
 
@@ -597,7 +667,7 @@ pub(super) async fn serve(
             its
         }
     };
-    let before = before(&transcript, tool, input).await;
+    let (transcript, before) = Transcript::of(transcript, asked.projects, tool, input).await;
     let kind = kind(hook, &shown).await;
     let watch = Watch {
         sessions: asked.dir.join("sessions"),
@@ -606,6 +676,7 @@ pub(super) async fn serve(
         input: input.clone(),
         before,
         transcript,
+        asked_at: now,
         unseen: agent.is_some(),
     };
     let mut gone = Box::pin(gone(read));
@@ -862,8 +933,11 @@ mod tests {
                 "id": id, "name": "Bash", "input": {"command": command}}]}});
             writeln!(f, "{call}").unwrap();
             if let Some((failed, text)) = result {
-                let r = json!({"type": "user", "message": {"content": [{"type": "tool_result",
-                    "tool_use_id": id, "is_error": failed, "content": text}]}});
+                let at = time::OffsetDateTime::now_utc();
+                let at = at.format(&time::format_description::well_known::Rfc3339);
+                let r = json!({"type": "user", "timestamp": at.unwrap(),
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": id,
+                        "is_error": failed, "content": text}]}});
                 writeln!(f, "{r}").unwrap();
             }
         }
@@ -1177,7 +1251,11 @@ mod tests {
         let rig = Rig::new().await;
         let input = json!({"command": "git push"});
         let at = rig.transcript.clone();
-        let of = async || super::before(&at, "Bash", &input).await.map(|b| b.len());
+        let of = async || {
+            let projects = rig.f.dir(1).join("projects");
+            let (_, before) = Transcript::of(at.clone(), projects, "Bash", &input).await;
+            before.map(|b| b.len())
+        };
         assert_eq!(of().await, Some(0));
         rig.ran("git push", "t0", false, Some((false, "ok")));
         assert_eq!(of().await, Some(1));
@@ -1238,6 +1316,116 @@ mod tests {
             let r = watch.confirmed(true, SETTLE * 8).await;
             assert_eq!(error(&r), want, "subagent: {subagent}, {failed:?}");
         }
+    }
+
+    impl Rig {
+        fn watch(&self) -> Watch {
+            let held = self.profiles.prompts().held();
+            held.values().next().unwrap().watch.clone()
+        }
+
+        /// Its conversation goes to the folder of another project, over what is there.
+        fn moves(&mut self, to: &str) {
+            let to = self.f.dir(1).join("projects").join(to);
+            std::fs::create_dir_all(&to).unwrap();
+            let to = to.join(self.transcript.file_name().unwrap());
+            std::fs::rename(&self.transcript, &to).unwrap();
+            self.transcript = to;
+        }
+    }
+
+    /// A session that moved to another machine and back, into another folder, left one here.
+    #[tokio::test]
+    async fn an_old_copy_of_a_conversation_is_not_taken_for_the_one_that_moved() {
+        let no = "The user doesn't want to proceed with this tool use.";
+        // It may go to where the old one is, as when it leaves its worktree.
+        for to in ["-w-shop-two", "-w-old"] {
+            for (result, want) in [((false, "ok"), "none"), ((true, no), ANSWERED_FIRST)] {
+                let mut rig = Rig::new().await;
+                let old = rig.f.dir(1).join("projects/-w-old");
+                std::fs::create_dir_all(&old).unwrap();
+                let old = old.join(rig.transcript.file_name().unwrap());
+                std::fs::write(&old, "").unwrap();
+                rig.status("waiting", true);
+                let (_c, _) = rig.waiting(false).await;
+                let watch = rig.watch();
+                rig.moves(to);
+                rig.ran("git push", "t1", false, Some(result));
+                rig.status("idle", true);
+                let r = watch.confirmed(true, SETTLE * 8).await;
+                assert_eq!(error(&r), want, "{to} {result:?}");
+            }
+        }
+        // Only the old one is left: it says nothing of this call.
+        let rig = Rig::new().await;
+        let old = rig.f.dir(1).join("projects/-w-old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(rig.transcript.file_name().unwrap()), "").unwrap();
+        rig.status("waiting", true);
+        let (_c, _) = rig.waiting(false).await;
+        let watch = rig.watch();
+        std::fs::remove_file(&rig.transcript).unwrap();
+        rig.status("busy", true);
+        let r = watch.confirmed(true, SETTLE * 4).await;
+        assert_eq!(error(&r), ANSWER_UNSURE);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_followed_where_the_projects_folder_is_a_link() {
+        let mut rig = Rig::new().await;
+        let projects = rig.f.dir(1).join("projects");
+        // Within another folder of that name, with one like it.
+        let real = rig.f.root().join("projects/kept/of-b");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::rename(&projects, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &projects).unwrap();
+        rig.status("waiting", true);
+        let (_c, _) = rig.waiting(false).await;
+        let watch = rig.watch();
+        rig.moves("-w-shop-two");
+        rig.ran("git push", "t1", false, Some((false, "ok")));
+        rig.status("idle", true);
+        let r = watch.confirmed(true, SETTLE * 8).await;
+        assert_eq!(error(&r), "none");
+    }
+
+    /// The same call from before says nothing of this one, also where it couldn't be read then.
+    #[tokio::test]
+    async fn an_old_result_is_no_answer_where_what_was_before_could_not_be_read() {
+        let rig = Rig::new().await;
+        rig.ran("git push", "t0", false, Some((false, "ok")));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        rig.status("waiting", true);
+        let (_c, _) = rig.waiting(false).await;
+        let mut watch = rig.watch();
+        watch.before = None;
+        assert!(!watch.over().await, "it still stands");
+        rig.ran("git push", "t1", false, Some((false, "ok")));
+        assert!(watch.over().await, "answered, and the next prompt is there");
+        // One that doesn't say when it was could be this one's.
+        let text = std::fs::read_to_string(&rig.transcript).unwrap();
+        let text = text.replace("\"timestamp\"", "\"when\"");
+        std::fs::write(&rig.transcript, text).unwrap();
+        assert!(watch.over().await);
+    }
+
+    #[tokio::test]
+    async fn a_no_is_seen_however_much_was_written_after_it() {
+        let no = "The user doesn't want to proceed with this tool use.";
+        let rig = Rig::new().await;
+        rig.status("waiting", true);
+        let (_c, _) = rig.waiting(false).await;
+        let watch = rig.watch();
+        rig.ran("git push", "t1", false, Some((true, no)));
+        rig.ran(
+            "cat big",
+            "t2",
+            false,
+            Some((false, &"x".repeat(3_000_000))),
+        );
+        rig.status("busy", true);
+        let r = watch.confirmed(true, SETTLE * 8).await;
+        assert_eq!(error(&r), ANSWERED_FIRST);
     }
 
     /// Its prompt comes up in the session only a moment after the hook is done.

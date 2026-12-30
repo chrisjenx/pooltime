@@ -999,12 +999,13 @@ fn after_an_answer_that_is_unsure_nothing_says_that_none_counted() {
             r.has("It was answered already, maybe by you.") || r.has("You may have answered it.")
         );
     }
-    // On its way, with the box closed and open again meanwhile.
+    // With the box closed and open again while it was on its way.
     let mut r = Rig::asks(&bash("git push"), (100, 40));
     r.key(KeyCode::Down);
     let a = r.sent(KeyCode::Enter);
     r.key(KeyCode::Esc);
     r.key(KeyCode::Char(' '));
+    r.app.ask_answered(&a, "Cards", Outcome::Unsure, r.now);
     r.answers_with(&bash("git push"));
     r.gone("cards", |_| {});
     assert!(r.has("It was answered already, maybe by you."));
@@ -2173,6 +2174,9 @@ fn no_other_version_takes_over_before_it_is_known_what_came_of_an_answer() {
         r.key(KeyCode::Esc);
         r.now += Duration::from_secs(60);
         assert!(!r.app.peek && !r.may_restart(LONG_STILL), "on its way");
+        r.app.unreadable = true;
+        assert!(!r.may_restart(LONG_STILL), "on its way");
+        r.app.unreadable = false;
         (r, a)
     };
     // The line that says what came of it is over.
@@ -2184,12 +2188,19 @@ fn no_other_version_takes_over_before_it_is_known_what_came_of_an_answer() {
     let (mut r, a) = sent();
     came(&mut r, &a, Outcome::Taken);
     assert!(!r.may_restart(LONG_STILL));
+    // Never, where the server is a newer one whose list this version can't read.
+    r.app.unreadable = true;
+    assert!(r.may_restart(LONG_STILL));
+    r.app.unreadable = false;
     r.gone("cards", |_| {});
     assert!(r.may_restart(LONG_STILL));
     // Nobody knows: so for as long as it is there, also while its machine is away.
     let (mut r, a) = sent();
     came(&mut r, &a, Outcome::Unsure);
     assert!(!r.may_restart(LONG_STILL));
+    r.app.unreadable = true;
+    assert!(!r.may_restart(LONG_STILL));
+    r.app.unreadable = false;
     let mut away = r.app.snap.clone();
     away.sessions[0].offline_since = Some(NOW);
     r.app.set_snapshot(away);
@@ -2270,6 +2281,49 @@ fn after_a_change_of_version_everything_counts_as_unseen() {
     assert!(!r.app.peek);
 }
 
+#[test]
+fn a_prompt_is_not_offered_again_while_its_answer_is_on_its_way() {
+    let hook = bash("git push");
+    let sent = |snap| {
+        let mut r = Rig::of(snap, (100, 40));
+        r.app.ask_sync();
+        r.rests();
+        r.answers_with(&hook);
+        r.rest();
+        r.key(KeyCode::Tab);
+        let a = r.sent(KeyCode::Enter);
+        r.key(KeyCode::Esc);
+        r.key(KeyCode::Char(' '));
+        (r, a)
+    };
+    let (mut r, a) = sent(snap());
+    assert!(r.app.peek && r.app.ask.is_none(), "{}", r.screen());
+    // Nor after the answer to another.
+    r.key(KeyCode::Esc);
+    r.app.select(&RowId::Session("search".into()));
+    r.key(KeyCode::Char(' '));
+    r.answers_with(&hook);
+    r.rest();
+    r.key(KeyCode::Down);
+    let b = r.sent(KeyCode::Enter);
+    r.app.ask_answered(&b, "Search", Outcome::Taken, r.now);
+    assert_eq!(r.app.ask.as_ref().unwrap().session, "checkout");
+    // It didn't get there: it is offered again, and has to be read again.
+    r.key(KeyCode::Esc);
+    r.app.ask_answered(&a, "Cards", Outcome::Offline, r.now);
+    r.app.select(&RowId::Session("cards".into()));
+    r.key(KeyCode::Char(' '));
+    r.answers_with(&hook);
+    assert!(r.has("Cards wants to run a command") && r.picked().is_none());
+
+    // The session's next one is.
+    let mut two = snap();
+    two.sessions[0].info.prompt_hooks.push("p-second".into());
+    let (mut r, _) = sent(two);
+    let next = r.app.ask_wanted(r.now);
+    assert_eq!(next, Some(("cards".into(), "p-second".into())));
+}
+
 /// It left its worktree before the change of version: the box goes on to say where it is.
 #[test]
 fn where_a_session_was_seen_goes_over_to_the_next_version() {
@@ -2282,6 +2336,41 @@ fn where_a_session_was_seen_goes_over_to_the_next_version() {
     r.rests();
     r.answers_with(&bash("git push"));
     assert!(r.has("in ~/shop"), "{}", r.screen());
+}
+
+#[test]
+fn with_the_line_of_a_newer_version_all_of_the_box_is_on_the_screen() {
+    let (mut besides, mut insides) = (0, 0);
+    for w in [49, 100] {
+        for h in 5..60 {
+            let newer = |mut r: Rig| {
+                r.app.newer = Some(Newer::Reopen {
+                    version: "9.9.9".into(),
+                });
+                r.rest();
+                r
+            };
+            // Tab picks Allow only where all of the box was drawn.
+            let mut r = newer(beside(&bash("git push"), (w, h)));
+            if r.height() > 0 {
+                let screen = r.screen();
+                r.press(KeyCode::Tab);
+                assert!(r.picked().is_some(), "{w}x{h}\n{screen}");
+                besides += 1;
+            }
+            // And in the box nothing can be picked but there.
+            for hook in [bash("git push"), bash(&script())] {
+                let mut r = newer(Rig::asks(&hook, (w, h)));
+                if r.has("Deny") || r.has("Allow once") {
+                    let screen = r.screen();
+                    r.key(KeyCode::Up);
+                    assert!(r.picked().is_some(), "{w}x{h}\n{screen}");
+                    insides += 1;
+                }
+            }
+        }
+    }
+    assert!(besides > 0 && insides > 0);
 }
 
 /// The header has a line more when a newer version can't take over: that is the box's, not the list's.

@@ -341,6 +341,8 @@ pub struct CallRows {
 #[derive(Debug)]
 pub struct CallDone {
     pub id: String,
+    /// When its result was written, in ms, where the row says so.
+    pub at: Option<u64>,
     pub failed: bool,
     /// The result's text.
     pub text: String,
@@ -353,10 +355,10 @@ impl CallDone {
     }
 }
 
-/// The calls of `tool` with `input` in the transcript at `path`. Claude Code may write a call only
-/// once it is over.
-pub fn calls(path: &Path, tool: &str, input: &Value) -> Option<CallRows> {
-    let text = read_tail(path)?;
+/// The calls of `tool` with `input` in the end of the transcript at `path`: all since it was `since`
+/// bytes long, and some before. Claude Code may write a call only once it is over.
+pub fn calls(path: &Path, tool: &str, input: &Value, since: u64) -> Option<CallRows> {
+    let text = read_since(path, since)?;
     let mut open: Vec<String> = Vec::new();
     let mut done = Vec::new();
     for line in text.lines() {
@@ -383,6 +385,7 @@ pub fn calls(path: &Path, tool: &str, input: &Value) -> Option<CallRows> {
                     let text = said.and_then(Value::as_str).into_iter().chain(parts);
                     done.push(CallDone {
                         id: open.remove(at),
+                        at: written_at(&row),
                         failed: c.get("is_error").and_then(Value::as_bool) == Some(true),
                         text: text.collect(),
                     });
@@ -514,9 +517,14 @@ pub(crate) fn last_said(transcript: &Path) -> Vec<String> {
 }
 
 fn read_tail(path: &Path) -> Option<String> {
+    read_since(path, u64::MAX)
+}
+
+/// The end of the file at `path`, as it was when that was `since` bytes long, and all that came after.
+fn read_since(path: &Path, since: u64) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.seek(SeekFrom::End(0)).ok()?;
-    f.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+    f.seek(SeekFrom::Start(len.min(since).saturating_sub(TAIL_BYTES)))
         .ok()?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).ok()?;

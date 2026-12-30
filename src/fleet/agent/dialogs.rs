@@ -811,13 +811,14 @@ impl Asks {
 fn whose(hook: &Value, dirs: Vec<PathBuf>) -> Option<Asked> {
     let text = |k: &str| hook.get(k).and_then(Value::as_str);
     let transcript = Path::new(text("transcript_path")?).canonicalize().ok()?;
-    let dir = dirs.into_iter().find(|d| {
-        let projects = d.join("projects").canonicalize();
-        projects.is_ok_and(|p| transcript.starts_with(p))
+    let (dir, projects) = dirs.into_iter().find_map(|d| {
+        let projects = d.join("projects").canonicalize().ok()?;
+        transcript.starts_with(&projects).then_some((d, projects))
     })?;
     Some(Asked {
         session: peek::canonical_session(&dir, text("session_id")?)?,
         dir,
+        projects,
         transcript,
     })
 }

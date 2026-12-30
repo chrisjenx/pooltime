@@ -1554,7 +1554,7 @@ impl App {
         }
     }
 
-    /// Whether an answer to the prompt `id` is on its way.
+    /// Whether an answer to the prompt `id` is on its way: it is not offered again until that is told.
     fn ask_going(&self, id: &str) -> bool {
         self.ask_flying.contains(id)
     }
@@ -1613,7 +1613,8 @@ impl App {
             let s = self.selected_session().filter(|_| self.reply.is_empty());
             let its = |s: &&FleetSession| {
                 let id = &s.info.session_id;
-                queue.iter().find(|(q, _)| q == id).map(|(_, p)| p.clone())
+                let its = queue.iter().find(|(q, p)| q == id && !self.ask_going(p));
+                its.map(|(_, p)| p.clone())
             };
             self.ask = s.and_then(|s| Some(Ask::new(s, its(&s)?, None)));
         }
@@ -1673,7 +1674,8 @@ impl App {
     /// The prompt after the one in the box.
     fn ask_next(&self) -> Option<(String, String)> {
         let now = self.ask.as_ref().map(|a| a.id.as_str());
-        let queue = self.ask_queue();
+        let mut queue = self.ask_queue();
+        queue.retain(|(_, id)| !self.ask_going(id));
         let known = |id: &str| self.ask_known.iter().position(|k| k == id);
         let at = now.and_then(known);
         let after = (queue.iter()).find(|(_, id)| Some(id.as_str()) != now && known(id) > at);
@@ -1793,11 +1795,12 @@ impl App {
     }
 
     /// Whether no answer is out, nor one whose fate is open or that the list doesn't show yet: another
-    /// view in this one's place would know nothing of it.
+    /// view in this one's place would know nothing of it. A list that this version can't read never
+    /// shows it, so what is known to be over doesn't wait for that.
     pub(super) fn ask_told(&self) -> bool {
+        let over = |id: &String| self.ask_done.contains(id) && !self.unreadable;
         let mut waiting = (self.snap.sessions.iter()).flat_map(|s| &s.info.prompt_hooks);
-        self.ask_flying.is_empty()
-            && !waiting.any(|id| self.ask_done.contains(id) || self.ask_may_count(id))
+        self.ask_flying.is_empty() && !waiting.any(|id| over(id) || self.ask_may_count(id))
     }
 
     /// Whether there is one to go on to.
