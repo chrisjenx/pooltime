@@ -108,8 +108,12 @@ impl FleetState {
                         tracing::warn!(
                             old,
                             new,
-                            "a rename stays unfinished: the old name is in use again"
+                            "not all took the new name, and the old one is in use again"
                         );
+                        if live.is_ok() {
+                            // Nor at a later start, once that machine is gone.
+                            let _ = self.auth.rename_finished(&old, &new);
+                        }
                         continue;
                     }
                     self.registry().rename_machine(&old, &new, Instant::now());
@@ -472,6 +476,14 @@ mod tests {
         join(&st, "a");
         st.auth.revoke("a").unwrap();
         assert!(st.auth.former_names().unwrap().is_empty());
+        // Also when it got the name by a rename itself.
+        for m in ["c", "e"] {
+            join(&st, m);
+        }
+        st.rename_machine("c", "d").unwrap();
+        st.rename_machine("e", "c").unwrap();
+        st.auth.revoke("c").unwrap();
+        assert_eq!(st.auth.former_names().unwrap(), [""; 0]);
     }
 
     #[test]
@@ -485,6 +497,32 @@ mod tests {
         let only = |m: &str| st.sync.as_ref().unwrap().secrets_for(m).unwrap();
         assert!(only("mini-1").contains_key("ONLY_IT"));
         assert!(!only("mac-1").contains_key("ONLY_IT"));
+        // Nor once that machine has left.
+        st.auth.revoke("mini-1").unwrap();
+        drop(st);
+        let st = server(d.path());
+        let its = st.sync.as_ref().unwrap().secrets_for("mac-1").unwrap();
+        assert!(!its.contains_key("ONLY_IT"));
+    }
+
+    #[test]
+    fn a_rename_that_could_not_be_written_is_told_and_tried_again() {
+        let d = tempfile::tempdir().unwrap();
+        let (st, _) = known(d.path());
+        // A folder where the file goes: nothing can be written there.
+        let file = d.path().join("moves.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let left = st.rename_machine("mini-1", "mac-1").unwrap();
+        assert!(left.len() == 1 && left[0].contains("moves"), "{left:?}");
+        assert_eq!(st.moves().get("m1").unwrap().from, "mac-1");
+        let unfinished = st.auth.unfinished_renames().unwrap();
+        assert_eq!(unfinished, [("mini-1".to_owned(), "mac-1".to_owned())]);
+        std::fs::remove_dir(&file).unwrap();
+        st.finish_renames();
+        assert!(st.auth.unfinished_renames().unwrap().is_empty());
+        let kept = std::fs::read_to_string(&file).unwrap();
+        assert!(kept.contains("mac-1") && !kept.contains("mini-1"));
     }
 
     #[test]

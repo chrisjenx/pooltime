@@ -785,7 +785,7 @@ impl FleetAuth {
              WHERE EXISTS (SELECT 1 FROM tokens t WHERE t.name = r.new AND t.role = 'machine'
                            AND t.revoked_at IS NULL)
                AND NOT EXISTS (SELECT 1 FROM tokens t WHERE t.name = r.old AND t.role = 'machine'
-                               AND t.created_at >= r.at)",
+                               AND (t.created_at >= r.at OR t.revoked_at >= r.at))",
         )?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)

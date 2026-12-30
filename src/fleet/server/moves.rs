@@ -1273,27 +1273,16 @@ impl MoveStore {
         (self.moves.values()).any(|r| r.in_progress() && (r.from == machine || r.to == machine))
     }
 
-    /// Machine `old` is `new` now, in every record.
+    /// Machine `old` is `new` now, in every record. Written each time, so a run after one that
+    /// couldn't write does.
     pub fn rename_machine(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
-        let mut next = self.moves.clone();
-        let mut changed = false;
-        for r in next.values_mut() {
-            for name in [&mut r.from, &mut r.to]
-                .into_iter()
-                .chain(&mut r.not_checked)
-            {
-                if name == old {
-                    *name = new.to_owned();
-                    changed = true;
-                }
+        for r in self.moves.values_mut() {
+            let names = [&mut r.from, &mut r.to].into_iter();
+            for name in names.chain(&mut r.not_checked).filter(|n| *n == old) {
+                *name = new.to_owned();
             }
         }
-        if !changed {
-            return Ok(());
-        }
-        // Also when it can't be written: who holds a session goes by these.
-        self.moves.clone_from(&next);
-        self.write(next)
+        self.write(self.moves.clone())
     }
 
     /// Moves not yet ended.
