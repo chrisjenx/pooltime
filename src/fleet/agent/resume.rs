@@ -278,7 +278,8 @@ impl Restart {
     /// What the view and the app show of it (Unix ms `now`). `None`: nothing any more.
     pub fn result(&self, now: u64) -> Option<RestartResult> {
         // Sessions that were cut off later in this boot are news of their own.
-        let cut = self.sessions.iter().map(|r| r.up).max();
+        let news = |r: &&Resume| r.step != Step::Left || r.failed() || r.why == Some(Reason::Off);
+        let cut = self.sessions.iter().filter(news).map(|r| r.up).max();
         let cut = cut.filter(|up| *up > self.up);
         let at = cut.unwrap_or(self.up);
         let rebooted = self.rebooted && cut.is_none();
@@ -1272,9 +1273,12 @@ fn find(
             let answered = now_at.asks() && was::end_of(&t).0 == was::End::Model;
             f.was.what = if answered { What::Turn } else { now_at };
             f.was.needs = f.was.needs.filter(|_| f.was.what.asks());
-            f.down = f.down.max(before.at);
+            if gave_up.is_none() {
+                f.down = f.down.max(before.at);
+            }
         }
-        if told {
+        // One that was given up keeps both its times: they find its message again.
+        if told && gave_up.is_none() {
             // It has what was due until then.
             f.down = f.down.max(before.at);
         }

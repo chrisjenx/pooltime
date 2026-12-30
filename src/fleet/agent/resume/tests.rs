@@ -768,7 +768,9 @@ async fn one_given_up_stays_that_over_the_next_power_cut() {
     let r = m.agent();
     m.look(&r).await;
     // It is not said for another week after each restart.
-    assert_eq!(m.of("aa000024").unwrap().up, since);
+    let kept = m.of("aa000024").unwrap();
+    assert_eq!(kept.up, since);
+    assert!(kept.down <= kept.up);
     assert_eq!(r.r.result(&[]).unwrap().failed.len(), 1);
     r.r.reached();
     m.wait().await;
@@ -880,4 +882,11 @@ fn the_result_counts_what_had_something_to_go_on_with() {
     let r = again.result(later + HOUR).unwrap();
     assert_eq!((r.at, r.rebooted, r.down_ms), (later, false, None));
     assert_eq!((r.resumed, r.to_come, r.others), (1, 1, 0));
+
+    // One that only waits for its answer, which can still be given, takes nothing from the reboot.
+    let mut asks = one(Step::Left, Some(Reason::Answerable));
+    (asks.up, asks.rebooted) = (up + HOUR, false);
+    let r = of(vec![one(Step::Resumed, None), asks]);
+    let r = r.result(up + 2 * HOUR).unwrap();
+    assert_eq!((r.at, r.rebooted, r.resumed), (up, true, 1));
 }
