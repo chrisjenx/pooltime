@@ -16,7 +16,8 @@ asks note R TEXT        a line in its history
 asks pass R STAGE --by session --proof TEXT
 asks check [R]          runs the approved checks
 asks try CHECK URL ..   runs a check before it is approved; changes nothing
-asks pass R STAGE --by owner --said WORDS     they said yes already: their exact words; pressed or typed under a question of yours: --answer Q22
+asks pass R STAGE --by owner --said WORDS     they said yes already: their exact words; pressed or typed under a question of yours, or of the session
+                        that has (or had) R: --answer Q22
 asks question TEXT --show FILE or --links URL,.. [--options "A|B|C"] [--pick 1] [--why TEXT] [--for R]
                         FILE: [{"session","path","caption","said"?}], from `sessions pictures NAME`: what they need to see to answer.
                         Nothing to see at all: --nothing-to-see WHY. A session only wants to know: --from NAME; needs it their own yes, it asks itself
@@ -134,11 +135,15 @@ def brief(store, data, asked, rows):
 
 
 def main():
+    command, args = (sys.argv[1:2] or ["help"])[0], sys.argv[2:]
+    # Before anything runs: some commands act without any argument. In a note's own words it is only a word.
+    if {"--help", "-h"} & set(args if command != "note" or len(args) < 3 else []):
+        print(HELP)
+        return
     folder = os.environ.get("ASKS_DIR")
     if not folder:
         sys.exit("ASKS_DIR is not set")
     store = Store(folder)
-    command, args = (sys.argv[1:2] or ["help"])[0], sys.argv[2:]
     plain, named = options(args) if command != "note" else (args, {})
 
     def file():
@@ -367,5 +372,7 @@ try:
     main()
 except Refused as why:
     sys.exit(str(why))
-except (IndexError, ValueError, OSError) as why:
+except IndexError:
+    sys.exit(f"Something is missing in that line.\n{HELP}")
+except (ValueError, OSError) as why:
     sys.exit(f"{why}\n{HELP}")

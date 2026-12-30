@@ -1,8 +1,9 @@
 import json, os, subprocess, sys, tempfile, time, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "plugin", "lib"))
-from store import Refused, Store  # noqa: E402
+from store import GONE, Refused, Store  # noqa: E402
 
 ASKS = os.path.join(HERE, "..", "plugin", "bin", "asks")
 STAGES = [{"name": "asked", "group": "waiting"}, {"name": "main", "group": "moving", "check": "slow"},
@@ -156,6 +157,122 @@ esac
         passed = self.s.find(self.s.list(), rid)["passed"]["main"]
         self.assertEqual(passed["by"], "owner")
         self.assertIn("A, pickup", passed["proof"])
+
+    def at(self, when):
+        return mock.patch("store.now", return_value=when)
+
+    def its(self, rid, *names):
+        def apply(data):
+            r = self.s.find(data, rid)
+            r["who"] = list(names)
+            return r
+        self.s.change("set", apply)
+
+    def pressed_in_a_session(self):
+        """R1 is a session's when it asks, the owner presses its first option there, and the session is taken off R1 afterwards."""
+        self.s.change("stages", lambda d: d.update(stages=[{"name": "asked", "group": "waiting"}, {"name": "look", "group": "yours"}]) or [])
+        with self.at(1000):
+            rid = self.one()
+            self.its(rid, "cart")
+        with self.at(2000):
+            qid, _ = self.s.ask("Merge the cart?", ["Yes, merge A (Recommended)", "Change something in A"], pick=1, who="cart", key="1:d:0")
+        return rid, qid
+
+    def passed_look(self, rid):
+        passed = self.s.find(self.s.list(), rid)["passed"]
+        self.s.undone(rid, "look", "for the next try") if passed else None
+        return passed.get("look")
+
+    def test_what_the_owner_pressed_in_the_session_of_a_request_counts(self):
+        rid, qid = self.pressed_in_a_session()
+        self.s.answered(qid, "Yes, merge A (Recommended)")
+        for gone in (False, True):  # the session has it still; it had it when it asked
+            if gone:
+                with self.at(3000):
+                    self.its(rid)
+            self.s.owner_answered(rid, "look", qid)
+            self.assertIn('you: "Yes, merge A', self.passed_look(rid)["proof"])
+            for words in ("Yes, merge A (Recommended)", "yes, merge a", f"{qid}: 1", f"{qid}: Yes, merge A"):
+                self.s.owner_said(rid, "look", words)
+                self.assertEqual(self.passed_look(rid)["by"], "owner", words)
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        for how in (["--said", f"{qid}: 1"], ["--said", "Yes, merge A (Recommended)", "--answer", qid]):
+            done = subprocess.run([ASKS, "pass", rid, "look", "--by", "owner", *how], env=env, capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            self.assertTrue(self.passed_look(rid))
+
+    def test_an_answer_read_from_the_sessions_dialog_counts(self):
+        rid, qid = self.pressed_in_a_session()
+        self.s.write("questions.json", [{**q, "open": False, "settled": GONE, "answer": "Yes, merge A (Recommended)", "answered_at": 2500} for q in self.s.read("questions.json", [])])
+        self.s.owner_said(rid, "look", "Yes, merge A")
+        self.assertTrue(self.passed_look(rid))
+
+    def refused(self, rid, qid):
+        for words in ("Yes, merge A (Recommended)", f"{qid}: 1"):
+            with self.assertRaisesRegex(Refused, "no such words"):
+                self.s.owner_said(rid, "look", words)
+        with self.assertRaises(Refused):
+            self.s.owner_answered(rid, "look", qid)
+        self.assertIsNone(self.passed_look(rid))
+
+    def test_only_an_answer_of_the_owners_counts(self):
+        rid, qid = self.pressed_in_a_session()
+        self.refused(rid, qid)  # open, with a pick of the assistant's
+        self.s.press(f"{qid}: 1")
+        self.refused(rid, qid)  # pressed, not recorded yet
+        self.s.hold(qid, "Yes, merge A (Recommended)")
+        self.refused(rid, qid)  # kept, not with its session yet
+        self.s.write("questions.json", [{**q, "open": False, "held": None, "settled": "Overtaken", "answered_at": 2500} for q in self.s.read("questions.json", [])])
+        self.refused(rid, qid)  # the assistant settled it
+        self.s.write("rules.json", [{"id": "L1", "text": "Merge"}])
+        self.s.decide("Merge the cart?", "Yes, merge A (Recommended)", "L1", "a rule")
+        self.refused(rid, qid)  # the assistant decided it
+
+    def test_only_the_option_they_pressed_counts(self):
+        rid, qid = self.pressed_in_a_session()
+        self.s.answered(qid, "Change something in A")
+        for words in ("Yes, merge A", f"{qid}: 1", f"{qid}: 7", "Q9: 2", "something in A", "2", ""):
+            with self.assertRaisesRegex(Refused, "no such words", msg=words):
+                self.s.owner_said(rid, "look", words)
+
+    def test_only_for_the_request_of_the_session_that_asked(self):
+        rid, qid = self.pressed_in_a_session()
+        self.s.answered(qid, "Yes, merge A (Recommended)")
+        with self.at(1500):
+            other = self.s.change("added", lambda d: self.s.new(d, {"title": "Other", "words": "other", "own": True}))["id"]
+            self.its(other, "cart")
+            self.its(other, "search")  # taken off before it asked
+        self.refused(other, qid)
+        with self.at(3000):
+            self.its(other, "cart")
+            self.its(other)  # got it only after it asked, and lost it
+        self.refused(other, qid)
+        with self.at(2000):
+            own, _ = self.s.ask("Merge the search?", ["Yes, merge B", "No"], who="assistant")
+        self.s.answered(own, "Yes, merge B")
+        with self.assertRaisesRegex(Refused, "no such words"):
+            self.s.owner_said(rid, "look", "Yes, merge B")
+        with self.assertRaisesRegex(Refused, "was not asked about"):
+            self.s.owner_answered(rid, "look", own)
+
+    def test_help_says_how_a_command_is_used_and_does_nothing(self):
+        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        rid = self.one()
+        self.s.ask("Install it?", ["Yes", "No"])
+        read = lambda: {f: open(self.s.path(f), "rb").read() for f in os.listdir(self.tmp.name) if os.path.isfile(self.s.path(f))}  # noqa: E731
+        before = read()
+        for command in ("show", "cards", "sort", "add", "set", "note", "pass", "check", "try", "ready", "show-with", "question", "learned", "rule", "decide", "pick",
+                        "settle", "reopen", "same", "close", "propose", "press", "turn", "shut", "fewer", "anew", "copied", "pane", "rebuild", "help"):
+            for args in (["--help"], ["-h"], [rid, "--help"]):
+                done = subprocess.run([ASKS, command, *args], env=env, capture_output=True, text=True)
+                self.assertEqual((done.returncode, done.stderr), (0, ""), (command, args))
+                self.assertIn("asks decide TEXT --answer A", done.stdout, (command, args))
+        self.assertEqual(read(), before)
+        bare = subprocess.run([ASKS, "decide"], env=env, capture_output=True, text=True)
+        self.assertNotIn("index out of range", bare.stderr)
+        self.assertIn("asks decide TEXT", bare.stderr)
+        subprocess.run([ASKS, "note", rid, "the", "--help", "page", "is", "short"], env=env, check=True)
+        self.assertEqual(self.s.lines("history.jsonl")[-1]["text"], "the --help page is short")
 
     def test_sort_refuses_words_not_in_message(self):
         mid, _ = self.s.hear("make it blue")

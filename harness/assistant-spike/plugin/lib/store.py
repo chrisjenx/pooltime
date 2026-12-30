@@ -334,10 +334,13 @@ class Store:
         return self.passed(rid, stage, "session", proof)
 
     def owner_said(self, rid, stage, words):
-        """A stage the owner passed in their own words. They have to be there, in something they typed."""
+        """A stage the owner passed in their own words. They have to be there, in something they typed, or be what they answered the session that has the request."""
         said = squash(words)
         where = next((m for m in reversed(self.messages()) if said and said in squash(m["text"]) and not m["source"].startswith("start of ")), None)
         if not where:
+            answered = self.answered_to_its_session(self.find(self.list(), rid), said)
+            if answered:
+                return self.owner_answered(rid, stage, answered["id"])
             raise Refused(f"The owner typed no such words: {words!r}. Quote them exactly, or ask.")
         place = "" if where["source"] == "owner" else f", in {where['source'].removeprefix('worker ')}"
         return self.passed(rid, stage, "owner", f'you: "{words[:90]}" ({time.strftime("%-d %b", time.localtime(where["at"]))}{place})')
@@ -348,9 +351,35 @@ class Store:
         if not q or not q.get("answer"):
             raise Refused(f"{qid} has no answer of the owner's.")
         request = self.find(self.list(), rid)
-        if request["id"] not in about(q) and q["who"] not in request["who"]:
+        if request["id"] not in about(q) and not self.of_its_session(q, request):
             raise Refused(f"{q['id']} was not asked about {request['id']}.")
         return self.passed(rid, stage, "owner", f'you: "{q["answer"][:60]}" to "{q["text"][:50]}" ({time.strftime("%-d %b", time.localtime(q["answered_at"]))})')
+
+    def of_its_session(self, q, request):
+        """Whether the session that asked has the request, or had it when it asked: one that has done its job is taken off."""
+        if q["who"] == "assistant":
+            return False
+        if q["who"] in request["who"]:
+            return True
+        then = [h["request"] for h in self.lines("history.jsonl") if (h.get("request") or {}).get("id") == request["id"] and h["at"] <= q["at"]]
+        return bool(then) and q["who"] in then[-1]["who"]
+
+    def answered_to_its_session(self, request, said):
+        """The latest question of the request's session whose recorded answer these words are: the answer whole, or as `Q7: 1`."""
+        def plain(text):
+            return squash(re.sub(r"\(recommended\)", "", text, flags=re.I)).strip(" .")
+
+        named = re.fullmatch(r"(q\d+) ?: ?(.+)", said)
+        for q in reversed(self.read("questions.json", [])):
+            answer, words = q.get("answer"), said
+            if not answer or named and q["id"].lower() != named[1] or not self.of_its_session(q, request):
+                continue
+            if named:
+                number = int(named[2]) if re.fullmatch("[1-9]", named[2]) else 0
+                words = q["options"][number - 1] if 0 < number <= len(q["options"]) else named[2]
+            if plain(words) and plain(words) == plain(answer):
+                return q
+        return None
 
     def owner_there(self, name):
         """When the owner last wrote in that session themselves, if that was in the last four hours: it isn't cleaned up under them."""
