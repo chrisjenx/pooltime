@@ -299,7 +299,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (name the folder it uses with `--claude-config-dir` too) |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
-| `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
+| `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (one with too little memory for builds). [Light sessions](#a-light-machine) go to a light machine while it has room; sessions that build stay off it. See [Placement](#placement-and-resources) |
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
 | `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
@@ -515,6 +515,7 @@ merged_settle_minutes = 30        # a finished session whose PR merged loses its
 gh = true                         # ask gh whether a PR merged at exactly the worktree's HEAD
 interval_minutes = 30             # how often the cleanup runs
 build_output = true               # delete target/ and build/ of merged, clean, idle worktrees
+build_output_hours = 0            # ... of the others too, once nothing wrote to them this long (0: off)
 builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Safe worktree auto-clean)
 keep_free_percent = 50            # with less of the disk free, old builds and caches go (0: off)
 old_days = 3                      # ... once nothing wrote to them this long (at least 1)
@@ -1170,8 +1171,9 @@ When a machine goes offline (it restarts, sleeps or loses the network), its sess
 list, under **Offline** at the bottom, as it last reported them: `mini-1 offline for 12m ·
 reconnects when it is back`. They don't count toward the header's totals. Opening one waits:
 the status line says so until the session opens by itself once its machine lists it again.
-`Esc`, opening or starting another session, or 10 minutes without the machine stop the wait. Replies, stop, remove, pin, rename and moves are refused with the machine's name
-rather than sent. In the view running on that machine itself, which is plainly on, only
+`Esc`, opening or starting another session, or 10 minutes without the machine stop the wait. Replies, stop, pin, rename and moves are refused with the machine's name
+rather than sent. Remove takes the session off the list at once, and the status line says that it
+is removed on its machine once that is back ([below](#removing-a-session-that-cant-be-reached)). In the view running on that machine itself, which is plainly on, only
 its agent is away: the top of the list says `this machine's agent is not connected · run pooltime agent
 doctor`, its rows `agent not connected for 12m`, and refusals name the agent. The phone app lists them the same way and marks the session's own screen.
 
@@ -1185,6 +1187,18 @@ comes back, and at least every 10 minutes. After a restart such a machine stays 
 saved sessions, until its agent sends a full report (within about 10 seconds of reconnecting),
 and nothing is sent to it before then. In the snapshot they are `offline_sessions`, each with
 `offline_since` (Unix ms), apart from `sessions`, so older views and apps simply don't show them.
+
+#### Removing a session that can't be reached
+
+`POST /fleet/v1/sessions/{id}/remove` (Remove in the view, `pooltime view remove`) also takes a session
+whose machine is offline, or one that a move has not started on its new machine yet; the snapshot's
+`server_capabilities` then has `remove_away`. The session leaves the list at once, and the answer's
+`note` says why it waits. The server keeps it in `removals.json` beside `fleet.db` and removes the
+session (`claude rm`) as soon as its machine lists it again. It is listed again instead when it
+went on in the meantime (its state is another, or it finished anew), when `claude rm` refuses
+(its worktree has commits on no remote; removing it again then says so), or when its machine only
+comes back after 30 days. `fleet_remove` does not do this: it only
+removes sessions on machines that are online.
 
 ### Opening a session
 
@@ -2465,9 +2479,11 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    pooltime's remove) or claims its row back; the owner gets one "Old copy kept" push (held like
    the others while you are at a view); and the server keeps the move's record for as long as the
    copy is there, with the session's newest move (which names the machine holding it, so a later
-   move on keeps its place). A move back to that machine is refused until it is gone. Once the job
-   is removed by hand, the source's next report says so ("old copy removed from
-   <machine>"), the marker goes, and the record is forgotten a week later like any other. The server
+   move on keeps its place). The old copy never shows as the session: once that has run on its new
+   machine, it leaves the list when it is removed there. A move back to that machine is refused
+   until it is gone. Once the job is removed by hand, the source's next report says so ("old copy
+   removed from <machine>"), the marker goes, and the record is forgotten a week later like any
+   other. The server
    also lets go of the copy when the source reports without that move any more (its agent's state
    was wiped) or leaves the fleet (its token revoked).
 
@@ -4744,7 +4760,7 @@ server's `config.toml`, by repo name or GitHub project:
 [fleet.weights]
 "mobile-app" = "heavy"            # 3
 "acme/route-planner" = "medium"      # 2 (a project without a weight is medium)
-pooltime = "light"                # 1; a number (above 0, at most 10) works too
+handbook = "light"                # 1; a number (above 0, at most 10) works too
 ```
 
 or with `pooltime server weights --set mobile-app=heavy` (`--clear NAME` removes one). A running
@@ -4775,12 +4791,13 @@ The lowest score wins, equal scores take turns, after these rules:
 - **Memory pressure:** a machine under memory pressure (macOS' memory pressure level is warn or
   critical; Linux PSI `/proc/pressure/memory` `some avg10` over 10) is skipped unless every
   candidate is.
-- **Heavy projects** (weight 3 or more) skip `light` machines while a `heavy` machine has room
-  (busy weight within its capacity, no memory pressure). With none, light machines compete with
-  +0.5.
-- **Light projects** (weight 1 or less) take 0.5 off a `light` machine that has room, so the laptop
-  takes short, light work while it can; a mini still wins when the laptop is full or short of memory.
-- **Medium projects:** the least loaded machine.
+- **Light sessions** (automated ones, assistants, and those started as such) go to a
+  [light machine](#a-light-machine) while one has room (busy weight within its capacity, no memory
+  pressure), whatever their project weighs, and then to another machine with room.
+- **Sessions that build** (of a medium or heavy project, or started as such) go to a `light`
+  machine only when no `heavy` one can take them, however busy those are. This comes before the
+  memory pressure rule.
+- **Light projects** (weight 1 or less) take 0.5 off a `light` machine that has room.
 
 **A machine doesn't need the repo.** Every online machine that can clone it (from the GitHub project
 another machine's copy comes from; a project no machine has is only cloned on a machine or location
@@ -4794,12 +4811,13 @@ There is no queue: when every machine is over capacity, the session still starts
 one, with a warning. A machine asked for (`@machine`, a machine picked in the app, or `Ctrl+O` for
 a repo it has) is always used when it is online, has the repo or can clone it, and can start sessions, with the same warning when it
 is over capacity or short of memory. `@remote` / `@local` keeps the machines at that location and
-applies the rules above among them (rule `location`).
+applies the rules above among them (rule `location`, or `light_preferred` for a light session on a
+light machine).
 
 **Why it went there.** Every placement says why, with the numbers it decided on:
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
-least loaded remote (or local) machine for `@remote` / `@local`, heavy project kept off the light
-machines, light project on a light machine, all busy: least bad, all short of memory: least bad,
+least loaded remote (or local) machine for `@remote` / `@local`, kept off the light
+machines, light session on a light machine, all busy: least bad, all short of memory: least bad,
 asked for, the only machine that can take it, no remote (or local) machine can take it). The view's status
 line shows it after a start, the phone app after a start and in the session's details, and the
 dispatch answer carries it (`placement`), as do rows of sessions the server placed lately.
@@ -4818,6 +4836,39 @@ pooltime server weights --apply web         # take the suggestion for web
 
 The phone app lists them under Settings → Project weights, with Apply for an admin view (it
 writes `[fleet.weights]` in the server's `config.toml`, the one in its `POOLTIME_HOME`).
+
+### A light machine
+
+A machine with little memory (a 16 GB Mac, say) can carry many sessions that watch, pass work on or
+run on a schedule, but no builds. Give it the role `light`, on the machine:
+
+```sh
+pooltime agent set --role light --location remote --capacity 16
+pooltime agent mcp use on      # the fleet's MCP sign-ins: a light machine leaves them out by default
+```
+
+and restart its agent. For the fleet's [Bitwarden login](secrets.md), which a light machine doesn't
+take by default either, set `fleet_login = true` under `[secrets]` in its `agent.toml`.
+
+- **Set the capacity yourself.** Each automated session and assistant counts 1 there, and only while it works or waits for
+  input. The
+  capacity taken from the hardware is meant for builds and is 1 on a 16 GB machine, so it would
+  be full at once. A session's process takes about 0.3 GB: 16 suits 16 GB.
+- **Which sessions are light:** those tagged [automated](#automated-sessions-fleet_tag), a project's
+  assistant (a session whose live [board](#a-sessions-board) names sessions it looks after), and any
+  started with `work: "light"` (`fleet_start`). An assistant has no board before it runs: start it
+  with `work: "light"`. That only picks the machine: a session that is neither tagged nor keeps a board
+  counts there as its project does once it runs.
+- **They go there while it has room.** When it is full, short of memory or down, they start on
+  another machine; with every machine full, on the least bad one. Those already running stay where they are; one on a machine
+  that went down is not started again elsewhere.
+- **A light session that has to build** does that on a building machine: it moves there
+  (`fleet_move` with `work: "build"` and no `to`) or starts a session for it (`fleet_start` with
+  `work: "build"`, which also goes for an automated session that will build from the start).
+  Sessions on a light machine are told so in the fleet tools' instructions.
+- **Nothing is refused.** A session you send there by name starts there, and one that builds does
+  too when no building machine is up. A [light project](#placement-and-resources) (weight 1) still
+  prefers it: give a small project that compiles the weight `medium`.
 
 ### What uses a machine
 
@@ -5169,6 +5220,18 @@ no git checkout anywhere inside, and nothing written in the last hour. Just befo
 the agent lists sessions and processes again and re-reads git; any doubt keeps the folders. Its
 sources stay until the worktree's own rule removes it.
 
+With `build_output_hours` set (0, the default, leaves this off), such folders also go from a worktree whose
+work hasn't landed, or that has changes, once nothing wrote to anything in them for that many hours. As that work
+isn't finished, only what is sure to be build output goes: `target/` beside a `Cargo.toml`, `pom.xml` or
+`build.sbt`, `build/` beside a Gradle build or settings file, a `CMakeLists.txt` or a `package.json`, with nothing in it that would
+keep a worktree (a repo with work of its own or a `.env`, at any depth, as above). A session
+that only sits there doesn't keep them, even one that waits for you, as Claude Code's own processes stay in a
+worktree for days: it builds again when it goes on. They stay while any other program works in the worktree or
+names it, a file in them is open, a session that works there wrote to its conversation in the last 3 hours, the
+worktree is locked by hand, or by a move that left something there which didn't go along (a lock that names no
+process), or any of that can't be told. The folder is first
+renamed into the worktree's own git folder, so a session that goes on meanwhile finds all of its build or none.
+
 **Caches:** the entries of a cache folder that were written to least recently (by the newest time
 inside each, a few levels deep) go while it is over its cap (never `/`, the home folder or a parent
 of it, never through a symlink). A cache is left alone for the pass while the tool that fills it
@@ -5229,6 +5292,7 @@ fleet server (`disk_use` in the machine's resources). The machines screen and th
 while less than half of the disk is free.
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
+2 minutes after a session moved to the machine or away from it (with 10 minutes between two passes),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of
 the volume). `[cleanup] enabled = false` turns it off. To see what it would do, or to run it once
 now:
@@ -6788,7 +6852,8 @@ a call to one answers with that pointer.
   new, different or separate session you mean this, and that a subagent, subworker or background
   agent is one inside the session you are talking to. `prompt` is required, and `project` or `folder: true`; `name`,
   `machine`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`), `automated` and
-  `started_by` are optional (the last two: [Automated sessions](#automated-sessions-fleet_tag)).
+  `started_by` are optional (the last two: [Automated sessions](#automated-sessions-fleet_tag)), and so is
+  `work`, `light` or `build`, for the machine picked ([A light machine](#a-light-machine)).
   Without `model` or `effort` the session runs on the profile's. `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
@@ -6894,8 +6959,9 @@ The caller hears one of these:
 
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 
-- `fleet_move { to, session }`: moves a session in the same profile to `to` (a machine,
-  `@remote` or `@local`; left out, the machine the fleet picks by load), exactly as
+- `fleet_move { to, session, work }`: moves a session in the same profile to `to` (a machine,
+  `@remote` or `@local`; left out, the machine the fleet picks by load, and by `work`, `light` or `build`:
+  [A light machine](#a-light-machine)), exactly as
   `pooltime fleet move` without `--force`
   ([Moving a session](#moving-a-session)). `session` is its id (or another it goes by), job id or
   exact name; a session moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when

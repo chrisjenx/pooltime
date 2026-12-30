@@ -248,14 +248,6 @@ pub fn is_ask(text: &str) -> bool {
     text.trim_start().starts_with(LEAD)
 }
 
-/// What the assistant's message `text` asks for; `None` for any other text.
-pub fn asked_for(text: &str) -> Option<Vec<Missing>> {
-    is_ask(text).then(|| {
-        let named = Missing::ALL.into_iter();
-        named.filter(|m| text.contains(m.asks())).collect()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,7 +268,6 @@ mod tests {
             for k in Missing::ALL {
                 assert_eq!(m.contains(k.asks()), missing.contains(&k), "{k:?}: {m}");
             }
-            assert_eq!(asked_for(&m), Some(missing.clone()));
             // The same text whatever order the judge named them in.
             let back: Vec<Missing> = missing.iter().rev().copied().collect();
             assert_eq!(message(&back).unwrap(), m);
@@ -293,7 +284,6 @@ mod tests {
         );
         assert_eq!(short(&[Tested]), "proof of testing");
         assert_eq!(short(&[Picture, Why]), "2 things");
-        assert_eq!(asked_for("a picture"), None);
         #[derive(Deserialize)]
         struct V {
             #[serde(default, deserialize_with = "known")]

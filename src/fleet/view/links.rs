@@ -131,8 +131,6 @@ pub struct Links {
 struct LinksInner {
     how: How,
     slots: Mutex<Slots>,
-    /// The pages of the view's own ([`Links::page`]), the newest last.
-    pages: Mutex<Vec<(u64, String)>>,
     /// When a browser last asked for a file.
     served: Mutex<Option<Instant>>,
     /// How many listeners were started (the tests count them).
@@ -195,11 +193,6 @@ pub fn serve(client: Client) -> std::io::Result<Links> {
     Ok(Links::with(How::Serve { client, rt }))
 }
 
-/// Where a session's base has the view's own pages: no absolute path of a machine is so called.
-const PAGE: &str = "~pooltime-page/";
-/// How many of those are kept.
-const MAX_PAGES: usize = 32;
-
 /// Most bytes asked of a machine at once, for a part of a file a browser asked for
 /// (under the agent's own cap per part).
 const PART: u64 = 4 << 20;
@@ -210,7 +203,6 @@ impl Links {
             inner: Arc::new(LinksInner {
                 how,
                 slots: Mutex::new(Slots::default()),
-                pages: Mutex::default(),
                 served: Mutex::default(),
                 #[cfg(test)]
                 listens: Default::default(),
@@ -241,23 +233,6 @@ impl Links {
             base: Some(self.base(machine, session)?),
             cwd: cwd.to_owned(),
         })
-    }
-
-    /// Serve a page of the view's own among `session`'s files, which it shows: `html` makes it
-    /// from their links' base. Its address; none when the listener could not start.
-    pub fn page(
-        &self,
-        machine: &str,
-        session: &str,
-        html: impl FnOnce(&str) -> String,
-    ) -> Option<String> {
-        let base = self.base(machine, session)?;
-        let mut pages = self.inner.pages.lock().ok()?;
-        let n = pages.last().map_or(1, |(n, _)| n + 1);
-        pages.push((n, html(&base)));
-        let old = pages.len().saturating_sub(MAX_PAGES);
-        pages.drain(..old);
-        Some(format!("{base}/{PAGE}{n}"))
     }
 
     /// The links' base for `session` (`-` for none) on `machine`,
@@ -644,27 +619,6 @@ async fn fetch(
     // A page in use keeps its listener open.
     if let Some(links) = origin.links.upgrade() {
         links.touch(&machine, &session, Instant::now());
-        if let Some(n) = path.strip_prefix(PAGE) {
-            let pages = links.pages.lock();
-            let page = pages.ok().and_then(|p| {
-                let own = p.iter().find(|(k, _)| n.parse() == Ok(*k));
-                own.map(|(_, html)| html.clone())
-            });
-            return match page {
-                Some(html) => (
-                    file_headers("text/html; charset=utf-8"),
-                    // Only the session's files are shown in it, and nothing runs.
-                    [(
-                        header::CONTENT_SECURITY_POLICY,
-                        "default-src 'none'; img-src 'self'; frame-src 'self'; \
-                         style-src 'unsafe-inline'",
-                    )],
-                    html,
-                )
-                    .into_response(),
-                None => StatusCode::NOT_FOUND.into_response(),
-            };
-        }
     }
     // The first page opened here clears what an earlier listener on this port (an earlier view
     // run, or a closed session's) left in the browser's storage for it. Cookies are per host,

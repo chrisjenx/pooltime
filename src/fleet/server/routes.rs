@@ -650,6 +650,7 @@ async fn report(
     state.bump();
     // Every report, even one listing none: a kept old copy no longer listed is gone.
     state.feed_moves(&p.name, moves);
+    state.settle_removals(&machine, Instant::now());
     state.sample_weights(&p.name);
     let automated = state.registry().automated_on(&p.name);
     // The report is recorded either way: an assistant answer that can't be made is left out.
@@ -942,6 +943,10 @@ pub(crate) struct StartRequest {
     /// `claude --bg --effort`; only machines listing [`capability::SESSION_MODEL`] take it.
     #[serde(default)]
     pub(crate) effort: Option<String>,
+    /// What it will do (`light` or `build`); absent: `light` for an automated one, else as its
+    /// project's weight says.
+    #[serde(default)]
+    pub(crate) work: Option<super::placement::Work>,
 }
 
 /// Who asks for a new session, which decides where it may go.
@@ -1028,6 +1033,10 @@ pub(crate) async fn start_session(
         super::placement::Target::Auto => state.registry().default_target(),
         named => named,
     };
+    let work = req.work.unwrap_or(match origin {
+        StartOrigin::Fleet { automated: true } => super::placement::Work::Light,
+        _ => super::placement::Work::ByProject,
+    });
     let named = matches!(target, super::placement::Target::Machine(_));
     let repo = if req.folder {
         super::placement::FOLDER
@@ -1071,7 +1080,7 @@ pub(crate) async fn start_session(
             let mut reg = state.registry();
             let now = Instant::now();
             let usable = |r: &MachineReport| allowed(r) && (failed.is_none() || has_repo(r));
-            let placed = match reg.place_among(repo, target, &needs, now, &usable) {
+            let placed = match reg.place_among(repo, target, work, &needs, now, &usable) {
                 Ok(p) => p,
                 Err(e) => return failed.ok_or_else(|| e.into()),
             };
@@ -1406,6 +1415,29 @@ async fn move_pin(
     })
 }
 
+/// The answer to the removal of a session that can't be reached: the server does it later.
+fn remove_later(
+    session_id: &str,
+    done: anyhow::Result<(String, String)>,
+) -> Result<CommandOutcome, ApiError> {
+    let (machine, note) = done.map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the removal couldn't be saved: {e:#}"),
+        )
+    })?;
+    Ok(CommandOutcome {
+        machine,
+        result: CommandResult {
+            ok: true,
+            session_id: Some(session_id.to_owned()),
+            note: Some(note),
+            ..CommandResult::default()
+        },
+        placement: None,
+    })
+}
+
 async fn session_action(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -1435,6 +1467,11 @@ async fn session_action(
     }
     if action == "news" {
         return see_news(&state, &session_id, &body).await.map(Json);
+    }
+    if action == "remove" {
+        if let Some(done) = state.remove_unreachable(&session_id, Instant::now()) {
+            return remove_later(&session_id, done).map(Json);
+        }
     }
     if action == "pin_order" {
         return move_pin(&state, &session_id, &body).await.map(Json);

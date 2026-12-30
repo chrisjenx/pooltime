@@ -60,8 +60,8 @@ pub struct AgentConfig {
     /// unset; any other value is an explicit capacity ([`AgentConfig::capacity_for`]).
     #[serde(default = "default_max_sessions")]
     pub max_sessions: u32,
-    /// `heavy` (the default: a desktop or mini) or `light` (a laptop: placement keeps heavy
-    /// projects off it while a heavy machine has room).
+    /// `heavy` (the default: a desktop or mini) or `light` (too little memory for builds:
+    /// placement sends light sessions there and keeps those that build off it).
     #[serde(default, skip_serializing_if = "is_heavy")]
     pub role: crate::fleet::proto::MachineRole,
     /// `local` (the machine the owner works at: a laptop) or `remote`. Unset is not written and
@@ -171,6 +171,9 @@ pub struct CleanupConfig {
     /// Delete the build output (untracked, git-ignored `target/` and `build/` folders) of
     /// merged worktrees at once, without the idle wait; the source stays.
     pub build_output: bool,
+    /// Build output nothing wrote to for this many hours goes, merged or not
+    /// ([`super::cleanup::idle_builds`]). 0 (the default) turns it off.
+    pub build_output_hours: u64,
     /// Trim the usual build caches when they exist: Xcode DerivedData (40 GB), Gradle's build
     /// cache and transforms (20 GB each), cargo's registry cache (10 GB).
     pub builtin_caches: bool,
@@ -249,6 +252,7 @@ impl Default for CleanupConfig {
             interval_minutes: 30,
             caches: Vec::new(),
             build_output: true,
+            build_output_hours: 0,
             builtin_caches: true,
             keep_free_percent: 50,
             old_days: 3,

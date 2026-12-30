@@ -373,9 +373,9 @@ pub struct UsageGroup {
     pub warning: Option<String>,
 }
 
-/// What a machine is for: placement keeps heavy projects off `light` machines (a laptop) while
-/// a `heavy` one (a desktop or mini) has room, and prefers a `light` one with room for light
-/// projects. An older agent, or an unknown role, is `heavy`.
+/// What a machine is for: placement keeps sessions that build off `light` machines (little memory)
+/// while a `heavy` one (a desktop or mini) can take them, and sends light sessions and projects
+/// to a `light` one with room. An older agent, or an unknown role, is `heavy`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineRole {
@@ -1368,7 +1368,7 @@ pub struct MachineReport {
     /// The Claude Code profiles the agent serves, the default first. Empty from older agents.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<ProfileInfo>,
-    /// `heavy` (the default) or `light` (a laptop). `None` from older agents: heavy.
+    /// `heavy` (the default) or `light` (too little memory for builds). `None` from older agents: heavy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<MachineRole>,
     /// `local` (the machine the owner works at) or `remote`. `None` from older agents and
@@ -1472,7 +1472,8 @@ pub struct Placement {
     /// there anyway (every machine was busy, or it was asked for).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// The project's weight (heavy 3, medium 2, light 1).
+    /// The project's weight (heavy 3, medium 2, light 1); at most 1 for a light session on a
+    /// light machine.
     pub weight: f64,
     /// The machine's busy weight with this session: its working sessions, its placements not
     /// yet reported, and this one.
@@ -1496,9 +1497,9 @@ pub mod placement_rule {
     pub const ONLY_CHOICE: &str = "only_choice";
     /// The lowest score.
     pub const LEAST_LOADED: &str = "least_loaded";
-    /// A heavy project, with the light machines (a laptop) skipped while a heavy one has room.
+    /// A session that builds, with the light machines skipped for a heavy one.
     pub const KEPT_OFF_LIGHT: &str = "kept_off_light";
-    /// A light project on a light machine with room.
+    /// A light session or project on a light machine with room.
     pub const LIGHT_PREFERRED: &str = "light_preferred";
     /// Every machine was over capacity: the least bad one.
     pub const ALL_BUSY: &str = "all_busy";
@@ -1793,6 +1794,9 @@ pub mod server_capability {
     pub const ATTACH: &str = "attach";
     /// Moves sessions between machines (`POST /fleet/v1/sessions/{id}/move`, `/fleet/v1/moves`).
     pub const MOVE: &str = "move";
+    /// Removes a session that can't be reached (`POST /fleet/v1/sessions/{id}/remove`): off the
+    /// list at once, and on its machine when that is back.
+    pub const REMOVE_AWAY: &str = "remove_away";
     /// Starts sessions with no project (a dispatch's `folder`): an older server ignores the
     /// field and fails to place the session.
     pub const HOME_FOLDER: &str = "home_folder";
@@ -5049,7 +5053,8 @@ pub struct CommandResult {
     /// [`Command::SetModel`]'s and [`Command::Respawn`]'s answer: a [`model_change`] value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_change: Option<String>,
-    /// [`Command::Tune`]'s answer: what came of earlier choices, in sentences for the caller.
+    /// [`Command::Tune`]'s answer: what came of earlier choices, in sentences for the caller. For
+    /// the removal of a session that can't be reached, what becomes of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// [`Command::MoveSurvey`]'s answer.
@@ -5285,7 +5290,6 @@ mod tests {
             same::<SinceAsked>(i, "since");
             same::<SaidAt>(i, "answered");
             same::<SaidAt>(i, "later");
-            serde_json::from_value::<crate::fleet::view::assistant::AItem>(i.clone()).unwrap();
             let brief: ItemBrief = serde_json::from_value(i["brief"].clone()).unwrap_or_default();
             for p in &brief.passages {
                 let last = p.lines.iter().rposition(|l| l.step.is_some()).unwrap();
