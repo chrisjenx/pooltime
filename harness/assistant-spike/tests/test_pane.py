@@ -323,13 +323,52 @@ class Pane(unittest.TestCase):
         screen(self.s, 78)
         self.assertEqual(self.s.current()["id"], "Q3")
 
+    def test_a_new_one_opens_once_the_one_they_closed_is_over(self):
+        self.s.ask("Which 1?", ["A", "B"])
+        self.s.shut("Q1")
+        self.s.ask("Which 2?", ["A"])
+        screen(self.s, 78)
+        self.assertIsNone(self.s.current())
+        self.s.press("Q1: 1")
+        screen(self.s, 78)
+        self.assertEqual(self.s.current()["id"], "Q2")
+
+    def far(self, opened=()):
+        """The questions that stand in the list, and whether it can be folded or unfolded."""
+        seen = text(screen(self.s, 78, opened))
+        return [n for n in range(1, 13) if f"Which {n}?" in seen], "▾ fewer" in seen, "more" in seen
+
     def test_one_that_closes_far_down_stays_in_sight(self):
         for n in range(1, 13):
             self.s.ask(f"Which {n}?", ["A"])
-        self.s.turn_to("Q10")
-        self.s.shut("Q1")
+        self.s.turn_to("Q10")  # Q1 is open too
         self.s.shut("Q10")
-        self.assertIn("Which 10?", text(screen(self.s, 78)))
+        ten = (list(range(1, 11)), False, True)
+        self.assertEqual(self.far(), ten)
+        self.s.shut("Q1")  # nearer: what stood there may go now
+        self.s.turn_to("Q10")
+        self.s.shut("Q10")
+        asked = self.s.read("questions.json", [])
+        asked[9].update(open=False, answer="A", answered_at=now())
+        self.s.write("questions.json", asked)
+        self.assertEqual(self.far(), ten)  # it ends elsewhere: no row goes by itself
+        asked[0].update(open=False, answer="A", answered_at=now())
+        self.s.write("questions.json", asked)
+        self.assertEqual(self.far(), ten)
+
+    def test_every_open_one_is_in_sight_and_fewer_folds_the_list_after_a_close(self):
+        for n in range(1, 13):
+            self.s.ask(f"Which {n}?", ["A"])
+        self.s.turn_to("Q10")
+        self.s.turn_to("Q2")
+        self.assertEqual(self.far()[0], list(range(1, 11)))
+        for q in ("Q1", "Q2", "Q10"):
+            self.s.shut(q)
+        self.s.turn_to("Q12")
+        self.s.shut("Q12")
+        self.assertEqual(self.far(["asked"]), (list(range(1, 13)), True, False))
+        self.s.fewer()
+        self.assertEqual(self.far(), (list(range(1, 9)), False, True))
 
     def test_closing_one_leaves_the_others_open_and_one_that_ended_goes(self):
         for n in (1, 2, 3):

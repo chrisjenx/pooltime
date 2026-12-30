@@ -149,12 +149,12 @@ class Pane:
         each = {q["id"]: q for q in self.asked}
         if each or self.place["at"]:
             places, whole = self.place["order"], (self.place["at"], *self.place["also"])
-            last = self.place["at"] or (self.place["closed"] or [""])[-1]  # one they have just closed stays in sight
-            n, few = len(each), max(8, places.index(last) + 1 if last in places else 0)
+            least = max(8, *(places.index(i) + 1 for i in whole if i in places), 0)  # what is open is in sight, and the one they have just closed
+            n, few = len(each), max(least, places.index(self.place["last"]) + 1 if self.place["last"] else 0)
             out += [line(), line(p(cut(f"{n or 'No'} question{'s' * (n != 1)} waiting for your answer", self.columns), AMBER, bold=True)), line()]
             for i in places if "asked" in self.opened else places[:few]:
                 out += self.question(each[i], i in whole) if i in each else self.over(i, i in whole)
-            if len(places) > few:
+            if len(places) > (least if "asked" in self.opened else few):
                 out.append(line(p("  ▾ fewer" if "asked" in self.opened else f"  ▸ {len(places) - few} more", dim=True), open="asked"))
         out += news
         if self.pressed:

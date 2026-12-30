@@ -81,11 +81,11 @@ const listed = async ($: any, on: any) => {
     ['Q1', 'Q2'].flatMap(q => [
       { p: [{ t: open.has(q) ? '▾ ' : '▸ ' }, { t: `Which ${q}?` }], press: { turn: q }, ...(open.has(q) ? { top: q, shut: q } : {}) },
       ...(open.has(q) ? [{ p: [{ t: 'Yes' }], press: { answer: `${q}: 1` } }, { p: [{ t: '▴ Close' }], press: { close: q } }] : []),
-    ])
+    ]).concat([{ p: [{ t: '▾ fewer' }], press: { open: 'asked' } } as any])
   on('env.get', () => ({ value: '/x' }))
   on('process.run', (_: any, e: any) => {
     const [, what, id] = e.argv
-    if (what !== 'pane') ran.push(`${what} ${id}`)
+    if (what !== 'pane') ran.push([what, id].filter(Boolean).join(' '))
     if (what === 'shut' || (what === 'turn' && open.has(id))) open.delete(id)
     else if (what === 'turn') open.add(id)
     return { value: { exitCode: 0, stdout: JSON.stringify(rows()), stderr: '' } }
@@ -119,6 +119,12 @@ test('a press on its first line or on Close closes it unanswered, a double click
   expect(sent).toEqual([])
 })
 
+test('fewer lets go of the line of the one they closed last', async ($, on) => {
+  const { ran, ui } = await listed($, on)
+  await ui.press({ key: 'asked' })
+  expect(ran).toEqual(['fewer'])
+})
+
 const row = (press: any, shut?: string) => ({ p: [{ t: 'x' }], press, ...(shut ? { shut } : {}) })
 const TWO = [row({ turn: 'Q1' }, 'Q1'), row({ answer: 'Q1: 1' }), row({ turn: 'Q12', mouse: 1 }, 'Q12'), row({ answer: 'Q12: 1', key: '1' }), row({ turn: 'Q3' })]
 
@@ -128,9 +134,9 @@ test('esc closes the open question they are at, else the one with the keys, and 
   for (const at of ['', 'Q3', 'R1', 'sessions']) expect(toShut(TWO, at)).toBe('Q12')
   expect(toShut([row({ turn: 'Q3' }), row({ open: 'held:Q4' }, 'held:Q4'), row({ answer: 'Q4: 1' })], 'Q4: 1')).toBe('held:Q4')
   expect(toShut([row({ turn: 'Q3' })], 'Q3')).toBe(undefined)
-  const commands = [row({ turn: 'Q1' }, 'Q1'), row({ copy: 'ls', of: 'Q1' }), row({ turn: 'Q2', mouse: 1 }, 'Q2'), row({ copy: 'pwd', of: 'Q2', key: 'c' }), row({ turn: 'Q3' }, 'Q3')]
-  expect(toShut(commands, 'ls')).toBe('Q1')
-  for (const at of ['', 'pwd']) expect(toShut(commands, at)).toBe('Q2')
+  const commands = [row({ turn: 'Q1' }, 'Q1'), row({ copy: 'ls', of: 'Q1' }), row({ turn: 'Q2', mouse: 1 }, 'Q2'), row({ copy: 'ls', of: 'Q2', key: 'c' }), row({ turn: 'Q3' }, 'Q3')]
+  expect(toShut(commands, 'copy:Q1:ls')).toBe('Q1')
+  for (const at of ['', 'copy:Q2:ls']) expect(toShut(commands, at)).toBe('Q2') // the same command stands in both
 })
 
 test('at the prompt esc closes it from an empty line and from words for it, and stays what it is over a draft', async () => {

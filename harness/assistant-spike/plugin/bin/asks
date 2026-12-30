@@ -340,6 +340,8 @@ def main():
         store.turn_to(plain[0])
     elif command == "shut":
         store.shut(plain[0])
+    elif command == "fewer":
+        store.fewer()
     elif command == "anew":
         store.looks_anew()
     elif command == "copied":

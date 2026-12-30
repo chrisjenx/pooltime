@@ -27,7 +27,7 @@ let folded = 0 // when a press last opened or closed something
 let asked = 0 // how often the list was asked for
 let drawn = 0 // which of those is the one shown
 
-const keyOf = (x: Press) => (x.turn ?? x.open ?? (x.close && `close:${x.close}`) ?? x.copy ?? x.answer ?? x.fill ?? x.submit)!
+const keyOf = (x: Press) => (x.turn ?? x.open ?? (x.close && `close:${x.close}`) ?? (x.copy && `copy:${x.of}:${x.copy}`) ?? x.answer ?? x.fill ?? x.submit)!
 
 const reach = (lines: Line[]) => {
   const presses = lines.flatMap(l => (l.press && !l.press.link && !l.press.mouse ? [l.press] : []))
@@ -43,14 +43,13 @@ const reach = (lines: Line[]) => {
 // never had the keys, nor has one they clicked. There a draft for the chat keeps esc what it is; their own words for a question belong to that
 // question. While a turn runs it closes first and stops the turn at the next press: a turn stopped by mistake is lost, a question closed is not.
 const open = (lines: Line[]) => lines.flatMap(l => (l.shut ? [l.shut] : []))
-const about = (key = '') => /^(?:held:|whole:|close:)*(Q\d+)(?=$|:)/.exec(key)?.[1]
+const about = (key = '') => /^(?:held:|whole:|close:|copy:)*(Q\d+)(?=$|:)/.exec(key)?.[1]
 const OWN = /^(Q\d+): ?/
 export const toShut = (lines: Line[], at: string, draft = '') => {
   const all = open(lines)
   const of = (q?: string) => q && all.find(x => about(x) === q)
   if (draft) return of(OWN.exec(draft)?.[1]) || undefined
-  const its = (key?: string) => of(lines.find(l => l.press?.of && keyOf(l.press) === key)?.press!.of ?? about(key)) // a command's key is its text
-  return its(at) || its(reach(lines).first) || all[all.length - 1]
+  return of(about(at)) || of(about(reach(lines).first)) || all[all.length - 1]
 }
 
 const see = ($: EngineInterface, to: 'start' | 'end' | { key: string }, block?: 'start') => $.ui.scroll({ to, in: PANE, block }).catch(() => {})
@@ -305,6 +304,7 @@ export const register: Register = on => {
         return toStart($)
       }
       if (what.close) return
+      if (id === 'asked') await $.process.run([`${$.plugin.root}/bin/asks`, 'fewer'])
       await update($, shown, was => ({
         ...was,
         opened: was.opened.includes(id) ? was.opened.filter(o => o !== id) : [...was.opened, id],
