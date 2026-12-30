@@ -49,7 +49,8 @@ export const toShut = (lines: Line[], at: string, draft = '') => {
   const all = open(lines)
   const of = (q?: string) => q && all.find(x => about(x) === q)
   if (draft) return of(OWN.exec(draft)?.[1]) || undefined
-  return of(about(at)) || of(about(reach(lines).first)) || all[all.length - 1]
+  const its = (key?: string) => of(lines.find(l => l.press?.of && keyOf(l.press) === key)?.press!.of ?? about(key)) // a command's key is its text
+  return its(at) || its(reach(lines).first) || all[all.length - 1]
 }
 
 const see = ($: EngineInterface, to: 'start' | 'end' | { key: string }, block?: 'start') => $.ui.scroll({ to, in: PANE, block }).catch(() => {})

@@ -620,7 +620,7 @@ class Store:
         if at != "" and at not in order:
             behind = was[was.index(at) + 1:] if at in was else []
             still = [i for i in also if i in ids]
-            at = next((i for i in behind if i in still), still[-1] if still else next((i for i in behind + ids if i in ids and i not in closed), "" if closed else None))
+            at = next((i for i in behind if i in still), still[-1] if still else next((i for i in behind + ids if i in ids and i not in closed), None))
         return {"order": order + [i for i in ids if i not in order], "at": at, "also": [i for i in also if i != at], "closed": closed}
 
     def current(self):

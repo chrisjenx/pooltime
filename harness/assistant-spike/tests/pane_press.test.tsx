@@ -128,6 +128,9 @@ test('esc closes the open question they are at, else the one with the keys, and 
   for (const at of ['', 'Q3', 'R1', 'sessions']) expect(toShut(TWO, at)).toBe('Q12')
   expect(toShut([row({ turn: 'Q3' }), row({ open: 'held:Q4' }, 'held:Q4'), row({ answer: 'Q4: 1' })], 'Q4: 1')).toBe('held:Q4')
   expect(toShut([row({ turn: 'Q3' })], 'Q3')).toBe(undefined)
+  const commands = [row({ turn: 'Q1' }, 'Q1'), row({ copy: 'ls', of: 'Q1' }), row({ turn: 'Q2', mouse: 1 }, 'Q2'), row({ copy: 'pwd', of: 'Q2', key: 'c' }), row({ turn: 'Q3' }, 'Q3')]
+  expect(toShut(commands, 'ls')).toBe('Q1')
+  for (const at of ['', 'pwd']) expect(toShut(commands, at)).toBe('Q2')
 })
 
 test('at the prompt esc closes it from an empty line and from words for it, and stays what it is over a draft', async () => {
@@ -138,4 +141,4 @@ test('at the prompt esc closes it from an empty line and from words for it, and 
   expect(at('and one more thing')).toBe(undefined)
 })
 
-// Going in with the down key, moving with the arrows and esc itself can't be raised here: tried in a real session.
+// Going in with the down key, moving with the arrows, esc itself, and a slow refresh that ends after a press can't be raised here: tried in a real session.

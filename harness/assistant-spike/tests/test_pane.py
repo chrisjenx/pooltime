@@ -279,7 +279,9 @@ class Pane(unittest.TestCase):
             rows = [r for r in seen if "close" in r.get("press", {})]
             self.assertEqual([r["press"]["close"] for r in rows], ["Q1", "Q2", "Q3", "Q4", "held:Q5"])
             self.assertTrue(all("Close" in text([r]) for r in rows))
-            self.assertIn("esc: close", " ".join(text(seen).split()) if columns > 60 else "esc: close")
+            self.assertEqual([r["press"]["close"] for r in rows if "esc" in text([r])], ["Q4"])  # the one that has the keys
+            if columns > 60:
+                self.assertIn("esc: close", text(seen))
             self.assertTrue(all(width("".join(x["t"] for x in r["p"])) <= columns for r in seen), text(seen))
 
     def test_a_closed_question_stays_closed_and_unanswered(self):
@@ -308,6 +310,26 @@ class Pane(unittest.TestCase):
         self.assertEqual(self.s.current()["id"], "Q4")
         self.s.turn_to("Q1")  # they can open it again themselves
         self.assertEqual(self.s.current()["id"], "Q1")
+
+    def test_a_new_one_opens_when_all_but_a_closed_one_are_answered(self):
+        for n in (1, 2):
+            self.s.ask(f"Which {n}?", ["A", "B"])
+        self.s.shut("Q1")
+        self.s.turn_to("Q2")
+        self.s.press("1")
+        screen(self.s, 78)
+        self.assertIsNone(self.s.current())
+        self.s.ask("New?", ["A"])
+        screen(self.s, 78)
+        self.assertEqual(self.s.current()["id"], "Q3")
+
+    def test_one_that_closes_far_down_stays_in_sight(self):
+        for n in range(1, 13):
+            self.s.ask(f"Which {n}?", ["A"])
+        self.s.turn_to("Q10")
+        self.s.shut("Q1")
+        self.s.shut("Q10")
+        self.assertIn("Which 10?", text(screen(self.s, 78)))
 
     def test_closing_one_leaves_the_others_open_and_one_that_ended_goes(self):
         for n in (1, 2, 3):
