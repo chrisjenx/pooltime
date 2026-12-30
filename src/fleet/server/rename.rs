@@ -252,6 +252,7 @@ mod tests {
         let r = MachineReport {
             machine: name.into(),
             pooltime_version: Some("1.0.0".into()),
+            capabilities: vec![crate::fleet::proto::capability::STOP.into()],
             sessions: vec![scheduled, pinned],
             ..Default::default()
         };
