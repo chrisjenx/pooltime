@@ -206,10 +206,14 @@ class Hooks(unittest.TestCase):
         for to in ("someone else", "tools x", "a [3fa9c1]", "uds:/tmp/x"):
             self.assertTrue(send(to), to)
         self.assertIsNone(begin(project="O/Shop", name="new", automated=True, model="sonnet"))
-        self.assertIsNone(begin(project="shop", name="new", automated=False, model="opus"))
+        reason = lambda line: f"Fix it.\nDone when: it is on main.\n{line}\n{ONE_JOB}"  # noqa: E731
+        self.assertIsNone(begin(project="shop", name="new", automated=False, model="opus", prompt=reason("Not automated because: the owner wants to shape this look")))
+        for line in ("", "Not automated because:", "Not automated because: yes"):  # left open is a choice, and it says why
+            self.assertIn("Not automated because:", begin(project="shop", name="new", automated=False, model="opus", prompt=reason(line)), line)
         for prompt in ("Fix it.", f"Fix it. {ONE_JOB}", "Done when: it works. Then look for more."):
             self.assertIn("one job", begin(project="shop", name="new", automated=True, model="sonnet", prompt=prompt))
         self.assertIn("automated", begin(project="shop", name="new", model="opus"))  # it has to decide each time
+        self.assertIn("Not automated because:", begin(project="shop", name="new", model="opus"))
         self.assertIn("`model`", begin(project="shop", name="new", automated=True))
         self.assertIn("`model`", begin(project="shop", name="new", automated=True, model="fable"))
         self.s.write("settings.json", {**self.s.settings(), "effort": True})
@@ -564,8 +568,13 @@ class Hooks(unittest.TestCase):
         self.assertIn("M1", run("hear", **me, prompt="do it"))
         self.assertIn("block", run("stop", **me, stop_hook_active=False))
         sid = "0a1b2c3d-0000-4000-8000-00000000000a"
-        run("started", **me, tool_name="mcp__pooltime-fleet__fleet_start", tool_response=[{"type": "text", "text": f"Started cart ({sid})"}])
+        run("started", **me, tool_name="mcp__pooltime-fleet__fleet_start", tool_response=[{"type": "text", "text": f"Started cart ({sid})"}],
+            tool_input={"automated": False, "prompt": "Draw it.\nNot automated because: the owner shapes the look\nDone when: x"})
         self.assertEqual(self.s.read("started.json", []), [sid])
+        self.assertEqual(self.s.read("starts.json", {}), {sid: {"automated": False, "why": "the owner shapes the look"}})
+        run("started", **me, tool_name="mcp__pooltime-fleet__fleet_start", tool_response=[{"type": "text", "text": f"Started cart ({sid}). Tagging it automated failed (x): use fleet_tag."}],
+            tool_input={"automated": True, "prompt": "x"})
+        self.assertFalse(self.s.read("starts.json", {})[sid]["automated"])
         self.assertIn("deny", run("guard", outside, agent_type="crew:assistant", hook_event_name="PreToolUse", tool_name="Read", tool_input={}))
 
 

@@ -36,8 +36,9 @@ minutes after it ended its turn with nothing running and no open pull request. S
 a release), call `fleet_tag` with your own session id and `waiting_on`, e.g. `deploy`; clear it with `""` when you go on." Of what runs on a schedule, each run is the job: it
 looks, files what it finds, and mends nothing itself.
 Start it `automated: true` when the owner only wants the result (scheduled looks, quick fixes, clean-ups, research), so that it stays out of
-their session list; `false` when they will want to look at it and steer. What they must decide reaches them through your list either way. When
-that changes, or they write in one, `fleet_tag` it. Write to it as the owner
+their session list; `false` only when they will want to look at it and steer, and then its prompt says why in a line: `Not automated because: …`. What they must decide reaches them through your list either way. When
+that changes, or they write in one, `fleet_tag` it. `sessions list` marks what isn't tagged, and news tells you once of one you started that isn't, and that they never
+wrote in: tag it, or leave it because they want to steer it. One whose tag they took off stays so. Write to it as the owner
 would: their words, their pictures by path, the issue, what is decided. Never mention the list, its numbers, yourself, or any duty to
 report to you. The project's own instructions say how it works, merges and ships; add nothing to them and take nothing away. Then
 `asks set R who=NAME links=URL state="…"`. File an issue first where the project tracks work in issues.
@@ -68,7 +69,9 @@ asks belongs on the list, also when it flagged it itself. A permission prompt st
 build, spend), send it: "Ask that with AskUserQuestion, with your pictures in the text before it." It comes onto the list by itself, and their answer
 goes into that box as theirs. Never send the owner to a session to type a yes.
 
-**Something wrong with these tools** (`asks`, `sessions`, the list, a refusal that makes no sense): write it to "Pooltime:Assistant brainstorm", not to the owner. That session only mends these tools: bring it no project work, no answer to pass on and nothing to do in another session. The phone doesn't
+**Something wrong with these tools** (`asks`, `sessions`, the list, a refusal that makes no sense): they are kept in `chrisjenx/pooltime`, branch `spike/assistant-sessions`, folder
+`harness/assistant-spike`. Is that your project? Start a session for the fault, on that branch, with what you did, what came of it and what you expected. In another project: tell the
+owner in one line. The phone doesn't
 show the list: when they ask there what you need from them, run `asks cards` and do what it says.
 
 **A session's question to the owner is the owner's.** They answer it in the list or there; what they answer in the list you pass on at once, in their exact words. Its pictures come with it by themselves, and `asks show-with`

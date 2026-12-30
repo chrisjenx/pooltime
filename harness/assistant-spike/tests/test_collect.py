@@ -141,6 +141,185 @@ class Collect(unittest.TestCase):
         self.took(session(), session("mine", owner=first), session("theirs", owner=[{**first[0], "key": "k2"}]))
         self.assertEqual([m["source"] for m in self.s.messages()], ["start of theirs"])
 
+    def reported(self):
+        return [e for e in self.events() if "isn't tagged automated" in e]
+
+    def tags(self, on, *here, **more):
+        """One look, with what the fleet says of the tags (None: nobody could say)."""
+        return collect.Collector(self.s).took({".": {"sessions": list(here), "tags": None}, "m2": {"sessions": [], "tags": on}, **more})
+
+    def later(self, seconds, *looks):
+        t = int(time.time()) + seconds
+        with mock.patch("collect.now", lambda: t), mock.patch("store.now", lambda: t):
+            for look in looks:
+                look()
+
+    def test_an_untagged_session_it_started_is_reported_once(self):
+        self.s.write("started.json", ["id-cart", "id-tagged"])
+        for _ in range(3):
+            self.tags({"id-cart": False, "id-tagged": True, "id-theirs": False}, session(), session("tagged"), session("theirs"))
+        self.assertEqual(len(self.reported()), 1)
+        self.assertRegex(self.reported()[0], r"^cart .*`fleet_tag` id-cart with `automated: true`.*leave it")
+        self.later(9 * 86400, lambda: self.tags({"id-cart": False}, session()))
+        self.assertEqual(len(self.reported()), 1)  # also when what was said is forgotten
+
+    def test_one_the_owner_wrote_in_is_not_reported(self):
+        self.s.write("started.json", ["id-cart", "id-old"])
+        self.s.hear("make it blue", source="worker old", key="u1", at=int(time.time()) - 5 * 86400, note=True)  # before tags were looked at
+        first = {"key": "k", "at": None, "text": "build a thing", "first": True}
+        wrote = [first, {"key": "k2", "at": None, "text": "no, blue", "first": False}]
+        self.took(session("old"))
+        state = self.s.read("collect.json", {})
+        self.s.write("collect.json", {k: v for k, v in state.items() if k != "tags"})
+        self.tags({"id-cart": False, "id-old": False}, session(owner=wrote), session("old"))
+        self.tags({"id-cart": False, "id-old": False}, session("cart renamed", id="id-cart"), session("old"))
+        self.assertEqual(self.reported(), [])
+
+    def test_its_own_first_prompt_is_not_the_owner_writing(self):
+        self.s.write("started.json", ["id-cart"])
+        self.tags({"id-cart": False}, session(owner=[{"key": "k", "at": None, "text": "build a thing", "first": True}]))
+        self.assertEqual(len(self.reported()), 1)
+
+    def test_one_the_owner_untagged_is_not_reported(self):
+        self.s.write("started.json", ["id-cart", "id-begun"])
+        self.s.write("starts.json", {"id-begun": {"automated": True, "why": ""}})  # untagged before it was ever seen
+        self.tags({"id-cart": True, "id-begun": False}, session(), session("begun"))
+        for hours in (0, 1, 30):
+            self.later(hours * 3600, lambda: self.tags({"id-cart": False, "id-begun": False}, session(), session("begun")))
+        self.assertEqual(self.reported(), [])
+        self.assertEqual({s["name"]: s["owners"] for s in self.s.read("sessions.json", {})["sessions"]}, {"cart": True, "begun": True})
+
+    def test_one_untagged_by_the_owner_before_tags_were_looked_at(self):
+        self.s.write("started.json", ["id-cart"])
+        begun = {"session": "id-cart", "on": True, "at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 3600))}
+        self.tags({"id-cart": False}, session(), session("shop assistant", tag_calls=[begun]))
+        self.assertEqual((self.reported(), self.s.read("sessions.json", {})["sessions"][0]["owners"]), ([], True))
+
+    def test_a_tag_change_counts_also_while_its_session_is_out_of_reach(self):
+        self.s.write("started.json", ["id-cart"])
+        begun = {"session": "id-cart", "on": True, "at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 3600))}
+        self.tags({"id-cart": False}, session("shop assistant", tag_calls=[begun]))
+        self.tags({"id-cart": False}, session("shop assistant"), session())
+        self.assertEqual(self.reported(), [])
+
+    def test_a_new_session_with_an_old_name_is_not_the_old_one(self):
+        self.s.write("started.json", ["id-cart"])
+        self.s.hear("make it blue", source="worker cart", key="u1", at=int(time.time()) - 5 * 86400, note=True)
+        self.tags({"id-cart": False}, session())
+        self.assertEqual(len(self.reported()), 1)
+
+    def test_one_that_took_its_own_tag_off_is_reported(self):
+        self.s.write("started.json", ["id-cart"])
+        self.tags({"id-cart": True}, session())
+        call = {"session": "id-cart", "on": False, "at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())}
+        self.tags({"id-cart": True}, session(tag_calls=[call]))  # the fleet was asked just before
+        self.tags({"id-cart": False}, session())
+        self.assertEqual(len(self.reported()), 1)
+
+    def test_an_old_untagging_of_its_own_does_not_hide_the_owners(self):
+        self.s.write("started.json", ["id-cart"])
+        call = {"session": "id-cart", "on": False, "at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 3600))}
+        self.tags({"id-cart": True}, session(tag_calls=[call]))  # tagged again since
+        self.tags({"id-cart": False}, session())
+        self.assertEqual(self.reported(), [])
+
+    def test_one_the_assistant_untagged_is_its_choice(self):
+        self.s.write("started.json", ["id-cart"])
+        self.tags({"id-cart": True}, session())
+        call = {"session": "id-cart", "on": False, "at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())}
+        self.tags({"id-cart": False}, session(), session("shop assistant", tag_calls=[call]))
+        self.tags({"id-cart": False}, session())
+        self.assertEqual(self.reported(), [])
+
+    def test_one_started_untagged_for_a_reason_gets_an_hour(self):
+        self.s.write("started.json", ["id-cart"])
+        self.s.write("starts.json", {"id-cart": {"automated": False, "why": "the owner shapes the look there"}})
+        look = lambda: self.tags({"id-cart": False}, session())  # noqa: E731
+        look()
+        self.later(1800, look)
+        self.assertEqual(self.reported(), [])
+        self.later(3700, look, look)
+        self.assertEqual(len(self.reported()), 1)
+        self.assertIn("the owner shapes the look there", self.reported()[0])
+
+    def test_tags_nobody_can_tell(self):
+        self.s.write("started.json", ["id-cart", "id-new"])
+        self.tags(None, session())
+        self.assertEqual(self.reported(), [])  # not known is not untagged
+        self.tags({"id-cart": True}, session())
+        self.tags(None, session(), m2=None)
+        self.assertEqual([s["tagged"] for s in self.s.read("sessions.json", {})["sessions"]], [True])
+        self.s.write("starts.json", {"id-new": {"automated": False, "why": "steer"}})
+        self.tags(None, session(), session("new"))  # what it was started with counts until then
+        self.assertEqual({s["name"]: s["tagged"] for s in self.s.read("sessions.json", {})["sessions"]}, {"cart": True, "new": False})
+
+    def test_the_list_marks_what_is_not_tagged(self):
+        self.tags({"id-cart": False, "id-tagged": True, "id-his": True}, session(), session("tagged"), session("his"), session("unknown"))
+        self.tags({"id-cart": False, "id-tagged": True, "id-his": False}, session(), session("tagged"), session("his"), session("unknown"))
+        listed = subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "sessions"), "list"], env={**os.environ, "ASKS_DIR": self.tmp.name}, capture_output=True, text=True).stdout
+        self.assertEqual({x.split(" · ")[0]: x.split(" · ")[-1] for x in listed.splitlines() if "not tagged" in x},
+                         {"cart": "not tagged automated", "his": "not tagged automated (the owner took the tag off)"})
+
+    def test_what_the_fleet_and_the_conversations_say_of_tags(self):
+        home = os.path.join(self.tmp.name, "home")
+        fake, view = os.path.join(home, "bin", "pooltime"), os.path.join(home, ".pooltime", "fleet", "view.toml")
+        for path in (fake, view):
+            os.makedirs(os.path.dirname(path))
+        with open(fake, "w") as f:
+            f.write("""#!/bin/sh\necho '{"sessions": [{"session_id": "a", "automated": {}, "name": "secret"}, {"session_id": "b"}]}'\n""")
+        os.chmod(fake, 0o755)
+        with mock.patch.dict(os.environ, {"HOME": home, "PATH": os.path.dirname(fake) + ":/usr/bin:/bin"}):
+            self.assertIsNone(remote_read.tags())  # no view was joined on this machine
+            open(view, "w").close()
+            self.assertEqual(remote_read.tags(), {"a": True, "b": False})
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            self.assertIsNone(remote_read.tags())
+
+    def test_who_changed_a_tag_is_read_from_the_conversations(self):
+        path, a, b = os.path.join(self.tmp.name, "talk.jsonl"), "0a1b2c3d-0000-4000-8000-00000000000a", "0a1b2c3d-0000-4000-8000-00000000000b"
+
+        def result(text, n="t", **more):
+            return {"type": "user", "timestamp": "T", "message": {"content": [{"type": "tool_result", "tool_use_id": n, "content": [{"type": "text", "text": text}], **more}]}}
+
+        def start(n, automated):
+            return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": n, "name": "mcp__pooltime-fleet__fleet_start", "input": {"automated": automated}}]}}
+        rows = [{"type": "user", "message": {"content": f'"x" (session {a}) is no longer tagged automated'}},
+                result(f'"x" (session {a}) is no longer tagged automated.'), result(f'"x (y)" (session {a}) is tagged automated, waiting on CI: kept. Before this call: tagged.'),
+                result(f'"x" (session {a}) is not tagged automated, so there is nothing to hold.'), result(f'"x" (session {a}) is a session the user made theirs: only they can tag it automated again.', is_error=True),
+                result(f'grep: "x" (session {a}) is no longer tagged automated'),
+                start("s1", True), result(f'Started "n" on m (session {b}).', "s1"), start("s2", False), result(f'Started "n" on m (session {a}).', "s2"),
+                start("s3", True), result(f'Started "n" on m (session {a}). Tagging it automated failed (x): use fleet_tag.', "s3")]
+        with open(path, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        found = [{"session": a, "on": False, "at": "T"}, {"session": a, "on": True, "at": "T"}, {"session": b, "on": True, "at": "T"}]
+        calls, again, late = [], [], []
+        _, look = remote_read.new_from_owner(path, None, "", calls)
+        self.assertEqual(calls, found)
+        remote_read.new_from_owner(path, look, "", again)
+        self.assertEqual(again, [])
+        old = remote_read.new_from_owner(path, None, "")[1]  # a look from before tags were read
+        self.assertNotIn("tags", old)
+        _, look = remote_read.new_from_owner(path, old, "", late)
+        self.assertEqual(late, found)
+        remote_read.new_from_owner(path, look, "", again)
+        self.assertEqual(again, [])
+
+    def test_an_older_collector_does_not_use_up_the_tags(self):
+        home, sid = os.path.join(self.tmp.name, "p"), "0a1b2c3d-0000-4000-8000-00000000000a"
+        for folder in ("jobs/j", "projects/x"):
+            os.makedirs(os.path.join(home, folder))
+        with open(os.path.join(home, "jobs/j/state.json"), "w") as f:
+            json.dump({"sessionId": sid, "name": "n", "cwd": home, "state": "done"}, f)
+        with open(os.path.join(home, "projects/x", sid + ".jsonl"), "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": f'"n" (session {sid}) is no longer tagged automated.'}]}}) + "\n")
+        ask = {"profile": home, "project": "o/shop", "since": "", "looks": {}}
+        with mock.patch("remote_read.project_of", lambda _: "o/shop"), mock.patch("remote_read.tags", lambda: {}):
+            old = remote_read.read(ask)["sessions"][0]
+            self.assertNotIn("tags", old["look"])
+            new = remote_read.read({**ask, "tags": True, "looks": {sid: old["look"]}})["sessions"][0]
+        self.assertEqual([c["on"] for c in new["tag_calls"]], [False])
+
     def test_questions_open_and_close(self):
         self.took(session())
         dialog = [{"key": "t1", "questions": [{"question": "Which line?", "options": [{"label": "A"}, {"label": "B"}]}]}]

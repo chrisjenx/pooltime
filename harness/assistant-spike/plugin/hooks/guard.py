@@ -2,7 +2,7 @@
 import calendar, glob, json, os, re, shlex, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
-from store import ONE_JOB, settled_here, squash  # noqa: E402
+from store import ONE_JOB, settled_here, squash, why_steered  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
@@ -201,9 +201,10 @@ def starting(given, store):
     if store.settings().get("effort") and given.get("effort") not in ("low", "medium", "high", "xhigh"):
         return ("Choose the `effort` too. medium: nearly always. low: watching and looking things up. high: only where opus at medium has failed or would, "
                 "an exceedingly difficult job; say why in the request's state.")
-    if not isinstance(given.get("automated"), bool):
+    if given.get("automated") is not True and not (given.get("automated") is False and why_steered(given.get("prompt", ""))):
         return ("Say with `automated` whether the owner needs to be in it. true: scheduled looks, quick fixes, clean-ups, research, anything they only want the result of; "
-                "it folds away under Automated, on a remote machine. false: work they will want to look at and steer, like a new look or a feature still to be shaped.")
+                "it folds away under Automated, on a remote machine. false: work they will want to look at and steer, like a new look or a feature still to be shaped. Then it stands among "
+                "their own sessions, so say why in a line of its own in the prompt: `Not automated because: …`, in a few words.")
 
 
 def tuning(given, store):

@@ -310,20 +310,63 @@ def mark_at(f, offset):
     return hashlib.sha256(f.read(min(200, offset))).hexdigest()[:16]
 
 
-def new_from_owner(path, before, since):
-    """What the owner typed after `since` and past the last look, whole. Lines that can't be theirs aren't parsed."""
-    out, begun = [], False
+def tags():
+    """{session id: whether it is tagged automated} for the whole fleet, from pooltime's own command, where a view is joined on this machine; else None."""
+    if not os.path.exists(os.path.expanduser("~/.pooltime/fleet/view.toml")):
+        return None
+    try:
+        done = subprocess.run(["pooltime", "view", "--json", "--all-profiles"], capture_output=True, text=True, timeout=6)
+        return {s["session_id"]: s.get("automated") is not None for s in json.loads(done.stdout)["sessions"]} if done.returncode == 0 else None
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return None
+
+
+TAGGED = re.compile(r'".*" \(session ([0-9a-f-]{36})\) is (no longer )?tagged automated\b')
+
+
+NOT_TAGGED = "Tagging it automated failed"  # said by a start that worked otherwise
+
+
+def tags_in(row, starts):
+    """What the fleet answered about tags: [{session, on, at}], for a tag set or taken off by a call, and for a session started with one. `starts` keeps the calls that wait for their answer."""
+    out, content = [], (row.get("message") or {}).get("content")
+    for b in content if isinstance(content, list) else []:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "tool_use" and str(b.get("name")).endswith("__fleet_start") and (b.get("input") or {}).get("automated") is True:
+            starts.add(b.get("id"))
+        elif b.get("type") == "tool_result" and not b.get("is_error"):
+            text = text_of(b.get("content"))
+            said = TAGGED.match(text)
+            begun = re.search(r"\(session ([0-9a-f-]{36})\)", text) if b.get("tool_use_id") in starts and NOT_TAGGED not in text else None
+            if said or begun:
+                out.append({"session": (said or begun)[1], "on": bool(begun or not said[2]), "at": row.get("timestamp")})
+    return out
+
+
+def new_from_owner(path, before, since, tagging=None):
+    """What the owner typed after `since` and past the last look, whole. Lines that can't be theirs aren't parsed. What was done to tags goes into `tagging`."""
+    out, begun, starts = [], False, set()
+
+    def tag_news(line):
+        if tagging is not None and (b"tagged automated" in line or b"__fleet_start" in line or starts and b'"tool_result"' in line):
+            with contextlib.suppress(ValueError):
+                tagging.extend(tags_in(json.loads(line), starts))
     with open(path, "rb") as f:
         offset, compacted = (before or {}).get("offset") or 0, (before or {}).get("compacted") or 0
         if offset > os.path.getsize(path) or offset and mark_at(f, offset) != before.get("mark"):
             offset = compacted = 0
         begun = offset > 0
+        f.seek(0)
+        while tagging is not None and not (before or {}).get("tags") and f.tell() < offset:  # looked at before tags were
+            tag_news(f.readline())
         f.seek(offset)
         for line in f:
             if not line.endswith(b"\n"):
                 break
             offset += len(line)
             compacted += b'"isCompactSummary":true' in line
+            tag_news(line)
             if b'"human"' not in line and (begun or b'"user"' not in line):
                 continue
             try:
@@ -334,7 +377,7 @@ def new_from_owner(path, before, since):
             first, begun = not begun, begun or row.get("type") == "user"
             if said and said[1].strip() and not said[1].startswith("[Request interrupted") and (row.get("timestamp") or "9") > since:
                 out.append({"key": said[0], "at": row.get("timestamp"), "text": said[1], "first": first})
-        return out, {"offset": offset, "mark": mark_at(f, offset), **({"compacted": compacted} if compacted else {})}
+        return out, {"offset": offset, "mark": mark_at(f, offset), **({"compacted": compacted} if compacted else {}), **({"tags": True} if tagging is not None else {})}
 
 
 def processes():
@@ -385,6 +428,7 @@ def read(ask):
     home, out, known = os.path.expanduser(ask["profile"]), [], {}
     if not os.path.isdir(os.path.join(home, "projects")):
         return {"error": f"no profile at {ask['profile']}"}
+    told = tags() if ask.get("tags") else None  # before the conversations: a tag taken off in between is seen there first
     for state in glob.glob(os.path.join(home, "jobs/*/state.json")):
         try:
             with open(state, encoding="utf-8") as f:
@@ -407,7 +451,7 @@ def read(ask):
                  "state": job.get("state"), "tempo": job.get("tempo"), "needs": job.get("needs"), "detail": job.get("detail"),
                  "updated": job.get("updatedAt"), "cwd": cwd, "branch": job.get("worktreeBranch"), "running": kinds,
                  "prs": [c["href"] for c in job.get("children") or [] if c.get("kind") == "pr" and c.get("href")][-8:],
-                 "said": "", "dialogs": [], "shown": [], "answered": [], "flag": None, "owner": [], "look": None, "there": False}
+                 "said": "", "dialogs": [], "shown": [], "answered": [], "flag": None, "owner": [], "look": None, "there": False, "tag_calls": []}
         paths = glob.glob(os.path.join(home, "projects", "*", glob.escape(sid) + ".jsonl"))
         if paths:
             path = max(paths, key=os.path.getmtime)
@@ -432,9 +476,9 @@ def read(ask):
             if ask.get("pictures"):
                 found["messages"], found["lying"] = pictures(path), lying(cwd)
             if not ask.get("name"):
-                found["owner"], found["look"] = new_from_owner(path, ask["looks"].get(sid), ask["since"])
+                found["owner"], found["look"] = new_from_owner(path, ask["looks"].get(sid), ask["since"], found["tag_calls"] if ask.get("tags") else None)
         out.append(found)
-    return {"sessions": out}
+    return {"sessions": out, **({"tags": told} if ask.get("tags") else {})}
 
 
 MADE = {"target", "node_modules", "build", "dist", ".gradle", ".kotlin", "__pycache__", ".venv", "venv", ".next", ".turbo", ".cache", ".pytest_cache", ".DS_Store",

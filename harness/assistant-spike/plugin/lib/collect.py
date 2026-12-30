@@ -6,6 +6,7 @@ import board  # noqa: E402
 from store import FREED, GONE, LONG, Store, now, speaks_of_pictures, their_words  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
+STEERED = 3600  # how long one started for the owner to steer may wait for their first word
 KEPT = 1200  # seconds a restart of the other assistant may take before the owner hears of it
 STRAYS = 3 * 3600  # how often it is shown what each session is for beside what it does
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -77,6 +78,7 @@ class Collector:
             if was and s["machine"] != was["machine"] and max(s.get("written") or 0, seconds(s["updated"])) < was["last"]:
                 del latest[sid]
         met = state.setdefault("met", [])  # machines looked at before: what they have at the first look is no news
+        self.tagged(state, latest, answers, me)
         shown, open_keys = [], set()
         for sid, s in latest.items():
             before, first = state["seen"].get(sid), s["machine"] not in met
@@ -84,7 +86,8 @@ class Collector:
             active = s["state"] == "working" and (s["tempo"] == "active" or bool(s["running"]))
             last = max(s.get("written") or 0, seconds(s["updated"]))
             row = {k: s[k] for k in ("id", "job", "name", "machine", "state", "tempo", "detail", "needs", "prs", "branch", "running", "said")}
-            row.update(dialogs=[d["key"] for d in s["dialogs"]], active=active, last=last, flag=s.get("flag"), prompt=self.stands(state, s) if not mine and s["name"] not in alone else None)
+            row.update(dialogs=[d["key"] for d in s["dialogs"]], active=active, last=last, flag=s.get("flag"), tagged=state["tags"][sid].get("on"), owners=self.owners(state["tags"][sid]),
+                       prompt=self.stands(state, s) if not mine and s["name"] not in alone else None)
             if mine:
                 state["me"] = {"state": s["state"], "at": now(), "id": sid, "job": s["job"], "machine": s["machine"]}
             else:
@@ -97,6 +100,7 @@ class Collector:
                     open_keys |= self.asks(state, s)
                     self.moved(state, s, before, active, last, first)
                     self.on_its_job(state, s, before, active, first)
+                    self.untagged(state, s, started)
             state["seen"][sid] = {"look": s["look"] or (before or {}).get("look"), "machine": s["machine"], "name": s["name"], "state": s["state"], "active": active,
                                   "last": last, "prs": s["prs"] or [], "gone": False, "missing": 0, "mine": mine, "still": (before or {}).get("still")}
         for sid, seen in state["seen"].items():
@@ -130,6 +134,8 @@ class Collector:
     def words(self, state, s, before, started):
         for w in s["owner"]:
             by_me = w["first"] and s["id"] in started
+            if not w["first"]:
+                state["tags"][s["id"]]["wrote"] = True
             if by_me:
                 continue
             source = f"start of {s['name']}" if w["first"] else f"worker {s['name']}"
@@ -138,6 +144,56 @@ class Collector:
             if new:
                 what = "began with, from the owner or another session" if w["first"] else "the owner wrote there"
                 self.event(state, f"{s['name']}: {what}: {mid}{'' if note else ' (to sort)'}: \"{one_line(w['text'])}\"", urgent=not note, key=f"wrote:{mid}")
+
+    def tagged(self, state, latest, answers, me):
+        """Keeps for each session whether it is tagged automated (`on`, missing while nobody could say), whether it ever was, and who last changed that with a call.
+        The fleet says what is; the conversations and what it was started with say who made it so, and fill in while no machine with a view answers."""
+        told = next((a["tags"] for a in answers.values() if a and a.get("tags") is not None), None)
+        tags, starts = state.setdefault("tags", {}), self.store.read("starts.json", {})
+        for sid, s in latest.items():
+            one = tags.setdefault(sid, {})
+            if "was" not in one and sid in state["seen"] and any(m.get("source") == f"worker {s['name']}" for m in self.store.messages()):
+                one["wrote"] = True  # before tags were looked at; a new session may only have the name of an old one
+        for sid, s in latest.items():
+            for call in s.get("tag_calls") or []:
+                one = tags.setdefault(call["session"], {})  # also of one whose machine doesn't answer now: it is read once
+                if call["on"]:
+                    one["had"] = True
+                if seconds(call["at"]) >= (one.get("call") or {}).get("at", 0):
+                    one["call"] = {"on": call["on"], "at": seconds(call["at"]), "mine": s["name"] == me or bool(s["job"]) and s["job"] == self.s.get("job")}
+                    if told is None:
+                        one["on"] = call["on"]
+        for sid in latest:
+            one, start = tags[sid], (starts.get(sid) or {}).get("automated")
+            if told is not None and sid in told:
+                one["on"] = told[sid]
+            elif "on" not in one and start is not None:
+                one["on"] = start
+            one["was"] = bool(one.get("was") or one.get("had") or one.get("on") or start)
+            call = one.get("call")
+            if one.get("on") and call and not call["on"] and now() - call["at"] > 300:
+                one["call"] = None  # tagged again since
+
+    @staticmethod
+    def owners(one):
+        """Whether the owner took its tag off: it had one, and no session's call took it."""
+        return one.get("on") is False and bool(one.get("was")) and (one.get("call") or {}).get("on") is not False
+
+    def untagged(self, state, s, started):
+        """One it started that stands among the owner's own though they never wrote in it. Said once: tag it, or leave it on purpose."""
+        one, start = state["tags"][s["id"]], self.store.read("starts.json", {}).get(s["id"]) or {}
+        if one.get("on") is not False or one.get("told") or one.get("wrote") or s["id"] not in started or self.owners(one):
+            return
+        call = one.get("call") or {}
+        if call.get("on") is False and call["mine"]:
+            return  # its own choice
+        if start.get("why") and now() - one.setdefault("since", now()) < STEERED:
+            return
+        one["told"] = True
+        why = "it took its tag off itself" if call.get("on") is False else f"you started it so because: {one_line(start['why'])}" if start.get("why") else "you started it so"
+        self.event(state, f"{s['name']} stands among the owner's own sessions: it isn't tagged automated ({why}), and they never wrote in it. Do they only want its result? Then "
+                          f"`fleet_tag` {s['id']} with `automated: true`. Do they want to steer it, or is the tag refused because they took it off? Then leave it. You are told this once.",
+                   key=f"untagged:{s['id']}")
 
     @staticmethod
     def seen(s, question=None):
@@ -328,7 +384,7 @@ class Collector:
 
     def look(self):
         seen = self.store.read("collect.json", {"seen": {}, "looks": 0})
-        ask = {"profile": self.s["profile"], "project": self.s["project"], "since": self.s["since"],
+        ask = {"profile": self.s["profile"], "project": self.s["project"], "since": self.s["since"], "tags": True,
                "looks": {sid: s["look"] for sid, s in seen["seen"].items() if s.get("look")}}
         machines = self.s["machines"]
         with concurrent.futures.ThreadPoolExecutor(len(machines)) as pool:

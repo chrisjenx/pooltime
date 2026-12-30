@@ -75,6 +75,12 @@ def squash(text):
     return re.sub(r"\s+", " ", text).strip().casefold()
 
 
+def why_steered(prompt):
+    """Why a session is started among the owner's own, as its prompt says in a line of its own: a few words at least, or nothing."""
+    found = re.search(r"^[ \t]*not automated because:[ \t]*(\S.*?)[ \t]*$", str(prompt), re.I | re.M)
+    return found[1] if found and len(found[1].split()) > 2 else ""
+
+
 def same_answer(option, answer):
     """The option is what they answered: alone, or as one part of a dialog with several questions."""
     option, answer = (squash(re.sub(r"\(recommended\)", "", x, flags=re.I)).strip(" .") for x in (option, answer))

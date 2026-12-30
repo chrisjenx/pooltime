@@ -1,6 +1,6 @@
 #!/usr/bin/env -S python3 -I
 """sessions next              wait for news of the project's sessions, print it and end
-sessions list              every session of the project, as last seen
+sessions list              every session of the project, as last seen, and whether it is not tagged automated
 sessions pictures NAME [WORD]   what it showed the owner, and what they said to it
 sessions look NAME FILE    a copy of one of those pictures you can open with Read
 sessions peek NAME         what it said last, its branch, what it hasn't pushed
@@ -134,7 +134,8 @@ def main():
     elif args[:1] == ["list"]:
         for s in store.read("sessions.json", {"sessions": []})["sessions"]:
             print(f"{s['name']} · {s['machine']} · {'waits for the owner' if waits(s) else 'works' if s['active'] else s['state']} · {one_line(s['needs'] or s['detail'], 100)}"
-                  f"{' · #' + s['prs'][-1].split('/')[-1] if s['prs'] else ''}")
+                  f"{' · #' + s['prs'][-1].split('/')[-1] if s['prs'] else ''}"
+                  f"{'' if s.get('tagged') is not False else ' · not tagged automated (the owner took the tag off)' if s.get('owners') else ' · not tagged automated'}")
     elif args[:1] == ["pictures"] and len(args) in (2, 3):
         s, seen = peek(store, args[1], pictures=True)
         word = args[2].lower() if len(args) > 2 else ""
