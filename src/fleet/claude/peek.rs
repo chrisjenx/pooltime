@@ -335,12 +335,16 @@ pub struct CallRows {
     /// How many have no result yet.
     pub open: usize,
     pub done: Vec<CallDone>,
+    /// The ids of the calls the owner turned down that aren't in what was read: any could be this one.
+    pub lost: Vec<String>,
 }
 
 /// A call with its result.
 #[derive(Debug)]
 pub struct CallDone {
     pub id: String,
+    /// When its result was written, in ms, where the row says so.
+    pub at: Option<u64>,
     pub failed: bool,
     /// The result's text.
     pub text: String,
@@ -353,12 +357,13 @@ impl CallDone {
     }
 }
 
-/// The calls of `tool` with `input` in the transcript at `path`. Claude Code may write a call only
-/// once it is over.
-pub fn calls(path: &Path, tool: &str, input: &Value) -> Option<CallRows> {
-    let text = read_tail(path)?;
+/// The calls of `tool` with `input` in the end of the transcript at `path`: all since it was `since`
+/// bytes long, and some before. Claude Code may write a call only once it is over.
+pub fn calls(path: &Path, tool: &str, input: &Value, since: u64) -> Option<CallRows> {
+    let text = read_since(path, since)?;
     let mut open: Vec<String> = Vec::new();
-    let mut done = Vec::new();
+    let (mut done, mut lost) = (Vec::new(), Vec::new());
+    let mut others = HashSet::new();
     for line in text.lines() {
         if !line.contains("\"tool_use\"") && !line.contains("\"tool_result\"") {
             continue;
@@ -373,19 +378,26 @@ pub fn calls(path: &Path, tool: &str, input: &Value) -> Option<CallRows> {
                 "tool_use" if of("name") == tool && c.get("input") == Some(input) => {
                     open.push(of("id").to_owned());
                 }
-                "tool_result" => {
-                    let Some(at) = open.iter().position(|id| id == of("tool_use_id")) else {
-                        continue;
-                    };
+                "tool_use" => drop(others.insert(of("id").to_owned())),
+                "tool_result" if !others.contains(of("tool_use_id")) => {
                     let said = c.get("content");
                     let parts = said.and_then(Value::as_array).into_iter().flatten();
                     let parts = parts.filter_map(|p| p.get("text")?.as_str());
                     let text = said.and_then(Value::as_str).into_iter().chain(parts);
-                    done.push(CallDone {
-                        id: open.remove(at),
+                    let of = CallDone {
+                        id: of("tool_use_id").to_owned(),
+                        at: written_at(&row),
                         failed: c.get("is_error").and_then(Value::as_bool) == Some(true),
                         text: text.collect(),
-                    });
+                    };
+                    match open.iter().position(|id| *id == of.id) {
+                        Some(at) => {
+                            open.remove(at);
+                            done.push(of);
+                        }
+                        None if of.refused() => lost.push(of.id),
+                        None => {}
+                    }
                 }
                 _ => {}
             }
@@ -394,6 +406,7 @@ pub fn calls(path: &Path, tool: &str, input: &Value) -> Option<CallRows> {
     Some(CallRows {
         open: open.len(),
         done,
+        lost,
     })
 }
 
@@ -514,9 +527,14 @@ pub(crate) fn last_said(transcript: &Path) -> Vec<String> {
 }
 
 fn read_tail(path: &Path) -> Option<String> {
+    read_since(path, u64::MAX)
+}
+
+/// The end of the file at `path`, as it was when that was `since` bytes long, and all that came after.
+fn read_since(path: &Path, since: u64) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.seek(SeekFrom::End(0)).ok()?;
-    f.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+    f.seek(SeekFrom::Start(len.min(since).saturating_sub(TAIL_BYTES)))
         .ok()?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).ok()?;

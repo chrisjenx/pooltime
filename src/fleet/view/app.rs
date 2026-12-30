@@ -414,6 +414,8 @@ pub struct App {
     pub(super) ask_out: HashMap<String, usize>,
     /// The prompts an answer is on its way to.
     pub(super) ask_flying: HashSet<String>,
+    /// The boxes that were left with one on its way, by their prompt.
+    pub(super) ask_left: HashMap<String, super::allow::Ask>,
     /// Since when what a prompt asks is being fetched.
     pub(super) ask_fetch: Option<Instant>,
     /// The reply typed in the peek box.
@@ -554,6 +556,7 @@ impl App {
             ask_done: HashSet::new(),
             ask_out: HashMap::new(),
             ask_flying: HashSet::new(),
+            ask_left: HashMap::new(),
             ask_fetch: None,
             reply: Input::default(),
             hover: None,
@@ -1459,7 +1462,7 @@ impl App {
                     self.trail.clear();
                     self.reply.clear();
                     self.peek = true;
-                    self.ask = None;
+                    self.ask_leave();
                     self.ask_sync();
                     return Action::None;
                 }
