@@ -1610,7 +1610,6 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             // A standalone server runs no pool.
             pool_mcp: crate::config::PoolMcp::Off,
             push: file.push,
-            assistant: file.assistant,
             weights: file.weights,
             start_on: file.start_on,
             machines: file.machines,

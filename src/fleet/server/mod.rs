@@ -67,8 +67,6 @@ pub struct Settings {
     pub sse_keepalive: Duration,
     /// `[fleet.push]`: remote push notifications.
     pub push: crate::config::PushCfg,
-    /// What the removed Assistant stored, which still ages out.
-    pub old_assistant: Option<old_assistant::Stored>,
     /// Uploads from views to sessions' machines; `None` takes none.
     pub uploads: Option<uploads::UploadSettings>,
     /// `[fleet.weights]` as the server started.
@@ -251,7 +249,6 @@ impl Default for Settings {
             inference_url: None,
             sse_keepalive: SSE_KEEPALIVE,
             push: Default::default(),
-            old_assistant: None,
             uploads: None,
             weights: placement::Weights::new(),
             start_on: Default::default(),
@@ -1579,12 +1576,6 @@ impl Hosted {
                 0o600,
             )?;
         }
-        if cfg.assistant.enabled {
-            tracing::warn!(
-                "[fleet.assistant] does nothing any more: the Assistant was removed \
-                 (https://github.com/chrisjenx/pooltime/issues/482)"
-            );
-        }
         Ok(Hosted {
             auth: FleetAuth::open(&fleet_dir.join("fleet.db"))?,
             addr: SocketAddr::new(cfg.bind, cfg.port),
@@ -1594,11 +1585,6 @@ impl Hosted {
                 inference_url: cfg.inference_url.clone(),
                 push: cfg.push.clone(),
                 adopt_refused_profiles: cfg.mcp_adopt_refuse.clone(),
-                old_assistant: Some(old_assistant::Stored {
-                    db: fleet_dir.join("fleet.db"),
-                    dir: fleet_dir.join("assistant"),
-                    retention: cfg.assistant.clone().bounded().retention,
-                }),
                 uploads: Some(uploads::UploadSettings::under(uploads::dir_under(
                     fleet_dir,
                 ))),
@@ -1723,8 +1709,8 @@ impl Hosted {
     pub async fn serve_on(self, listener: TcpListener) -> std::io::Result<()> {
         let state = FleetState::in_pool(self.auth, self.settings, self.pool);
         state.start_push();
-        if let Some(stored) = &state.settings.old_assistant {
-            old_assistant::spawn(stored.clone());
+        if let Some(db) = state.settings.fleet_db.clone() {
+            tokio::task::spawn_blocking(move || old_assistant::clear(&db));
         }
         automated::spawn(&state);
         notices::spawn(&state);
@@ -2386,91 +2372,56 @@ mod tests {
         ));
     }
 
-    /// What is logged while `f` runs.
-    fn logged(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Sink(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        crate::test_support::ensure_callsites_stay_enabled();
-        let own = Sink::default();
-        let to = own.clone();
-        let sub = tracing_subscriber::fmt()
-            .with_writer(move || to.clone())
-            .finish();
-        tracing::subscriber::with_default(sub, f);
-        let out = own.0.lock().unwrap().clone();
-        String::from_utf8(out).unwrap()
-    }
-
-    /// The config of a server that ran the old Assistant at `safe`.
-    fn old_assistant() -> FleetCfg {
-        let mut cfg = FleetCfg::default();
-        cfg.assistant.enabled = true;
-        cfg.assistant.default_level = crate::config::Level::Safe;
-        cfg.assistant.retention = Duration::from_secs(7 * 86400);
-        cfg
-    }
-
-    #[test]
-    fn open_leaves_the_removed_assistant_off_and_says_so_once() {
-        let d = tempfile::tempdir().unwrap();
-        let mut state = None;
-        let said = logged(|| {
-            let hosted = Hosted::open(d.path(), &old_assistant()).unwrap();
-            state = Some(FleetState::new(hosted.auth, hosted.settings));
-        });
-        assert_eq!(
-            said.matches("the Assistant was removed").count(),
-            1,
-            "{said}"
-        );
-        let state = state.unwrap();
-        let snap = state.snapshot();
-        let caps = snap.server_capabilities;
-        assert!(!caps.iter().any(|c| c.contains("assistant")), "{caps:?}");
-
-        let d = tempfile::tempdir().unwrap();
-        let said = logged(|| drop(Hosted::open(d.path(), &FleetCfg::default()).unwrap()));
-        assert!(!said.contains("Assistant"), "{said}");
-    }
-
-    /// What it stored is still dropped once past the config's `retention`.
+    /// Starting on what 1.82.0 left, with its config: the removed Assistant's tables go, and the
+    /// owner's files in its folder and everything else in the database stay.
     #[tokio::test]
-    async fn what_the_removed_assistant_stored_ages_out() {
+    async fn a_server_that_starts_on_what_1_82_0_left_drops_only_the_old_assistants_tables() {
+        use old_assistant::tests::{of_1_82_0, tables};
         let d = tempfile::tempdir().unwrap();
-        let conn = old_assistant::tables(&d.path().join("fleet.db"));
-        let days_ago = |n: u64| (crate::util::now_ms() - n * 86_400_000) as i64;
-        for n in [8, 6] {
-            conn.execute(
-                "INSERT INTO assistant_items (created_at) VALUES (?1)",
-                [days_ago(n)],
-            )
-            .unwrap();
+        let conn = of_1_82_0(&d.path().join("fleet.db"));
+        let theirs = [
+            ("assistant/rules/default.md", "## Never ask\n- my rule\n"),
+            ("assistant/rules/claude-work.md", "## Always ask\n- money\n"),
+            ("assistant/decisions.md", "10 an old line\n"),
+        ];
+        std::fs::create_dir_all(d.path().join("assistant/rules")).unwrap();
+        for (path, text) in theirs {
+            std::fs::write(d.path().join(path), text).unwrap();
         }
-        let left = || -> Vec<i64> {
-            let mut all = conn.prepare("SELECT id FROM assistant_items").unwrap();
-            let all = all.query_map([], |r| r.get(0)).unwrap();
-            all.map(Result::unwrap).collect()
-        };
-        let hosted = Hosted::open(d.path(), &old_assistant()).unwrap();
+        let before = tables(&conn);
+        let kept: Vec<&String> = before
+            .iter()
+            .filter(|t| !t.starts_with("assistant_"))
+            .collect();
+        assert!(kept.len() < before.len());
+
+        let cfg: crate::config::Config = toml::from_str(
+            "[fleet]\nport = 0\n[fleet.push]\nevents = [\"held\"]\n\
+             [fleet.assistant]\nenabled = true\ndefault_level = \"safe\"\nretention = \"1d\"\n",
+        )
+        .unwrap();
+        let hosted = Hosted::open(d.path(), &cfg.fleet).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let serving = tokio::spawn(hosted.serve_on(listener));
+        let old = || tables(&conn).iter().any(|t| t.starts_with("assistant_"));
         for _ in 0..1000 {
-            if left() == [2] {
+            if !old() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         serving.abort();
-        assert_eq!(left(), [2], "the old one goes, the new one stays");
+        assert!(!old(), "{:?}", tables(&conn));
+        let left = tables(&conn);
+        assert!(kept.iter().all(|t| left.contains(t)), "{left:?}");
+        for table in ["tokens", "push_tokens", "proxy_keys", "pin_order"] {
+            let sql = format!("SELECT count(*) FROM {table}");
+            let n: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{table}");
+        }
+        for (path, text) in theirs {
+            assert_eq!(std::fs::read_to_string(d.path().join(path)).unwrap(), text);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # UI rules for pooltime
 
-For the terminal view, the phone app and the Assistant. Read them **before designing** a visible change, and check the
+For the terminal view and the phone app. Read them **before designing** a visible change, and check the
 built result against them before it merges (AGENTS.md, "UI changes").
 
 They come from user feedback on pooltime itself. "Evidence" counts separate pieces of feedback, and how many came after

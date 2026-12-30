@@ -309,8 +309,6 @@ while read -r struct key; do
     ProfileRef) heading='## `[[profiles]]`' ;;
     AnthropicCfg) heading='## `[anthropic]` and `[openai]`' prefix=anthropic. ;;
     OpenAiCfg) heading='## `[anthropic]` and `[openai]`' prefix=openai. ;;
-    # The removed Assistant (#482): its keys load and do nothing.
-    AssistantCfg | ProfileCfg) continue ;;
     # Its one key is a table, named with `machines` under [fleet].
     MachineCfg) continue ;;
     *)

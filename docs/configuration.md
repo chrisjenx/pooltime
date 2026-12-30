@@ -112,7 +112,6 @@ The fleet server inside the daemon. See [Fleet mode](fleet.md#running-the-server
 | `weights` | none | `[fleet.weights]`: what a session of each project costs a machine, by repo name or GitHub `owner/repo`: `"heavy"` (3), `"medium"` (2, also a project not listed), `"light"` (1) or a number above 0 and at most 10. A running server re-reads it ([fleet.md](fleet.md#placement-and-resources)) |
 | `machines` | none | `[fleet.machines."NAME".cleanup]`: cleanup times for one machine, in place of the ones in its `agent.toml`: `unclaimed_hours`, `worktree_idle_hours`, `build_output_hours`, `old_days`. Set them with `pooltime server cleanup`; a running server re-reads them ([fleet.md](fleet.md#cleanup-times-from-the-fleet-server)) |
 | `mcp_adopt_refuse` | `[]` | profile ids that no machine may hand MCP sign-ins of to the broker, besides `claude-work`, which is always refused |
-| `assistant` | none | `[fleet.assistant]`, the removed Assistant: it still loads and does nothing, except that its `retention` sets how long what it stored is kept |
 
 ### `[fleet.push]`
 
