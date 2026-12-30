@@ -103,7 +103,9 @@ pool's host).
   `..` segment: a percent-encoded path is refused, at the relay and again at the server, so no
   encoding can reach anything else. On loopback the relay adds well under a millisecond per
   request.
-- **Who may use it.** The server route takes machine tokens only (views and admins are refused).
+- **Who may use it.** The server route takes machine tokens (views and admins are refused) and
+  [client keys](remote-access.md#client-keys-for-ci-and-scripts), for programs outside the fleet:
+  those reach `/v1/*` and the probe, not `/health`, and their answers don't name the account.
   The relay itself checks no key: it passes on the key Claude Code sends (`ANTHROPIC_AUTH_TOKEN`:
   the machine's own pool key from `agent join`, or the pool's `proxy_key` that `agent setup`
   wrote), and the pool checks it exactly as before, so a request without it is refused and the
@@ -257,7 +259,8 @@ code) for the app to scan, or paste the code. Sessions work with any view. Chat 
 the app need an `--admin` view and a server that runs inside `pooltime serve` with
 `[fleet] enabled = true` (above): they go through the server's pool passthrough
 (`/fleet/v1/pool/v1/messages`, `/fleet/v1/pool/v1/models`, `/fleet/v1/pool/api/v1/status`), which a
-standalone `pooltime server run` does not have. The journal records chat requests with the client
+standalone `pooltime server run` does not have. `pooltime keys` uses it too
+(`/fleet/v1/pool/api/v1/keys`). The journal records chat requests with the client
 `view:NAME`.
 
 ### 2. Each agent
@@ -304,7 +307,7 @@ installs `bw` on a yes. See
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (one with too little memory for builds). [Light sessions](#a-light-machine) go to a light machine while it has room; sessions that build stay off it. See [Placement](#placement-and-resources) |
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
-| `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
+| `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; a 12-core 48 GB mini gets 8, a 10-core 32 GB laptop 6, or 3 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
 | `--fleet-login on\|off\|auto` | take the fleet server's Bitwarden login, which `pooltime secrets` needs (`on`), or keep whatever login is here (`off`). `auto` (the default): every Mac but a `light` one and one set up without secrets. See [Deploy keys](secrets.md) |
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
@@ -542,6 +545,9 @@ any_claude_version = false        # true: try on Claude Code versions outside th
 enabled = true                    # false: respawn sessions only when asked
 idle_minutes = 10                 # how long a session must have done nothing
 
+[resume]                          # see "After a reboot or a power cut"
+enabled = true                    # false: after a restart sessions stay asleep until a message
+
 [uploads]                         # see "Uploads from the phone app"
 enabled = true                    # false: take no uploads (the app offers no File for this machine)
 
@@ -672,15 +678,15 @@ there, and the project).
 
 Beside "New sessions: …" the header shows the pool: accounts by state, the time to empty from
 the runway forecast, this week's usage beside the rolling headroom, and the mean 5-hour usage, for
-example `pool 6 subs: 1 billing · 5 ok · runway ok · week 3.7 subs used (on pace 3.7) · 5.0 left
+example `pool 4 subs: 1 billing · 3 ok · runway ok · week 2.4 subs used (on pace 2.8) · 2.6 left
 now · 5h 12%`. "week" is what the pool consumed since the week began (it never drops within a
 week); "left now" is the accounts' rolling 7-day windows summed, which jumps up when an account's
-window resets. Without the burn report the line shows the rolling share instead (`7d 16% used ·
-5.0 left now`). These are the same numbers as `pooltime status` and the MCP `pool_health` and
+window resets. Without the burn report the line shows the rolling share instead (`7d 35% used ·
+2.6 left now`). These are the same numbers as `pooltime status` and the MCP `pool_health` and
 `pool_usage` tools. The accounts turn rose when one needs signing in again. A part turns amber
 when capacity is low: the rolling 7-day windows 90% used, no account ready, or the pool running
 out before its reset. On a narrow terminal the 5-hour usage goes first, then the usage, runway
-and accounts shorten in that order (`pool 5/6 ok · runway ok · wk 3.7 used · 5.0 left`), then
+and accounts shorten in that order (`pool 3/4 ok · runway ok · wk 2.4 used · 2.6 left`), then
 the usage and the runway go; the line never wraps.
 The pool is the fleet server's when the view's token is an admin's and the server runs inside a
 pool (`/fleet/v1/pool/…`). Otherwise it is the daemon on this machine, read with the management
@@ -753,6 +759,76 @@ rows show how long ago the session last wrote to its transcript, and placement d
 them as load. Agents that report no activity (older ones) are grouped by state as before.
 `s:idle` and `s:scheduled` in the find box filter on the new groups; `s:working` matches only
 the Working group. The phone app groups and counts sessions the same way.
+
+### After a reboot or a power cut
+
+When a machine comes back after a reboot, a power cut or a crash, its sessions go on by themselves with
+what they were doing. A planned shutdown is the same to them. This is on by default; `pooltime agent set
+--auto-resume off` (`[resume] enabled = false`) leaves them asleep on that machine until a message wakes
+them.
+
+| What the session was at | What happens |
+|---|---|
+| in the middle of a turn, or something it had started in the background still ran | started with its conversation and one message (below), and goes on |
+| at a question dialog, a plan or a permission prompt, or it had asked something in its text | started and told that nobody answered; it asks the same again |
+| a wake-up or schedule to come | started without a message: that arms them again |
+| a wake-up or schedule that fell due while the machine was down | told to do it now, once, however often it was missed |
+| finished or idle | left asleep, as it was |
+| stopped or removed, moved away, or its folder is gone | left |
+| an assistant that a keeper of its own starts on this machine (`assistant keep`) | left to that, so that it isn't started twice |
+
+The message says when the machine went down and came back, and that every process the session had is
+gone (background commands, watchers, dev servers, emulators, subagents), with the commands pooltime
+knows of. It asks the session to look at how things stand first, and to check whether a command that was
+cut off took effect before it repeats one: a push, a merge, a deploy, a migration.
+
+**How it knows.** The agent writes down what each session with a process is at, with every change and
+every 20 seconds (`running.json` in its folder), so nothing depends on a clean shutdown. When it starts
+and finds the processes gone, it reads each session's job file and the end of its conversation, decides,
+and keeps that in `resumes.json`: a second power cut in the middle goes on from there. What was decided stays
+decided when only the agent starts again.
+
+**Only the processes ended**, and the machine stayed up (a logout, a crash of Claude Code's service): a
+session that was cut off at work while the agent was away too goes on the same way, and is told so. One
+that ended by itself, as idle sessions do, stays asleep, and so does one at a question that can still be
+answered. After an update of the agent the processes are all there, and nothing happens.
+
+**One after the other.** They start once the fleet server answers, 5 seconds apart: turns first, then
+questions, then schedules.
+
+**Never twice.** A message goes the way of a reply. A session that somebody's message started
+meanwhile gets it into the process it has, and is told that what was written to it since counts more; one
+that has come to its end by then, or that Claude Code brought back by itself, is left alone. When
+the agent ends while it sends, the conversation tells the next one whether the message arrived.
+
+**Giving up.** A session that goes down again within 15 minutes of its start, with the machine or alone, is
+started 3 times in all, and then left. A message still starts it.
+
+**Turned off** while some are still to come: they stay asleep, also when it is turned on again later.
+
+**Where it shows.** The machines screen of `pooltime view` and the machines in the phone app have a line under
+the machine: `restarted 7h ago, down 7m · 5 of 5 sessions resumed · 8 others idle or done`. It counts those
+that had something to go on with, and goes after a day. A session that did not resume is named there, with what
+it was at, why it didn't, and what to do; the view says so above its list too, and the app in its title. That stays
+until it runs again or is removed, a week at most. After another restart only those that were given up are still
+named. While resuming is turned off nothing is shown.
+
+`pooltime agent doctor` on the machine says what came of the last restart (how many resumed, how many were
+left and why) and names each session that should have resumed and did not, and `logs/fleet-agent.log` has a line for each session.
+
+A one-shot kept in the project's `.claude/scheduled_tasks.json` (`durable`) that was missed is Claude
+Code's own to raise: it asks you whether to run it.
+
+**What a Mac needs** to come back with nobody there; the doctor warns of what is missing on a `remote`
+machine:
+
+- *Power:* `sudo pmset -a autorestart 1`, or a desktop Mac stays off after a power cut. Off by default.
+- *FileVault off*, or somebody has to unlock the disk after every restart
+  ([Headless machines](#headless-machines)).
+- *Automatic login* (System Settings, Users & Groups), or the agent installed with `--headless`: the
+  usual service starts only once somebody is logged in.
+
+On Linux the agent's unit needs lingering (`loginctl enable-linger`), which `--headless` turns on.
 
 ### Sessions that need you while they work
 
@@ -2626,7 +2702,7 @@ is written over (the machine the session comes from normally has it too).
 **Failure notes.** Every failure says what failed and why, with the words of the command that
 failed (its first `fatal:` or `error:` line, else the first line that isn't a `hint:`, on its
 error output or else its output, trimmed). What the fleet server, the views and pushes see names
-no one's folders: the home folder is said `~` (as in `~/.infra.env`) and any other absolute path
+no one's folders: the home folder is said `~` (as in `~/.app.env`) and any other absolute path
 `<path>`, every one wherever it starts in a word (after `=`, `:` or `file://` too, as in
 `PATH=/a:/b`, and the path of an `ssh://host/…` URL) and including the words after it when it
 has spaces in it; the note is one line of at most 600 characters. The session's own note ("The move to mini-1 was cancelled
@@ -3290,7 +3366,7 @@ server's `config.toml`, by repo name or GitHub project:
 ```toml
 [fleet.weights]
 "mobile-app" = "heavy"            # 3
-"acme/route-planner" = "medium"      # 2 (a project without a weight is medium)
+"acme/shop" = "medium"            # 2 (a project without a weight is medium)
 handbook = "light"                # 1; a number (above 0, at most 10) works too
 ```
 
@@ -3346,7 +3422,7 @@ applies the rules above among them (rule `location`, or `light_preferred` for a 
 light machine).
 
 **Why it went there.** Every placement says why, with the numbers it decided on:
-`mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
+`mini-a: least loaded · busy 4/8 · load 4.0/12 · 22.0 GB free` (the rule is one of least loaded,
 least loaded remote (or local) machine for `@remote` / `@local`, kept off the light
 machines, light session on a light machine, all busy: least bad, all short of memory: least bad,
 asked for, the only machine that can take it, no remote (or local) machine can take it). The view's status
@@ -4176,7 +4252,7 @@ There are two ways, one per machine:
 - **Through the fleet server** (`--server`, recommended): every machine pushes and pulls through the
   always-on fleet server, so it works with any machine, the laptop included, switched off. It also
   carries user-scope MCP servers and the server's [secrets](#secrets-for-mcp-servers).
-- **Through a shared folder** (`--dir`): a shared filesystem, such as CephFS, mounted on every
+- **Through a shared folder** (`--dir`): a shared filesystem mounted on every
   machine. Folders are symlinked into it.
 
 Credentials are never shared either way: the keys listed under [Kept per machine](#kept-per-machine),
@@ -4516,7 +4592,7 @@ keeps the only refresh token and refreshes it, and every machine reaches the ser
 ```sh
 # On the fleet server:
 pooltime server mcp login linear --url https://mcp.linear.app/mcp
-pooltime server mcp login home-assistant --url https://ha.example.com/mcp_server/sse
+pooltime server mcp login wiki --url https://wiki.example.com/mcp
 pooltime server mcp list                # status, token expiry, last refresh; never a token, nor a URL's query
 pooltime server mcp logout linear       # machines take it out within a minute
 ```
@@ -5184,7 +5260,7 @@ top records what was written last.
 #### How files stay in step
 
 - Each file sync holds an exclusive `flock` on a lock file in the share (`.locks/`), so two machines
-  never write the same file at once. CephFS honours these across machines.
+  never write the same file at once. The filesystem must honour these across machines (CephFS does).
 - Each side is compared with the copy both last agreed on. A change on one side is copied over.
   Changes on both sides are merged three ways:
   - JSON settings merge key by key;

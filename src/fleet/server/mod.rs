@@ -113,6 +113,9 @@ pub struct Settings {
     /// A standalone server's pool, on its own host or over https: machines' inference is
     /// forwarded there ([`local_pool`]). A server inside a pool uses that pool instead.
     pub local_pool: Option<Arc<local_pool::LocalPool>>,
+    /// The pooltime home whose client keys ([`crate::client_keys`]) may use the inference relay.
+    /// `None`: none may.
+    pub keys_home: Option<PathBuf>,
     /// Names machines reach this host by (advertised names, the bind address), for the pool
     /// URLs a machine's profiles may use ([`local_pool::relay_names`]).
     pub relay_hosts: Vec<String>,
@@ -266,6 +269,7 @@ impl Default for Settings {
             move_timing: moves::MoveTiming::default(),
             known_dir: None,
             local_pool: None,
+            keys_home: None,
             relay_hosts: Vec::new(),
             relay_url_hint: None,
             relays_in_flight: InFlight::default(),
@@ -1603,6 +1607,7 @@ impl Hosted {
                     .map(remote_update::StarterRef),
                 moves_dir: Some(fleet_dir.to_path_buf()),
                 known_dir: Some(fleet_dir.to_path_buf()),
+                keys_home: fleet_dir.parent().map(Path::to_path_buf),
                 relay_hosts: cfg
                     .advertise
                     .iter()
@@ -1645,6 +1650,21 @@ impl Hosted {
         self.settings.local_pool = Some(Arc::new(pool));
         self.settings.relay_url_hint = url_hint;
         self
+    }
+
+    /// The base URL a client key ([`crate::client_keys`]) is used with from anywhere: the
+    /// inference relay on the server's public URL. `None` unless that URL's certificate is one
+    /// every system trusts (`pooltime server join-url URL --trust system`): a client outside the
+    /// fleet has nothing to pin.
+    pub fn client_base_url(&self) -> Option<String> {
+        let (url, system) = self.settings.join.as_ref()?.current();
+        system.then(|| {
+            format!(
+                "{}{}",
+                url.trim_end_matches('/'),
+                crate::fleet::proto::INFERENCE_PATH
+            )
+        })
     }
 
     /// Machines' inference relayed now: stopping waits for it ([`InFlight::idle`]).

@@ -223,7 +223,7 @@ pub fn pool_use(status: &Value, burn: Option<&Value>) -> PoolUse {
     }
 }
 
-/// `week 4.9 subs used (on pace 6.2)` (without the pace in the week's first hour); `None`
+/// `week 2.4 subs used (on pace 3.6)` (without the pace in the week's first hour); `None`
 /// without the week's figure.
 pub fn week_text(u: &PoolUse) -> Option<String> {
     let used = u.week_used?;
@@ -233,7 +233,7 @@ pub fn week_text(u: &PoolUse) -> Option<String> {
     })
 }
 
-/// `5.0 left now`: the rolling 7-day headroom.
+/// `2.6 left now`: the rolling 7-day headroom.
 pub fn left_text(u: &PoolUse) -> Option<String> {
     u.left_now.map(|l| format!("{l:.1} left now"))
 }

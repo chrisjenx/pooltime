@@ -27,10 +27,10 @@ Placeholders used here: `mini-1` is the host that runs the pool and the fleet se
 
 | Listener | Default | Paths | Auth |
 |---|---|---|---|
-| pool (`pooltime serve`) | `http://127.0.0.1:3460` | `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`: inference for Claude Code | `proxy_key`, or a machine's own key from the fleet (`/v1/models` is open) |
+| pool (`pooltime serve`) | `http://127.0.0.1:3460` | `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`: inference for Claude Code | `proxy_key`, a machine's own key from the fleet, or a [client key](#client-keys-for-ci-and-scripts) (`/v1/models` is open) |
 | | | `/`, `/assets/*`, `/api/*`, `/mcp`: dashboard, management API, MCP | local key, and only with a `127.0.0.1` / `localhost` `Host`; `/api/*` also takes the [remote admin key](#manage-a-pool-on-another-machine) under any `Host` |
 | | | `/health` | none |
-| fleet server (`pooltime server run`, or `[fleet]` in the pool) | `https://127.0.0.1:3470` | `/fleet/v1/*`: agents, views, the phone app, (admin tokens) the pool through `/fleet/v1/pool/*`, and (machine tokens) the machines' inference through `/fleet/v1/inference/*` | join codes, then bearer tokens per machine / view; TLS with the server's own self-signed certificate |
+| fleet server (`pooltime server run`, or `[fleet]` in the pool) | `https://127.0.0.1:3470` | `/fleet/v1/*`: agents, views, the phone app, (admin tokens) the pool through `/fleet/v1/pool/*`, and (machine tokens and [client keys](#client-keys-for-ci-and-scripts)) inference through `/fleet/v1/inference/*` | join codes, then bearer tokens per machine / view; TLS with the server's own self-signed certificate |
 | a fleet machine's inference relay (`pooltime agent run`) | `http://127.0.0.1:3466` | `/v1/*`, `/health`: its own Claude Code's inference, passed on to the fleet server | loopback only (loopback `Host`, no `Origin`); the pool checks the key Claude Code sends |
 
 The phone app needs only the fleet server: its chat and pool tabs go through
@@ -554,7 +554,7 @@ strip that header at the proxy.
 
 | Path | On a mesh VPN | On the public internet |
 |---|---|---|
-| fleet `/fleet/v1/*` (fleet machines' inference included) | yes | yes, behind a proxy with rate limiting, pooltime kept up to date |
+| fleet `/fleet/v1/*` (inference of fleet machines and [client keys](#client-keys-for-ci-and-scripts) included) | yes | yes, behind a proxy with rate limiting, pooltime kept up to date |
 | pool `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models` | yes, with `proxy_key` | only behind TLS, with `proxy_key` set, rate limited |
 | pool `/health` | harmless | no need: leave it off the proxy |
 | pool `/api/*` with the remote admin key | yes, from your own machines | **never** |
@@ -568,6 +568,54 @@ dashboard of a remote pool, tunnel it over SSH and unlock it with a one-time cod
 ssh -N -L 3460:127.0.0.1:3460 me@mini-1   # then open http://127.0.0.1:3460/ on this machine
 pooltime unlock                           # on mini-1, or here once remote management is set up
 ```
+
+## Client keys for CI and scripts
+
+Something outside the fleet, such as a CI job that runs Claude Code, uses the pool with a **client
+key**: it buys inference and nothing else (no management, no fleet), has its own name and usage, and
+ends the moment it is removed.
+
+```sh
+pooltime keys add ci-app | gh secret set POOLTIME_KEY --repo me/app   # the key goes only to the pipe
+pooltime keys list                                                    # last use, requests, errors, tokens
+pooltime keys remove ci-app                                           # stops working at once
+```
+
+These run on the pool's machine, on one that
+[manages it](#manage-a-pool-on-another-machine), and on one with an admin view of the fleet server
+the pool runs in, unless Claude Code there uses a pool of that machine's own. The dashboard's **Keys** view does the
+same. The key is shown once: pooltime keeps only its hash
+(`~/.pooltime/client-keys.json`). In the journal its requests are the client `key:ci-app`.
+
+The client reaches the pool through the fleet server's public URL, over TLS, at
+`/fleet/v1/inference`; nothing more has to be exposed for it. `keys add` prints the whole base URL
+when the server has a [certificate every system trusts](#2b-terminate-tls-at-the-proxy-lets-encrypt-and---trust-system)
+(`pooltime server join-url URL --trust system`). Claude Code takes both from its environment:
+
+```sh
+ANTHROPIC_BASE_URL=https://fleet.example.com/fleet/v1/inference
+ANTHROPIC_API_KEY=ptc_...
+```
+
+In GitHub Actions, with `anthropics/claude-code-action`:
+
+```yaml
+- uses: anthropics/claude-code-action@v1
+  env:
+    ANTHROPIC_BASE_URL: https://fleet.example.com/fleet/v1/inference
+  with:
+    anthropic_api_key: ${{ secrets.POOLTIME_KEY }}
+```
+
+- Give each repository its own key, so each can be watched and removed by itself.
+- To replace a key without a gap, add a second one, change the secret, then remove the first. A
+  leaked key: remove it first.
+- Whoever holds a key can spend the pool's quota from anywhere the fleet server is reachable. A
+  workflow that runs code from forks must not get it.
+- The keys live with the pool: moving it to another host without `client-keys.json` ends them. A
+  standalone `pooltime server run` takes the keys of the pool that shares its pooltime home only.
+- A client that gets `401` with "unknown or was removed" has a wrong or removed key. A rejected key
+  belongs to no name, so it doesn't show in `keys list`.
 
 ## Manage a pool on another machine
 

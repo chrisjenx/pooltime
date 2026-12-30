@@ -49,6 +49,9 @@ pub async fn count_tokens(State(app): State<Arc<AppState>>, req: Request) -> Res
     // As in `/v1/messages`: dropping the handler (client gone) writes `client_cancelled`.
     let journal = Journal::start(app.store.clone(), &request_id, OffsetDateTime::now_utc());
     journal.set_path(req.uri().path());
+    if let Some(c) = req.extensions().get::<super::auth::FleetClient>() {
+        journal.set_client(&c.0);
+    }
     let (parts, body) = req.into_parts();
     let (raw_body, json) = match read_json(&parts.headers, body).await {
         Ok(v) => v,

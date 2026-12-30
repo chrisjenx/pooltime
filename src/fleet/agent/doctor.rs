@@ -35,13 +35,13 @@ pub struct Check {
 }
 
 impl Check {
-    pub(super) fn ok(text: impl Into<String>) -> Check {
+    pub(in crate::fleet::agent) fn ok(text: impl Into<String>) -> Check {
         Check {
             mark: Mark::Ok,
             text: text.into(),
         }
     }
-    pub(super) fn warn(text: impl Into<String>) -> Check {
+    pub(in crate::fleet::agent) fn warn(text: impl Into<String>) -> Check {
         Check {
             mark: Mark::Warn,
             text: text.into(),
@@ -205,6 +205,13 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     lines.extend(check_shell_waits(cfg, &cc, &home).await);
     lines.extend(check_repos(cfg, &dirs, &home));
     lines.extend(check_prompts(cfg));
+    {
+        use super::resume::comes_back;
+        let start = tokio::task::spawn_blocking(comes_back::look).await;
+        let state = super::runner::state_dir(cfg);
+        lines.extend(comes_back::sessions(cfg.resume.enabled, &state));
+        lines.extend(comes_back::check(start.unwrap_or_default(), cfg.location));
+    }
     let default_dir = dirs
         .first()
         .cloned()

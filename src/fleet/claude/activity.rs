@@ -561,7 +561,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parked_on_a_cron_is_scheduled_not_working() {
-        // The owner's example: `"status":"idle","state":"working"`, tempo idle, one session_cron.
+        // For example `"status":"idle","state":"working"`, tempo idle, one session_cron.
         let j = job("working", "idle", 1, 0, &["session_cron"]);
         let a = of(Working, Some(StIdle), Some(&j), Some(138)).unwrap();
         assert_eq!(

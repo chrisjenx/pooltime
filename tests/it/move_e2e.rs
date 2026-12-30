@@ -22,9 +22,11 @@
 //! branch the mini asks for (`e2e_commits_through_the_remote`). And a session cleared since it
 //! started, there and back (`e2e_a_cleared_session_moves_and_comes_home`).
 //!
-//! The same rig tries replies to a session ([`replies`]).
+//! The same rig tries replies to a session ([`replies`]), and sessions that go on after a power cut
+//! ([`resume`]).
 
 mod replies;
+mod resume;
 mod rig;
 
 use std::path::{Path, PathBuf};

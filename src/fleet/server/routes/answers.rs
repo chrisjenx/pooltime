@@ -358,7 +358,7 @@ mod tests {
     fn blocked() -> SessionInfo {
         SessionInfo {
             session_id: "s1".into(),
-            project: "o/homelab".into(),
+            project: "o/shop".into(),
             state: SessionState::Blocked,
             needs: Some("Which region?".into()),
             ..SessionInfo::default()

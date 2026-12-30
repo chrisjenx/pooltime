@@ -22,7 +22,7 @@ draw their own notifications (`PushPrefs.draws`/`clears`).
 - Never log tokens, session names or per-heartbeat lines; counts only.
 - Without `include_names`, no profile label leaves the server (no `profile` data, group/thread `pooltime`).
 - Backwards compatible: old views (no presence = today's behaviour), old apps (no `draws`/`clears` = today's messages), old servers (presence 404 → view stops sending).
-- Commit identity: `git -c user.name=Claude -c user.email=noreply@anthropic.com commit` (laptop/mini gitconfig has no `[user]`).
+- Commit identity: `git -c user.name=Claude -c user.email=noreply@anthropic.com commit` (a machine's gitconfig may have no `[user]`).
 
 ## Review Focus
 

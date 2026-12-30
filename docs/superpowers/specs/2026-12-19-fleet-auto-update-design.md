@@ -4,13 +4,13 @@ Status: built. User docs: [fleet.md, Updates](../../fleet.md#updates).
 
 ## Problem
 
-The fleet is a fleet server and pool on an always-on Linux host (release tarballs, user systemd
-services), a laptop, and Mac minis running the fleet agent (Homebrew, launchd). Before this, each
-agent updated itself to the newest GitHub release every 6 hours, on its own clock. Machines drifted
-apart from each other and from the server, the server's host never updated by itself, and nobody
-could see which machine ran what without logging in to it.
+A fleet can be a fleet server and pool on an always-on Linux host (release tarballs, user systemd
+services), plus a laptop and Mac minis running the fleet agent (Homebrew, launchd). Before this,
+each agent updated itself to the newest GitHub release every 6 hours, on its own clock. Machines
+drifted apart from each other and from the server, the server's host never updated by itself, and
+nobody could see which machine ran what without logging in to it.
 
-The owner wants the minis to update by themselves and stay in step with the fleet server and pool.
+Machines should update by themselves and stay in step with the fleet server and pool.
 
 ## Decisions
 

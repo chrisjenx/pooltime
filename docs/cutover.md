@@ -17,8 +17,8 @@ Rules that hold throughout:
 
 Use pooltime v1.0.0 or later (`pooltime --version`).
 
-1. **Sign in two accounts that bro does not use** (for example two accounts whose bro login has
-   already expired). Each opens a browser; in paste mode, run it in your own terminal.
+1. **Sign in two accounts that bro does not use**. Each opens a browser; in paste mode, run it in
+   your own terminal.
 
    ```sh
    pooltime accounts add <spare-1> --email <spare-1-email>

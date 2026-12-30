@@ -2627,7 +2627,7 @@ async fn an_admin_streams_chat_through_the_pool_passthrough() {
     // The journal names the phone like a fleet machine.
     crate::support::eventually("journal row with the fleet client", async || {
         pool.store
-            .read(|c| pooltime::store::journal::list(c, false, 10))
+            .read(|c| pooltime::store::journal::list(c, false, None, 10))
             .unwrap()
             .iter()
             .any(|r| r.request.client.as_deref() == Some("view:me"))
@@ -2769,7 +2769,7 @@ async fn a_machine_relays_inference_to_the_pool_as_itself() {
     // The journal names the machine, as for a direct call with its key.
     crate::support::eventually("journal row naming the machine", async || {
         pool.store
-            .read(|c| pooltime::store::journal::list(c, false, 10))
+            .read(|c| pooltime::store::journal::list(c, false, None, 10))
             .unwrap()
             .iter()
             .any(|r| r.request.client.as_deref() == Some("mini"))

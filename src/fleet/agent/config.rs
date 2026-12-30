@@ -85,6 +85,9 @@ pub struct AgentConfig {
     /// Whether idle sessions move to a newly installed Claude Code by themselves.
     #[serde(default, skip_serializing_if = "RespawnConfig::is_default")]
     pub respawn: RespawnConfig,
+    /// Whether sessions go on by themselves after a reboot or a power cut.
+    #[serde(default, skip_serializing_if = "ResumeConfig::is_default")]
+    pub resume: ResumeConfig,
     /// Whether files views upload are fetched into sessions' folders here.
     #[serde(default, skip_serializing_if = "UploadsConfig::is_default")]
     pub uploads: UploadsConfig,
@@ -393,6 +396,26 @@ impl RespawnConfig {
     pub fn idle(&self) -> Option<std::time::Duration> {
         self.enabled
             .then(|| std::time::Duration::from_secs(self.idle_minutes.saturating_mul(60)))
+    }
+}
+
+/// `[resume]`: sessions that go on by themselves once the machine is back (`docs/fleet.md`,
+/// [`super::resume`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResumeConfig {
+    pub enabled: bool,
+}
+
+impl Default for ResumeConfig {
+    fn default() -> Self {
+        ResumeConfig { enabled: true }
+    }
+}
+
+impl ResumeConfig {
+    fn is_default(&self) -> bool {
+        *self == ResumeConfig::default()
     }
 }
 
@@ -834,6 +857,7 @@ impl AgentConfig {
             share: Default::default(),
             rewind: RewindConfig::default(),
             respawn: RespawnConfig::default(),
+            resume: ResumeConfig::default(),
             uploads: UploadsConfig::default(),
             profile_labels: BTreeMap::new(),
             tunnel: TunnelConfig::default(),
@@ -1884,19 +1908,19 @@ mod tests {
     fn capacity_derives_from_hardware_and_halves_only_derived_light() {
         use crate::fleet::proto::MachineRole;
         const GIB: u64 = 1 << 30;
-        // An 18-core 64 GB mini: min(12, 12.8) = 12.
+        // A 12-core 48 GB mini: min(8, 9.6) = 8.
         assert_eq!(
-            derived_capacity(18, Some(64 * GIB), MachineRole::Heavy),
-            Some(12)
+            derived_capacity(12, Some(48 * GIB), MachineRole::Heavy),
+            Some(8)
         );
-        // A 16-core 128 GB laptop: 10, halved for the light role.
+        // A 10-core 32 GB laptop: 6, halved for the light role.
         assert_eq!(
-            derived_capacity(16, Some(128 * GIB), MachineRole::Heavy),
-            Some(10)
+            derived_capacity(10, Some(32 * GIB), MachineRole::Heavy),
+            Some(6)
         );
         assert_eq!(
-            derived_capacity(16, Some(128 * GIB), MachineRole::Light),
-            Some(5)
+            derived_capacity(10, Some(32 * GIB), MachineRole::Light),
+            Some(3)
         );
         // Memory bound, never below 1, unknown cores unknown.
         assert_eq!(

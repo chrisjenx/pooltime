@@ -399,6 +399,84 @@ impl Machine {
         tokio::task::block_in_place(|| r.thread.join()).unwrap();
     }
 
+    /// As a power cut does to it: every process of its Claude Code (its service, the sessions, what they
+    /// run) ends at once and cleans nothing up. `politely`: they are asked to end first, as in a
+    /// shutdown. Only processes that this profile's folder is named to, and their children.
+    pub fn power_cut(&self, politely: bool) {
+        let signal = |sig: i32| {
+            for pid in self.processes() {
+                // SAFETY: a plain kill(2) of a process found just now by this profile's own path.
+                unsafe { libc::kill(pid, sig) };
+            }
+        };
+        let gone = |within: Duration| {
+            let until = Instant::now() + within;
+            while !self.processes().is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        if politely {
+            signal(libc::SIGTERM);
+            gone(Duration::from_secs(5));
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        while !self.processes().is_empty() {
+            assert!(Instant::now() < until, "{}: something lives on", self.name);
+            signal(libc::SIGKILL);
+            gone(Duration::from_secs(1));
+        }
+    }
+
+    /// The processes that run with this profile as their `CLAUDE_CONFIG_DIR`, and all under them.
+    fn processes(&self) -> Vec<i32> {
+        let mark = format!("CLAUDE_CONFIG_DIR={}", self.config.display());
+        // `(pid, parent, whether it has the mark)`.
+        let all: Vec<(i32, i32, bool)> = if cfg!(target_os = "macos") {
+            let out = std::process::Command::new("ps")
+                .args(["eww", "-axo", "pid=,ppid=,command="])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let row = |l: &str| {
+                let (pid, rest) = l.trim_start().split_once(' ')?;
+                let (ppid, what) = rest.trim_start().split_once(' ')?;
+                Some((pid.parse().ok()?, ppid.parse().ok()?, what.contains(&mark)))
+            };
+            text.lines().filter_map(row).collect()
+        } else {
+            let row = |e: std::fs::DirEntry| {
+                let pid = e.file_name().to_str()?.parse().ok()?;
+                let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+                // After the name, which may hold anything: the state, then the parent.
+                let mut rest = stat.rsplit_once(')')?.1.split_whitespace();
+                if rest.next()? == "Z" {
+                    return None;
+                }
+                let ppid = rest.next()?.parse().ok()?;
+                let env = std::fs::read(e.path().join("environ")).unwrap_or_default();
+                let env = String::from_utf8_lossy(&env).into_owned();
+                Some((pid, ppid, env.contains(&mark)))
+            };
+            let procs = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+            procs.filter_map(row).collect()
+        };
+        let me = std::process::id() as i32;
+        let mut mine: Vec<i32> = (all.iter())
+            .filter(|(pid, _, marked)| *marked && *pid != me)
+            .map(|(pid, ..)| *pid)
+            .collect();
+        loop {
+            let more: Vec<i32> = (all.iter())
+                .filter(|(pid, ppid, _)| mine.contains(ppid) && !mine.contains(pid) && *pid != me)
+                .map(|(pid, ..)| *pid)
+                .collect();
+            if more.is_empty() {
+                return mine;
+            }
+            mine.extend(more);
+        }
+    }
+
     /// `claude agents --json --all` in this profile, parsed; off the async workers, killed
     /// after [`CLAUDE_TIMEOUT`].
     pub async fn agents(&self) -> Result<Vec<Value>, String> {

@@ -33,8 +33,9 @@ scripts/check-docs.sh                         # doc blocks tagged `sh run`, subc
 scripts/check-private-info.sh --staged        # no private IPs, home paths, emails, keys or private terms in added lines
 ```
 
-When you change proxy, streaming, routing or account-state behaviour, also run the differential
-harness against bro (needs `bun` and a bro-cli checkout; not part of CI), see `harness/README.md`:
+When you change proxy, streaming, routing or account-state behaviour and have a copy of the bro-cli
+branch that `harness/README.md` names (it is no longer public), also run the differential harness
+against bro (needs `bun`; not part of CI). Without that copy, say in the PR that it was not run:
 
 ```sh
 cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
@@ -105,6 +106,8 @@ See [docs/architecture.md](docs/architecture.md) for the module map and request 
   alerts, account choice, model table.
 - `src/claude_code/`: Claude Code profile connect/disconnect, pins, status line, MCP registration.
 - `src/store/`: SQLite journal, timeline, usage history, retention.
+- `src/client_keys.rs`: named, inference-only keys for programs outside the fleet (`pooltime keys`,
+  the dashboard's Keys view), taken by `/v1/*` and by the fleet server's inference relay.
 - `src/fleet/launcher/`: what the agent's service starts; two versions side by side, a trial, and
   going back. `state.rs` decides (pure), its lines (`proto.rs`) must stay compatible: a launcher
   outlives many releases.
@@ -229,7 +232,7 @@ For anything the user sees: the terminal view, the phone app.
 ## Finished sessions
 
 A session that has finished its work keeps what should last (pushed, merged, noted in the issue),
-then removes itself with its worktree and branch. The owner agreed this for pooltime only, so it
+then removes itself with its worktree and branch. This holds for pooltime only, so it
 stays out of the rules pooltime shares with every project (`src/fleet/agent/share.rs`).
 
 ## What sessions are told (keep it current)
@@ -248,6 +251,7 @@ it is read by every session, in every project.
 | Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
 | Notices of the fleet server (abandoned worktrees, idle sessions) | `about_worktrees`, `about_idle`, `src/fleet/server/notices.rs` |
 | Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) |
+| After a restart of the machine | `text`, `src/fleet/agent/resume/note.rs` |
 
 Installed copies of the fleet rule and the guard rules are upgraded only from texts pooltime
 knows: a test pins each current text and fails when it changes, saying where the old one goes
@@ -299,7 +303,7 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
   (the PEM `pooltime-release-sign keygen` writes, holding both private keys) and fails without it,
   because pooltime refuses unsigned releases. The public halves are in `packaging/release-keys/`,
   built into the binary and copied into `install.sh` (a test keeps them identical). The owner
-  keeps the private PEM in Bitwarden. Rotating the keys takes two releases: machines only trust
+  keeps the private PEM outside GitHub. Rotating the keys takes two releases: machines only trust
   the keys their installed binary carries, so first ship a release that has the new public keys
   but is still signed with the old secret, let the fleet update to it, and only then switch the
   secret to the new keys. The tap job checks the published signatures before it updates the

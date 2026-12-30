@@ -1831,7 +1831,7 @@ fn passes(why: &str) -> bool {
 }
 
 /// Calls an admin may make on the pool this server runs in: its status and usage, signing
-/// accounts in, and inference ([`pool_inference`]).
+/// accounts in, its client keys, and inference ([`pool_inference`]).
 fn pool_call_allowed(method: &axum::http::Method, path: &str) -> bool {
     if pool_inference(method, path) {
         return true;
@@ -1843,6 +1843,8 @@ fn pool_call_allowed(method: &axum::http::Method, path: &str) -> bool {
         ("POST", ["api", "v1", "accounts", id, "login"]) => !id.is_empty(),
         ("GET", ["api", "v1", "signin", id]) => !id.is_empty(),
         ("POST", ["api", "v1", "signin", id, "code" | "bind"]) => !id.is_empty(),
+        ("GET" | "POST", ["api", "v1", "keys"]) => true,
+        ("DELETE", ["api", "v1", "keys", name]) => crate::fleet::server::auth::valid_name(name),
         _ => false,
     }
 }
@@ -2210,5 +2212,10 @@ mod tests {
         assert!(pool_call_allowed(&Method::GET, "api/v1/status"));
         assert!(!pool_inference(&Method::GET, "api/v1/status"));
         assert!(!pool_call_allowed(&Method::DELETE, "api/v1/accounts/a"));
+        assert!(pool_call_allowed(&Method::GET, "api/v1/keys"));
+        assert!(pool_call_allowed(&Method::POST, "api/v1/keys"));
+        assert!(pool_call_allowed(&Method::DELETE, "api/v1/keys/ci"));
+        assert!(!pool_call_allowed(&Method::DELETE, "api/v1/keys"));
+        assert!(!pool_call_allowed(&Method::DELETE, "api/v1/keys/a/b"));
     }
 }

@@ -1,6 +1,6 @@
 # pooltime — design
 
-Date: 2026-11-07 · Owner: Chris Jenkins (`chrisjenx`) · Status: draft for approval
+Date: 2026-11-07 · Owner: `chrisjenx` · Status: draft for approval
 
 Companion: [`2026-11-07-pooltime-parity-inventory.md`](2026-11-07-pooltime-parity-inventory.md) — the full
 behavior inventory of today's bro-cli pool. It is the "don't regress" checklist and is part of this spec.
@@ -16,10 +16,10 @@ several LLM subscription accounts (Claude Max today, ChatGPT/Codex too, others l
 Anthropic-compatible endpoint that Claude Code talks to. It lives in a new repo, `github.com/chrisjenx/pooltime`
 (never PR'd against upstream `JustSuperHuman/bro-cli`).
 
-Why now — what actually hurts today (all verified on the live machine on 2026-11-07):
+Why now — what actually hurts today (all verified on a live pool on 2026-11-07):
 
-- **Accounts die silently.** Two of eight accounts (`acct-a`, `acct-d`) had been dead for
-  6 and 16 days; the pool log contains zero lines about it. The dashboard files them under a vague "Sidelined".
+- **Accounts die silently.** An account can be dead for days or weeks while the pool log contains zero lines about
+  it. The dashboard files them under a vague "Sidelined".
 - **Re-login every few weeks.** Root cause found: Anthropic issues each Claude OAuth refresh token with a hard
   ~27–30-day lifetime from sign-in (`refreshTokenExpiresAt` in the credentials file; Claude Code itself treats it as
   absolute: on refresh it stores `min(old, new)`). Refreshing never extends it. Accounts logged in on different days
@@ -31,11 +31,10 @@ Why now — what actually hurts today (all verified on the live machine on 2026-
 - bro needs Node + Bun; the user wants something faster, lighter, and easier to install and live with.
 
 What the user checks day to day: **how much 7-day allowance is left across subscriptions** — because pricing and
-workload changes mean they might burn 10 subs' worth one week and 2 the next, and they add/cancel subscriptions
-accordingly.
+workload changes make usage differ a lot from week to week, and the number of subscriptions should follow it.
 
-How the user works: they start the pool (`bro start` today) and then run `claude` agents separately, in multiple
-Claude Code profiles. No launcher wanted.
+How it is used: the pool is started once (`bro start` today) and `claude` agents run separately, in multiple Claude
+Code profiles. A launcher is not needed.
 
 ### Success looks like
 
@@ -91,7 +90,7 @@ Claude Code profiles. No launcher wanted.
 | Providers | Carry over Codex/ChatGPT at full parity; design for future providers (Grok…). |
 | Launch model | **No launcher.** Pool runs as a background service; user runs plain `claude`. |
 | Startup | Start at login, as a user choice. |
-| Claude Code profiles | Manage an explicit list. On this machine: `~/.claude-personal` and `~/.claude` (default) connected; `~/.claude-work` left off. |
+| Claude Code profiles | Manage an explicit list. For example: `~/.claude-personal` and `~/.claude` (default) connected; `~/.claude-work` left off. |
 | Alerts | **A** dashboard banner + clear states/countdowns, **B** Claude Code status line segment, **C** macOS notification. (Not terminal/MCP push, not webhook.) |
 | Re-login | Pool runs Claude's OAuth sign-in itself with `login_hint=<account email>`; verifies the returned identity. **No per-account browser profiles.** |
 | Long-lived tokens | Not now; needs proof of usage-endpoint access and ToS acceptability first. |
@@ -101,7 +100,7 @@ Claude Code profiles. No launcher wanted.
 | Retention | Nothing grows forever; everything capped/pruned. |
 | Validation | Parity checklist + side-by-side harness + live shadow run + perf numbers (proposal accepted). |
 | Cutover milestone | **Milestone 1 = full working pooling proxy at parity with bro, including Claude Code settings management and the dashboard UI.** The user switches off bro after M1 passes validation (§11). The extra improvements come in follow-up milestones (§14). |
-| Distribution | `curl \| sh` install script and/or Homebrew. **No signed/notarized macOS app**, no Apple publishing (user has a Developer ID but doesn't want to use it for this). |
+| Distribution | `curl \| sh` install script and/or Homebrew. **No signed/notarized macOS app**, no Apple publishing. |
 
 ---
 
@@ -141,7 +140,7 @@ pooltime logs [--follow] [--request <id>]
 
 ### Daily life
 - Service is running; user runs `claude` in any connected profile; nothing else to remember.
-- Status line shows e.g. `pool 6/8 · 7d 41% left · ⚠ 2 need login`.
+- Status line shows e.g. `pool 3/4 · 7d 41% left · ⚠ 1 needs login`.
 - Dashboard (`http://127.0.0.1:<port>/`) leads with the 7-day picture.
 
 ---
@@ -223,7 +222,7 @@ is shown as a badge, not an account state. Dead accounts never display stale usa
   week (each account counts as 1 sub by default; if plan is known — e.g. Max 5x vs 20x — the builder may show plan
   alongside but keep "1 account = 1 sub" as the default unit unless it's clearly better).
 - Dashboard: current 7-day left per account + pool total; resets; weekly burn chart (≥8 weeks); forecast for the
-  current week ("on pace for ~6.2 of 8 subs"); idle accounts highlighted ("2 subs mostly idle this week").
+  current week ("on pace for ~2.6 of 4 subs"); idle accounts highlighted ("1 sub mostly idle this week").
 - Same numbers via MCP and `pooltime status`.
 
 ---
@@ -284,7 +283,7 @@ One internal management layer; three front-ends that can never disagree.
 - Catalog-derived Sonnet/Haiku pins, Fable cache-row rewrite in `<profile>/.claude.json`, max-context key, legacy
   pin scrubbing — ported as-is (inventory §6), including "unreachable catalog → change nothing".
 - **All connected profiles are kept in sync** whenever the catalog changes (bro only refreshed the profile it was
-  run from; on this machine `~/.claude` was stale since Oct 14).
+  run from; the others could stay stale for weeks).
 - Claude Code has no fallback for an unreachable base URL: profiles are only left connected while the service is
   installed; `service uninstall` disconnects all profiles; `doctor` and the status line flag "connected but pool
   down".
@@ -521,8 +520,9 @@ noted.
 
 ### Import & shadow run
 - Snapshot mapping: `~/.bro/pool-settings.json` ↔ `~/.claude`; `pool-settings.<stem>.<sha256(resolved dir)[:8]>.json`
-  where stem = basename with leading dots stripped. Unmatched snapshots (e.g. `pool-settings.prof.5019f7c5.json`
-  here) are reported as orphans, not applied. Restore semantics: `null` → delete key; drop empty `env`.
+  where stem = basename with leading dots stripped. Unmatched snapshots (e.g.
+  `pool-settings.<stem>.<hash>.json` of a profile that is gone) are reported as orphans, not applied. Restore
+  semantics: `null` → delete key; drop empty `env`.
 - `usage.json` `deadRefreshToken` is a fingerprint (sha256[:16]) of the rejected refresh token: seed
   `needs_login` only if it matches the current token.
 - Sticky-session keys import as `anthropic:<full metadata.user_id string>` (then hashed per the privacy rule).
