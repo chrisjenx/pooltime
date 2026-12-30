@@ -5223,7 +5223,8 @@ isn't finished, only what is sure to be build output goes: `target/` beside a `C
 `build.sbt`, `build/` beside a Gradle build or settings file, a `CMakeLists.txt` or a `package.json`, with nothing in it that would
 keep a worktree (a repo with work of its own or a `.env`, at any depth, as above). A session
 that only sits there doesn't keep them, even one that waits for you, as Claude Code's own processes stay in a
-worktree for days: it builds again when it goes on. They stay while any other program works in the worktree or
+worktree for days: it builds again when it goes on. A key or a note someone put into such a folder goes with it, as a
+`gradle clean` would take it. They stay while any other program works in the worktree or
 names it, a file in them is open, a session that works there wrote to its conversation in the last 3 hours, the
 worktree is locked by hand, or by a move that left something there which didn't go along (a lock that names no
 process), or any of that can't be told. The folder is first
@@ -5287,6 +5288,29 @@ Every three hours the agent also measures what takes the space (Gradle, Android 
 simulators, worktrees, conversations, ...), including what it never deletes, and reports it to the
 fleet server (`disk_use` in the machine's resources). The machines screen and the phone app show it
 while less than half of the disk is free.
+
+#### Cleanup times from the fleet server
+
+A machine that needs its disk back sooner than others, as it also runs CI, say, can get shorter times from the
+fleet server, without touching its `agent.toml`:
+
+```sh
+# on the fleet server's host
+pooltime server cleanup mini-a --set unclaimed_hours=1,worktree_idle_hours=4,build_output_hours=12,old_days=1
+pooltime server cleanup                      # every machine that has times set here
+pooltime server cleanup mini-a --clear all   # back to its agent.toml
+```
+
+They are `[fleet.machines."mini-a".cleanup]` in the server's `config.toml`, which a running server reads again.
+The agent takes them from the answer to its next report, within seconds, and its next pass uses them. They stand
+for the keys of the same name in its own `[cleanup]`, and hold while the server is away and over the agent's
+restarts (`~/.pooltime/fleet/cleanup-times.json`), or can't read its config. Only these four can be set there, from 1 to
+8760 (a year in hours). `build_output_hours` is a rule that is off unless set, so setting it here turns it on, and 0 turns it
+off, whatever `agent.toml` has. Whether cleanup runs at all, in which mode and which cleaners (`enabled`, `mode`, `off`,
+`report_only`, `build_output`) stays the machine's own setting. An agent older than this ignores them, and one keeps the
+times it last heard from a server that goes back to an older version: clear them first, or delete that file and restart the
+agent.
+`pooltime agent cleanup --dry-run` on the machine says which times the server set and what would go.
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
 2 minutes after a session moved to the machine or away from it (with 10 minutes between two passes),

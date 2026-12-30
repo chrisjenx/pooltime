@@ -92,6 +92,13 @@ pub fn decode_answer(body: &[u8]) -> (Option<MachineAssistant>, Heard) {
     }
 }
 
+/// The cleanup times a report's answer sets for this machine; `None`, which changes nothing, for
+/// one that names none or can't be read.
+pub fn answer_cleanup(body: &[u8]) -> Option<crate::fleet::proto::CleanupTimes> {
+    let answer = serde_json::from_slice::<ReportAnswer>(body).ok()?;
+    Some(answer.cleanup?.valid())
+}
+
 /// What the file was last brought to.
 enum Last {
     /// Removed (or known to be absent).

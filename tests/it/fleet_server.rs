@@ -821,6 +821,43 @@ async fn a_start_goes_to_a_machine_new_to_the_repo_and_falls_back_when_its_clone
     assert_eq!(out["result"]["ok"], false, "{out}");
 }
 
+/// `[fleet.machines."NAME".cleanup]`: in the answer to that machine's own report, as the file has
+/// it now.
+#[tokio::test]
+async fn a_machine_hears_the_cleanup_times_the_config_sets_for_it() {
+    use pooltime::fleet::server::machines::write_cleanup;
+    let home = tempfile::tempdir().unwrap();
+    let paths = pooltime::config::Paths::under(home.path());
+    let f = start(Settings {
+        config: Some(paths.clone()),
+        ..Default::default()
+    })
+    .await;
+    let one = f.join(Role::Machine, "mini-1").await;
+    let two = f.join(Role::Machine, "mini-2").await;
+    let heard = async |token: &str, name: &str| {
+        let body = serde_json::to_value(machine(name, &["app"], 0)).unwrap();
+        let r = f.req("POST", "/fleet/v1/report", Some(token), Some(body));
+        let v: Value = r.await.json().await.unwrap();
+        v.get("cleanup").cloned()
+    };
+    let none = Some(json!({}));
+    assert_eq!(heard(&one, "mini-1").await, none);
+    let set = [
+        ("unclaimed_hours".to_owned(), Some(1)),
+        ("build_output_hours".to_owned(), Some(12)),
+    ];
+    write_cleanup(&paths, "mini-1", &set).unwrap();
+    assert_eq!(
+        heard(&one, "mini-1").await,
+        Some(json!({"unclaimed_hours": 1, "build_output_hours": 12}))
+    );
+    assert_eq!(heard(&two, "mini-2").await, none);
+    let clear = set.map(|(k, _)| (k, None));
+    write_cleanup(&paths, "mini-1", &clear).unwrap();
+    assert_eq!(heard(&one, "mini-1").await, none);
+}
+
 /// `[fleet] start_on`: remote unless set, for every start that names no machine.
 #[tokio::test]
 async fn a_start_that_names_no_machine_goes_where_start_on_says() {
