@@ -664,9 +664,8 @@ async fn whoami(
     })))
 }
 
-/// Record a machine's report. The answer is a [`ReportAnswer`]: the fleet's version target, and
-/// with the assistant on the level and care of this machine's own sessions only (an older agent
-/// ignores what it doesn't know).
+/// Record a machine's report. The answer is a [`ReportAnswer`]: the fleet's version target
+/// and what else this machine is to know (an older agent ignores what it doesn't).
 async fn report(
     State(state): State<Shared>,
     headers: HeaderMap,

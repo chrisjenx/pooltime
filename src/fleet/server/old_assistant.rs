@@ -56,8 +56,9 @@ impl Stored {
     /// Drop the rows and the lines of `decisions.md` from before `before_ms`. How many rows went.
     /// Makes nothing that isn't there.
     fn prune(&self, before_ms: u64) -> anyhow::Result<usize> {
-        // Its error is told last, so that it keeps no row from going.
-        let lines = self.prune_decisions(before_ms);
+        if let Err(e) = self.prune_decisions(before_ms) {
+            tracing::warn!(error = %e, "the removed Assistant's decisions.md not pruned");
+        }
         let conn = Connection::open_with_flags(&self.db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         // Deleted text is overwritten, not left in free pages.
@@ -75,7 +76,6 @@ impl Stored {
             let sql = format!("DELETE FROM {table} WHERE {at} < ?1");
             gone += conn.execute(&sql, params![before_ms as i64])?;
         }
-        lines?;
         Ok(gone)
     }
 

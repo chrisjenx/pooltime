@@ -1,7 +1,6 @@
 //! Where the assistant may show its best guess beside a held item, and how a reply reads before
 //! an owner is asked to agree with it. The fleet server and the view both go through here, so
 //! neither has to trust that the judge (or an older server) kept to the rules.
-//!
 
 use crate::fleet::proto::{AskType, StallKind};
 
@@ -1325,6 +1324,29 @@ pub(crate) fn no_home_paths(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screened_word_matches_whole_with_simple_endings() {
+        for (text, word) in [
+            ("the production deployment", Some("deploy")),
+            ("Set up the payment?", Some("pay")),
+            ("Has it been paid?", Some("paid")),
+            ("Run the migration now?", Some("migrate")),
+            ("Confirm the deletion?", Some("delete")),
+            ("Ready for publication?", Some("public")),
+            ("push -f the branch", Some("push -f")),
+            ("rm -fr the cache", Some("rm -fr")),
+            ("Merging now", Some("merge")),
+            ("tagged", Some("tag")),
+            ("keys rotated", Some("key")),
+            ("Use the keyboard shortcut", None),
+            ("Tokenize the input first", None),
+            ("Repost nothing; add the guard", None),
+            ("Region B, as last time", None),
+        ] {
+            assert_eq!(screened_word(text), word, "{text}");
+        }
+    }
 
     fn bars(asked: &str, reply: &str) -> bool {
         let asked = [asked];

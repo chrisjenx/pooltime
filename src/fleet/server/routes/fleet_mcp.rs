@@ -1169,8 +1169,8 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             ("refused", refuse(format!("{}. {how}", e.message())))
         }
         Err(e) if e.0 == StatusCode::CONFLICT => ("refused", refuse(e.message().to_owned())),
-        // Also an agent that stopped midway, or a store that failed once it was there: only a
-        // refusal that is known says that nothing went.
+        // Also an agent that stopped midway: only a refusal that is known says that nothing
+        // went.
         Err(_) => (
             "unsure",
             tool_error(format!(

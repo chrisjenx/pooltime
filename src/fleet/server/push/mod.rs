@@ -740,9 +740,9 @@ impl Dispatcher {
     }
 
     /// The notifications to remove now, `(device token, session)`: of sessions that no longer
-    /// wait (`live` and not `waiting`), of flags no longer up (not `flagged`), and of every session no longer `known` at
-    /// all. Each stays until its clear is sent ([`Dispatcher::forget`]), so one a backoff or a
-    /// failure held back is retried.
+    /// wait (`live` and not `waiting`), of flags no longer up (not `flagged`), and of every
+    /// session no longer `known` at all. Each stays until its clear is sent
+    /// ([`Dispatcher::forget`]), so one a backoff or a failure held back is retried.
     fn stale(
         &self,
         waiting: impl Fn(&str) -> bool,

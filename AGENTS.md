@@ -192,7 +192,7 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
   - A test that needs a pipe to be seen closing runs in a process of its own
     (`crate::test_support::alone`): on macOS another test's child can hold a copy of its end.
   - No short marker (`xyz`, `r1`) in "does not contain" checks on text with random names or ids.
-  - Many cases that mostly wait run at once (`at_once` in `src/fleet/server/assistant/run.rs`).
+  - Many cases that mostly wait run at once.
 - Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`,
   `~/.claude-*`) or bro's state while developing or testing; set `HOME`/`POOLTIME_HOME` to a temp
   dir for any manual run of `connect`, `setup` or `import`.

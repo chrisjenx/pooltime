@@ -441,7 +441,7 @@ pub fn prompts(needs: &str) -> bool {
     is_permission(Some(needs)) || is_dialog(needs)
 }
 
-/// Wide on purpose: a permission prompt taken for a question could be answered by the assistant.
+/// Wide on purpose: a permission prompt is never to be taken for a question.
 /// Never a dialog, whatever its question and options say.
 fn is_permission(needs: Option<&str>) -> bool {
     needs.is_some_and(|n| !is_dialog(n) && speaks_of_approval(n))
