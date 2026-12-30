@@ -2420,9 +2420,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    holds only what the move carried. Meanwhile the row says `cleaning up on <machine> failed (try 1
    of 3; trying again in 20 s): <why>`. Then the move is done, the old copy (its stopped job, its
    worktree) stays, and the row says "old copy kept on <machine>: <why>; remove it by
-   hand (claude rm <job> on <machine>)". The lock Claude Code leaves on
-   a stopped session's worktree (it names a process that is gone) is lifted; one for a process that
-   still runs, or set by hand, fails the cleanup. Its work is in the moved ref either way. The session
+   hand (claude rm <job> on <machine>)". Its work is in the moved ref either way. The lock Claude
+   Code leaves on a stopped session's worktree (it names a process that is gone) is lifted; one for
+   a process that still runs, or set by hand, fails the cleanup. The session
    stays marked as moved on the source, so nothing there restarts the old copy (a reply, a stop,
    pooltime's remove) or claims its row back; the owner gets one "Old copy kept" push (held like
    the others while you are at a view); and the server keeps the move's record for as long as the

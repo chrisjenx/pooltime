@@ -1739,7 +1739,9 @@ async fn a_lock_set_by_hand_keeps_the_old_copy() {
     assert!(rec.kept && w.folder.is_dir());
     let detail = rec.detail.unwrap();
     assert!(
-        detail.starts_with("old copy kept on laptop: its worktree is locked by hand (mine)"),
+        detail.starts_with(
+            "old copy kept on laptop: its worktree is locked by hand (mine), unlock it first"
+        ),
         "{detail}"
     );
     lock::clear_moving(&w.sid);

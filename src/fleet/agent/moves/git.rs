@@ -1090,7 +1090,11 @@ pub fn unlock_to_remove(top: &Path) -> Result<()> {
     };
     if why != LEFT_LOCK && !live::lock_stale(Some(&why), &live::pid_alive) {
         if live::lock_pids(&why).is_empty() {
-            bail!("its worktree is locked by hand ({why})");
+            let why = match why.as_str() {
+                "" => String::new(),
+                w => format!(" ({w})"),
+            };
+            bail!("its worktree is locked by hand{why}, unlock it first (git worktree unlock)");
         }
         bail!("a running process uses its worktree ({why})");
     }
