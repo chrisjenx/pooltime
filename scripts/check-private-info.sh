@@ -288,7 +288,9 @@ function check_jwt(path, line, s,    rest, m, n, seg) {
 function check_quote(path, line, s,    low) {
     low = tolower(s)
     gsub(/“|”/, "\"", low)   # curly quotes
-    if (low ~ /(^|[^a-z])(owner|user)(.s (own )?(words|ask|request|feedback|report|rule))?(, [0-9a-z ,-]*| said| asked| wrote)?: ?\"[a-z][^"]*[a-z ,.!?][^"]* [^"]* [^"]*/)
+    # `Owner: "..."`, also bold or with a date, where a sentence, item or cell starts
+    if (low ~ /(^|[.(|*>-] *|the )\**owner(.s (own )?(words|ask|request|feedback|report|rule))?\**(, [0-9a-z ,-]*)?:\** *"[^" ]+ [^" ]+ [^" ]+ [^"]*"/ ||
+        low ~ /the (owner|user) (said|asked|wrote|wants|wanted)[,:]? *"[^" ]+ [^" ]+ [^"]*"/)
         report(path, line, "the owner quoted word for word (quote)")
 }
 function check_entropy(path, line, s,    rest, t, low, secretish, n, i, seg) {

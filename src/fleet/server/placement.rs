@@ -1112,14 +1112,14 @@ mod tests {
     }
 
     fn laptop() -> MachineReport {
-        machine(MachineRole::Light, 5, 16, 128)
+        machine(MachineRole::Light, 5, 16, 64)
     }
 
     fn mini() -> MachineReport {
-        machine(MachineRole::Heavy, 12, 18, 64)
+        machine(MachineRole::Heavy, 12, 20, 64)
     }
 
-    fn owner_weights() -> Weights {
+    fn example_weights() -> Weights {
         Weights::from([
             ("mobile-app".to_owned(), HEAVY),
             ("report-tool".to_owned(), MEDIUM),
@@ -1155,14 +1155,14 @@ mod tests {
             repo,
             None,
             0,
-            &owner_weights(),
+            &example_weights(),
         )
         .unwrap()
     }
 
     #[test]
     fn session_weights_come_from_the_project_or_the_repo_holding_the_cwd() {
-        let w = owner_weights();
+        let w = example_weights();
         let r = mini();
         let s = |project: &str, cwd: &str| SessionInfo {
             project: project.into(),
@@ -1214,7 +1214,7 @@ mod tests {
             p.summary
         );
         assert!(p.summary.contains("busy 5/12"), "{}", p.summary);
-        assert!(p.summary.contains("load 0.0/18"), "{}", p.summary);
+        assert!(p.summary.contains("load 0.0/20"), "{}", p.summary);
         assert!(p.summary.contains("51.2 GB free"), "{}", p.summary);
 
         // Both minis full: still one of them.
@@ -1263,7 +1263,7 @@ mod tests {
         run(&mut b, "report-tool", 1);
         b.load.load1 = Some(2.0);
         let p = fleet_pick(&l, &a, &b, "report-tool");
-        // laptop: 4/5 + 8/16; mini-a: 6/12; mini-b: 4/12 + 2/18 (all + 0.4 memory).
+        // laptop: 4/5 + 8/16; mini-a: 6/12; mini-b: 4/12 + 2/20 (all + 0.4 memory).
         assert_eq!(p.machine, "mini-b");
         assert_eq!(p.rule, placement_rule::KEPT_OFF_LIGHT);
         assert_eq!(p.weight, MEDIUM);
@@ -1299,7 +1299,7 @@ mod tests {
             &Request {
                 repo,
                 requested,
-                weights: &owner_weights(),
+                weights: &example_weights(),
                 work,
                 is_light: &|s| s.name == "light",
                 round_robin: 0,
@@ -1453,7 +1453,7 @@ mod tests {
             "mobile-app",
             Some("laptop"),
             0,
-            &owner_weights(),
+            &example_weights(),
         )
         .unwrap();
         assert_eq!(p.machine, "laptop", "heavy work, but asked for");
@@ -1468,7 +1468,7 @@ mod tests {
             "mobile-app",
             Some("laptop"),
             0,
-            &owner_weights(),
+            &example_weights(),
         )
         .unwrap();
         assert_eq!(p.machine, "laptop");
@@ -1501,7 +1501,7 @@ mod tests {
                 &Request {
                     repo: "mobile-app",
                     requested: Target::Auto,
-                    weights: &owner_weights(),
+                    weights: &example_weights(),
                     work: Work::ByProject,
                     is_light: &|_| false,
                     round_robin: rr * 7,
@@ -1545,7 +1545,7 @@ mod tests {
             "mobile-app",
             None,
             0,
-            &owner_weights(),
+            &example_weights(),
         )
         .unwrap();
         assert_eq!(p.machine, "old");

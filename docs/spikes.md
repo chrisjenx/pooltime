@@ -4,8 +4,7 @@ Recorded for plan Task 2. Spec reference: design spec §16 "Sequencing inside M1
 later tasks should build from the values below, and where a value is marked **pending** the dependent task must make it
 configurable and not hard-code an assumption.
 
-Nothing in this document is a token, secret or credential. The OAuth `client_id` is a public client identifier, and the
-S2 fingerprints are truncated hashes of refresh tokens (16 hex chars of SHA-256), not tokens.
+Nothing in this document is a token, secret or credential. The OAuth `client_id` is a public client identifier.
 
 ---
 

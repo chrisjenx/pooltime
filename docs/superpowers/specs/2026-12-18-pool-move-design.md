@@ -177,7 +177,7 @@ Sessions already running keep the base URL they started with: a switch affects n
   ready, each profile's key accepted, with the commands back in the hint. A machine whose
   profiles all use a remote pool (no accounts, no pool service) is a *client*: local pool checks
   are skipped instead of failing.
-- The status line of a remote-pointed profile shows `pool 5/6 · remote`, `⚠ remote pool
+- The status line of a remote-pointed profile shows `pool 3/4 · remote`, `⚠ remote pool
   unreachable`, `remote pool restarting` or `remote pool ?`. It still makes no network call itself:
   at most every 30 s it starts a detached `pooltime statusline --probe-remote` that rewrites
   `run/remote-health.json`.
