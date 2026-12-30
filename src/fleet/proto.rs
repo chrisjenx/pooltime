@@ -5208,6 +5208,41 @@ pub struct PromptsListed {
     pub ids: Vec<String>,
 }
 
+/// `POST /fleet/v1/prompts/counted`, from a machine: a permission prompt of one of its sessions came up,
+/// or its owner's answer from a view got in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PromptCounted {
+    pub session_id: String,
+    pub kind: super::prompt_kind::Kind,
+    /// `None`: it came up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<bool>,
+}
+
+/// How often a kind of permission prompt came up in a project, and what its owner answered from a
+/// view. The rest was answered in the session, or not at all.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptCount {
+    /// As [`SessionInfo::project`] has it.
+    pub project: String,
+    #[serde(flatten)]
+    pub kind: super::prompt_kind::Kind,
+    pub asked: u64,
+    pub allowed: u64,
+    pub denied: u64,
+    /// When it came up first, and when it last did or was answered (unix ms).
+    pub first_at: u64,
+    pub last_at: u64,
+}
+
+/// `GET /fleet/v1/prompts/counts`'s answer to a view: by project, the most asked first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptCounts {
+    #[serde(default)]
+    pub counts: Vec<PromptCount>,
+}
+
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.
 pub fn valid_client_ref(r: &str) -> bool {
     (1..=64).contains(&r.len())

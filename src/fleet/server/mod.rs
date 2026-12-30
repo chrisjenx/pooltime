@@ -13,6 +13,7 @@ pub mod notices;
 pub mod peers;
 pub mod pin_order;
 pub mod placement;
+pub mod prompt_counts;
 pub mod push;
 pub mod registry;
 pub mod remote_update;
@@ -394,6 +395,8 @@ pub struct FleetState {
     /// The flags of sessions that need the owner; `None` without a `fleet.db` (kept in memory
     /// only). Its lock is held over every change of one.
     needs_you: Mutex<Option<needs_you::NeedsYouStore>>,
+    /// `None` without a `fleet.db`: nothing is counted.
+    prompt_counts: Option<prompt_counts::PromptCountStore>,
     /// The order of pinned sessions; `None` without a `fleet.db` (kept in memory only). Its lock
     /// is held over every change of the order.
     pins: Mutex<Option<pin_order::PinOrderStore>>,
@@ -547,6 +550,13 @@ impl FleetState {
                 })
                 .ok()
         });
+        let prompt_counts = settings.fleet_db.as_deref().and_then(|db| {
+            prompt_counts::PromptCountStore::open(db)
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "permission prompts are not counted: fleet.db");
+                })
+                .ok()
+        });
         let pins = settings.fleet_db.as_deref().and_then(|db| {
             pin_order::PinOrderStore::open(db)
                 .and_then(|store| {
@@ -625,6 +635,7 @@ impl FleetState {
             weight_store,
             automated,
             needs_you: Mutex::new(needs_you),
+            prompt_counts,
             pins: Mutex::new(pins),
             owned: Mutex::new(owned),
             sampled: Default::default(),
