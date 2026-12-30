@@ -44,8 +44,11 @@ import dev.pooltime.ui.screens.board.PICTURE_STRIP
 import dev.pooltime.ui.screens.board.PLACE
 import dev.pooltime.ui.screens.board.QUESTION
 import dev.pooltime.ui.screens.board.WHY
+import dev.pooltime.ui.screens.board.stillBy
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -56,6 +59,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.ByteArrayOutputStream
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
+import kotlin.time.TimeSource
 
 /** Three real kinds of question on **For you**, on a phone and opened, at normal and large text. */
 @RunWith(RobolectricTestRunner::class)
@@ -69,6 +75,12 @@ class QuestionLayoutTest {
     private val folder = "/home/user/git/shop"
     private lateinit var koin: KoinApplication
     private lateinit var server: FakeServer
+    private val clock = TestTimeSource()
+
+    @Before
+    fun setUp() {
+        stillBy = clock
+    }
 
     private fun option(n: Int, label: String, means: String = "", pick: Boolean = false) = """{"label":"$label","description":"$means","send":"Q1: $n","pick":$pick}"""
     private fun q(text: String, from: String, options: List<String>, why: String = "", more: String = "") =
@@ -119,6 +131,7 @@ class QuestionLayoutTest {
 
     @After
     fun tearDown() {
+        stillBy = TimeSource.Monotonic
         koin.close()
         AppForeground.set(false)
     }
@@ -158,7 +171,12 @@ class QuestionLayoutTest {
     private fun row(label: String) = rule.onNode(hasText(label) and hasAnyAncestor(hasTestTag(CHOICES)))
     private fun box(label: String) = rule.onNode(hasText(label), useUnmergedTree = true).fetchSemanticsNode()
     private fun held() = rule.onAllNodesWithTag(HOLD_BAR).fetchSemanticsNodes().isNotEmpty()
-    private fun still() = Thread.sleep(600)
+
+    /** Long enough after the question came, and after a choice moved. */
+    private fun still() {
+        Thread.sleep(600)
+        clock += 1.seconds
+    }
 
     /** All of [text] is on screen: over the owner's own words, and not cut. */
     private fun whole(text: String): Boolean {
@@ -341,6 +359,43 @@ class QuestionLayoutTest {
         } finally {
             WindowInfoTracker.reset()
         }
+    }
+
+    /** The session writes other choices for the same question: a tap was meant for what stood there. */
+    @Test
+    fun aChoiceThatTookAnothersPlaceIsNoAnswerYet() {
+        show(short)
+        still()
+        val yes = option(1, "Yes, tonight", pick = true)
+        server.files["$folder/board.json"] = """{"v":1,"title":"shop","questions":[${short.replace(yes, option(1, "Throw it away", pick = true))}]}""".encodeToByteArray()
+        val all = server.snapshot
+        server.push(all.copy(sessions = all.sessions.map { s -> s.copy(board = s.board?.copy(version = "2")) }))
+        until("the new choice") { rule.onAllNodes(hasText("Throw it away")).fetchSemanticsNodes().isNotEmpty() }
+        row("Throw it away").performClick()
+        rule.waitForIdle()
+        assertTrue(!held())
+        still()
+        row("Throw it away").performClick()
+        until("the answer") { held() }
+    }
+
+    @Test
+    fun theEndOfALongQuestionStaysAfterTyping() {
+        show(pictured)
+        fun range() = rule.onNodeWithTag(QUESTION).fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        row("Text only").performScrollTo()
+        rule.runOnUiThread { rule.onNodeWithTag(QUESTION).fetchSemanticsNode().config[SemanticsActions.ScrollBy].action!!(0f, 10_000f) }
+        rule.waitForIdle()
+        val end = range().value()
+        assertEquals(range().maxValue(), end)
+        rule.onNodeWithTag(OWN_WORDS).performClick()
+        rule.onNodeWithTag(OWN_WORDS).performTextInput("None")
+        keyboard(900)
+        assertTrue(whole("The pictures open from a line under the price."))
+        rule.runOnUiThread { rule.activity.currentFocus?.clearFocus() }
+        keyboard(0)
+        assertEquals(end, range().value())
+        assertTrue(whole("The pictures open from a line under the price."))
     }
 
     private fun keyboard(height: Int) {

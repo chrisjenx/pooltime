@@ -93,6 +93,7 @@ import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
 import dev.pooltime.ui.theme.Spacing
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.roundToInt
 
 /** What a session with a board shows: the questions it keeps for its owner, or its conversation. */
 enum class BoardTab { ForYou, Chat }
@@ -262,12 +263,19 @@ internal fun QuestionBody(
         val types by rememberUpdatedState(typing)
         LaunchedEffect(scroll) {
             var was = 0
-            var given = 0f
-            snapshotFlow { scroll.viewportSize }.collect { now ->
-                val less = (was - now).toFloat()
-                if (was != 0 && less > 0 && types) given += scroll.scrollBy(less)
-                else if (less < 0 && given > 0) given += scroll.scrollBy(less.coerceAtLeast(-given))
+            // Where it stood before the room changed: with more of it the end of the text pulls it back by itself.
+            var stood = 0
+            var given = 0
+            snapshotFlow { scroll.viewportSize to scroll.value }.collect { (now, _) ->
+                val less = was - now
+                if (was != 0 && less > 0 && types) given += scroll.scrollBy(less.toFloat()).roundToInt()
+                else if (less < 0 && given > 0) {
+                    val back = minOf(-less, given)
+                    given -= back
+                    scroll.scrollBy((stood - back - scroll.value).toFloat())
+                }
                 was = now
+                stood = scroll.value
             }
         }
         Column(modifier.fillMaxSize().then(reading.pane.modifier()).verticalScroll(scroll).testTag(QUESTION)) {

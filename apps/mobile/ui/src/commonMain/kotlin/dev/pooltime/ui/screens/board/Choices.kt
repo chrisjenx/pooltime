@@ -22,7 +22,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -53,6 +55,7 @@ import dev.pooltime.ui.components.ComposerFocus
 import dev.pooltime.ui.theme.Spacing
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 /** Test tags of the choices under a question, and of the line that opens the reason for the pick. */
@@ -61,6 +64,9 @@ const val WHY = "board-why"
 
 /** So long after a choice moved (a scroll, something new above it), a tap on it was meant for what stood there before. */
 private val STILL = 300.milliseconds
+
+/** What [STILL] is measured by; a test has its own. */
+internal var stillBy: TimeSource = TimeSource.Monotonic
 
 /** What scrolls, and what of it is on screen. */
 internal class Pane(val scroll: ScrollState) {
@@ -74,12 +80,12 @@ internal class Pane(val scroll: ScrollState) {
     fun modifier(): Modifier = Modifier.onGloballyPositioned { box = it }
 }
 
-/** Whether something was on screen to its end, and since when it stands where it does. */
-internal class Seen {
+/** Whether something was on screen to its end, and since when it stands where it does. [came]: it took the place of something else just now. */
+internal class Seen(came: Boolean = false) {
     private var top = false
     private var bottom = false
     private var at: Float? = null
-    private var moved: TimeSource.Monotonic.ValueTimeMark? = null
+    private var moved: TimeMark? = if (came) stillBy.markNow() else null
     private var last: LayoutCoordinates? = null
 
     val whole: Boolean get() = top && bottom
@@ -91,7 +97,7 @@ internal class Seen {
         val shows = 0f..(pane.box!!.size.height + 1f)
         if (place.start in shows) top = true
         if (place.endInclusive in shows) bottom = true
-        if (at != null && at != place.start) moved = TimeSource.Monotonic.markNow()
+        if (at != null && at != place.start) moved = stillBy.markNow()
         at = place.start
     }
 
@@ -117,6 +123,9 @@ internal class Reading(val pane: Pane, seen: Boolean, private val onSeen: () -> 
     }
 }
 
+/** The number [o] goes by, at [at] in the list. */
+private fun numberOf(o: BoardOption, at: Int): Int = o.number.takeIf { it > 0 } ?: (at + 1)
+
 /** [o]'s label without the number its session wrote before it, when that is the one shown beside it; a number that says something ("2-3 days") stays. */
 internal fun labelOf(o: BoardOption, number: Int): String =
     Regex("""^\s*$number\s*[·.)]\s+(?=\S)""").replaceFirst(o.label, "").ifBlank { o.label }
@@ -130,11 +139,16 @@ internal fun labelOf(o: BoardOption, number: Int): String =
 internal fun Choices(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, reading: Reading, pane: Pane, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     val room = with(LocalDensity.current) { Spacing.m.toPx() }
+    // One that comes later came under a finger that was meant for another.
+    val stood = remember { BooleanArray(1) }
+    SideEffect { stood[0] = true }
+    // A number in one label alone says something ("1. January").
+    val counted = remember(q.options) { q.options.withIndex().all { (i, o) -> numberOf(o, i).let { labelOf(o, it) != o.label } } }
     Column(modifier.fillMaxWidth().testTag(CHOICES)) {
-        q.options.forEachIndexed { i, o ->
-            val seen = remember(o) { Seen() }
+        q.options.forEachIndexed { i, o -> key(o) {
+            val seen = remember { Seen(came = stood[0]) }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Choice(ui, item, q, o, o.number.takeIf { it > 0 } ?: (i + 1), pane, seen) {
+            Choice(ui, item, q, o, numberOf(o, i), counted, pane, seen) {
                 when {
                     typing -> focus.release()
                     !seen.still -> {}
@@ -143,12 +157,12 @@ internal fun Choices(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: An
                     else -> actions.onPick(q, o)
                 }
             }
-        }
+        } }
     }
 }
 
 @Composable
-private fun Choice(ui: BoardUi, item: BoardItem, q: BoardQuestion, o: BoardOption, number: Int, pane: Pane, seen: Seen, onClick: () -> Unit) {
+private fun Choice(ui: BoardUi, item: BoardItem, q: BoardQuestion, o: BoardOption, number: Int, counted: Boolean, pane: Pane, seen: Seen, onClick: () -> Unit) {
     val c = MaterialTheme.colorScheme
     val on = !ui.offline
     val pick = o === q.options.firstOrNull { it.pick }
@@ -174,7 +188,7 @@ private fun Choice(ui: BoardUi, item: BoardItem, q: BoardQuestion, o: BoardOptio
                 Text("$number", Modifier.clearAndSetSemantics { contentDescription = "$number" }, color = if (pick) c.onPrimary else c.onSurfaceVariant, style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold))
             }
             Column(Modifier.weight(1f).onGloballyPositioned { seen.placed(pane, it) }) {
-                Text(remember(o, number) { labelOf(o, number) }, style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 22.sp, letterSpacing = 0.2.sp), fontWeight = FontWeight.Medium)
+                Text(remember(o, number, counted) { if (counted) labelOf(o, number) else o.label }, style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 22.sp, letterSpacing = 0.2.sp), fontWeight = FontWeight.Medium)
                 if (o.description.isNotBlank()) Text(o.description, style = small, color = c.onSurfaceVariant)
                 q.sends(o)?.let { Text("Sends “$it”", style = small, color = c.onSurfaceVariant) }
             }
