@@ -356,8 +356,13 @@ class Store:
         return self.passed(rid, stage, "owner", f'you: "{q["answer"][:60]}" to "{q["text"][:50]}" ({time.strftime("%-d %b", time.localtime(q["answered_at"]))})')
 
     def of_its_session(self, q, request):
-        """Whether the session that asked has the request, or had it when it asked: one that has done its job is taken off."""
+        """Whether the session that asked has the request, or had it when it asked: one that has done its job is taken off. A question
+        that says which requests it is for is for those only, and none is for a request the owner made after it."""
         if q["who"] == "assistant":
+            return False
+        if about(q):
+            return request["id"] in about(q)
+        if q["at"] < request["asked_at"]:
             return False
         if q["who"] in request["who"]:
             return True
@@ -372,12 +377,12 @@ class Store:
         named = re.fullmatch(r"(q\d+) ?: ?(.+)", said)
         for q in reversed(self.read("questions.json", [])):
             answer, words = q.get("answer"), said
-            if not answer or named and q["id"].lower() != named[1] or not self.of_its_session(q, request):
+            if not answer or named and q["id"].lower() != named[1]:
                 continue
             if named:
                 number = int(named[2]) if re.fullmatch("[1-9]", named[2]) else 0
                 words = q["options"][number - 1] if 0 < number <= len(q["options"]) else named[2]
-            if plain(words) and plain(words) == plain(answer):
+            if plain(words) and plain(words) == plain(answer) and self.of_its_session(q, request):  # reads the history: last
                 return q
         return None
 

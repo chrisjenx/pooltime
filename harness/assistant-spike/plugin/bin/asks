@@ -137,7 +137,7 @@ def brief(store, data, asked, rows):
 def main():
     command, args = (sys.argv[1:2] or ["help"])[0], sys.argv[2:]
     # Before anything runs: some commands act without any argument. In a note's own words it is only a word.
-    if {"--help", "-h"} & set(args if command != "note" or len(args) < 3 else []):
+    if command in ("help", "--help", "-h") or {"--help", "-h"} & set(args if command != "note" or len(args) < 3 else []):
         print(HELP)
         return
     folder = os.environ.get("ASKS_DIR")

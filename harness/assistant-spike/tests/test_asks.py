@@ -247,6 +247,18 @@ esac
             self.its(other, "cart")
             self.its(other)  # got it only after it asked, and lost it
         self.refused(other, qid)
+        with self.at(2500):
+            later = self.s.change("added", lambda d: self.s.new(d, {"title": "Later", "words": "later", "own": True}))["id"]
+            self.its(later, "cart")  # did not exist yet when it asked
+        self.refused(later, qid)
+        marked = lambda for_: self.s.write("questions.json", [{**q, "for": for_} for q in self.s.read("questions.json", [])])  # noqa: E731
+        marked(rid)
+        with self.at(1500):
+            self.its(other, "cart")
+        self.refused(other, qid)  # the question says which request it is for
+        self.s.owner_said(rid, "look", "Yes, merge A")
+        self.assertTrue(self.passed_look(rid))
+        marked(None)
         with self.at(2000):
             own, _ = self.s.ask("Merge the search?", ["Yes, merge B", "No"], who="assistant")
         self.s.answered(own, "Yes, merge B")
@@ -268,6 +280,9 @@ esac
                 self.assertEqual((done.returncode, done.stderr), (0, ""), (command, args))
                 self.assertIn("asks decide TEXT --answer A", done.stdout, (command, args))
         self.assertEqual(read(), before)
+        for args in ([], ["help"], ["--help"], ["-h"]):
+            done = subprocess.run([ASKS, *args], env={k: v for k, v in env.items() if k != "ASKS_DIR"}, capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stderr), (0, ""), args)
         bare = subprocess.run([ASKS, "decide"], env=env, capture_output=True, text=True)
         self.assertNotIn("index out of range", bare.stderr)
         self.assertIn("asks decide TEXT", bare.stderr)
