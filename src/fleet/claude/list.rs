@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::{activity, pins, state, ClaudeCli};
+use super::{activity, keep, state, ClaudeCli};
 use crate::fleet::proto::{
     Activity, ActivityKind, SessionInfo, SessionState, SessionStatus, ASKED_MAX,
 };
@@ -20,6 +20,7 @@ impl ClaudeCli {
         let scanner = self.prs.clone();
         let boards = self.boards.clone();
         let dialogs = self.dialogs.clone();
+        let kept = self.kept.clone();
         *self.everyone.lock().unwrap_or_else(|e| e.into_inner()) = everyone(&out);
         // Job files are read per session and a transcript's first scan can read tens of MB:
         // keep both off the async workers.
@@ -29,6 +30,7 @@ impl ClaudeCli {
             let mut rows: Vec<_> = rows.into_iter().map(Row::by_its_board).collect();
             scanner.apply(&config_dir, &mut rows);
             dialogs.apply(&config_dir, &mut rows);
+            kept.look(&config_dir, rows.iter().map(|(s, _)| s), now_ms());
             anyhow::Ok(rows)
         })
         .await
@@ -121,7 +123,7 @@ pub fn started_row(config_dir: &Path, job_id: &str) -> Option<SessionInfo> {
         "status": "busy",
         "startedAt": job.created_at,
     });
-    entry(&item, config_dir, &pins::read(config_dir)).map(|r| r.info)
+    entry(&item, config_dir, &keep::pinned_by_user(config_dir)).map(|r| r.info)
 }
 
 /// Entries without a session id are skipped (they cannot be keyed), and so are interactive
@@ -194,7 +196,7 @@ fn everyone(json: &str) -> Vec<Listed> {
 
 /// Each session of `claude agents --json` output.
 fn parse_rows(json: &str, config_dir: &Path) -> Result<Vec<Row>> {
-    let pinned = pins::read(config_dir);
+    let pinned = keep::pinned_by_user(config_dir);
     let v: Value = serde_json::from_str(json).context("claude agents output is not JSON")?;
     let items = v
         .as_array()

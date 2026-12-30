@@ -978,6 +978,19 @@ when the session went on with it, and `– Cards: sent, not confirmed, look ther
 the machine or the fleet server is too old for this, or the setting is off, no box shows by itself, the peek box is what
 it always was, and `Enter` opens the session.
 
+**When the agent restarts**, as for every update, a prompt that is open stays answerable: its hook goes to the next
+agent, which lists it again under the same id, usually within 2 s. Until then an answer is refused, and nothing was sent.
+
+- The agent gives the hook what it knows of the prompt: its id, when it came, and which results of the same call are
+  older. The next agent takes it up only where nothing says that it is over: the session stands at a permission prompt
+  right then, and the call has no result since. Else the hook is let go.
+- The hook of a prompt that the session shows looks for an agent for up to an hour, and ends when the session went on
+  meanwhile. One beside a subagent's prompt in the background hides that prompt: it goes 10 s after the last word of an
+  agent, and the prompt comes up in the session.
+- An agent says so when it lets a hook go. A hook of an older pooltime, or beside an older agent, ends with its agent:
+  the prompt is then answered in the session.
+- When the agent stops right after it handed over an answer, the sender is told that it isn't sure.
+
 **For other views.** As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
 prompt. (An older pooltime's is let go at once: it couldn't say whether it used an answer.) A session has
 `prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
@@ -1070,7 +1083,7 @@ again, ask what stands there now. Sent twice, the second one is `answered_first`
 done, so a hook that waits hides it in the session. The hook therefore waits only while the owner sees the prompt
 elsewhere: the fleet server lists it (the agent asks every 3 s), and nobody has the session open. Meanwhile the session
 is reported as one at a permission prompt, with push and reminders as for any other. The hook lets go, and the prompt
-comes up in the session, when somebody opens it, from a view or on the machine, when the server or the agent is gone,
+comes up in the session, when somebody opens it, from a view or on the machine, when the server is gone, or the agent for 10 s,
 when the agent hangs (it has to say every 3 s that it is there, and the hook goes after 10 s without), on any error, and
 when the session is stopped, restarted or moved. `claude agents` on the machine itself lists such a
 session as working until you open it.
@@ -1832,8 +1845,8 @@ asks in the same words by then.
 - A hook of an older pooltime ends when its agent does. Its dialog takes one text from then on.
 - When the agent stops right after it handed over an answer, nobody hears whether the session took it: the sender
   is told that it isn't sure.
-- The hook beside a [permission prompt](#allow-and-deny-from-a-view) ends with its agent, as the prompt may be
-  hidden for as long as the hook runs.
+- The hook beside a [permission prompt](#allow-and-deny-from-a-view) comes back too, within narrower bounds
+  ([below](#allow-and-deny-from-a-view), "When the agent restarts").
 
 The plugin also has a `PreToolUse` hook for the tool that does nothing. Claude Code (2.1.358)
 writes an open dialog to the transcript only where such a hook matches; otherwise it does so once
