@@ -126,9 +126,9 @@ pub struct OnboardArgs {
     /// Claude settings, memory and MCP servers through the fleet server).
     #[arg(long)]
     pub no_share: bool,
-    /// Leave secrets delivery off (by default every machine but a `light` one gets the fleet
-    /// server's secrets in the profile it serves), and the fleet server's Bitwarden login with
-    /// it (`fleet_login = false` in agent.toml).
+    /// Leave the fleet's secrets off, without asking: its Bitwarden login (`fleet_login = false`
+    /// in agent.toml) and its secrets in the profile the machine serves. By default setup on a
+    /// Mac asks.
     #[arg(long)]
     pub no_secrets: bool,
     /// Check, and print the setup script that would run (without its join code); change

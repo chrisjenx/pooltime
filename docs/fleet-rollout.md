@@ -42,7 +42,11 @@ same on macOS and Linux and safe to re-run. It:
 2. installs pooltime (with Homebrew if it is there, else the release tarball, checksum verified,
    into `~/.local/bin`) and Claude Code if missing; when either went into `~/.local/bin` it puts
    that on `PATH` for new shells, once (`~/.zprofile` for zsh, else `~/.profile`), and the
-   commands it prints are absolute paths, so they work before a new shell does;
+   commands it prints are absolute paths, so they work before a new shell does. On a Mac it then
+   asks `Let this Mac use the fleet's secrets? [y/N]`: yes brings the fleet's
+   [Bitwarden login](secrets.md) (and `bw`), so that `pooltime secrets` works there; no leaves the
+   secrets of step 4 off too. It asks once; with no terminal they stay off, and the next run on one
+   asks;
 3. joins the fleet as `mini-1` (skipped when already joined under that name, and then the code it
    carried is dropped on the server, so it can't join another machine as `mini-1`);
 4. sets the profile (`~/.claude-personal` unless `--profile`), role, capacity, the `claude` path,
@@ -76,7 +80,8 @@ Settings for the script go before `sh` in the one-liner (`… | POOLTIME_SETUP_Y
 | `POOLTIME_SETUP_NO_SERVICE=1` | skip the service step: no `sudo` at all; install it later with `pooltime agent service install --headless` |
 | `POOLTIME_SETUP_NO_BREW=1` | never use Homebrew, even when it is there: pooltime goes into `~/.local/bin` (a shared machine whose Homebrew is someone else's) |
 | `POOLTIME_SETUP_NO_SHARE=1` | leave config sync off (step 4); turn it on later with `pooltime agent share --server --join` |
-| `POOLTIME_SETUP_NO_SECRETS=1` | leave secrets delivery off (step 4); turn it on later with `pooltime agent share --secrets-profile <profile id>` |
+| `POOLTIME_SETUP_NO_SECRETS=1` | leave the fleet's secrets off without asking (step 2); turn them on later with `pooltime agent set --fleet-login on` and `pooltime agent share --secrets-profile <profile id>` |
+| `POOLTIME_SETUP_SECRETS=1` | let the Mac use the fleet's secrets without asking (step 2) |
 
 The URL holds the join secret: fetching it does not use the code up, joining does. Once the code is
 used, revoked or expired the URL answers a bare 404. The script never prints the code or any key.

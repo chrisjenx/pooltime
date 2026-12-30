@@ -100,7 +100,8 @@ pub enum AgentCmd {
         adopt_memory: Option<Vec<String>>,
     },
     /// Change this machine's agent settings (applied the next time the agent starts, but
-    /// `--own-worktrees` and `--prompt-answers off` count from the next prompt on).
+    /// `--own-worktrees` and `--prompt-answers off` count from the next prompt on, and
+    /// `--fleet-login` within a minute).
     Set {
         /// Command that runs Claude Code here, as one quoted string split on whitespace, e.g.
         /// `--claude "env CLAUDE_CONFIG_DIR=/x claude"`.
@@ -187,7 +188,8 @@ pub enum AgentCmd {
         /// "Allow and Deny from a view" in docs/fleet.md.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         prompt_answers: Option<bool>,
-        /// Take the fleet server's Bitwarden login, which `pooltime secrets` needs here (`on`),
+        /// Take the fleet server's Bitwarden login, which `pooltime secrets` needs here (`on`; it
+        /// replaces one typed here),
         /// or keep the one this machine has (`off`). `auto` (the default) takes it on every Mac
         /// but a `--role light` one and one set up without secrets. macOS only; counts within a
         /// minute, with no restart. See docs/secrets.md.
@@ -674,7 +676,7 @@ fn parse_role(s: &str) -> Result<crate::fleet::proto::MachineRole, String> {
 
 /// `--fleet-login`: `[secrets] fleet_login`, unset for `auto`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FleetLogin(Option<bool>);
+pub struct FleetLogin(Option<bool>);
 
 fn parse_fleet_login(s: &str) -> Result<FleetLogin, String> {
     match s {

@@ -215,8 +215,10 @@ space that keeps it out of shell history where the shell ignores such lines. The
 sets the machine's own `user@hostname`, and `add-machine` warns). On a machine that
 isn't `--role light` the script also turns [config sync through the fleet server](#through-the-fleet-server)
 on as a joining machine and has the server's [secrets](#secrets-for-mcp-servers) put into the
-profile it set up; `--no-share` and `--no-secrets` leave either off (`--no-secrets` also writes
-`fleet_login = false`, so the machine keeps its own [Bitwarden login](secrets.md)), and `add-machine` says which
+profile it set up. On a Mac, a light one too, it first asks whether the machine may use the fleet's
+secrets, which also brings the fleet's [Bitwarden login](secrets.md); a no leaves both off.
+`--no-share` and `--no-secrets` leave either off without asking (`--no-secrets` also writes
+`fleet_login = false`), and `add-machine` says which
 the script will do. Each is decided once per machine: running the script again never turns on
 what was left off then or turned off since (`agent share --off`). Only an unused,
 unexpired machine code opens that URL; fetching does not use it up, and anything else gets a bare 404.
@@ -4845,8 +4847,8 @@ pooltime agent mcp use on
 ```
 
 and restart its agent. `--fleet-login on` brings the fleet's [Bitwarden login](secrets.md), which
-`pooltime secrets` needs, and `mcp use on` the fleet's MCP sign-ins: a light machine takes neither by
-default.
+`pooltime secrets` needs (with `brew install bitwarden-cli`), and `mcp use on` the fleet's MCP
+sign-ins. Setup does the first when you answered yes to its question about the fleet's secrets.
 
 - **Set the capacity yourself.** Each automated session and assistant counts 1 there, and only while it works or waits for
   input. The

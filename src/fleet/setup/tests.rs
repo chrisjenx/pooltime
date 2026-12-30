@@ -60,6 +60,7 @@ join)
 set)
     if [ "${1:-}" = --help ]; then
         [ -f "$F/role" ] && echo "      --role <ROLE>  --capacity <N>"
+        [ -f "$F/fleet-login" ] && echo "      --fleet-login <on|off|auto>"
         echo "      --repo <NAME=PATH>  --profile <DIR>"
         exit 0
     fi
@@ -69,6 +70,14 @@ set)
     fi
     grep -v '^# set' "$cfg" > "$cfg.new"
     printf '# set %s\n' "$*" >> "$cfg.new"
+    mv "$cfg.new" "$cfg"
+    case "$*" in
+    *"--fleet-login on"*) v=true ;;
+    *"--fleet-login off"*) v=false ;;
+    *) exit 0 ;;
+    esac
+    grep -v -e '^\[secrets\]' -e '^fleet_login' "$cfg" > "$cfg.new"
+    printf '[secrets]\nfleet_login = %s\n' "$v" >> "$cfg.new"
     mv "$cfg.new" "$cfg"
     ;;
 share)
@@ -1341,8 +1350,20 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(status, 0, "{out}");
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     assert!(!out.contains("config sync"), "{out}");
-    // A light machine doesn't take the fleet's Bitwarden login: no bw for it either.
+    // Left off with the code: no bw, and no question.
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    let no_secrets = SetupOptions {
+        no_secrets: true,
+        ..light
+    };
+    let (status, out) = sb.run(&no_secrets);
+    assert_eq!(status, 0, "{out}");
     assert!(!sb.log().contains("bitwarden-cli"), "{}", sb.log());
+    assert!(!out.contains("use the fleet's secrets?"), "{out}");
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    sb.flag("share");
 
     // Chosen with the code.
     let off = SetupOptions {
@@ -1404,6 +1425,75 @@ fn sync_and_secrets_can_be_left_off() {
     assert!(out.contains("secrets delivery is off here"), "{out}");
     let text = std::fs::read_to_string(sb.home.join(".pooltime/fleet/agent.toml")).unwrap();
     assert_eq!(text.matches("[secrets]").count(), 1, "written once: {text}");
+}
+
+/// Setting a Mac up asks whether it may use the fleet's secrets, a light one too; once.
+#[test]
+fn a_mac_gets_the_fleets_secrets_only_when_the_user_says_so() {
+    let login = |sb: &Sandbox| {
+        let text = std::fs::read_to_string(sb.home.join(".pooltime/fleet/agent.toml")).unwrap();
+        assert!(text.matches("fleet_login").count() <= 2, "{text}");
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        v.get("secrets")
+            .map(|s| s["fleet_login"].as_bool().unwrap())
+    };
+    let new = |os: &'static str| {
+        let sb = Sandbox::new(os);
+        sb.with_brew();
+        for f in ["share", "role", "fleet-login"] {
+            sb.flag(f);
+        }
+        sb
+    };
+    let delivery = "pooltime agent share --secrets-profile";
+    let yes = [("POOLTIME_SETUP_YES", "1")];
+    for role in ["heavy", "light"] {
+        let opts = SetupOptions {
+            role: Some(role.into()),
+            ..opts()
+        };
+        for (answer, on) in [("y", true), ("n", false), ("what?", false)] {
+            let sb = new("Darwin");
+            sb.answer(answer);
+            let (status, out) = sb.run_env(&opts, &yes);
+            assert_eq!(status, 0, "{out}");
+            assert!(
+                out.contains("Let this Mac use the fleet's secrets? [y/N]"),
+                "{out}"
+            );
+            assert_eq!(login(&sb), Some(on), "{role} {answer:?}");
+            assert_eq!(sb.log().contains("bitwarden-cli"), on, "{role} {answer:?}");
+            let delivered = usize::from(on && role == "heavy");
+            assert_eq!(sb.calls(delivery), delivered, "{role} {answer:?}");
+            assert_eq!(out.contains("as you answered"), !on, "{out}");
+            // Decided: not asked again.
+            sb.answer("y");
+            let (_, out) = sb.run_env(&opts, &yes);
+            assert!(!out.contains("use the fleet's secrets?"), "{out}");
+            assert_eq!(login(&sb), Some(on), "{role} {answer:?}");
+        }
+        // Nobody to ask: off, until a run on a terminal asks.
+        let sb = new("Darwin");
+        sb.without_tty();
+        let (_, out) = sb.run(&opts);
+        assert!(out.contains("no terminal to ask you on"), "{out}");
+        assert_eq!((login(&sb), sb.calls(delivery)), (Some(false), 0));
+        sb.answer("y");
+        let (status, out) = sb.run(&opts);
+        assert_eq!(status, 0, "{out}");
+        assert_eq!(login(&sb), Some(true), "{out}");
+        assert_eq!(sb.calls(delivery), usize::from(role == "heavy"));
+        // Said beforehand.
+        let sb = new("Darwin");
+        sb.without_tty();
+        let (_, out) = sb.run_env(&opts, &[("POOLTIME_SETUP_SECRETS", "1")]);
+        assert_eq!(login(&sb), Some(true), "{out}");
+    }
+    // Linux has no pooltime secrets: nothing to ask.
+    let sb = new("Linux");
+    let (_, out) = sb.run(&opts());
+    assert!(!out.contains("use the fleet's secrets?"), "{out}");
+    assert_eq!(login(&sb), None);
 }
 
 /// Sync turned off on the machine after setup turned it on stays off when setup runs again.
