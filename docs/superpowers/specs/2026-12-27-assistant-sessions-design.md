@@ -1,6 +1,6 @@
 # Assistant sessions: one session per project that you talk to, and that runs the others
 
-Status: a draft for the owner's decision around 3 January 2027. The first version was approved on 27 December 2026, the try-out
+Status: a draft, not decided. The first version was approved on 27 December 2026, the try-out
 first. This one is brought up to date with the try-out as it stood on 29 December, and is not approved. "You" is the owner of the
 fleet. Issue: #434.
 
@@ -37,7 +37,7 @@ Two assistants have run on two projects since 27 December, on tools made to be t
   lists live there too, with a copy on a second machine.
 
 **Not known yet:** whether every request got onto the list, how much less you read, what it costs, and whether a fresh assistant
-can carry on from the list alone. The last is to be tried around 31 December. For the others no figures are recorded.
+can carry on from the list alone. The last is still to be tried. For the others no figures are recorded.
 
 ### What building it would take (proposed)
 
@@ -106,7 +106,7 @@ The rest is for whoever builds it. These words say what a line is worth:
 - The look of Allow and Deny. An assistant may answer a prompt by itself when that is safe (#462). The design for it, with its
   three steps in order (#575).
 - Which prompts it may answer is no fixed set: it grows out of what each project's sessions ask for. What is never allowed is
-  fixed, and pooltime enforces it. "Needs you" matters when a session is really stuck and does nothing (#462).
+  fixed, and pooltime enforces it. "Needs you" is for a session that stands still, not for one that still works (#462).
 - In the pooltime project, one rule by which its assistant decides: finished screens that match the approved pictures but for
   small differences are merged without a second look (#551, AGENTS.md "UI changes").
 
@@ -377,8 +377,8 @@ question.
   their machine is down (both are on the same one), nobody notices.
 - A changed role or a new hook counts only after a restart by hand. Changed scripts count at once.
 - What happens after a reboot was never tried.
-- A long conversation isn't replaced by itself either. There is a command for it, with a note of at most 300 words; it is to be
-  tried around 31 December.
+- A long conversation isn't replaced by itself either. There is a command for it, with a note of at most 300 words; it is
+  still to be tried.
 
 **Proposed** (#576): pooltime starts an assistant that is down, with its conversation, on another machine if its own is gone, and
 the owner hears of it only when that didn't work. After a start it waits for news by itself. A new version of its role reaches it
@@ -395,7 +395,7 @@ assistant takes over from the list after a compaction or a long day, instead of 
 | Do plain sessions do? | Nearly: three small additions (see "One session, one job") |
 | Is it there when needed? | Questions from dialogs reach the list without it. Answers wait while it is busy, and it doesn't restart |
 | What does it cost? | Not measured |
-| Does it survive? | To be tried around 31 December |
+| Does it survive? | Still to be tried |
 
 The first version set the bar for going on: no request lost, at least 9 in 10 at the right stage when looked at by hand, the owner
 reads at most half of what they read before, and would rather keep it than go back. **Proposed:** the first two are counted by
