@@ -716,8 +716,11 @@ async fn run_session(client: &Client, profile: Option<&str>, cmd: ViewCmd) -> an
         ViewCmd::Remove { id, json } => {
             let id = resolve_session(client, &id).await?;
             let (machine, r) = client.session_action(&id, "remove").await?;
-            let v = json!({ "ok": r.ok, "machine": machine, "session_id": id, "error": r.error });
-            let said = format!("removed {id} on {machine}");
+            let v = json!({ "ok": r.ok, "machine": machine, "session_id": id, "error": r.error, "note": r.note });
+            let said = match &r.note {
+                Some(note) => format!("removed {id}: {note}"),
+                None => format!("removed {id} on {machine}"),
+            };
             (json, Answer::of(r.ok, r.error, said, v))
         }
         _ => unreachable!("run_session takes start, reply, peek, stop and remove"),

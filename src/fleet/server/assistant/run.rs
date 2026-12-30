@@ -12128,6 +12128,7 @@ mod tests {
                 "respawn",
                 "ssh",
                 "reply_once",
+                "remove_away",
                 "move",
                 "move_check",
                 "prompt_answers_2",
