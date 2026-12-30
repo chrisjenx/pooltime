@@ -26,8 +26,10 @@ enum Stands {
     Clear,
     /// No process of it is there, and it stood at none when it ended.
     Away,
-    /// It stood at one when that was written, if its process is still there.
+    /// It stood at one when its process ended.
     Before,
+    /// It stands at one if the process with its number is its own, which can't be told.
+    Doubt,
 }
 
 impl Guard {
@@ -42,7 +44,7 @@ impl Guard {
             Stands::Clear | Stands::Away => true,
             Stands::Prompt => false,
             // Its process is gone, and the prompt with it: the words start it again.
-            Stands::Before => service().await == Runs::No,
+            Stands::Before | Stands::Doubt => service().await == Runs::No,
         }
     }
 
@@ -110,7 +112,7 @@ impl Guard {
             }
         }
         if doubt {
-            return Stands::Before;
+            return Stands::Doubt;
         }
         match (runs, unread) {
             (true, _) => Stands::Clear,
@@ -276,8 +278,8 @@ mod tests {
     fn a_process_that_may_be_another_is_a_doubt() {
         let prompt = Some("permission prompt");
         for (status, waits, needs, want) in [
-            ("waiting", prompt, "", Stands::Before),
-            ("waiting", Some("sandbox request"), "", Stands::Before),
+            ("waiting", prompt, "", Stands::Doubt),
+            ("waiting", Some("sandbox request"), "", Stands::Doubt),
             ("waiting", Some("input needed"), "", Stands::Clear),
             ("busy", None, "approve Bash: ls", Stands::Clear),
         ] {
@@ -319,6 +321,10 @@ mod tests {
                 session_id: "s-1".into(),
                 job_id: JOB.into(),
             };
+            assert!(!g.ended(|| async { Runs::No }).await, "{status}");
+            // As on Linux, whatever its process.
+            let v = json!({"jobId": JOB, "status": status, "waitingFor": waits, "procStart": "8"});
+            r.says(std::process::id(), v);
             assert!(!g.ended(|| async { Runs::No }).await, "{status}");
         }
     }

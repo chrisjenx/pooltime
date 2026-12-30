@@ -113,6 +113,25 @@ fn a_yes_goes_to_no_plan_that_came_up_meanwhile() {
     assert_eq!(sends(&mut a), Some(("yes".into(), Some("p2".into()))));
 }
 
+/// One that comes back undelivered, after a word was begun for the next plan.
+#[test]
+fn a_yes_that_comes_back_is_for_its_own_plan() {
+    let mut a = at("p1", PLAN);
+    screen(&a, 90, 30);
+    types(&mut a, "yes");
+    let s = a.snap.sessions[0].clone();
+    assert!(sends(&mut a).is_some());
+    let n = a.reply_sent(&s, "yes", &vec![]);
+    plan(&mut a, Some(("p2", "Drop the database")));
+    screen(&a, 90, 30);
+    types(&mut a, "n");
+    key(&mut a, KeyCode::Backspace);
+    a.reply_ended(n, Ended::Back("not sent".into()), Instant::now());
+    screen(&a, 90, 30);
+    assert_eq!(sends(&mut a), None);
+    assert!(said(&a).contains("another plan"), "{}", said(&a));
+}
+
 #[test]
 fn a_yes_to_a_plan_that_is_over_is_no_message_by_accident() {
     let mut a = at("p1", PLAN);

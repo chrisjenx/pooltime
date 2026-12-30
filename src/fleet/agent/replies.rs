@@ -312,7 +312,8 @@ impl Outgoing<'_> {
         if !super::plans::has(&transcript, id).await {
             return Ok(None);
         }
-        if self.cli.session_ended(self.session).await {
+        let waits = self.dialogs.plans.waits(id);
+        if !waits && self.cli.session_ended(self.session).await {
             return Ok(None);
         }
         // Meant for Claude Code, which is at the plan.
@@ -1831,7 +1832,13 @@ mod tests {
         s.needs("approve plan");
         let e = s.deliver("yes", Some("p0")).await.unwrap_err();
         assert_eq!(e.to_string(), crate::fleet::proto::MOVED_ON);
-        s.deliver("No, smaller", Some("p1")).await.unwrap();
+        // A hook beside it says otherwise, whatever the service does.
+        let c = s.plan_hook("p1").await;
+        let (e, _) = tokio::join!(s.deliver("yes", Some("p1")), s.takes("p1", c));
+        e.unwrap();
+        assert!(s.sent().is_empty());
+        s.plan("p2");
+        s.deliver("No, smaller", Some("p2")).await.unwrap();
         assert_eq!(s.sent(), ["No, smaller"]);
     }
 

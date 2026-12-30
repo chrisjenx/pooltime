@@ -85,6 +85,11 @@ impl Plans {
         }
     }
 
+    /// Whether a hook waits beside the plan `id`: its session runs then.
+    pub fn waits(&self, id: &str) -> bool {
+        self.held().contains_key(id)
+    }
+
     /// Give `answer` to the plan it names, in `session` with its transcript at `transcript`. It is
     /// there once this is `Ok`. An error that doesn't say [`REPLY_UNSURE`] means that it went nowhere.
     pub async fn answer(
@@ -131,7 +136,7 @@ async fn confirmed(transcript: &Path, answer: &Answer) -> anyhow::Result<()> {
         if let Some(d) = done {
             let ours = match &answer.refused {
                 None => !d.failed && d.said.trim_start().starts_with(APPROVED),
-                Some(words) => d.failed && even(&d.said) == even(&plan::refusal(words)),
+                Some(words) => d.failed && even(&d.said).contains(&even(&plan::refusal(words))),
             };
             // The owner was faster in the session: Claude Code ignores what a hook says after that.
             return match ours {

@@ -61,6 +61,8 @@ struct Sent {
     name: String,
     text: String,
     images: Images,
+    /// The plan it was for.
+    plan: Option<String>,
 }
 
 /// A reply that was not delivered.
@@ -375,6 +377,7 @@ impl App {
             name: s.info.name.clone(),
             text: text.to_owned(),
             images: images.clone(),
+            plan: r.begun.get(&s.info.session_id).cloned(),
         });
         r.count
     }
@@ -395,6 +398,11 @@ impl App {
             (Ended::Back(why), Some(sent)) => (format!("{why} · your reply is kept"), sent),
         };
         let r = &mut self.replies;
+        // Its words are for that one, whatever was begun there since.
+        r.begins(Shown {
+            session: sent.session.clone(),
+            plan: sent.plan,
+        });
         let (input, images) = match r.of.as_ref() == Some(&sent.session) {
             true => (&mut self.reply, &mut self.reply_images),
             false => {
