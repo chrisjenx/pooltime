@@ -832,7 +832,7 @@ whether it waits for something only you can do. Only a sure yes raises a flag. A
 deploy, a server, a tunnel, a timer or another session is a no.
 
 - **It runs** as `claude -p` in the session's own profile, with no tools, one check at a time. It counts in the pool's
-  usage. A check that fails is tried twice more, 5 minutes apart.
+  usage, as the project `pooltime-assistant`. A check that fails is tried twice more, 5 minutes apart.
 - **The model reads** the shell's command and its description, the start of the script it runs (8 KB), and what the
   session said last (4 KB).
 - **Masked** first: in the command and the script, values given to names like `API_KEY` or `password`, `Authorization` and
