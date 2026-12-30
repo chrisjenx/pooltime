@@ -553,6 +553,21 @@ pub struct ShareStatus {
     /// Files kept in step through the fleet server.
     #[serde(skip_serializing_if = "is_zero")]
     pub files: u32,
+    /// Plugins no machine knows the marketplace of. The same on every machine, so the view says
+    /// them once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lost_plugins: Vec<LostPlugin>,
+}
+
+/// A plugin that can't be installed: nothing says where its marketplace is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LostPlugin {
+    /// `plugin@marketplace`
+    pub id: String,
+    /// The repo whose settings turn it on, by its folder's name; `None`: the profile's do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {

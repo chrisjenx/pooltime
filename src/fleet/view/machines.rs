@@ -1,7 +1,7 @@
 //! The machines screen: how busy each machine is, what its processor and memory go to, and its
 //! sessions, worktrees and recent cleanups.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -11,7 +11,8 @@ use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
 use crate::fleet::agent::usage::{DISPOSABLE, SIMULATOR};
 use crate::fleet::proto::{
-    Cleanup, DiskUse, MachineInfo, NotResumed, RestartResult, UpdateProblem, UsageGroup,
+    capability, Cleanup, DiskUse, MachineInfo, MachineUpdate, NotResumed, RestartResult,
+    UpdateProblem, UpdateState, UsageGroup,
 };
 use crate::util::human_bytes;
 
@@ -344,6 +345,19 @@ fn dark() -> Style {
     Style::new().fg(DARK_GREY)
 }
 
+/// How a command is run on `m` from here: what is said before it (`, on mini-1`) and what it starts
+/// with. A machine can't open a shell on itself through the fleet, nor on one that takes none.
+fn run_on(app: &App, m: &MachineInfo) -> (String, String) {
+    let shell = m.capabilities.iter().any(|c| c == capability::SSH);
+    if app.local_machine() == Some(m.name.as_str()) {
+        (String::new(), String::new())
+    } else if shell {
+        (String::new(), format!("pooltime ssh {} -- ", m.name))
+    } else {
+        (format!(", on {}", m.name), String::new())
+    }
+}
+
 /// What the machine's processor and memory go to.
 fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line<'static>> {
     let Some(u) = &m.load.usage else {
@@ -414,19 +428,21 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
         }
         if let Some((why, stop)) = &r.stop {
             let why = Span::styled(format!("{INDENT}  {why}"), Style::new().fg(AMBER));
-            let ssh = format!("pooltime ssh {} --", m.name);
-            let one = format!(" · stop it: {ssh} {stop}");
+            let (on, ssh) = run_on(app, m);
+            let one = format!(" · stop it{on}: {ssh}{stop}");
             if why.content.chars().count() + one.chars().count() <= width {
                 out.push(Line::from(vec![why, Span::styled(one, dark())]));
                 continue;
             }
             // A command that is cut is no use.
             out.push(Line::from(why));
-            let own = format!("{INDENT}  stop it: {ssh} {stop}");
+            let own = format!("{INDENT}  stop it{on}: {ssh}{stop}");
             if own.chars().count() <= width {
                 out.push(Line::styled(own, dark()));
             } else {
-                out.push(Line::styled(format!("{INDENT}  stop it: {ssh} \\"), dark()));
+                let cont = if ssh.is_empty() { "" } else { "\\" };
+                let lead = format!("{INDENT}  stop it{on}: {ssh}{cont}");
+                out.push(Line::styled(lead.trim_end().to_owned(), dark()));
                 out.push(Line::styled(format!("{INDENT}    {stop}"), dark()));
             }
         }
@@ -550,8 +566,9 @@ pub(super) fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'s
         .map(|m| m.name.chars().count())
         .max()
         .unwrap_or(0);
+    let mut lost = lost_plugins(&app.snap.machines);
     for m in &app.snap.machines {
-        one_machine(app, m, name_w, width, now_ms, &mut out);
+        one_machine(app, m, (name_w, width), now_ms, &mut lost, &mut out);
         out.push(Line::raw(""));
     }
     out.pop();
@@ -600,6 +617,29 @@ fn failed_lines(p: &UpdateProblem, local: bool, width: usize, out: &mut Vec<Line
         _ => next,
     };
     out.push(Line::styled(format!("{INDENT}{next}"), grey()));
+}
+
+/// ` · update to 1.84.0 on its way`, or what keeps it from coming, and whether that needs a look.
+fn update_text(u: &MachineUpdate) -> Option<(String, bool)> {
+    if !u.auto_update {
+        return None;
+    }
+    // What Homebrew was told not to look for never comes by itself.
+    let stuck = u.detail.as_deref().unwrap_or_default();
+    let stuck = stuck.contains("HOMEBREW_NO_AUTO_UPDATE");
+    match (u.state, &u.target) {
+        (UpdateState::Behind | UpdateState::Deferred, Some(to)) if !stuck => {
+            Some((format!("update to {to} on its way"), false))
+        }
+        (
+            UpdateState::Behind
+            | UpdateState::Deferred
+            | UpdateState::Failed
+            | UpdateState::Blocked,
+            _,
+        ) => Some((crate::fleet::server::update::update_words(u), true)),
+        _ => None,
+    }
 }
 
 /// Sessions that did not resume that get rows of their own.
@@ -742,12 +782,13 @@ pub(super) fn restart_banner(app: &App, m: &MachineInfo, width: usize) -> Option
     ))
 }
 
+/// `lost`: what is said once for the whole fleet, under the first machine it is about.
 fn one_machine(
     app: &App,
     m: &MachineInfo,
-    name_w: usize,
-    width: usize,
+    (name_w, width): (usize, usize),
     now_ms: u64,
+    lost: &mut Option<String>,
     out: &mut Vec<Line<'static>>,
 ) {
     let (glyph, color) = if m.online {
@@ -801,7 +842,7 @@ fn one_machine(
     if let Some((_, share)) = disk_free(m).filter(|(_, s)| (DISK_LOW..DISK_HALF).contains(s)) {
         spans.push(Span::raw(format!(" ({}%)", percent(share))));
     }
-    // Only an update that needs a look: behind, waiting, failed or blocked.
+    // Only an update that is on its way or needs a look.
     if let Some(p) = failed {
         spans.push(Span::styled(format!(" · {}", failed_words(p)), amber));
     } else if let Some(p) = problem.filter(|p| p.waiting.contains(&m.name)) {
@@ -809,14 +850,8 @@ fn one_machine(
             format!(" · waits for {} to update", p.machine),
             grey(),
         ));
-    } else if let Some(u) = m.update.as_ref().filter(|u| {
-        use crate::fleet::proto::UpdateState as S;
-        u.auto_update && matches!(u.state, S::Behind | S::Deferred | S::Failed | S::Blocked)
-    }) {
-        spans.push(Span::styled(
-            format!(" · {}", crate::fleet::server::update::update_words(u)),
-            amber,
-        ));
+    } else if let Some((text, look)) = m.update.as_ref().and_then(update_text) {
+        spans.push(Span::styled(format!(" · {text}"), amber_if(look)));
     }
     let versions: Vec<String> = [
         m.cc_version.as_ref().map(|v| format!("Claude Code {v}")),
@@ -862,12 +897,19 @@ fn one_machine(
         line.push_str(&format!(" · {scheduled} scheduled"));
     }
     out.push(Line::styled(line, grey()));
-    housekeeping(app, m, now_ms, out);
+    housekeeping(app, m, width, now_ms, lost, out);
     disk_lines(m, now_ms, width, out);
 }
 
 /// Worktrees, open shells, shared files and deploy keys.
-fn housekeeping(app: &App, m: &MachineInfo, now_ms: u64, out: &mut Vec<Line<'static>>) {
+fn housekeeping(
+    app: &App,
+    m: &MachineInfo,
+    width: usize,
+    now_ms: u64,
+    lost: &mut Option<String>,
+    out: &mut Vec<Line<'static>>,
+) {
     let r = &m.resources;
     if !r.worktrees.is_empty() {
         let total: u64 = r.worktrees.iter().filter_map(|w| w.bytes).sum();
@@ -905,18 +947,16 @@ fn housekeeping(app: &App, m: &MachineInfo, now_ms: u64, out: &mut Vec<Line<'sta
         ));
     }
     if let Some(sh) = &r.share {
-        let (text, warn) = share_text(sh);
-        out.push(Line::styled(
-            format!("{INDENT}{text}"),
-            if warn { Style::new().fg(AMBER) } else { grey() },
-        ));
+        share_lines(sh, &m.name, run_on(app, m), width, out);
+        if sh.online && !sh.lost_plugins.is_empty() {
+            if let Some(text) = lost.take() {
+                problem_lines(&text, &format!("{INDENT}  "), width, out);
+            }
+        }
     }
     if let Some(l) = &r.secrets_login {
         let (text, warn) = secrets_login_text(l);
-        out.push(Line::styled(
-            format!("{INDENT}{text}"),
-            if warn { Style::new().fg(AMBER) } else { grey() },
-        ));
+        wrapped(&text, INDENT, amber_if(warn), width, out);
     }
 }
 
@@ -971,6 +1011,17 @@ fn disk_uses(uses: &[&DiskUse], room: usize) -> String {
         .unwrap_or_else(|| text(1))
 }
 
+/// A folder's name, and the one it is in where the name alone says nothing (`daemon/9.9.2`,
+/// `.gradle/.tmp`). The app's `cleanedName`.
+fn cleaned_name(path: &str) -> &str {
+    let last = path.rfind('/').map_or(0, |i| i + 1);
+    if !path[last..].starts_with(|c: char| c == '.' || c.is_ascii_digit()) {
+        return &path[last..];
+    }
+    let above = path[..last.saturating_sub(1)].rfind('/');
+    &path[above.map_or(0, |i| i + 1)..]
+}
+
 /// The most a machine reports of its cleanups ([`Resources::cleaned`]).
 const CLEANED_KEPT: usize = 20;
 
@@ -993,7 +1044,7 @@ fn cleaned_text(cleaned: &[Cleanup], now_ms: u64, room: usize) -> Option<String>
         };
         text.push_str(&format!("{over}{total} in 24h · "));
     }
-    let name = last.path.rsplit('/').next().unwrap_or(&last.path);
+    let name = cleaned_name(&last.path);
     let ago = age(now_ms, Some(last.at));
     let bytes = short_bytes(last.bytes);
     text.push_str(&format!("{name} {ago} ago ({bytes}"));
@@ -1021,45 +1072,142 @@ pub(super) fn secrets_login_text(l: &crate::fleet::proto::SecretsLoginStatus) ->
     }
 }
 
-/// A machine's shared Claude files in a line, and whether it needs a look.
-fn share_text(sh: &crate::fleet::proto::ShareStatus) -> (String, bool) {
+/// The most problems with the shared files said under one machine.
+const PROBLEMS_SHOWN: usize = 4;
+
+/// The plugins that can't be installed on any machine, and the repos that want each.
+fn lost_plugins(machines: &[MachineInfo]) -> Option<String> {
+    let mut lost: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let shares = machines.iter().filter(|m| m.online);
+    let shares = shares.filter_map(|m| m.resources.share.as_ref().filter(|s| s.online));
+    for p in shares.clone().flat_map(|s| &s.lost_plugins) {
+        let repos = lost.entry(&p.id).or_default();
+        repos.extend(p.repo.as_deref());
+    }
+    let what = match lost.len() {
+        0 => return None,
+        1 => "1 plugin can't be installed, as no machine knows its marketplace".to_owned(),
+        n => format!("{n} plugins can't be installed, as no machine knows their marketplaces"),
+    };
+    let project = lost.values().any(|repos| !repos.is_empty());
+    // In the profile's own settings.
+    let there = shares
+        .flat_map(|s| &s.lost_plugins)
+        .any(|p| p.repo.is_none());
+    let off = match (there, project) {
+        (true, false) => "there",
+        (true, true) => "there or in the project's .claude settings",
+        (false, _) => "in the project's .claude settings",
+    };
+    let each: Vec<String> = lost
+        .into_iter()
+        .map(|(id, repos)| match repos.is_empty() {
+            true => id.to_owned(),
+            false => {
+                let repos: Vec<&str> = repos.into_iter().collect();
+                format!("{id} (for {})", repos.join(", "))
+            }
+        })
+        .collect();
+    Some(format!(
+        "{what}: {} · add the marketplace to extraKnownMarketplaces in the profile's \
+         settings.json, or turn the plugin off {off}",
+        each.join(", ")
+    ))
+}
+
+/// A machine's shared Claude files in a line, then what is wrong with them. `on` and `own`: how a
+/// command is run there ([`run_on`]).
+fn share_lines(
+    sh: &crate::fleet::proto::ShareStatus,
+    name: &str,
+    (on, own): (String, String),
+    width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    if !sh.online {
+        let text = match (sh.server, sh.error.as_deref()) {
+            (true, why) => why.unwrap_or("fleet server unreachable").to_owned(),
+            (false, why) => format!("{} ({})", why.unwrap_or("share not mounted"), sh.dir),
+        };
+        problem_lines(&format!("claude files: {text}"), INDENT, width, out);
+        return;
+    }
     let role = if sh.seed { "seed" } else { "shared" };
-    if sh.server {
-        if !sh.online {
-            let why = sh.error.as_deref().unwrap_or("fleet server unreachable");
-            return (format!("claude files: {why}"), true);
-        }
-        let mut text = format!(
+    let (mut text, place) = if sh.server {
+        let text = format!(
             "claude files {role} via the fleet server · {} files",
             sh.files
         );
-        if !sh.conflicts.is_empty() {
-            text.push_str(&format!(
-                " · {} conflicts kept on the server",
-                sh.conflicts.len()
-            ));
-        }
-        if let Some(p) = sh.problems.first() {
-            text.push_str(&format!(" · {p}"));
-        }
-        return (text, !sh.conflicts.is_empty() || !sh.problems.is_empty());
+        (text, "on the server")
+    } else {
+        let text = format!(
+            "claude files {role} via {} · {} folders linked",
+            sh.dir, sh.linked
+        );
+        (text, "in the share")
+    };
+    match sh.conflicts.len() {
+        0 => {}
+        1 => text.push_str(&format!(" · 1 conflict kept {place}")),
+        n => text.push_str(&format!(" · {n} conflicts kept {place}")),
     }
-    if !sh.online {
-        let why = sh.error.as_deref().unwrap_or("share not mounted");
-        return (format!("claude files: {why} ({})", sh.dir), true);
+    let look = amber_if(!sh.conflicts.is_empty());
+    out.push(Line::styled(format!("{INDENT}{text}"), look));
+    let under = format!("{INDENT}  ");
+    // Agents write the command as for a machine that takes shells.
+    let ssh = format!(": pooltime ssh {name} -- ");
+    let direct = format!("{on}: {own}");
+    for p in sh.problems.iter().take(PROBLEMS_SHOWN) {
+        problem_lines(&p.replace(&ssh, &direct), &under, width, out);
     }
-    let mut text = format!(
-        "claude files {role} via {} · {} folders linked",
-        sh.dir, sh.linked
+    if sh.problems.len() > PROBLEMS_SHOWN {
+        let more = sh.problems.len() - PROBLEMS_SHOWN;
+        out.push(Line::styled(format!("{under}+ {more} more"), grey()));
+    }
+}
+
+/// `what is wrong · what to do`, as agents write a problem.
+fn what_and_todo(problem: &str) -> (&str, Option<&str>) {
+    match problem.split_once(" · ") {
+        Some((what, todo)) => (what, Some(todo)),
+        None => (problem, None),
+    }
+}
+
+/// A problem and what to do about it: in one line, or a line or more each.
+fn problem_lines(problem: &str, indent: &str, width: usize, out: &mut Vec<Line<'static>>) {
+    let (what, todo) = what_and_todo(problem);
+    let amber = Style::new().fg(AMBER);
+    if let Some(todo) = todo {
+        if indent.len() + problem.chars().count() <= width {
+            out.push(Line::from(vec![
+                Span::styled(format!("{indent}{what}"), amber),
+                Span::styled(format!(" · {todo}"), dark()),
+            ]));
+            return;
+        }
+    }
+    wrapped(what, indent, amber, width, out);
+    let Some(todo) = todo else {
+        return;
+    };
+    // A command that is broken over two lines can't be copied.
+    match todo.split_once(": pooltime ") {
+        Some((lead, command)) if indent.len() + todo.chars().count() > width => {
+            wrapped(&format!("{lead}:"), indent, dark(), width, out);
+            let command = format!("pooltime {command}");
+            wrapped(&command, &format!("{indent}  "), dark(), width, out);
+        }
+        _ => wrapped(todo, indent, dark(), width, out),
+    }
+}
+
+fn wrapped(text: &str, indent: &str, style: Style, width: usize, out: &mut Vec<Line<'static>>) {
+    let room = width.saturating_sub(indent.len());
+    out.extend(
+        super::model::wrap(text, room)
+            .into_iter()
+            .map(|l| Line::styled(format!("{indent}{l}"), style)),
     );
-    if !sh.conflicts.is_empty() {
-        text.push_str(&format!(
-            " · {} conflicts kept in the share",
-            sh.conflicts.len()
-        ));
-    }
-    if let Some(p) = sh.problems.first() {
-        text.push_str(&format!(" · {p}"));
-    }
-    (text, !sh.conflicts.is_empty() || !sh.problems.is_empty())
 }

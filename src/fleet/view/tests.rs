@@ -2077,6 +2077,177 @@ fn the_machines_screen_shows_open_shells() {
     assert_eq!(s.matches("ssh from").count(), 1, "{s}");
 }
 
+/// Three machines whose shared files have `problems`, each with those of its place in the list.
+fn with_share_problems(problems: [&[&str]; 3]) -> App {
+    use crate::fleet::proto::ShareStatus;
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    snap.machines = ["laptop", "mini-1", "mini-2"]
+        .iter()
+        .zip(problems)
+        .map(|(name, problems)| {
+            let mut m = machine(name, "x.local", true);
+            m.resources = Default::default();
+            m.resources.share = Some(ShareStatus {
+                online: true,
+                server: true,
+                files: 551,
+                problems: problems.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            });
+            m
+        })
+        .collect();
+    a.set_snapshot(snap);
+    a
+}
+
+#[test]
+fn a_problem_with_shared_files_is_said_whole_under_its_machine() {
+    let gone = |on: &str| {
+        format!(
+            "53 files deleted on {on} are still on the other machines (app memory) · if you meant \
+             to delete them everywhere: pooltime ssh {on} -- pooltime agent share --confirm-deletes"
+        )
+    };
+    let (here, there, same) = (gone("laptop"), gone("mini-1"), "app MCP servers: not valid");
+    let shells = |on: bool| {
+        let mut a = with_share_problems([&[&here], &[&there, same], &[same]]);
+        let mut snap = a.snap.clone();
+        snap.machines[1].capabilities = match on {
+            true => vec![crate::fleet::proto::capability::SSH.into()],
+            false => Vec::new(),
+        };
+        a.set_snapshot(snap);
+        a
+    };
+    let text = machines_page(&shells(false), 200).join("\n");
+    let on_it = "everywhere, on mini-1: pooltime agent share --confirm-deletes";
+    assert!(text.contains(on_it), "{text}");
+    let a = shells(true);
+    for width in [80, 100, 120, 200] {
+        let page = machines_page(&a, width);
+        let text = page.join("\n");
+        assert!(!text.contains('…'), "{width}: {text}");
+        // Two machines may have the same problem; each says it.
+        assert_eq!(text.matches(same).count(), 2, "{text}");
+        // The command is whole on its line, and needs no shell on the machine the view is on.
+        let command = "pooltime ssh mini-1 -- pooltime agent share --confirm-deletes";
+        assert!(page.iter().any(|l| l.contains(command)), "{text}");
+        assert!(!text.contains("pooltime ssh laptop"), "{text}");
+        assert_eq!(
+            text.matches("pooltime agent share --confirm-deletes")
+                .count(),
+            2,
+            "{text}"
+        );
+    }
+    let page = machines_page(&a, 120);
+    for h in page.iter().filter(|l| l.contains("claude files")) {
+        assert_eq!(
+            h,
+            "    claude files shared via the fleet server · 551 files"
+        );
+    }
+    // Many are counted.
+    let many = ["a", "b", "c", "d", "e", "f"];
+    let text = machines_page(&with_share_problems([&many, &[], &[]]), 100).join("\n");
+    assert!(text.contains("      d\n      + 2 more"), "{text}");
+}
+
+#[test]
+fn a_plugin_no_machine_can_find_is_said_once_with_every_project_that_wants_it() {
+    use crate::fleet::proto::LostPlugin;
+    let mut a = with_share_problems([&[], &[], &[]]);
+    assert!(!machines_page(&a, 120).join("\n").contains("plugin"));
+    let mut snap = a.snap.clone();
+    let mut want = |machine: usize, id: &str, repo: Option<&str>| {
+        let share = snap.machines[machine].resources.share.as_mut().unwrap();
+        share.lost_plugins.push(LostPlugin {
+            id: id.into(),
+            repo: repo.map(str::to_owned),
+        });
+    };
+    want(1, "voice@acme", Some("web"));
+    want(2, "voice@acme", Some("app"));
+    want(2, "voice@acme", Some("web"));
+    want(2, "seo@acme", None);
+    a.set_snapshot(snap);
+    let page = machines_page(&a, 300);
+    let at: Vec<usize> = (0..page.len())
+        .filter(|i| page[*i].contains("can't be installed"))
+        .collect();
+    assert_eq!(at.len(), 1, "{page:?}");
+    assert!(page[at[0]].starts_with(
+        "      2 plugins can't be installed, as no machine knows their marketplaces: seo@acme, \
+         voice@acme (for app, web) · add the marketplace to"
+    ));
+    assert!(page[at[0]].ends_with("off there or in the project's .claude settings"));
+    // Under the first machine that lacks one.
+    let machine = |name: &str| page.iter().position(|l| l.contains(name)).unwrap();
+    assert!(at[0] > machine("● mini-1") && at[0] < machine("● mini-2"));
+}
+
+#[test]
+fn an_update_that_comes_by_itself_is_no_warning() {
+    use crate::fleet::proto::{MachineUpdate, UpdateState};
+    let line = |state, detail: &str, auto_update| {
+        let mut a = app();
+        let mut snap = a.snap.clone();
+        snap.machines.truncate(1);
+        snap.machines[0].online = true;
+        snap.machines[0].update = Some(MachineUpdate {
+            auto_update,
+            state,
+            target: Some("1.84.0".into()),
+            detail: Some(detail.into()),
+            ..Default::default()
+        });
+        a.set_snapshot(snap);
+        machines_page(&a, 200)[0].clone()
+    };
+    for state in [UpdateState::Behind, UpdateState::Deferred] {
+        let l = line(
+            state,
+            "3 session turns running; it updates once they finish",
+            true,
+        );
+        assert!(l.contains(" · update to 1.84.0 on its way"), "{l}");
+        assert!(!l.contains("turns"), "{l}");
+        assert!(!line(state, "x", false).contains("update"));
+    }
+    let l = line(
+        UpdateState::Behind,
+        "Homebrew still offers 1.83.0 (HOMEBREW_NO_AUTO_UPDATE is set)",
+        true,
+    );
+    assert!(l.contains("HOMEBREW_NO_AUTO_UPDATE is set"), "{l}");
+    let l = line(UpdateState::Failed, "no space left", true);
+    assert!(
+        l.contains("update failed (to 1.84.0): no space left"),
+        "{l}"
+    );
+}
+
+#[test]
+fn a_cleaned_folder_whose_name_says_nothing_comes_with_the_one_above() {
+    for (path, name) in [
+        ("~/.gradle/daemon/9.9.2", "daemon/9.9.2"),
+        ("~/.gradle/.tmp", ".gradle/.tmp"),
+        ("~/.gradle/caches/build-cache-1", "build-cache-1"),
+        (".tmp", ".tmp"),
+        ("/.tmp", "/.tmp"),
+    ] {
+        let mut a = with_disk(900);
+        let mut snap = a.snap.clone();
+        snap.machines[0].resources.cleaned.truncate(1);
+        snap.machines[0].resources.cleaned[0].path = path.into();
+        a.set_snapshot(snap);
+        let text = machines_page(&a, 130).join("\n");
+        assert!(text.contains(&format!("cleaned {name} 2h ago")), "{text}");
+    }
+}
+
 /// One machine with `free` of its 1000 GB disk free, and what takes the rest.
 fn with_disk(free: u64) -> App {
     use crate::fleet::proto::{Cleanup, DiskUse};
@@ -2195,6 +2366,33 @@ fn a_half_free_disk_adds_no_lines_and_a_full_one_is_amber() {
     );
 }
 
+/// [`machines_with_usage`] as text, in a view on `local`; `shell`: the machines take shells.
+fn machines_with_usage_seen_from(local: &str, shell: bool) -> String {
+    let from = machines_with_usage();
+    let mut snap = from.snap.clone();
+    for m in &mut snap.machines {
+        if !shell {
+            m.capabilities.clear();
+        }
+    }
+    let mut a = App::new(Some(local.into()));
+    a.set_snapshot(snap);
+    machines_page(&a, 200).join("\n")
+}
+
+#[test]
+fn the_command_that_stops_something_is_one_that_can_be_run() {
+    for (local, shell, stop) in [
+        ("laptop", true, "stop it: pooltime ssh mini-1 -- kill 48211"),
+        ("laptop", false, "stop it, on mini-1: kill 48211"),
+        ("mini-1", true, "stop it: kill 48211"),
+        ("mini-1", false, "stop it: kill 48211"),
+    ] {
+        let text = machines_with_usage_seen_from(local, shell);
+        assert!(text.contains(stop), "{local} {shell}: {text}");
+    }
+}
+
 /// Two minis and a laptop: one busy, one on an agent too old to say, one offline.
 fn machines_with_usage() -> super::app::App {
     use crate::fleet::proto::{Usage, UsageGroup};
@@ -2222,6 +2420,8 @@ fn machines_with_usage() -> super::app::App {
     };
     for m in &mut snap.machines {
         m.online = true;
+        m.capabilities
+            .push(crate::fleet::proto::capability::SSH.into());
         m.load.cores = 18;
         m.load.load1 = Some(4.0);
         m.load.mem_free = Some(0.5);

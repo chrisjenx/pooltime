@@ -176,11 +176,11 @@ pub fn settle(
              there"
                 .into(),
         );
-    } else if !offered {
-        // Not a fault: the owner may not have set one (yet).
+    } else if !offered && st.state == "none" {
+        // Not a fault: the owner may not have set one (yet). A machine with its own needs none.
         st.note = Some(
-            "the fleet server has no Bitwarden login (pooltime server secrets-login set there, or \
-             pooltime secrets share on a machine that has one)"
+            "to give it one, run pooltime secrets share on a machine that has one, or pooltime \
+             secrets setup on this one"
                 .into(),
         );
     }
@@ -348,7 +348,16 @@ mod tests {
         // A server with no login is information, not a problem.
         let (st, said) = settle(h, true, Fetched::Login(None), true);
         assert_eq!((st.problem, said), (None, None));
-        assert!(st.note.unwrap().contains("secrets-login set"));
+        assert!(st.note.unwrap().contains("pooltime secrets share"));
+        // One that has its own login needs nothing from the server.
+        FileStore::new(creds_path(h))
+            .save(&creds_of(login("FAKE-MINE")))
+            .unwrap();
+        let (st, _) = settle(h, true, Fetched::Login(None), true);
+        assert_eq!(
+            (st.state.as_str(), st.note, st.problem),
+            ("own", None, None)
+        );
     }
 
     #[test]

@@ -75,7 +75,14 @@ fun cleanedLine(cleaned: List<Cleanup>, nowMs: Long): String? {
     val over = if (day.size >= CLEANED_KEPT) "over " else ""
     val total = if (day.size > 1) "$over${diskSize(day.sumOf { it.bytes })} in 24h · " else ""
     val what = listOf(diskSize(last.bytes), last.reason).filter { it.isNotEmpty() }.joinToString(", ")
-    return "Cleaned $total${last.path.substringAfterLast('/')} ${age(nowMs, last.at)} ago ($what)"
+    return "Cleaned $total${cleanedName(last.path)} ${age(nowMs, last.at)} ago ($what)"
+}
+
+/** A folder's name, and the one it is in where the name alone says nothing (`daemon/9.9.2`). The view's `cleaned_name`. */
+private fun cleanedName(path: String): String {
+    val name = path.substringAfterLast('/')
+    if (name.firstOrNull()?.let { it == '.' || it in '0'..'9' } != true) return name
+    return path.substringBeforeLast('/', "").substringAfterLast('/').let { if (it.isEmpty()) name else "$it/$name" }
 }
 
 /** A line never breaks between a name and its size. */

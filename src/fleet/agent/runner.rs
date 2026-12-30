@@ -1750,8 +1750,9 @@ async fn share_loop(
     let mut adopted_seen = super::adopt::adopted(&state_dir, &profile);
     let claude_json = crate::claude_code::Profile::from_dir(&default.dir, &home).claude_json;
     let mut reported: Option<(usize, usize, bool)> = None;
+    let mut sync_failing: Option<Instant> = None;
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
-    let mut plugin_notes: std::collections::BTreeMap<String, String> = Default::default();
+    let mut plugin_notes = PluginNotes::default();
     let mut next_peer_settings = Instant::now();
     let mut peer_settings_on: Option<bool> = None;
     let mut peer_settings_said: Option<String> = None;
@@ -2173,9 +2174,11 @@ async fn share_loop(
                 };
                 install_missing_plugins(cli, &place, folders, &mut tried, &mut plugin_notes).await;
                 keep_own_plugin(cli, &mut tried).await;
-                st.problems.extend(plugin_notes.values().cloned());
+                st.lost_plugins = plugin_notes.values().cloned().collect();
             }
-            lock(tracker).set_share(st);
+            if let Some(st) = share_to_report(st, &mut sync_failing, Instant::now()) {
+                lock(tracker).set_share(st);
+            }
         }
         tokio::time::sleep(SHARE_EVERY).await;
     }
@@ -2261,11 +2264,17 @@ async fn sync_pass(
     };
     let fail = |engine: &Arc<Mutex<super::sync::Engine>>, e: &anyhow::Error| {
         let why = if retry::refused(e).is_some_and(|r| r.status == reqwest::StatusCode::NOT_FOUND) {
-            "the fleet server keeps no config: update pooltime on it".to_owned()
+            NO_CONFIG.to_owned()
+        } else if let Some(r) = retry::refused(e) {
+            format!("the fleet server answered {}", r.status.as_u16())
         } else {
-            format!("fleet server: {e:#}")
+            "the fleet server doesn't answer".to_owned()
         };
+        let raw = format!("{e:#}");
         let mut e = lock_any(engine);
+        if e.status.error.as_ref() != Some(&why) {
+            tracing::warn!("share: fleet server: {raw}");
+        }
         e.finish(false, Some(why));
         e.status.clone()
     };
@@ -2880,6 +2889,36 @@ struct PluginPlace<'a> {
     synced: Vec<PathBuf>,
 }
 
+/// The plugins no machine knows the marketplace of, by [`install_missing_plugins`]' own tag.
+type PluginNotes = std::collections::BTreeMap<String, crate::fleet::proto::LostPlugin>;
+
+/// How long config sync may fail before the machines screen says so.
+const SYNC_TROUBLE_AFTER: Duration = Duration::from_secs(600);
+const NO_CONFIG: &str = "the fleet server keeps no config: update pooltime on it";
+
+/// What to report after a pass: `None` leaves the last status as it is. A pass that couldn't
+/// reach the server is over with the next one, 15 seconds later; `failing` keeps since when none
+/// got through.
+fn share_to_report(
+    mut st: crate::fleet::proto::ShareStatus,
+    failing: &mut Option<Instant>,
+    now: Instant,
+) -> Option<crate::fleet::proto::ShareStatus> {
+    if st.online || !st.server || st.error.as_deref() == Some(NO_CONFIG) {
+        *failing = None;
+        return Some(st);
+    }
+    let since = *failing.get_or_insert(now);
+    if now.saturating_duration_since(since) < SYNC_TROUBLE_AFTER {
+        return None;
+    }
+    st.error = Some(format!(
+        "not in step with the other machines for over 10 minutes: {}; it keeps trying",
+        st.error.as_deref().unwrap_or("no try got through")
+    ));
+    Some(st)
+}
+
 /// Install plugins this machine lacks, each at most hourly: those the shared settings enable
 /// (for the user), and those the `.claude/settings.json` or `.claude/settings.local.json` of a
 /// repo the owner trusted enables (`--scope project` or `--scope local`, run in the repo). A
@@ -2893,7 +2932,7 @@ async fn install_missing_plugins(
     place: &PluginPlace<'_>,
     folders: Vec<PathBuf>,
     tried: &mut std::collections::HashMap<String, Instant>,
-    notes: &mut std::collections::BTreeMap<String, String>,
+    notes: &mut PluginNotes,
 ) {
     let dir = cli.resolved_config_dir();
     let (d, cj) = (dir.clone(), place.claude_json.to_path_buf());
@@ -2943,6 +2982,18 @@ async fn install_missing_plugins(
             Some((scope, repo)) => format!("{id} ({scope} scope, {})", repo.display()),
         };
         still.insert(tag.clone());
+        let market = id
+            .split_once('@')
+            .map(|(_, m)| m.to_owned())
+            .unwrap_or_default();
+        // Found since: tried at once, and no longer said to be unknown.
+        if notes.contains_key(&tag)
+            && (super::sync::known_markets(&dir).contains(&market)
+                || super::sync::market_source(&dir, place.cache, &market).is_some())
+        {
+            notes.remove(&tag);
+            tried.remove(&tag);
+        }
         if tried
             .get(&tag)
             .is_some_and(|t| t.elapsed() < Duration::from_secs(3600))
@@ -2950,10 +3001,6 @@ async fn install_missing_plugins(
             continue;
         }
         tried.insert(tag.clone(), Instant::now());
-        let market = id
-            .split_once('@')
-            .map(|(_, m)| m.to_owned())
-            .unwrap_or_default();
         let repo = at.as_ref().map(|(_, r)| r.as_path());
         if !super::sync::known_markets(&dir).contains(&market) {
             match super::sync::market_source(&dir, place.cache, &market) {
@@ -2964,11 +3011,13 @@ async fn install_missing_plugins(
                 // Tried anyway (Claude Code may know it without a list entry), and reported
                 // while it stays missing.
                 None => {
-                    let note = format!(
-                        "plugin {tag}: no machine knows its marketplace {market}; add it to the profile's extraKnownMarketplaces"
-                    );
-                    if notes.insert(tag.clone(), note.clone()).is_none() {
-                        tracing::warn!("share: {note}");
+                    let name = repo.and_then(Path::file_name);
+                    let note = crate::fleet::proto::LostPlugin {
+                        id: id.clone(),
+                        repo: name.map(|n| n.to_string_lossy().into_owned()),
+                    };
+                    if notes.insert(tag.clone(), note).is_none() {
+                        tracing::warn!("share: plugin {tag}: no machine knows its marketplace");
                     }
                 }
             }
@@ -4975,6 +5024,46 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    #[test]
+    fn a_config_sync_pass_that_fails_is_said_only_when_it_lasts() {
+        use crate::fleet::proto::ShareStatus;
+        let failed = |why: &str| ShareStatus {
+            server: true,
+            error: Some(why.into()),
+            ..Default::default()
+        };
+        let fine = ShareStatus {
+            server: true,
+            online: true,
+            ..Default::default()
+        };
+        let (t0, mut failing) = (Instant::now(), None);
+        let raw = "the fleet server answered 500";
+        let mut at = |st: &ShareStatus, secs| {
+            let now = t0 + Duration::from_secs(secs);
+            share_to_report(st.clone(), &mut failing, now)
+        };
+        assert_eq!(at(&failed(raw), 0), None);
+        assert_eq!(at(&failed(raw), 599), None);
+        let told = at(&failed(raw), 600).unwrap().error.unwrap();
+        assert_eq!(
+            told,
+            "not in step with the other machines for over 10 minutes: the fleet server answered \
+             500; it keeps trying"
+        );
+        // One that gets through starts the count again.
+        assert_eq!(at(&fine, 615), Some(fine.clone()));
+        assert_eq!(at(&failed(raw), 630), None);
+        // Trying again doesn't help here.
+        assert_eq!(at(&failed(NO_CONFIG), 645), Some(failed(NO_CONFIG)));
+        // Nor with a folder that isn't mounted.
+        let mounted = ShareStatus {
+            server: false,
+            ..failed("share not mounted")
+        };
+        assert_eq!(at(&mounted, 660), Some(mounted.clone()));
+    }
 
     #[test]
     fn the_servers_cleanup_times_are_used_and_kept_until_it_takes_them_back() {

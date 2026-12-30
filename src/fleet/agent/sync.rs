@@ -506,7 +506,7 @@ impl Engine {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    problems.push(format!("{path}: {e:#}"));
+                    problems.push(format!("{}: {e:#}", shown_path(&path)));
                     unread.insert(path);
                 }
             }
@@ -614,7 +614,7 @@ impl Engine {
                 let path = format!("memory/{}/{rel}", repo.key);
                 // A marker left in the file itself (an older pooltime's): this clone's path.
                 if let Err(e) = self.unmark_literal(&file, &repo.path) {
-                    problems.push(format!("{path}: {e:#}"));
+                    problems.push(format!("{}: {e:#}", shown_path(&path)));
                 }
                 let r = self.read_place(&Place::Memory {
                     file,
@@ -1483,7 +1483,9 @@ impl Engine {
                 if let (Some(l), true) = (loc, agreed.as_ref().is_some_and(|a| a.kept)) {
                     // A copy this machine kept from before it joined: backed up before it goes.
                     if let Err(e) = self.back_up(&place, &rf.path, l) {
-                        self.status.problems.push(format!("{}: {e:#}", rf.path));
+                        self.status
+                            .problems
+                            .push(format!("{}: {e:#}", shown_path(&rf.path)));
                         continue;
                     }
                 }
@@ -1559,7 +1561,9 @@ impl Engine {
                 None => {
                     // First contact: the server's copy wins; ours is backed up here.
                     if let Err(e) = self.back_up(&place, &rf.path, loc) {
-                        self.status.problems.push(format!("{}: {e:#}", rf.path));
+                        self.status
+                            .problems
+                            .push(format!("{}: {e:#}", shown_path(&rf.path)));
                         continue;
                     }
                     let r = self.apply(&place, &rf, Some(loc));
@@ -1628,6 +1632,7 @@ impl Engine {
         // servers that lost most of their keys, stays here.
         let mut problems = Vec::new();
         let scripts = self.script_files();
+        let machine = &self.ctx.machine;
         push.retain(|c| {
             if c.deleted {
                 return true;
@@ -1641,21 +1646,22 @@ impl Engine {
                     .is_some_and(|r| scripts.contains(r));
                 if script {
                     problems.push(format!(
-                        "{}: hook points at a script that couldn't sync (it seems to hold {kind}; move that to a secret or an environment variable)",
-                        c.path
+                        "{}, which a hook or the status line runs, isn't sent from {machine} to the other machines: it seems to hold {kind} · take that out of the file to send it",
+                        shown_path(&c.path)
                     ));
                     return false;
                 }
                 problems.push(format!(
-                    "{}: seems to hold {kind}; not synced (move it to a secret or an environment variable)",
-                    c.path
+                    "{} isn't sent from {machine} to the other machines: it seems to hold {kind} · take that out of the file to send it",
+                    shown_path(&c.path)
                 ));
                 return false;
             }
             if !self.confirmed && self.shrinks(&c.path, &body) {
                 problems.push(format!(
-                    "{}: lost most of its keys or servers here; not synced (if that is meant, run `pooltime agent share --confirm-deletes`)",
-                    c.path
+                    "{} lost most of its entries on {machine}; the other machines keep theirs · if you meant it: {}",
+                    shown_path(&c.path),
+                    self.confirm_command()
                 ));
                 return false;
             }
@@ -1670,7 +1676,6 @@ impl Engine {
     /// many, a big part of one folder, or all of it.
     fn deletions(&mut self, local: &Bundle, handled: &HashSet<String>) -> Vec<SyncChange> {
         let mut dels: Vec<(String, u64, String)> = Vec::new();
-        let mut blocked = BTreeSet::new();
         let mut gone: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
         for (p, a) in &self.state.files {
             if a.deleted || local.contains_key(p) || handled.contains(p) || self.unread.contains(p)
@@ -1704,9 +1709,9 @@ impl Engine {
                 Some(Root::Ok | Root::Empty) => {
                     dels.extend(files.into_iter().map(|(p, s)| (p, s, root.clone())))
                 }
-                _ => {
-                    blocked.insert(root);
-                }
+                // Nothing to do about a missing folder, and why one couldn't be read is said
+                // where it was walked.
+                _ => {}
             }
         }
         if !fresh.is_empty() {
@@ -1715,11 +1720,6 @@ impl Engine {
             }
             // Asked for again in full next pass, where they apply as at first contact.
             self.rescan = true;
-        }
-        for r in blocked {
-            self.status.problems.push(format!(
-                "{r}: the folder is missing or couldn't be read here; its files aren't deleted elsewhere"
-            ));
         }
         if dels.is_empty() {
             return Vec::new();
@@ -1738,11 +1738,16 @@ impl Engine {
             *n > 1 && n * 4 > had
         });
         if (dels.len() > MAX_DELETES || big_part) && !self.confirmed {
-            let folders: Vec<&str> = per_root.keys().copied().collect();
+            let folders: Vec<String> = per_root.keys().map(|r| shown_path(r)).collect();
+            let files = match dels.len() {
+                1 => "1 file".to_owned(),
+                n => format!("{n} files"),
+            };
             self.status.problems.push(format!(
-                "{} deletions held back (in {}): if they are meant, run `pooltime agent share --confirm-deletes`; a folder gone since the last pass gets the server's copies back instead",
-                dels.len(),
-                folders.join(", ")
+                "{files} deleted on {} are still on the other machines ({}) · if you meant to delete them everywhere: {}",
+                self.ctx.machine,
+                folders.join(", "),
+                self.confirm_command()
             ));
             return Vec::new();
         }
@@ -1755,6 +1760,14 @@ impl Engine {
                 ..Default::default()
             })
             .collect()
+    }
+
+    /// What lets the next pass spread what it held back, from any machine.
+    fn confirm_command(&self) -> String {
+        format!(
+            "pooltime ssh {} -- pooltime agent share --confirm-deletes",
+            self.ctx.machine
+        )
     }
 
     /// Whether `body` (a JSON place's new shared copy) keeps under half the top-level keys of
@@ -1816,14 +1829,18 @@ impl Engine {
             return;
         }
         if let Some(e) = err {
-            self.status.problems.push(format!("{path}: {e:#}"));
+            self.status
+                .problems
+                .push(format!("{}: {e:#}", shown_path(path)));
         }
         let n = self.failures.entry(path.to_owned()).or_default();
         *n += 1;
         if *n >= MAX_APPLY_TRIES {
             self.failures.remove(path);
             self.status.problems.push(format!(
-                "{path}: not applied after {MAX_APPLY_TRIES} tries; skipped until it changes again"
+                "{} couldn't be brought up to date on {} in {MAX_APPLY_TRIES} tries; skipped until it changes again",
+                shown_path(path),
+                self.ctx.machine
             ));
         } else {
             *retry_from = Some(retry_from.map_or(seq, |s| s.min(seq)));
@@ -1861,7 +1878,10 @@ impl Engine {
                     match self.apply(&place, &current, local.get(&path)) {
                         Ok(true) => self.record_remote(&current),
                         Ok(false) => {}
-                        Err(e) => self.status.problems.push(format!("{path}: {e:#}")),
+                        Err(e) => self
+                            .status
+                            .problems
+                            .push(format!("{}: {e:#}", shown_path(&path))),
                     }
                 }
                 SyncOutcome::Merged { path, current } => {
@@ -1871,11 +1891,16 @@ impl Engine {
                     match self.apply(&place, &current, local.get(&path)) {
                         Ok(true) => self.record_remote(&current),
                         Ok(false) => {}
-                        Err(e) => self.status.problems.push(format!("{path}: {e:#}")),
+                        Err(e) => self
+                            .status
+                            .problems
+                            .push(format!("{}: {e:#}", shown_path(&path))),
                     }
                 }
                 SyncOutcome::Refused { path, reason } => {
-                    self.status.problems.push(format!("{path}: {reason}"));
+                    self.status
+                        .problems
+                        .push(format!("{}: {reason}", shown_path(&path)));
                 }
             }
         }
@@ -1884,6 +1909,11 @@ impl Engine {
 
     /// Save the state and finish the status of a pass.
     pub fn finish(&mut self, online: bool, error: Option<String>) {
+        // A person knows a file by `~`, and the home folder is the machine's own business.
+        let home = format!("{}/", self.ctx.home.display());
+        for p in &mut self.status.problems {
+            *p = p.replace(&home, "~/");
+        }
         self.status.online = online;
         self.status.error = error;
         if online {
@@ -2601,6 +2631,55 @@ fn root_of(path: &str) -> String {
         [top, second, _] => format!("{top}/{second}"),
         _ => path.to_owned(),
     }
+}
+
+/// A bundle path as a person knows it: `app memory`, `app memory notes.md`, `CLAUDE.md`,
+/// `MCP servers`.
+fn shown_path(path: &str) -> String {
+    let (top, rest) = path.split_once('/').unwrap_or((path, ""));
+    match top {
+        "config" if rest.is_empty() => "the profile's own files".to_owned(),
+        "config" => rest.to_owned(),
+        "mcp" => "MCP servers".to_owned(),
+        "memory" | "repos" => {
+            let (key, file) = rest.split_once('/').unwrap_or((rest, ""));
+            let repo = key_name(key);
+            match (top, file) {
+                ("memory", "") => format!("{repo} memory"),
+                ("memory", f) => format!("{repo} memory {f}"),
+                (_, "") => repo,
+                (_, PROJECT_FILE) => format!("{repo} MCP servers"),
+                (_, TRUST_FILE) => format!("{repo} trust"),
+                (_, f) => format!("{repo} {f}"),
+            }
+        }
+        _ => path.to_owned(),
+    }
+}
+
+/// The repo's own name in a [`repo_key`]: its last part, unescaped.
+fn key_name(key: &str) -> String {
+    let last = key.rsplit("__").next().unwrap_or(key);
+    let mut out = Vec::with_capacity(last.len());
+    let mut rest = last.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        let hex = (b == b'%')
+            .then(|| tail.get(..2))
+            .flatten()
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(b) => {
+                out.push(b);
+                rest = &tail[2..];
+            }
+            None => {
+                out.push(b);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Regular files under `dir`, as (path relative to `dir` with `/`, full path), and how the
