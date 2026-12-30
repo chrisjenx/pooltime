@@ -574,7 +574,7 @@ const REASON_LINES: usize = 2;
 fn failed_lines(p: &UpdateProblem, local: bool, width: usize, out: &mut Vec<Line<'static>>) {
     let room = width.saturating_sub(INDENT.len());
     if let Some(why) = &p.reason {
-        let mut lines = super::assistant::wrap(why, room);
+        let mut lines = super::model::wrap(why, room);
         if lines.len() > REASON_LINES {
             lines.truncate(REASON_LINES);
             let last = lines.last_mut().expect("some");

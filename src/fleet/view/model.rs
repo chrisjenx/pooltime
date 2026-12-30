@@ -393,8 +393,6 @@ pub enum ViewMode {
     Folder,
     /// The machines themselves: load, disk, worktrees, cleanups.
     Machines,
-    /// What the assistant holds for the owner, and its levels (only when the server runs it).
-    Assistant,
 }
 
 /// A group header's stable identity: what folding remembers and the cursor rests on.
@@ -958,7 +956,7 @@ pub fn entries(
         }
     }
     match mode {
-        ViewMode::State | ViewMode::Machines | ViewMode::Assistant => sections
+        ViewMode::State | ViewMode::Machines => sections
             .sort_by_key(|(key, ..)| GROUP_ORDER.iter().position(|g| GroupKey::State(*g) == *key)),
         ViewMode::Folder => {
             // Pinned first, then folders by path, then automated ones.
@@ -1241,6 +1239,39 @@ pub fn pad(s: &str, width: usize) -> String {
     format!("{s}{}", " ".repeat(width.saturating_sub(n)))
 }
 
+/// `text` broken into lines of at most `width` characters at spaces (a longer word is cut);
+/// each line break of `text` starts a new line.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let mut rest: Vec<char> = word.chars().collect();
+            while rest.len() > width {
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                out.push(rest.drain(..width).collect());
+            }
+            let word: String = rest.into_iter().collect();
+            let used = line.chars().count();
+            if used == 0 {
+                line = word;
+            } else if used + 1 + word.chars().count() <= width {
+                line.push(' ');
+                line.push_str(&word);
+            } else {
+                out.push(std::mem::replace(&mut line, word));
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
+}
+
 /// A new-session request typed into the bottom input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewSession {
@@ -1357,40 +1388,6 @@ impl Targets {
 }
 
 impl NewSession {
-    /// A session in `project` whatever `text` names: only `@machine` (or `@remote` / `@local`)
-    /// is taken out of it, and the rest stays as typed, lines and all.
-    pub fn in_project(text: &str, snap: &Snapshot, project: &str) -> NewSession {
-        let t = Targets::of(snap);
-        let named = text
-            .split_whitespace()
-            .find_map(|w| Some((w, t.place(w.strip_prefix('@')?)?)));
-        let (mut prompt, mut machine, mut location) = (text.to_owned(), None, None);
-        if let Some((w, place)) = named {
-            // `w` is a part of `text`.
-            let at = w.as_ptr() as usize - text.as_ptr() as usize;
-            let (before, after) = (&text[..at], &text[at + w.len()..]);
-            // With the space before it, or the one after where it starts a line.
-            prompt = match before.strip_suffix([' ', '\t']) {
-                Some(b) if !b.is_empty() && !b.ends_with('\n') => {
-                    format!("{}{after}", b.trim_end_matches([' ', '\t']))
-                }
-                _ => format!("{before}{}", after.trim_start_matches([' ', '\t'])),
-            };
-            match place {
-                Place::Machine(m) => machine = Some(m),
-                Place::At(l) => location = Some(l),
-            }
-        }
-        NewSession {
-            machine,
-            location,
-            repo: Some(project.to_owned()),
-            subdir: None,
-            folder: false,
-            prompt: prompt.trim().to_owned(),
-        }
-    }
-
     /// Pull `@machine` (or `@remote` / `@local`), `@repo` and `@home` (`@~`) tokens out of
     /// `text`; other `@words` stay in the prompt. A machine named `remote` or `local` is meant
     /// by that word only while no machine is tagged with the location; a machine or repo named
@@ -1600,16 +1597,6 @@ pub fn word_at(text: &str, cursor: usize) -> (usize, String) {
         start -= 1;
     }
     (start, chars[start..end].iter().collect())
-}
-
-/// [`mention_suggestions`] of where to run only: locations and machines.
-pub fn place_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
-    let mut places = snap.clone();
-    for m in &mut places.machines {
-        m.repos.clear();
-        (m.capabilities).retain(|c| c != crate::fleet::proto::capability::HOME_FOLDER);
-    }
-    mention_suggestions(&places, prefix)
 }
 
 /// `@` completions: `@remote` / `@local` (while the online machines are at both, so there is a

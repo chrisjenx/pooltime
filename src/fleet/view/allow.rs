@@ -1602,7 +1602,7 @@ impl App {
                 self.ask_known.push(id);
             }
         }
-        if matches!(self.mode, ViewMode::Assistant | ViewMode::Machines) {
+        if self.mode == ViewMode::Machines {
             self.ask = None;
             return;
         }
