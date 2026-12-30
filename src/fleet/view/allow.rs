@@ -1598,8 +1598,9 @@ impl App {
 
     /// Keep the box with the list. Beside it, it is the cursor's ([`Self::ask_beside`]). In the peek
     /// box's place one comes up when that is open on a session at a prompt (and no reply is being
-    /// typed), and it stays, whatever the list does, until the owner closes it or goes on.
+    /// typed there: one that was begun earlier waits), and it stays, whatever the list does, until the owner closes it or goes on.
     pub(super) fn ask_sync(&mut self) {
+        self.reply_follow();
         let listed: Vec<String> = (self.snap.sessions.iter())
             .flat_map(|s| s.info.prompt_hooks.iter().cloned())
             .collect();
@@ -1611,6 +1612,7 @@ impl App {
             }
         }
         if self.mode == ViewMode::Machines {
+            self.replies.up = None;
             self.ask_leave();
             return;
         }
@@ -1618,7 +1620,10 @@ impl App {
         if !self.peek {
             self.ask_beside(&queue);
         } else if self.ask.is_none() {
-            let s = self.selected_session().filter(|_| self.reply.is_empty());
+            let typing = |s: &&FleetSession| {
+                !self.reply.is_empty() && self.replies.up.as_ref() == Some(&s.info.session_id)
+            };
+            let s = self.selected_session().filter(|s| !typing(s));
             let its = |s: &&FleetSession| {
                 let id = &s.info.session_id;
                 let its = queue.iter().find(|(q, p)| q == id && !self.ask_going(p));
@@ -1632,6 +1637,9 @@ impl App {
             let left = left.map(|(id, _)| id.clone()).min();
             self.ask = new.or_else(|| self.ask_left.remove(&left?));
         }
+        let line = self.selected_session();
+        let line = line.filter(|_| self.peek && self.ask.is_none());
+        self.replies.up = line.map(|s| s.info.session_id.clone());
         let may_count = self.ask.as_ref().is_some_and(|a| self.ask_may_count(&a.id));
         let machine = self.ask.as_ref().map(|a| a.machine.as_str());
         let user = (self.snap.machines.iter()).find(|m| Some(m.name.as_str()) == machine);

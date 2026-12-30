@@ -67,6 +67,20 @@ impl Input {
         self.cursor += 1;
     }
 
+    /// Put in pasted `text`. Pasted terminal output can carry tabs and escapes that don't draw: tabs
+    /// become spaces, other control characters are dropped.
+    pub fn paste(&mut self, text: &str, single_line: bool) {
+        for c in text.chars() {
+            match c {
+                '\t' => self.insert(' '),
+                '\n' if single_line => self.insert(' '),
+                '\n' => self.insert('\n'),
+                c if c.is_control() => {}
+                c => self.insert(c),
+            }
+        }
+    }
+
     /// Remove characters `from..to`, remembering them (unless there were none).
     fn kill(&mut self, from: usize, to: usize) {
         if from >= to {

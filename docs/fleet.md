@@ -1448,6 +1448,11 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
   machine has [that turned on](#allow-and-deny-from-a-view).
 - **Reply:** `Space` opens the peek box. Type and press `Enter` to send the text to the session,
   the way Claude Code's peek box does. With nothing typed, `Enter` or `→` opens the session.
+  A reply you began stays with its session: go to another one and it is there again when you come
+  back (`Esc` takes it away, `Ctrl+Y` brings it back). It is never sent to a session at a permission
+  prompt, where it could count as the answer: `Enter` then says so, and keeps it.
+  If the list changes under you and the cursor lands on another session, the box closes and what you
+  go on typing still goes in the reply you began, until you pause.
   The reply completes as that session's own prompt would: `/` as its first word lists the slash
   commands and skills of the session's profile and repo (a worktree counts as its repo), and `@`
   lists files in the session's

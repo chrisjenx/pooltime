@@ -57,6 +57,10 @@ import dev.pooltime.ui.components.FLAG_TEXT
 import dev.pooltime.ui.components.NEEDS_YOU_BAR
 import dev.pooltime.ui.screens.PROFILE_CHIP
 import dev.pooltime.ui.screens.transcript.QUESTION_CARD
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -67,6 +71,7 @@ import org.junit.runner.RunWith
 import org.koin.compose.KoinIsolatedContext
 import org.koin.core.KoinApplication
 import org.koin.dsl.koinApplication
+import org.koin.dsl.module
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -155,8 +160,9 @@ class NeedsYouTest {
         AppForeground.set(false)
     }
 
+    /** The 5 seconds in which a dismissal can be taken back never run out: a slow machine took longer to get to Undo. */
     private fun show(theme: ThemeMode = ThemeMode.Light, open: String? = null) {
-        koin = koinApplication { modules(server.modules(theme)) }
+        koin = koinApplication { modules(server.modules(theme) + module { single { CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(TestCoroutineScheduler())) } }) }
         compose()
         until("the list") { rule.onAllNodesWithText("Live · 3/3 machines").fetchSemanticsNodes().isNotEmpty() }
         if (open != null) open(open)
