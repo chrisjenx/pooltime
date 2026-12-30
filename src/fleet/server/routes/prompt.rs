@@ -1,5 +1,6 @@
 //! `/fleet/v1/sessions/{id}/prompt`: a session's permission prompts for the owner's views, and their
-//! Allow or Deny for one. Nothing of them is kept or logged here.
+//! Allow or Deny for one. Nothing of them is logged here, and only their kinds are counted
+//! ([`crate::fleet::prompt_kind`]).
 //!
 //! Only a view's own token gets in: no machine's, which its sessions could use, and none that this
 //! process made for its plugins. There is no tool for sessions, so that no session, an assistant's
@@ -16,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use super::{authorize, json_body, ApiError, Shared};
 use crate::fleet::prompt::MAX_WORDS;
 use crate::fleet::proto::{
-    Command, CommandResult, PermissionPrompt, PromptsListed, ANSWERED_FIRST, ANSWER_UNSURE,
-    BAD_ANSWER, MOVED_ON, NO_HOOK, STOPPED_FOR_MOVE,
+    Command, CommandResult, PermissionPrompt, PromptCounted, PromptCounts, PromptsListed,
+    ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON, NO_HOOK, STOPPED_FOR_MOVE,
 };
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::registry::EnqueueError;
@@ -48,6 +49,54 @@ pub(super) async fn listed(
         .flat_map(|s| s.info.prompt_hooks)
         .collect();
     Ok(Json(PromptsListed { ids }))
+}
+
+/// `POST /fleet/v1/prompts/counted`: count a prompt of one of the asking machine's own sessions.
+pub(super) async fn counted(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<StatusCode, ApiError> {
+    let p = authorize(&state, &headers, Role::Machine)?;
+    let shape = r#"{"session_id": "…", "kind": {"tool": "Bash"}}"#;
+    let c: PromptCounted = json_body(&body, shape)?;
+    if !c.kind.well_formed() {
+        let said = "that is no kind of prompt as pooltime counts them";
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, said));
+    }
+    let mut sessions = state.snapshot().sessions.into_iter();
+    let its = sessions.find(|s| s.machine == p.name && s.info.is(&c.session_id));
+    let project = its.map(|s| s.info.project).filter(|p| !p.is_empty());
+    let Some(project) = project else {
+        let said = "no session of this machine in a known project";
+        return Err(ApiError::new(StatusCode::NOT_FOUND, said));
+    };
+    if let Some(store) = &state.prompt_counts {
+        let now = crate::util::now_ms();
+        store
+            .count(&project, &c.kind, c.allowed, now)
+            .map_err(kept)?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /fleet/v1/prompts/counts`: what was counted.
+pub(super) async fn counts(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<PromptCounts>, ApiError> {
+    owner(&state, &headers)?;
+    let counts = match &state.prompt_counts {
+        Some(store) => store.all(crate::util::now_ms()).map_err(kept)?,
+        None => Vec::new(),
+    };
+    Ok(Json(PromptCounts { counts }))
+}
+
+fn kept(e: anyhow::Error) -> ApiError {
+    tracing::warn!(error = %format!("{e:#}"), "counts of permission prompts");
+    let said = "the counts of permission prompts can't be read or written";
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, said)
 }
 
 #[derive(Serialize)]
@@ -288,6 +337,7 @@ mod tests {
         let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
         let settings = Settings {
             stale_after,
+            fleet_db: Some(dir.path().join("fleet.db")),
             ..Settings::default()
         };
         let state = FleetState::new(auth, settings);
@@ -296,6 +346,7 @@ mod tests {
             let session = SessionInfo {
                 session_id: id.into(),
                 prompt_hooks: vec![prompt.into()],
+                project: "acme/shop".into(),
                 ..SessionInfo::default()
             };
             let report = MachineReport {
@@ -569,5 +620,80 @@ mod tests {
         report.sessions[0].prompt_hooks.clear();
         f.state.registry().report("mini", report, Instant::now());
         assert_eq!(f.ask(at, &f.mini, None).await, (200, json!({"ids": []})));
+    }
+
+    /// From the hook's input to the file: neither has a value of the call, or all of a command.
+    #[tokio::test]
+    async fn what_is_counted_has_no_value_in_the_file_or_for_a_view() {
+        use crate::fleet::{prompt, prompt_kind};
+        let f = fleet(ABLE, ok());
+        let (to, at) = ("/fleet/v1/prompts/counted", "/fleet/v1/prompts/counts");
+        let view = token(&f.state, Role::View, "phone");
+        let commands = [
+            "./gradlew :app:test --tests '*hunter2*'",
+            "cd /w/hunter2 && git log hunter2; ./hunter2 --hunter2=hunter2",
+        ];
+        for command in commands {
+            let hook = json!({"session_id": "s1", "cwd": "/w/shop", "permission_mode": "default",
+                "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                "tool_input": {"command": command, "description": "hunter2"}});
+            let shown = prompt::shown(&hook, "p1", 0).unwrap();
+            let kind = prompt_kind::of(&hook, &shown, std::path::Path::new("/w/shop"));
+            for allowed in [None, Some(true), None, Some(false), None] {
+                let c = PromptCounted {
+                    session_id: "s1".into(),
+                    kind: kind.clone().unwrap(),
+                    allowed,
+                };
+                let body = serde_json::to_value(c).unwrap();
+                assert_eq!(f.ask(to, &f.mini, Some(body)).await.0, 204);
+            }
+        }
+        let (status, v) = f.ask(at, &view, None).await;
+        assert_eq!(status, 200);
+        let counts: PromptCounts = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(counts.counts.len(), 2);
+        for c in &counts.counts {
+            assert_eq!((c.asked, c.allowed, c.denied), (3, 1, 1));
+            assert_eq!(c.project, "acme/shop");
+        }
+        let words = |i: usize| counts.counts[i].kind.words.join(" ");
+        let mut all = [words(0), words(1)];
+        all.sort();
+        let want = [
+            "./gradlew :app:test --tests [value]",
+            "cd git log [program]",
+        ];
+        assert_eq!(all, want);
+        for file in std::fs::read_dir(f._dir.path()).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("hunter2") && !commands.iter().any(|c| text.contains(c)));
+        }
+        assert!(!v.to_string().contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn only_a_machine_counts_and_only_its_own_and_only_the_owner_reads() {
+        let f = fleet(ABLE, ok());
+        let (to, at) = ("/fleet/v1/prompts/counted", "/fleet/v1/prompts/counts");
+        let view = token(&f.state, Role::View, "phone");
+        let body = |id: &str, word: &str| json!({"session_id": id, "kind": {"tool": "Bash", "words": [word]}});
+        for (token, body, status) in [
+            (&view, body("s1", "make"), 403),
+            // Another machine's, and nobody's.
+            (&f.mini, body("s2", "make"), 404),
+            (&f.mini, body("s9", "make"), 404),
+            (&f.mini, body("s1", "echo 'a b'"), 400),
+            (&f.mini, json!({}), 400),
+        ] {
+            assert_eq!(
+                f.ask(to, token, Some(body.clone())).await.0,
+                status,
+                "{body}"
+            );
+        }
+        assert_eq!(f.ask(at, &f.mini, None).await.0, 403);
+        assert_eq!(f.ask(at, &view, None).await, (200, json!({"counts": []})));
     }
 }
