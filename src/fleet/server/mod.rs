@@ -17,6 +17,7 @@ pub mod prompt_counts;
 pub mod push;
 pub mod registry;
 pub mod remote_update;
+pub mod removals;
 pub mod rollout;
 pub mod routes;
 pub mod ssh;
@@ -372,6 +373,8 @@ pub struct FleetState {
     /// The pool this server runs in (admins' pool calls).
     pub pool: Arc<std::sync::OnceLock<Pool>>,
     registry: Mutex<Registry>,
+    /// Removals of sessions that can't be reached. Locked before the registry.
+    removals: Mutex<removals::RemovalStore>,
     changed: watch::Sender<u64>,
     /// Live transcript batches for the views streaming a session.
     pub transcripts: transcripts::Hubs,
@@ -608,6 +611,8 @@ impl FleetState {
         }
         let moves = moves::MoveStore::open(settings.moves_dir.as_deref());
         registry.set_moves(moves.overlay(std::time::SystemTime::now()));
+        let removals = removals::RemovalStore::open(settings.moves_dir.as_deref());
+        registry.set_removed(removals.ids());
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
         registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
         registry.advertise(crate::fleet::proto::server_capability::PROMPT_ANSWERS);
@@ -624,6 +629,7 @@ impl FleetState {
             push: push::Push::from_cfg(&settings.push).keep_news_in(settings.fleet_db.as_deref()),
             presence: Default::default(),
             registry: Mutex::new(registry),
+            removals: Mutex::new(removals),
             assistant: Assistant::from_settings(&settings).map(Arc::new),
             assistant_json: Mutex::new(None),
             join_codes: Mutex::default(),
@@ -958,6 +964,10 @@ impl FleetState {
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn removals(&self) -> MutexGuard<'_, removals::RemovalStore> {
+        self.removals.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn tunnels(&self) -> MutexGuard<'_, tunnel::Tunnels> {

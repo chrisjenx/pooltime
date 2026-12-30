@@ -252,6 +252,34 @@ pub struct MoveOverlay {
     pub moving: Option<Moving>,
     /// Where its last committed move came from, for the holder's row.
     pub moved_from: Option<String>,
+    /// Whether the holder has it yet.
+    pub arrival: Arrival,
+}
+
+/// Where a session the owner removed while it couldn't be reached is now.
+#[derive(Debug, PartialEq)]
+pub enum Whereabouts<'a> {
+    /// Listed by the online machine that holds it.
+    On(&'a str, &'a SessionInfo),
+    /// Its machine is away, or a move has not started it on its new one.
+    Away,
+    /// Its machine is there and doesn't list it.
+    Gone,
+}
+
+/// Whether a moved session is on the machine it moved to. Until it is, the copy another machine
+/// still lists stands in for its row; after that such a copy (kept there because its cleanup gave
+/// up) never does, or a session removed where it lives would come back as a row nobody can open
+/// or remove.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arrival {
+    /// It doesn't run there yet.
+    #[default]
+    Awaited,
+    /// It ran there a moment ago ([`super::moves::ARRIVING`]): that machine's next report lists it.
+    Arriving,
+    /// It ran there: it is listed, or gone.
+    Arrived,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -315,6 +343,11 @@ pub struct Registry {
     pin_order: Vec<String>,
     /// Sessions' moves, by session id.
     moves: HashMap<String, MoveOverlay>,
+    /// The moved sessions their holders have listed since they ran there.
+    arrived: HashSet<String>,
+    /// The sessions the owner removed while they couldn't be reached ([`super::removals`]): not
+    /// listed any more.
+    removed: HashSet<String>,
     /// Sessions seen lately in machines' `peers`.
     recent: Recent,
     /// SSH connections relayed now, by pairing id.
@@ -420,6 +453,7 @@ impl Registry {
                 server_capability::RESPAWN,
                 server_capability::SSH,
                 server_capability::REPLY_ONCE,
+                server_capability::REMOVE_AWAY,
             ]
             .map(String::from)
             .to_vec(),
@@ -437,6 +471,8 @@ impl Registry {
             dialogs: HashMap::new(),
             pin_order: Vec::new(),
             moves: HashMap::new(),
+            arrived: HashSet::new(),
+            removed: HashSet::new(),
             recent: Recent::default(),
             peers_online: Vec::new(),
             ssh_sessions: std::collections::BTreeMap::new(),
@@ -447,8 +483,92 @@ impl Registry {
     pub fn set_moves(&mut self, moves: HashMap<String, MoveOverlay>) {
         if self.moves != moves {
             self.moves = moves;
+            self.note_arrivals();
             self.version = self.version.wrapping_add(1);
         }
+    }
+
+    /// List none of `removed` from now on.
+    pub fn set_removed(&mut self, removed: HashSet<String>) {
+        if self.removed != removed {
+            self.removed = removed;
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// The listed session `id` names when it can't be reached, as its machine reported it: the
+    /// machine it is on or, when a move has not started it there yet (`true`), on its way to.
+    pub fn unreachable(&self, id: &str, now: Instant) -> Option<(String, SessionInfo, bool)> {
+        let row = self.listed(id, now)?;
+        let sid = row.info.session_id.as_str();
+        if (self.rows(now).iter()).any(|r| !r.handed && r.info.session_id == sid) {
+            return None;
+        }
+        let reported = |e: &Entry| {
+            let mut all = e.report.sessions.iter().chain(&e.carry);
+            all.find(|s| s.session_id == sid).cloned()
+        };
+        let on_its_way = (self.moves.get(sid))
+            .and_then(|m| m.holder.clone())
+            .filter(|_| self.stood_in_for(sid));
+        if let Some(holder) = on_its_way {
+            return Some((holder, row.info, true));
+        }
+        let info = self.machines.get(&row.machine).and_then(reported);
+        Some((row.machine, info?, false))
+    }
+
+    /// The machine a committed move gave `id` to.
+    pub fn moved_to(&self, id: &str) -> Option<&str> {
+        self.moves.get(id)?.holder.as_deref()
+    }
+
+    /// Where `id` is, which was on `machine` or on its way there.
+    pub fn whereabouts(&self, id: &str, machine: &str, now: Instant) -> Whereabouts<'_> {
+        let there = (self.rows(now).into_iter()).find(|r| !r.handed && r.info.session_id == id);
+        if let Some(r) = there {
+            return Whereabouts::On(r.machine, r.info);
+        }
+        let holder = self.moves.get(id).and_then(|m| m.holder.as_deref());
+        let on_its_way = holder.is_some() && self.stood_in_for(id);
+        // One this server doesn't know may still come: it was away for long when this started.
+        let away =
+            (self.machines.get(holder.unwrap_or(machine))).is_none_or(|e| self.phase(e, now) != 0);
+        match on_its_way || away {
+            true => Whereabouts::Away,
+            false => Whereabouts::Gone,
+        }
+    }
+
+    /// Note which sessions that run on the machine they moved to are in its last report.
+    fn note_arrivals(&mut self) {
+        let (moves, machines) = (&self.moves, &self.machines);
+        let there = |id: &str| moves.get(id).filter(|m| m.arrival != Arrival::Awaited);
+        self.arrived.retain(|id| there(id).is_some());
+        for (id, m) in moves {
+            let listed = (there(id).and(m.holder.as_ref()))
+                .and_then(|h| machines.get(h))
+                .is_some_and(|e| e.report.sessions.iter().any(|s| s.session_id == *id));
+            if listed {
+                self.arrived.insert(id.clone());
+            }
+        }
+    }
+
+    /// Whether another machine's copy of `id` may stand in for its row on the machine that holds
+    /// it: only until it is there.
+    fn stood_in_for(&self, id: &str) -> bool {
+        match self.moves.get(id).map(|m| m.arrival) {
+            Some(Arrival::Arriving) => !self.arrived.contains(id),
+            Some(Arrival::Arrived) => false,
+            Some(Arrival::Awaited) | None => true,
+        }
+    }
+
+    /// The machine a committed move gave `id` to, when it is another than `machine`.
+    fn held_elsewhere(&self, id: &str, machine: &str) -> Option<&str> {
+        let holder = self.moves.get(id)?.holder.as_deref()?;
+        (holder != machine).then_some(holder)
     }
 
     /// How long since `machine` was last heard from (counting the time before a restart for one
@@ -968,6 +1088,7 @@ impl Registry {
                 self.machines.insert(name.to_string(), e);
             }
         }
+        self.note_arrivals();
         self.note_dialogs(name, known.then_some(now), now);
         self.note_shown(now);
         self.follow_news(name, now);
@@ -1266,7 +1387,13 @@ impl Registry {
                 _ => continue,
             };
             for s in rows {
-                if held(&s.session_id) || out.iter().any(|o| o.info.session_id == s.session_id) {
+                let left = self.held_elsewhere(&s.session_id, name).is_some()
+                    && !self.stood_in_for(&s.session_id);
+                let gone = left || self.removed.contains(&s.session_id);
+                if gone
+                    || held(&s.session_id)
+                    || out.iter().any(|o| o.info.session_id == s.session_id)
+                {
                     continue;
                 }
                 let mut info = s.clone();
@@ -1374,10 +1501,11 @@ impl Registry {
     /// machine whose name sorts first.
     ///
     /// A session moved by a committed move is held by its target, whatever else reports it:
-    /// until the target lists it, the row another machine reports is shown on the target (and
-    /// not at all while the target is offline).
+    /// until it runs there ([`Arrival`]), the row another machine reports is shown on the target
+    /// (and not at all while the target is offline).
     fn sessions(&self, now: Instant) -> Vec<FleetSession> {
         let mut out = self.reported_sessions(now);
+        out.retain(|s| !self.removed.contains(&s.info.session_id));
         super::pin_order::rank(&self.pin_order, &mut out);
         out
     }
@@ -1405,13 +1533,10 @@ impl Registry {
                 })
                 .map(|(s, at)| (s, *at));
             for (info, claimed) in reported.chain(provisional) {
-                if let Some(holder) = self
-                    .moves
-                    .get(&info.session_id)
-                    .and_then(|m| m.holder.as_deref())
-                    .filter(|h| *h != name)
-                {
-                    handed.push((holder, info));
+                if let Some(holder) = self.held_elsewhere(&info.session_id, name) {
+                    if self.stood_in_for(&info.session_id) {
+                        handed.push((holder, info));
+                    }
                     continue;
                 }
                 let earlier = by_id
@@ -2335,7 +2460,8 @@ mod tests {
                 "session_model",
                 "respawn",
                 "ssh",
-                "reply_once"
+                "reply_once",
+                "remove_away",
             ]
         );
         let v = serde_json::to_value(&snap).unwrap();
@@ -2353,7 +2479,8 @@ mod tests {
                 "session_model",
                 "respawn",
                 "ssh",
-                "reply_once"
+                "reply_once",
+                "remove_away"
             ])
         );
         // An older server's snapshot has none: views offer no profile choice through it.
@@ -2395,6 +2522,7 @@ mod tests {
                 holder: Some("mini-1".into()),
                 moving: None,
                 moved_from: Some("laptop".into()),
+                arrival: Arrival::Awaited,
             },
         )]));
         assert_ne!(r.version(), v, "views see it");
@@ -2412,6 +2540,48 @@ mod tests {
         r.report("laptop", report(&["s1"]), s(20));
         assert!(r.snapshot(s(20)).sessions.is_empty());
         assert_eq!(r.holder("s1", s(20)), None);
+    }
+
+    #[test]
+    fn an_old_copy_never_brings_a_removed_session_back() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let to = |arrival| {
+            let m = MoveOverlay {
+                holder: Some("mini-1".into()),
+                moving: None,
+                moved_from: Some("laptop".into()),
+                arrival,
+            };
+            HashMap::from([("s1".to_string(), m)])
+        };
+        let rows = |r: &Registry, at| r.snapshot(at).sessions.len();
+        let mut r = Registry::new(Duration::from_secs(15));
+        // The laptop's cleanup gave up: it lists its old copy for good.
+        r.report("laptop", report(&["s1"]), s(0));
+        r.report("mini-1", report(&[]), s(0));
+        r.set_moves(to(Arrival::Awaited));
+        assert_eq!(rows(&r, s(1)), 1, "stands in until it runs there");
+        r.set_moves(to(Arrival::Arriving));
+        assert_eq!(rows(&r, s(1)), 1, "and until it is listed there");
+        r.report("mini-1", report(&["s1"]), s(2));
+        assert_eq!(rows(&r, s(2)), 1);
+        // Removed there, however soon.
+        r.report("mini-1", report(&[]), s(3));
+        assert_eq!(rows(&r, s(3)), 0);
+        assert_eq!(r.holder("s1", s(3)), None);
+        r.set_moves(to(Arrival::Arrived));
+        assert_eq!(rows(&r, s(4)), 0);
+        // Nor when the machine with the old copy goes offline.
+        r.report("mini-1", report(&[]), s(20));
+        let snap = r.snapshot(s(21));
+        assert!(snap.sessions.is_empty() && snap.offline_sessions.is_empty());
+        // A server that has just started knows it from the move alone.
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.set_moves(to(Arrival::Arrived));
+        r.report("laptop", report(&["s1"]), s(0));
+        r.report("mini-1", report(&[]), s(0));
+        assert_eq!(rows(&r, s(1)), 0);
     }
 
     #[test]
@@ -2792,6 +2962,7 @@ mod tests {
             holder: Some(on.into()),
             moving: None,
             moved_from: None,
+            arrival: Arrival::Awaited,
         };
         HashMap::from([(id.to_string(), to)])
     }

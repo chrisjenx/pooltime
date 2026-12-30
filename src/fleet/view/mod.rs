@@ -1209,6 +1209,8 @@ fn refuse_offline(action: Action, app: &App) -> Result<Action, String> {
         Action::Move { session, .. } | Action::AbortMove { session, .. } => {
             Some(session).filter(offline)
         }
+        // The server removes it once its machine is back.
+        Action::Remove(_) if app.can_remove_away() => None,
         Action::Remove(all) => all.iter().find(offline),
         Action::Reorder(all) => all.iter().map(|(s, _)| s).find(offline),
         _ => None,
@@ -1534,6 +1536,11 @@ fn spawn_change(
     let tx = tx.clone();
     rt.spawn(async move {
         let r = call.await;
+        // A removal that waits for the session's machine says so.
+        let done = done.or_else(|| {
+            let note = r.as_ref().ok()?.1.note.as_deref()?;
+            Some(format!("{}: {note}", s.info.name))
+        });
         let msg = finished(what, r, |_, _| (done.clone().unwrap_or_default(), None));
         let msg = match msg {
             Msg::Done {

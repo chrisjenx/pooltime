@@ -12446,6 +12446,33 @@ fn nothing_is_sent_to_a_session_whose_machine_is_offline() {
 }
 
 #[test]
+fn a_session_whose_machine_is_offline_can_be_removed_with_a_server_that_does_it_later() {
+    use super::app::Action;
+    let mut a = App::new(None);
+    let mut s = sess("mini-04", "slack watcher", SessionState::Done, 60, "");
+    s.offline_since = Some(NOW);
+    let why = super::refuse_offline(Action::Remove(vec![s.clone()]), &a).unwrap_err();
+    assert!(why.starts_with("mini-04 is offline"), "{why}");
+    let mut snap = fleet();
+    snap.server_capabilities = vec!["remove_away".into()];
+    a.set_snapshot(snap);
+    assert!(super::refuse_offline(Action::Remove(vec![s.clone()]), &a).is_ok());
+    // The first ctrl+x has nothing to stop there; the second removes.
+    s.info.status = Some(crate::fleet::proto::SessionStatus::Busy);
+    let mut snap = fleet();
+    snap.sessions.clear();
+    snap.server_capabilities = vec!["remove_away".into()];
+    snap.offline_sessions = vec![s];
+    let mut a = App::new(None);
+    a.set_snapshot(snap);
+    let now = std::time::Instant::now();
+    let x = || crossterm::event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    a.handle_key(KeyEvent::from(KeyCode::Down), now);
+    assert!(matches!(a.handle_key(x(), now), Action::None));
+    assert!(matches!(a.handle_key(x(), now), Action::Remove(v) if v.len() == 1));
+}
+
+#[test]
 fn the_hint_line_shows_a_new_folder_before_enter() {
     let mut a = app();
     let mut snap = fleet();
