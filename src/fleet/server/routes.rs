@@ -774,6 +774,9 @@ pub const FILE_SIZE_HEADER: &str = "x-pooltime-size";
 /// On a file's answer, the machine it came from when that is not the one asked
 /// ([`elsewhere`]): percent-encoded.
 pub const FILE_MACHINE_HEADER: &str = "x-pooltime-machine";
+/// With [`FILE_MACHINE_HEADER`], the session there that the file was read for: what a page names
+/// is asked for with this one.
+pub const FILE_SESSION_HEADER: &str = "x-pooltime-session";
 
 #[derive(Deserialize)]
 struct FileQuery {
@@ -798,6 +801,7 @@ async fn file(
     Query(q): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    let since = Instant::now();
     let span = (q.offset, q.offset.and(q.len));
     let command = Command::ReadFile {
         path: q.path.clone(),
@@ -809,10 +813,10 @@ async fn file(
     let mut result = out.result;
     let mut from = None;
     if !result.ok && result.error.as_deref().is_some_and(elsewhere::is_missing) {
-        match elsewhere::read(&state, &machine, &q.path, span).await {
-            Ok((other, r)) => {
-                result = r;
-                from = Some(other);
+        match elsewhere::read(&state, &machine, &q.path, span, since).await {
+            Ok(found) => {
+                result = found.result;
+                from = Some((found.machine, found.session));
             }
             Err(e) => result.error = Some(e),
         }
@@ -838,9 +842,14 @@ async fn file(
             resp.headers_mut().insert(FILE_PATH_HEADER, v);
         }
     }
-    if let Some(from) = from {
-        if let Ok(v) = HeaderValue::from_str(&crate::cli::client::seg(&from)) {
-            resp.headers_mut().insert(FILE_MACHINE_HEADER, v);
+    if let Some((machine, session)) = from {
+        for (name, said) in [
+            (FILE_MACHINE_HEADER, machine),
+            (FILE_SESSION_HEADER, session),
+        ] {
+            if let Ok(v) = HeaderValue::from_str(&crate::cli::client::seg(&said)) {
+                resp.headers_mut().insert(name, v);
+            }
         }
     }
     Ok(resp)

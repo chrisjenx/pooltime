@@ -188,7 +188,9 @@ class FileViewerViewModel(
                     FileKind.Html -> {
                         val text = withContext(Dispatchers.Default) { bytes.decodeToString() }
                         val r = HtmlAssets.inline(text, real, _scripts.value) { p ->
-                            runCatching { api.file(home, p, session) }.getOrNull()
+                            // Only from the page's own machine: another one's file of that path is not
+                            // the page's, and its scripts would run as if it were.
+                            runCatching { api.fileAt(home, p, fetched.session ?: session) }.getOrNull()?.takeIf { it.machine == null }?.bytes
                         }
                         FileUi.Loaded(kind, bytes, r.html, r.missing.size, usesScripts = withContext(Dispatchers.Default) { pageUsesScripts(text) })
                     }

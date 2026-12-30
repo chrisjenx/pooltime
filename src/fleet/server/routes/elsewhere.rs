@@ -5,16 +5,23 @@
 //! knows only the session it shows, so it asks that one's machine. When there is no such file
 //! there, the machines are asked where a session's own folder holds the path.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use futures_util::stream::{FuturesOrdered, StreamExt};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use super::super::FleetState;
 use super::CallError;
 use crate::fleet::proto::{Command, CommandResult, FleetSession, Snapshot};
 
-/// Longest the other machines are waited for: over what an agent takes at most to read a file.
+/// Longest the other machines are waited for.
 const WAIT: Duration = Duration::from_secs(25);
+
+/// Longest for the machine asked and the others together: a view gives up at 70 s, and should
+/// hear why before.
+const IN_ALL: Duration = Duration::from_secs(65);
+
+/// Once a machine has the file, how long a likelier one may still take to say that it does too.
+const GRACE: Duration = Duration::from_secs(2);
 
 /// Whether an agent's refusal says that it has no such file (and not that it may not send it, or
 /// that several could be meant).
@@ -73,12 +80,32 @@ fn closeness(s: &FleetSession, path: &str) -> Option<usize> {
         .max()
 }
 
+/// The folder of the git worktree that `path` lies in (`…/.claude/worktrees/NAME`), whose name is
+/// not used twice as a checkout's own path is.
+fn worktree(path: &str) -> Option<&str> {
+    const IN: &str = "/.claude/worktrees/";
+    let start = path.rfind(IN)? + IN.len();
+    let name = path[start..].find('/')?;
+    Some(&path[..start + name])
+}
+
 /// The machines other than `asked` that may have `path`, the likeliest first, each once.
+///
+/// The same checkout has the same path on many machines, and an old `report.png` in another one is
+/// not the file that was meant: a path that is as much a session's of `asked` is not looked for.
 fn places(snap: &Snapshot, asked: &str, path: &str) -> Vec<Place> {
     // `..` would climb out of the folder that seems to hold it.
     if path.split('/').any(|part| part == "..") {
         return Vec::new();
     }
+    let own = snap
+        .sessions
+        .iter()
+        .filter(|s| s.machine == asked)
+        .filter_map(|s| closeness(s, path))
+        .max()
+        // In a worktree that no session there works in, its checkout says nothing.
+        .filter(|own| worktree(path).is_none_or(|w| *own >= w.len()));
     let mut found: Vec<(usize, Place)> = snap
         .sessions
         .iter()
@@ -93,6 +120,7 @@ fn places(snap: &Snapshot, asked: &str, path: &str) -> Vec<Place> {
             };
             Some((closeness(s, path)?, place))
         })
+        .filter(|(close, _)| own.is_none_or(|own| *close > own))
         .collect();
     found.sort_by(|(a, _), (b, _)| b.cmp(a));
     let mut out: Vec<Place> = Vec::new();
@@ -104,60 +132,93 @@ fn places(snap: &Snapshot, asked: &str, path: &str) -> Vec<Place> {
     out
 }
 
-/// `path` from another machine than `asked`, which has no such file: that machine and its answer,
-/// else what to tell whoever asked, with every machine it was looked for on.
+/// A file from another machine than the one asked.
+pub(super) struct Found {
+    pub(super) machine: String,
+    /// The session it was read for: what a page names opens for this one.
+    pub(super) session: String,
+    pub(super) result: CommandResult,
+}
+
+/// `path` from another machine than `asked`, which has no such file, as part of a request that came
+/// at `since`; else what to tell whoever asked, with every machine it was looked for on.
 pub(super) async fn read(
     state: &FleetState,
     asked: &str,
     path: &str,
     span: (Option<u64>, Option<u64>),
-) -> Result<(String, CommandResult), String> {
-    let places = places(&state.snapshot(), asked, path);
+    since: Instant,
+) -> Result<Found, String> {
+    let wait = WAIT.min(IN_ALL.saturating_sub(since.elapsed()));
     let mut looked = vec![asked.to_owned()];
     let mut silent: Vec<String> = Vec::new();
     let mut refused = None;
-    // All at once, taken in order: the likeliest one that has it wins, however fast the others are.
-    let mut answers: FuturesOrdered<_> = places
+    let mut asking: FuturesUnordered<_> = FuturesUnordered::new();
+    for (at, p) in places(&state.snapshot(), asked, path)
         .into_iter()
-        .map(|p| async move {
-            if p.offline {
-                return (p.machine, None);
-            }
-            let command = Command::ReadFile {
-                path: path.to_owned(),
-                session_id: Some(p.session),
-                offset: span.0,
-                len: span.1,
-            };
-            let got = state.call(&p.machine, command, WAIT).await;
-            (p.machine, Some(got))
-        })
-        .collect();
-    while let Some((machine, got)) = answers.next().await {
+        .enumerate()
+    {
+        if p.offline {
+            silent.push(format!("{}, which may have it, is offline", p.machine));
+            continue;
+        }
+        let command = Command::ReadFile {
+            path: path.to_owned(),
+            session_id: Some(p.session.clone()),
+            offset: span.0,
+            len: span.1,
+        };
+        asking.push(async move {
+            let got = state.call(&p.machine, command, wait).await;
+            (at, p, got)
+        });
+    }
+    // All are asked at once; the likeliest one that has it wins, unless it is slow to say so.
+    let mut best: Option<(usize, Found)> = None;
+    let mut until = tokio::time::Instant::now() + wait + GRACE;
+    while let Ok(Some((at, p, got))) = tokio::time::timeout_at(until, asking.next()).await {
+        let machine = p.machine;
         match got {
             // Another file of that name is not the one that was meant.
-            Some(Ok(r)) if r.ok && r.path.as_deref().is_none_or(str::is_empty) => {
-                return Ok((machine, r))
+            Ok(result) if result.ok && result.path.as_deref().is_none_or(str::is_empty) => {
+                if best.is_none() {
+                    until = tokio::time::Instant::now() + GRACE;
+                }
+                if best.as_ref().is_none_or(|(b, _)| at < *b) {
+                    let session = p.session;
+                    best = Some((
+                        at,
+                        Found {
+                            machine,
+                            session,
+                            result,
+                        },
+                    ));
+                }
+                if at == 0 {
+                    break;
+                }
             }
-            Some(Ok(r)) => match r.error.filter(|e| !r.ok && !is_missing(e)) {
+            Ok(r) => match r.error.filter(|e| !r.ok && !e.starts_with("no file ")) {
                 Some(e) => {
                     refused.get_or_insert(format!("{machine}: {e}"));
                 }
                 None => looked.push(machine),
             },
-            None => silent.push(format!("{machine}, which may have it, is offline")),
-            Some(Err(CallError::Timeout)) => {
+            Err(CallError::Timeout) => {
                 silent.push(format!("{machine}, which may have it, did not answer"));
             }
-            Some(Err(CallError::Enqueue(e))) => {
-                silent.push(format!("{machine} may have it, but {e}"));
-            }
+            Err(CallError::Enqueue(e)) => silent.push(format!("{machine} may have it, but {e}")),
         }
+    }
+    if let Some((_, found)) = best {
+        return Ok(found);
     }
     // That machine has it, and says why it doesn't send it.
     if let Some(e) = refused {
         return Err(e);
     }
+    looked[1..].sort();
     let mut said = format!("no file on {} at {path}", looked.join(" or "));
     for s in silent {
         said += &format!("; {s}");
@@ -196,7 +257,7 @@ mod tests {
     fn a_path_is_looked_for_where_a_sessions_folder_holds_it() {
         let snap = Snapshot {
             sessions: vec![
-                session("mini-1", "asked", "/Users/me/git/app", ""),
+                session("mini-1", "asked", "/Users/me/git", ""),
                 session("mini-2", "near", "/Users/me/git/app", ""),
                 session(
                     "mini-3",
@@ -208,7 +269,7 @@ mod tests {
                 session("mini-4", "home", "/Users/me", "/"),
                 session("mini-5", "other", "/Users/me/git/shop", ""),
             ],
-            offline_sessions: vec![session("laptop", "away", "/Users/me/git", "")],
+            offline_sessions: vec![session("laptop", "away", "/Users/me/git/app", "")],
             ..Default::default()
         };
         // The closest folder first; never the machine that was asked, nor one for a whole home.
@@ -225,6 +286,37 @@ mod tests {
         assert_eq!(
             names(&snap, "/Users/me/.claude/jobs/job-other/tmp/1.png"),
             vec!["mini-5 other"]
+        );
+    }
+
+    #[test]
+    fn the_same_checkout_on_another_machine_is_not_asked_for_a_sessions_own_file() {
+        let repo = "/Users/me/git/app";
+        let wt = "/Users/me/git/app/.claude/worktrees/";
+        let snap = Snapshot {
+            sessions: vec![
+                session("mini-1", "asked", &format!("{wt}home"), repo),
+                session("mini-2", "same", repo, ""),
+                session("mini-3", "asks", &format!("{wt}bridge"), repo),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            names(&snap, &format!("{repo}/report.png")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            names(&snap, &format!("{wt}home/.scratch/1.png")),
+            Vec::<String>::new()
+        );
+        // Another session's worktree, and one that a subagent made.
+        assert_eq!(
+            names(&snap, &format!("{wt}bridge/.scratch/1.png")),
+            vec!["mini-3 asks", "mini-2 same"]
+        );
+        assert_eq!(
+            names(&snap, &format!("{wt}agent-1/1.png")),
+            vec!["mini-2 same", "mini-3 asks"]
         );
     }
 

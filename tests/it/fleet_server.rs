@@ -3344,6 +3344,7 @@ async fn a_file_of_a_session_on_another_machine_opens() {
     );
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["x-pooltime-machine"], "mini-2");
+    assert_eq!(r.headers()["x-pooltime-session"], "s-asks");
     assert_eq!(&r.bytes().await.unwrap()[..], b"hi");
 
     let (r, ..) = tokio::join!(

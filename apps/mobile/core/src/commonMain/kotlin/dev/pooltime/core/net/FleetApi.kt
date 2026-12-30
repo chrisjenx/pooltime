@@ -70,8 +70,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** A file from a machine, and where it really is when the agent found it elsewhere than asked. */
-class FetchedFile(val bytes: ByteArray, val at: String?, val machine: String? = null)
+/**
+ * A file from a machine, and where it really is when the agent found it elsewhere than asked. When
+ * only another machine had it, [machine] and the [session] there that it was read for.
+ */
+class FetchedFile(val bytes: ByteArray, val at: String?, val machine: String? = null, val session: String? = null)
 
 /** The fleet server's HTTP API as a view uses it (`src/fleet/view/client.rs`). */
 class FleetApi(
@@ -236,7 +239,7 @@ class FleetApi(
         }
         val ok = checked(resp)
         fun said(header: String) = ok.headers[header]?.let { runCatching { it.decodeURLPart() }.getOrNull() }?.takeIf { it.isNotBlank() }
-        FetchedFile(ok.readRawBytes(), said(FILE_PATH_HEADER), said(FILE_MACHINE_HEADER))
+        FetchedFile(ok.readRawBytes(), said(FILE_PATH_HEADER), said(FILE_MACHINE_HEADER), said(FILE_SESSION_HEADER))
     }
 
     suspend fun dispatch(
@@ -691,6 +694,7 @@ class FleetApi(
 
         /** On a file, the machine it came from when the one asked doesn't have it (percent-encoded). */
         const val FILE_MACHINE_HEADER = "x-pooltime-machine"
+        const val FILE_SESSION_HEADER = "x-pooltime-session"
         const val TUNNEL_PING = 20_000L
 
         /** The websocket URL of an `https://` (or `http://`) one. */
